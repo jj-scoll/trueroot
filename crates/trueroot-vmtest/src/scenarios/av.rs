@@ -4,19 +4,21 @@
 //! these tests, and every file the scenarios make lives under [`DIR`].
 
 use std::fs;
-use std::io::Write;
+use std::io::{self, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use trueroot::av::manager::TEST_CRASH_MARKER;
-use trueroot_events::{CoverageStatus, Event};
+use trueroot_events::{CoverageStatus, Effective, Event};
 
-use super::Scenario;
 use super::coverage::{coverage, is_coverage};
 use super::lineage::{EV, command, copy_exe, show, write_exe};
 use super::loader::{READY, fresh};
+use super::{Scenario, T2_LEGS};
 use crate::ctx::{CONFIG_PATH, Ctx, DaemonGuard};
 
 pub const SCENARIOS: &[Scenario] = &[
@@ -54,6 +56,21 @@ pub const SCENARIOS: &[Scenario] = &[
         name: "av_script_interpreter_after_exit",
         distros: &[],
         run: av_script_interpreter_after_exit,
+    },
+    Scenario {
+        name: "av_mmap_exec_denied_enforce",
+        distros: T2_LEGS,
+        run: av_mmap_exec_denied_enforce,
+    },
+    Scenario {
+        name: "av_mmap_audit_default_allows",
+        distros: &[],
+        run: av_mmap_audit_default_allows,
+    },
+    Scenario {
+        name: "av_mmap_hook_unresolved_fails_open",
+        distros: T2_LEGS,
+        run: av_mmap_hook_unresolved_fails_open,
     },
 ];
 
@@ -539,6 +556,198 @@ fn av_script_interpreter_after_exit(ctx: &Ctx) -> Result<()> {
     ensure!(trigger == Some("exec"), "trigger: {}", show(&e));
     let skips = ctx.events_matching(skipped);
     ensure!(skips.is_empty(), "skipped: {skips:?}");
+    drop(d);
+    fresh()
+}
+
+/// The loader's name for the `mmap_file` hook.
+const MMAP_HOOK: &str = "av_mmap_file";
+/// Enforce mode with a quarantine store too small for any file: the match
+/// writes the deny entry, the quarantine fails, and the file stays where
+/// it is with the change time the scan saw. (A quarantine that succeeds
+/// removes the name, and with it the entry.)
+const ENFORCE_NO_ROOM: &str =
+    "av_mode = \"enforce\"\nenforce_enabled = true\nquarantine_max_bytes = 1\n";
+
+/// Maps the first page of `path` privately with `prot` and unmaps it.
+fn map_file(path: &Path, prot: libc::c_int) -> io::Result<()> {
+    let f = fs::File::open(path)?;
+    // SAFETY: a new private mapping of an open file at an address the
+    // kernel picks; nothing else refers to it.
+    let p = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            4096,
+            prot,
+            libc::MAP_PRIVATE,
+            f.as_raw_fd(),
+            0,
+        )
+    };
+    if p == libc::MAP_FAILED {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the mapping made above, never read.
+    unsafe { libc::munmap(p, 4096) };
+    Ok(())
+}
+
+/// A file holding the marker in the watch directory, for the start sweep.
+fn bait() -> Result<PathBuf> {
+    let bait = Path::new(DIR).join("watch/libbait.so");
+    fs::write(&bait, MARKER).with_context(|| format!("writing {}", bait.display()))?;
+    Ok(bait)
+}
+
+fn hooks(status: &serde_json::Value, list: &str) -> Vec<String> {
+    status[list]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|h| h.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The kernel's `av_hit` for an executable mapping of the file with inode
+/// `ino` by this process.
+fn is_mmap_hit(e: &Event, ino: u64) -> bool {
+    e.event.action == "av_hit"
+        && e.file
+            .as_ref()
+            .is_some_and(|f| f.inode.as_deref() == Some(ino.to_string().as_str()))
+        && e.process
+            .as_ref()
+            .is_some_and(|p| p.pid == std::process::id())
+}
+
+/// W2 Task 18: a file in the deny table cannot be mapped executable in
+/// enforce mode, can still be mapped readable, and each refusal is an
+/// `av_hit`. After a restart in audit mode the entry (the map is pinned)
+/// reports and no longer refuses.
+fn av_mmap_exec_denied_enforce(ctx: &Ctx) -> Result<()> {
+    let cfg = av_prepare(ctx, ENFORCE_NO_ROOM)?;
+    let bait = bait()?;
+    let ino = fs::metadata(&bait)?.ino();
+    let d = av_start(ctx, &cfg, &[])?;
+    let attached = hooks(&ctx.status_json()?, "hooks_attached");
+    ensure!(
+        attached.iter().any(|h| h == MMAP_HOOK),
+        "{MMAP_HOOK} not attached: {attached:?}"
+    );
+    ctx.wait_event(|e| is_av(e, "av_match", &bait), SOON)
+        .context("av_match for the file in the watch directory")?;
+    wait_scanner(ctx, "a deny entry", |s| s["deny_entries"] == 1)?;
+
+    let denied = map_file(&bait, libc::PROT_READ | libc::PROT_EXEC);
+    ensure!(
+        denied.as_ref().err().and_then(io::Error::raw_os_error) == Some(libc::EACCES),
+        "an executable mapping of a denied file: {denied:?} (want EACCES)"
+    );
+    map_file(&bait, libc::PROT_READ).context("a readable mapping is not the hook's business")?;
+    let e = ctx
+        .wait_event(|e| is_mmap_hit(e, ino), EV)
+        .context("av_hit for the refused mapping")?;
+    let shown = show(&e);
+    let lineage = e.lineage.as_ref().context("av_hit without lineage")?;
+    ensure!(
+        lineage.reason.as_deref() == Some("known_bad_mmap"),
+        "reason: {shown}"
+    );
+    ensure!(
+        lineage.effective == Some(Effective::Denied),
+        "effective: {shown}"
+    );
+    let trigger = scan_of(&e).and_then(|s| s.trigger.as_deref());
+    ensure!(trigger == Some("hit"), "trigger: {shown}");
+    ensure!(
+        e.event.outcome.as_deref() == Some("failure"),
+        "outcome: {shown}"
+    );
+
+    // The same pinned table under a daemon configured for audit.
+    drop(d);
+    let cfg = cfg.replace("av_mode = \"enforce\"\n", "");
+    let d = av_start(ctx, &cfg, &[])?;
+    wait_scanner(ctx, "the pinned deny entry", |s| s["deny_entries"] == 1)?;
+    // Past the kernel's report interval for the entry.
+    sleep(Duration::from_millis(1500));
+    map_file(&bait, libc::PROT_READ | libc::PROT_EXEC)
+        .context("audit mode refused an executable mapping")?;
+    let e = ctx
+        .wait_event(|e| is_mmap_hit(e, ino), EV)
+        .context("av_hit for the audited mapping")?;
+    ensure!(
+        e.lineage.as_ref().and_then(|l| l.effective) == Some(Effective::Audit),
+        "effective: {}",
+        show(&e)
+    );
+    drop(d);
+    fresh()
+}
+
+/// The shipped default (audit): a match writes no deny entry, so nothing
+/// is refused and the kernel reports nothing, with the hook attached
+/// (T2) or not.
+fn av_mmap_audit_default_allows(ctx: &Ctx) -> Result<()> {
+    let cfg = av_prepare(ctx, "")?;
+    let bait = bait()?;
+    let ino = fs::metadata(&bait)?.ino();
+    let d = av_start(ctx, &cfg, &[])?;
+    if T2_LEGS.contains(&ctx.distro.as_str()) {
+        let status = ctx.status_json()?;
+        let attached = hooks(&status, "hooks_attached");
+        ensure!(
+            attached.iter().any(|h| h == MMAP_HOOK),
+            "{MMAP_HOOK} not attached: {attached:?}; failed {}",
+            status["hooks_failed"]
+        );
+    }
+    ctx.wait_event(|e| is_av(e, "av_match", &bait), SOON)
+        .context("av_match for the file in the watch directory")?;
+    wait_scanner(ctx, "an empty backlog", |s| s["backlog"] == 0)?;
+    let entries = ctx.status_json()?["scanner"]["deny_entries"].take();
+    ensure!(entries == 0, "audit wrote {entries} deny entries");
+    map_file(&bait, libc::PROT_READ | libc::PROT_EXEC)
+        .context("audit mode refused an executable mapping")?;
+    sleep(Duration::from_secs(2));
+    let hits = ctx.events_matching(|e| is_mmap_hit(e, ino));
+    ensure!(hits.is_empty(), "av_hit with no deny entry: {hits:?}");
+    drop(d);
+    fresh()
+}
+
+/// Failure table: where the kernel does not give what the hook reads, the
+/// hook is not attached. The tier stays T2, the hook is in `hooks_failed`
+/// with the reason, the scanner still matches, and nothing is refused,
+/// even in enforce mode.
+fn av_mmap_hook_unresolved_fails_open(ctx: &Ctx) -> Result<()> {
+    const GLOBAL: &str = "OFF_INODE_SIZE";
+    let cfg = av_prepare(ctx, ENFORCE_NO_ROOM)?;
+    let bait = bait()?;
+    let d = av_start(ctx, &cfg, &["--test-unresolve-offset", GLOBAL])?;
+    let status = ctx.status_json()?;
+    ensure!(status["tier"] == "T2", "tier {} (want T2)", status["tier"]);
+    ensure!(
+        status["hooks_failed"] == serde_json::json!([MMAP_HOOK]),
+        "hooks_failed {}",
+        status["hooks_failed"]
+    );
+    let reasons = hooks(&status, "reasons");
+    ensure!(
+        reasons.iter().any(|r| r.contains(MMAP_HOOK)
+            && r.contains(GLOBAL)
+            && r.contains("is not attached (tier unchanged)")),
+        "no reason for {MMAP_HOOK}: {reasons:?}"
+    );
+    ctx.wait_event(|e| is_av(e, "av_match", &bait), SOON)
+        .context("av_match with the hook unattached")?;
+    wait_scanner(ctx, "an empty backlog", |s| s["backlog"] == 0)?;
+    let entries = ctx.status_json()?["scanner"]["deny_entries"].take();
+    ensure!(entries == 0, "{entries} deny entries with no hook");
+    map_file(&bait, libc::PROT_READ | libc::PROT_EXEC)
+        .context("an executable mapping was refused with the hook unattached")?;
     drop(d);
     fresh()
 }
