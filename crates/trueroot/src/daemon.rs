@@ -1,0 +1,1375 @@
+//! `trueroot daemon`: probe, load, pin, apply the catalogue, seed running
+//! processes, start the event pipeline and its ring-buffer reader, then
+//! beat and write `status.json` every second until SIGTERM or SIGINT.
+//!
+//! The catalogue is applied before seeding and before the first status
+//! write, and refreshed on its own thread on SIGHUP and every
+//! [`catalogue::REFRESH_INTERVAL`] (context RULING 11).
+//!
+//! SIGTERM leaves every pin in place, so a restarted daemon adopts the
+//! links without a gap (see `loader::adopt_or_replace`). Apart from the
+//! watchdog, the only unpin is a daemon at Tx removing a previous daemon's
+//! links (see [`unpin_stale_links`]). Anyone else removing a pin is tamper,
+//! caught and repaired every heartbeat (see [`check_link_pins`]).
+
+use std::fs;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::SyncSender;
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::thread::{self, JoinHandle, sleep};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use log::Level;
+use serde::{Deserialize, Serialize};
+use trueroot_events::{Event, Tamper, TamperRecord};
+
+use crate::av::manager::{JobSender, Manager, spawn_worker};
+use crate::av::queue::exec_jobs;
+use crate::av::rules::RuleStore;
+use crate::boot_assess::{self, Arm};
+use crate::canary::{self, Canary, ProcLaunch};
+use crate::catalogue::{self, CatalogueFile, CatalogueMaps, Refresher, ResolvedCatalogue};
+use crate::clock::{Clock, SystemClock};
+use crate::config::Config;
+use crate::coverage::{self, CoverageEmitter, CoverageTracker};
+use crate::detect::{self, DetectOpts, Detector};
+use crate::entity::{self, EntityCache};
+use crate::fim;
+use crate::forward;
+use crate::heartbeat;
+use crate::kernel_maps::{BpfCatalogueMaps, DropCounters, RingCounters, RingReader};
+use crate::loader::{self, LoadError, Loaded, PinLayout, TestSwitches};
+use crate::pipeline::{CanaryTap, EventSink, ExecTap, Pipeline, Taps};
+use crate::policy_maps::{self, AyaBackend, PolicyNames, PolicyRuntime};
+use crate::probe::{self, ProbeEnv, Tier, TierDecision};
+use crate::secure;
+use crate::seed::{self, SeedMaps, SeedProc, SeedRecord, SeedStats};
+use crate::sink::{EcsSink, EcsStats};
+use crate::status::{
+    CatalogueStatus, EcsStatus, EnforcementStatus, PipelineStatus, ResponseStatus, ScannerStatus,
+    SigmaStatus, Status, StatusFile, StoreStatus,
+};
+use crate::store::{Store, StoreHandle};
+use crate::task_storage::TaskStorageMap;
+use crate::watchdog;
+// W4 (network).
+use crate::net_flows;
+use crate::net_names::{NameTable, NetUserStats};
+use crate::net_resolvers::{self, ResolverPublisher};
+use crate::net_stats::{self, EgressView, NetCounters};
+use crate::status::{NetStatus, NetUser};
+use trueroot_common::net::DnsHashKey;
+
+/// How long a starting daemon waits for `run_dir/lock` (a stopping daemon
+/// or a running watchdog pass may hold it briefly).
+const LOCK_WAIT: Duration = Duration::from_secs(10);
+
+/// Depth of each hand-off queue in the event pipeline.
+const PIPELINE_QUEUE: usize = 4096;
+
+/// `--test-alloc-balloon` waits this long before it allocates, so a VM
+/// scenario can count the attached programs while the daemon still lives.
+const BALLOON_DELAY: Duration = Duration::from_secs(3);
+
+static STOP: AtomicBool = AtomicBool::new(false);
+static HUP: AtomicBool = AtomicBool::new(false);
+/// Set when a re-pin had to recreate a directory under the pin root: the
+/// refresher applies the active policy again, because the `trueroot.self`
+/// class keys directories by inode.
+static REAPPLY: AtomicBool = AtomicBool::new(false);
+/// SIGHUP, for the file-integrity worker: the refresher thread that takes
+/// [`HUP`] does not always run.
+static FIM_HUP: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn on_signal(_: libc::c_int) {
+    STOP.store(true, Ordering::Relaxed);
+}
+
+extern "C" fn on_hup(_: libc::c_int) {
+    HUP.store(true, Ordering::Relaxed);
+    detect::RELOAD.store(true, Ordering::Relaxed);
+    FIM_HUP.store(true, Ordering::Relaxed);
+}
+
+/// `state_dir/last-probe.json`: what the previous start saw.
+#[derive(Debug, Serialize, Deserialize)]
+struct LastProbe {
+    kernel_release: String,
+    tier: String,
+}
+
+pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
+    let (cfg, found) = Config::load(config_path)?;
+    if !found {
+        log::warn!("{} not found; using default config", config_path.display());
+    }
+    cfg.check()?;
+    for dir in [&cfg.run_dir, &cfg.state_dir] {
+        secure::ensure_dir(dir, secure::ROOT_UID)
+            .with_context(|| format!("preparing {}", dir.display()))?;
+    }
+    let _lock = acquire_lock(&cfg.lock_path())?;
+    let pid = std::process::id();
+    let record = watchdog::pid_record(pid).context("reading own /proc/self/stat")?;
+    secure::write_atomic(&cfg.pid_path(), record.as_bytes())
+        .with_context(|| format!("writing {}", cfg.pid_path().display()))?;
+    for sig in [libc::SIGTERM, libc::SIGINT] {
+        // SAFETY: the handler only stores to an atomic, which is
+        // async-signal-safe.
+        unsafe { libc::signal(sig, on_signal as *const () as libc::sighandler_t) };
+    }
+    // SAFETY: as above.
+    unsafe { libc::signal(libc::SIGHUP, on_hup as *const () as libc::sighandler_t) };
+
+    if let Err(e) = loader::raise_memlock() {
+        log::warn!("raising RLIMIT_MEMLOCK: {e}; loading may fail on kernels before 5.11");
+    }
+
+    let facts = probe::read_facts(&ProbeEnv { root: "/".into() });
+    let mut decision = probe::select_tier(&facts);
+    let last_path = cfg.state_dir.join("last-probe.json");
+    let last: Option<LastProbe> = fs::read(&last_path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok());
+    if let Some(old) = last.as_ref().map(|l| l.kernel_release.as_str())
+        && probe::kernel_changed(Some(old), &facts.kernel_release)
+    {
+        decision
+            .reasons
+            .push(probe::kernel_changed_reason(old, &facts.kernel_release));
+    }
+
+    // W1 Task 12: configured enforcement is armed only while recent boots
+    // confirmed; the loader sees the outcome as `enforce_enabled`.
+    let boot_path = cfg.state_dir.join(boot_assess::STATE_FILE);
+    let arm = if cfg.enforce_enabled {
+        match t.boot_id.clone().map_or_else(entity::read_boot_id, Ok) {
+            Ok(id) => boot_assess::on_start(&boot_path, &id, true, cfg.boot_assess_max_failed),
+            Err(e) => Arm::StateUnreadable(format!("reading boot_id: {e}")),
+        }
+    } else {
+        Arm::NotConfigured
+    };
+    let armed = arm == Arm::Armed;
+    let (enforce, why) = match &arm {
+        Arm::NotConfigured => (coverage::Enforce::Off, None),
+        Arm::Armed => (coverage::Enforce::Armed, None),
+        Arm::Fallback { unconfirmed } => (
+            coverage::Enforce::BootFallback {
+                unconfirmed: *unconfirmed,
+            },
+            Some(format!(
+                "boot assessment fallback after {unconfirmed} unconfirmed boots"
+            )),
+        ),
+        Arm::StateUnreadable(e) => (
+            coverage::Enforce::Unassessed,
+            Some(format!("boot assessment state unreadable: {e}")),
+        ),
+    };
+    if let Some(w) = &why {
+        log::warn!("enforcement configured but observe-only: {w}; run \"trueroot enforce rearm\"");
+    }
+    let load_cfg = Config {
+        enforce_enabled: armed,
+        ..cfg.clone()
+    };
+
+    let pins = PinLayout::default();
+    let mut status = Status {
+        pid,
+        enforcement: Some(EnforcementStatus {
+            configured: cfg.enforce_enabled,
+            armed,
+            reason: why,
+        }),
+        boot_assess: cfg
+            .enforce_enabled
+            .then(|| boot_assess::load(&boot_path))
+            .flatten(),
+        ..Status::default()
+    };
+    let mut loaded = if decision.tier == Tier::Tx {
+        unpin_stale_links(&pins);
+        None
+    } else {
+        match load_or_reprobe(&mut decision, &load_cfg, &pins, t) {
+            Ok(mut l) => {
+                loader::adopt_or_replace(&pins, &mut l)
+                    .with_context(|| format!("pinning links under {}", pins.links().display()))?;
+                match loader::write_self_ids(&mut l, &pins) {
+                    Ok(n) => log::info!("self-protection: {n} object ids in SELF_IDS"),
+                    Err(e) => log::error!("self-protection: writing SELF_IDS: {e}"),
+                }
+                decision.tier = l.tier;
+                decision.reasons.append(&mut l.reasons);
+                status.hooks_attached = l.hooks_attached.clone();
+                status.hooks_failed = l.hooks_failed.clone();
+                status.hook_reasons = l.hook_reasons.clone();
+                Some(l)
+            }
+            Err(e) => {
+                decision.tier = Tier::Tx;
+                decision.reasons.push(format!(
+                    "core program group failed: {e}; prevention unavailable"
+                ));
+                status.hooks_failed = match e.hook() {
+                    Some(hook) => vec![hook.to_string()],
+                    None => loader::core_hooks(),
+                };
+                unpin_stale_links(&pins);
+                None
+            }
+        }
+    };
+    status.tier = decision.tier.to_string();
+    status.reasons = decision.reasons.clone();
+    status.self_protection = Some(loader::selfprot_status(
+        decision.tier,
+        &status.hooks_attached,
+        armed,
+    ));
+    log_tier(&decision);
+    log::info!(
+        "hooks attached: {:?}; failed: {:?}; pins under {}",
+        status.hooks_attached,
+        status.hooks_failed,
+        pins.root.display()
+    );
+
+    let record = LastProbe {
+        kernel_release: facts.kernel_release.clone(),
+        tier: status.tier.clone(),
+    };
+    if let Err(e) = secure::write_atomic(&last_path, &serde_json::to_vec_pretty(&record)?) {
+        log::warn!("writing {}: {e}", last_path.display());
+    }
+
+    // Catalogue, then seeding (which matches against it), both before the
+    // pipeline starts and before the first status write.
+    let cat_status = Arc::new(CatalogueCounters::default());
+    let mut refresher = Refresher::new();
+    let mut cat_maps = None;
+    let mut seed = SeedStats::default();
+    let mut drops = None;
+    if let Some(l) = loaded.as_mut() {
+        match BpfCatalogueMaps::take(&mut l.ebpf) {
+            Ok(mut m) => {
+                refresh_catalogue(&mut refresher, &mut m, &cat_status);
+                cat_maps = Some(m);
+            }
+            Err(e) => log::error!("catalogue maps unavailable; nothing will be tagged: {e}"),
+        }
+        seed = seed_running(l, refresher.current());
+        drops = DropCounters::take(&mut l.ebpf)
+            .inspect_err(|e| log::warn!("drop counters unavailable: {e}"))
+            .ok();
+    }
+    let fim_maps = loaded.as_mut().filter(|_| cfg.fim_enabled).and_then(|l| {
+        fim::maps::FimMaps::take(&mut l.ebpf, &pins)
+            .inspect_err(|e| log::error!("file-integrity watch maps unavailable: {e}"))
+            .ok()
+    });
+    let close_observer = loaded
+        .as_ref()
+        .and_then(|l| l.close_observer)
+        .map(str::to_owned);
+
+    // W4: the net counters and what the egress programs act on. Absent
+    // with `net_enabled = false`: `status.json` then has no `net` block.
+    let net_user = Arc::new(NetUserStats::default());
+    let cgroup2 = Path::new(loader::NET_CGROUP)
+        .join("cgroup.controllers")
+        .exists();
+    let mut net_counters = None;
+    let mut egress_view = None;
+    if let Some(l) = loaded.as_mut().filter(|_| cfg.net_enabled) {
+        net_counters = NetCounters::take(&mut l.ebpf)
+            .inspect_err(|e| log::warn!("net counters unavailable: {e}"))
+            .ok();
+        egress_view = EgressView::open(&pins.maps())
+            .inspect_err(|e| log::warn!("egress state unreadable: {e}"))
+            .ok();
+    }
+    // The name hash's key must exist before the first policy compile,
+    // with or without the net group: the policy lowers its egress names
+    // with it. All zero when it could not be read or set; the policy then
+    // applies without its egress rules and `policy.last_error` says so.
+    let mut hash_key = DnsHashKey { k0: 0, k1: 0 };
+    if loaded.is_some() {
+        match net_resolvers::ensure_pinned_hash_key(&pins.maps()) {
+            Ok(k) => hash_key = k,
+            Err(e) => log::warn!("DNS hash key not set: {e}"),
+        }
+    }
+    // The resolvers DNS answers are learned from: published now, and
+    // again by the refresh thread on SIGHUP and on its periodic tick.
+    let net_resolvers: Arc<Mutex<Vec<String>>> = Arc::default();
+    let mut resolver_publisher = None;
+    if loaded.is_some() && cfg.net_enabled {
+        let dnsin = status
+            .hooks_attached
+            .iter()
+            .any(|h| h == "cgroup_skb_ingress");
+        match ResolverPublisher::open(&pins.maps(), dnsin) {
+            Ok(mut p) => {
+                let list = p.refresh(&cfg);
+                log::info!("DNS resolvers: {list:?}");
+                *net_resolvers.lock().unwrap_or_else(PoisonError::into_inner) = list;
+                resolver_publisher = Some(p);
+            }
+            Err(e) => log::warn!("resolver list not published; DNS learning is off: {e}"),
+        }
+    }
+
+    let policy_names = PolicyNames::default();
+    let (policy, policy_unavailable) = match loaded
+        .as_mut()
+        .map(|l| start_policy(&cfg, config_path, l, &policy_names, hash_key))
+    {
+        Some(Ok(p)) => (Some(p), None),
+        Some(Err(e)) => (None, Some(e)),
+        None => (None, None),
+    };
+    let policy_status = policy.as_ref().map(PolicyRuntime::status);
+    // Decode -> entity -> ECS sink, fed by the ring-buffer reader. A
+    // pipeline that cannot start (no boot id) is logged and skipped, never
+    // fatal: the sensor's hooks and the heartbeat matter more than the log.
+    // The failure is published in `status.json` (`pipeline.started`/
+    // `error`). An unwritable `ecs_dir` does not stop the pipeline: the
+    // sink starts closed and reports it in `pipeline.ecs`.
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
+    let (store, store_status) = coverage::open_store(&cfg, clock.clone());
+    status.store = store_status;
+    let store_handle = store.as_ref().map(Store::handle);
+    let (seeded, seed_fixups) = (seed.seeded, seed.fixups);
+    // The pipeline wants its tap before it starts and the scanner wants the
+    // pipeline's event channel, so the tap is given the scanner afterwards.
+    let av_jobs: Arc<OnceLock<JobSender>> = Arc::default();
+    // Item 8 D: the canary's matcher sits in the decoder; its rounds are
+    // driven by the tick loop once the ring reader runs.
+    let (canary_rounds, canary_tap) = match (cfg.canary_interval_s > 0 && loaded.is_some())
+        .then(|| canary_matcher(cfg.canary_deadline_ms.saturating_mul(1_000_000)))
+    {
+        Some(Ok((rounds, m))) => {
+            let blind = t.blind_exec;
+            let tap: CanaryTap = Box::new(move |raw| {
+                blind || m.consume(raw, crate::clock::boottime_ns().unwrap_or(0))
+            });
+            (Some(rounds), Some(tap))
+        }
+        Some(Err(e)) => {
+            log::error!("canary not started: {e}");
+            (None, None)
+        }
+        None => (None, None),
+    };
+    let taps = Taps {
+        exec: cfg.av_enabled.then(|| exec_tap(av_jobs.clone())),
+        canary: canary_tap,
+    };
+    let fim_chan = cfg.fim_enabled.then(|| fim::channel(fim::FIM_QUEUE));
+    let (pipeline, ecs_stats, forward_stats, detector) = match start_pipeline(
+        &cfg,
+        refresher.current(),
+        seed.records,
+        seed.procs,
+        clock.clone(),
+        store_handle.clone(),
+        policy_names,
+        Duration::from_millis(t.sigma_delay_ms),
+        fim_chan.as_ref().map(|(h, _)| h.clone()),
+        taps,
+        net_user.clone(),
+    ) {
+        Ok(s) => (Some(s.pipeline), Some(s.ecs), s.forward, s.detector),
+        Err(e) => {
+            log::error!("event pipeline not started: {e:#}");
+            status.pipeline = PipelineStatus::failed(format!("{e:#}"));
+            (None, None, None, None)
+        }
+    };
+    let sigma_stats = detector.as_ref().map(Detector::stats);
+    // The control socket is served at every tier: at Tx each command is
+    // refused with an event, not met with "daemon not running".
+    let response_status = Arc::new(Mutex::new(ResponseStatus::default()));
+    spawn_response(
+        &cfg,
+        decision.tier,
+        &pins,
+        pipeline.as_ref().map(Pipeline::event_sender),
+        response_status.clone(),
+    );
+    // A scanner that cannot start is reported `down`, never fatal. Without
+    // a pipeline it has nowhere to report to, so it is not started.
+    let scanner = match &pipeline {
+        Some(p) if cfg.av_enabled => {
+            start_scanner(&cfg, p.event_sender(), clock.clone(), t.av_crash_marker)
+                .inspect_err(|e| log::error!("scanner not started; nothing is scanned: {e:#}"))
+                .ok()
+        }
+        _ => None,
+    };
+    if let Some(m) = &scanner {
+        let _ = av_jobs.set(m.job_sender());
+    }
+    // File integrity: its events go through the pipeline, so without one
+    // it does not run. The worker fills the kernel's watch maps and turns
+    // the hooks' records on; capture stays `scan_only` until the setattr
+    // arguments land (W3 Task 15, the capture rule).
+    let fim = match (fim_chan, &pipeline) {
+        (Some((handle, rx)), Some(p)) => fim::spawn(
+            &handle,
+            rx,
+            &cfg,
+            p.event_sender(),
+            clock.clone(),
+            fim::Options::host(fim::Capture::ScanOnly, close_observer),
+            fim_maps,
+        )
+        .inspect_err(|e| log::error!("file-integrity worker not started: {e}"))
+        .ok()
+        .map(|()| handle),
+        _ => None,
+    };
+    let mut fim_ring_drops = 0;
+    let queue_drops = Arc::new(AtomicU64::new(0));
+    let ring_fatal = Arc::new(AtomicBool::new(false));
+    // EDR item 4: ring records reserved and never delivered.
+    let seq_gap = Arc::new(AtomicU64::new(0));
+    let ring = match (loaded.as_mut(), &pipeline) {
+        (Some(l), Some(p)) => RingReader::start_paused(
+            &mut l.ebpf,
+            p.raw_sender(),
+            RingCounters {
+                queue_drops: queue_drops.clone(),
+                seq_gap: seq_gap.clone(),
+                fatal: ring_fatal.clone(),
+            },
+            Duration::from_millis(t.pause_consumer_ms),
+        )
+        .inspect_err(|e| log::error!("ring-buffer reader not started; no events: {e}"))
+        .ok(),
+        _ => None,
+    };
+    let paused_until = Instant::now() + Duration::from_millis(t.pause_consumer_ms);
+    let mut canary = canary_rounds.filter(|_| ring.is_some()).map(|rounds| {
+        Canary::new(
+            rounds,
+            ProcLaunch::default(),
+            cfg.canary_interval_s.saturating_mul(1_000_000_000),
+        )
+    });
+    // W4: the flow drain feeds the same raw channel as the ring reader.
+    let net_stop = Arc::new(AtomicBool::new(false));
+    let net_thread = match (loaded.as_mut().filter(|_| cfg.net_enabled), &pipeline) {
+        (Some(l), Some(p)) => start_net_drain(&cfg, l, &pins, p, net_stop.clone())
+            .inspect_err(|e| log::error!("flow drain not started; no net_flow events: {e:#}"))
+            .ok(),
+        _ => None,
+    };
+    let refresh_thread = (cat_maps.is_some() || policy.is_some() || resolver_publisher.is_some())
+        .then(|| {
+            spawn_refresher(
+                refresher,
+                cat_maps,
+                cat_status.clone(),
+                policy,
+                resolver_publisher.map(|publisher| ResolverRefresh {
+                    publisher,
+                    cfg: cfg.clone(),
+                    shown: net_resolvers.clone(),
+                }),
+            )
+        });
+
+    let mut coverage = CoverageEmitter::new(
+        CoverageTracker::new(Duration::from_secs(cfg.coverage_interval_s), clock.clone()),
+        pipeline.as_ref().map(Pipeline::event_sender),
+        store_handle.clone(),
+    );
+    let status_file = StatusFile::new(&cfg.run_dir);
+    if t.alloc_balloon {
+        spawn_balloon();
+    }
+    let mut missing_pins = Vec::new();
+    // Readiness without a loaded object; the tier (Tx) decides first.
+    let no_guard: Result<u64, String> = Err("no programs loaded".into());
+    // A boot confirms after `boot_assess_good_after_s` of beats, none failed.
+    let good_after = Duration::from_secs(cfg.boot_assess_good_after_s);
+    let mut healthy_since = Instant::now();
+    let mut confirmed = !armed;
+    while !STOP.load(Ordering::Relaxed) {
+        let tick = Instant::now();
+        let mut link_tamper = Vec::new();
+        if let Some(l) = &loaded {
+            match l.heartbeat.beat() {
+                Ok(ns) => status.heartbeat_ns = ns,
+                Err(e) => {
+                    log::error!("heartbeat: {e}");
+                    healthy_since = Instant::now();
+                }
+            }
+            if !confirmed && healthy_since.elapsed() >= good_after {
+                confirmed = true;
+                match boot_assess::confirm(&boot_path) {
+                    Ok(()) => {
+                        log::info!("boot assessment: this boot confirmed with enforcement armed")
+                    }
+                    Err(e) => log::error!(
+                        "boot assessment: confirming in {}: {e}",
+                        boot_path.display()
+                    ),
+                }
+                status.boot_assess = boot_assess::load(&boot_path);
+            }
+            link_tamper = check_link_pins(&pins, l, &mut missing_pins);
+        }
+        if let Some(p) = &pipeline {
+            status.pipeline = PipelineStatus::from_snapshot(&p.stats());
+            status.pipeline.queue_drops = queue_drops.load(Ordering::Relaxed);
+            if let Some(e) = &ecs_stats {
+                status.pipeline.ecs = Some(EcsStatus::from_stats(e));
+            }
+            status.pipeline.forward = forward_stats.as_deref().map(EcsStatus::from_stats);
+            status.pipeline.sigma = sigma_stats.as_deref().map(SigmaStatus::from_stats);
+        }
+        let prev_gap = status.drops.seq_gap;
+        if let Some(d) = &drops {
+            status.drops = d.read();
+        }
+        status.drops.seq_gap = seq_gap.load(Ordering::Relaxed);
+        if let Some(f) = &fim {
+            status.fim = Some(f.snapshot());
+            // A record the ring buffer had no room for: scan to find it.
+            if status.drops.file_change > fim_ring_drops {
+                fim_ring_drops = status.drops.file_change;
+                f.try_send(fim::FimMsg::Lost(fim::LossReason::RingDrop));
+            }
+            if FIM_HUP.swap(false, Ordering::Relaxed) {
+                f.try_send(fim::FimMsg::Request);
+            }
+        }
+        status.catalogue = cat_status.snapshot();
+        if let Some(p) = &policy_status {
+            status.policy = p.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        } else if let Some(e) = &policy_unavailable {
+            status.policy.last_error = Some(e.clone());
+        }
+        let canary_missing = match canary.as_mut() {
+            Some(c) => {
+                let d = &status.pipeline.decode_drops;
+                let sampled_ns = crate::clock::boottime_ns().unwrap_or(0);
+                let noise = canary::Noise {
+                    losses: status.drops.exec
+                        + status.drops.exit
+                        + status.drops.seq_gap
+                        + status.pipeline.queue_drops
+                        + d.truncated
+                        + d.unknown_kind
+                        + d.version
+                        + d.zero_start,
+                    paused: Instant::now() < paused_until,
+                    sampled_ns,
+                };
+                c.tick(sampled_ns, noise);
+                let r = c.rounds().lock().unwrap_or_else(PoisonError::into_inner);
+                status.canary = Some(canary::status(&r.snapshot(), clock.as_ref()));
+                r.tamper()
+            }
+            None => false,
+        };
+        status.tamper = coverage::tamper_of(
+            link_tamper,
+            &status.policy,
+            status.drops.seq_gap > prev_gap,
+            canary_missing,
+        );
+        if !status.tamper.is_empty() {
+            status.last_tamper = Some(TamperRecord {
+                kinds: status.tamper.clone(),
+                at: clock.now_utc(),
+            });
+        }
+        status.launch_guard = loader::guard_status(&loader::GuardInputs {
+            policy_mode: status.policy.launch_mode,
+            tier: decision.tier,
+            attached: status
+                .hooks_attached
+                .iter()
+                .any(|h| h == "bprm_check_security"),
+            readiness: loaded.as_ref().map_or(&no_guard, |l| &l.guard_readiness),
+            selftest: loaded.as_ref().and_then(|l| l.guard_selftest),
+        });
+        if let Some(h) = &store_handle {
+            status.store = StoreStatus {
+                open: true,
+                error: None,
+                degraded: h.store_degraded(),
+                dropped_telemetry: h.dropped_telemetry(),
+                dropped_alerts: h.dropped_alerts(),
+            };
+        }
+        if cfg.av_enabled {
+            status.scanner = Some(match &scanner {
+                Some(m) => {
+                    m.drain_outbox();
+                    ScannerStatus::from_snapshot(&m.snapshot(), &cfg)
+                }
+                None => ScannerStatus::down(&cfg),
+            });
+        }
+        let resolvers = net_resolvers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        status.net =
+            net_stats::net_state(&status.hooks_attached, cfg.net_enabled, cgroup2).map(|state| {
+                let dnsin = status
+                    .hooks_attached
+                    .iter()
+                    .any(|h| h == "cgroup_skb_ingress");
+                let rules = egress_view.as_ref().is_some_and(EgressView::rules_loaded);
+                let dns_live = egress_view.as_ref().is_some_and(EgressView::dns_live);
+                NetStatus {
+                    state: state.to_owned(),
+                    dns_learning: if dnsin && !resolvers.is_empty() {
+                        "kernel"
+                    } else {
+                        "off"
+                    }
+                    .to_owned(),
+                    egress: net_stats::egress_state(rules, dns_live).to_owned(),
+                    resolver_grade: net_stats::resolver_grade(
+                        net_user.grade_own.load(Ordering::Relaxed),
+                        net_user.grade_host.load(Ordering::Relaxed),
+                    )
+                    .map(str::to_owned),
+                    resolvers,
+                    kernel: net_counters
+                        .as_ref()
+                        .map(NetCounters::read)
+                        .unwrap_or_default(),
+                    user: NetUser {
+                        unattributed: net_user.unattributed.load(Ordering::Relaxed),
+                        name_table_evicted: net_user.name_table_evicted.load(Ordering::Relaxed),
+                        flow_rows_emitted: net_user.flow_rows_emitted.load(Ordering::Relaxed),
+                        net_decode_ns: net_user.net_decode_ns.load(Ordering::Relaxed),
+                    },
+                }
+            });
+        status.response = response_status
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        coverage.tick(coverage::snapshot_from_status(
+            &status,
+            (seeded, seed_fixups),
+            cat_status.unmatchable_list(),
+            enforce,
+        ));
+        if ring_fatal.load(Ordering::Relaxed) {
+            STOP.store(true, Ordering::Relaxed);
+        }
+        if let Err(e) = status_file.write(&status) {
+            log::warn!("writing {}: {e}", status_file.path().display());
+        }
+        while !STOP.load(Ordering::Relaxed) && tick.elapsed() < heartbeat::INTERVAL {
+            sleep(Duration::from_millis(50));
+        }
+    }
+
+    log::info!("stopping; pinned links stay attached until the next start or the watchdog");
+    // The reader holds a pipeline sender: stop it first (context RULING 10).
+    if let Some(r) = ring {
+        r.stop();
+    }
+    // The drain holds a pipeline sender too.
+    net_stop.store(true, Ordering::Relaxed);
+    if let Some(t) = net_thread
+        && t.join().is_err()
+    {
+        log::error!("flow drain thread panicked");
+    }
+    if let Some(t) = refresh_thread
+        && t.join().is_err()
+    {
+        log::error!("catalogue refresh thread panicked");
+    }
+    // So does the file-integrity worker.
+    if let Some(f) = &fim {
+        f.shutdown();
+    }
+    // The scanner and the emitter hold a pipeline sender, like the reader.
+    if let Some(m) = scanner {
+        m.shutdown();
+    }
+    drop(coverage);
+    // The detection thread holds a pipeline sender too: `detect::shutdown`
+    // stops it before the pipeline, the only place either is stopped.
+    if let Some(p) = pipeline {
+        let stats = detect::shutdown(detector, p);
+        log::info!("event pipeline stopped; final counters: {stats:?}");
+    }
+    // Last: the pipeline's store sink must have drained first.
+    drop(store);
+    // The links stay attached: a process that later gets this pid must not
+    // be protected as the daemon.
+    if let Some(l) = loaded.as_mut()
+        && let Err(e) = loader::clear_daemon_tgid(l, &pins)
+    {
+        log::warn!("clearing the daemon tgid: {e}");
+    }
+    let _ = fs::remove_file(cfg.pid_path());
+    if ring_fatal.load(Ordering::Relaxed) {
+        bail!("event pipeline disconnected from the ring-buffer reader");
+    }
+    Ok(())
+}
+
+/// Takes `NET_FLOWS` and starts the thread that drains it, and sweeps the
+/// DNS maps, once per `net_flow_window_s`.
+fn start_net_drain(
+    cfg: &Config,
+    l: &mut Loaded,
+    pins: &PinLayout,
+    pipeline: &Pipeline,
+    stop: Arc<AtomicBool>,
+) -> Result<JoinHandle<()>> {
+    let name = trueroot_common::maps::NET_FLOWS;
+    let flows = l
+        .ebpf
+        .take_map(name)
+        .with_context(|| format!("map {name} not in the object"))?;
+    let flows = aya::maps::HashMap::try_from(flows).with_context(|| format!("map {name}"))?;
+    let window = Duration::from_secs(cfg.net_flow_window_s.max(1));
+    let dns = net_flows::DnsSweep::open(&pins.maps())
+        .inspect_err(|e| log::warn!("DNS maps not swept: {e}"))
+        .ok();
+    net_flows::spawn_drain(flows, dns, pipeline.raw_sender(), window, stop)
+        .context("spawning the trueroot-net thread")
+}
+
+/// [`loader::load_and_attach_with`] at `decision.tier`. Lockdown (or
+/// another restriction) can tighten after the probe, so a failure above T0
+/// re-probes (context RULING 13): if the tier is now lower, the load is
+/// retried once at that tier; the failure's reason is kept either way.
+fn load_or_reprobe(
+    decision: &mut TierDecision,
+    cfg: &Config,
+    pins: &PinLayout,
+    t: &TestSwitches,
+) -> Result<Loaded, LoadError> {
+    let first = loader::load_and_attach_with(decision.tier, cfg, pins, t);
+    let Err(e) = &first else { return first };
+    if decision.tier == Tier::T0 {
+        return first;
+    }
+    let again = probe::select_tier(&probe::read_facts(&ProbeEnv { root: "/".into() }));
+    if again.tier == decision.tier || again.tier == Tier::Tx {
+        return first;
+    }
+    log::warn!(
+        "loading at {} failed ({e}); re-probed: {}; retrying",
+        decision.tier,
+        again.tier
+    );
+    decision.reasons.push(format!(
+        "load at {} failed: {e}; re-probed as {}",
+        decision.tier, again.tier
+    ));
+    decision.reasons.extend(again.reasons);
+    decision.tier = again.tier;
+    loader::load_and_attach_with(decision.tier, cfg, pins, t)
+}
+
+/// `status.catalogue`, written by the refresh thread.
+#[derive(Default)]
+struct CatalogueCounters {
+    entries: AtomicU64,
+    unmatchable: AtomicU64,
+    /// The unmatchable entries' messages, for coverage events.
+    unmatchable_list: Mutex<Vec<String>>,
+}
+
+impl CatalogueCounters {
+    fn set(&self, c: &ResolvedCatalogue) {
+        self.entries
+            .store(c.entries.len() as u64, Ordering::Relaxed);
+        self.unmatchable
+            .store(c.unmatchable.len() as u64, Ordering::Relaxed);
+        *self
+            .unmatchable_list
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = c.unmatchable.clone();
+    }
+
+    fn unmatchable_list(&self) -> Vec<String> {
+        self.unmatchable_list
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    fn snapshot(&self) -> CatalogueStatus {
+        CatalogueStatus {
+            entries: self.entries.load(Ordering::Relaxed),
+            unmatchable: self.unmatchable.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// One refresh from [`catalogue::DEFAULT_PATH`] (the shipped catalogue
+/// when it is absent). Failures are logged; the kernel keeps what it had.
+fn refresh_catalogue(
+    r: &mut Refresher,
+    maps: &mut dyn CatalogueMaps,
+    counters: &CatalogueCounters,
+) {
+    let path = Path::new(catalogue::DEFAULT_PATH);
+    let file = match CatalogueFile::load(path) {
+        Ok((f, found)) => {
+            if !found {
+                log::info!("{} not found; using the shipped catalogue", path.display());
+            }
+            f
+        }
+        Err(e) => {
+            log::error!("catalogue not refreshed: {e}");
+            return;
+        }
+    };
+    match r.refresh(&file, maps, Instant::now()) {
+        Ok(c) => {
+            counters.set(c);
+            log::info!("catalogue applied: {} entries", c.entries.len());
+        }
+        Err(e) => log::error!("catalogue not applied: {e}"),
+    }
+}
+
+/// What the refresh thread re-reads the resolver list with, and where
+/// `status.json` reads the list in use.
+struct ResolverRefresh {
+    publisher: ResolverPublisher,
+    cfg: Config,
+    shown: Arc<Mutex<Vec<String>>>,
+}
+
+/// Refreshes on SIGHUP and every [`catalogue::REFRESH_INTERVAL`], off the
+/// heartbeat thread, until STOP. On SIGHUP it then applies a pending policy
+/// (`trueroot policy apply`). The policy is not re-applied on the periodic
+/// tick: each apply bumps the generation, so it only happens on request.
+fn spawn_refresher(
+    mut r: Refresher,
+    mut maps: Option<BpfCatalogueMaps>,
+    counters: Arc<CatalogueCounters>,
+    mut policy: Option<PolicyRuntime<AyaBackend>>,
+    mut resolvers: Option<ResolverRefresh>,
+) -> JoinHandle<()> {
+    thread::spawn(move || {
+        let mut next = Instant::now() + catalogue::REFRESH_INTERVAL;
+        while !STOP.load(Ordering::Relaxed) {
+            let hup = HUP.swap(false, Ordering::Relaxed);
+            if hup || Instant::now() >= next {
+                if hup {
+                    log::info!("SIGHUP: refreshing the catalogue");
+                }
+                if let Some(r) = resolvers.as_mut() {
+                    let list = r.publisher.refresh(&r.cfg);
+                    let mut shown = r.shown.lock().unwrap_or_else(PoisonError::into_inner);
+                    if *shown != list {
+                        log::info!("DNS resolvers: {list:?}");
+                        *shown = list;
+                    }
+                }
+                if let Some(m) = maps.as_mut() {
+                    refresh_catalogue(&mut r, m, &counters);
+                }
+                next = Instant::now() + catalogue::REFRESH_INTERVAL;
+            }
+            if hup && let Some(p) = policy.as_mut() {
+                p.reload_pending();
+            }
+            if REAPPLY.swap(false, Ordering::Relaxed)
+                && let Some(p) = policy.as_mut()
+            {
+                p.start();
+            }
+            sleep(Duration::from_millis(100));
+        }
+    })
+}
+
+/// `--test-alloc-balloon` (VM tests only, `agent_oom_same_as_crash`): after
+/// [`BALLOON_DELAY`], fills 1 MiB after another and keeps them until the
+/// cgroup's OOM killer ends the process.
+fn spawn_balloon() {
+    thread::spawn(|| {
+        sleep(BALLOON_DELAY);
+        log::warn!("--test-alloc-balloon: allocating until OOM-killed");
+        let mut held: Vec<Vec<u8>> = Vec::new();
+        loop {
+            held.push(std::hint::black_box(vec![0xA5; 1 << 20]));
+        }
+    });
+}
+
+/// Takes the policy maps, creates the canary object and loads
+/// `active.toml` (else the shipped policy). `None` if the maps are missing:
+/// then no policy is ever applied, and the error is returned for
+/// `policy.last_error`.
+fn start_policy(
+    cfg: &Config,
+    config_path: &Path,
+    l: &mut Loaded,
+    names: &PolicyNames,
+    key: DnsHashKey,
+) -> Result<PolicyRuntime<AyaBackend>, String> {
+    if let Err(e) = policy_maps::ensure_canary(&cfg.state_dir) {
+        log::warn!("creating the canary under {}: {e}", cfg.state_dir.display());
+    }
+    let backend = AyaBackend::take(&mut l.ebpf)
+        .inspect_err(|e| log::error!("policy maps unavailable; no policy applies: {e}"))
+        .map_err(|e| format!("policy maps unavailable: {e}"))?;
+    let mut p = PolicyRuntime::new(backend, names.clone(), &cfg.state_dir, key)
+        .with_self_paths(policy_maps::self_paths(cfg, config_path));
+    p.start();
+    Ok(p)
+}
+
+/// Seeds running processes into the kernel's lineage maps (see `seed`).
+/// Failures are logged: processes started before the daemon then stay
+/// untagged until they exec.
+fn seed_running(l: &mut Loaded, resolved: &ResolvedCatalogue) -> SeedStats {
+    let task = match l.ebpf.take_map(trueroot_common::maps::TASK_LINEAGE) {
+        Some(aya::maps::Map::Unsupported(d)) => TaskStorageMap::new(d),
+        _ => {
+            log::error!("TASK_LINEAGE unavailable; running processes not seeded");
+            return SeedStats::default();
+        }
+    };
+    let by_tgid = l
+        .ebpf
+        .take_map(trueroot_common::maps::LINEAGE_BY_TGID)
+        .map(aya::maps::HashMap::try_from);
+    let Some(Ok(mut by_tgid)) = by_tgid else {
+        log::error!("LINEAGE_BY_TGID unavailable; running processes not seeded");
+        return SeedStats::default();
+    };
+    let mut maps = SeedMaps {
+        task: &task,
+        by_tgid: &mut by_tgid,
+    };
+    match seed::seed_existing(&mut maps, resolved) {
+        Ok(s) => {
+            log::info!(
+                "seeded {} running processes ({} fix-ups, {} tagged)",
+                s.seeded,
+                s.fixups,
+                s.records.len()
+            );
+            s
+        }
+        Err(e) => {
+            log::error!("seeding running processes: {e}");
+            SeedStats::default()
+        }
+    }
+}
+
+/// What [`start_pipeline`] started: the pipeline, the stats of its
+/// JSON-lines feeds (`forward` only when `forward_dir` is set), and the
+/// detection thread (only when `sigma_rules_dir` is set).
+struct Started {
+    pipeline: Pipeline,
+    ecs: Arc<EcsStats>,
+    forward: Option<Arc<EcsStats>>,
+    detector: Option<Detector>,
+}
+
+/// Starts the decode/entity thread and the ECS JSON-lines sink under
+/// `cfg.ecs_dir`, then the forward feed under `cfg.forward_dir` when it is
+/// set, then the store (when it opened), then the Sigma tap and its
+/// detection thread when `cfg.sigma_rules_dir` is set.
+// One argument per thing the entity cache and the sinks are built from.
+#[allow(clippy::too_many_arguments)]
+fn start_pipeline(
+    cfg: &Config,
+    resolved: &ResolvedCatalogue,
+    seeded: Vec<SeedRecord>,
+    seeded_procs: Vec<SeedProc>,
+    clock: Arc<dyn Clock>,
+    store: Option<StoreHandle>,
+    policy_names: PolicyNames,
+    sigma_delay: Duration,
+    fim: Option<fim::FimHandle>,
+    taps: Taps,
+    net_user: Arc<NetUserStats>,
+) -> Result<Started> {
+    let boot_id = entity::read_boot_id().context("reading boot_id")?;
+    // The sink prepares `ecs_dir` itself and never fails: an unwritable
+    // directory leaves it closed (see `pipeline.ecs`), not the pipeline down.
+    let sink = EcsSink::new(
+        &cfg.ecs_dir,
+        secure::ROOT_UID,
+        clock.clone(),
+        cfg.ecs_limits(),
+    );
+    let ecs_stats = sink.stats();
+    let mut cache = EntityCache::new(boot_id, 65_536);
+    cache.set_catalogue(resolved);
+    cache.add_seeded(seeded, seed::ns_per_tick());
+    cache.set_policy_names(policy_names);
+    cache.set_net(NameTable::new(entity::NET_NAMES_CAP), net_user);
+    let skipped = cache.add_seeded_procs(seeded_procs, seed::ns_per_tick());
+    if skipped > 0 {
+        log::warn!("{skipped} running processes not cached (entity cache seeding limit)");
+    }
+    // Again now that the ECS sink has created `ecs_dir`: a `forward_dir`
+    // that is a symlink to it is only visible once both exist.
+    cfg.check()?;
+    let mut sinks: Vec<Box<dyn EventSink + Send>> = vec![Box::new(sink)];
+    // Alerts and coverage only, for a log shipper; like the ECS sink it
+    // prepares its directory itself and starts closed if it cannot.
+    let forward_stats = cfg.forward_dir.as_ref().map(|d| {
+        let f = EcsSink::new(d, secure::ROOT_UID, clock.clone(), cfg.forward_limits())
+            .with_filters(forward::wanted, forward::rate_limited);
+        let stats = f.stats();
+        sinks.push(Box::new(f));
+        stats
+    });
+    if let Some(h) = store {
+        sinks.push(Box::new(h));
+    }
+    // Last, so the tap's `try_send` never delays the ECS feed or the store.
+    // An `EventSink` of its own, not W2's decoder-side `Taps` slot.
+    let sigma_input = cfg.sigma_rules_dir.as_ref().map(|_| {
+        let (tap, input) = detect::channel(detect::QUEUE);
+        sinks.push(Box::new(tap));
+        input
+    });
+    let pipeline =
+        Pipeline::start_with_taps(cache, sinks, clock.clone(), PIPELINE_QUEUE, fim, taps);
+    let detector = cfg
+        .sigma_rules_dir
+        .as_ref()
+        .zip(sigma_input)
+        .map(|(dir, input)| {
+            Detector::spawn(
+                input,
+                pipeline.event_sender(),
+                detect::engine::default(),
+                clock,
+                DetectOpts {
+                    rules_dir: dir.clone(),
+                    delay: sigma_delay,
+                    passwd: "/etc/passwd".into(),
+                    owner: secure::ROOT_UID,
+                    reload: &detect::RELOAD,
+                },
+            )
+        });
+    Ok(Started {
+        pipeline,
+        ecs: ecs_stats,
+        forward: forward_stats,
+        detector,
+    })
+}
+
+/// Every exec asks the scanner about its executable and its script. Until
+/// the scanner has started, and when it did not, execs pass unscanned.
+fn exec_tap(jobs: Arc<OnceLock<JobSender>>) -> ExecTap {
+    Box::new(move |raw, event| {
+        let Some(tx) = jobs.get() else {
+            return;
+        };
+        let (exe, script) = exec_jobs(raw, event);
+        tx.try_send(exe);
+        if let Some(script) = script {
+            tx.try_send(script);
+        }
+    })
+}
+
+/// Prepares the scanner's root-only directories and starts it. Workers are
+/// this binary run as `scan-worker`; one that cannot start or compile the
+/// rules is the manager's to report (`scanner.state` goes `down`).
+fn start_scanner(
+    cfg: &Config,
+    events: SyncSender<Event>,
+    clock: Arc<dyn Clock>,
+    test_crash_marker: bool,
+) -> Result<Manager> {
+    for dir in [cfg.sigs_dir(), cfg.quarantine_dir(), cfg.av_dir()] {
+        secure::ensure_dir(&dir, secure::ROOT_UID)
+            .with_context(|| format!("preparing {}", dir.display()))?;
+    }
+    let sigs = cfg.sigs_dir();
+    let store = RuleStore::open(&sigs).with_context(|| format!("opening {}", sigs.display()))?;
+    let (uid, gid) = (cfg.av_worker_uid, cfg.av_worker_gid);
+    Ok(Manager::start(cfg, store, events, clock, move || {
+        // The running binary, even after its file was replaced on disk.
+        spawn_worker(
+            Path::new("/proc/self/exe"),
+            uid,
+            gid,
+            &sigs,
+            test_crash_marker,
+        )
+    }))
+}
+
+/// Root tamper: a pin under `links/` removed, or replaced by something
+/// that is not this daemon's link, while this daemon runs. Each such pin is
+/// restored from the link fd this daemon holds (an impostor is removed
+/// first), so the hooks never detach; the gap is in crash survival only
+/// (until the next heartbeat). Returns the kinds of tamper for this tick's
+/// status, which reports them even when the re-pin succeeds. `prev` is the
+/// previous tick's finding: a re-pin that keeps failing (bpffs unmounted)
+/// logs once per change, not every second, and coverage stays degraded
+/// meanwhile.
+fn check_link_pins(
+    pins: &PinLayout,
+    l: &Loaded,
+    prev: &mut Vec<(&'static str, Tamper)>,
+) -> Vec<Tamper> {
+    let found = l.tampered_link_pins(pins);
+    if found.is_empty() {
+        prev.clear();
+        return Vec::new();
+    }
+    let hooks_of = |kind| -> Vec<&str> {
+        found
+            .iter()
+            .filter(|(_, t)| *t == kind)
+            .map(|(h, _)| *h)
+            .collect()
+    };
+    let removed = hooks_of(Tamper::LinksRemoved);
+    let replaced = hooks_of(Tamper::LinksReplaced);
+    let loud = found != *prev;
+    if loud && !removed.is_empty() {
+        log::error!(
+            "TAMPER links_removed: the pins of {removed:?} under {} were removed; pinning them again",
+            pins.links().display()
+        );
+    }
+    if loud && !replaced.is_empty() {
+        log::error!(
+            "TAMPER links_replaced: the pins of {replaced:?} under {} are not this daemon's links; \
+             removing the impostors and pinning them again",
+            pins.links().display()
+        );
+    }
+    let hooks: Vec<&str> = found.iter().map(|(h, _)| *h).collect();
+    match l.repin(pins, &hooks) {
+        Ok(created) => {
+            log::warn!("tamper: re-pinned {hooks:?}; the hooks never detached");
+            if created {
+                log::warn!("tamper: the pin directory was recreated; applying the policy again");
+                REAPPLY.store(true, Ordering::Relaxed);
+            }
+            prev.clear();
+        }
+        Err(e) => {
+            if loud {
+                log::error!(
+                    "tamper: re-pinning failed ({e}); the hooks stay attached only while this daemon runs"
+                );
+            }
+            *prev = found;
+        }
+    }
+    let mut kinds = Vec::new();
+    if !removed.is_empty() {
+        kinds.push(Tamper::LinksRemoved);
+    }
+    if !replaced.is_empty() {
+        kinds.push(Tamper::LinksReplaced);
+    }
+    kinds
+}
+
+/// Removes a previous daemon's pinned links when this daemon runs at Tx.
+///
+/// A Tx daemon must not leave old enforcing links attached: it holds the
+/// lock for its whole life, so the watchdog (which reads a held lock as
+/// "daemon alive") would never remove them, and nothing would ever beat
+/// for them again. Unpinning here, under the lock, is race-free and
+/// immediate, and the daemon keeps running so `status.json` reports Tx.
+/// (Exiting non-zero instead would leave the links until the heartbeat
+/// went stale and the next timer pass, and a systemd restart loop would
+/// keep re-taking the lock.)
+/// Binds `run_dir/response.sock` and serves it on the `response` thread.
+/// Above Tx members are listed from the `LINEAGE_BY_TGID` mirror and
+/// lineage is read through `TASK_LINEAGE`; at Tx there is neither, and the
+/// executor refuses everything. A socket that cannot be bound is logged:
+/// the commands then exit "daemon not running".
+/// The marks, signallers, clock and limits an enforced kill uses.
+fn kill_parts(cfg: &Config, pins: &PinLayout) -> std::io::Result<crate::response::exec::KillParts> {
+    use crate::response::{Signaller, marks::PinnedMarks, pidfd::PidfdSignaller};
+    use aya::maps::MapData;
+    use trueroot_common::maps;
+
+    let marks = PinnedMarks::open(pins)?;
+    let task_pin = pins.maps().join(maps::TASK_LINEAGE);
+    let drops = DropCounters::from_pin(&pins.maps().join(maps::DROPS))
+        .inspect_err(|e| log::warn!("response: opening {}: {e}", maps::DROPS))
+        .ok();
+    Ok(crate::response::exec::KillParts {
+        marks: Box::new(marks),
+        signaller: Box::new(move |s| {
+            let data = MapData::from_pin(&task_pin)
+                .map_err(|e| format!("opening {}: {e}", maps::TASK_LINEAGE))?;
+            Ok(Box::new(PidfdSignaller::new(s, TaskStorageMap::new(data))) as Box<dyn Signaller>)
+        }),
+        clock: Box::new(|| {
+            crate::clock::boottime_ns().unwrap_or_else(|e| {
+                log::warn!("response: CLOCK_BOOTTIME: {e}");
+                0
+            })
+        }),
+        sleep: Box::new(thread::sleep),
+        // Unknown counts as lossy: a mirror listing is then never `complete`.
+        mirror_lossy: Box::new(move || drops.as_ref().is_none_or(|d| d.read().tgid_map_full > 0)),
+        lease_s: cfg.kill_lease_s,
+        lease_max_s: cfg.kill_lease_max_s,
+        deadline_s: cfg.kill_deadline_s,
+        actions: Some(cfg.response_state_path()),
+    })
+}
+
+fn spawn_response(
+    cfg: &Config,
+    tier: Tier,
+    pins: &PinLayout,
+    events: Option<SyncSender<Event>>,
+    status: Arc<Mutex<ResponseStatus>>,
+) {
+    use crate::response::{enumerate, exec, sock};
+    use aya::maps::MapData;
+    use trueroot_common::maps;
+
+    let path = cfg.run_dir.join(sock::SOCKET);
+    let listener = match sock::bind(&path) {
+        Ok(l) => l,
+        Err(e) => {
+            log::error!(
+                "response: {}: {e}; response commands are unavailable",
+                path.display()
+            );
+            return;
+        }
+    };
+    let boot_id = match entity::read_boot_id() {
+        Ok(b) => b,
+        Err(e) => {
+            log::error!("response: reading boot_id: {e}; response commands are unavailable");
+            return;
+        }
+    };
+    let sensor = tier != Tier::Tx;
+    let task = sensor
+        .then(|| MapData::from_pin(pins.maps().join(maps::TASK_LINEAGE)))
+        .and_then(|r| {
+            r.inspect_err(|e| log::warn!("response: opening {}: {e}", maps::TASK_LINEAGE))
+                .ok()
+        })
+        .map(TaskStorageMap::new);
+    let enumerator = sensor.then(|| enumerate::best(cfg, pins));
+    let enabled = cfg.response_enabled;
+    // Enforcing a kill: only with response enabled and a sensor.
+    let kill = (enabled && sensor)
+        .then(|| kill_parts(cfg, pins))
+        .and_then(|r| {
+            r.inspect_err(|e| log::warn!("response: kill_lineage cannot be enforced: {e}"))
+                .ok()
+        });
+    let spawned = thread::Builder::new()
+        .name("response".into())
+        .spawn(move || {
+            let procs = Box::new(exec::HostProcs::new(task, boot_id.clone()));
+            let mut x = exec::Executor::new(
+                enabled,
+                boot_id,
+                trueroot_events::Closure::None,
+                events,
+                status,
+                enumerator,
+                procs,
+            );
+            if let Some(k) = kill {
+                x = x.with_kill(k);
+            }
+            sock::serve(listener, &mut x, Duration::from_secs(1), &STOP);
+        });
+    if let Err(e) = spawned {
+        log::error!("response: thread not started: {e}");
+    }
+}
+
+fn unpin_stale_links(pins: &PinLayout) {
+    let present: Vec<_> = pins
+        .link_dirs()
+        .into_iter()
+        .filter(|d| d.exists())
+        .collect();
+    if present.is_empty() {
+        return;
+    }
+    for dir in &present {
+        if let Err(e) = loader::remove_dir_if_exists(dir) {
+            log::error!("removing {}: {e}", dir.display());
+        }
+    }
+    log::error!(
+        "trueroot daemon at Tx: removed a previous daemon's pinned links; host UNPROTECTED (fail open)"
+    );
+}
+
+/// Logs the tier at INFO for T2, WARN for T1/T0, ERROR for Tx.
+fn log_tier(d: &TierDecision) {
+    let level = match d.tier {
+        Tier::T2 => Level::Info,
+        Tier::T1 | Tier::T0 => Level::Warn,
+        Tier::Tx => Level::Error,
+    };
+    log::log!(level, "{}", probe::status_line(d));
+}
+
+/// Takes the single-instance `flock` on `path`, waiting up to [`LOCK_WAIT`].
+fn acquire_lock(path: &Path) -> Result<fs::File> {
+    let f = secure::open_lock(path, secure::ROOT_UID)
+        .with_context(|| format!("opening {}", path.display()))?;
+    let deadline = Instant::now() + LOCK_WAIT;
+    loop {
+        match f.try_lock() {
+            Ok(()) => return Ok(f),
+            Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                sleep(Duration::from_millis(100));
+            }
+            Err(fs::TryLockError::WouldBlock) => {
+                bail!("another trueroot daemon holds {}", path.display())
+            }
+            Err(fs::TryLockError::Error(e)) => {
+                return Err(e).with_context(|| format!("locking {}", path.display()));
+            }
+        }
+    }
+}
+
+/// The canary's shared rounds and its decoder-side matcher, keyed on the
+/// inode of the daemon's own executable (item 8 D).
+fn canary_matcher(
+    deadline_ns: u64,
+) -> Result<(Arc<Mutex<canary::Rounds>>, canary::Matcher), String> {
+    let exe = std::env::current_exe().map_err(|e| format!("own executable: {e}"))?;
+    let key = trueroot_common::fsid::inode_key_for(&exe)
+        .map_err(|e| format!("own executable {}: {e}", exe.display()))?;
+    let rounds = Arc::new(Mutex::new(canary::Rounds::new(deadline_ns)));
+    Ok((rounds.clone(), canary::Matcher::new(rounds, key)))
+}

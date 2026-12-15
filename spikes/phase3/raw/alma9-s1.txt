@@ -1,0 +1,91 @@
+=== S1 inode storage
+kernel: 5.14.0-687.61.1.el9_8.x86_64
+lsm: lockdown,capability,landlock,yama,selinux,bpf
+os: PRETTY_NAME="AlmaLinux 9.8 (Olive Jaguar)"
+offsets: OFF_TASK_MM=2624 OFF_MM_EXE_FILE=1160 OFF_BPRM_FILE=64 OFF_BPRM_FILENAME=96 OFF_BPRM_INTERP=104 OFF_BPRM_ARGC=88 OFF_FILE_INODE=32 OFF_FILE_DENTRY=24 OFF_FILE_MODE=68 OFF_FILE_FLAGS=64 OFF_INODE_INO=64 OFF_INODE_SB=40 OFF_SB_DEV=16 OFF_DENTRY_NAME=40 OFF_DENTRY_INODE=48 OFF_INODE_GENERATION=624 OFF_INODE_MODE=0
+  TAINT map type: Some("InodeStorage")
+  load p3_s1_fopen: OK
+  attach p3_s1_fopen: OK
+  load p3_s1_link: OK
+  attach p3_s1_link: OK
+  (expected REJECTED: inode storage from fentry)
+  load p3_s1_fentry_storage: REJECTED: Invalid argument (os error 22)
+    | 4: (0f) r1 += r2                      ; R1_w=ptr_file(off=32) R2_w=32
+    | ; unsafe { *(base.add(off(field) as usize) as *const *mut c_void) } @ main.rs:100
+    | 5: (79) r2 = *(u64 *)(r1 +0)          ; R1_w=ptr_file(off=32) R2_w=ptr_inode()
+    | ; fun(map, inode, value, flags) @ helpers.rs:1477
+    | 6: (18) r1 = 0xffff8c3649b8f400       ; R1_w=map_ptr(map=TAINT,ks=4,vs=32)
+    | 8: (b7) r3 = 0                        ; R3_w=0
+    | 9: (b7) r4 = 0                        ; R4_w=0
+    | 10: (85) call bpf_inode_storage_get#145
+    | program of this type cannot use helper bpf_inode_storage_get#145
+    | verification time 48 usec
+    | stack depth 0
+    | processed 9 insns (limit 1000000) max_states_per_insn 0 total_states 0 peak_states 0 mark_read 0
+--- dir /var/tmp/p3s1: xfs (f_type=0x58465342)
+  [write-create] /var/tmp/p3s1/a: role=1 storage=PRESENT tags=1 writes=1 dev=0xfc00004 ino=260047452 gen=0x5dd31f88 f_flags=0o101101 O_TRUNC_in_f_flags=true f_mode=0x118002 i_mode=0o100644
+  [write-trunc] /var/tmp/p3s1/a: role=1 storage=PRESENT tags=1 writes=2 dev=0xfc00004 ino=260047452 gen=0x5dd31f88 f_flags=0o101001 O_TRUNC_in_f_flags=true f_mode=0x18002 i_mode=0o100644
+  [write-append] /var/tmp/p3s1/a: role=1 storage=PRESENT tags=1 writes=3 dev=0xfc00004 ino=260047452 gen=0x5dd31f88 f_flags=0o102001 O_TRUNC_in_f_flags=false f_mode=0x18002 i_mode=0o100644
+  [rdwr-trunc] /var/tmp/p3s1/a: role=1 storage=PRESENT tags=1 writes=4 dev=0xfc00004 ino=260047452 gen=0x5dd31f88 f_flags=0o101002 O_TRUNC_in_f_flags=true f_mode=0x18003 i_mode=0o100644
+  [read] /var/tmp/p3s1/a: role=2 storage=PRESENT tags=1 writes=4 dev=0xfc00004 ino=260047452 gen=0x5dd31f88 f_flags=0o100000 O_TRUNC_in_f_flags=false f_mode=0x8001 i_mode=0o100644
+  [user-get a] present tags=1 writes=4 writer=4081
+  [after-rename] /var/tmp/p3s1/b: role=2 storage=PRESENT tags=1 writes=4 dev=0xfc00004 ino=260047452 gen=0x5dd31f88 f_flags=0o100000 O_TRUNC_in_f_flags=false f_mode=0x8001 i_mode=0o100644
+  [link hook] hits=1 misses=0
+  [via-hardlink] /var/tmp/p3s1/l: role=2 storage=PRESENT tags=1 writes=4 dev=0xfc00004 ino=260047452 gen=0x5dd31f88 f_flags=0o100000 O_TRUNC_in_f_flags=false f_mode=0x8001 i_mode=0o100644
+  [untagged-copy] /var/tmp/p3s1/copy: role=2 storage=absent tags=0 writes=0 dev=0xfc00004 ino=260047453 gen=0xd62c4a0a f_flags=0o100000 O_TRUNC_in_f_flags=false f_mode=0x8001 i_mode=0o100644
+  [o_tmpfile] open: storage=PRESENT f_mode=0x18002 ino=260047454
+  [o_tmpfile] linkat: 0 errno 0
+  [tmpfile-linked] /var/tmp/p3s1/tmpf: role=2 storage=PRESENT tags=1 writes=1 dev=0xfc00004 ino=260047454 gen=0x3bd18511 f_flags=0o100000 O_TRUNC_in_f_flags=false f_mode=0x8001 i_mode=0o100644
+  drop_caches=3: Ok(())
+  [after-drop_caches-1] /var/tmp/p3s1/b: role=2 storage=absent tags=0 writes=0 dev=0xfc00004 ino=260047452 gen=0x5dd31f88 f_flags=0o100000 O_TRUNC_in_f_flags=false f_mode=0x8001 i_mode=0o100644
+  [user-get b] absent (key not found)
+  [gen-0] /var/tmp/p3s1/g0: role=2 storage=absent tags=0 writes=0 dev=0xfc00004 ino=260047455 gen=0x6a73de87 f_flags=0o100000 O_TRUNC_in_f_flags=false f_mode=0x8001 i_mode=0o100644
+  [gen-1] /var/tmp/p3s1/g1: role=2 storage=absent tags=0 writes=0 dev=0xfc00004 ino=260047456 gen=0x7d6acf37 f_flags=0o100000 O_TRUNC_in_f_flags=false f_mode=0x8001 i_mode=0o100644
+  [gen-2] /var/tmp/p3s1/g2: role=2 storage=absent tags=0 writes=0 dev=0xfc00004 ino=260047457 gen=0x29016587 f_flags=0o100000 O_TRUNC_in_f_flags=false f_mode=0x8001 i_mode=0o100644
+  [gen-3] /var/tmp/p3s1/g3: role=2 storage=absent tags=0 writes=0 dev=0xfc00004 ino=260047458 gen=0x9d4f3fb2 f_flags=0o100000 O_TRUNC_in_f_flags=false f_mode=0x8001 i_mode=0o100644
+  drop_caches=3: Ok(())
+  [gen-new-0] /var/tmp/p3s1/h0: role=2 storage=absent tags=0 writes=0 dev=0xfc00004 ino=260047455 gen=0x6a73de88 f_flags=0o100000 O_TRUNC_in_f_flags=false f_mode=0x8001 i_mode=0o100644
+  [reuse] ino 260047455 reused: old gen 0x6a73de87 new gen 0x6a73de88
+  [gen-new-1] /var/tmp/p3s1/h1: role=2 storage=absent tags=0 writes=0 dev=0xfc00004 ino=260047456 gen=0x7d6acf38 f_flags=0o100000 O_TRUNC_in_f_flags=false f_mode=0x8001 i_mode=0o100644
+  [reuse] ino 260047456 reused: old gen 0x7d6acf37 new gen 0x7d6acf38
+  [gen-new-2] /var/tmp/p3s1/h2: role=2 storage=absent tags=0 writes=0 dev=0xfc00004 ino=260047457 gen=0x29016588 f_flags=0o100000 O_TRUNC_in_f_flags=false f_mode=0x8001 i_mode=0o100644
+  [reuse] ino 260047457 reused: old gen 0x29016587 new gen 0x29016588
+  [gen-new-3] /var/tmp/p3s1/h3: role=2 storage=absent tags=0 writes=0 dev=0xfc00004 ino=260047458 gen=0x9d4f3fb3 f_flags=0o100000 O_TRUNC_in_f_flags=false f_mode=0x8001 i_mode=0o100644
+  [reuse] ino 260047458 reused: old gen 0x9d4f3fb2 new gen 0x9d4f3fb3
+  [stat b] dev=0xfc04 ino=260047452
+--- dir /dev/shm/p3s1: tmpfs (f_type=0x1021994)
+  [write-create] /dev/shm/p3s1/a: role=1 storage=PRESENT tags=1 writes=1 dev=0x18 ino=3 gen=0x6014a6f0 f_flags=0o101101 O_TRUNC_in_f_flags=true f_mode=0x118002 i_mode=0o100644
+  [write-trunc] /dev/shm/p3s1/a: role=1 storage=PRESENT tags=1 writes=2 dev=0x18 ino=3 gen=0x6014a6f0 f_flags=0o101001 O_TRUNC_in_f_flags=true f_mode=0x18002 i_mode=0o100644
+  [write-append] /dev/shm/p3s1/a: role=1 storage=PRESENT tags=1 writes=3 dev=0x18 ino=3 gen=0x6014a6f0 f_flags=0o102001 O_TRUNC_in_f_flags=false f_mode=0x18002 i_mode=0o100644
+  [rdwr-trunc] /dev/shm/p3s1/a: role=1 storage=PRESENT tags=1 writes=4 dev=0x18 ino=3 gen=0x6014a6f0 f_flags=0o101002 O_TRUNC_in_f_flags=true f_mode=0x18003 i_mode=0o100644
+  [read] /dev/shm/p3s1/a: role=2 storage=PRESENT tags=1 writes=4 dev=0x18 ino=3 gen=0x6014a6f0 f_flags=0o100000 O_TRUNC_in_f_flags=false f_mode=0x8001 i_mode=0o100644
+  [user-get a] present tags=1 writes=4 writer=4081
+  [after-rename] /dev/shm/p3s1/b: role=2 storage=PRESENT tags=1 writes=4 dev=0x18 ino=3 gen=0x6014a6f0 f_flags=0o100000 O_TRUNC_in_f_flags=false f_mode=0x8001 i_mode=0o100644
+  [link hook] hits=3 misses=0
+  [via-hardlink] /dev/shm/p3s1/l: role=2 storage=PRESENT tags=1 writes=4 dev=0x18 ino=3 gen=0x6014a6f0 f_flags=0o100000 O_TRUNC_in_f_flags=false f_mode=0x8001 i_mode=0o100644
+  [untagged-copy] /dev/shm/p3s1/copy: role=2 storage=absent tags=0 writes=0 dev=0x18 ino=4 gen=0xbdb0dd7c f_flags=0o100000 O_TRUNC_in_f_flags=false f_mode=0x8001 i_mode=0o100644
+  [o_tmpfile] open: storage=PRESENT f_mode=0x18002 ino=5
+  [o_tmpfile] linkat: 0 errno 0
+  [tmpfile-linked] /dev/shm/p3s1/tmpf: role=2 storage=PRESENT tags=1 writes=1 dev=0x18 ino=5 gen=0xba90fe60 f_flags=0o100000 O_TRUNC_in_f_flags=false f_mode=0x8001 i_mode=0o100644
+  drop_caches=3: Ok(())
+  [after-drop_caches-1] /dev/shm/p3s1/b: role=2 storage=PRESENT tags=1 writes=4 dev=0x18 ino=3 gen=0x6014a6f0 f_flags=0o100000 O_TRUNC_in_f_flags=false f_mode=0x8001 i_mode=0o100644
+  [user-get b] present tags=1 writes=4 writer=4081
+  drop_caches=3: Ok(())
+  [after-drop_caches-2] /dev/shm/p3s1/b: role=2 storage=PRESENT tags=1 writes=4 dev=0x18 ino=3 gen=0x6014a6f0 f_flags=0o100000 O_TRUNC_in_f_flags=false f_mode=0x8001 i_mode=0o100644
+  [user-get b] present tags=1 writes=4 writer=4081
+  drop_caches=3: Ok(())
+  [after-drop_caches-3] /dev/shm/p3s1/b: role=2 storage=PRESENT tags=1 writes=4 dev=0x18 ino=3 gen=0x6014a6f0 f_flags=0o100000 O_TRUNC_in_f_flags=false f_mode=0x8001 i_mode=0o100644
+  [user-get b] present tags=1 writes=4 writer=4081
+  [gen-0] /dev/shm/p3s1/g0: role=2 storage=absent tags=0 writes=0 dev=0x18 ino=6 gen=0xbdc117a4 f_flags=0o100000 O_TRUNC_in_f_flags=false f_mode=0x8001 i_mode=0o100644
+  [gen-1] /dev/shm/p3s1/g1: role=2 storage=absent tags=0 writes=0 dev=0x18 ino=7 gen=0x1e337f94 f_flags=0o100000 O_TRUNC_in_f_flags=false f_mode=0x8001 i_mode=0o100644
+  [gen-2] /dev/shm/p3s1/g2: role=2 storage=absent tags=0 writes=0 dev=0x18 ino=8 gen=0x67dac34c f_flags=0o100000 O_TRUNC_in_f_flags=false f_mode=0x8001 i_mode=0o100644
+  [gen-3] /dev/shm/p3s1/g3: role=2 storage=absent tags=0 writes=0 dev=0x18 ino=9 gen=0xb0a8d2f2 f_flags=0o100000 O_TRUNC_in_f_flags=false f_mode=0x8001 i_mode=0o100644
+  drop_caches=3: Ok(())
+  [gen-new-0] /dev/shm/p3s1/h0: role=2 storage=absent tags=0 writes=0 dev=0x18 ino=10 gen=0x557167cf f_flags=0o100000 O_TRUNC_in_f_flags=false f_mode=0x8001 i_mode=0o100644
+  [gen-new-1] /dev/shm/p3s1/h1: role=2 storage=absent tags=0 writes=0 dev=0x18 ino=11 gen=0x28b74946 f_flags=0o100000 O_TRUNC_in_f_flags=false f_mode=0x8001 i_mode=0o100644
+  [gen-new-2] /dev/shm/p3s1/h2: role=2 storage=absent tags=0 writes=0 dev=0x18 ino=12 gen=0x20e4e5fc f_flags=0o100000 O_TRUNC_in_f_flags=false f_mode=0x8001 i_mode=0o100644
+  [gen-new-3] /dev/shm/p3s1/h3: role=2 storage=absent tags=0 writes=0 dev=0x18 ino=13 gen=0x14356ce3 f_flags=0o100000 O_TRUNC_in_f_flags=false f_mode=0x8001 i_mode=0o100644
+  [stat b] dev=0x18 ino=3
+stats: created=10 create_fail=0 read_hit=18 read_miss=44 link_hit=4 link_miss=0
+mounts: 
+exit status: 0

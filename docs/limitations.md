@@ -1,0 +1,1187 @@
+# Known limitations
+
+What trueroot's lineage tagging does not see, and why. Each entry is a
+deliberate trade-off of the Phase 1 design, not a bug. The tag catalogue is
+`crates/trueroot/assets/catalogue.toml`.
+
+## Agent identity
+
+- **Rename evasion (spec G1).**
+  A renamed copy of an agent binary is not tagged AGENT.
+  The catalogue matches executables by (device, inode) of the
+  files its names resolve to; there is no content hashing in v1, so
+  `cp ~/.local/bin/claude /tmp/x && /tmp/x` runs untagged. Tags are a union
+  and inherited, so code that arrived through an install script stays
+  `PKG_INSTALL`/`ORPHAN_OF` whatever it renames.
+- **Hard links share the inode, so they are tagged.** A hard link to a
+  catalogued file, under any name and in any directory on the same
+  filesystem, is the same inode and is tagged like the original.
+- **Relative-path argv is unmatchable.** For interpreters (`node`, `bun`,
+  `deno`, `python`) the catalogue matches the script argument exactly as
+  typed. `node ./cli.js` or `python agent.py` never match an absolute
+  catalogue value; only the shebang (`scripts`/`exe`) path and absolute
+  arguments are seen. Values over 126 bytes (unsafe flags over 48, gate
+  subcommands over 122) are reported as unmatchable, and an argv token is
+  measured as typed, before any npm `@version` is stripped. Each limit
+  except the flag one is the kernel key's buffer minus two bytes: the NUL,
+  and one more so that a fixed-size kernel read that fills the buffer
+  always means "truncated". Flags are read into larger buffers first, so
+  their limit is set on its own.
+- **Up to 30 s before a newly installed path is tagged on non-NixOS hosts.**
+  The daemon re-resolves the catalogue at start, on SIGHUP and every 30 s.
+  On NixOS the trueroot module reloads the service (SIGHUP) on every
+  switch that changes the system path, the catalogue or the policy; elsewhere a freshly installed or upgraded agent runs untagged until the
+  next pass, unless the package manager's hook sends SIGHUP.
+- **One user can over-tag shared system binaries for every user.**
+  `~/.local/bin/claude -> /usr/bin/bash` tags bash's inode AGENT, and a tag
+  is per inode, so on a multi-user host every user's bash runs AGENT-tagged
+  (no FIM auto-accept, and credential rules for agents apply to it). AGENT
+  and PKG_INSTALL only restrict, so this over-tags rather than grants. Three
+  limits bound it:
+  - Root-controlled lookups are resolved first, and a lookup through a
+    user-writable path never replaces or merges into a row a root-controlled
+    lookup made: a user's symlink cannot strip PKG_MANAGER from dpkg or give
+    an interpreter class to a catalogued binary.
+  - A lookup through a `home/*` search path that resolves outside that home
+    is dropped unless its target is root-controlled, so one user cannot tag
+    another user's files. Root-controlled targets (`/usr/bin/bash`, store
+    paths) are still reachable, which is the over-tag above.
+  - PKG_MANAGER, which relaxes policy, is only granted to files whose lookup
+    path and target are root-controlled (`~/.nix-profile/bin/dpkg` is
+    rejected even though its target is a root-owned store path).
+- **One class per inode.** `bunx` is a symlink to `bun`, so it shares bun's
+  inode and is treated as `node`-class; `bunx <pkg>` is not matched by
+  package name.
+- **On btrfs and bcachefs, (device, inode) is not unique, and a user can
+  forge a collision.** The kernel key is the superblock's `s_dev` plus the
+  inode number. btrfs and bcachefs number inodes per subvolume, every
+  subvolume shares the superblock's `s_dev`, inode numbers are allocated
+  sequentially, and an unprivileged user can create subvolumes. So a user
+  can create files until one has the key of a catalogued binary, and
+  executing it carries that binary's tags. For AGENT and PKG_INSTALL that
+  only over-tags the user's own process tree. For PKG_MANAGER it would be a
+  grant, so **PKG_MANAGER is refused for any file on btrfs or bcachefs**
+  (the reason is logged). On a btrfs root (Fedora Workstation, openSUSE)
+  that means rpm and NixOS's `switch-to-configuration` never get
+  PKG_MANAGER, and FIM sees every package upgrade as a finding there. The
+  real fix, a subvolume id or the inode generation in `InodeKey`, changes
+  the kernel contract and is deferred to the plan owner.
+- **A freed catalogued inode stays catalogued until the next refresh.**
+  When a catalogued file is replaced (a dpkg rename-over upgrade, or
+  `nix-collect-garbage` after a switch), its old (device, inode) row stays
+  in the kernel map until the next pass, up to 30 s. A file created in that
+  window can reuse the inode number and carry the old file's tags.
+
+- **Multicall binaries cannot be PKG_MANAGER.** `nix-daemon` is a symlink
+  to the `nix` binary, which every `nix` subcommand shares, so granting its
+  inode PKG_MANAGER would grant it to `nix build` and `nix develop` too. Any
+  PKG_MANAGER candidate whose target file name differs from the name it was
+  found by is rejected, so nix-daemon is not tagged PKG_MANAGER.
+
+- **A terminal on any of 16 ancestors counts as a person present.**
+  `AGENT_UNSAFE_LAUNCH` is set when neither the agent's task nor any of its
+  16 nearest `real_parent` ancestors has a controlling terminal. A terminal
+  nobody sits at counts all the same: `ssh -t` in CI, `script`, a `tmux`
+  session left running. `setsid` or `nohup` under an interactive shell is
+  not "unattended"; a daemonised launcher, re-parented to PID 1, is. Past
+  16 ancestors the walk stops, the launch is treated as unattended and the
+  stop is counted (`ancestor_walk_truncated`), not guessed. An ancestor
+  whose terminal cannot be read counts as having one. A process that holds
+  a console as its controlling terminal counts too: on the NixOS test VM
+  the driver's shell holds `/dev/hvc0`, so everything it starts reads as
+  interactive; only what systemd starts (parent PID 1) does not.
+
+- **A tagged lineage can ask an untagged process to act for it.**
+  Tags follow fork and exec, not requests. `systemd-run --user sh -c …`
+  starts a fresh unit under the user's service manager, not a child of
+  the caller, so what it runs carries none of the caller's tags. The same
+  holds for work handed to a D-Bus service, an IDE's language server or
+  `docker.sock`. This defeats every tag, not only a particular rule.
+  Closing it is a separate lineage design item (Phase 3 design, §6.4 and
+  §14 question 10); until then it is not covered.
+
+- **An agent can plant a script that an untagged cron job, unit or shell
+  runs later.** The adversary is code in a tagged lineage at any uid
+  (`docs/spec.md:154`); this hands that code to an untagged one. An exec
+  keeps the tags it inherited and adds tags only for catalogue hits on the
+  script, the executable, an interpreter argument, the file name or a web
+  unit (`crates/trueroot-ebpf/src/exec.rs:20-30`), never for who wrote the
+  file. So when an agent writes or edits `~/bin/backup.sh`, a repository's
+  `scripts/deploy.sh`, or any file an existing crontab line, systemd unit
+  or person's shell runs, that later run is untagged, and the file-policy
+  walk returns at once for an untagged task
+  (`crates/trueroot-ebpf/src/policy.rs`, `policy_hook`), except for a
+  `file_open` of a file an `untagged_paths` rule lists (issue #83, audit
+  only; see "Untagged reads are recorded for listed decoys only" under
+  Policy). The write is seen only at a
+  listed path: a G4 persistence class records the agent's write without
+  refusing it (every `persist.*.agent` rule in
+  `crates/trueroot/assets/policy.toml` is `mode = "audit"`; see "The
+  default AGENT rules stay audit" under Policy), and a FIM set records the
+  writer's lineage when FIM is on. A script outside those paths leaves no
+  record, so nothing links the later run to the agent. Phase 3 plans the
+  remedy (`docs/superpowers/specs/2026-12-09-phase3-trust-handoff-design.md`,
+  §5): a taint on what a tagged lineage writes, checked when a consumer
+  without its tags execs or sources the file (`handoff.service.exec`,
+  `handoff.rc.source`, `handoff.hook.exec`, and `handoff.exec.untagged`
+  for a person's shell, audit only). Not built.
+
+- **Config text that a later session or tool reads is not recorded.**
+  An agent that writes instructions into `AGENTS.md` or `CLAUDE.md`, a
+  task into `.vscode/tasks.json`, or a `core.fsmonitor`, `core.hooksPath`
+  or diff driver into `.git/config` or `~/.gitconfig` leaves code that a
+  later agent session, the IDE or git runs. None of these paths is in a
+  policy class or a FIM set; per-repository surfaces are left out of the
+  default policy on purpose (`crates/trueroot/assets/policy.toml:437-439`,
+  W1 open item 7). Only the home-level agent settings in
+  `persist.agent-config` (`~/.claude/settings.json`, `~/.mcp.json`,
+  `~/.cursor/**`) record an agent's write, in audit. The reader decides
+  what to run by interpreting the text, which no hook sees. Phase 3 does
+  not close this (design §9): its taint could record who wrote such a
+  file, but denying the read would break editing and git, and a reader
+  that is itself an agent is not a handoff by the tag test. Owner decision
+  8 (§14) leaves agent config-text handoffs to detection, a later Sigma
+  pack.
+
+- **An untagged copy or rewrite launders what a tagged lineage wrote.**
+  An agent writes a file; then a person's `cp`, a checkout, stash or
+  rebase by the person's git, or an in-place rewriter run untagged (a
+  formatter, `sed -i`, an editor's save) writes the bytes again. Every
+  later record, from a policy class or a FIM set, names the untagged
+  writer; the agent's part shows only if its own earlier write was
+  recorded. A tagged lineage can arrange this on purpose by getting a
+  person to copy the file. Phase 3 keeps this loss by design: its taint
+  follows the bytes a tagged process wrote, not information, so a copy or
+  checkout by an untagged process makes a new, untainted inode (design
+  §6.1 rows 5, 7, 19 and 20; §6.4), propagation through readers is
+  rejected (§6.3), and an untagged in-place `O_TRUNC` rewrite clears the
+  taint (§14, owner decision 3). It is not planned to be closed.
+
+## Web runtimes (slices 1, 2, 4 and 5, audit only)
+
+- **A web runtime is matched by its executable, not its name.** The
+  catalogue's web entries are `exe` entries, so a payload copied to
+  `/tmp/php-fpm` is not a runtime and its exec under a worker is
+  `WEB_SPAWN`. The flip side: a runtime installed outside the search paths
+  (`/usr/local/bin`, `/usr/bin`, `/bin`, `/usr/sbin`, ...) or under a
+  versioned name the catalogue does not list is untagged.
+- **Java and node are runtimes only inside a listed systemd unit**
+  (slice 4, `units` entries, the `WEB_UNITS` map). Tagging every `java` or
+  `node` would tag a developer's desktop, so an entry names the units the
+  file is a runtime in. The shipped catalogue lists Tomcat's JVM in
+  `tomcat.service`, `tomcat9.service`, `tomcat10.service` and
+  `tomcat11.service` (from any JDK under `/usr/lib/jvm`); no node entry
+  ships, since node apps have no standard unit name, and the catalogue
+  shows the line to append. Where it falls short:
+  - The match is on the executable the kernel runs inside the unit, so
+    only the server process is a runtime. A server started through a
+    wrapper (`ExecStart=npm start`, `yarn start`, a shell script that
+    does not `exec`) is `WEB_SPAWN` of nothing: the wrapper is not a
+    runtime, so the server is untagged. Run the server itself as
+    `ExecStart` (`/usr/bin/node server.js`). Tomcat's `catalina.sh` does
+    `exec` the JVM, so it is covered.
+  - The unit is the process's cgroup v2 leaf name. A service that moves
+    its processes to a child cgroup (`Delegate=yes` with sub-cgroups, a
+    container runtime inside the unit) has a different leaf and is not
+    matched. A path under `user.slice` or more than 7 cgroups below
+    the root is refused, as for the launch guard's `parent_allow` units, so a user
+    cannot name a user unit after a listed one.
+  - Only a `WEB_RUNTIME` entry may have `units`, with `exe` or `scripts`
+    and no argv, basename, child tags or unsafe flags. The map holds
+    1,024 (file, unit) rows; past that the rest are left out with a
+    `catalogue:` warning in the daemon log. Units cost no `NAMED` rows.
+  - On a host without cgroup v2 (the unified hierarchy) no unit matches.
+- **Every web lineage carries its session** (slice 4,
+  `lineage.web_session`): the entity id of the process that first became
+  a runtime, set by the kernel and inherited by every worker and spawn.
+  For a daemonising server that is its first process, which has already
+  exited, as its `WEB_RUNTIME` `tag_origin` is. Nothing but the burst
+  detector reads it yet: the per-session response marks
+  (`SessionMark.tag_filter`) carry a tag filter that is always 0 (every
+  member) until a response wires one.
+- **`WEB_SPAWN`'s `tag_origin` names the spawn, not the runtime.** It is
+  derived at exec, not matched by a catalogue entry, so its origin is the
+  first non-runtime exec under the runtime (kind `web_spawn`, or `seed` for
+  a process seeded at start) with no catalogue id; the `WEB_RUNTIME` origin
+  names the runtime it came from. A detached payload's `lineage.orphan_of`
+  names the runtime only, not the spawn.
+- **A daemonising runtime is never `ORPHAN_OF`.** The orphan trigger
+  ignores `WEB_RUNTIME`, since apache2 and nginx double-fork at start by
+  design. A payload a worker detaches is `WEB_SPAWN` and still becomes
+  `ORPHAN_OF`.
+- **Tagged web workers add fork records.** Every fork in a tagged tree is
+  sent to userspace, so a busy prefork server adds one fork record per
+  worker it starts.
+- **Containers are out of scope for v1** (owner ruling 2026-12-04): a web
+  server in a container is tagged only when its executable resolves to a
+  catalogued (device, inode) on the host.
+- **No deny yet.** Every shipped rule on the web tags is audit: they
+  record and never refuse, whatever `enforce_enabled` says. Owner ruling
+  D1 (2026-12-09): audit now, revisit after the PHP-site soak. Slice 5
+  proves the deny halves of K-W2 and K-W3 with test policies in the VM
+  suite only (`web_exec_deny`, `web_docroot`, which switch the shipped
+  rules to `enforce`); the enforce half of K-W7 is not built.
+  Self-protection still ignores the web tags.
+- **Payload tools are guarded by exec only, and only if present at apply**
+  (slice 5). `exec.web-deny` holds 17 `/usr/bin` globs (`nc`, `ncat`,
+  `socat`, `telnet`, `curl`, `wget`, `ssh`, `scp`, `base64`, `xxd`,
+  `pkexec`, `gcc`, `cc`, `python*`, `perl`, `gs-netcat`, `mkfifo`) on the
+  `file_exec` hook bit:
+  an exec of one by `WEB_SPAWN`, or by the runtime itself (`WEB_RUNTIME`:
+  a tool run with no shell, `proc_open` with an argument array), is
+  recorded by `exec.web-deny.spawn`. A runtime that re-execs `python*`
+  (gunicorn, uwsgi) or runs `curl` or `base64` as part of the app is
+  recorded too. A
+  tool installed after apply, or outside `/usr/bin` (`/usr/local/bin`,
+  `/opt`), is not in the class until the next apply. On NixOS the class
+  is empty (no `/usr/bin`). Not covered: a multicall binary (busybox,
+  coreutils-single) runs `base64` or `mkfifo` as itself; a payload
+  that carries its own copy of the tool. `ld.so /tmp/payload` (the
+  loader maps the payload with no exec open of it) is the next entry's.
+- **The ELF loader run as a program is recorded by inode at the listed
+  ABI paths only** (issue #86). `exec.web-loader` holds
+  `/lib64/ld-linux*.so.*`, `/lib/ld-linux*.so.*` and
+  `/lib/ld-musl-*.so.1` on the `exec_target` hook bit: the program an
+  exec round runs, read from `bprm->file` at `bprm_check_security`.
+  The kernel opens a program's ELF interpreter (`PT_INTERP`) after that
+  check, so the loader serving an ordinary dynamically linked exec is not
+  matched; a `file_exec` class holding the loader matched every one
+  (slice 5b on debian12: nine records for one `ld.so` run, and in
+  enforce the runtime could not start `sh`). `exec.web-loader.spawn`
+  records `WEB_SPAWN` or `WEB_RUNTIME` running the loader (`ld.so
+  <program>`), in audit like `exec.web-deny.spawn`. Recorded too: `ldd`
+  run by a web app (glibc's `ldd` runs the loader) and any other direct
+  loader run in the web lineage. Not covered: a copy of the loader at
+  another path (a different inode; a copy in `/tmp`, `/var/tmp` or
+  `/dev/shm` is `web.staged`'s, for `WEB_SPAWN` only); a loader outside
+  the listed paths (NixOS keeps it in the store, so the class is empty
+  there); a payload mapped with `dlopen` or `mmap` by a process already
+  running. The hook is its own BPF-LSM program on `bprm_check_security`
+  (`trueroot_xtgt`, with an fentry twin), so a kernel that rejects it
+  clamps `exec.web-loader` alone.
+- **`web.staged` matches execs from `/tmp`, `/var/tmp` and `/dev/shm`**
+  (slice 5): `web.staged.spawn` records `WEB_SPAWN` execing a file there.
+  No content filter (ELF or `#!`) is built, so a legitimate helper a web
+  app drops and runs from `/tmp` is recorded too.
+- **The runtime's own direct exec is not `WEB_SPAWN`.** A runtime that
+  runs a program without a shell (`proc_open` with an argument array)
+  execs it while it holds only `WEB_RUNTIME`. `exec.web-deny.spawn`
+  matches `WEB_RUNTIME` too (slice 5b), so a listed tool is recorded;
+  `web.staged.spawn` does not, so the runtime execing a file in `/tmp`
+  directly is missed. What the program then runs is `WEB_SPAWN`.
+- **Docroot scripts are matched by name suffix, case-sensitively** (slice
+  5). `web.docroot` (`@web/**`) and `web.uploads` (`uploads/`,
+  `wp-content/uploads/`, `sites/default/files/`, `pub/media/` under each
+  root) record `WEB_SPAWN` writing anything there (`.spawn`), and the
+  runtime itself writing a name ending in `.php`, `.php3`..`.php8`,
+  `.phtml`, `.phar`, `.pht`, `.phps`, `.jsp`, `.jspx`, `.war`,
+  `.htaccess` or `.user.ini` (`.runtime`). `.PHP`, `.pHp` and a
+  `.php9` are not matched; nor is a name whose suffix the server is
+  configured to run as PHP (an `AddHandler` for `.html`). The `.runtime`
+  rule takes every hook of its class (write, namespace, exec), not
+  only the create. What the runtime runs holds `WEB_RUNTIME` too, so a
+  script a web shell's `cp` writes matches both rules; with both audit
+  the record names `.runtime` (the first by id), and a record's rule id
+  alone does not tell the runtime from its child: read `lineage.tags`. The directory walk reaches a file whose parent is at
+  most 3 levels below a tree's root (`DIR_WALK_DEPTH`), so a script
+  deeper in the root (`a/b/c/d/x.php`) is not matched; the upload trees
+  are roots of their own for that reason, so `uploads/2026/12/x.php` is.
+  They are fixed, not a `[web]` setting (no `[web] uploads` key), and
+  like every tree they are guarded only if they exist at apply. The
+  suffix check is a few `NAMED` lookups per tagged write in the root.
+- **Deploys must run outside the web server's process tree** (owner
+  ruling Q3, 2026-12-04). The `.web` rules except no opener but
+  `unix_chkpwd`: a `git pull`, `composer install` or cache clear the web
+  server runs (a deploy webhook, a WordPress auto-update) is recorded
+  like an attacker when it touches a guarded class. Run deploys from a
+  systemd unit, cron or CI.
+- **App config is guarded under `[web] roots` only.** `web.appcfg` covers
+  `.env`, `wp-config.php` (and one level up), Laravel, Magento, Drupal and
+  Joomla config, `db.inc`, `credentials.php` and Spring
+  `WEB-INF/classes/application*.properties` under each root. The default
+  root is `/var/www/html` (kept by owner ruling, 2026-12-09); a host
+  serving from elsewhere
+  (`/srv/www`, `/var/www/vhosts/*/httpdocs`) must set its roots or has no
+  app-config records. A file at another depth or name (a framework's
+  other `config/*.yml`, a backup `wp-config.php.bak`) is not covered.
+- **Some app config is guarded only if it exists at apply.** Slice 4
+  (owner ruling, 2026-12-09) adds globs to `web.appcfg`: `.env.*` (Symfony
+  `.env.local`, Node `.env.production` and the like, and also
+  `.env.example`), Rails `config/database*.yml` and `config/master*.key`
+  in the root's parent (the Rails app root), and Spring
+  `WEB-INF/classes/application*.yml`. A glob guards only the files that
+  match it when the policy is applied, so it costs no `NAMED` row and no
+  name slot. A file created later (a deploy that adds `.env.local`, a
+  `rails credentials:edit` that makes `master.key`) is not guarded until
+  the next apply (`policy apply`, or a daemon restart). The plain names
+  above are guarded before they exist, but a class can guard at most 8
+  such names, and the `NAMED` table bounds the homes (G-26).
+- **App config still not covered:** WebLogic's
+  `security/SerializedSystemIni.dat`, which lives in the WebLogic domain
+  directory, not under a document root (a glob there would need a
+  configured domain root, which `[web]` does not have), and Django's
+  `<project>/settings.py` (a glob would match any top-level directory of
+  the root). Java runtimes are tagged from slice 4 (by unit), so the
+  WebLogic gap matters too. A second class (`web.appcfg2`) was ruled out
+  (owner, 2026-12-09).
+- **Only what the runtime runs is matched on app config.** The runtime
+  itself reads its config on every request, so a web shell that reads
+  `.env` with PHP's `file_get_contents` (no exec) is not recorded; one that
+  runs `cat` is. Foreign credentials (`cred.ssh`, `cred.system`,
+  `cred.dev-tokens`, `cred.history`, `cred.aws-sso`, `cred.cloud`) are
+  matched for the runtime too; `cred.tokens` is not (next item).
+- **`cred.tokens` is matched for what the runtime runs, not the runtime.**
+  `www-data`, `apache`, `nginx`, `http`, `wwwrun` and `lighttpd` homes
+  count as homes, so `~/` classes reach `/var/www/.ssh`,
+  `/var/www/.bash_history` and so on. An app that keeps its database
+  password in its service home's `.pgpass` or `.my.cnf` reads it from the
+  runtime, so `cred.tokens.web` matches `WEB_SPAWN` only (owner ruling,
+  2026-12-09): the runtime's read is not recorded, `cat ~/.pgpass` from a
+  web shell is. The cost: a web shell that reads any `cred.tokens` file
+  (`.npmrc`, `.pypirc`, `.pgpass`, `.my.cnf`, another user's included)
+  from inside the runtime, with no exec, is not recorded.
+- **A service home's `~/.ssh` made after apply is not covered.** `cred.ssh`
+  is a directory class: `/var/www/.ssh` that does not exist at apply has
+  no entry, so a web shell that makes it and plants `authorized_keys` is
+  seen only from the next apply (and `authorized_keys` is excluded from
+  `cred.ssh` anyway). Its exec of `ssh-keygen` or the login is what to
+  look for.
+- **PHP configuration: tagged edits only.** `persist.php` records an
+  agent, an install or a web lineage writing `/etc/php/**`,
+  `/opt/plesk/php/**` or `/usr/lib/php/`. A root shell from SSH is
+  untagged; the FIM set `php` is the witness for its edit. RHEL's
+  `/etc/php.ini`, `/etc/php.d` and `/etc/php-fpm.d` are in the FIM set but
+  not in `persist.php`.
+- **Not yet guarded for the web tags:** `cred.agent-tokens`, `cred.gpg`,
+  `cred.browser`, `persist.login`, `persist.user-units`,
+  `persist.agent-config` and `persist.logs` have no `.web` rule (owner
+  ruling, 2026-12-09: only `cred.aws-sso` and `cred.cloud` were added
+  beyond design §7 item 2).
+
+## Web burst detector (slice 3, audit only)
+
+A `web_burst` alert (rule `trueroot.web.burst`) means one web session ran
+≥ 20 distinct normalised command lines in 60 s, or ≥ 5 marker batches
+(`trueroot.web.marker_batch` matches) in 15 minutes. It carries the
+session, the count, the first and last command line and up to 32 sampled
+lines (`lineage.burst`). It never denies.
+
+- **It runs only with detection on.** The detector sits on the Sigma
+  thread, so it needs `sigma_rules_dir`; the marker half also needs the
+  `web` pack's marker rule loaded. A full detection queue skips execs for
+  the burst count as it does for the rules (`dropped_input`).
+- **The session is the kernel's `web_session`** (slice 4): the process
+  that first became a runtime, carried in every record of its tree, so a
+  dropped fork or exec record (`drops.fork`, `drops.exec`) or an entity
+  cache eviction no longer loses it. The entity id carries the start time,
+  so pid reuse cannot merge two sessions, and the session is inherited at
+  fork, so a reparented spawn keeps it. A record without one falls back to
+  the `WEB_RUNTIME` `tag_origin` (slice 3's key, the same process when
+  both are known), then to one host-wide bucket
+  (`web_burst_unattributed`) whose alerts have no `session`. This kernel
+  sets the session wherever it sets `WEB_RUNTIME`, so the fallbacks are
+  for a gap, not a known path. A runtime that started before the daemon
+  is seeded from `/proc`: its session's start time is at clock-tick
+  precision.
+- **A daemonising server's session outlives its root.** A session ends
+  when its root exits. apache2 and nginx exit their first process at
+  start, so their session is not ended by an exit; it is dropped only when
+  1,024 sessions are tracked and it is the least recently active
+  (`web_burst_sessions_evicted`).
+- **Normalisation folds look-alike commands.** Digit runs become `0` and
+  every word with a `/` becomes `<path>` (the first word its basename)
+  before hashing. `convert img1.jpg` … `convert img99.jpg` count once, and
+  so do `cat /etc/passwd` and `cat /etc/shadow`. Words with neither, and
+  shell builtins, are kept as typed.
+- **It is a rate rule.** An operator who runs fewer than 20 distinct lines
+  a minute and fewer than 5 marker batches in 15 minutes stays under it.
+  After an alert a session is quiet for one window per trigger, then
+  alerts again if the rate holds.
+- **Command lines leave the host as typed.** The alert holds the full last
+  command line and up to 32 samples, each cut at 128 bytes. A secret on a
+  spawned command line is in the alert, as it already is in the exec
+  event.
+- **Memory is bounded.** At most 1,024 sessions, each with 64 (hash,
+  time, line ≤ 128 bytes) entries and 5 marker times: about 10 MiB in the
+  worst case, a few KiB per active session in practice.
+
+## Policy
+
+- **Policy-object inode keys can collide on btrfs and bcachefs.** The same
+  (device, inode) weakness as the catalogue entry above applies to the
+  inode keys of policy objects: files in different subvolumes can share a
+  key, so a protected object can also cover an unrelated file. The real fix
+  changes the kernel contract and is deferred by the owner to after Phase 0.
+- **Rename-replace drops a file entry's protection until the next apply.**
+  Closed for a class written as a directory (`dir/`, `dir/**`): the kernel
+  looks the name's parent directories up on every hook, so whatever file is
+  at a name under the directory is covered, whenever it got there.
+  Unchanged for a class entry that names a file: its inode is resolved only
+  when a policy is applied, so after a rename over that path (an editor's
+  save-by-rename, by an untagged process) the key is on the replaced inode
+  and the new file has no protection until the next apply. A tagged
+  process cannot do the replacing where the class lists `inode_rename` (the
+  `namespace` alias): the rename hook also looks up the file being
+  replaced.
+- **An `ObjectInTwoClasses` warning on a credential path is a possible
+  tamper signal.** A process that can write the user's files can run
+  `ln ~/.ssh/id_ed25519 ~/.aws/x`; at the next apply (every
+  `nixos-rebuild switch` reloads it) the key's inode is in two classes and
+  is excluded from both. Coverage `status` does not degrade for it today;
+  a follow-up is planned. Treat the warning as a finding.
+- **An `except_openers` name that resolves to no executable excepts
+  nothing.** Names resolve when a policy is applied, so a program
+  installed later is not excepted until the next apply. Each apply logs
+  one WARN line for all of them (`except_openers: <n> names resolve to no
+  executable, so they except nothing: "gh", "uv", ... (rules ...)`), not a
+  line per rule and entry; `policy check` prints the same line. On a host
+  without the tools the shipped policy names (`gh`, `docker`, `uv`, ...)
+  the line is expected.
+- **A credential class without `inode_rename` and `inode_link` lets the
+  credential be moved or linked out.** A directory class covers a file by
+  where its name is. If a credential class lists only `file_open`, a tagged
+  process can `mv` or `ln` the key to a directory no class covers and read
+  it through the new name. Listing `inode_rename` and `inode_link` on the
+  class closes this: moving or linking a file out of the directory is then
+  refused in enforce mode and recorded in audit mode (owner ruling,
+  2026-12-02). The default policy's credential classes list both
+  (W1 Task 16). The gap stays for a config whose credential classes leave
+  them out.
+- **A record of a name below a tree class's top directory has the basename
+  only.** The kernel sends the name; the daemon prefixes the directory only
+  when the directory's path is known from the apply, which for `dir/**` is
+  the top directory alone. A file created in `/etc/php/8.2/fpm/conf.d/`
+  under `persist.php` is recorded with `file.path` `zz.ini` and no
+  `file.directory` (seen in `web_app_credentials`, 2026-12-09). The rule,
+  class, hook, process and lineage are complete; the FIM set `php` gives
+  the full path.
+- **The default policy fits `NAMED` on hosts with at most 19 homes (G-26).**
+  A file entry that does not exist gets one `NAMED` entry per home whose
+  parent directory exists. With the shipped default that is 21 per empty
+  home (seven shell rc files, `.mcp.json`, `.npmrc`, `.pypirc`, `.pgpass`,
+  `.my.cnf`, six history files, `.netrc`, `.git-credentials`, `.boto`),
+  and 24 for a home that has an empty `~/.aws` (adding `~/.aws/config`,
+  `~/.aws/credentials` and `~/.aws/terraform-identity`), plus the absent
+  system files and the 15 suffix rows of `web.docroot` and `web.uploads`
+  (one set, shared), against 512 slots (`NAMED_MAX`, owner ruling
+  2026-12-09; `shipped_policy_fits_the_maps_with_many_homes`, on the
+  NixOS build host: at most 23 empty homes, or 20 with an empty
+  `~/.aws`). A web server account's home is a home (web-runtime slice 2),
+  and each `[web] roots` entry adds up to 9 `web.appcfg` names: with
+  `/var/www` and a root with every app layout's directory and no config,
+  21 empty homes fit besides it, or 19 with an empty `~/.aws`. Homes with
+  those files present use fewer. Each `NAMED` map's locked memory went
+  from 16 KiB to 28 KiB on debian12 and from 31 KiB to 61 KiB on alma9.
+  On a host over the limit the apply fails with a map-full error and the
+  previous policy stays loaded; nothing is dropped silently.
+- **The default AGENT rules stay audit.** K3 (`docs/spikes/k3.md`, outcome
+  (b)) found 65 legitimate agent opens of these classes in one day, so
+  `<class>.agent` rules ship in audit for the records and are not
+  enforce-ready; only `<class>.install` rules are.
+- **`~/.aws/credentials` is readable by agents.** It is in `cred.aws-sso`
+  with the AWS SSO config and cache (spec §2 G3), so `tofu`, boto3 and the
+  aws CLI keep working under an agent: an `AGENT` lineage's read is neither
+  refused nor recorded; only installs and orphans are denied
+  (`cred.aws-sso.install`), and the web tags are recorded
+  (`cred.aws-sso.web`). An agent that reads the static keys and sends
+  them out is not stopped by this class. `~/.aws/terraform-identity` stays
+  in `cred.tokens`, denied to agents, installs, orphans and `WEB_SPAWN`
+  (not to `WEB_RUNTIME`: `cred.tokens.web`, under Web runtimes). `~/.aws/credentials` is
+  a single-file entry, like `~/.aws/config`: a helper that replaces it by
+  rename, or a home with no `~/.aws` when the policy is applied, leaves it
+  unprotected until the next apply (see the rename-replace limitation
+  above).
+- **Below T2 a rename exchange is recorded once.** At T1 and T0 the
+  `security_inode_rename` fentry twin records the policy matches. It runs
+  once per `renameat2(RENAME_EXCHANGE)` call, while the LSM hook runs a
+  second time with the two names swapped. Both names are looked up on
+  that one call, but the record shows the exchange only as old name to new
+  name.
+- **One `RawPolicyMatch` per open, from the deciding entry only.** An audit
+  rule shadowed by another rule's decision on the same open (for example an
+  enforce deny) reports no match. A rename or link is decided on both of
+  its names, and only the name with the strictest decision is reported.
+
+## Launch guard
+
+- **The guard decides at `bprm_check_security` only on x86_64 with 4-level
+  paging, a readable `page_offset_base` and a passing load-time
+  self-test.** Elsewhere (5-level paging, memory encryption, a failed
+  self-test) it is audit-only from the exec-time argv window, and
+  coverage names the reason (`guard_argv_unavailable`).
+- **The self-test's page walk is not shown to represent huge-page hosts
+  (G-17).** It is not checkable in a VM; a host whose argv pages are
+  mapped differently from the self-test's could be misread.
+- **The cpuinfo signal for memory encryption is unverified on AMD (G-16).**
+  No `sme` or `sev` appeared on the build host or any Lima leg, and no AMD
+  machine was available: a host that lists `sme` while the kernel does not
+  encrypt memory would disarm the guard to audit-only, reported but not
+  needed.
+- **5-level paging is seen on real CI hardware, so the Lima legs mask it.**
+  `la57` was absent on the build host and on local Lima legs, but a GitHub
+  runner's CPU passed it through to the fedora guest (CI run 46824142669):
+  the guard fell back to audit with reason "5-level paging", as designed.
+  The Lima templates now set `vmOpts.qemu.cpuType.x86_64: "host,-la57"`,
+  so every leg tests enforce. The guard scenarios still check the
+  fallback (audit, "5-level paging", nothing refused) on any guest whose
+  `/proc/cpuinfo` lists `la57`. A 5-level walk itself is not implemented.
+  The dogfood box boots with `no5lvl` instead; Debian 12's kernel 6.1 logs
+  it as an unknown parameter, which is harmless: the decompressor honours
+  it, `la57` is cleared from `/proc/cpuinfo`, and the guard runs at T2.
+- **`parent_allow` by unit matches the exec'ing task's cgroup v2 path.**
+  An entry `{ unit = "ci.service" }` allows a launch when the task's cgroup,
+  or one of up to 6 above it, is named `ci.service` (K2 6(b), owner ruling
+  2026-12-02). A path with a `user.slice` component never matches, because
+  any user can start a user unit of any name; nor does a path deeper than 7
+  names, or a host without the unified (v2) hierarchy. A process that can
+  create cgroups under an allowlisted system unit (a delegated subtree) is
+  inside that unit and is allowed. A runner that starts jobs in containers
+  of their own unit (GitLab's docker executor: `docker-<id>.scope`) is not
+  covered by its own unit name.
+- **`parent_allow` holds at most 1024 units and 1024 executables.** Each
+  is a kernel hash map of that capacity per policy set (it was 64). A
+  policy naming more distinct units is refused by `policy check` and
+  `policy apply`; exe entries that resolve to more executables are refused
+  when the policy is compiled. Nothing is dropped silently.
+- **An agent recognised by its arguments, not its executable, is outside
+  the guard.** The guard keys on the executable's inode in the catalogue.
+- **A launch whose arguments are too long to scan is denied in enforce on
+  doubt** (`guard_scan_incomplete`). A legitimate launch with no unsafe flag
+  but a very long command line can be refused.
+- **The exec-time fallback sees the argv window only**, not the caller's
+  image before the exec (Task 10).
+- **A terminal nobody sits at counts as a person present**: see "A terminal
+  on any of 16 ancestors" under Agent identity.
+
+- **Untagged reads are recorded for listed decoys only** (issue #83,
+  option B2). A rule with `untagged_paths` records a `file_open` of each
+  listed file by a process with no lineage tag, in audit; it never denies,
+  and `check` refuses it in enforce mode. What it does not cover:
+  - every other file: an untagged open of anything not listed still ends
+    the walk at once, so no general "untagged reader" rule exists;
+  - rename, link, unlink and attribute changes of a decoy (owner decision
+    3: `file_open` only);
+  - a decoy replaced by a new inode (an editor's save-by-rename, `cp`
+    over it, remove and re-plant): the entry stays on the old inode and
+    the decoy is silent until the next apply or daemon start.
+    `status.json`'s `policy.untagged_entries` counts what was loaded; a
+    decoy missing at apply is a warning and is not counted;
+  - trueroot's own executable, excepted from every untagged rule (owner
+    decision 4): an AV or FIM read of a decoy by the daemon is not
+    recorded, and neither is anything else running that executable;
+  - a read another LSM already refused at T2 (`trueroot_fopen` returns
+    before the walk);
+  - **Tx** (no BPF program on `file_open` at all): nothing new is
+    recorded. Owner decision 8 rules out a fanotify path for now; the
+    dogfood box's atime and exec-argument witnesses
+    (`deploy/dogfood/README.md` §7) are the only cover there.
+
+  No kernel deduplication: a reader that loops over a decoy gives a record
+  per open (owner decision 7).
+
+## Policy reach
+
+- **A bind mount over a guarded directory is not covered.** Classes key on
+  inodes; a mount puts other inodes at the guarded names, and a tagged
+  root process that can mount can write there.
+- **Writes through a descriptor opened before tagging are not decided.**
+  The hooks decide opens and name changes; a descriptor opened before the
+  process was tagged (or passed to it) writes without a new decision.
+- **No hook is listed as failed on any leg at this build**
+  (`docs/spikes/w1-hooks.md`): no leg-specific hook gaps to state.
+
+## Self-protection
+
+- **The twelve self-protection hooks report nothing below T2.** They are LSM
+  programs with no fentry twin; at T1 and T0 `self_protection.state` is
+  `off` with the reason, and only the `trueroot.self` file class reports
+  (through the inode twins). "Open for the owner" item 4.
+
+- **A tagged lineage cannot load kernel code, with gaps.** The `bpf` hook
+  refuses `BPF_PROG_LOAD` of the program types that run as kernel code
+  (kprobe, tracepoint, perf_event, raw_tracepoint and its writable form,
+  tracing, struct_ops, ext, lsm) and of those that from 6.13 can call
+  `bpf_task_from_pid` + `bpf_send_signal_task` (sched_cls, xdp, cgroup_skb,
+  syscall): run on demand by `BPF_PROG_TEST_RUN`, that kfunc kills the
+  daemon and `task_kill` never sees it. `kernel_read_file` and
+  `kernel_load_data` refuse modules (compressed ones too: id 7 from 6.19)
+  and kexec images, from a file or from memory (`selfprot_tagged_denied`,
+  cases `prog_load_*`, `finit_module`, `finit_module_compressed`,
+  `init_module`). `kernel_module_request` refuses every module autoload
+  (`request_module`), which the kernel asks for in the requester's context
+  and then loads from a `modprobe` outside the lineage, where
+  `kernel_read_file` cannot see the tag (`selfprot_module_request`). What
+  still passes:
+  - Socket filter, the other cgroup types, sk_lookup and netfilter
+    programs load, so rootful podman and crun keep their cgroup-device
+    programs (case `prog_load_cgroup_device`).
+  - Firmware, IMA policy and certificate reads pass (ids 1, 5, 6).
+  - Lockdown requests (`locked_down`) are not decided. tracefs probe
+    events and the pins' bpffs are, below.
+  - Untagged root is not decided at all (the threat model trusts it).
+  False denies: a tagged `bpftrace` or `perf` with BPF, and tagged tc or
+  XDP tooling (`tc ... bpf`, `ip link ... xdp`), are refused, which is
+  wrong for an agent that legitimately traces or shapes traffic. Tagged
+  code can no longer trigger the autoload of a filesystem, protocol family
+  or netdev type that is not loaded yet: a tagged `ip link add x type
+  dummy` with `dummy` not loaded exits 2 with `Error: Unknown device
+  type.` (case `tagged_refused`). A first `mount -t <fs>` of a modular
+  filesystem and a first `socket()` of a modular protocol family go
+  through the same request and should fail the same way (not run). Once
+  the module is loaded (at boot, by an untagged process), the same calls
+  work. Every request is refused whatever the module: the name alone does
+  not say whether the module could drop events. Tagged container tooling
+  whose first run needs `overlay`, `veth`, `bridge` or `nf_tables` and
+  finds them unloaded is likely refused too (inferred, not run), and each
+  refused request is a record, so a tagged program that retries an
+  autoload in a loop floods the log. The
+  module and kexec ids were seen to decide on debian12 (6.1); the new
+  program types and id 7 on fedora (7.2); the other legs are not yet run.
+  Module autoload was seen to decide (enforce and audit) on fedora (7.2),
+  debian12 (6.1), alma9 (5.14) and ubuntu2404 (6.8); NixOS is not run.
+  These two refusals, tracing program loads and module autoload, get no
+  exception, by the owner's decision (2026-12-09): they are the surfaces a
+  tagged root would use to blind the sensor. An agent that needs
+  `bpftrace` or a module that is not loaded yet goes through a human, in
+  an untagged shell. On the dogfood box (debian12 6.1, audit, one
+  scripted AGENT-tagged run after the relief below), these were the only
+  refusals that would break a tool: a one-shot `bpftrace` tracepoint
+  probe left two records (program loads of type kprobe and tracepoint),
+  and `ip link add probe0 type dummy` left one (module autoload).
+
+- **Before #93, a tagged lineage could load a module through autoload.** From an
+  AGENT-tagged shell, `ip link add probe0 type dummy` loaded `dummy.ko`
+  with no refusal and no record, right after an untagged
+  `modprobe -r dummy` (exit 0) had unloaded it; a tagged `modprobe dummy`
+  in the same run was refused at `kernel_read_file`. The kernel's
+  `request_module` starts `modprobe` as a usermode helper, outside the
+  tagged lineage, so the module read is by an untagged task. The same path
+  serves every autoload the kernel asks for (a filesystem at `mount`, a
+  protocol family at `socket`, a netdev type at `ip link add`); only the
+  netdev case was run. Verified on fedora 7.2, enforce, one probe run.
+  Closed by the `kernel_module_request` guard (#93), which refuses every
+  autoload a tagged lineage asks for; see above.
+
+- **Tagged BPF and perf tooling loses more than its own loads.** Seen from
+  an AGENT-tagged shell, each beside an untagged control that worked:
+  - `bpftool prog list`, `map list` and `link list` exited 255 at the
+    first trueroot id (`Error: can't get prog by id (173): Operation not
+    permitted`). trueroot's own maps, programs and links now answer a
+    tagged get with `ENOENT` instead of `EPERM`, by id or by pin, so a
+    walk over every id skips them as if they were gone: a tagged process
+    is told they are absent, not that it was refused (the record is
+    unchanged). The `pids` column is still gone (bpftool's pid iterator
+    is a tracing program, which the `bpf` hook refuses to load). The
+    walk is checked in `selfprot_tagged_denied` with a helper that skips
+    `ENOENT` and stops at any other error, as bpftool's list does. bpftool
+    itself was rerun only in audit mode (dogfood box, debian12 6.1, one
+    scripted AGENT-tagged run): `prog list`, `map list` and `link list`
+    left 2, 1 and 2 records. In audit mode the gets succeed, so that run
+    shows the record count, not the `ENOENT` skip.
+  - A read-write `BPF_OBJ_GET` is refused for every pin, not only
+    trueroot's: before the path is resolved the `bpf` hook cannot tell a
+    link pin (whose fd could detach trueroot's hooks) from any other. A
+    read-only or write-only get is allowed, since the kernel opens a link
+    or program pin only read-write and `bpf_map` still decides a map pin
+    by id. So a tagged process can read its own map pins, but cannot
+    reopen its own pin of a program it was allowed to load: `bpftool prog load dev.o /sys/fs/bpf/probe_dev type
+    cgroup/dev` (cgroup_device is allowed) exits 255 with `bpf obj get
+    (/sys/fs/bpf/probe_dev): Operation not permitted`. Verified on fedora
+    7.2, enforce, one probe run.
+  - `perf trace` exits 0 but loses its BPF-augmented argument decoding:
+    the `augmented_raw_syscalls_bpf` skeleton is refused (`-EPERM`), so
+    paths print as pointers (`filename: 0x8df54224`) where the untagged
+    run prints the string. Verified on fedora 7.2, enforce, one probe
+    run.
+  - `perf record -e sched:sched_switch -a sleep 0.1` succeeds but left 170
+    denied `self_protection` records: 29 `bpf_prog` on trueroot's program
+    ids and 141 `ptrace_access_check` on "daemon pid N, ptrace mode 9"
+    (`PTRACE_MODE_READ | FSCREDS`, without the `NOAUDIT` bit that quiets
+    `ps`). That perf's system-wide enumeration of processes and BPF
+    programs makes them is inferred, not traced. Verified on fedora 7.2,
+    enforce, one probe run, before the collapse below. Repeats are now
+    collapsed in the kernel: within 10 s of a record, the same refusal by
+    the same process (keyed on tgid, hook, target, detail and the
+    `probe_shaped` mark; the by-id gets `bpf_prog`, `bpf_map` and the link
+    case of `bpf` on tgid and hook only, naming the first id) is counted,
+    not recorded, and the first record after the 10 s carries the count in
+    `lineage.self_protection.suppressed`. Every repeat is still refused.
+    So the 141 ptrace checks should leave one record and the 29 program
+    gets one. On the dogfood box (debian12 6.1, audit, one scripted
+    AGENT-tagged run) the same `perf record -a` left 3 records: one
+    `bpf_prog`, one `ptrace_access_check` and one `proc_file_open` on the
+    daemon's `maps`. None carried `suppressed`, because perf exited inside
+    the window (the first limit below). Enforce mode was not rerun. The
+    collapse is
+    checked in `selfprot_tagged_denied` with a helper (50 opens of
+    `/proc/<daemon>/mem` from one process, then one more after 11 s: two
+    records, the second with `suppressed` 49; and a walk over every id of
+    each kind: one record). Limits: a repeat whose record would come after
+    the window but never does (the process exits first) leaves its count
+    unreported; a process that forks per attempt gets a record per fork,
+    as before; a reused pid within 10 s inherits the old process's window
+    (the key is the tgid, not its start time); `SELF_SEEN` is an LRU of
+    4096 keys, so under more distinct keys an evicted one records again;
+    and two CPUs racing on one key can drop a count or emit a duplicate.
+  - Every libbpf-based tool adds 1 to 5 denied `bpf` records from libbpf's
+    feature probes, whether or not the tool's own work is refused.
+    Verified on fedora 7.2, enforce, one probe run. Such a load (at most 8
+    instructions, an empty `prog_name`) is now marked `probe_shaped` in
+    `lineage.self_protection`, so a feed or rule can rank it down; it is
+    still refused and recorded, since a tiny unnamed kprobe program can
+    still signal or kill the daemon. Which probes libbpf makes was not
+    traced: the marker is checked only with helper loads (2 instructions
+    and no name: marked; a name, or 16 instructions: not).
+
+- **The daemon's `/proc` files: a named set, decided at `file_open`, not
+  yet run on any leg.** Before this guard, `selfprot_tagged_denied`
+  (`w1t11c`) saw fedora (7.2) read `/proc/<daemon>/environ` from a tagged
+  shell although `ptrace_access_check` (mode 9, `PTRACE_MODE_READ |
+  FSCREDS`) returned `-EPERM` and recorded `denied`; alma9 (5.14), debian12
+  (6.1) and ubuntu2404 (6.8) refused it with `EACCES`. The cause, read in
+  upstream commit 0c555a3c1bc9 ("mm,procfs: allow read-only remote mm
+  access under CAP_PERFMON", said to be in 6.15; the release was not
+  checked): `mm_access()` grants read mode to a `perfmon_capable()` caller
+  after `ptrace_may_access()` refuses, and nothing in between is an LSM
+  hook about the target. `proc_file_open` (on `file_open`, which runs
+  before the file's own `open` calls `mm_access()`) now refuses, with
+  `EPERM`, a tagged open of `environ`, `maps`, `smaps`, `smaps_rollup`,
+  `numa_maps`, `pagemap` or `auxv` of any thread of the daemon
+  (`/proc/<tgid>/`, `/proc/<tid>/`, `task/<tid>/`), and a tagged open of
+  any of its `/proc` files for writing (`oom_score_adj` would make it the
+  OOM killer's first choice). What still passes:
+  - Every other read: `stat`, `status`, `cmdline`, `comm` and the rest, so
+    a tagged `ps` or `top` still lists the daemon and makes no records.
+    `mem` (attach mode, not granted by that commit) stays with
+    `ptrace_access_check` and its `EACCES`, as do `fd/`, `ns/` and the
+    other ptrace-checked links, which open some other file.
+  - `process_madvise(2)` on the daemon, which the same commit opens to
+    `CAP_PERFMON` and which is no file open. It changes paging advice; it
+    reads nothing.
+  - Anything after a clean stop: the daemon's tgid in `CONFIG` is zeroed,
+    as for the other process hooks.
+  The guard needs the procfs inode's layout (`proc_inode.pid`,
+  `proc_inode.vfs_inode`, `pid.tasks`, `task_struct.pid_links`,
+  `super_block.s_magic`) from BTF; a kernel without one loses only this
+  group. Those resolved on the build host (7.3.7).
+
+- **The bpffs holding the pins: its own mounts only, not yet run on any
+  leg.** `sb_umount`, `move_mount` and `sb_mount` refuse, with `EPERM`, a
+  tagged unmount of a mount of that bpffs (lazy too), a `move_mount(2)` of
+  it or onto a directory on it, and a `mount(2)` whose target is on it (a
+  new mount over `/sys/fs/bpf` or the pin root, a remount, a propagation
+  change). The bpffs is named by its superblock's device, which the daemon
+  writes into `SELF_IDS` at start (kind `BPFFS`), so another bpffs mounted
+  elsewhere is not decided. Gaps:
+  - A lazy unmount of, or a mount over, a directory above it (`umount -l
+    /sys`, a tmpfs on `/sys/fs`) detaches or hides the pins without naming
+    their filesystem.
+  - A `mount(2)` with `MS_MOVE` *of* the bpffs (util-linux before 2.39,
+    `mount --move /sys/fs/bpf /x`): `sb_mount` sees only the destination
+    and a source string. `move_mount(2)`, which newer util-linux uses, is
+    decided.
+  - A tagged root that unshares its mount namespace is refused an unmount
+    of its own copy too, which changes nothing on the host: a false deny.
+  The links survive any of these (the daemon holds their fds); what is lost
+  is the pins, so a restarted daemon starts with empty maps.
+
+- **tracefs probe events: the definition files only.** `kprobe_events`,
+  `uprobe_events` and `dynamic_events` under `/sys/kernel/tracing` are in
+  the `trueroot.self` class, so a tagged write open is refused with
+  `EACCES` (a `policy_match`). The class keys them by inode when the
+  policy compiles; with tracefs not mounted then, only the name under the
+  empty `/sys/kernel/tracing` is keyed, until the next compile. Not
+  decided: reads of them, enabling an existing event under
+  `events/kprobes/`, and `perf_event_open(2)` of a kprobe or uprobe PMU
+  event, which needs no tracefs file (a `perf_event_open` LSM hook exists
+  from 5.8; not used here). A tagged `perf probe` is refused too, a false
+  deny for an agent that legitimately traces.
+
+## Ring-buffer loss detection (EDR item 4)
+
+Every record the kernel reserves in `EVENTS` carries a per-CPU sequence in
+`EventHeader.seq` (`RAW_VERSION` 4): `(cpu << 22) | counter`, from that
+CPU's `SEQ` slot, taken only after the reserve succeeded. The ring reader
+counts a sequence that never arrives in `drops.seq_gap` and raises
+`tamper: ring_gap` on the tick it rises (`ring_gap_detected`). It is
+counted when 16384 later records of the same CPU have arrived, or when a
+check (every 2 s, after a drain that emptied the ring) reaches the `SEQ`
+reading taken at the check before; what was stamped since that reading is
+the in-flight allowance.
+
+- **A reserve refused outright is not seen as tampering.** A hook that
+  makes `bpf_ringbuf_reserve` return NULL looks like an overflow: an
+  ordinary `drops.*` count, no sequence consumed, no `ring_gap`. The
+  planned check (`ReserveRefused`: `DROPS` rising while the ring is far
+  from full) is **not built**: aya 0.16's `RingBuf` exposes only `next()`
+  and the fd (`aya-0.16.0/src/maps/ring_buf.rs`: `ConsumerMetadata` and
+  `ProducerData`, which hold the positions, are private), and reading the
+  positions would need a second raw `mmap` of the map. Sampling occupancy
+  from userspace once a tick would also not show the occupancy at the
+  moment of refusal. A sounder design asks the kernel at the failed
+  reserve (`bpf_ringbuf_query(&EVENTS, BPF_RB_AVAIL_DATA)`) and counts a
+  refusal with the ring under half full; it is not built either.
+- **The rootkit can rewrite the evidence.** Code that can hook
+  `bpf_ringbuf_submit` can also rewrite `seq` in the record, the `SEQ`
+  map, or the reader's `SEQ` read. The check raises the cost of a quiet
+  discard; it does not prove the absence of one. A program that never
+  runs (detached, or its hook bypassed) stamps nothing and is not seen
+  here either.
+- **The increment is not atomic.** LLVM at the object's BPF CPU version
+  refuses a fetch-add whose result is used, so `stamp_seq` loads and
+  stores. A program interrupting another on the same CPU between the two
+  (a softirq's cgroup program) can make two records share a sequence;
+  that can hide one discard and never makes a false gap.
+- **DNS answers are not covered.** `dns.rs` writes them with
+  `bpf_ringbuf_output`, which reserves and commits inside the kernel; they
+  carry `seq` 0 and the reader skips them.
+- **Detection latency is up to about two checks (4 s)** for a discard
+  that no later record of the same CPU exposes, and longer while the
+  reader never sees the ring empty (a check runs only after a drain).
+- **False gaps are possible only past the window.** A record held
+  reserved while 16384 later records of its CPU arrive (a program
+  preempted that long between reserve and stamp) is counted missing; when
+  it then arrives it is ignored. A record still reserved at the check
+  after the one whose `SEQ` reading it precedes (over 2 s) is counted the
+  same way.
+- **Limits of the encoding.** More than 1024 possible CPUs turns the
+  check off (logged); a CPU that stamps over 2^21 records between two
+  checks makes the counter ambiguous. Records of `RAW_VERSION` 3 (an
+  object from before the bump, still attached across an upgrade) decode
+  and are not checked.
+
+## Exec canary (EDR item 8 D)
+
+Every `canary_interval_s` (30 s) the daemon execs `/proc/self/exe canary
+<96-bit nonce>`. The decoder matches the child's exec record (the daemon's
+own inode, the round's pid, the nonce) and its exit record, and drops both
+before the entity cache and the sinks. A round with neither back after
+`canary_deadline_ms` (5 s), while no exec, exit, ring-gap, queue or
+decode loss moved and the consumer was not paused, is `missing` and raises
+`tamper: canary_missing` until a round comes back. An exec without its
+exit is `exit_missing`; two in a row are `missing`. The round state is in
+`status.json` `canary`.
+
+- **Gated per process, it sees nothing.** A rootkit that hides chosen
+  pids (Singularity's model) or passes trueroot's children, or any argv
+  with `canary` in it, lets the canary through and blinds everything
+  else. The nonce stops a forged canary, not a passed one.
+- **A loss in the window makes a miss inconclusive.** A round is judged
+  `late`, not `missing`, when any of those counters moved, so an attacker
+  that also floods the ring hides one miss per round. The loss itself is
+  still reported (`drops.*`, and `ring_gap` for records reserved and never
+  delivered).
+- **Only exec and exit are exercised**: not fork, file, net or FIM
+  records.
+- **The VM leg blinds in userspace.** A detached exec link cannot be
+  staged: `BPF_LINK_DETACH` on the pinned `sched_process_exec` link
+  returns EOPNOTSUPP (fedora 7.2.11, 2026-12-09; `tp_btf` links have no
+  detach). `canary_missing_when_exec_blinded` swallows exec and exit
+  records in the decoder instead (`--test-blind-exec`), so it proves the
+  verdict and the tamper, not a kernel-side blind.
+- **Off at Tx** (no exec program) and when the ring reader did not start.
+
+## Package installs
+
+- **Proc-macros are never tagged PKG_INSTALL.** They are shared objects
+  loaded inside `rustc`, not executed as build scripts, so the
+  `build-script-build` name match never sees them.
+- **npm lifecycle scripts run by `npm test` or `npm run` are not tagged.**
+  Only install-class subcommands (`install`, `i`, `ci`, `add`; `install`
+  for pip and gem; `sync`, `add`, `pip` for uv) tag their children
+  PKG_INSTALL, so a developer's own program keeps its credentials. The
+  subcommand must be the first non-flag word within the first three
+  arguments, so bare `yarn` (which installs) and `python -m pip install` are
+  not tagged.
+- **Several subcommands that run dependency lifecycle scripts are not
+  gated.** These run install or build scripts but do not tag their children
+  PKG_INSTALL: npm `rebuild`/`rb`, `update`/`up`/`upgrade`,
+  `install-test`/`it`, `install-ci-test`/`cit` and `clean-install`; pnpm
+  `update` and `rebuild`; `yarn upgrade`; pip `download` and `wheel` (both
+  build sdists, running `setup.py`); and `gem update`. Widening the list is
+  an open decision.
+- **The gate stops at an option's value.** "First non-flag word" cannot
+  tell an option's value from a subcommand, so `pnpm --filter web add zod`,
+  `pnpm -C dir install`, `npm --prefix d ci` and `uv --directory d sync`
+  compare `web`, `dir`, `d` and `d`, and are not tagged. The reverse
+  over-tags: `npm --prefix install test` compares `install` and is tagged.
+
+## Network
+
+- **A name allowlist cannot separate two names behind one address.** The
+  kernel allows a connect when the destination address was learned under
+  an allowed name. A CDN or shared host that also serves a name outside
+  the set is reached through the same address and is allowed. The reverse
+  shows in the event: a would-deny whose address was learned only under
+  names outside the set carries the reason `never_learned,shared_address`.
+- **DoH, DoT and DNS over TCP are never learned.** Learning reads UDP
+  replies from port 53 of a configured resolver and nothing else. A
+  process that resolves another way connects to an address the map does
+  not hold: the connect reads `never_learned` (`literal_ip` when no name
+  was ever learned for the address). A reply cut short by the parser's
+  step budget or by the packet's end teaches the records before the cut;
+  `dns_budget` and `dns_truncated` count those.
+- **Under systemd-resolved the grade is host-wide.** With nss-resolve or
+  the stub listener the query that teaches the map is sent by
+  `systemd-resolved`, not by the process that connects, so any process on
+  the host can cause a name to be learned for every lineage.
+  `net.resolver_grade` reads `host-wide` or `mixed` on such a host. Both
+  grades allow; the grade is recorded, not acted on.
+- **An on-link host can spoof the resolver's address.** The source check
+  is the reply's source address against the resolver list, and the
+  destination socket having sent to a resolver on port 53. A machine on
+  the same link that forges the resolver's address to such a socket
+  teaches the map. DNS itself has the same weakness; a local validating
+  resolver on loopback removes it.
+- **A process missing from the tgid mirror is untagged to the network
+  programs.** They read lineage from the mirror, not from task storage. A
+  failed mirror insert (counted as `tgid_map_full`) leaves the process
+  with no rule and only flow rows. `ORPHAN_OF` is set at an orphan's next
+  fork or exec, so a reparented process that only connects is evaluated
+  with its earlier tags; it is still tagged.
+- **The flow drain loses increments that land between its read and its
+  delete.** The daemon reads each `NET_FLOWS` row and then deletes it
+  (aya has no lookup-and-delete for hash maps). A connect counted in
+  between is in neither this window's row nor the next. It is not counted
+  as a loss. Tagged connects are sent one by one and are not affected.
+- **A connected UDP socket counts once.** `connect()` on a UDP socket is
+  counted and evaluated; the `send()` calls that follow run no hook.
+  Measured in `net_udp_sendmsg_counted`: ten sends on a connected socket
+  count 1, ten `sendto()` calls count 10. A rule is therefore applied to a
+  connected UDP socket at connect time only. A `send` on a connected
+  socket that carries a control message (`IP_PKTINFO`, for one) does run
+  the sendmsg hook, with no address (all zero, port 0); it gets no row and
+  no verdict and counts in `net.kernel.udp_send_unspec` instead (#47;
+  `net_udp_connected_cmsg_no_unspec_row`).
+- **A UDP connect that sends nothing is still a flow row, except to the
+  unspecified address; it is marked, not told apart.** glibc `getaddrinfo`
+  sorts several results by `connect()`ing a UDP socket to each and sending
+  nothing (RFC 6724). To `0.0.0.0` or `::` (sshd re-resolving its listen
+  addresses on every login) the connect gets no row and counts in
+  `net.kernel.udp_connect_unspec` instead (#36;
+  `net_udp_connect_unspec_no_flow`). To a real address it is a `udp` row
+  to the service's TCP port (#42). A `udp` row whose calls were all
+  connects says `network.direction: "unknown"` and
+  `lineage.net.connect_only: true` instead of `egress`; a row with at least
+  one unconnected send, and every TCP row, stays `egress`
+  (`net_udp_connect_only_marked`). The mark cannot separate a probe from a
+  connected socket that did send (a resolver, an NTP client): no hook sees
+  connected sends, so both are marked alike. Telling them apart needs a
+  per-packet egress hook; the K-NET-3 bench measured one at 48 to 58 ns
+  per UDP skb, so it was not built. A connect and an unconnected send to
+  one destination in one window share a row, which is then `egress`.
+  `count` and the connect tally are plain adds: two threads of one process
+  on two CPUs can lose an increment of either and so flip the mark. A
+  tagged process's connect is evaluated and sent as an event either way.
+- **A second ingress program on the root cgroup was tested once, in one
+  arrangement.** `net_ingress_coexists_with_second_program` attaches a
+  second `cgroup_skb` ingress program that drops the reply; on all five
+  legs the DNS program still ran (`DNS_SEEN` rose). The assertion is "rose
+  by at least 1", and any other port-53 reply on the VM also raises it, so
+  the result is five agreeing legs, not a proof of order. A program
+  attached with different flags, or by W5's isolation lease, is untested.
+- **Egress rules are as live as the policy that carries them.** The
+  policy apply writes `EGRESS_RULES_*` and `EGRESS_SETS_*` with the rest
+  of the policy, in the rule's own mode, and flips them with the same
+  selector. A policy with no `[[egress]]` table clears them, and
+  `net.egress` then reads `off`. A policy applied while the DNS name hash
+  key is unset (the key map could not be read or written at start)
+  carries its file rules and no egress rules, and `policy.last_error`
+  says `egress rules not applied: the DNS name hash key is not set`
+  (`load_without_a_hash_key_applies_file_rules_and_reports_egress_off`).
+- **Destination-set names are matched exactly.** `pypi.org` matches
+  `pypi.org` and nothing under it; there is no wildcard or suffix form, and
+  `check` refuses `*`, an empty label and a trailing dot.
+- **A replay through `evaluate_egress` is coarser than the live event.**
+  The kernel says only that no allowed name was learned for the address;
+  `literal_ip` and the `shared_address` marker come from the daemon's name
+  table. The userspace evaluator has no such table, so where the live
+  event read `literal_ip` or `never_learned,shared_address` a replay reads
+  `never_learned` (`egress_policy_file_drives_kernel` checks the two
+  agree on everything else).
+- **An enforce-mode egress rule denies only while DNS learning is live.**
+  With the ingress program refused, or no resolver configured, a would-deny
+  reads `dns_unavailable` and the call proceeds, including a CIDR match on
+  the wrong port, which reads `dns_unavailable` and not `port`.
+- **The shipped rule lets a package install reach any loopback port.**
+  `pkg-install-egress` allows `127.0.0.0/8` and `::1` on every port, so a
+  local proxy or relay on loopback is outside what the egress audit sees.
+  The rule is audit-only: a package install's connect anywhere else is
+  reported as an `egress_match` and goes ahead
+  (`egress_shipped_rule_audits_pkg_install`).
+
+## ECS feed
+
+- **The ECS JSON-lines feed is lossy by design.** Process start and exit
+  events pass a byte-rate limit (`ecs_rate_bytes_per_s`, default 4 MiB/s,
+  `ecs_burst_bytes` 16 MiB). Over the limit they are dropped and counted
+  (`pipeline.ecs.dropped_rate`, coverage `degraded`). The feed is also
+  bounded in size: when the total passes `ecs_max_bytes` (512 MiB), or the
+  filesystem is full, the oldest whole chunk is deleted, so history can be
+  shorter than `ecs_retention_days` (3). Alerts and coverage events bypass
+  the rate limit, and the SQLite store is not rate limited, so it holds
+  what the feed dropped.
+- **Files rotate by size; ship them promptly.** A chunk
+  (`events-YYYY-MM-DD.N.jsonl`) is closed at `ecs_chunk_bytes` (64 MiB) and
+  the next one started, and a forwarder that falls behind loses whole
+  chunks to the cap or the age sweep without notice. The rate and cap
+  defaults are measured in a VM, not on a real desktop.
+- **A closed or full feed reads unhealthy.** While the ECS directory cannot
+  be opened, or the last write failed for lack of space, `trueroot status`
+  exits 1 and the lines not written count in `dropped_closed` or
+  `dropped_full`. Drop counters alone never change the exit code. While
+  the feed is closed the store, the hooks and the heartbeat keep running,
+  and `status` keeps exiting 1 until a write succeeds again.
+
+## Detection and forward feed
+
+Four configuration keys, all off by default:
+
+| Key | Default | Meaning |
+|---|---|---|
+| `sigma_rules_dir` | unset (no detection) | Directory of Sigma rules. Files at the top are the rule set `local`; each subdirectory is a rule set named after it, with an optional `ruleset.toml` (`license = "..."`). |
+| `forward_dir` | unset (no feed) | Directory of the alerts-and-coverage feed for a log shipper (`events-*.jsonl`). |
+| `forward_max_bytes` | 64 MiB | Cap on the forward feed's chunks. A chunk is an eighth of it; retention follows `ecs_retention_days`. |
+| `forward_rate_bytes_per_s` | 64 KiB/s | Rate of alert lines; the burst is 16 × the rate, at least 64 KiB. |
+
+`trueroot sigma check <dir> [--json]` loads a directory the way the daemon
+does, with the caller in place of root as the required owner, and reports
+each file's class and how many rules the kernel hook could express.
+
+A Wazuh agent can ship the forward feed with this `ossec.conf` block
+(**unverified against a Wazuh 5.0 agent**, O10):
+
+```xml
+<localfile>
+  <log_format>json</log_format>
+  <location>/var/log/trueroot/forward/events-*.jsonl</location>
+</localfile>
+```
+
+- **Detection observes; it never denies.** A `sigma_match` is an audit
+  alert. The kernel verdicts do not wait for it.
+- **`Image` is the execve path.** A script started through its shebang shows
+  the script as `Image`, not the interpreter. A rule written for
+  `Image|endswith: /python3` only sees direct interpreter calls.
+- **Command lines are cut at 512 bytes** (the kernel argv buffer), so a
+  value past that point never matches. `cmdline_maybe_truncated` counts the
+  evaluations that may have been cut.
+- **Users from a directory stay numeric.** The static musl binary has no
+  NSS, so `User` is a name only for accounts in `/etc/passwd`.
+- **Matching is case-sensitive** (Wazuh 5.0 semantics; open item 1).
+  SigmaHQ rules assume case-insensitive matching; `trueroot sigma check`
+  counts the rules with an upper-case letter in a value (`has_upper`).
+- **Parent fields can be absent.** `ParentImage` and `ParentCommandLine`
+  are missing for a parent that started before the daemon, or that the
+  detection thread's table evicted (`parent_miss`).
+- **A slow rule set loses detections, not events.** Detection runs on one
+  thread behind a 1024-event queue. When the queue is full an exec is not
+  evaluated: it is counted in `pipeline.sigma.dropped_input` (and in
+  coverage `detection.unevaluated`, which reads `degraded`), while the
+  store, the ECS feed and the verdicts keep every event. The hidden,
+  test-only `--test-sigma-delay-ms` slows every evaluation to force this.
+- **The forward feed is lossy over its rate.** Alert lines past
+  `forward_rate_bytes_per_s` are dropped and counted
+  (`pipeline.forward.dropped_rate`, coverage `userspace_drops.alerts`,
+  `degraded`); the store still holds them. Coverage lines are never rate
+  limited and never counted as drops. Exec and exit events never go to the
+  forward feed.
+- **A skipped scan is not an alert.** `av_skip` (a file due a scan got no
+  verdict) is `event.kind = "event"`, so it stays in the store and the ECS
+  feed but not the forward feed. There a skip shows as the coverage event:
+  `skipped_by_size`, or `degraded` for an unexpected skip (not `size`, `fs`
+  or `vanished`).
+- **`sigma_rules_dir` must be a real directory of regular files.** A
+  symlink at either level is refused, so a `/nix/store` link farm
+  (`linkFarm`, `symlinkJoin`) does not load: copy the rules into one store
+  path and name that path. A top-level subdirectory named `local` is
+  refused, since `local` names the files at the top. The directory, its
+  ancestors and every file must be root-owned and not writable by group or
+  other; a refused reload keeps the previous rule set and sets
+  `load_error`.
+- **`forward_dir` must not be `ecs_dir`.** The daemon refuses to start
+  when they name the same directory, by path or through a symlink.
+
+## File integrity
+
+File integrity (W3) is off unless `fim_enabled = true`.
+
+- **Without the kernel hooks, capture is `scan_only`.** When the FIM hooks
+  do not attach, no hook reports a change to a watched file. A change is
+  found by the scan at daemon start, by
+  `trueroot fim scan`, or by the timer (`fim_rescan_interval_s`, a day by
+  default). A file changed and changed back between two scans is not seen,
+  and a finding names no process. `coverage.fim.capture` says so; it does
+  not by itself make coverage `degraded`.
+- **The first run accepts what is there.** With no baseline, every watched
+  file is adopted as it is and reported in one summary event. This is the
+  one moment file integrity takes the host's word. The same holds for paths
+  a new watch file names for the first time, and for a file that appears in
+  a watched directory while the daemon is stopped in the same stop in which
+  `active.toml` was edited by hand: the changed watch set is adopted as a
+  whole. `trueroot fim apply` does not have this gap.
+- **dpkg hashes are a weak hint.** `/var/lib/dpkg/info/*.md5sums` is an
+  unsigned MD5 list that root can rewrite, and conffiles have no checksum
+  there. A match is reported as `truth.strength = weak` and counted in
+  `weak_accepts`. rpm digests are stronger but the database is still a
+  root-writable file; changes to either database are themselves watched.
+- **Kernel capture, as measured (K-F1 corpus).** On debian12, alma9 and
+  ubuntu2404 each of 20 ways to change a file (write, truncate, mmap,
+  rename over, link, symlink, unlink, chmod, chown, setxattr, removexattr,
+  fallocate, splice, sendfile, copy_file_range, io_uring, `O_TMPFILE` and
+  `linkat`, a write through a passed fd) is reported by a hook, attributed
+  to the process that opened the file, with the hash of the content
+  written. No operation is reconcile-only on those legs. On alma9 the
+  scenario lifts `kernel.io_uring_disabled` to 0 for the io_uring write
+  alone and puts the old value back. A stock AlmaLinux 9.8 install (kernel
+  5.14.0-687) boots with `kernel.io_uring_disabled = 2`, the kernel's own
+  default (no sysctl file sets it), so there `io_uring_setup` gives
+  `EPERM` to every process, root included, until an admin lowers it.
+- **Only `security.*` extended attributes are tracked.** A file's
+  `security.*` attributes (capabilities, SELinux label, IMA and EVM) are
+  part of its state, so adding, changing or removing one is a change.
+  `user.*` and `trusted.*` attributes are not: a change to one alone is not
+  reported, by a hook or by a scan. A relabel (`restorecon`) of watched
+  files is reported, one change per file.
+- **Root can rewrite the whole baseline.** The baseline is a hash chain in
+  `state_dir/fim`. A broken or shortened chain is detected. An untagged
+  root process that rewrites every segment and the head consistently is
+  not: there is no key root cannot read.
+- **`/nix/store` content is not hashed.** On NixOS the truth source checks
+  that a watched path resolves into the running generation; the store's own
+  content is left to `nix store verify`.
+- **No pacman or apk truth source.** On other distros every watched path is
+  judged against the local baseline only.
+- **Findings are accepted one by one.** `trueroot fim accept` takes event
+  ids or one package transaction; there is no accept-all.
+- **Requests wait for the next heartbeat.** `fim accept`, `apply` and
+  `scan` signal the daemon, which picks the request up within about a
+  second and answers in `status.json`.
+- **Hidden, test-only switches.** `trueroot fim truth-check <path>` prints
+  what the truth sources say about one file as it is now. The VM tests use
+  it; it is not a supported interface.
+- **Not measured.** The memory the dpkg source needs on a host with many
+  packages, and the scan's I/O cost on a real desktop. The rpm header
+  layout is checked against the databases of the VM legs only.
+
+## Benchmarks
+
+The numbers and how they are taken are in [`benchmarks.md`](benchmarks.md).
+
+- **Every benchmark runs in an x86_64 VM, and in CI on a shared runner.**
+  The noise floor printed next to each overhead is often larger than the
+  overhead. A row that says `within noise` is not a measurement of zero
+  cost. There is no aarch64 run and no bare-metal run.
+- **`nixos_switch` is not a full rebuild.** It times
+  `switch-to-configuration test` between two prebuilt specialisations, so
+  it leaves out evaluation and build. The `nixos-rebuild switch` number P7
+  names is taken by hand.
+- **The P7 workloads run on one kernel.** `kernel_build`, `cargo_build`,
+  `npm_ci`, `pgbench` and `firefox_cold` run on the fedora leg only. The
+  other Lima legs run the two calibration storms, so a cost that shows only
+  on another kernel in a P7 workload is not seen.
+- **The SQLite size is a lower bound.** `cargo xtask size` sums the sizes of
+  SQLite's ELF symbols. Data without a symbol and padding are not counted.
+- **Store growth and writer CPU in the benchmark summary are not the
+  K-STORE-1 verdict.** They are taken in a VM under benchmark load. The
+  verdict needs 14 complete days of `soak sample` on a real host.

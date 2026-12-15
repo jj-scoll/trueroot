@@ -1,0 +1,176 @@
+//! The kernel's identity for a file, `InodeKey { s_dev, ino }`, computed in
+//! userspace. Shared by the catalogue and the policy compiler so the two can
+//! never disagree about the key of one file.
+//!
+//! The device is not `stat`'s `st_dev`, for two reasons:
+//! - **Encoding.** Userspace `dev_t` uses the `new_encode_dev`/glibc
+//!   `makedev` layout (`minor & 0xff | major << 8 | (minor & !0xff) << 12`);
+//!   the kernel's `s_dev` is `MKDEV(major, minor) = major << 20 | minor`.
+//! - **Value.** `st_dev` comes from the filesystem's `getattr`, and some
+//!   filesystems report a device other than the superblock's: btrfs gives
+//!   each subvolume its own anonymous device, and overlayfs can report the
+//!   underlying layer's. BPF reads `i_sb->s_dev` directly.
+//!
+//! `/proc/self/mountinfo` field 3 prints `MAJOR(sb->s_dev):MINOR(sb->s_dev)`
+//! for each mount, and `statx(STATX_MNT_ID)` names the mount holding the
+//! file, so the pair gives exactly the kernel's value. Needs Linux 5.8.
+
+use std::collections::BTreeMap;
+use std::ffi::CString;
+use std::fs;
+use std::io;
+use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
+
+use crate::InodeKey;
+
+/// `statfs.f_type` of btrfs.
+pub const BTRFS_SUPER_MAGIC: i64 = 0x9123_683E;
+/// `statfs.f_type` of bcachefs.
+pub const BCACHEFS_SUPER_MAGIC: i64 = 0xca45_1a4e;
+
+/// The kernel's internal `dev_t` encoding (`MKDEV`): `major << 20 | minor`.
+pub fn encode_kernel_dev(major: u32, minor: u32) -> u64 {
+    (u64::from(major) << 20) | u64::from(minor)
+}
+
+fn parse_line(line: &str) -> Option<(u64, (u32, u32))> {
+    let mut f = line.split_ascii_whitespace();
+    let id = f.next()?.parse::<u64>().ok()?;
+    let (maj, min) = f.nth(1)?.split_once(':')?;
+    Some((id, (maj.parse().ok()?, min.parse().ok()?)))
+}
+
+/// The `major:minor` (field 3) of the `/proc/self/mountinfo` line whose
+/// mount id (field 1) is `mnt_id`.
+pub fn parse_mountinfo_dev(mountinfo: &str, mnt_id: u64) -> Option<(u32, u32)> {
+    mountinfo
+        .lines()
+        .filter_map(parse_line)
+        .find_map(|(id, dev)| (id == mnt_id).then_some(dev))
+}
+
+/// A parsed mount table: mount id → kernel `s_dev`. Parse it once per pass
+/// (catalogue resolve, policy compile) and key every file against it. A
+/// table read before a mount appeared cannot key files on that mount.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Mounts {
+    devs: BTreeMap<u64, u64>,
+}
+
+impl Mounts {
+    /// Reads `/proc/self/mountinfo`. An unreadable or empty table is an
+    /// error, so a caller can never mistake "no mounts" for "no files".
+    pub fn read() -> io::Result<Self> {
+        let m = Self::parse(&fs::read_to_string("/proc/self/mountinfo")?);
+        if m.devs.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "/proc/self/mountinfo holds no parseable mount",
+            ));
+        }
+        Ok(m)
+    }
+
+    /// Parses mountinfo text; malformed lines are skipped.
+    pub fn parse(mountinfo: &str) -> Self {
+        Self {
+            devs: mountinfo
+                .lines()
+                .filter_map(parse_line)
+                .map(|(id, (maj, min))| (id, encode_kernel_dev(maj, min)))
+                .collect(),
+        }
+    }
+
+    /// The kernel `s_dev` of the mount `stx` reports (`STATX_MNT_ID`).
+    pub fn kernel_dev(&self, stx: &libc::statx) -> io::Result<u64> {
+        if stx.stx_mask & libc::STATX_MNT_ID == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "statx returned no STATX_MNT_ID (kernel older than 5.8)",
+            ));
+        }
+        self.devs.get(&stx.stx_mnt_id).copied().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("mount id {} not in /proc/self/mountinfo", stx.stx_mnt_id),
+            )
+        })
+    }
+
+    /// The key of the file `stx` describes.
+    pub fn key(&self, stx: &libc::statx) -> io::Result<InodeKey> {
+        Ok(InodeKey {
+            dev: self.kernel_dev(stx)?,
+            ino: stx.stx_ino,
+        })
+    }
+
+    /// The key of `path`'s file, symlinks followed.
+    pub fn inode_key_for(&self, path: &Path) -> io::Result<InodeKey> {
+        self.key(&statx(path, 0)?)
+    }
+}
+
+/// The device number the kernel compares at exec and open:
+/// `file->f_inode->i_sb->s_dev` of `path`'s file, as `major << 20 | minor`.
+/// Symlinks are followed. Reads mountinfo on every call; use [`Mounts`] for
+/// more than one file.
+pub fn kernel_dev_for(path: &Path) -> io::Result<u64> {
+    Mounts::read()?.kernel_dev(&statx(path, 0)?)
+}
+
+/// The kernel's `InodeKey` for `path`'s file, symlinks followed. Reads
+/// mountinfo on every call; use [`Mounts::inode_key_for`] for more than one
+/// file.
+pub fn inode_key_for(path: &Path) -> io::Result<InodeKey> {
+    Mounts::read()?.inode_key_for(path)
+}
+
+/// `statx(2)` with type, mode, inode and mount id. `flags` is passed
+/// through (e.g. `AT_SYMLINK_NOFOLLOW`), with `AT_STATX_SYNC_AS_STAT` added.
+pub fn statx(path: &Path, flags: libc::c_int) -> io::Result<libc::statx> {
+    let c = CString::new(path.as_os_str().as_bytes())?;
+    // SAFETY: an all-zero statx is a valid value (integers and padding).
+    let mut stx: libc::statx = unsafe { core::mem::zeroed() };
+    let mask = libc::STATX_TYPE | libc::STATX_MODE | libc::STATX_INO | libc::STATX_MNT_ID;
+    // SAFETY: `c` is NUL-terminated and `stx` is a valid, writable statx;
+    // both outlive the call.
+    let rc = unsafe {
+        libc::statx(
+            libc::AT_FDCWD,
+            c.as_ptr(),
+            flags | libc::AT_STATX_SYNC_AS_STAT,
+            mask,
+            &mut stx,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(stx)
+}
+
+/// `statfs(2).f_type` of the filesystem holding `path`.
+pub fn fs_magic(path: &Path) -> io::Result<i64> {
+    let c = CString::new(path.as_os_str().as_bytes())?;
+    // SAFETY: an all-zero statfs is a valid value (integers only).
+    let mut st: libc::statfs = unsafe { core::mem::zeroed() };
+    // SAFETY: `c` is NUL-terminated and `st` is a valid, writable statfs.
+    if unsafe { libc::statfs(c.as_ptr(), &mut st) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // `f_type`'s type varies by architecture and libc (glibc x86_64: i64;
+    // musl x86_64: u64). Filesystem magics fit in 32 bits, so `as` is exact.
+    #[allow(clippy::unnecessary_cast)]
+    Ok(st.f_type as i64)
+}
+
+/// True when `(s_dev, ino)` identifies at most one file on a filesystem of
+/// type `magic`. btrfs and bcachefs number inodes per subvolume while every
+/// subvolume shares the superblock's `s_dev`, and an unprivileged user can
+/// create subvolumes, so a chosen inode number can be made to collide.
+pub fn inode_key_is_unique(magic: i64) -> bool {
+    !matches!(magic, BTRFS_SUPER_MAGIC | BCACHEFS_SUPER_MAGIC)
+}

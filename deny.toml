@@ -1,0 +1,27 @@
+[graph]
+targets = []
+
+[licenses]
+# Allow-list only; anything not listed is denied, which covers AGPL, GPL,
+# SSPL, BUSL and Elastic-2.0. An `A OR B` expression passes when either side
+# is allowed, so the kernel crate's "MIT OR GPL-2.0-only" passes via MIT.
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Zlib",
+    # wasmtime and cranelift (under yara-x): Apache-2.0 plus a permissive
+    # exception for code the compiler emits.
+    "Apache-2.0 WITH LLVM-exception",
+]
+confidence-threshold = 0.93
+
+# Only crates.io, plus the one git repository the Sigma evaluator comes
+# from (pinned by `rev`; see NOTICE and `cargo xtask sigma-boundary-check`).
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-git = ["https://github.com/jj-scoll/wazuh-detection-as-code"]

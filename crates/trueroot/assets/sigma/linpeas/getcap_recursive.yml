@@ -1,0 +1,16 @@
+title: recursive file capability enumeration
+id: trueroot.recon.getcap_recursive
+status: experimental
+description: getcap -r walking a tree for files with capabilities, as linPEAS does.
+author: trueroot
+license: MIT
+logsource:
+  category: process_creation
+  product: linux
+detection:
+  selection_image:
+    Image|endswith: /getcap
+  selection_recursive:
+    CommandLine|contains: ' -r'
+  condition: selection_image and selection_recursive
+level: medium

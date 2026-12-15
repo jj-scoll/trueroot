@@ -1,0 +1,27 @@
+trueroot
+
+Licensing summary
+-----------------
+- Userspace crates (trueroot, trueroot-common, trueroot-events,
+  trueroot-policy, trueroot-vmtest, xtask): MIT. See LICENSE-MIT.
+- Kernel eBPF programs (crates/trueroot-ebpf): dual MIT / GPL-2.0. The
+  compiled object carries the licence string "Dual MIT/GPL" in its "license"
+  section, which the kernel treats as GPL-compatible
+  (include/linux/license.h, license_is_gpl_compatible).
+  The GPL-2.0 text is in LICENSE-GPL-2.0 (SPDX GPL-2.0-only).
+- No AGPL or source-available code is compiled into any shipped binary.
+  `cargo deny check licenses` enforces an allow-list of permissive licences.
+- docs/research and docs/spikes are project documentation, not shipped code.
+- The antivirus scanner is YARA-X (the yara-x crate, BSD-3-Clause), compiled
+  into the trueroot binary. No third-party rule set is bundled: the binary
+  carries only trueroot's own rules (MIT). Rule files an operator imports
+  with `trueroot sigs add` stay under their own licences, which the operator
+  states on import and `trueroot sigs list` prints.
+
+Third-party code compiled in
+----------------------------
+- sigma-eval 0.1.0 (MIT), the Sigma rule parser and evaluator, from
+  https://github.com/jj-scoll/wazuh-detection-as-code at commit
+  3ba382f535dfb2c38030304f0a664ba382fc13ff (crates/sigma-eval only).
+  Nothing under that repository's schema/ is compiled in; `cargo xtask
+  sigma-boundary-check` proves it on every CI run.

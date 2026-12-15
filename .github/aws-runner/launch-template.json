@@ -1,0 +1,37 @@
+{
+  "BlockDeviceMappings": [
+    {
+      "DeviceName": "/dev/sda1",
+      "Ebs": {
+        "DeleteOnTermination": true,
+        "Iops": 4000,
+        "VolumeSize": 100,
+        "VolumeType": "gp3",
+        "Throughput": 1000
+      }
+    }
+  ],
+  "ImageId": "ami-04de745bd559ac398",
+  "InstanceType": "c8i.8xlarge",
+  "InstanceInitiatedShutdownBehavior": "terminate",
+  "TagSpecifications": [
+    {
+      "ResourceType": "instance",
+      "Tags": [
+        { "Key": "Name", "Value": "trueroot-ci-runner" },
+        { "Key": "managed-by", "Value": "manual" },
+        { "Key": "project", "Value": "trueroot-ci" }
+      ]
+    },
+    {
+      "ResourceType": "volume",
+      "Tags": [
+        { "Key": "managed-by", "Value": "manual" },
+        { "Key": "project", "Value": "trueroot-ci" }
+      ]
+    }
+  ],
+  "SecurityGroupIds": ["sg-REDACTED"],
+  "CpuOptions": { "NestedVirtualization": "enabled" },
+  "MetadataOptions": { "HttpTokens": "required", "HttpPutResponseHopLimit": 1 }
+}

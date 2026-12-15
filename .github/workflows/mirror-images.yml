@@ -1,0 +1,56 @@
+name: mirror-images
+
+# Copies every image pinned in vm/lima/*.yaml into the CI image mirror, keyed
+# by its digest (`<algo>/<hex>`), after checking that digest. ci.yml's vm legs
+# try the mirror first (TRUEROOT_IMAGE_MIRROR) and fall back to upstream for
+# anything not there yet, so this job is never on a leg's critical path.
+# Keys are never overwritten; the bucket expires objects after 180 days.
+on:
+  push:
+    branches: [main]
+    paths: ['vm/lima/**']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: mirror-images
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    if: github.repository == 'jj-scoll/trueroot'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          sparse-checkout: vm/lima
+      # The role trusts main only.
+      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/trueroot-ci-image-sync
+          role-session-name: trueroot-image-sync-${{ github.run_id }}
+          aws-region: ca-central-1
+      - name: mirror every pinned image
+        env:
+          BUCKET: trueroot-ci-images-${{ secrets.AWS_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+          tmp=$(mktemp -d)
+          while read -r url digest; do
+            algo=${digest%%:*} hex=${digest#*:}
+            key="$algo/$hex"
+            if aws s3api head-object --bucket "$BUCKET" --key "$key" >/dev/null 2>&1; then
+              echo "have $key"
+              continue
+            fi
+            echo "fetch $url"
+            curl -fsSL --retry 3 -o "$tmp/img" "$url"
+            echo "$hex  $tmp/img" | "${algo}sum" -c
+            aws s3 cp --only-show-errors "$tmp/img" "s3://$BUCKET/$key" --content-type application/octet-stream
+            echo "put $key"
+            rm -f "$tmp/img"
+          done < <(yq -N -r '.images[] | select(.digest) | .location + " " + .digest' vm/lima/*.yaml | sort -u)

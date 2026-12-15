@@ -1,0 +1,64 @@
+{
+  "@timestamp": "2026-11-24T12:00:00.123Z",
+  "ecs": {
+    "version": "9.5.0"
+  },
+  "event": {
+    "id": "01a20d6d-5a7b-7000-8000-000000000004",
+    "kind": "state",
+    "category": [
+      "host"
+    ],
+    "type": [
+      "info"
+    ],
+    "action": "coverage"
+  },
+  "lineage": {
+    "schema_version": 2,
+    "coverage": {
+      "status": "partial",
+      "tier": "T2",
+      "tier_reasons": [],
+      "hooks_attached": [
+        "sched_process_exec",
+        "file_open"
+      ],
+      "hooks_failed": [
+        {
+          "hook": "bprm_check_security",
+          "reason": "verifier rejected"
+        }
+      ],
+      "kernel_drops": {
+        "exec": 3,
+        "exit": 0,
+        "policy_match": 0,
+        "scratch_miss": 0,
+        "tgid_map_full": 0
+      },
+      "userspace_drops": {
+        "telemetry": 1,
+        "alerts": 0
+      },
+      "store_degraded": false,
+      "objects": [
+        {
+          "class": "credential_store",
+          "state": "audit",
+          "reason": "audit-only policy"
+        }
+      ],
+      "permanent_gaps": [
+        "gpg-agent socket"
+      ],
+      "seeded": 412,
+      "seed_fixups": 2,
+      "catalogue_unmatchable": [
+        "lt-agent: no such file"
+      ],
+      "policy_generation": 7,
+      "scan_backlog": 12
+    }
+  }
+}

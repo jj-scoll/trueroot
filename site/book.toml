@@ -1,0 +1,9 @@
+# Built by site/build.py, which fills src/ from the repo first.
+[book]
+title = "trueroot"
+description = "Lineage-aware Linux EDR (Rust + aya eBPF), audit-first"
+src = "src"
+
+[output.html]
+site-url = "/trueroot/"
+git-repository-url = "https://github.com/jj-scoll/trueroot"

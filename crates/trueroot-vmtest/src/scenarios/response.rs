@@ -1,0 +1,803 @@
+//! Response actions (W5): the control socket, the requester check, the dry
+//! run, and the refusal at Tx.
+//!
+//! Every session these scenarios start is a fixture (`lt-agent` running a
+//! script), and every process they end is one of its members, by its own
+//! distinctive `sleep` duration.
+
+use std::fs;
+use std::path::Path;
+use std::process::{Child, Output};
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail, ensure};
+use trueroot_events::{Closure, Event, Mode, Outcome, Phase, Response};
+
+use super::Scenario;
+use super::lineage::{AGENT, CATALOGUE, command, install_fixtures};
+use super::loader::{READY, fresh, start_ready};
+use crate::ctx::{Ctx, DaemonGuard, TRUEROOT_BIN};
+
+pub const SCENARIOS: &[Scenario] = &[
+    s(
+        "response_audit_changes_nothing",
+        response_audit_changes_nothing,
+    ),
+    s(
+        "response_refuses_tagged_requester",
+        response_refuses_tagged_requester,
+    ),
+    s("response_refused_at_tx", response_refused_at_tx),
+    s(
+        "response_enumeration_matches_proc",
+        response_enumeration_matches_proc,
+    ),
+    Scenario {
+        name: "kill_lineage_below_t2",
+        distros: &["ubuntu2404-nolsm"],
+        run: kill_lineage_below_t2,
+    },
+    s(
+        "kill_lineage_includes_orphans",
+        kill_lineage_includes_orphans,
+    ),
+    s(
+        "kill_lineage_spares_other_session",
+        kill_lineage_spares_other_session,
+    ),
+];
+
+const fn s(name: &'static str, run: fn(&Ctx) -> Result<()>) -> Scenario {
+    Scenario {
+        name,
+        distros: &[],
+        run,
+    }
+}
+
+const WAIT: Duration = Duration::from_secs(20);
+/// The sleep the fixtures' members run; `pkill -f` finds them by it.
+const SLEEP: &str = "sleep 3007";
+
+/// Clean slate, fixtures, test catalogue, a daemon with `cfg` that has
+/// beaten once.
+fn begin(ctx: &Ctx, cfg: &str) -> Result<DaemonGuard> {
+    fresh()?;
+    install_fixtures()?;
+    ctx.install_test_catalogue(CATALOGUE);
+    let (d, _) = start_ready(ctx, cfg, &[])?;
+    Ok(d)
+}
+
+/// Ends the fixtures' members (each runs [`SLEEP`]), the daemon, and the
+/// state.
+fn end(d: DaemonGuard) -> Result<()> {
+    let _ = command(&["pkill", "-KILL", "-f", SLEEP]).status();
+    drop(d);
+    fresh()
+}
+
+/// Starts `lt-agent -c <script>` and returns it with its session id
+/// (`lineage.agent_session` of its exec event).
+pub(super) fn tagged_session(ctx: &Ctx, script: &str) -> Result<(Child, String)> {
+    let child = command(&[AGENT, "-c", script])
+        .spawn()
+        .context("spawning lt-agent")?;
+    let pid = child.id();
+    let e = ctx
+        .wait_event(
+            |e| {
+                e.event.action == "exec"
+                    && e.process.as_ref().is_some_and(|p| p.pid == pid)
+                    && e.lineage
+                        .as_ref()
+                        .is_some_and(|l| l.agent_session.is_some())
+            },
+            WAIT,
+        )
+        .with_context(|| format!("no tagged exec event for lt-agent pid {pid}"))?;
+    let session = e
+        .lineage
+        .and_then(|l| l.agent_session)
+        .context("no agent_session")?;
+    println!("session {session} (lt-agent pid {pid})");
+    Ok((child, session))
+}
+
+/// True while `pid` exists and is not a zombie.
+pub(super) fn alive(pid: u32) -> bool {
+    fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .and_then(|s| {
+            let rest = &s[s.rfind(')')? + 1..];
+            rest.split_ascii_whitespace().next().map(|st| st != "Z")
+        })
+        .unwrap_or(false)
+}
+
+/// The pids whose command line is exactly [`SLEEP`].
+fn sleepers() -> Vec<u32> {
+    let mut out = Vec::new();
+    for e in fs::read_dir("/proc").into_iter().flatten().flatten() {
+        let Some(pid) = e.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        let cmd = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+        if cmd == b"sleep\x003007\x00" && alive(pid) {
+            out.push(pid);
+        }
+    }
+    out.sort_unstable();
+    out
+}
+
+fn wait_for(what: &str, mut f: impl FnMut() -> bool) -> Result<()> {
+    let deadline = Instant::now() + WAIT;
+    while !f() {
+        if Instant::now() >= deadline {
+            bail!("timeout after {WAIT:?} waiting for {what}");
+        }
+        sleep(Duration::from_millis(50));
+    }
+    Ok(())
+}
+
+fn text(b: &[u8]) -> String {
+    String::from_utf8_lossy(b).into_owned()
+}
+
+fn show_out(o: &Output) -> String {
+    format!(
+        "exit {:?}\nstdout:\n{}stderr:\n{}",
+        o.status.code(),
+        text(&o.stdout),
+        text(&o.stderr)
+    )
+}
+
+fn response_of(e: &Event) -> Option<&Response> {
+    e.lineage.as_ref()?.response.as_ref()
+}
+
+/// Waits for a response event of `action` for which `pred` holds.
+fn wait_response(ctx: &Ctx, action: &str, pred: impl Fn(&Response) -> bool) -> Result<Response> {
+    let e = ctx
+        .wait_event(
+            |e| e.event.action == action && response_of(e).is_some_and(&pred),
+            WAIT,
+        )
+        .with_context(|| format!("no matching {action} event"))?;
+    response_of(&e).cloned().context("no response")
+}
+
+fn in_freeze_cgroup(pid: u32) -> bool {
+    fs::read_to_string(format!("/proc/{pid}/cgroup")).is_ok_and(|c| c.contains("trueroot-frz-"))
+}
+
+/// Default config (response disabled): `kill-lineage` and `freeze` each
+/// list the three members and change nothing.
+fn response_audit_changes_nothing(ctx: &Ctx) -> Result<()> {
+    let d = begin(ctx, "")?;
+    let script = format!("{SLEEP} & {SLEEP} & exec {SLEEP}");
+    let (_agent, session) = tagged_session(ctx, &script)?;
+    wait_for("three sleepers", || sleepers().len() == 3)?;
+    let pids = sleepers();
+    println!("members {pids:?}");
+    for (args, action) in [
+        (["kill-lineage", session.as_str()], "kill_lineage"),
+        (["freeze", session.as_str()], "freeze_lineage"),
+    ] {
+        let out = ctx.trueroot_cli(&args);
+        println!("trueroot {args:?}:\n{}", show_out(&out));
+        ensure!(
+            out.status.code() == Some(0),
+            "trueroot {} exited {:?}",
+            args[0],
+            out.status.code()
+        );
+        let stdout = text(&out.stdout);
+        ensure!(
+            stdout.contains(&format!("{action} completed (audit): 3 members")),
+            "no `3 members` line"
+        );
+        for p in &pids {
+            ensure!(
+                stdout.contains(&format!("  {p} ")),
+                "member {p} not printed"
+            );
+        }
+        let r = wait_response(ctx, action, |r| {
+            r.mode == Mode::Audit
+                && r.phase == Phase::Completed
+                && r.session.as_deref() == Some(session.as_str())
+        })?;
+        ensure!(r.members == Some(3), "event members {:?}", r.members);
+        for p in &pids {
+            ensure!(alive(*p), "member {p} is gone after {action}");
+            ensure!(!in_freeze_cgroup(*p), "member {p} is in a freeze cgroup");
+        }
+    }
+    let st = ctx.status_json()?;
+    let marks = &st["response"]["marks"];
+    ensure!(
+        marks.as_array().is_some_and(Vec::is_empty),
+        "status response.marks {marks}"
+    );
+    ensure!(
+        st["response"]["enabled"] == false,
+        "response.enabled {}",
+        st["response"]["enabled"]
+    );
+    end(d)
+}
+
+/// `response_enabled = true`: a request from inside a tagged session is
+/// refused, with an event naming the requester, and the session lives.
+fn response_refuses_tagged_requester(ctx: &Ctx) -> Result<()> {
+    const PID: &str = "/run/w5-rq.pid";
+    const ERR: &str = "/run/w5-rq.err";
+    const CODE: &str = "/run/w5-rq.code";
+    for f in [PID, ERR, CODE] {
+        let _ = fs::remove_file(f);
+    }
+    let d = begin(ctx, "response_enabled = true\n")?;
+    // The inner shell's `$$` is the pid `exec` gives trueroot: the
+    // requester asks to kill its own session. Shell builtins only: the
+    // NixOS leg's FHS PATH has no `mv`.
+    let script = format!(
+        "{SLEEP} & sh -c 'echo $$ > {PID}; exec {TRUEROOT_BIN} kill-lineage --pid $$' 2>{ERR}; \
+         echo $? > {CODE}; wait"
+    );
+    let (mut agent, _session) = tagged_session(ctx, &script)?;
+    // The code is whole once its newline is there.
+    let waited = wait_for(CODE, || {
+        fs::read_to_string(CODE).is_ok_and(|s| s.ends_with('\n'))
+    });
+    let waited = waited.with_context(|| {
+        format!(
+            "lt-agent {} try_wait {:?}; {}; files:\n{}",
+            agent.id(),
+            agent.try_wait(),
+            session_ps(agent.id()),
+            rq_files()
+        )
+    });
+    explained(waited, &[])?;
+    let code = fs::read_to_string(CODE)?.trim().to_owned();
+    let err = fs::read_to_string(ERR).unwrap_or_default();
+    let rq: u32 = fs::read_to_string(PID)?.trim().parse()?;
+    println!("requester {rq}: exit {code}; stderr: {err}");
+    ensure!(
+        code == "1",
+        "kill-lineage from inside exited {code} (want 1)"
+    );
+    ensure!(
+        err.contains("requester is inside a tagged session"),
+        "stderr lacks the reason"
+    );
+    wait_response(ctx, "kill_lineage", |r| {
+        r.phase == Phase::Refused && r.requester.pid == rq
+    })?;
+    ensure!(alive(agent.id()), "lt-agent {} is gone", agent.id());
+    ensure!(sleepers().len() == 1, "sleepers {:?}", sleepers());
+    // status.json is written once a tick.
+    wait_for("status response.refused >= 1", || {
+        ctx.status_json()
+            .is_ok_and(|st| st["response"]["refused"].as_u64() >= Some(1))
+    })?;
+    end(d)
+}
+
+/// At Tx the socket is still served: every command is refused with an
+/// event, exit 1, never "daemon not running".
+fn response_refused_at_tx(ctx: &Ctx) -> Result<()> {
+    fresh()?;
+    let d = ctx.start_daemon_with("", &["--test-reject-program", "sched_process_exec"]);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let status = loop {
+        if let Ok(v) = ctx.status_json()
+            && v["pid"] == d.pid()
+        {
+            break v;
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "daemon {} wrote no status",
+            d.pid()
+        );
+        sleep(Duration::from_millis(50));
+    };
+    ensure!(status["tier"] == "Tx", "tier {} (want Tx)", status["tier"]);
+    for (args, action) in [
+        (&["isolate", "--dry-run"][..], "isolate_host"),
+        (&["kill-lineage", "--pid", "1"][..], "kill_lineage"),
+    ] {
+        let out = ctx.trueroot_cli(args);
+        println!("trueroot {args:?}:\n{}", show_out(&out));
+        ensure!(
+            out.status.code() == Some(1),
+            "trueroot {args:?} exited {:?} (want 1)",
+            out.status.code()
+        );
+        ensure!(
+            text(&out.stderr).contains("no sensor (Tx)"),
+            "stderr lacks `no sensor (Tx)`"
+        );
+        wait_response(ctx, action, |r| r.phase == Phase::Refused)?;
+    }
+    drop(d);
+    fresh()
+}
+
+/// Every process below `root` in `/proc` (zombies included), with `root`.
+fn tree(root: u32) -> Vec<u32> {
+    let mut parent = std::collections::HashMap::new();
+    for e in fs::read_dir("/proc").into_iter().flatten().flatten() {
+        let Some(pid) = e.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            continue;
+        };
+        let ppid = stat
+            .rfind(')')
+            .and_then(|i| stat[i + 1..].split_ascii_whitespace().nth(1))
+            .and_then(|p| p.parse::<u32>().ok());
+        if let Some(ppid) = ppid {
+            parent.insert(pid, ppid);
+        }
+    }
+    let mut out: Vec<u32> = parent
+        .keys()
+        .copied()
+        .filter(|&p| {
+            let mut cur = p;
+            for _ in 0..64 {
+                if cur == root {
+                    return true;
+                }
+                match parent.get(&cur) {
+                    Some(&pp) if pp != 0 => cur = pp,
+                    _ => return false,
+                }
+            }
+            false
+        })
+        .collect();
+    out.sort_unstable();
+    out
+}
+
+fn pin_count() -> usize {
+    fs::read_dir("/sys/fs/bpf/trueroot/maps").map_or(0, |d| d.count())
+}
+
+/// Lines of `log` that name a state reset.
+fn resets(log: &Path) -> Vec<String> {
+    fs::read_to_string(log)
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| l.contains("trueroot_state_reset"))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Session 1: a process of 8 threads, a process with 2000 sleeping
+/// children (more than one seq page of records), a zombie and the root.
+/// Session 2: three sleepers. The dry run lists session 1 from the task
+/// iterator, exactly as `/proc` has it, and loads nothing that resets or
+/// adds a pin (G-1).
+fn response_enumeration_matches_proc(ctx: &Ctx) -> Result<()> {
+    let log = Path::new("/tmp/trueroot-vmtest-enumeration.log");
+    let _ = fs::remove_file(log);
+    fresh()?;
+    install_fixtures()?;
+    ctx.install_test_catalogue(CATALOGUE);
+    let d = ctx.start_daemon_logged("", &[], log);
+    ctx.wait_status(d.pid(), READY)?;
+    let result = enumeration_matches_proc(ctx, log);
+    let _ = command(&["pkill", "-KILL", "-f", "trueroot-vmtest helper "]).status();
+    let r = end(d);
+    result.and(r)
+}
+
+/// The body of [`response_enumeration_matches_proc`], so its cleanup runs
+/// whatever this returns.
+fn enumeration_matches_proc(ctx: &Ctx, log: &Path) -> Result<()> {
+    const MANY: usize = 2000;
+    // `helper zombie` forks a child that exits at once and `exec`s sleep,
+    // which never reaps it, so it stays a zombie member. Not `true &
+    // exec sleep`: bash (NixOS) can reap `true` before its `exec`.
+    let script = format!(
+        "trueroot-vmtest helper threads 8 60 & \
+             trueroot-vmtest helper spawn-many {MANY} 60 & \
+             exec trueroot-vmtest helper zombie -- {SLEEP}"
+    );
+    let (agent, s1) = tagged_session(ctx, &script)?;
+    let root = agent.id();
+    // root, the thread process, spawn-many and its children, the zombie.
+    let want = MANY + 4;
+    let deadline = Instant::now() + Duration::from_secs(40);
+    let mut procs = tree(root);
+    while procs.len() < want {
+        ensure!(
+            Instant::now() < deadline,
+            "session 1 has {} processes in /proc, expected {want}; {}",
+            procs.len(),
+            session_ps(root)
+        );
+        sleep(Duration::from_millis(200));
+        procs = tree(root);
+    }
+    let zombies = procs.iter().filter(|p| !alive(**p)).count();
+    ensure!(
+        zombies == 1,
+        "{zombies} zombies in session 1; {}",
+        session_ps(root)
+    );
+    let (agent2, s2) = tagged_session(ctx, &format!("{SLEEP} & {SLEEP} & exec {SLEEP}"))?;
+    let others = loop {
+        let t = tree(agent2.id());
+        if t.len() == 3 {
+            break t;
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "session 2 has {} processes",
+            t.len()
+        );
+        sleep(Duration::from_millis(100));
+    };
+    ensure!(s1 != s2, "both fixtures share session {s1}");
+    let pins = pin_count();
+
+    let out = ctx.trueroot_cli(&["kill-lineage", s1.as_str(), "--dry-run", "--json"]);
+    let after = tree(root);
+    ensure!(
+        out.status.code() == Some(0),
+        "kill-lineage --dry-run: {}",
+        show_out(&out)
+    );
+    let r: Response = serde_json::from_slice(&out.stdout)
+        .with_context(|| format!("parsing the reply: {}", show_out(&out)))?;
+    println!(
+        "enumeration {:?}, members {:?}, /proc {} before and {} after",
+        r.enumeration,
+        r.members,
+        procs.len(),
+        after.len()
+    );
+    ensure!(after == procs, "session 1 changed while it was listed");
+    ensure!(
+        r.enumeration == Some(trueroot_events::Enumeration::Iterator),
+        "enumeration {:?}",
+        r.enumeration
+    );
+    ensure!(
+        r.members == Some(procs.len() as u64),
+        "members {:?}, expected {}",
+        r.members,
+        procs.len()
+    );
+    for m in &r.member_sample {
+        ensure!(
+            procs.contains(&m.pid),
+            "sample has {} not of session 1",
+            m.pid
+        );
+        ensure!(
+            !others.contains(&m.pid),
+            "sample has {} of session 2",
+            m.pid
+        );
+    }
+    let reset = resets(log);
+    ensure!(reset.is_empty(), "state reset: {reset:?}");
+    ensure!(
+        pin_count() == pins,
+        "pins {pins} before, {} after",
+        pin_count()
+    );
+    Ok(())
+}
+
+const ENABLED: &str = "response_enabled = true\n";
+
+/// `trueroot kill-lineage <session> --json`: exit 0 or 1, and the reply.
+fn kill_json(ctx: &Ctx, session: &str) -> Result<Response> {
+    let out = ctx.trueroot_cli(&["kill-lineage", session, "--json"]);
+    println!(
+        "trueroot kill-lineage {session} --json:\n{}",
+        show_out(&out)
+    );
+    ensure!(
+        matches!(out.status.code(), Some(0 | 1)),
+        "kill-lineage exited {:?}",
+        out.status.code()
+    );
+    serde_json::from_slice(&out.stdout).context("parsing the reply")
+}
+
+/// Live (not zombie) processes whose command line is one of `cmdlines`.
+fn by_cmdline(cmdlines: &[&[u8]]) -> Vec<u32> {
+    let mut out = Vec::new();
+    for e in fs::read_dir("/proc").into_iter().flatten().flatten() {
+        let Some(pid) = e.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        let cmd = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+        if cmdlines.contains(&cmd.as_slice()) && alive(pid) {
+            out.push(pid);
+        }
+    }
+    out.sort_unstable();
+    out
+}
+
+fn wait_no_marks(ctx: &Ctx) -> Result<()> {
+    wait_for("status response.marks empty", || {
+        ctx.status_json().is_ok_and(|st| {
+            st["response"]["marks"]
+                .as_array()
+                .is_some_and(Vec::is_empty)
+        })
+    })
+}
+
+/// Below T2 (no `response` hook, closure none) a session whose members
+/// fork every 100 ms is killed by stop-the-world. Whatever the outcome
+/// says, `/proc` is the judge: a live member means it is not `complete`,
+/// and every live member is a survivor.
+fn kill_lineage_below_t2(ctx: &Ctx) -> Result<()> {
+    let d = begin(ctx, ENABLED)?;
+    let script = format!("while :; do {SLEEP} & sleep 0.1; done");
+    let (mut agent, session) = tagged_session(ctx, &script)?;
+    let root = agent.id();
+    wait_for("five sleepers", || sleepers().len() >= 5)?;
+    let r = kill_json(ctx, &session)?;
+    ensure!(r.closure == Some(Closure::None), "closure {:?}", r.closure);
+    ensure!(
+        matches!(r.outcome, Some(Outcome::Complete | Outcome::Partial)),
+        "outcome {:?}",
+        r.outcome
+    );
+    // Let a member that was signalled finish dying.
+    sleep(Duration::from_millis(300));
+    let mut live = by_cmdline(&[b"sleep\x003007\x00", b"sleep\x000.1\x00"]);
+    if alive(root) {
+        live.push(root);
+    }
+    println!(
+        "outcome {:?}, killed {:?}, live after: {live:?}",
+        r.outcome, r.killed
+    );
+    if let Some(p) = live.first() {
+        ensure!(
+            r.outcome != Some(Outcome::Complete),
+            "outcome complete but pid {p} is alive"
+        );
+    }
+    let survivors: Vec<u32> = r.survivors.iter().map(|m| m.pid).collect();
+    for p in &live {
+        ensure!(survivors.contains(p), "pid {p} is alive and not a survivor");
+    }
+    let _ = agent.wait();
+    wait_no_marks(ctx)?;
+    end(d)
+}
+
+/// A member whose parent exited (re-parented to pid 1) is still killed.
+fn kill_lineage_includes_orphans(ctx: &Ctx) -> Result<()> {
+    let d = begin(ctx, ENABLED)?;
+    // The middle `sh` starts the grandchild and exits at once.
+    let script = format!("sh -c '{SLEEP} &'; exec {SLEEP}");
+    let before = sleepers();
+    let (mut agent, session) = tagged_session(ctx, &script)?;
+    let root = agent.id();
+    let new = || -> Vec<u32> {
+        sleepers()
+            .into_iter()
+            .filter(|p| !before.contains(p))
+            .collect()
+    };
+    explained(wait_for("two sleepers", || new().len() == 2), &before)?;
+    let orphan = *new()
+        .iter()
+        .find(|p| **p != root)
+        .context("no grandchild")?;
+    let stat = fs::read_to_string(format!("/proc/{orphan}/stat"))?;
+    let ppid = stat[stat.rfind(')').context("stat")? + 1..]
+        .split_ascii_whitespace()
+        .nth(1)
+        .context("ppid")?
+        .to_owned();
+    println!("root {root}, orphan {orphan} (ppid {ppid})");
+    ensure!(
+        ppid != root.to_string(),
+        "the grandchild was not re-parented"
+    );
+    let r = kill_json(ctx, &session)?;
+    ensure!(
+        r.outcome == Some(Outcome::Complete),
+        "outcome {:?}",
+        r.outcome
+    );
+    wait_for("the orphan gone", || !alive(orphan))?;
+    let _ = agent.wait();
+    ensure!(new().is_empty(), "sleepers left: {:?}", new());
+    wait_no_marks(ctx)?;
+    end(d)
+}
+
+/// `r`, with every `sleep` and shell process (pid, ppid, state, argv) and
+/// the sleepers already running before the fixture, when it is an error.
+fn explained(r: Result<()>, before: &[u32]) -> Result<()> {
+    r.with_context(|| {
+        let mut ps = Vec::new();
+        for e in fs::read_dir("/proc").into_iter().flatten().flatten() {
+            let Some(pid) = e.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else {
+                continue;
+            };
+            let (ppid, state, argv) = ps_entry(pid);
+            if !(argv.contains("sleep") || argv.contains("sh ") || argv.starts_with("lt-agent")) {
+                continue;
+            }
+            ps.push(format!("{pid} ppid {ppid} {state}: {argv}"));
+        }
+        format!("sleepers before the fixture {before:?}; processes: {ps:#?}")
+    })
+}
+
+/// `pid`'s ppid, state and argv from `/proc`; a zombie has no argv, so
+/// it shows as `[comm]`.
+fn ps_entry(pid: u32) -> (String, String, String) {
+    let st = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+    let comm = match (st.find('('), st.rfind(')')) {
+        (Some(a), Some(b)) if a < b => &st[a + 1..b],
+        _ => "?",
+    };
+    let f: Vec<&str> = st
+        .rfind(')')
+        .map(|i| st[i + 1..].split_ascii_whitespace().take(2).collect())
+        .unwrap_or_default();
+    let cmd = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+    let mut argv = String::from_utf8_lossy(&cmd)
+        .replace('\0', " ")
+        .trim()
+        .to_owned();
+    if argv.is_empty() {
+        argv = format!("[{comm}]");
+    }
+    let field = |i: usize| f.get(i).map_or("?", |s| s).to_owned();
+    (field(1), field(0), argv)
+}
+
+/// `root`'s session as `/proc` has it, grouped by state and argv so that
+/// 2000 identical children are one line: `count x state argv: pid<-ppid`.
+fn session_ps(root: u32) -> String {
+    let mut groups = std::collections::BTreeMap::<(String, String), Vec<String>>::new();
+    let procs = tree(root);
+    for &pid in &procs {
+        let (ppid, state, argv) = ps_entry(pid);
+        groups
+            .entry((state, argv))
+            .or_default()
+            .push(format!("{pid}<-{ppid}"));
+    }
+    let mut out = format!("session of {root}: {} processes in /proc", procs.len());
+    for ((state, argv), ps) in &groups {
+        let more = if ps.len() > 4 { " ..." } else { "" };
+        out += &format!(
+            "\n  {} x {state} {argv}: {}{more}",
+            ps.len(),
+            ps[..ps.len().min(4)].join(" ")
+        );
+    }
+    out
+}
+
+/// `ls -l /run/w5-rq.*` and each file's contents.
+fn rq_files() -> String {
+    let ls = command(&["sh", "-c", "ls -l /run/w5-rq.* 2>&1"]).output();
+    let mut out = ls.map_or_else(|e| format!("ls: {e}"), |o| text(&o.stdout));
+    for e in fs::read_dir("/run").into_iter().flatten().flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if name.starts_with("w5-rq.") {
+            let body = fs::read_to_string(e.path()).unwrap_or_else(|e| format!("<{e}>"));
+            out += &format!("\n/run/{name}: {body:?}");
+        }
+    }
+    out
+}
+
+/// Killing one session sends nothing to another: each member of the
+/// other traps every catchable signal it could be sent into a file, and
+/// none is stopped or gone.
+fn kill_lineage_spares_other_session(ctx: &Ctx) -> Result<()> {
+    const SIG: &str = "/run/w5-sig-";
+    let clear = || {
+        for e in fs::read_dir("/run").into_iter().flatten().flatten() {
+            if e.file_name().to_string_lossy().starts_with("w5-sig-") {
+                let _ = fs::remove_file(e.path());
+            }
+        }
+    };
+    let sig_files = || -> Vec<String> {
+        fs::read_dir("/run")
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("w5-sig-"))
+            .collect()
+    };
+    clear();
+    let d = begin(ctx, ENABLED)?;
+    let result = spares_other_session(ctx, SIG, &sig_files);
+    let _ = command(&["pkill", "-KILL", "-f", SIG]).status();
+    clear();
+    let r = end(d);
+    result.and(r)
+}
+
+fn spares_other_session(ctx: &Ctx, sig: &str, sig_files: &dyn Fn() -> Vec<String>) -> Result<()> {
+    let before = sleepers();
+    let (mut a1, s1) = tagged_session(ctx, &format!("{SLEEP} & {SLEEP} & exec {SLEEP}"))?;
+    let new = || -> Vec<u32> {
+        sleepers()
+            .into_iter()
+            .filter(|p| !before.contains(p))
+            .collect()
+    };
+    explained(wait_for("three sleepers", || new().len() == 3), &before)?;
+    let trap = format!(
+        "trap 'touch {sig}\\$\\$' TERM CONT INT HUP USR1 USR2 QUIT; while :; do sleep 1; done"
+    );
+    let (mut a2, s2) = tagged_session(
+        ctx,
+        &format!("for i in 1 2 3; do sh -c \"{trap}\" & done; wait"),
+    )?;
+    ensure!(s1 != s2, "both fixtures share session {s1}");
+    let other_root = a2.id();
+    let shells = || {
+        tree(other_root)
+            .into_iter()
+            .filter(|p| {
+                fs::read(format!("/proc/{p}/cmdline"))
+                    .is_ok_and(|c| String::from_utf8_lossy(&c).contains(sig))
+                    && *p != other_root
+            })
+            .collect::<Vec<_>>()
+    };
+    wait_for("three trapping shells", || shells().len() == 3)?;
+    let others = shells();
+    let r = kill_json(ctx, &s1)?;
+    ensure!(
+        r.outcome == Some(Outcome::Complete),
+        "outcome {:?}",
+        r.outcome
+    );
+    wait_for("session 1 gone", || new().is_empty())?;
+    let _ = a1.wait();
+    // A stray signal would have landed by now.
+    sleep(Duration::from_millis(500));
+    for p in others.iter().chain([&other_root]) {
+        let st = fs::read_to_string(format!("/proc/{p}/stat")).unwrap_or_default();
+        let state = st
+            .rfind(')')
+            .and_then(|i| st[i + 1..].split_ascii_whitespace().next())
+            .unwrap_or("gone");
+        println!("session 2 member {p}: state {state}");
+        ensure!(alive(*p), "session 2 member {p} is gone");
+        ensure!(
+            state != "T" && state != "t",
+            "session 2 member {p} is stopped"
+        );
+    }
+    let files = sig_files();
+    ensure!(files.is_empty(), "session 2 caught signals: {files:?}");
+    let _ = a2.kill();
+    let _ = a2.wait();
+    Ok(())
+}

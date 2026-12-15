@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>trueroot firefox_cold fixture</title>
+<style>
+  body { font-family: sans-serif; margin: 2rem; }
+  table { border-collapse: collapse; }
+  td { border: 1px solid #888; padding: 0.2rem 0.6rem; }
+</style>
+</head>
+<body>
+<h1>trueroot firefox_cold fixture</h1>
+<p>A self-contained page: no network, no external resource.</p>
+<table id="t"></table>
+<script>
+  const t = document.getElementById("t");
+  for (let r = 0; r < 40; r++) {
+    const row = t.insertRow();
+    for (let c = 0; c < 8; c++) {
+      row.insertCell().textContent = String(r * 8 + c);
+    }
+  }
+</script>
+</body>
+</html>

@@ -1,0 +1,36 @@
+# trueroot vmtest leg `alma9` (instance trueroot-alma9): AlmaLinux 9.8
+# GenericCloud, RHEL kernel 5.14 (the oldest supported), SELinux, BPF-LSM
+# active by default.
+# Digest from the official checksum file:
+#   https://vault.almalinux.org/9.8/cloud/x86_64/images/CHECKSUM
+# Fetched from vault.almalinux.org, which keeps every point release:
+# repo.almalinux.org drops a release once it is superseded (9.8 went 404
+# when 9.9 shipped, failing every alma9 leg).
+minimumLimaVersion: 2.0.0
+vmType: qemu
+images:
+- location: "https://vault.almalinux.org/9.8/cloud/x86_64/images/AlmaLinux-9-GenericCloud-9.8-20261102.x86_64.qcow2"
+  arch: x86_64
+  digest: "sha256:6f94881458dfe966474544b12e86d078d81a600457188045d317b0ce3c3bdca7"
+cpus: 4
+memory: 4GiB
+# Mask 5-level paging: the launch guard's page walk is 4-level only, and a
+# guest that lists `la57` is refused the guard (audit, "5-level paging").
+# A GitHub runner's CPU passed `la57` through to the fedora guest
+# (CI run 46824142669), so every leg masks it to always test enforce.
+vmOpts:
+  qemu:
+    cpuType:
+      x86_64: "host,-la57"
+# No host mounts and no containerd: binaries are copied in with `limactl copy`.
+mounts: []
+containerd:
+  system: false
+  user: false
+# Forward no guest ports to the host (0.0.0.0 with guestIPMustBeZero false
+# matches every bound address, so Lima's 127.0.0.1 fallback never applies).
+portForwards:
+- guestIP: 0.0.0.0
+  guestIPMustBeZero: false
+  proto: any
+  ignore: true

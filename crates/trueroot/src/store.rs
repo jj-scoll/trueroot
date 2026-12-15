@@ -1,0 +1,1160 @@
+//! Event store: one SQLite file per UTC day, WAL, one writer thread.
+//!
+//! # Durability
+//!
+//! Every day file runs `journal_mode=WAL` and `synchronous=NORMAL`
+//! (`schema.sql`). A commit reaches the WAL without an fsync; the WAL is
+//! fsynced when SQLite checkpoints.
+//!
+//! - Process crash or SIGKILL: committed rows survive. Events still in the
+//!   in-memory queues are lost (at most 65 536 telemetry + 10 000 alerts).
+//! - Power loss or kernel panic: the database stays consistent (WAL never
+//!   corrupts under NORMAL), but the commits since the last checkpoint can
+//!   roll back, plus the queued events above.
+//!
+//! # Which file an event lands in
+//!
+//! The file is chosen by the UTC day embedded in the event's UUIDv7 id, not by
+//! the clock at write time. That keeps [`Store::get_event`], which only has the
+//! id, deterministic even for an event written just after midnight.
+//!
+//! # Retention
+//!
+//! [`Store::retention_sweep`] deletes whole day files, oldest first. It never
+//! touches a file whose day is today or later (by the injected clock), so a
+//! size cap smaller than one day's data cannot delete live data.
+
+use std::{
+    collections::VecDeque,
+    fs,
+    io::ErrorKind,
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Condvar, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    thread::JoinHandle,
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, Result};
+use jiff::{Timestamp, civil::Date, tz::TimeZone};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use trueroot_events::{EntityId, Event, EventId, Tag};
+
+use crate::clock::Clock;
+
+const SCHEMA: &str = include_str!("store/schema.sql");
+
+/// Bounded queue for exec/exit events; overflow is dropped and counted.
+pub const TELEMETRY_QUEUE: usize = 65_536;
+/// Bounded queue for alerts and coverage; overflow is counted as `dropped_alerts`.
+pub const PRIORITY_QUEUE: usize = 10_000;
+const BATCH: usize = 1_024;
+/// How often the writer re-runs the retention sweep while the daemon is up.
+const SWEEP_EVERY: Duration = Duration::from_secs(300);
+
+#[derive(Clone, Debug)]
+pub struct StoreConfig {
+    pub dir: PathBuf,
+    /// Day files older than this many days before today are deleted (today
+    /// plus this many previous days are kept).
+    pub retention_days: u32,
+    /// Total size cap over all day files (db + wal + shm).
+    pub max_bytes: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SubmitResult {
+    Queued,
+    /// An exec/exit event was dropped (queue full, store degraded or shut down).
+    DroppedTelemetry,
+    /// The priority queue overflowed; reported via `dropped_alerts()`.
+    DroppedAlert,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProcessRow {
+    pub entity_id: EntityId,
+    pub pid: u32,
+    pub parent_entity_id: Option<EntityId>,
+    pub start_ns: u64,
+    pub exe: String,
+    pub args: Vec<String>,
+    pub tags: Vec<Tag>,
+    pub orphan_of: Vec<EntityId>,
+    pub agent_session: Option<String>,
+    pub first_seen: Timestamp,
+    pub last_seen: Timestamp,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn wait<'a, T>(cv: &Condvar, g: MutexGuard<'a, T>) -> MutexGuard<'a, T> {
+    cv.wait(g).unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What may be dropped when the store is under pressure: process
+/// telemetry, and file changes that are not findings.
+pub(crate) fn is_telemetry(e: &Event) -> bool {
+    match e.event.action.as_str() {
+        "exec" | "exit" | "net_flow" | "connect" => true,
+        "file_change" => !e
+            .lineage
+            .as_ref()
+            .and_then(|l| l.fim.as_ref())
+            .is_some_and(|f| f.verdict.is_finding()),
+        _ => false,
+    }
+}
+
+fn day_of(ts: Timestamp) -> Date {
+    TimeZone::UTC.to_datetime(ts).date()
+}
+
+fn ts_ns(ts: Timestamp) -> i64 {
+    // i64 nanoseconds cover years 1677..2262.
+    ts.as_nanosecond() as i64
+}
+
+fn ns_ts(ns: i64) -> Timestamp {
+    Timestamp::from_nanosecond(i128::from(ns)).unwrap_or(Timestamp::UNIX_EPOCH)
+}
+
+/// `SQLITE_FULL`, or an I/O error while the filesystem holding the store has
+/// no free blocks: a real ENOSPC on the WAL can surface as `SQLITE_IOERR_*`,
+/// which carries no errno.
+fn is_disk_full(e: &rusqlite::Error, fs_full: impl FnOnce() -> bool) -> bool {
+    match e {
+        rusqlite::Error::SqliteFailure(f, _) => match f.code {
+            rusqlite::ErrorCode::DiskFull => true,
+            rusqlite::ErrorCode::SystemIoFailure => fs_full(),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// True when `dir`'s filesystem has no blocks available to non-root.
+fn fs_full(dir: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let mut st = std::mem::MaybeUninit::<libc::statvfs>::zeroed();
+    // SAFETY: `c` is a valid NUL-terminated path and `st` is writable.
+    if unsafe { libc::statvfs(c.as_ptr(), st.as_mut_ptr()) } != 0 {
+        return false;
+    }
+    // SAFETY: statvfs returned 0, so it filled `st`.
+    unsafe { st.assume_init() }.f_bavail == 0
+}
+
+/// The file a day's events are written to: the id's day clamped to
+/// `[today - retention_days, today]`. An id with no day, a future id, or an id
+/// older than retention would otherwise create a file the sweep deletes (or
+/// never deletes) behind the producer's back.
+fn clamp_day(day: Option<Date>, today: Date, retention_days: u32) -> Date {
+    let oldest = today
+        .checked_sub(jiff::Span::new().days(i64::from(retention_days)))
+        .unwrap_or(today);
+    // Older than retention goes to *today*, not `oldest`: the oldest retained
+    // file is the first one the size cap evicts.
+    day.filter(|d| *d >= oldest).map_or(today, |d| d.min(today))
+}
+
+#[derive(Default)]
+struct Queues {
+    prio: VecDeque<Event>,
+    tele: VecDeque<Event>,
+    paused: bool,
+    shutdown: bool,
+    busy: bool,
+}
+
+struct Shared {
+    q: Mutex<Queues>,
+    /// Signalled when work arrives, on resume and on shutdown.
+    work: Condvar,
+    /// Signalled when the writer finishes a batch.
+    idle: Condvar,
+    dropped_telemetry: AtomicU64,
+    dropped_alerts: AtomicU64,
+    degraded: AtomicBool,
+    /// Writer batches that panicked. Non-zero means events were lost and the
+    /// daemon should report the store as unhealthy.
+    writer_failures: AtomicU64,
+}
+
+struct Inner {
+    cfg: StoreConfig,
+    clock: Arc<dyn Clock>,
+    shared: Arc<Shared>,
+    /// The writer's open day file. Shared with the sweep so a file is closed
+    /// before it is deleted.
+    conn: Mutex<Option<(Date, Connection)>>,
+}
+
+/// Cheap handle producers use to enqueue events.
+#[derive(Clone)]
+pub struct StoreHandle {
+    shared: Arc<Shared>,
+}
+
+pub struct Store {
+    inner: Arc<Inner>,
+    writer: Option<JoinHandle<()>>,
+}
+
+impl StoreHandle {
+    pub fn submit(&self, e: Event) -> SubmitResult {
+        let s = &*self.shared;
+        let telemetry = is_telemetry(&e);
+        if telemetry && s.degraded.load(Ordering::Relaxed) {
+            s.dropped_telemetry.fetch_add(1, Ordering::Relaxed);
+            return SubmitResult::DroppedTelemetry;
+        }
+        let mut q = lock(&s.q);
+        if q.shutdown {
+            drop(q);
+            return count_drop(s, telemetry);
+        }
+        if telemetry {
+            if q.tele.len() >= TELEMETRY_QUEUE {
+                drop(q);
+                return count_drop(s, true);
+            }
+            q.tele.push_back(e);
+        } else {
+            if q.prio.len() >= PRIORITY_QUEUE {
+                drop(q);
+                return count_drop(s, false);
+            }
+            q.prio.push_back(e);
+        }
+        drop(q);
+        s.work.notify_one();
+        SubmitResult::Queued
+    }
+
+    pub fn dropped_telemetry(&self) -> u64 {
+        self.shared.dropped_telemetry.load(Ordering::Relaxed)
+    }
+
+    pub fn dropped_alerts(&self) -> u64 {
+        self.shared.dropped_alerts.load(Ordering::Relaxed)
+    }
+
+    /// True after ENOSPC (see `Store::store_degraded`). Note: if today's file
+    /// alone fills the disk, nothing older can be swept, so this stays set
+    /// until the next UTC day.
+    pub fn store_degraded(&self) -> bool {
+        self.shared.degraded.load(Ordering::Relaxed)
+    }
+
+    /// Writer batches that panicked; see `Store::writer_failures`.
+    pub fn writer_failures(&self) -> u64 {
+        self.shared.writer_failures.load(Ordering::Relaxed)
+    }
+}
+
+/// The store as a pipeline sink. A refused event is already counted in the
+/// store's own drop counters (reported in coverage), so it is not also a
+/// sink failure here.
+impl crate::pipeline::EventSink for StoreHandle {
+    fn write(&mut self, event: &Event) -> std::io::Result<()> {
+        self.submit(event.clone());
+        Ok(())
+    }
+}
+
+fn count_drop(s: &Shared, telemetry: bool) -> SubmitResult {
+    if telemetry {
+        s.dropped_telemetry.fetch_add(1, Ordering::Relaxed);
+        SubmitResult::DroppedTelemetry
+    } else {
+        s.dropped_alerts.fetch_add(1, Ordering::Relaxed);
+        SubmitResult::DroppedAlert
+    }
+}
+
+impl Store {
+    /// Creates `cfg.dir` (mode 0700) if needed, opens today's file and starts
+    /// the writer thread.
+    pub fn open(cfg: StoreConfig, clock: Arc<dyn Clock>) -> Result<Store> {
+        // The daemon runs as root, so the directory must be root-owned (the
+        // effective uid); a symlink or a directory owned by someone else is
+        // refused. Day files hold command lines, so tighten to 0700.
+        // SAFETY: geteuid has no preconditions.
+        let owner = unsafe { libc::geteuid() };
+        // Created 0700 from the start; `ensure_dir` is then a no-op on a new dir.
+        // Only the leaf is created here; a missing parent is the operator's
+        // (or the unit's StateDirectory=) to provide.
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&cfg.dir)
+            .or_else(|e| match e.kind() {
+                std::io::ErrorKind::AlreadyExists => Ok(()),
+                _ => Err(e),
+            })
+            .with_context(|| format!("creating store dir {}", cfg.dir.display()))?;
+        crate::secure::ensure_dir(&cfg.dir, owner)
+            .and_then(|()| fs::set_permissions(&cfg.dir, fs::Permissions::from_mode(0o700)))
+            .with_context(|| format!("securing store dir {}", cfg.dir.display()))?;
+        let today = day_of(clock.now_utc());
+        let conn = open_day(&cfg.dir, today)?;
+        let shared = Arc::new(Shared {
+            q: Mutex::new(Queues::default()),
+            work: Condvar::new(),
+            idle: Condvar::new(),
+            dropped_telemetry: AtomicU64::new(0),
+            dropped_alerts: AtomicU64::new(0),
+            degraded: AtomicBool::new(false),
+            writer_failures: AtomicU64::new(0),
+        });
+        let inner = Arc::new(Inner {
+            cfg,
+            clock,
+            shared,
+            conn: Mutex::new(Some((today, conn))),
+        });
+        let w = inner.clone();
+        let writer = std::thread::Builder::new()
+            .name("trueroot-store".into())
+            .spawn(move || w.writer_loop())
+            .context("spawning store writer")?;
+        Ok(Store {
+            inner,
+            writer: Some(writer),
+        })
+    }
+
+    pub fn handle(&self) -> StoreHandle {
+        StoreHandle {
+            shared: self.inner.shared.clone(),
+        }
+    }
+
+    pub fn dropped_telemetry(&self) -> u64 {
+        self.handle().dropped_telemetry()
+    }
+
+    pub fn dropped_alerts(&self) -> u64 {
+        self.handle().dropped_alerts()
+    }
+
+    /// True after ENOSPC: telemetry writes are stopped until a retention sweep
+    /// frees a file. The daemon keeps running.
+    pub fn store_degraded(&self) -> bool {
+        self.handle().store_degraded()
+    }
+
+    /// Number of writer batches that panicked (their events are counted in
+    /// the drop counters). Non-zero means the store needs attention.
+    pub fn writer_failures(&self) -> u64 {
+        self.inner.shared.writer_failures.load(Ordering::Relaxed)
+    }
+
+    /// Blocks until everything queued so far is written. Hangs if the writer
+    /// is paused with events queued: call `resume_writer` first.
+    pub fn flush(&self) {
+        let s = &*self.inner.shared;
+        let mut q = lock(&s.q);
+        while !q.prio.is_empty() || !q.tele.is_empty() || q.busy {
+            q = wait(&s.idle, q);
+        }
+    }
+
+    /// Test hook: stops the writer from draining the queues.
+    #[cfg(feature = "test-hooks")]
+    pub fn pause_writer(&self) {
+        lock(&self.inner.shared.q).paused = true;
+    }
+
+    /// Test hook: undo `pause_writer`.
+    #[cfg(feature = "test-hooks")]
+    pub fn resume_writer(&self) {
+        lock(&self.inner.shared.q).paused = false;
+        self.inner.shared.work.notify_all();
+    }
+
+    /// Looks the event up in the day file named by its UUIDv7 timestamp. An
+    /// id whose day was clamped on write (older than retention, in the
+    /// future, or out of range) is also looked for in the clamped file and
+    /// in today's.
+    pub fn get_event(&self, id: &EventId) -> Option<Event> {
+        self.view()
+            .get_event(id)
+            .inspect_err(|e| log::warn!("store: get_event {id}: {e}"))
+            .ok()
+            .flatten()
+    }
+
+    /// Searches today's file, then each earlier file still on disk.
+    pub fn process(&self, id: &EntityId) -> Option<ProcessRow> {
+        self.view()
+            .process(id)
+            .inspect_err(|e| log::warn!("store: process {id}: {e}"))
+            .ok()
+            .flatten()
+    }
+
+    fn view(&self) -> StoreReader {
+        StoreReader {
+            dir: self.inner.cfg.dir.clone(),
+            retention_days: self.inner.cfg.retention_days,
+            clock: self.inner.clock.clone(),
+        }
+    }
+
+    /// Deletes whole day files, oldest first, while the oldest is more than
+    /// `retention_days` old or the total size exceeds `max_bytes`. Today's
+    /// file is never deleted. Returns the day-file paths removed.
+    pub fn retention_sweep(&self) -> Result<Vec<PathBuf>> {
+        self.inner.sweep()
+    }
+}
+
+/// Why a read-only store query could not be answered. Distinct from "not
+/// found", so a caller never reports an unreadable store as an empty one.
+#[derive(Debug, thiserror::Error)]
+pub enum ReadError {
+    #[error(
+        "permission denied reading {}: the store is root-only (dir 0700, day files 0600); run as root, e.g. with sudo",
+        .0.display()
+    )]
+    PermissionDenied(PathBuf),
+    #[error("store {} does not exist (has the daemon run on this host?)", .0.display())]
+    Missing(PathBuf),
+    #[error("{0}")]
+    Other(String),
+}
+
+/// Read-only access to a store directory: opens nothing for writing and
+/// creates nothing, so an unprivileged CLI can use it. Reads the day files
+/// the writer produced.
+pub struct StoreReader {
+    dir: PathBuf,
+    retention_days: u32,
+    clock: Arc<dyn Clock>,
+}
+
+impl StoreReader {
+    /// Fails with [`ReadError::PermissionDenied`] or [`ReadError::Missing`]
+    /// when `dir` cannot be listed.
+    pub fn open(
+        dir: PathBuf,
+        retention_days: u32,
+        clock: Arc<dyn Clock>,
+    ) -> Result<Self, ReadError> {
+        match fs::read_dir(&dir) {
+            Ok(_) => Ok(Self {
+                dir,
+                retention_days,
+                clock,
+            }),
+            Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+                Err(ReadError::PermissionDenied(dir))
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => Err(ReadError::Missing(dir)),
+            Err(e) => Err(ReadError::Other(format!("reading {}: {e}", dir.display()))),
+        }
+    }
+
+    /// The store the daemon writes: `cfg.store_dir()` with its retention.
+    pub fn from_config(cfg: &crate::config::Config) -> Result<Self, ReadError> {
+        Self::open(
+            cfg.store_dir(),
+            u32::try_from(cfg.retention_days).unwrap_or(u32::MAX),
+            Arc::new(crate::clock::SystemClock),
+        )
+    }
+
+    pub fn retention_days(&self) -> u32 {
+        self.retention_days
+    }
+
+    /// See [`Store::get_event`]. `Ok(None)` only when every day file was
+    /// searched without error; an unreadable day file is an `Err`.
+    pub fn get_event(&self, id: &EventId) -> Result<Option<Event>, ReadError> {
+        let today = day_of(self.clock.now_utc());
+        let first = id
+            .day()
+            .into_iter()
+            .chain([clamp_day(id.day(), today, self.retention_days), today]);
+        // Clamped events may sit in a file the clock has since moved past:
+        // fall back to every remaining day file, newest first. Built lazily,
+        // only once the first three probes have missed.
+        let rest = std::iter::once(()).flat_map(|()| {
+            let mut rest: Vec<Date> = list_days(&self.dir).into_iter().map(|(d, _)| d).collect();
+            rest.sort_unstable_by(|a, b| b.cmp(a));
+            rest
+        });
+        let mut seen = Vec::new();
+        let mut first_err = None;
+        for d in first.chain(rest) {
+            if seen.contains(&d) {
+                continue;
+            }
+            seen.push(d);
+            let found = self.reader(d).and_then(|conn| {
+                let Some(conn) = conn else { return Ok(None) };
+                let json: Option<String> = conn
+                    .query_row(
+                        "SELECT json FROM events WHERE event_id = ?1",
+                        [id.to_string()],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| ReadError::Other(format!("querying {d}: {e}")))?;
+                json.map(|j| {
+                    serde_json::from_str(&j)
+                        .map_err(|e| ReadError::Other(format!("event {id} does not parse: {e}")))
+                })
+                .transpose()
+            });
+            match found {
+                Ok(Some(e)) => return Ok(Some(e)),
+                Ok(None) => {}
+                Err(e) => first_err = first_err.or(Some(e)),
+            }
+        }
+        first_err.map_or(Ok(None), Err)
+    }
+
+    /// See [`Store::process`].
+    pub fn process(&self, id: &EntityId) -> Result<Option<ProcessRow>, ReadError> {
+        let mut first_err = None;
+        for d in self.days_today_first() {
+            let found = self.reader(d).and_then(|conn| {
+                let Some(conn) = conn else { return Ok(None) };
+                query_process(&conn, id)
+                    .map_err(|e| ReadError::Other(format!("process {id} in {d}: {e}")))
+            });
+            match found {
+                Ok(Some(p)) => return Ok(Some(p)),
+                Ok(None) => {}
+                Err(e) => first_err = first_err.or(Some(e)),
+            }
+        }
+        first_err.map_or(Ok(None), Err)
+    }
+
+    /// The newest `coverage` event (by event time) across all day files.
+    pub fn latest_coverage(&self) -> Result<Option<Event>, ReadError> {
+        let mut days: Vec<Date> = list_days(&self.dir).into_iter().map(|(d, _)| d).collect();
+        days.sort_unstable_by(|a, b| b.cmp(a));
+        let mut first_err = None;
+        for d in days {
+            let found = self.reader(d).and_then(|conn| {
+                let Some(conn) = conn else { return Ok(None) };
+                let json: Option<String> = conn
+                    .query_row(
+                        "SELECT json FROM events WHERE kind = 'coverage' \
+                         ORDER BY ts DESC LIMIT 1",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| ReadError::Other(format!("querying {d}: {e}")))?;
+                json.map(|j| {
+                    serde_json::from_str(&j).map_err(|e| {
+                        ReadError::Other(format!("coverage event does not parse: {e}"))
+                    })
+                })
+                .transpose()
+            });
+            match found {
+                Ok(Some(e)) => return Ok(Some(e)),
+                Ok(None) => {}
+                Err(e) => first_err = first_err.or(Some(e)),
+            }
+        }
+        first_err.map_or(Ok(None), Err)
+    }
+
+    /// Today first, then newest to oldest.
+    fn days_today_first(&self) -> Vec<Date> {
+        let mut days: Vec<Date> = list_days(&self.dir).into_iter().map(|(d, _)| d).collect();
+        days.sort_unstable_by(|a, b| b.cmp(a));
+        let today = day_of(self.clock.now_utc());
+        days.sort_by_key(|d| if *d == today { 0 } else { 1 });
+        days
+    }
+
+    /// `Ok(None)` when the day has no file.
+    fn reader(&self, day: Date) -> Result<Option<Connection>, ReadError> {
+        let path = day_path(&self.dir, day);
+        // A plain open first, so a root-only file is reported as such rather
+        // than as a SQLite "unable to open".
+        match fs::File::open(&path) {
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+                return Err(ReadError::PermissionDenied(path));
+            }
+            Err(e) => return Err(ReadError::Other(format!("opening {}: {e}", path.display()))),
+        }
+        let conn = Connection::open_with_flags(
+            &path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .map_err(|e| ReadError::Other(format!("opening {}: {e}", path.display())))?;
+        conn.busy_timeout(Duration::from_secs(5))
+            .map_err(|e| ReadError::Other(format!("opening {}: {e}", path.display())))?;
+        Ok(Some(conn))
+    }
+}
+
+impl Drop for Store {
+    fn drop(&mut self) {
+        {
+            let mut q = lock(&self.inner.shared.q);
+            q.shutdown = true;
+            q.paused = false;
+        }
+        self.inner.shared.work.notify_all();
+        if let Some(w) = self.writer.take() {
+            let _ = w.join();
+        }
+    }
+}
+
+fn query_process(conn: &Connection, id: &EntityId) -> rusqlite::Result<Option<ProcessRow>> {
+    conn.query_row(
+        "SELECT pid, parent_entity_id, start_ns, exe, args_json, tags, orphan_of, \
+                agent_session, first_seen, last_seen \
+         FROM processes WHERE entity_id = ?1",
+        [id.as_str()],
+        |r| {
+            let json = |i: usize| -> rusqlite::Result<String> { r.get(i) };
+            let parse = |s: String| {
+                serde_json::from_str::<serde_json::Value>(&s).map_err(|e| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        0,
+                        rusqlite::types::Type::Text,
+                        e.into(),
+                    )
+                })
+            };
+            let args: Vec<String> = serde_json::from_value(parse(json(4)?)?).unwrap_or_default();
+            let tags: Vec<Tag> = serde_json::from_value(parse(json(5)?)?).unwrap_or_default();
+            let orphan_of: Vec<EntityId> =
+                serde_json::from_value(parse(json(6)?)?).unwrap_or_default();
+            let parent: Option<String> = r.get(1)?;
+            Ok(ProcessRow {
+                entity_id: id.clone(),
+                pid: r.get::<_, i64>(0)? as u32,
+                parent_entity_id: parent.and_then(|p| serde_json::from_value(p.into()).ok()),
+                start_ns: r.get::<_, i64>(2)? as u64,
+                exe: r.get(3)?,
+                args,
+                tags,
+                orphan_of,
+                agent_session: r.get(7)?,
+                first_seen: ns_ts(r.get(8)?),
+                last_seen: ns_ts(r.get(9)?),
+            })
+        },
+    )
+    .optional()
+}
+
+fn day_path(dir: &Path, day: Date) -> PathBuf {
+    dir.join(format!("events-{day}.db"))
+}
+
+/// `(day, bytes of db + wal + shm)` for every `events-YYYY-MM-DD.db` in `dir`.
+fn list_days(dir: &Path) -> Vec<(Date, u64)> {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut out: Vec<(Date, u64)> = rd
+        .filter_map(|e| {
+            let name = e.ok()?.file_name().into_string().ok()?;
+            let day: Date = name
+                .strip_prefix("events-")?
+                .strip_suffix(".db")?
+                .parse()
+                .ok()?;
+            let bytes = ["", "-wal", "-shm"]
+                .iter()
+                .filter_map(|sfx| {
+                    fs::metadata(format!("{}{sfx}", day_path(dir, day).display())).ok()
+                })
+                .map(|m| m.len())
+                .sum();
+            Some((day, bytes))
+        })
+        .collect();
+    out.sort_unstable();
+    out
+}
+
+/// Opens (creating, mode 0600) one day's database and applies the schema.
+fn open_day(dir: &Path, day: Date) -> Result<Connection> {
+    let path = day_path(dir, day);
+    // SQLite copies the main file's mode to -wal/-shm, so creating it 0600
+    // first keeps command lines out of group/world reach.
+    fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path)
+        .with_context(|| format!("creating {}", path.display()))?;
+    let conn = Connection::open_with_flags(
+        &path,
+        OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .with_context(|| format!("opening {}", path.display()))?;
+    conn.busy_timeout(Duration::from_secs(5))?;
+    conn.execute_batch(SCHEMA)
+        .with_context(|| format!("applying schema to {}", path.display()))?;
+    Ok(conn)
+}
+
+impl Inner {
+    fn writer_loop(&self) {
+        let s = &*self.shared;
+        let mut last_sweep = Instant::now();
+        loop {
+            let batch = {
+                let mut q = lock(&s.q);
+                loop {
+                    let has_work = !q.prio.is_empty() || !q.tele.is_empty();
+                    if q.shutdown && !has_work {
+                        return;
+                    }
+                    if has_work && !q.paused {
+                        break;
+                    }
+                    q = wait(&s.work, q);
+                }
+                q.busy = true;
+                let mut batch = Vec::with_capacity(BATCH.min(q.prio.len() + q.tele.len()));
+                while batch.len() < BATCH {
+                    match q.prio.pop_front().or_else(|| q.tele.pop_front()) {
+                        Some(e) => batch.push(e),
+                        None => break,
+                    }
+                }
+                batch
+            };
+            // A panic must not leave `busy` set (flush() would hang) or kill
+            // the thread (persistence would silently stop).
+            let (n_tele, n_alert) = batch.iter().fold((0u64, 0u64), |(t, a), e| {
+                if is_telemetry(e) {
+                    (t + 1, a)
+                } else {
+                    (t, a + 1)
+                }
+            });
+            let opened_new = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.write_batch(batch)
+            })) {
+                Ok(v) => v,
+                Err(_) => {
+                    log::error!("store: writer panicked; batch counted as dropped");
+                    s.writer_failures.fetch_add(1, Ordering::Relaxed);
+                    // Upper bound: part of the batch may have committed.
+                    s.dropped_telemetry.fetch_add(n_tele, Ordering::Relaxed);
+                    s.dropped_alerts.fetch_add(n_alert, Ordering::Relaxed);
+                    false
+                }
+            };
+            {
+                let mut q = lock(&s.q);
+                q.busy = false;
+            }
+            s.idle.notify_all();
+            if opened_new || last_sweep.elapsed() >= SWEEP_EVERY {
+                last_sweep = Instant::now();
+                if let Err(e) = self.sweep() {
+                    log::warn!("store: retention sweep failed: {e:#}");
+                }
+            }
+        }
+    }
+
+    /// Writes a batch, switching day files as needed. Returns true when a new
+    /// day file was opened.
+    fn write_batch(&self, batch: Vec<Event>) -> bool {
+        let mut opened_new = false;
+        let today = day_of(self.clock.now_utc());
+        let retention = self.cfg.retention_days;
+        // A past day whose file is gone (evicted, or never written) is not
+        // re-created: it would be the oldest file and the next sweep would
+        // delete it with the alert inside. Write to today instead; `get_event`
+        // falls back to scanning every day file.
+        let day_for = |e: &Event| {
+            let day = clamp_day(e.event.id.day(), today, retention);
+            if day < today && !day_path(&self.cfg.dir, day).exists() {
+                today
+            } else {
+                day
+            }
+        };
+        let mut rest = batch.as_slice();
+        while let Some(first) = rest.first() {
+            let day = day_for(first);
+            let n = rest.iter().take_while(|e| day_for(e) == day).count();
+            let (group, tail) = rest.split_at(n);
+            rest = tail;
+            self.write_group(day, group, &mut opened_new);
+        }
+        opened_new
+    }
+
+    fn write_group(&self, day: Date, group: &[Event], opened_new: &mut bool) {
+        let mut guard = lock(&self.conn);
+        if guard.as_ref().map(|(d, _)| *d) != Some(day) {
+            *guard = None; // close (and checkpoint) the previous file
+            match open_day(&self.cfg.dir, day) {
+                Ok(c) => {
+                    *guard = Some((day, c));
+                    *opened_new = true;
+                }
+                Err(e) => {
+                    log::error!("store: {e:#}");
+                    self.account_lost(group.iter());
+                    return;
+                }
+            }
+        }
+        let Some((_, conn)) = guard.as_mut() else {
+            return;
+        };
+
+        let degraded = self.shared.degraded.load(Ordering::Relaxed);
+        let (tele, alerts): (Vec<&Event>, Vec<&Event>) =
+            group.iter().partition(|e| is_telemetry(e));
+        let mut to_write: Vec<&Event> = alerts;
+        if degraded {
+            self.shared
+                .dropped_telemetry
+                .fetch_add(tele.len() as u64, Ordering::Relaxed);
+        } else {
+            to_write.extend(tele);
+        }
+        if to_write.is_empty() {
+            return;
+        }
+        match insert_events(conn, &to_write) {
+            Ok(()) => {}
+            Err(e) if is_disk_full(&e, || fs_full(&self.cfg.dir)) => {
+                log::error!("store: disk full ({e}); telemetry writes stopped, store_degraded");
+                self.shared.degraded.store(true, Ordering::Relaxed);
+                // Alerts get one more try on their own.
+                let (t, a): (Vec<&Event>, Vec<&Event>) =
+                    to_write.into_iter().partition(|e| is_telemetry(e));
+                self.shared
+                    .dropped_telemetry
+                    .fetch_add(t.len() as u64, Ordering::Relaxed);
+                if !a.is_empty()
+                    && let Err(e2) = insert_events(conn, &a)
+                {
+                    log::error!("store: alert write failed while degraded: {e2}");
+                    self.shared
+                        .dropped_alerts
+                        .fetch_add(a.len() as u64, Ordering::Relaxed);
+                }
+            }
+            Err(e) => {
+                log::error!("store: write failed: {e}");
+                self.account_lost(to_write.into_iter());
+            }
+        }
+    }
+
+    fn account_lost<'a>(&self, events: impl Iterator<Item = &'a Event>) {
+        for e in events {
+            let ctr = if is_telemetry(e) {
+                &self.shared.dropped_telemetry
+            } else {
+                &self.shared.dropped_alerts
+            };
+            ctr.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn sweep(&self) -> Result<Vec<PathBuf>> {
+        let today = day_of(self.clock.now_utc());
+        let files = list_days(&self.cfg.dir);
+        let mut total: u64 = files.iter().map(|(_, b)| b).sum();
+        let mut deleted = Vec::new();
+        let mut guard = lock(&self.conn);
+        for (day, bytes) in files {
+            // Sorted ascending: everything after this is younger. Today (and
+            // any future-dated file from clock skew) is never deleted.
+            if day >= today {
+                break;
+            }
+            let age_days = i64::from(today.since(day)?.get_days());
+            if age_days <= i64::from(self.cfg.retention_days) && total <= self.cfg.max_bytes {
+                break;
+            }
+            if guard.as_ref().is_some_and(|(d, _)| *d == day) {
+                *guard = None;
+            }
+            let db = day_path(&self.cfg.dir, day);
+            for sfx in ["-wal", "-shm"] {
+                remove_if_present(Path::new(&format!("{}{sfx}", db.display())))?;
+            }
+            remove_if_present(&db)?;
+            total = total.saturating_sub(bytes);
+            deleted.push(db);
+        }
+        if !deleted.is_empty() {
+            self.shared.degraded.store(false, Ordering::Relaxed);
+        }
+        Ok(deleted)
+    }
+}
+
+fn remove_if_present(p: &Path) -> Result<()> {
+    match fs::remove_file(p) {
+        Err(e) if e.kind() != ErrorKind::NotFound => {
+            Err(e).with_context(|| format!("removing {}", p.display()))
+        }
+        _ => Ok(()),
+    }
+}
+
+fn insert_events(conn: &mut Connection, events: &[&Event]) -> rusqlite::Result<()> {
+    let tx = conn.transaction()?;
+    {
+        let mut ins_event = tx.prepare(
+            "INSERT OR IGNORE INTO events (event_id, ts, entity_id, kind, rule_id, json) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        )?;
+        let mut upsert_proc = tx.prepare(
+            "INSERT INTO processes (entity_id, pid, parent_entity_id, start_ns, exe, args_json, \
+                                    tags, orphan_of, agent_session, first_seen, last_seen) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10) \
+             ON CONFLICT(entity_id) DO UPDATE SET \
+                 exe = excluded.exe, args_json = excluded.args_json, tags = excluded.tags, \
+                 orphan_of = excluded.orphan_of, agent_session = excluded.agent_session, \
+                 last_seen = max(last_seen, excluded.last_seen)",
+        )?;
+        let mut touch_proc =
+            tx.prepare("UPDATE processes SET last_seen = max(last_seen, ?1) WHERE entity_id = ?2")?;
+        for e in events {
+            let body = serde_json::to_string(e)
+                .map_err(|err| rusqlite::Error::ToSqlConversionFailure(err.into()))?;
+            let at = ts_ns(e.timestamp);
+            let entity = e.process.as_ref().map(|p| p.entity_id.as_str());
+            ins_event.execute(params![
+                e.event.id.to_string(),
+                at,
+                entity,
+                e.event.action,
+                e.rule.as_ref().map(|r| r.id.as_str()),
+                body,
+            ])?;
+            let Some(p) = &e.process else { continue };
+            if e.event.action == "exec" {
+                let lin = e.lineage.as_ref();
+                let args = json(&p.args);
+                let tags = lin
+                    .and_then(|l| l.tags.as_ref())
+                    .cloned()
+                    .unwrap_or_default();
+                let orphan = lin.map(|l| l.orphan_of.clone()).unwrap_or_default();
+                let start_ns: u64 = p
+                    .entity_id
+                    .as_str()
+                    .rsplit('-')
+                    .next()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+                upsert_proc.execute(params![
+                    p.entity_id.as_str(),
+                    i64::from(p.pid),
+                    p.parent.as_ref().map(|x| x.entity_id.as_str()),
+                    start_ns as i64,
+                    p.executable,
+                    args,
+                    json(&tags),
+                    json(&orphan),
+                    lin.and_then(|l| l.agent_session.as_deref()),
+                    at,
+                ])?;
+            } else {
+                touch_proc.execute(params![at, p.entity_id.as_str()])?;
+            }
+        }
+    }
+    tx.commit()
+}
+
+fn json<T: serde::Serialize>(v: &T) -> String {
+    serde_json::to_string(v).unwrap_or_else(|_| "[]".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use trueroot_events::{Lineage, Process};
+
+    use super::*;
+    use crate::clock::FakeClock;
+
+    fn exec(at: Timestamp, pid: u32, pad: usize) -> Event {
+        Event::process_exec(
+            at,
+            EventId::new_at(at),
+            Process {
+                entity_id: EntityId::new("0123456789abcdef", pid, 1),
+                pid,
+                executable: "x".repeat(pad),
+                args: vec![],
+                parent: None,
+                exit_code: None,
+            },
+            None,
+            Lineage::new(vec![]),
+        )
+    }
+
+    /// W4: flows and allowed connects are rate-limited telemetry; a
+    /// would-deny is an alert.
+    #[test]
+    fn net_flow_and_connect_are_telemetry_and_egress_match_is_not() {
+        let mut e = exec(Timestamp::UNIX_EPOCH, 1, 1);
+        assert!(is_telemetry(&e));
+        for (action, telemetry) in [
+            ("exit", true),
+            ("net_flow", true),
+            ("connect", true),
+            ("egress_match", false),
+            ("policy_match", false),
+            ("coverage", false),
+        ] {
+            e.event.action = action.to_string();
+            assert_eq!(is_telemetry(&e), telemetry, "{action}");
+        }
+    }
+
+    #[test]
+    fn day_file_is_wal_synchronous_normal_and_mode_0600() {
+        let dir = tempfile::tempdir().unwrap();
+        let day: Date = "2026-11-24".parse().unwrap();
+        let conn = open_day(dir.path(), day).unwrap();
+        let mode: String = conn
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap();
+        let sync: i64 = conn
+            .query_row("PRAGMA synchronous", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!((mode.as_str(), sync), ("wal", 1), "1 = NORMAL");
+        let perm = fs::metadata(day_path(dir.path(), day))
+            .unwrap()
+            .permissions();
+        assert_eq!(perm.mode() & 0o777, 0o600);
+    }
+
+    #[test]
+    fn io_error_counts_as_disk_full_only_when_the_filesystem_is_full() {
+        let io = |code| rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(code), None);
+        // 10 = SQLITE_IOERR, 13 = SQLITE_FULL, 1 = SQLITE_ERROR.
+        assert!(is_disk_full(&io(13), || false));
+        assert!(is_disk_full(&io(10), || true));
+        assert!(!is_disk_full(&io(10), || false));
+        assert!(!is_disk_full(&io(1), || true));
+        assert!(!is_disk_full(&rusqlite::Error::QueryReturnedNoRows, || {
+            true
+        }));
+    }
+
+    #[test]
+    fn clamp_day_bounds_the_write_day() {
+        let d = |s: &str| -> Date { s.parse().unwrap() };
+        let today = d("2026-11-24");
+        assert_eq!(clamp_day(Some(d("2026-11-20")), today, 30), d("2026-11-20"));
+        assert_eq!(clamp_day(Some(d("2026-10-25")), today, 30), d("2026-10-25"));
+        assert_eq!(clamp_day(Some(d("2026-10-24")), today, 30), today);
+        assert_eq!(clamp_day(Some(d("2027-06-01")), today, 30), today);
+        assert_eq!(clamp_day(None, today, 30), today);
+        assert_eq!(clamp_day(Some(d("2026-11-23")), today, 0), today);
+    }
+
+    #[test]
+    fn disk_full_degrades_and_stops_telemetry() {
+        let at: Timestamp = "2026-11-24T10:00:00Z".parse().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = StoreConfig {
+            dir: dir.path().to_path_buf(),
+            retention_days: 30,
+            max_bytes: u64::MAX,
+        };
+        let store = Store::open(cfg, Arc::new(FakeClock::new(at))).unwrap();
+        // Cap the database a few pages above its current size: a stand-in for
+        // a full disk that raises the same SQLITE_FULL.
+        {
+            let mut g = lock(&store.inner.conn);
+            let (_, conn) = g.as_mut().unwrap();
+            let pages: i64 = conn
+                .query_row("PRAGMA page_count", [], |r| r.get(0))
+                .unwrap();
+            conn.pragma_update(None, "max_page_count", pages + 4)
+                .unwrap();
+        }
+        let batch: Vec<Event> = (0..400).map(|i| exec(at, i, 400)).collect();
+        store.inner.write_batch(batch);
+        assert!(store.store_degraded());
+        assert!(store.dropped_telemetry() > 0);
+        let dropped = store.dropped_telemetry();
+
+        // Further telemetry is refused at submit, and counted.
+        assert_eq!(
+            store.handle().submit(exec(at, 999, 10)),
+            SubmitResult::DroppedTelemetry
+        );
+        assert_eq!(store.dropped_telemetry(), dropped + 1);
+
+        // A sweep that frees a file clears the flag.
+        let old = at - jiff::SignedDuration::from_hours(24 * 40);
+        drop(open_day(dir.path(), day_of(old)).unwrap());
+        assert_eq!(store.retention_sweep().unwrap().len(), 1);
+        assert!(!store.store_degraded());
+    }
+
+    /// Under pressure the store drops telemetry first: a file change is
+    /// telemetry unless it is a finding.
+    #[test]
+    fn file_change_is_telemetry_unless_finding() {
+        use trueroot_events::{File, Fim, FimMode, FimOp, FimVerdict};
+        let at: Timestamp = "2026-12-01T12:00:00Z".parse().unwrap();
+        let change = |verdict| {
+            let fim = Fim {
+                op: FimOp::CloseWrite,
+                set: "accounts".into(),
+                verdict,
+                mode: FimMode::Audit,
+                previous: None,
+                truth: None,
+                txn: None,
+                baseline_seq: None,
+                redacted: false,
+                skipped_by_size: false,
+                adopted: None,
+            };
+            Event::file_change(
+                at,
+                EventId::new_at(at),
+                None,
+                File::default(),
+                fim,
+                None,
+                None,
+            )
+        };
+        assert!(is_telemetry(&change(FimVerdict::AcceptedPkg)));
+        assert!(is_telemetry(&change(FimVerdict::AdoptedInitial)));
+        assert!(is_telemetry(&change(FimVerdict::Recorded)));
+        assert!(!is_telemetry(&change(FimVerdict::Finding)));
+    }
+}

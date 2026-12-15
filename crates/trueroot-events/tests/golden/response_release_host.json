@@ -1,0 +1,42 @@
+{
+  "@timestamp": "2026-11-24T12:00:00.123Z",
+  "ecs": {
+    "version": "9.5.0"
+  },
+  "event": {
+    "id": "01a20d6d-5a7b-7000-8000-00000000000b",
+    "kind": "alert",
+    "category": [
+      "network"
+    ],
+    "type": [
+      "info"
+    ],
+    "action": "release_host",
+    "outcome": "failure"
+  },
+  "lineage": {
+    "schema_version": 2,
+    "response": {
+      "id": "01a20d6d-5a7b-7000-8000-0000000000a4",
+      "phase": "expired",
+      "mode": "enforce",
+      "requester": {
+        "pid": 5150,
+        "uid": 0
+      },
+      "lease_until": "2026-11-24T16:00:00.123Z",
+      "isolation": {
+        "blocked_in": 120,
+        "blocked_out": 88,
+        "would_block_in": 0,
+        "would_block_out": 0,
+        "passed_rule": 14,
+        "unparsable": 1,
+        "raw_denied": 0,
+        "allow_entries": 2
+      },
+      "reason": "isolation lease ended"
+    }
+  }
+}

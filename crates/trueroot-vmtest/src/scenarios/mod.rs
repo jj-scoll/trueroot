@@ -1,0 +1,770 @@
+//! Scenario registry and runner.
+//!
+//! Each scenario prints `ok <name> (<ms> ms)`, `FAIL <name> (<ms> ms): <why>`
+//! or, when it does not apply to the leg, `skip <name>`. A run ends with
+//! `vmtest <distro>: N passed, M failed`.
+
+use std::io::Write;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::time::Duration;
+
+use anyhow::{Result, bail};
+
+use crate::ctx::Ctx;
+
+pub mod av;
+pub mod bench;
+pub mod claims;
+pub mod coverage;
+pub mod ecs;
+pub mod failure;
+pub mod fim;
+pub mod lineage;
+pub mod loader;
+pub mod net;
+pub mod net_dns;
+pub mod net_egress;
+pub mod net_flows;
+pub mod policy;
+pub mod prevention;
+pub mod response;
+pub mod sigma;
+pub mod smoke;
+pub mod web;
+
+/// Every Lima leg (`cargo xtask vmtest --distro all`).
+pub const LEGS: &[&str] = &[
+    "fedora",
+    "debian12",
+    "ubuntu2404",
+    "ubuntu2404-nolsm",
+    "alma9",
+];
+
+/// The nixosTest leg (`nix flake check`, `nix/tests/vm.nix`). Not a Lima
+/// leg, so `cargo xtask vmtest` never starts it. A scenario that cannot run
+/// there lists `LEGS` as its distros.
+pub const NIXOS: &str = "nixos";
+
+/// Legs with BPF-LSM active (T2): every leg except `ubuntu2404-nolsm`.
+/// NixOS puts `bpf` in `lsm=` by default (`security.lsm`).
+pub const T2_LEGS: &[&str] = &["fedora", "debian12", "ubuntu2404", "alma9", NIXOS];
+
+#[derive(Clone, Copy)]
+pub struct Scenario {
+    pub name: &'static str,
+    /// Legs this scenario runs on; empty means every leg.
+    pub distros: &'static [&'static str],
+    pub run: fn(&Ctx) -> anyhow::Result<()>,
+}
+
+impl Scenario {
+    pub fn applies_to(&self, distro: &str) -> bool {
+        self.distros.is_empty() || self.distros.contains(&distro)
+    }
+}
+
+/// Every registered scenario module with its scenarios, in run order. The
+/// names are the keys of [`claims::CLAIMS`] (a unit test keeps them equal).
+pub fn by_module() -> Vec<(&'static str, &'static [Scenario])> {
+    const SMOKE: &[Scenario] = &[smoke::SCENARIO];
+    vec![
+        ("smoke", SMOKE),
+        ("loader", loader::SCENARIOS),
+        ("lineage", lineage::SCENARIOS),
+        ("coverage", coverage::SCENARIOS),
+        ("policy", policy::SCENARIOS),
+        ("failure", failure::SCENARIOS),
+        ("ecs", ecs::SCENARIOS),
+        ("sigma", sigma::SCENARIOS),
+        ("av", av::SCENARIOS),
+        ("fim", fim::SCENARIOS),
+        ("net", net::SCENARIOS),
+        ("net_flows", net_flows::SCENARIOS),
+        ("net_dns", net_dns::SCENARIOS),
+        ("net_egress", net_egress::SCENARIOS),
+        ("prevention", prevention::SCENARIOS),
+        ("response", response::SCENARIOS),
+        ("web", web::SCENARIOS),
+        ("bench", bench::SCENARIOS),
+    ]
+}
+
+/// Scenarios an `all` run leaves out because they need an input the run
+/// does not stage; run them by name. `upgrade_over_prev_pins` needs an
+/// earlier daemon build (`TRUEROOT_VMTEST_PREV_BIN`, see `xtask vmtest`).
+pub const BY_NAME_ONLY: &[&str] = &["upgrade_over_prev_pins"];
+
+/// Every registered scenario, in run order.
+pub fn all() -> Vec<Scenario> {
+    by_module()
+        .into_iter()
+        .flat_map(|(_, s)| s.iter().copied())
+        .collect()
+}
+
+/// Shard `k` of `n` (1-based) of an `all` run: `--shard K/N`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Shard {
+    pub k: usize,
+    pub n: usize,
+}
+
+impl Shard {
+    /// The whole run (`1/1`), what `run` does without `--shard`.
+    pub const WHOLE: Shard = Shard { k: 1, n: 1 };
+}
+
+impl std::str::FromStr for Shard {
+    type Err = anyhow::Error;
+
+    /// `K/N` with `1 <= K <= N`, both plain decimal.
+    fn from_str(s: &str) -> Result<Self> {
+        let num = |x: &str| {
+            (!x.is_empty() && x.bytes().all(|b| b.is_ascii_digit()))
+                .then(|| x.parse::<usize>().ok())
+                .flatten()
+        };
+        match s.split_once('/').map(|(k, n)| (num(k), num(n))) {
+            Some((Some(k), Some(n))) if (1..=n).contains(&k) => Ok(Shard { k, n }),
+            _ => bail!("invalid --shard {s:?}: expected K/N with 1 <= K <= N"),
+        }
+    }
+}
+
+/// The scenarios shard `s` of `scenarios` runs on `distro`, in run order.
+/// The scenarios that apply to `distro` are dealt by [`weight`], heaviest
+/// first, each to the shard with the least weight so far (ties to the lowest
+/// shard), so shard loads differ by at most the heaviest weight; the ones
+/// that do not apply all go to shard 1, which prints their `skip` lines.
+/// Every scenario lands in exactly one shard, and `1/1` is the whole list.
+/// With equal weights this is the round-robin deal.
+///
+/// Weighted because one scenario can outweigh a dozen: on main run
+/// 46859849481 the round-robin deal put `guard_exec_cost_reported` (217 s)
+/// in debian12 shard 2/3, which finished 120 s after the next one.
+pub fn shard<'a>(scenarios: &'a [Scenario], distro: &str, s: Shard) -> Vec<&'a Scenario> {
+    deal(scenarios, distro, s, weight)
+}
+
+/// Scenarios that take well over [`DEFAULT_SECS`]: seconds, the most any
+/// leg took on main run 46859849481 (debian12, ubuntu2404, alma9) or, for
+/// `fim_offline_change_reported_at_start`, fedora on run 46821373933. Only
+/// the shard deal reads these; a stale value costs balance, not coverage.
+pub const SLOW: &[(&str, u32)] = &[
+    ("fim_offline_change_reported_at_start", 75),
+    ("boot_assess_fallback", 51),
+    ("fim_owned_hooks_attach", 46),
+    ("fim_kf1_hook_corpus", 36),
+    ("bench_harness_smoke", 29),
+    ("policy_swap_no_gap", 27),
+    // 242 s at 20,000 execs per arm; 2,000 since, so about a tenth. Estimate.
+    ("guard_exec_cost_reported", 25),
+    ("egress_enforce_branch_is_gated", 22),
+    ("net_tagged_connect_is_per_event", 21),
+];
+
+/// The weight of a scenario [`SLOW`] does not list: about the median.
+pub const DEFAULT_SECS: u32 = 8;
+
+/// The shard-deal weight of the scenario called `name`.
+pub fn weight(name: &str) -> u32 {
+    SLOW.iter()
+        .find(|(n, _)| *n == name)
+        .map_or(DEFAULT_SECS, |(_, w)| *w)
+}
+
+/// [`shard`] with the weights given.
+fn deal<'a>(
+    scenarios: &'a [Scenario],
+    distro: &str,
+    s: Shard,
+    weight: impl Fn(&str) -> u32,
+) -> Vec<&'a Scenario> {
+    let mut order: Vec<usize> = (0..scenarios.len())
+        .filter(|&i| scenarios[i].applies_to(distro))
+        .collect();
+    // Stable: equal weights keep run order, which makes this round-robin.
+    order.sort_by_key(|&i| std::cmp::Reverse(weight(scenarios[i].name)));
+    let mut load = vec![0u32; s.n];
+    let mut owner = vec![0; scenarios.len()]; // 0-based shard; skips stay 0
+    for i in order {
+        let k = (0..s.n).min_by_key(|&k| load[k]).unwrap_or(0);
+        load[k] += weight(scenarios[i].name);
+        owner[i] = k;
+    }
+    scenarios
+        .iter()
+        .zip(owner)
+        .filter(|(_, k)| k + 1 == s.k)
+        .map(|(sc, _)| sc)
+        .collect()
+}
+
+/// Runs the scenario called `name` (or every scenario for `all`) on
+/// `ctx.distro`, writing one line per scenario and the summary to `out`.
+/// Returns the number of failures. Unknown scenario or distro names are
+/// errors, so a typo never reads as "0 failed".
+pub fn run(
+    scenarios: &[Scenario],
+    name: &str,
+    ctx: &Ctx,
+    out: &mut impl Write,
+    clock: &mut dyn FnMut() -> Duration,
+) -> Result<usize> {
+    run_shard(
+        &[("", scenarios)],
+        name,
+        Shard::WHOLE,
+        None,
+        ctx,
+        out,
+        clock,
+    )
+}
+
+/// [`run`] limited to shard `s` of `all` (see [`shard`]) and, with `modules`,
+/// to the scenarios of those modules of `groups` (see [`by_module`]); the
+/// modules are chosen before the shard deal, so the shards split only what
+/// runs. A module name `groups` lacks is an error. `clock` returns
+/// monotonic time since an arbitrary origin; each scenario's line carries the
+/// difference between two reads around it.
+pub fn run_shard(
+    groups: &[(&str, &[Scenario])],
+    name: &str,
+    shard_of: Shard,
+    modules: Option<&[&str]>,
+    ctx: &Ctx,
+    out: &mut impl Write,
+    clock: &mut dyn FnMut() -> Duration,
+) -> Result<usize> {
+    let distro = ctx.distro.as_str();
+    if !LEGS.contains(&distro) && distro != NIXOS {
+        bail!("unknown distro {distro:?}; expected one of {LEGS:?} or {NIXOS:?}");
+    }
+    if name != "all" && shard_of != Shard::WHOLE {
+        bail!("--shard needs scenario all, not {name:?}");
+    }
+    if name != "all" && modules.is_some() {
+        bail!("--modules needs scenario all, not {name:?}");
+    }
+    let unknown = modules
+        .into_iter()
+        .flatten()
+        .find(|m| !groups.iter().any(|(g, _)| g == *m));
+    if let Some(bad) = unknown {
+        let known: Vec<_> = groups.iter().map(|(g, _)| *g).collect();
+        bail!("unknown module {bad:?}; expected one of {known:?}");
+    }
+    let scenarios: Vec<Scenario> = groups
+        .iter()
+        .filter(|(g, _)| modules.is_none_or(|m| m.contains(g)))
+        .flat_map(|(_, s)| s.iter().copied())
+        .filter(|s| name != "all" || !BY_NAME_ONLY.contains(&s.name))
+        .collect();
+    let selected: Vec<&Scenario> = if name == "all" {
+        shard(&scenarios, distro, shard_of)
+    } else {
+        scenarios.iter().filter(|s| s.name == name).collect()
+    };
+    if selected.is_empty() && name != "all" {
+        let known: Vec<_> = scenarios.iter().map(|s| s.name).collect();
+        bail!("unknown scenario {name:?}; expected one of {known:?} or all");
+    }
+    let (mut passed, mut failed) = (0, 0);
+    for s in selected {
+        if !s.applies_to(distro) {
+            writeln!(out, "skip {}", s.name)?;
+            continue;
+        }
+        // Flush so the scenario's own output lands after the lines before it.
+        out.flush()?;
+        let t0 = clock();
+        let why = match catch_unwind(AssertUnwindSafe(|| (s.run)(ctx))) {
+            Ok(Ok(())) => None,
+            Ok(Err(e)) => Some(format!("{e:#}")),
+            Err(payload) => Some(format!("panicked: {}", panic_message(&*payload))),
+        };
+        let ms = clock().saturating_sub(t0).as_millis();
+        match why {
+            None => {
+                passed += 1;
+                writeln!(out, "ok {} ({ms} ms)", s.name)?;
+            }
+            Some(why) => {
+                failed += 1;
+                writeln!(out, "FAIL {} ({ms} ms): {why}", s.name)?;
+            }
+        }
+    }
+    writeln!(out, "vmtest {distro}: {passed} passed, {failed} failed")?;
+    out.flush()?;
+    Ok(failed)
+}
+
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> &str {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        s
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s
+    } else {
+        "non-string panic payload"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ok(_: &Ctx) -> Result<()> {
+        Ok(())
+    }
+    fn fails(_: &Ctx) -> Result<()> {
+        bail!("expected 3, got 4")
+    }
+    fn panics(_: &Ctx) -> Result<()> {
+        panic!("daemon binary missing")
+    }
+
+    fn fixtures() -> Vec<Scenario> {
+        vec![
+            Scenario {
+                name: "a_ok",
+                distros: &[],
+                run: ok,
+            },
+            Scenario {
+                name: "b_t2",
+                distros: T2_LEGS,
+                run: ok,
+            },
+            Scenario {
+                name: "c_fails",
+                distros: &[],
+                run: fails,
+            },
+            Scenario {
+                name: "d_panics",
+                distros: &[],
+                run: panics,
+            },
+            // In BY_NAME_ONLY: `all` leaves it out.
+            Scenario {
+                name: BY_NAME_ONLY[0],
+                distros: &[],
+                run: ok,
+            },
+        ]
+    }
+
+    #[test]
+    fn all_leaves_out_by_name_only_scenarios() {
+        let (r, out) = run_to_string("all", "fedora");
+        assert_eq!(r.unwrap(), 2);
+        assert!(!out.contains(BY_NAME_ONLY[0]), "{out}");
+        let (r, out) = run_to_string(BY_NAME_ONLY[0], "fedora");
+        assert_eq!(r.unwrap(), 0);
+        assert_eq!(
+            out,
+            format!(
+                "ok {} (0 ms)\nvmtest fedora: 1 passed, 0 failed\n",
+                BY_NAME_ONLY[0]
+            )
+        );
+    }
+
+    #[test]
+    fn by_name_only_scenarios_are_registered() {
+        let names: Vec<_> = all().iter().map(|s| s.name).collect();
+        for n in BY_NAME_ONLY {
+            assert!(names.contains(n), "{n} is not a registered scenario");
+        }
+    }
+
+    fn run_to_string(name: &str, distro: &str) -> (Result<usize>, String) {
+        let mut out = Vec::new();
+        let r = run(&fixtures(), name, &Ctx::new(distro), &mut out, &mut || {
+            Duration::ZERO
+        });
+        (r, String::from_utf8(out).unwrap())
+    }
+
+    #[test]
+    fn t2_legs_are_every_leg_but_nolsm() {
+        let expected: Vec<_> = LEGS
+            .iter()
+            .copied()
+            .chain([NIXOS])
+            .filter(|&l| l != "ubuntu2404-nolsm")
+            .collect();
+        assert_eq!(T2_LEGS, expected);
+    }
+
+    #[test]
+    fn nixos_is_a_distro_but_not_a_lima_leg() {
+        assert!(!LEGS.contains(&NIXOS));
+        let (r, out) = run_to_string("all", NIXOS);
+        assert_eq!(r.unwrap(), 2);
+        assert!(out.contains("ok b_t2 (0 ms)\n"), "{out}");
+        assert!(out.ends_with("vmtest nixos: 2 passed, 2 failed\n"), "{out}");
+    }
+
+    #[test]
+    fn empty_distros_means_every_leg() {
+        let s = Scenario {
+            name: "x",
+            distros: &[],
+            run: ok,
+        };
+        assert!(LEGS.iter().all(|l| s.applies_to(l)));
+        let t2 = Scenario {
+            name: "y",
+            distros: T2_LEGS,
+            run: ok,
+        };
+        assert!(t2.applies_to("fedora"));
+        assert!(!t2.applies_to("ubuntu2404-nolsm"));
+    }
+
+    #[test]
+    fn run_all_reports_each_scenario_and_counts() {
+        let (r, out) = run_to_string("all", "fedora");
+        assert_eq!(r.unwrap(), 2);
+        assert_eq!(
+            out,
+            "ok a_ok (0 ms)\nok b_t2 (0 ms)\nFAIL c_fails (0 ms): expected 3, got 4\n\
+             FAIL d_panics (0 ms): panicked: daemon binary missing\n\
+             vmtest fedora: 2 passed, 2 failed\n"
+        );
+    }
+
+    #[test]
+    fn run_skips_scenarios_not_for_this_leg() {
+        let (r, out) = run_to_string("b_t2", "ubuntu2404-nolsm");
+        assert_eq!(r.unwrap(), 0);
+        assert_eq!(
+            out,
+            "skip b_t2\nvmtest ubuntu2404-nolsm: 0 passed, 0 failed\n"
+        );
+    }
+
+    #[test]
+    fn run_one_scenario_by_name() {
+        let (r, out) = run_to_string("a_ok", "alma9");
+        assert_eq!(r.unwrap(), 0);
+        assert_eq!(out, "ok a_ok (0 ms)\nvmtest alma9: 1 passed, 0 failed\n");
+    }
+
+    #[test]
+    fn unknown_names_are_errors() {
+        assert!(run_to_string("nope", "fedora").0.is_err());
+        assert!(run_to_string("all", "ubuntu").0.is_err());
+    }
+
+    fn names(v: &[&Scenario]) -> Vec<&'static str> {
+        v.iter().map(|s| s.name).collect()
+    }
+
+    fn every_distro() -> impl Iterator<Item = &'static str> {
+        LEGS.iter().copied().chain([NIXOS])
+    }
+
+    #[test]
+    fn one_shard_is_the_whole_run_in_order() {
+        let all = all();
+        let want: Vec<_> = all.iter().map(|s| s.name).collect();
+        for d in every_distro() {
+            assert_eq!(names(&shard(&all, d, Shard::WHOLE)), want, "{d}");
+        }
+    }
+
+    #[test]
+    fn shards_cover_every_scenario_exactly_once() {
+        let all = all();
+        let mut want: Vec<_> = all.iter().map(|s| s.name).collect();
+        want.sort_unstable();
+        for d in every_distro() {
+            for n in 1..=5 {
+                let mut got: Vec<_> = (1..=n)
+                    .flat_map(|k| names(&shard(&all, d, Shard { k, n })))
+                    .collect();
+                got.sort_unstable();
+                assert_eq!(got, want, "{d} n={n}");
+            }
+        }
+    }
+
+    #[test]
+    fn shards_are_disjoint() {
+        let all = all();
+        for d in every_distro() {
+            for n in 2..=4 {
+                let parts: Vec<_> = (1..=n)
+                    .map(|k| names(&shard(&all, d, Shard { k, n })))
+                    .collect();
+                for (i, a) in parts.iter().enumerate() {
+                    assert!(!a.is_empty(), "{d} {}/{n} is empty", i + 1);
+                    for b in &parts[i + 1..] {
+                        assert!(a.iter().all(|x| !b.contains(x)), "{d} n={n}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sharding_is_deterministic_and_keeps_run_order() {
+        let all = all();
+        let pos = |name: &str| all.iter().position(|s| s.name == name).unwrap();
+        for d in every_distro() {
+            for k in 1..=3 {
+                let s = Shard { k, n: 3 };
+                let a = names(&shard(&all, d, s));
+                assert_eq!(a, names(&shard(&super::all(), d, s)), "{d} {k}/3");
+                let idx: Vec<_> = a.iter().map(|n| pos(n)).collect();
+                assert!(idx.is_sorted(), "{d} {k}/3 out of run order");
+            }
+        }
+    }
+
+    #[test]
+    fn skips_go_to_shard_one_and_loads_differ_by_at_most_the_heaviest() {
+        let all = all();
+        let heaviest = all.iter().map(|s| weight(s.name)).max().unwrap();
+        for d in every_distro() {
+            for n in 2..=4 {
+                let loads: Vec<u32> = (1..=n)
+                    .map(|k| {
+                        let part = shard(&all, d, Shard { k, n });
+                        let skipped = part.iter().filter(|s| !s.applies_to(d)).count();
+                        if k > 1 {
+                            assert_eq!(skipped, 0, "{d} {k}/{n} holds a skip");
+                        }
+                        part.iter()
+                            .filter(|s| s.applies_to(d))
+                            .map(|s| weight(s.name))
+                            .sum()
+                    })
+                    .collect();
+                let (lo, hi) = (loads.iter().min().unwrap(), loads.iter().max().unwrap());
+                assert!(hi - lo <= heaviest, "{d} n={n}: {loads:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn heavy_scenarios_are_spread_before_light_ones() {
+        // Round-robin would deal h1 l2 h3 | l1 h2 (loads 21 | 11). Weighted,
+        // heaviest first to the lightest shard (ties to the lowest):
+        // h1 -> 1, h2 -> 2, h3 -> 1, l1 -> 2, l2 -> 2 (loads 20 | 12), and
+        // each shard still runs its share in run order.
+        let s = [
+            named("h1"),
+            named("l1"),
+            named("l2"),
+            named("h2"),
+            named("h3"),
+        ];
+        let w = |n: &str| if n.starts_with('h') { 10 } else { 1 };
+        let part = |k| names(&deal(&s, "fedora", Shard { k, n: 2 }, w));
+        assert_eq!(part(1), ["h1", "h3"]);
+        assert_eq!(part(2), ["l1", "l2", "h2"]);
+    }
+
+    #[test]
+    fn slow_table_names_are_registered_scenarios() {
+        let all: Vec<_> = all().iter().map(|s| s.name).collect();
+        for (name, secs) in SLOW {
+            assert!(all.contains(name), "SLOW lists unknown scenario {name:?}");
+            assert!(*secs > DEFAULT_SECS, "{name}: {secs} s is not slow");
+        }
+        assert!(!SLOW.is_empty());
+    }
+
+    #[test]
+    fn shard_spec_parsing() {
+        for (s, k, n) in [("1/1", 1, 1), ("1/2", 1, 2), ("2/2", 2, 2), ("3/7", 3, 7)] {
+            assert_eq!(s.parse::<Shard>().unwrap(), Shard { k, n }, "{s}");
+        }
+        for bad in [
+            "", "1", "0/2", "3/2", "1/0", "0/0", "a/b", "1/2/3", " 1/2", "-1/2", "1/+2",
+        ] {
+            assert!(bad.parse::<Shard>().is_err(), "{bad:?} should fail");
+        }
+    }
+
+    fn run_shard_to_string(name: &str, distro: &str, s: Shard) -> (Result<usize>, String) {
+        let mut out = Vec::new();
+        let r = run_shard(
+            &[("fx", &fixtures())],
+            name,
+            s,
+            None,
+            &Ctx::new(distro),
+            &mut out,
+            &mut || Duration::ZERO,
+        );
+        (r, String::from_utf8(out).unwrap())
+    }
+
+    #[test]
+    fn run_shard_prints_elapsed_ms() {
+        let fx = vec![
+            Scenario {
+                name: "a",
+                distros: &[],
+                run: ok,
+            },
+            Scenario {
+                name: "b",
+                distros: &[],
+                run: ok,
+            },
+            Scenario {
+                name: "c",
+                distros: &[],
+                run: |_| bail!("boom"),
+            },
+        ];
+        let mut ticks = [0u64, 1500, 1500, 1750, 1750, 2000]
+            .into_iter()
+            .map(Duration::from_millis);
+        let mut out = Vec::new();
+        let r = run_shard(
+            &[("fx", &fx)],
+            "all",
+            Shard::WHOLE,
+            None,
+            &Ctx::new("fedora"),
+            &mut out,
+            &mut || ticks.next().unwrap(),
+        );
+        assert_eq!(r.unwrap(), 1);
+        let out = String::from_utf8(out).unwrap();
+        assert!(out.contains("ok a (1500 ms)\n"), "{out}");
+        assert!(out.contains("ok b (250 ms)\n"), "{out}");
+        assert!(out.contains("FAIL c (250 ms): boom\n"), "{out}");
+    }
+
+    #[test]
+    fn a_shard_runs_and_counts_only_its_scenarios() {
+        let (r, out) = run_shard_to_string("all", "fedora", Shard { k: 1, n: 2 });
+        assert_eq!(r.unwrap(), 1);
+        assert_eq!(
+            out,
+            "ok a_ok (0 ms)\nFAIL c_fails (0 ms): expected 3, got 4\nvmtest fedora: 1 passed, 1 failed\n"
+        );
+        let (r, out) = run_shard_to_string("all", "fedora", Shard { k: 2, n: 2 });
+        assert_eq!(r.unwrap(), 1);
+        assert_eq!(
+            out,
+            "ok b_t2 (0 ms)\nFAIL d_panics (0 ms): panicked: daemon binary missing\n\
+             vmtest fedora: 1 passed, 1 failed\n"
+        );
+        // b_t2 does not apply on nolsm: its skip line is shard 1's, and the
+        // three that run are dealt a, d | c.
+        let (_, out) = run_shard_to_string("all", "ubuntu2404-nolsm", Shard { k: 1, n: 2 });
+        assert_eq!(
+            out,
+            "ok a_ok (0 ms)\nskip b_t2\nFAIL d_panics (0 ms): panicked: daemon binary missing\n\
+             vmtest ubuntu2404-nolsm: 1 passed, 1 failed\n"
+        );
+        let (_, out) = run_shard_to_string("all", "ubuntu2404-nolsm", Shard { k: 2, n: 2 });
+        assert_eq!(
+            out,
+            "FAIL c_fails (0 ms): expected 3, got 4\nvmtest ubuntu2404-nolsm: 0 passed, 1 failed\n"
+        );
+    }
+
+    #[test]
+    fn only_all_can_be_sharded() {
+        let (r, _) = run_shard_to_string("a_ok", "fedora", Shard { k: 1, n: 2 });
+        assert!(r.unwrap_err().to_string().contains("--shard"));
+        let (r, out) = run_shard_to_string("a_ok", "fedora", Shard::WHOLE);
+        assert_eq!(r.unwrap(), 0);
+        assert_eq!(out, "ok a_ok (0 ms)\nvmtest fedora: 1 passed, 0 failed\n");
+    }
+
+    fn named(name: &'static str) -> Scenario {
+        Scenario {
+            name,
+            distros: &[],
+            run: ok,
+        }
+    }
+
+    /// Two modules of three scenarios each.
+    fn two_modules() -> [(&'static str, Vec<Scenario>); 2] {
+        [
+            ("m1", vec![named("a1"), named("a2"), named("a3")]),
+            ("m2", vec![named("b1"), named("b2"), named("b3")]),
+        ]
+    }
+
+    fn run_modules(modules: Option<&[&str]>, k: usize) -> (Result<usize>, String) {
+        let owned = two_modules();
+        let groups: Vec<(&str, &[Scenario])> =
+            owned.iter().map(|(m, v)| (*m, v.as_slice())).collect();
+        let mut out = Vec::new();
+        let r = run_shard(
+            &groups,
+            "all",
+            Shard { k, n: 2 },
+            modules,
+            &Ctx::new("fedora"),
+            &mut out,
+            &mut || Duration::ZERO,
+        );
+        (r, String::from_utf8(out).unwrap())
+    }
+
+    #[test]
+    fn run_shard_filters_modules_before_dealing() {
+        // m1 alone, dealt over two shards: a1 a3 | a2 (not b-anything).
+        let (r, out) = run_modules(Some(&["m1"]), 1);
+        assert_eq!(r.unwrap(), 0);
+        assert_eq!(
+            out,
+            "ok a1 (0 ms)\nok a3 (0 ms)\nvmtest fedora: 2 passed, 0 failed\n"
+        );
+        let (_, out) = run_modules(Some(&["m1"]), 2);
+        assert_eq!(out, "ok a2 (0 ms)\nvmtest fedora: 1 passed, 0 failed\n");
+        // No filter: all six, dealt 3 + 3.
+        let (_, out) = run_modules(None, 1);
+        assert_eq!(
+            out,
+            "ok a1 (0 ms)\nok a3 (0 ms)\nok b2 (0 ms)\nvmtest fedora: 3 passed, 0 failed\n"
+        );
+    }
+
+    #[test]
+    fn an_unknown_module_is_an_error_not_an_empty_run() {
+        let (r, _) = run_modules(Some(&["m1", "m3"]), 1);
+        let e = r.unwrap_err().to_string();
+        assert!(e.contains("m3") && e.contains("m1"), "{e}");
+    }
+
+    #[test]
+    fn by_module_concatenates_to_all_and_matches_the_claims() {
+        let flat: Vec<_> = by_module()
+            .iter()
+            .flat_map(|(_, s)| s.iter())
+            .map(|s| s.name)
+            .collect();
+        let all: Vec<_> = all().iter().map(|s| s.name).collect();
+        assert_eq!(flat, all);
+        let modules: Vec<_> = by_module().iter().map(|(m, _)| *m).collect();
+        let claimed: Vec<_> = claims::CLAIMS.iter().map(|(m, _)| *m).collect();
+        assert_eq!(modules, claimed);
+    }
+
+    #[test]
+    fn registry_names_are_unique_and_include_smoke() {
+        let names: Vec<_> = all().iter().map(|s| s.name).collect();
+        let mut dedup = names.clone();
+        dedup.sort();
+        dedup.dedup();
+        assert_eq!(names.len(), dedup.len());
+        assert!(names.contains(&"smoke"));
+    }
+}

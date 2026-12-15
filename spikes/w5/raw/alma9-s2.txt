@@ -1,0 +1,28 @@
+=== S2: iter/task through aya 0.16 reading TASK_LINEAGE
+kernel: 5.14.0-687.61.1.el9_8.x86_64
+lsm: lockdown,capability,landlock,yama,selinux,bpf
+kernel BTF: bpf_iter__task.meta at offset 0
+kernel BTF: bpf_iter__task.task at offset 8
+kernel BTF: bpf_iter_meta.seq at offset 0
+--- part A: spike-owned TASK_LINEAGE map, one seeded row
+  load w5_iter_task (iter/task): OK
+  runner pid 2873; iterator returned 1 record(s):
+    Rec { pid: 2873, tgid: 2873, start_ns: 120319263286, exit_state: 0, tags: 1, session_tgid: 2873, session_start_ns: 42 }
+  tasks visited 187, with storage 1, seq_write failures 0
+--- part B: the daemon's pinned TASK_LINEAGE
+  daemon pid 2874 up; status.json tier: "T2",
+  "r
+  load w5_iter_task (iter/task): OK
+  iterator pass took 247.374µs; 5 record(s) with storage; tasks visited 199, with storage 5, seq_write failures 0
+  agent root pid 2880; records whose agent_session.root_tgid == 2880:
+    pid 2880 tgid 2880 tags 0x1 exit_state 0 start_ns 124035281647 (/10^7 = 12403; /proc starttime ticks 12403) session_start_ns 124035281647
+    pid 2882 tgid 2882 tags 0x1 exit_state 0 start_ns 124048798090 (/10^7 = 12404; /proc starttime ticks 12404) session_start_ns 124035281647
+    pid 2883 tgid 2883 tags 0x1 exit_state 0 start_ns 124049028008 (/10^7 = 12404; /proc starttime ticks 12404) session_start_ns 124035281647
+    pid 2884 tgid 2884 tags 0x1 exit_state 0 start_ns 124049160359 (/10^7 = 12404; /proc starttime ticks 12404) session_start_ns 124035281647
+    pid 2885 tgid 2885 tags 0x1 exit_state 0 start_ns 124049451219 (/10^7 = 12404; /proc starttime ticks 12404) session_start_ns 124035281647
+  /proc descendants of 2880: {2880, 2882, 2883, 2884, 2885}
+  iterator session members:   {2880, 2882, 2883, 2884, 2885}
+  sets equal: true
+  untagged control pid 2881: in iterator output at all: false
+  other records (not this session): 0
+exit status: 0

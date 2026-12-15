@@ -1,0 +1,11 @@
+# Decoy credential files planted on the dogfood box (README section 7).
+# Paths only, one per line: the contents are generated on the box and are
+# never copied here. `cargo xtask dogfood-report` reads this list.
+/root/.aws/credentials
+/root/.aws/config
+/root/.gemini/oauth_creds.json
+/root/.codex/auth.json
+/root/.password-store/hetzner/robot.gpg
+/root/.password-store/.gpg-id
+/root/.mozilla/firefox/k3x9q2lm.default-release/logins.json
+/root/.ssh/backup_ed25519

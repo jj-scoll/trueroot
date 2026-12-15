@@ -1,0 +1,6 @@
+[Unit]
+Description=trueroot dogfood: reboot if an upgrade asked for one
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh -c 'if [ -f /run/reboot-required ]; then systemctl reboot; fi'

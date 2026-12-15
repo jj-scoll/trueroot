@@ -1,0 +1,21 @@
+title: sudo rule listing
+id: trueroot.recon.sudo_list
+status: experimental
+description: >
+  sudo -l, --list or -ll, which prints the caller's sudo rules. ' -l' is a
+  substring, so `sudo ls -la` matches too; hence the low level (audit only).
+author: trueroot
+license: MIT
+logsource:
+  category: process_creation
+  product: linux
+detection:
+  selection_image:
+    Image|endswith: /sudo
+  selection_list:
+    CommandLine|contains:
+      - ' -l'
+      - ' --list'
+      - ' -ll'
+  condition: selection_image and selection_list
+level: low

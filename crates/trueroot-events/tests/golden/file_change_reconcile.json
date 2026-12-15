@@ -1,0 +1,55 @@
+{
+  "@timestamp": "2026-11-24T12:00:00.123Z",
+  "ecs": {
+    "version": "9.5.0"
+  },
+  "event": {
+    "id": "01a20d6d-5a7b-7000-8000-000000000012",
+    "kind": "event",
+    "category": [
+      "file"
+    ],
+    "type": [
+      "change"
+    ],
+    "action": "file_change"
+  },
+  "file": {
+    "path": "/etc/example.conf",
+    "inode": "131077",
+    "device": "259",
+    "hash": {
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "mode": "0644",
+    "uid": "0",
+    "gid": "0",
+    "size": 0,
+    "type": "file"
+  },
+  "rule": {
+    "id": "fim.offline_change",
+    "name": "Change made while the agent was not running",
+    "ruleset": "trueroot.fim"
+  },
+  "lineage": {
+    "schema_version": 2,
+    "object_class": "example.conf",
+    "fim": {
+      "op": "reconcile",
+      "set": "example.conf",
+      "verdict": "finding",
+      "mode": "audit",
+      "previous": {
+        "sha256": "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03",
+        "type": "file",
+        "mode": "0644",
+        "uid": "0",
+        "gid": "0",
+        "size": 6
+      },
+      "baseline_seq": 42
+    },
+    "reason": "the file differs from the baseline and nothing vouches for it"
+  }
+}

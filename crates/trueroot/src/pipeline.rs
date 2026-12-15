@@ -1,0 +1,239 @@
+//! Two-thread event pipeline: raw bytes in, decoded and enriched events out
+//! to every sink.
+//!
+//! ```text
+//! ring-buffer reader --raw bytes--> [decode -> entity cache] --Event--> [sinks]
+//!   (Task 9, caller's thread)            thread 1                       thread 2
+//! ```
+//!
+//! Both hand-offs are bounded (`SyncSender`), so a slow sink applies
+//! backpressure to the decoder and then to the producer, which must use
+//! `try_send` and count a full queue as a drop rather than block the ring
+//! buffer. Each sink is independent: one failing does not skip the others.
+//! Decode drops, sink failures and clock fallbacks are counted in shared
+//! atomics and readable while running via [`Pipeline::stats`].
+
+use std::io;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{SyncSender, sync_channel};
+use std::thread::{self, JoinHandle};
+
+use trueroot_common::RawExec;
+use trueroot_common::tags;
+use trueroot_events::Event;
+
+use crate::clock::Clock;
+use crate::decode::{DecodeCounters, DecodeStats, RawEvent, Record, decode_record_counted};
+use crate::entity::EntityCache;
+use crate::fim::{FimHandle, FimMsg};
+
+/// A destination for finished events (the JSON-lines file, the store).
+pub trait EventSink {
+    fn write(&mut self, event: &Event) -> io::Result<()>;
+}
+
+/// A point-in-time copy of the pipeline's counters.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct PipelineSnapshot {
+    /// Raw records dropped by `decode`, by reason.
+    pub decode: DecodeStats,
+    /// Failed `EventSink::write` calls, summed over all sinks.
+    pub sink_failures: u64,
+    /// Events stamped with `now` because `CLOCK_BOOTTIME` was unreadable.
+    pub clock_fallbacks: u64,
+    /// Both worker threads are still running. False after [`Pipeline::shutdown`]
+    /// and when either thread has died (panicked) while the pipeline is live.
+    pub alive: bool,
+}
+
+pub struct Pipeline {
+    tx: SyncSender<Vec<u8>>,
+    events: SyncSender<Event>,
+    decode: Arc<DecodeCounters>,
+    sink_failures: Arc<AtomicU64>,
+    clock_fallbacks: Arc<AtomicU64>,
+    decoder: JoinHandle<()>,
+    writer: JoinHandle<()>,
+}
+
+/// Called in the decoder thread for each exec, with the raw record and the
+/// event made from it, before the event goes to the sinks. It must not
+/// block: every record waits behind it.
+pub type ExecTap = Box<dyn FnMut(&RawExec, &Event) + Send>;
+
+/// Called in the decoder thread for each raw exec and exit record, before
+/// the entity cache. Returning true consumes the record: it reaches neither
+/// the cache, the exec tap nor any sink (the canary, item 8 D). It must not
+/// block.
+pub type CanaryTap = Box<dyn FnMut(&RawEvent) -> bool + Send>;
+
+/// Observers of the decoded stream. The default has none.
+#[derive(Default)]
+pub struct Taps {
+    pub exec: Option<ExecTap>,
+    pub canary: Option<CanaryTap>,
+}
+
+impl Pipeline {
+    /// Starts both threads. `queue` bounds each channel. File-change
+    /// records and the exits of package managers go to `fim`, never
+    /// blocking; without it file-change records are dropped.
+    pub fn start(
+        cache: EntityCache,
+        sinks: Vec<Box<dyn EventSink + Send>>,
+        clock: Arc<dyn Clock>,
+        queue: usize,
+        fim: Option<FimHandle>,
+    ) -> Self {
+        Self::start_with_taps(cache, sinks, clock, queue, fim, Taps::default())
+    }
+
+    /// [`Self::start`] with observers.
+    pub fn start_with_taps(
+        mut cache: EntityCache,
+        mut sinks: Vec<Box<dyn EventSink + Send>>,
+        clock: Arc<dyn Clock>,
+        queue: usize,
+        fim: Option<FimHandle>,
+        mut taps: Taps,
+    ) -> Self {
+        let queue = queue.max(1);
+        let (tx, raw_rx) = sync_channel::<Vec<u8>>(queue);
+        let (ev_tx, ev_rx) = sync_channel::<Event>(queue);
+        let decode = Arc::new(DecodeCounters::default());
+        let sink_failures = Arc::new(AtomicU64::new(0));
+        let clock_fallbacks = cache.clock_fallbacks();
+        let events = ev_tx.clone();
+        let c = decode.clone();
+        let decoder = thread::Builder::new()
+            .name("trueroot-decode".into())
+            .spawn(move || {
+                for buf in raw_rx {
+                    match decode_record_counted(&buf, &c) {
+                        // A fork only updates the cache; it is not an event.
+                        Some(Record::Fork(f)) => cache.fork(&f),
+                        // Nor is a learned name (W4).
+                        Some(Record::DnsLearn(r)) => cache.dns_learn(&r),
+                        Some(Record::Event(RawEvent::FileChange(r))) => {
+                            if let Some(f) = &fim {
+                                let writer =
+                                    (r.hdr.start_ns != 0).then(|| Box::new(cache.writer(&r.hdr)));
+                                f.try_send(FimMsg::Change {
+                                    raw: Box::new(r),
+                                    writer,
+                                });
+                            }
+                        }
+                        Some(Record::Event(raw)) => {
+                            if matches!(raw, RawEvent::Exec(_) | RawEvent::Exit(_))
+                                && taps.canary.as_mut().is_some_and(|tap| tap(&raw))
+                            {
+                                continue;
+                            }
+                            // The record is copied only when a tap wants it.
+                            let exec = match (&taps.exec, &raw) {
+                                (Some(_), RawEvent::Exec(e)) => Some(*e),
+                                _ => None,
+                            };
+                            // The end of a package manager is the end of its
+                            // transaction: what the worker holds for it goes.
+                            let pkg_exit = matches!(&raw, RawEvent::Exit(e)
+                                if e.hdr.lineage.tags & tags::PKG_MANAGER != 0);
+                            let Some(ev) = cache.observe(raw, &*clock) else {
+                                continue;
+                            };
+                            if let (Some(tap), Some(e)) = (&mut taps.exec, &exec) {
+                                tap(e, &ev);
+                            }
+                            if pkg_exit && let (Some(f), Some(p)) = (&fim, &ev.process) {
+                                f.try_send(FimMsg::Exit(p.entity_id.clone()));
+                            }
+                            if ev_tx.send(ev).is_err() {
+                                break;
+                            }
+                        }
+                        None => {}
+                    }
+                }
+            })
+            .expect("spawning the pipeline decoder thread");
+        let failures = sink_failures.clone();
+        let writer = thread::Builder::new()
+            .name("trueroot-sink".into())
+            .spawn(move || {
+                for ev in ev_rx {
+                    for s in &mut sinks {
+                        if let Err(e) = s.write(&ev) {
+                            let n = failures.fetch_add(1, Ordering::Relaxed) + 1;
+                            // Log the first and then every 1024th, not every one.
+                            if n % 1024 == 1 {
+                                log::warn!("event sink write failed ({n} so far): {e}");
+                            }
+                        }
+                    }
+                }
+            })
+            .expect("spawning the pipeline writer thread");
+        Self {
+            tx,
+            events,
+            decode,
+            sink_failures,
+            clock_fallbacks,
+            decoder,
+            writer,
+        }
+    }
+
+    /// Where the ring-buffer reader sends each record's bytes. The
+    /// pipeline stops once every sender, including [`Self::shutdown`]'s own,
+    /// is dropped.
+    pub fn raw_sender(&self) -> SyncSender<Vec<u8>> {
+        self.tx.clone()
+    }
+
+    /// Where the daemon injects host-level events (coverage) so they reach
+    /// every sink. Like [`Self::raw_sender`], every clone must be dropped
+    /// before [`Self::shutdown`] can finish.
+    pub fn event_sender(&self) -> SyncSender<Event> {
+        self.events.clone()
+    }
+
+    pub fn stats(&self) -> PipelineSnapshot {
+        PipelineSnapshot {
+            decode: self.decode.snapshot(),
+            sink_failures: self.sink_failures.load(Ordering::Relaxed),
+            clock_fallbacks: self.clock_fallbacks.load(Ordering::Relaxed),
+            alive: !self.decoder.is_finished() && !self.writer.is_finished(),
+        }
+    }
+
+    /// Closes the pipeline's own sender and waits for both threads to drain.
+    /// Blocks until every clone from [`Self::raw_sender`] is dropped.
+    pub fn shutdown(self) -> PipelineSnapshot {
+        let Self {
+            tx,
+            events,
+            decoder,
+            writer,
+            decode,
+            sink_failures,
+            clock_fallbacks,
+        } = self;
+        drop(tx);
+        drop(events);
+        if decoder.join().is_err() {
+            log::error!("event decoder thread panicked");
+        }
+        if writer.join().is_err() {
+            log::error!("event writer thread panicked");
+        }
+        PipelineSnapshot {
+            decode: decode.snapshot(),
+            sink_failures: sink_failures.load(Ordering::Relaxed),
+            clock_fallbacks: clock_fallbacks.load(Ordering::Relaxed),
+            alive: false,
+        }
+    }
+}

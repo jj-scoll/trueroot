@@ -1,0 +1,17 @@
+# trueroot on the dogfood box (docs/superpowers/specs/2026-12-02-dogfood-server-design.md).
+# Installed to /etc/trueroot/config.toml by deploy/dogfood/setup.sh.
+# Every rule stays in audit: no policy file is installed, so the daemon uses
+# the shipped policy (all `mode = "audit"`), and enforcement is off.
+# Keys not named here keep their defaults (docs/config.md).
+
+# A weekly report reads a week of events; the default (3) would lose most of it.
+ecs_retention_days = 14
+
+fim_enabled = true
+fim_mode = "audit"
+
+av_enabled = true
+av_mode = "audit"
+
+net_enabled = true
+enforce_enabled = false

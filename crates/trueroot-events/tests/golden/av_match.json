@@ -1,0 +1,64 @@
+{
+  "@timestamp": "2026-11-24T12:00:00.123Z",
+  "ecs": {
+    "version": "9.5.0"
+  },
+  "event": {
+    "id": "01a20d6d-5a7b-7000-8000-000000000005",
+    "kind": "alert",
+    "category": [
+      "malware"
+    ],
+    "type": [
+      "info"
+    ],
+    "action": "av_match",
+    "outcome": "success"
+  },
+  "process": {
+    "entity_id": "01234567-4242-1000000000",
+    "pid": 4242,
+    "executable": "/home/user/Downloads/example",
+    "parent": {
+      "entity_id": "01234567-4200-900000000",
+      "pid": 4200
+    }
+  },
+  "user": {
+    "id": "1000",
+    "effective": {
+      "id": "1000"
+    }
+  },
+  "file": {
+    "path": "/home/user/Downloads/example",
+    "inode": "131077",
+    "device": "259",
+    "hash": {
+      "sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+    },
+    "size": 8192
+  },
+  "rule": {
+    "id": "example-set.example_rule",
+    "name": "example_rule",
+    "ruleset": "example-set",
+    "license": "MIT",
+    "author": "example author"
+  },
+  "lineage": {
+    "schema_version": 2,
+    "tags": [
+      "AGENT"
+    ],
+    "chain": [
+      "01234567-4200-900000000",
+      "01234567-4242-1000000000"
+    ],
+    "effective": "audit",
+    "scan": {
+      "rules_epoch": 7,
+      "trigger": "exec"
+    }
+  }
+}

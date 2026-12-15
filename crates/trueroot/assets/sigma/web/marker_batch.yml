@@ -1,0 +1,35 @@
+title: web-runtime shell running a marker-delimited command batch
+id: trueroot.web.marker_batch
+status: experimental
+description: >
+  A shell in a web runtime's spawn tree (WEB_SPAWN) whose command line holds
+  an echo marker line (===, ### or ---). AI-driven operators ran their
+  commands as labelled batches with such markers between them (Microsoft,
+  2026-12-01, CyberStrikeAI). Build and CI scripts print the same markers,
+  so the rule fires only under WEB_SPAWN. Audit only.
+author: trueroot
+license: MIT
+logsource:
+  category: process_creation
+  product: linux
+detection:
+  selection_shell:
+    Image|endswith:
+      - /sh
+      - /dash
+      - /bash
+  selection_marker:
+    CommandLine|contains:
+      - 'echo ==='
+      - "echo '==="
+      - 'echo "==='
+      - 'echo ###'
+      - "echo '###"
+      - 'echo "###'
+      - 'echo ---'
+      - "echo '---"
+      - 'echo "---'
+  selection_web:
+    Tags: WEB_SPAWN
+  condition: selection_shell and selection_marker and selection_web
+level: high

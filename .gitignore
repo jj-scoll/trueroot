@@ -1,0 +1,8 @@
+/target
+/.superpowers-report-*.md
+/result
+.direnv/
+*.bak
+/.superpowers/
+/.handoff-next-*.md
+/HANDOFF.md

@@ -1,0 +1,26 @@
+title: search for private keys
+id: trueroot.cred.private_key_search
+status: experimental
+description: >
+  grep, rg or find looking for private keys. CommandLine is argv joined with
+  spaces, so the shell's quotes never reach it: `find / -name '*.pem'` is
+  `find / -name *.pem`. The `\*` below is a literal asterisk, not a wildcard.
+author: trueroot
+license: MIT
+logsource:
+  category: process_creation
+  product: linux
+detection:
+  selection_image:
+    Image|endswith:
+      - /grep
+      - /rg
+      - /find
+  selection_key:
+    CommandLine|contains:
+      - PRIVATE KEY
+      - '-name id_rsa'
+      - '-name id_ed25519'
+      - '-name \*.pem'
+  condition: selection_image and selection_key
+level: medium

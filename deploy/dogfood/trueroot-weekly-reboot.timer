@@ -1,0 +1,12 @@
+# The weekly reboot window: kernel updates land daily but take effect here,
+# and trueroot-postboot.service records whether trueroot came back.
+[Unit]
+Description=trueroot dogfood: weekly reboot window (Sunday 04:00 UTC)
+
+[Timer]
+OnCalendar=Sun *-*-* 04:00:00 UTC
+# A box that was off at 04:00 does not reboot the moment it starts.
+Persistent=false
+
+[Install]
+WantedBy=timers.target

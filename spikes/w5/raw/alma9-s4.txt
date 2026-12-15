@@ -1,0 +1,132 @@
+=== S4: terminal hangup against a SIGSTOPped session
+kernel: 5.14.0-687.61.1.el9_8.x86_64
+lsm: lockdown,capability,landlock,yama,selinux,bpf
+  load w5_task_kill (lsm/task_kill): OK
+  attach w5_task_kill: OK
+  load w5_sig_gen (tp_btf/signal_generate): OK
+  attach w5_sig_gen: OK
+--- controlling-terminal hangup, session leader does not ignore SIGHUP
+    pty slave "/dev/pts/0"
+    before:
+      pid 2581 state S RUNNING (continued) pgrp 2581 sid 2581 tty_nr 34816  leader (SIGHUP default)
+      pid 2582 state S RUNNING (continued) pgrp 2581 sid 2581 tty_nr 34816  member, leader's pgrp (SIGHUP default)
+      pid 2583 state S RUNNING (continued) pgrp 2581 sid 2581 tty_nr 34816  member, leader's pgrp (SIGHUP ignored)
+      pid 2584 state S RUNNING (continued) pgrp 2584 sid 2581 tty_nr 34816  member, own pgrp (SIGHUP default)
+      pid 2585 state S RUNNING (continued) pgrp 2585 sid 2581 tty_nr 34816  member, own pgrp (SIGHUP ignored)
+    after SIGSTOP to every member (kill(2) from the runner):
+      pid 2581 state T STOPPED             pgrp 2581 sid 2581 tty_nr 34816  leader (SIGHUP default)
+      pid 2582 state T STOPPED             pgrp 2581 sid 2581 tty_nr 34816  member, leader's pgrp (SIGHUP default)
+      pid 2583 state T STOPPED             pgrp 2581 sid 2581 tty_nr 34816  member, leader's pgrp (SIGHUP ignored)
+      pid 2584 state T STOPPED             pgrp 2584 sid 2581 tty_nr 34816  member, own pgrp (SIGHUP default)
+      pid 2585 state T STOPPED             pgrp 2585 sid 2581 tty_nr 34816  member, own pgrp (SIGHUP ignored)
+    signals to members during the SIGSTOP phase: 14
+      lsm/task_kill       SIGSTOP  -> pid 2581 (tgid 2581), current tgid 2580, siginfo si_code=0x0
+      tp/signal_generate  SIGSTOP  -> pid 2581 (tgid 2581), current tgid 2580, siginfo si_code=0x0
+      lsm/task_kill       SIGSTOP  -> pid 2582 (tgid 2582), current tgid 2580, siginfo si_code=0x0
+      tp/signal_generate  SIGSTOP  -> pid 2582 (tgid 2582), current tgid 2580, siginfo si_code=0x0
+      lsm/task_kill       SIGSTOP  -> pid 2583 (tgid 2583), current tgid 2580, siginfo si_code=0x0
+      tp/signal_generate  SIGSTOP  -> pid 2583 (tgid 2583), current tgid 2580, siginfo si_code=0x0
+      lsm/task_kill       SIGSTOP  -> pid 2584 (tgid 2584), current tgid 2580, siginfo si_code=0x0
+      tp/signal_generate  SIGSTOP  -> pid 2584 (tgid 2584), current tgid 2580, siginfo si_code=0x0
+      tp/signal_generate  SIGCHLD  -> pid 2581 (tgid 2581), current tgid 2584, siginfo si_code=0x5
+      lsm/task_kill       SIGSTOP  -> pid 2585 (tgid 2585), current tgid 2580, siginfo si_code=0x0
+      tp/signal_generate  SIGSTOP  -> pid 2585 (tgid 2585), current tgid 2580, siginfo si_code=0x0
+      tp/signal_generate  SIGCHLD  -> pid 2581 (tgid 2581), current tgid 2582, siginfo si_code=0x5
+      tp/signal_generate  SIGCHLD  -> pid 2581 (tgid 2581), current tgid 2585, siginfo si_code=0x5
+      tp/signal_generate  SIGCHLD  -> pid 2581 (tgid 2581), current tgid 2583, siginfo si_code=0x5
+    1.5 s after the pty master was closed:
+      pid 2581 state Z DEAD                pgrp 2581 sid 2581 tty_nr 0  leader (SIGHUP default)
+      pid 2582 state - DEAD                pgrp - sid - tty_nr -  member, leader's pgrp (SIGHUP default)
+      pid 2583 state S RUNNING (continued) pgrp 2581 sid 2581 tty_nr 0  member, leader's pgrp (SIGHUP ignored)
+      pid 2584 state - DEAD                pgrp - sid - tty_nr -  member, own pgrp (SIGHUP default)
+      pid 2585 state S RUNNING (continued) pgrp 2585 sid 2581 tty_nr 0  member, own pgrp (SIGHUP ignored)
+    signals to members during the hangup: 12
+      tp/signal_generate  SIGHUP   -> pid 2581 (tgid 2581), current tgid 2580, SEND_SIG_PRIV (kernel)
+      tp/signal_generate  SIGCONT  -> pid 2581 (tgid 2581), current tgid 2580, SEND_SIG_PRIV (kernel)
+      tp/signal_generate  SIGHUP   -> pid 2583 (tgid 2583), current tgid 2581, SEND_SIG_PRIV (kernel)
+      tp/signal_generate  SIGHUP   -> pid 2582 (tgid 2582), current tgid 2581, SEND_SIG_PRIV (kernel)
+      tp/signal_generate  SIGHUP   -> pid 2581 (tgid 2581), current tgid 2581, SEND_SIG_PRIV (kernel)
+      tp/signal_generate  SIGCONT  -> pid 2583 (tgid 2583), current tgid 2581, SEND_SIG_PRIV (kernel)
+      tp/signal_generate  SIGCONT  -> pid 2582 (tgid 2582), current tgid 2581, SEND_SIG_PRIV (kernel)
+      tp/signal_generate  SIGCONT  -> pid 2581 (tgid 2581), current tgid 2581, SEND_SIG_PRIV (kernel)
+      tp/signal_generate  SIGHUP   -> pid 2584 (tgid 2584), current tgid 2581, SEND_SIG_PRIV (kernel)
+      tp/signal_generate  SIGCONT  -> pid 2584 (tgid 2584), current tgid 2581, SEND_SIG_PRIV (kernel)
+      tp/signal_generate  SIGHUP   -> pid 2585 (tgid 2585), current tgid 2581, SEND_SIG_PRIV (kernel)
+      tp/signal_generate  SIGCONT  -> pid 2585 (tgid 2585), current tgid 2581, SEND_SIG_PRIV (kernel)
+    signals to members during cleanup (discarded): 0
+--- controlling-terminal hangup, session leader ignores SIGHUP
+    pty slave "/dev/pts/0"
+    before:
+      pid 2586 state S RUNNING (continued) pgrp 2586 sid 2586 tty_nr 34816  leader (SIGHUP ignored)
+      pid 2587 state S RUNNING (continued) pgrp 2586 sid 2586 tty_nr 34816  member, leader's pgrp (SIGHUP default)
+      pid 2588 state S RUNNING (continued) pgrp 2586 sid 2586 tty_nr 34816  member, leader's pgrp (SIGHUP ignored)
+      pid 2589 state S RUNNING (continued) pgrp 2589 sid 2586 tty_nr 34816  member, own pgrp (SIGHUP default)
+      pid 2590 state S RUNNING (continued) pgrp 2590 sid 2586 tty_nr 34816  member, own pgrp (SIGHUP ignored)
+    after SIGSTOP to every member (kill(2) from the runner):
+      pid 2586 state T STOPPED             pgrp 2586 sid 2586 tty_nr 34816  leader (SIGHUP ignored)
+      pid 2587 state T STOPPED             pgrp 2586 sid 2586 tty_nr 34816  member, leader's pgrp (SIGHUP default)
+      pid 2588 state T STOPPED             pgrp 2586 sid 2586 tty_nr 34816  member, leader's pgrp (SIGHUP ignored)
+      pid 2589 state T STOPPED             pgrp 2589 sid 2586 tty_nr 34816  member, own pgrp (SIGHUP default)
+      pid 2590 state T STOPPED             pgrp 2590 sid 2586 tty_nr 34816  member, own pgrp (SIGHUP ignored)
+    signals to members during the SIGSTOP phase: 14
+      lsm/task_kill       SIGSTOP  -> pid 2586 (tgid 2586), current tgid 2580, siginfo si_code=0x0
+      tp/signal_generate  SIGSTOP  -> pid 2586 (tgid 2586), current tgid 2580, siginfo si_code=0x0
+      lsm/task_kill       SIGSTOP  -> pid 2587 (tgid 2587), current tgid 2580, siginfo si_code=0x0
+      tp/signal_generate  SIGSTOP  -> pid 2587 (tgid 2587), current tgid 2580, siginfo si_code=0x0
+      lsm/task_kill       SIGSTOP  -> pid 2588 (tgid 2588), current tgid 2580, siginfo si_code=0x0
+      tp/signal_generate  SIGSTOP  -> pid 2588 (tgid 2588), current tgid 2580, siginfo si_code=0x0
+      lsm/task_kill       SIGSTOP  -> pid 2589 (tgid 2589), current tgid 2580, siginfo si_code=0x0
+      tp/signal_generate  SIGSTOP  -> pid 2589 (tgid 2589), current tgid 2580, siginfo si_code=0x0
+      lsm/task_kill       SIGSTOP  -> pid 2590 (tgid 2590), current tgid 2580, siginfo si_code=0x0
+      tp/signal_generate  SIGSTOP  -> pid 2590 (tgid 2590), current tgid 2580, siginfo si_code=0x0
+      tp/signal_generate  SIGCHLD  -> pid 2586 (tgid 2586), current tgid 2589, siginfo si_code=0x5
+      tp/signal_generate  SIGCHLD  -> pid 2586 (tgid 2586), current tgid 2587, siginfo si_code=0x5
+      tp/signal_generate  SIGCHLD  -> pid 2586 (tgid 2586), current tgid 2590, siginfo si_code=0x5
+      tp/signal_generate  SIGCHLD  -> pid 2586 (tgid 2586), current tgid 2588, siginfo si_code=0x5
+    1.5 s after the pty master was closed:
+      pid 2586 state S RUNNING (continued) pgrp 2586 sid 2586 tty_nr 0  leader (SIGHUP ignored)
+      pid 2587 state T STOPPED             pgrp 2586 sid 2586 tty_nr 0  member, leader's pgrp (SIGHUP default)
+      pid 2588 state T STOPPED             pgrp 2586 sid 2586 tty_nr 0  member, leader's pgrp (SIGHUP ignored)
+      pid 2589 state T STOPPED             pgrp 2589 sid 2586 tty_nr 0  member, own pgrp (SIGHUP default)
+      pid 2590 state T STOPPED             pgrp 2590 sid 2586 tty_nr 0  member, own pgrp (SIGHUP ignored)
+    signals to members during the hangup: 2
+      tp/signal_generate  SIGHUP   -> pid 2586 (tgid 2586), current tgid 2580, SEND_SIG_PRIV (kernel)
+      tp/signal_generate  SIGCONT  -> pid 2586 (tgid 2586), current tgid 2580, SEND_SIG_PRIV (kernel)
+    signals to members during cleanup (discarded): 0
+--- no terminal: SIGKILL the stopped parent of stopped process groups
+    after SIGSTOP to every member:
+      pid 2591 state T STOPPED             pgrp 2591 sid 2591 tty_nr 0  leader (SIGHUP default)
+      pid 2592 state T STOPPED             pgrp 2591 sid 2591 tty_nr 0  member, leader's pgrp (SIGHUP default)
+      pid 2593 state T STOPPED             pgrp 2591 sid 2591 tty_nr 0  member, leader's pgrp (SIGHUP ignored)
+      pid 2594 state T STOPPED             pgrp 2594 sid 2591 tty_nr 0  member, own pgrp (SIGHUP default)
+      pid 2595 state T STOPPED             pgrp 2595 sid 2591 tty_nr 0  member, own pgrp (SIGHUP ignored)
+    signals to members during the SIGSTOP phase: 14
+      lsm/task_kill       SIGSTOP  -> pid 2591 (tgid 2591), current tgid 2580, siginfo si_code=0x0
+      tp/signal_generate  SIGSTOP  -> pid 2591 (tgid 2591), current tgid 2580, siginfo si_code=0x0
+      lsm/task_kill       SIGSTOP  -> pid 2592 (tgid 2592), current tgid 2580, siginfo si_code=0x0
+      tp/signal_generate  SIGSTOP  -> pid 2592 (tgid 2592), current tgid 2580, siginfo si_code=0x0
+      lsm/task_kill       SIGSTOP  -> pid 2593 (tgid 2593), current tgid 2580, siginfo si_code=0x0
+      tp/signal_generate  SIGSTOP  -> pid 2593 (tgid 2593), current tgid 2580, siginfo si_code=0x0
+      lsm/task_kill       SIGSTOP  -> pid 2594 (tgid 2594), current tgid 2580, siginfo si_code=0x0
+      tp/signal_generate  SIGSTOP  -> pid 2594 (tgid 2594), current tgid 2580, siginfo si_code=0x0
+      lsm/task_kill       SIGSTOP  -> pid 2595 (tgid 2595), current tgid 2580, siginfo si_code=0x0
+      tp/signal_generate  SIGSTOP  -> pid 2595 (tgid 2595), current tgid 2580, siginfo si_code=0x0
+      tp/signal_generate  SIGCHLD  -> pid 2591 (tgid 2591), current tgid 2594, siginfo si_code=0x5
+      tp/signal_generate  SIGCHLD  -> pid 2591 (tgid 2591), current tgid 2592, siginfo si_code=0x5
+      tp/signal_generate  SIGCHLD  -> pid 2591 (tgid 2591), current tgid 2593, siginfo si_code=0x5
+      tp/signal_generate  SIGCHLD  -> pid 2591 (tgid 2591), current tgid 2595, siginfo si_code=0x5
+    1.5 s after SIGKILL to the leader only:
+      pid 2591 state Z DEAD                pgrp 2591 sid 2591 tty_nr 0  leader (SIGHUP default)
+      pid 2592 state T STOPPED             pgrp 2591 sid 2591 tty_nr 0  member, leader's pgrp (SIGHUP default)
+      pid 2593 state T STOPPED             pgrp 2591 sid 2591 tty_nr 0  member, leader's pgrp (SIGHUP ignored)
+      pid 2594 state - DEAD                pgrp - sid - tty_nr -  member, own pgrp (SIGHUP default)
+      pid 2595 state S RUNNING (continued) pgrp 2595 sid 2591 tty_nr 0  member, own pgrp (SIGHUP ignored)
+    signals to members during the leader's death: 6
+      lsm/task_kill       SIGKILL  -> pid 2591 (tgid 2591), current tgid 2580, siginfo si_code=0x0
+      tp/signal_generate  SIGKILL  -> pid 2591 (tgid 2591), current tgid 2580, siginfo si_code=0x0
+      tp/signal_generate  SIGHUP   -> pid 2594 (tgid 2594), current tgid 2591, SEND_SIG_PRIV (kernel)
+      tp/signal_generate  SIGCONT  -> pid 2594 (tgid 2594), current tgid 2591, SEND_SIG_PRIV (kernel)
+      tp/signal_generate  SIGHUP   -> pid 2595 (tgid 2595), current tgid 2591, SEND_SIG_PRIV (kernel)
+      tp/signal_generate  SIGCONT  -> pid 2595 (tgid 2595), current tgid 2591, SEND_SIG_PRIV (kernel)
+    signals to members during cleanup (discarded): 0
+exit status: 0

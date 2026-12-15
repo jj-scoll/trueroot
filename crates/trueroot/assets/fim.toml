@@ -1,0 +1,201 @@
+# trueroot file integrity: the default watch set.
+#
+# Each [[set]] names paths (absolute, or `~/` for every home) and how a
+# change to them is judged:
+#   content = "hash" | "append_only" | "link_target" | "ignore"
+#   judge   = "baseline" | "truth" | "record" | "trust_channel"
+#   redact  = true keeps the hash out of every event.
+# A path that does not exist on this host is not an error. Copy this file,
+# edit it, check it with `trueroot fim check <file>` and install it with
+# `trueroot fim apply <file>`.
+version = 1
+
+[[set]]
+id = "accounts"
+paths = [
+    "/etc/passwd",
+    "/etc/group",
+    "/etc/subuid",
+    "/etc/subgid",
+    "/etc/login.defs",
+    "/etc/nsswitch.conf",
+]
+
+[[set]]
+id = "accounts-secret"
+paths = ["/etc/shadow", "/etc/gshadow"]
+redact = true
+
+[[set]]
+id = "privilege"
+paths = ["/etc/sudoers", "/etc/sudoers.d", "/etc/doas.conf", "/etc/polkit-1/rules.d"]
+recursive = true
+judge = "truth"
+
+[[set]]
+id = "ssh-server"
+paths = [
+    "/etc/ssh/sshd_config",
+    "/etc/ssh/sshd_config.d",
+    "/etc/ssh/ssh_config",
+    "/etc/ssh/ssh_config.d",
+    "/etc/ssh/ssh_host_*_key.pub",
+]
+recursive = true
+judge = "truth"
+
+[[set]]
+id = "ssh-host-keys"
+paths = ["/etc/ssh/ssh_host_*_key"]
+redact = true
+
+[[set]]
+id = "ssh-user-trust"
+paths = ["~/.ssh/authorized_keys", "~/.ssh/authorized_keys2", "~/.ssh/config", "~/.ssh/*.pub"]
+
+[[set]]
+id = "ssh-user-keys"
+paths = ["~/.ssh/id_*"]
+exclude = ["*.pub"]
+redact = true
+
+[[set]]
+id = "ssh-known-hosts"
+paths = ["~/.ssh/known_hosts"]
+content = "append_only"
+
+[[set]]
+id = "tls-trust"
+paths = [
+    "/etc/ssl/certs",
+    "/etc/pki/ca-trust",
+    "/etc/pki/tls/certs",
+    "/usr/local/share/ca-certificates",
+    "/etc/ca-certificates.conf",
+]
+recursive = true
+judge = "truth"
+
+[[set]]
+id = "boot"
+paths = [
+    "/boot/vmlinuz*",
+    "/boot/initr*",
+    "/boot/grub/grub.cfg",
+    "/boot/grub2/grub.cfg",
+    "/boot/loader",
+    "/boot/efi/EFI",
+    "/boot/EFI",
+    "/etc/default/grub",
+    "/etc/kernel/cmdline",
+]
+recursive = true
+judge = "truth"
+
+[[set]]
+id = "kernel-modules"
+paths = [
+    "/etc/modprobe.d",
+    "/etc/modules-load.d",
+    "/etc/modules",
+    "/etc/sysctl.conf",
+    "/etc/sysctl.d",
+]
+recursive = true
+judge = "truth"
+
+[[set]]
+id = "init"
+paths = [
+    "/etc/systemd/system",
+    "/etc/systemd/user",
+    "/etc/systemd/system.conf",
+    "/etc/systemd/user.conf",
+    "/etc/systemd/system-generators",
+    "/etc/systemd/user-generators",
+    "/etc/rc.local",
+    "/etc/init.d",
+    "/etc/crontab",
+    "/etc/cron.d",
+    "/etc/cron.hourly",
+    "/etc/cron.daily",
+    "/etc/cron.weekly",
+    "/etc/cron.monthly",
+    "/etc/anacrontab",
+    "/etc/update-motd.d",
+    "/etc/profile",
+    "/etc/profile.d",
+    "/etc/bash.bashrc",
+    "/etc/bashrc",
+    "/etc/environment",
+]
+recursive = true
+judge = "truth"
+
+[[set]]
+id = "pkg-manager-hooks"
+paths = [
+    "/etc/apt/apt.conf",
+    "/etc/apt/apt.conf.d",
+    "/etc/apt/sources.list",
+    "/etc/apt/sources.list.d",
+    "/etc/apt/trusted.gpg.d",
+    "/etc/dpkg/dpkg.cfg",
+    "/etc/dpkg/dpkg.cfg.d",
+    "/etc/dnf/dnf.conf",
+    "/etc/dnf/plugins",
+    "/etc/yum.repos.d",
+    "/etc/rpm",
+    "/etc/pki/rpm-gpg",
+    "/etc/nix/nix.conf",
+]
+recursive = true
+judge = "trust_channel"
+
+[[set]]
+id = "pam"
+paths = ["/etc/pam.d", "/etc/security"]
+recursive = true
+judge = "truth"
+
+[[set]]
+id = "udev"
+paths = ["/etc/udev/rules.d", "/etc/udev/udev.conf"]
+recursive = true
+judge = "truth"
+
+[[set]]
+id = "ld-so"
+paths = ["/etc/ld.so.conf", "/etc/ld.so.conf.d", "/etc/ld.so.preload"]
+recursive = true
+judge = "truth"
+
+# PHP configuration (web-runtime slice 2): Unit 42's auto_prepend_file
+# edit and the shell it hid under /usr/lib/php. The policy class
+# persist.php records the edit when it comes from a tagged lineage; this
+# set also sees an untagged (SSH-borne) root's.
+[[set]]
+id = "php"
+paths = [
+    "/etc/php",
+    "/etc/php.ini",
+    "/etc/php.d",
+    "/etc/php-fpm.conf",
+    "/etc/php-fpm.d",
+    "/opt/plesk/php/*/etc",
+    "/usr/lib/php",
+]
+recursive = true
+judge = "truth"
+
+[[set]]
+id = "user-bin"
+paths = ["~/.local/bin", "~/.cargo/bin"]
+recursive = true
+judge = "record"
+
+[[set]]
+id = "local-bin"
+paths = ["/usr/local/bin", "/usr/local/sbin"]
+recursive = true
+judge = "record"

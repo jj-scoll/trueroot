@@ -1,0 +1,153 @@
+=== S3 + H-S1 bprm_check_security
+kernel: 5.14.0-687.61.1.el9_8.x86_64
+lsm: lockdown,capability,landlock,yama,selinux,bpf
+os: PRETTY_NAME="AlmaLinux 9.8 (Olive Jaguar)"
+sh is /usr/bin/bash
+git: /bin/git
+git version 2.52.1
+systemd: systemd 252 (252-67.el9_8.6.alma.1)
+offsets: OFF_TASK_MM=2624 OFF_MM_EXE_FILE=1160 OFF_BPRM_FILE=64 OFF_BPRM_FILENAME=96 OFF_BPRM_INTERP=104 OFF_BPRM_ARGC=88 OFF_FILE_INODE=32 OFF_FILE_DENTRY=24 OFF_FILE_MODE=68 OFF_FILE_FLAGS=64 OFF_INODE_INO=64 OFF_INODE_SB=40 OFF_SB_DEV=16 OFF_DENTRY_NAME=40 OFF_DENTRY_INODE=48 OFF_INODE_GENERATION=624 OFF_INODE_MODE=0
+  load p3_bprm_fentry: OK
+  load p3_bprm_lsm: OK
+  load p3_exec: OK
+  attached in order ["fentry", "lsm", "tp"]
+  [direct /bin/true] exited 0
+    fentry pid=4179 tgid=4179 old_pid=0 round0=1 scratch=1 rounds=1 handoff=0b0000 file=/bin/true->/usr/bin/true exe=/usr/local/bin/p3spike
+    LSM    pid=4179 tgid=4179 old_pid=0 round0=1 scratch=1 rounds=1 handoff=0b0001 file=/bin/true->/usr/bin/true exe=/usr/local/bin/p3spike
+    EXEC   pid=4179 tgid=4179 old_pid=4179 round0=0 scratch=1 rounds=1 handoff=0b0001 file=/bin/true->/usr/bin/true exe=/bin/true->/usr/bin/true
+    scratch misses: lsm=0 exec=0
+    S3 round(pid=4179 rounds=1) file=/bin/true->/usr/bin/true exe=/usr/local/bin/p3spike expected exe~p3spike: EXEC'ING IMAGE
+    H-S1 exec pid=4179 rounds=1 handoff=0b0001 want=0b0001: SURVIVED
+  [script s.sh] exited 0
+    fentry pid=4180 tgid=4180 old_pid=0 round0=1 scratch=1 rounds=1 handoff=0b0000 file=/tmp/p3s3/s.sh exe=/usr/local/bin/p3spike
+    LSM    pid=4180 tgid=4180 old_pid=0 round0=1 scratch=1 rounds=1 handoff=0b0001 file=/tmp/p3s3/s.sh exe=/usr/local/bin/p3spike
+    fentry pid=4180 tgid=4180 old_pid=0 round0=0 scratch=1 rounds=2 handoff=0b0001 file=/bin/sh->/usr/bin/bash exe=/usr/local/bin/p3spike
+    LSM    pid=4180 tgid=4180 old_pid=0 round0=0 scratch=1 rounds=2 handoff=0b0011 file=/bin/sh->/usr/bin/bash exe=/usr/local/bin/p3spike
+    EXEC   pid=4180 tgid=4180 old_pid=4180 round0=0 scratch=1 rounds=2 handoff=0b0011 file=/bin/sh->/usr/bin/bash exe=/bin/sh->/usr/bin/bash
+    scratch misses: lsm=0 exec=0
+    S3 round(pid=4180 rounds=1) file=/tmp/p3s3/s.sh exe=/usr/local/bin/p3spike expected exe~p3spike: EXEC'ING IMAGE
+    S3 round(pid=4180 rounds=2) file=/bin/sh->/usr/bin/bash exe=/usr/local/bin/p3spike expected exe~p3spike: EXEC'ING IMAGE
+    H-S1 exec pid=4180 rounds=2 handoff=0b0011 want=0b0011: SURVIVED
+  [sh -c 's.sh; :' (sh forks, child execs)] exited 0
+    fentry pid=4181 tgid=4181 old_pid=0 round0=1 scratch=1 rounds=1 handoff=0b0000 file=/bin/sh->/usr/bin/bash exe=/usr/local/bin/p3spike
+    LSM    pid=4181 tgid=4181 old_pid=0 round0=1 scratch=1 rounds=1 handoff=0b0001 file=/bin/sh->/usr/bin/bash exe=/usr/local/bin/p3spike
+    EXEC   pid=4181 tgid=4181 old_pid=4181 round0=0 scratch=1 rounds=1 handoff=0b0001 file=/bin/sh->/usr/bin/bash exe=/bin/sh->/usr/bin/bash
+    fentry pid=4182 tgid=4182 old_pid=0 round0=1 scratch=1 rounds=1 handoff=0b0000 file=/tmp/p3s3/s.sh exe=/bin/sh->/usr/bin/bash
+    LSM    pid=4182 tgid=4182 old_pid=0 round0=1 scratch=1 rounds=1 handoff=0b0001 file=/tmp/p3s3/s.sh exe=/bin/sh->/usr/bin/bash
+    fentry pid=4182 tgid=4182 old_pid=0 round0=0 scratch=1 rounds=2 handoff=0b0001 file=/bin/sh->/usr/bin/bash exe=/bin/sh->/usr/bin/bash
+    LSM    pid=4182 tgid=4182 old_pid=0 round0=0 scratch=1 rounds=2 handoff=0b0011 file=/bin/sh->/usr/bin/bash exe=/bin/sh->/usr/bin/bash
+    EXEC   pid=4182 tgid=4182 old_pid=4182 round0=0 scratch=1 rounds=2 handoff=0b0011 file=/bin/sh->/usr/bin/bash exe=/bin/sh->/usr/bin/bash
+    scratch misses: lsm=0 exec=0
+    S3 round(pid=4181 rounds=1) file=/bin/sh->/usr/bin/bash exe=/usr/local/bin/p3spike expected exe~sh: DIFFERENT
+    S3 round(pid=4182 rounds=1) file=/tmp/p3s3/s.sh exe=/bin/sh->/usr/bin/bash expected exe~sh: EXEC'ING IMAGE
+    S3 round(pid=4182 rounds=2) file=/bin/sh->/usr/bin/bash exe=/bin/sh->/usr/bin/bash expected exe~sh: EXEC'ING IMAGE
+    H-S1 exec pid=4181 rounds=1 handoff=0b0001 want=0b0001: SURVIVED
+    H-S1 exec pid=4182 rounds=2 handoff=0b0011 want=0b0011: SURVIVED
+    child: execv "/tmp/p3s3/badinterp.sh" failed errno 2
+  [bad interpreter (fails after round 1), then /bin/true in the same pid] exited 0
+    fentry pid=4183 tgid=4183 old_pid=0 round0=1 scratch=1 rounds=1 handoff=0b0000 file=/tmp/p3s3/badinterp.sh exe=/usr/local/bin/p3spike
+    LSM    pid=4183 tgid=4183 old_pid=0 round0=1 scratch=1 rounds=1 handoff=0b0001 file=/tmp/p3s3/badinterp.sh exe=/usr/local/bin/p3spike
+    fentry pid=4183 tgid=4183 old_pid=0 round0=1 scratch=1 rounds=1 handoff=0b0000 file=/bin/true->/usr/bin/true exe=/usr/local/bin/p3spike
+    LSM    pid=4183 tgid=4183 old_pid=0 round0=1 scratch=1 rounds=1 handoff=0b0001 file=/bin/true->/usr/bin/true exe=/usr/local/bin/p3spike
+    EXEC   pid=4183 tgid=4183 old_pid=4183 round0=0 scratch=1 rounds=1 handoff=0b0001 file=/bin/true->/usr/bin/true exe=/bin/true->/usr/bin/true
+    scratch misses: lsm=0 exec=0
+    S3 round(pid=4183 rounds=1) file=/tmp/p3s3/badinterp.sh exe=/usr/local/bin/p3spike expected exe~p3spike: EXEC'ING IMAGE
+    S3 round(pid=4183 rounds=1) file=/bin/true->/usr/bin/true exe=/usr/local/bin/p3spike expected exe~p3spike: EXEC'ING IMAGE
+    H-S1 exec pid=4183 rounds=1 handoff=0b0001 want=0b0001: SURVIVED
+    child: execv "/tmp/p3s3/noexec.bin" failed errno 8
+  [ENOEXEC (fails after round 1), then /bin/true in the same pid] exited 0
+    fentry pid=4184 tgid=4184 old_pid=0 round0=1 scratch=1 rounds=1 handoff=0b0000 file=/tmp/p3s3/noexec.bin exe=/usr/local/bin/p3spike
+    LSM    pid=4184 tgid=4184 old_pid=0 round0=1 scratch=1 rounds=1 handoff=0b0001 file=/tmp/p3s3/noexec.bin exe=/usr/local/bin/p3spike
+    fentry pid=4184 tgid=4184 old_pid=0 round0=1 scratch=1 rounds=1 handoff=0b0000 file=/bin/true->/usr/bin/true exe=/usr/local/bin/p3spike
+    LSM    pid=4184 tgid=4184 old_pid=0 round0=1 scratch=1 rounds=1 handoff=0b0001 file=/bin/true->/usr/bin/true exe=/usr/local/bin/p3spike
+    EXEC   pid=4184 tgid=4184 old_pid=4184 round0=0 scratch=1 rounds=1 handoff=0b0001 file=/bin/true->/usr/bin/true exe=/bin/true->/usr/bin/true
+    scratch misses: lsm=0 exec=0
+    S3 round(pid=4184 rounds=1) file=/tmp/p3s3/noexec.bin exe=/usr/local/bin/p3spike expected exe~p3spike: EXEC'ING IMAGE
+    S3 round(pid=4184 rounds=1) file=/bin/true->/usr/bin/true exe=/usr/local/bin/p3spike expected exe~p3spike: EXEC'ING IMAGE
+    H-S1 exec pid=4184 rounds=1 handoff=0b0001 want=0b0001: SURVIVED
+  detached
+  attached in order ["lsm", "fentry", "tp"]
+  [direct /bin/true] exited 0
+    fentry pid=4186 tgid=4186 old_pid=0 round0=1 scratch=1 rounds=1 handoff=0b0000 file=/bin/true->/usr/bin/true exe=/usr/local/bin/p3spike
+    LSM    pid=4186 tgid=4186 old_pid=0 round0=1 scratch=1 rounds=1 handoff=0b0001 file=/bin/true->/usr/bin/true exe=/usr/local/bin/p3spike
+    EXEC   pid=4186 tgid=4186 old_pid=4186 round0=0 scratch=1 rounds=1 handoff=0b0001 file=/bin/true->/usr/bin/true exe=/bin/true->/usr/bin/true
+    scratch misses: lsm=0 exec=0
+    S3 round(pid=4186 rounds=1) file=/bin/true->/usr/bin/true exe=/usr/local/bin/p3spike expected exe~p3spike: EXEC'ING IMAGE
+    H-S1 exec pid=4186 rounds=1 handoff=0b0001 want=0b0001: SURVIVED
+  [script s.sh] exited 0
+    fentry pid=4187 tgid=4187 old_pid=0 round0=1 scratch=1 rounds=1 handoff=0b0000 file=/tmp/p3s3/s.sh exe=/usr/local/bin/p3spike
+    LSM    pid=4187 tgid=4187 old_pid=0 round0=1 scratch=1 rounds=1 handoff=0b0001 file=/tmp/p3s3/s.sh exe=/usr/local/bin/p3spike
+    fentry pid=4187 tgid=4187 old_pid=0 round0=0 scratch=1 rounds=2 handoff=0b0001 file=/bin/sh->/usr/bin/bash exe=/usr/local/bin/p3spike
+    LSM    pid=4187 tgid=4187 old_pid=0 round0=0 scratch=1 rounds=2 handoff=0b0011 file=/bin/sh->/usr/bin/bash exe=/usr/local/bin/p3spike
+    EXEC   pid=4187 tgid=4187 old_pid=4187 round0=0 scratch=1 rounds=2 handoff=0b0011 file=/bin/sh->/usr/bin/bash exe=/bin/sh->/usr/bin/bash
+    scratch misses: lsm=0 exec=0
+    S3 round(pid=4187 rounds=1) file=/tmp/p3s3/s.sh exe=/usr/local/bin/p3spike expected exe~p3spike: EXEC'ING IMAGE
+    S3 round(pid=4187 rounds=2) file=/bin/sh->/usr/bin/bash exe=/usr/local/bin/p3spike expected exe~p3spike: EXEC'ING IMAGE
+    H-S1 exec pid=4187 rounds=2 handoff=0b0011 want=0b0011: SURVIVED
+  [sh -c 's.sh; :' (sh forks, child execs)] exited 0
+    fentry pid=4188 tgid=4188 old_pid=0 round0=1 scratch=1 rounds=1 handoff=0b0000 file=/bin/sh->/usr/bin/bash exe=/usr/local/bin/p3spike
+    LSM    pid=4188 tgid=4188 old_pid=0 round0=1 scratch=1 rounds=1 handoff=0b0001 file=/bin/sh->/usr/bin/bash exe=/usr/local/bin/p3spike
+    EXEC   pid=4188 tgid=4188 old_pid=4188 round0=0 scratch=1 rounds=1 handoff=0b0001 file=/bin/sh->/usr/bin/bash exe=/bin/sh->/usr/bin/bash
+    fentry pid=4189 tgid=4189 old_pid=0 round0=1 scratch=1 rounds=1 handoff=0b0000 file=/tmp/p3s3/s.sh exe=/bin/sh->/usr/bin/bash
+    LSM    pid=4189 tgid=4189 old_pid=0 round0=1 scratch=1 rounds=1 handoff=0b0001 file=/tmp/p3s3/s.sh exe=/bin/sh->/usr/bin/bash
+    fentry pid=4189 tgid=4189 old_pid=0 round0=0 scratch=1 rounds=2 handoff=0b0001 file=/bin/sh->/usr/bin/bash exe=/bin/sh->/usr/bin/bash
+    LSM    pid=4189 tgid=4189 old_pid=0 round0=0 scratch=1 rounds=2 handoff=0b0011 file=/bin/sh->/usr/bin/bash exe=/bin/sh->/usr/bin/bash
+    EXEC   pid=4189 tgid=4189 old_pid=4189 round0=0 scratch=1 rounds=2 handoff=0b0011 file=/bin/sh->/usr/bin/bash exe=/bin/sh->/usr/bin/bash
+    scratch misses: lsm=0 exec=0
+    S3 round(pid=4188 rounds=1) file=/bin/sh->/usr/bin/bash exe=/usr/local/bin/p3spike expected exe~sh: DIFFERENT
+    S3 round(pid=4189 rounds=1) file=/tmp/p3s3/s.sh exe=/bin/sh->/usr/bin/bash expected exe~sh: EXEC'ING IMAGE
+    S3 round(pid=4189 rounds=2) file=/bin/sh->/usr/bin/bash exe=/bin/sh->/usr/bin/bash expected exe~sh: EXEC'ING IMAGE
+    H-S1 exec pid=4188 rounds=1 handoff=0b0001 want=0b0001: SURVIVED
+    H-S1 exec pid=4189 rounds=2 handoff=0b0011 want=0b0011: SURVIVED
+    child: execv "/tmp/p3s3/badinterp.sh" failed errno 2
+  [bad interpreter (fails after round 1), then /bin/true in the same pid] exited 0
+    fentry pid=4190 tgid=4190 old_pid=0 round0=1 scratch=1 rounds=1 handoff=0b0000 file=/tmp/p3s3/badinterp.sh exe=/usr/local/bin/p3spike
+    LSM    pid=4190 tgid=4190 old_pid=0 round0=1 scratch=1 rounds=1 handoff=0b0001 file=/tmp/p3s3/badinterp.sh exe=/usr/local/bin/p3spike
+    fentry pid=4190 tgid=4190 old_pid=0 round0=1 scratch=1 rounds=1 handoff=0b0000 file=/bin/true->/usr/bin/true exe=/usr/local/bin/p3spike
+    LSM    pid=4190 tgid=4190 old_pid=0 round0=1 scratch=1 rounds=1 handoff=0b0001 file=/bin/true->/usr/bin/true exe=/usr/local/bin/p3spike
+    EXEC   pid=4190 tgid=4190 old_pid=4190 round0=0 scratch=1 rounds=1 handoff=0b0001 file=/bin/true->/usr/bin/true exe=/bin/true->/usr/bin/true
+    scratch misses: lsm=0 exec=0
+    S3 round(pid=4190 rounds=1) file=/tmp/p3s3/badinterp.sh exe=/usr/local/bin/p3spike expected exe~p3spike: EXEC'ING IMAGE
+    S3 round(pid=4190 rounds=1) file=/bin/true->/usr/bin/true exe=/usr/local/bin/p3spike expected exe~p3spike: EXEC'ING IMAGE
+    H-S1 exec pid=4190 rounds=1 handoff=0b0001 want=0b0001: SURVIVED
+    child: execv "/tmp/p3s3/noexec.bin" failed errno 8
+  [ENOEXEC (fails after round 1), then /bin/true in the same pid] exited 0
+    fentry pid=4191 tgid=4191 old_pid=0 round0=1 scratch=1 rounds=1 handoff=0b0000 file=/tmp/p3s3/noexec.bin exe=/usr/local/bin/p3spike
+    LSM    pid=4191 tgid=4191 old_pid=0 round0=1 scratch=1 rounds=1 handoff=0b0001 file=/tmp/p3s3/noexec.bin exe=/usr/local/bin/p3spike
+    fentry pid=4191 tgid=4191 old_pid=0 round0=1 scratch=1 rounds=1 handoff=0b0000 file=/bin/true->/usr/bin/true exe=/usr/local/bin/p3spike
+    LSM    pid=4191 tgid=4191 old_pid=0 round0=1 scratch=1 rounds=1 handoff=0b0001 file=/bin/true->/usr/bin/true exe=/usr/local/bin/p3spike
+    EXEC   pid=4191 tgid=4191 old_pid=4191 round0=0 scratch=1 rounds=1 handoff=0b0001 file=/bin/true->/usr/bin/true exe=/bin/true->/usr/bin/true
+    scratch misses: lsm=0 exec=0
+    S3 round(pid=4191 rounds=1) file=/tmp/p3s3/noexec.bin exe=/usr/local/bin/p3spike expected exe~p3spike: EXEC'ING IMAGE
+    S3 round(pid=4191 rounds=1) file=/bin/true->/usr/bin/true exe=/usr/local/bin/p3spike expected exe~p3spike: EXEC'ING IMAGE
+    H-S1 exec pid=4191 rounds=1 handoff=0b0001 want=0b0001: SURVIVED
+  detached
+  attached in order ["fentry", "lsm", "tp"]
+  [git commit runs .git/hooks/pre-commit] exited 0
+    fentry pid=4197 tgid=4197 old_pid=0 round0=1 scratch=1 rounds=1 handoff=0b0000 file=/bin/sh->/usr/bin/bash exe=/usr/local/bin/p3spike
+    LSM    pid=4197 tgid=4197 old_pid=0 round0=1 scratch=1 rounds=1 handoff=0b0001 file=/bin/sh->/usr/bin/bash exe=/usr/local/bin/p3spike
+    EXEC   pid=4197 tgid=4197 old_pid=4197 round0=0 scratch=1 rounds=1 handoff=0b0001 file=/bin/sh->/usr/bin/bash exe=/bin/sh->/usr/bin/bash
+    fentry pid=4197 tgid=4197 old_pid=0 round0=1 scratch=1 rounds=1 handoff=0b0000 file=/usr/bin/git exe=/bin/sh->/usr/bin/bash
+    LSM    pid=4197 tgid=4197 old_pid=0 round0=1 scratch=1 rounds=1 handoff=0b0001 file=/usr/bin/git exe=/bin/sh->/usr/bin/bash
+    EXEC   pid=4197 tgid=4197 old_pid=4197 round0=0 scratch=1 rounds=1 handoff=0b0001 file=/usr/bin/git exe=/usr/bin/git
+    fentry pid=4198 tgid=4198 old_pid=0 round0=1 scratch=1 rounds=1 handoff=0b0000 file=/tmp/p3s3/repo/.git/hooks/pre-commit exe=/usr/bin/git
+    LSM    pid=4198 tgid=4198 old_pid=0 round0=1 scratch=1 rounds=1 handoff=0b0001 file=/tmp/p3s3/repo/.git/hooks/pre-commit exe=/usr/bin/git
+    fentry pid=4198 tgid=4198 old_pid=0 round0=0 scratch=1 rounds=2 handoff=0b0001 file=/bin/sh->/usr/bin/bash exe=/usr/bin/git
+    LSM    pid=4198 tgid=4198 old_pid=0 round0=0 scratch=1 rounds=2 handoff=0b0011 file=/bin/sh->/usr/bin/bash exe=/usr/bin/git
+    EXEC   pid=4198 tgid=4198 old_pid=4198 round0=0 scratch=1 rounds=2 handoff=0b0011 file=/bin/sh->/usr/bin/bash exe=/bin/sh->/usr/bin/bash
+    fentry pid=4199 tgid=4199 old_pid=0 round0=1 scratch=1 rounds=1 handoff=0b0000 file=/usr/bin/git exe=/usr/bin/git
+    LSM    pid=4199 tgid=4199 old_pid=0 round0=1 scratch=1 rounds=1 handoff=0b0001 file=/usr/bin/git exe=/usr/bin/git
+    EXEC   pid=4199 tgid=4199 old_pid=4199 round0=0 scratch=1 rounds=1 handoff=0b0001 file=/usr/bin/git exe=/usr/bin/git
+    scratch misses: lsm=0 exec=0
+    S3 round(pid=4197 rounds=1) file=/bin/sh->/usr/bin/bash exe=/usr/local/bin/p3spike expected exe~git: DIFFERENT
+    S3 round(pid=4197 rounds=1) file=/usr/bin/git exe=/bin/sh->/usr/bin/bash expected exe~git: DIFFERENT
+    S3 round(pid=4198 rounds=1) file=/tmp/p3s3/repo/.git/hooks/pre-commit exe=/usr/bin/git expected exe~git: EXEC'ING IMAGE
+    S3 round(pid=4198 rounds=2) file=/bin/sh->/usr/bin/bash exe=/usr/bin/git expected exe~git: EXEC'ING IMAGE
+    S3 round(pid=4199 rounds=1) file=/usr/bin/git exe=/usr/bin/git expected exe~git: EXEC'ING IMAGE
+    H-S1 exec pid=4197 rounds=1 handoff=0b0001 want=0b0001: SURVIVED
+    H-S1 exec pid=4197 rounds=1 handoff=0b0001 want=0b0001: SURVIVED
+    H-S1 exec pid=4198 rounds=2 handoff=0b0011 want=0b0011: SURVIVED
+    H-S1 exec pid=4199 rounds=1 handoff=0b0001 want=0b0001: SURVIVED
+  [systemd-run -p User=nobody s.sh] rc=203
+    scratch misses: lsm=0 exec=0
+exit status: 0

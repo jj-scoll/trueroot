@@ -1,0 +1,70 @@
+driver exit status: 0
+=== S5 systemd/logind
+kernel: 7.2.11-300.fc45.x86_64; systemd: systemd 262 (262-3.fc45)
+cgroup fs: cgroup2fs; driver: euid 0, cgroup 0::/system.slice/w5s5-driver.service
+driver CapEff: 000001ffffffffff
+--- A. a service's main process moved out, frozen, thawed, moved back
+before:           ActiveState=active SubState=running MainPID=4909 ControlGroup=/system.slice/w5s5svc.service 
+moved pid 4909: 0::/w5s5-sd
+frozen (frozen 1): ActiveState=active SubState=running MainPID=4909 ControlGroup=/system.slice/w5s5svc.service 
+unit cgroup dir exists: yes; pid 4909 alive, state S
+● w5s5svc.service - [systemd-run] /usr/bin/sleep 600
+     Loaded: loaded (/run/systemd/transient/w5s5svc.service; transient)
+  Transient: yes
+    Drop-In: /usr/lib/systemd/system/service.d
+             └─10-timeout-abort.conf
+     Active: active (running) since Tue 2026-12-01 17:53:44 EST; 3s ago
+ Invocation: 891271a5f87240b88fcda182281c6f7e
+   Main PID: 4909 (sleep)
+moved back: 0::/system.slice/w5s5svc.service
+after:            ActiveState=active SubState=running MainPID=4909 ControlGroup=/system.slice/w5s5svc.service 
+after stop:       ActiveState=inactive SubState=dead MainPID=0 ControlGroup= ; pid 4909 gone
+--- A2. the same with a child cgroup INSIDE the service's cgroup
+moved pid 4940: 0::/system.slice/w5s5svc3.service/w5s5-child
+frozen (frozen 1): ActiveState=active SubState=running MainPID=4940 ControlGroup=/system.slice/w5s5svc3.service 
+    Drop-In: /usr/lib/systemd/system/service.d
+             └─10-timeout-abort.conf
+     Active: active (running) since Tue 2026-12-01 17:53:49 EST; 3s ago
+ Invocation: 21235f395d3e4be5a8b52292df0457c0
+   Main PID: 4940 (sleep)
+moved back, child removed
+after:            ActiveState=active SubState=running MainPID=4940 ControlGroup=/system.slice/w5s5svc3.service 
+--- B. systemctl stop while the main process is away and frozen (TimeoutStopSec=5)
+stop returned after 0 s: ActiveState=inactive SubState=dead MainPID=0 ControlGroup= ; pid 4964 gone; frozen 1
+after thaw: pid 4964 gone
+--- C. a login session (logind scope)
+sleep pid 4826 in /user.slice/user-1000.slice/session-10.scope (logind session 10)
+scope procs: 1716 1721 4826 4860 4895 
+before:                 ActiveState=active SubState=running ControlGroup=/user.slice/user-1000.slice/session-10.scope 
+before, logind:         Scope=session-10.scope Leader=1716 Active=yes State=active 
+- C1. move only the sleep, freeze 2 s, thaw, move back
+frozen:                 ActiveState=active SubState=running ControlGroup=/user.slice/user-1000.slice/session-10.scope 
+frozen, logind:         Scope=session-10.scope Leader=1716 Active=yes State=active 
+moved back: 0::/user.slice/user-1000.slice/session-10.scope
+after:                  ActiveState=active SubState=running ControlGroup=/user.slice/user-1000.slice/session-10.scope 
+- C1b. a child cgroup INSIDE the scope: move every process of the scope into it, freeze, daemon-reload, thaw, move back
+scope cgroup.subtree_control: ''
+mkdir /sys/fs/cgroup/user.slice/user-1000.slice/session-10.scope/w5s5-child: OK
+frozen (frozen 1): ActiveState=active SubState=running ControlGroup=/user.slice/user-1000.slice/session-10.scope 
+frozen, logind:         Scope=session-10.scope Leader=1716 Active=yes State=active 
+after daemon-reload:    ActiveState=active SubState=running ControlGroup=/user.slice/user-1000.slice/session-10.scope ; child procs: 1716 1721 4860 4895 4826 ; frozen 1
+child removed
+after:                  ActiveState=active SubState=running ControlGroup=/user.slice/user-1000.slice/session-10.scope ; scope procs: 1716 1721 4860 4895 4826 
+after, logind:          Scope=session-10.scope Leader=1716 Active=yes State=active 
+- C2. move every process of the scope, freeze 3 s, thaw, move back
+frozen:                 ActiveState=inactive SubState=dead ControlGroup= 
+frozen, logind:         Scope=session-10.scope Leader=1716 Active=yes State=active 
+scope cgroup dir exists: no
+  list-sessions: 10 1000 user - 1716 user    - no -
+  list-sessions:  8 1000 user - 1502 manager - no -
+moved back 0 of 5 processes
+after:                  ActiveState=inactive SubState=dead ControlGroup= 
+after, logind:          Scope=session-10.scope Leader=1716 Active=yes State=active 
+  pid 1716 alive, state S cgroup 0::/w5s5-sd
+  pid 1721 alive, state S cgroup 0::/w5s5-sd
+  pid 4860 alive, state S cgroup 0::/w5s5-sd
+  pid 4895 alive, state S cgroup 0::/w5s5-sd
+  pid 4826 alive, state S cgroup 0::/w5s5-sd
+--- D. the same mkdir from a service with ProtectControlGroups=yes
+Failed to start transient service unit: Failed to set unit properties: Bad message
+cleanup: spike cgroup removed

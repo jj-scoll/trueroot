@@ -1,0 +1,17 @@
+[package]
+name = "trueroot-events"
+description = "Event schema and lineage tags"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+trueroot-common = { path = "../trueroot-common" }
+serde = { workspace = true }
+uuid = { workspace = true }
+jiff = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

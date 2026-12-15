@@ -1,0 +1,9 @@
+7.2.11-300.fc45.x86_64
+e88691c5f05a2a61aba58974a080603050b924c7f13ecc06f3d05172feb05f59  tetragon-v1.8.0-amd64.tar.gz
+tetragon-v1.8.0-amd64.tar.gz: OK
+e88691c5f05a2a61aba58974a080603050b924c7f13ecc06f3d05172feb05f59  tetragon-v1.8.0-amd64.tar.gz
+Created symlink '/etc/systemd/system/multi-user.target.wants/tetragon.service' → '/usr/lib/systemd/system/tetragon.service'.
+Tetragon installed successfully!
+Removed '/etc/systemd/system/multi-user.target.wants/tetragon.service'.
+Complete!
+      --keep-sensors-on-exit                      Do not unload sensors on exit

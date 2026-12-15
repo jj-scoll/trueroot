@@ -1,0 +1,76 @@
+{
+  "@timestamp": "2026-11-24T12:00:00.123Z",
+  "ecs": {
+    "version": "9.5.0"
+  },
+  "event": {
+    "id": "01a20d6d-5a7b-7000-8000-000000000021",
+    "kind": "alert",
+    "category": [
+      "process"
+    ],
+    "type": [
+      "indicator"
+    ],
+    "action": "web_burst"
+  },
+  "process": {
+    "entity_id": "01234567-4242-1000000000",
+    "pid": 4242,
+    "executable": "/bin/sh",
+    "args": [
+      "sh",
+      "-c",
+      "uname -a"
+    ],
+    "parent": {
+      "entity_id": "01234567-4200-900000000",
+      "pid": 4200
+    }
+  },
+  "user": {
+    "id": "33",
+    "effective": {
+      "id": "33"
+    }
+  },
+  "rule": {
+    "id": "trueroot.web.burst",
+    "name": "web-runtime command burst"
+  },
+  "lineage": {
+    "schema_version": 2,
+    "tags": [
+      "WEB_RUNTIME",
+      "WEB_SPAWN"
+    ],
+    "chain": [
+      "01234567-4100-800000000",
+      "01234567-4200-900000000",
+      "01234567-4242-1000000000"
+    ],
+    "tag_origin": [
+      {
+        "tag": "WEB_RUNTIME",
+        "entity": "01234567-4100-800000000",
+        "match_kind": "exe",
+        "catalogue_id": "php-fpm"
+      }
+    ],
+    "mode": "audit",
+    "reason": "web burst: 20 distinct command lines in 60 s",
+    "burst": {
+      "trigger": "distinct_commands",
+      "session": "01234567-4100-800000000",
+      "count": 20,
+      "window_s": 60,
+      "first_command_line": "sh -c id",
+      "last_command_line": "sh -c uname -a",
+      "sample": [
+        "sh -c id",
+        "id",
+        "sh -c uname -a"
+      ]
+    }
+  }
+}

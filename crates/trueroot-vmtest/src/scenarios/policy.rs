@@ -1,0 +1,799 @@
+//! Task 13: the `file_open` policy walk, the A/B map swap and
+//! `trueroot policy apply`, end to end.
+//!
+//! Every scenario starts and ends with an empty `state_dir/policy`, so a
+//! scenario's `active.toml` never leaks into the next one (the daemon loads
+//! `active.toml` at start). Openers get their tags from the lineage test
+//! catalogue plus `lt-pmsh` (a `/bin/sh` copy tagged PKG_MANAGER).
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io;
+use std::path::Path;
+use std::process::Stdio;
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail, ensure};
+use trueroot_common::{InodeKey, fsid, tags};
+use trueroot_events::{Effective, Event, Mode};
+use trueroot_policy::Decision;
+
+use super::lineage::{
+    AGENT, CATALOGUE, EV, LT_NPM, command, copy_exe, entity, exec_by_pid, in_chain,
+    install_fixtures, show,
+};
+use super::loader::{fresh, start_ready};
+use super::{Scenario, T2_LEGS};
+use crate::ctx::{CONFIG_PATH, Ctx, DaemonGuard};
+
+pub const SCENARIOS: &[Scenario] = &[
+    s("trivial_audit_rule_fires", &[], trivial_audit_rule_fires),
+    s("untagged_open_no_event", &[], untagged_open_no_event),
+    s(
+        "corrupt_policy_keeps_old_maps",
+        &[],
+        corrupt_policy_keeps_old_maps,
+    ),
+    s("explain_end_to_end", &[], explain_end_to_end),
+    s(
+        "daemon_has_no_inet_sockets",
+        &[],
+        daemon_has_no_inet_sockets,
+    ),
+    s("policy_swap_no_gap", T2_LEGS, policy_swap_no_gap),
+    s(
+        "kernel_matches_userspace_evaluator",
+        T2_LEGS,
+        kernel_matches_userspace_evaluator,
+    ),
+    s(
+        "k1_denials_continue_after_sigkill",
+        T2_LEGS,
+        k1_denials_continue_after_sigkill,
+    ),
+];
+
+const fn s(
+    name: &'static str,
+    distros: &'static [&'static str],
+    run: fn(&Ctx) -> Result<()>,
+) -> Scenario {
+    Scenario { name, distros, run }
+}
+
+/// The shipped policy's object; the daemon creates it.
+const CANARY: &str = "/var/lib/trueroot/canary";
+pub(super) const POLICY_DIR: &str = "/var/lib/trueroot/policy";
+const WORK: &str = "/var/tmp/trueroot-policy";
+/// On the `/run/lt-pm` tmpfs: the catalogue refuses PKG_MANAGER for an exe
+/// on btrfs (Fedora's root), whose inode keys are not unique.
+pub(super) const LT_PMSH: &str = "/run/lt-pm/lt-pmsh";
+/// Opens the canary in a child `cat` (the trailing `exit` keeps the shell
+/// from exec'ing cat in place, so the opener is a descendant).
+const CAT_CANARY: &str = "cat /var/lib/trueroot/canary >/dev/null; exit $?";
+
+const CANARY_CLASS: &str = r#"version = 1
+
+[[object_class]]
+id = "trueroot-canary"
+hook = "file_open"
+paths = ["/var/lib/trueroot/canary"]
+"#;
+
+pub(super) fn catalogue() -> String {
+    format!(
+        "{CATALOGUE}\n[[entry]]\nid = \"lt-pmsh\"\ntags = [\"PKG_MANAGER\"]\nexe = [\"lt-pmsh\"]\n"
+    )
+}
+
+pub(super) fn remove_dir(dir: &str) -> Result<()> {
+    match fs::remove_dir_all(dir) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => {
+            Err(e).with_context(|| format!("removing {dir}"))
+        }
+        _ => Ok(()),
+    }
+}
+
+pub(super) fn write(path: &str, body: &str) -> Result<()> {
+    if let Some(dir) = Path::new(path).parent() {
+        fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    }
+    fs::write(path, body).with_context(|| format!("writing {path}"))
+}
+
+/// Clean slate, fixtures, catalogue, `active` as `active.toml` if given,
+/// and a daemon that has beaten once with no policy error.
+pub(super) fn begin(ctx: &Ctx, cfg: &str, active: Option<&str>) -> Result<DaemonGuard> {
+    begin_with(ctx, cfg, active, &[])
+}
+
+/// [`begin`], with extra daemon arguments.
+pub(super) fn begin_with(
+    ctx: &Ctx,
+    cfg: &str,
+    active: Option<&str>,
+    args: &[&str],
+) -> Result<DaemonGuard> {
+    fresh()?;
+    remove_dir(POLICY_DIR)?;
+    remove_dir(WORK)?;
+    install_fixtures()?;
+    copy_exe("/bin/sh", LT_PMSH, 0o755)?;
+    ctx.install_test_catalogue(&catalogue());
+    if let Some(src) = active {
+        write(&format!("{POLICY_DIR}/active.toml"), src)?;
+    }
+    let (d, status) = start_ready(ctx, cfg, args)?;
+    ensure!(
+        status["policy"]["last_error"].is_null()
+            && status["policy"]["generation"].as_u64() > Some(0),
+        "policy not loaded at start: {}",
+        status["policy"]
+    );
+    Ok(d)
+}
+
+pub(super) fn end(d: DaemonGuard) -> Result<()> {
+    drop(d);
+    remove_dir(POLICY_DIR)?;
+    remove_dir(WORK)?;
+    fresh()
+}
+
+/// Runs `shell -c script` to completion: (pid, exit code, stderr).
+pub(super) fn sh_in(shell: &str, script: &str) -> Result<(u32, i32, String)> {
+    let child = command(&[shell, "-c", script])
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("spawning {shell} -c {script:?}"))?;
+    let pid = child.id();
+    let out = child.wait_with_output()?;
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    Ok((pid, out.status.code().unwrap_or(-1), err))
+}
+
+pub(super) fn is_policy(e: &Event) -> bool {
+    e.event.action == "policy_match"
+}
+
+pub(super) fn file_path(e: &Event) -> Option<&str> {
+    e.file.as_ref().map(|f| f.path.as_str())
+}
+
+pub(super) fn rule_id(e: &Event) -> Option<&str> {
+    e.rule.as_ref().map(|r| r.id.as_str())
+}
+
+fn generation(e: &Event) -> Option<u64> {
+    e.lineage.as_ref()?.policy_generation
+}
+
+fn mode(e: &Event) -> Option<Mode> {
+    e.lineage.as_ref()?.mode
+}
+
+pub(super) fn effective(e: &Event) -> Option<Effective> {
+    e.lineage.as_ref()?.effective
+}
+
+/// `lt-agent` opens the canary through a child `cat`; returns the policy
+/// event whose chain holds that `lt-agent`.
+pub(super) fn agent_opens_canary(ctx: &Ctx) -> Result<Event> {
+    let (pid, code, err) = sh_in(AGENT, CAT_CANARY)?;
+    ensure!(code == 0, "cat of the canary exited {code}: {err}");
+    let root = entity(&exec_by_pid(ctx, pid, "lt-agent")?)?;
+    ctx.wait_event(
+        |e| is_policy(e) && file_path(e) == Some(CANARY) && in_chain(e, &root),
+        EV,
+    )
+    .context("policy event of lt-agent's canary open")
+}
+
+pub(super) fn apply(ctx: &Ctx, file: &str) -> Result<u64> {
+    let out = ctx.trueroot_cli(&["policy", "apply", file, "--config", CONFIG_PATH]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    ensure!(
+        out.status.success(),
+        "policy apply {file} exited {}: {}{}",
+        out.status,
+        stdout,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    stdout
+        .trim()
+        .strip_prefix("applied generation ")
+        .and_then(|g| g.parse().ok())
+        .with_context(|| format!("policy apply printed {stdout:?}"))
+}
+
+// ---------------------------------------------------------------------------
+// Scenarios
+
+/// Shipped policy: an AGENT-tagged `cat` of the canary is reported, in
+/// audit mode, and succeeds (on ubuntu2404-nolsm via the fentry hook).
+fn trivial_audit_rule_fires(ctx: &Ctx) -> Result<()> {
+    let d = begin(ctx, "", None)?;
+    let e = agent_opens_canary(ctx)?;
+    ensure!(rule_id(&e) == Some("audit.canary"), "rule: {}", show(&e));
+    ensure!(mode(&e) == Some(Mode::Audit), "mode: {}", show(&e));
+    ensure!(
+        e.event.outcome.as_deref() == Some("success") && effective(&e) == Some(Effective::Audit),
+        "outcome/effective: {}",
+        show(&e)
+    );
+    ensure!(
+        generation(&e).is_some_and(|g| g > 0),
+        "generation: {}",
+        show(&e)
+    );
+    end(d)
+}
+
+/// An untagged `cat` of the canary produces no event; a tagged one after
+/// it does, so the file is known to be complete up to that point.
+fn untagged_open_no_event(ctx: &Ctx) -> Result<()> {
+    let d = begin(ctx, "", None)?;
+    let (_, code, err) = sh_in("/bin/sh", CAT_CANARY)?;
+    ensure!(code == 0, "untagged cat exited {code}: {err}");
+    let sentinel = agent_opens_canary(ctx)?;
+    let all = ctx.events_matching(|e| is_policy(e) && file_path(e) == Some(CANARY));
+    ensure!(
+        all == [sentinel.clone()],
+        "want only the tagged open's event, got {} events: {}",
+        all.len(),
+        all.iter().map(show).collect::<Vec<_>>().join("\n")
+    );
+    end(d)
+}
+
+/// A corrupt file is refused by the CLI before the daemon sees it; one
+/// that reaches the daemon anyway (written behind the CLI's back) is
+/// rejected there, `last_error` says why, and the old maps stay in force.
+fn corrupt_policy_keeps_old_maps(ctx: &Ctx) -> Result<()> {
+    let d = begin(ctx, "", None)?;
+    let gen0 = ctx.status_json()?["policy"]["generation"].as_u64();
+    const CORRUPT: &str = "[[rule]\nid=";
+    let pending = format!("{POLICY_DIR}/pending.toml");
+
+    let bad = format!("{WORK}/bad.toml");
+    write(&bad, CORRUPT)?;
+    let out = ctx.trueroot_cli(&["policy", "apply", &bad, "--config", CONFIG_PATH]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    println!("policy apply (corrupt): {}", stderr.trim());
+    ensure!(out.status.code() == Some(2), "apply exited {}", out.status);
+    ensure!(stderr.contains(":1:"), "no <file>:<line>: in {stderr:?}");
+    ensure!(!Path::new(&pending).exists(), "pending.toml written");
+
+    write(&pending, CORRUPT)?;
+    let pid = i32::try_from(d.pid())?;
+    // SAFETY: plain kill(2) on our own child.
+    ensure!(
+        unsafe { libc::kill(pid, libc::SIGHUP) } == 0,
+        "SIGHUP failed"
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        let s = ctx.status_json()?;
+        if !s["policy"]["last_error"].is_null() && !Path::new(&pending).exists() {
+            break s;
+        }
+        if Instant::now() >= deadline {
+            bail!(
+                "daemon did not report the corrupt pending.toml: {}",
+                s["policy"]
+            );
+        }
+        sleep(Duration::from_millis(50));
+    };
+    println!("policy.last_error: {}", status["policy"]["last_error"]);
+    ensure!(
+        status["policy"]["generation"].as_u64() == gen0,
+        "generation moved: {} (was {gen0:?})",
+        status["policy"]
+    );
+    ensure!(
+        Path::new(&format!("{POLICY_DIR}/rejected.toml")).exists(),
+        "rejected.toml missing"
+    );
+    let e = agent_opens_canary(ctx)?;
+    ensure!(
+        rule_id(&e) == Some("audit.canary") && generation(&e) == gen0,
+        "old maps not in force: {}",
+        show(&e)
+    );
+    end(d)
+}
+
+const SWAP_OTHER: &str = "/var/tmp/trueroot-policy/other";
+
+/// `audit.canary` alone: rule index 0, class id 1.
+const POLICY_X: &str = r#"
+[[rule]]
+id = "audit.canary"
+object_class = "trueroot-canary"
+tags = ["AGENT"]
+action = "deny"
+"#;
+
+/// `audit.canary2` sorts after `audit.a-other` (index 1), and
+/// `swap-other` before `trueroot-canary` (class 2): a record read against
+/// the other generation's names would get the wrong rule and class.
+const POLICY_Y: &str = r#"
+[[object_class]]
+id = "swap-other"
+hook = "file_open"
+paths = ["/var/tmp/trueroot-policy/other"]
+
+[[rule]]
+id = "audit.a-other"
+object_class = "swap-other"
+tags = ["AGENT"]
+action = "deny"
+
+[[rule]]
+id = "audit.canary2"
+object_class = "trueroot-canary"
+tags = ["AGENT"]
+action = "deny"
+"#;
+
+/// ~1000 opens/s by one AGENT shell (`: < canary`, no fork per open) while
+/// 20 applies alternate X and Y. Every open has exactly one event, and each
+/// event's rule is the one its stamped generation had.
+fn policy_swap_no_gap(ctx: &Ctx) -> Result<()> {
+    let d = begin(ctx, "", None)?;
+    write(SWAP_OTHER, "")?;
+    let (x, y) = (format!("{WORK}/x.toml"), format!("{WORK}/y.toml"));
+    write(&x, &format!("{CANARY_CLASS}{POLICY_X}"))?;
+    write(&y, &format!("{CANARY_CLASS}{POLICY_Y}"))?;
+    let gen0 = ctx.status_json()?["policy"]["generation"]
+        .as_u64()
+        .context("no generation")?;
+    let mut want: BTreeMap<u64, &str> = BTreeMap::from([(gen0, "audit.canary")]);
+
+    let stop = format!("{WORK}/stop");
+    let count = format!("{WORK}/count");
+    let ten = ": < /var/lib/trueroot/canary; ".repeat(10);
+    let script = format!(
+        "n=0; while [ ! -e {stop} ]; do {ten}n=$((n+10)); sleep 0.01; done; echo $n > {count}"
+    );
+    let mut opener = command(&[AGENT, "-c", &script])
+        .spawn()
+        .context("spawning the opener")?;
+    let opener_pid = opener.id();
+    sleep(Duration::from_millis(500));
+    for i in 0..20 {
+        let (file, id) = if i % 2 == 0 {
+            (&y, "audit.canary2")
+        } else {
+            (&x, "audit.canary")
+        };
+        let g = apply(ctx, file)?;
+        ensure!(
+            want.insert(g, id).is_none(),
+            "generation {g} reported twice"
+        );
+    }
+    sleep(Duration::from_millis(500));
+    write(&stop, "")?;
+    opener.wait()?;
+    let opens: usize = fs::read_to_string(&count)?
+        .trim()
+        .parse()
+        .context("opener count")?;
+
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let events = loop {
+        let ev = ctx.events_matching(|e| {
+            is_policy(e)
+                && file_path(e) == Some(CANARY)
+                && e.process.as_ref().is_some_and(|p| p.pid == opener_pid)
+        });
+        if ev.len() >= opens || Instant::now() >= deadline {
+            break ev;
+        }
+        sleep(Duration::from_millis(500));
+    };
+    let drops = ctx.status_json()?["drops"].clone();
+    println!(
+        "opens {opens}, events {}, generations {:?}, drops {drops}",
+        events.len(),
+        want.keys().collect::<Vec<_>>()
+    );
+    ensure!(
+        events.len() == opens,
+        "{opens} opens, {} events",
+        events.len()
+    );
+    let mut seen: BTreeMap<u64, usize> = BTreeMap::new();
+    for e in &events {
+        let g = generation(e).context("event without policy_generation")?;
+        ensure!(
+            want.get(&g).copied() == rule_id(e),
+            "generation {g} had {:?}, event says {:?}: {}",
+            want.get(&g),
+            rule_id(e),
+            show(e)
+        );
+        *seen.entry(g).or_default() += 1;
+    }
+    println!("events per generation: {seen:?}");
+    ensure!(
+        seen.len() >= 15,
+        "events under only {} of 21 generations",
+        seen.len()
+    );
+    end(d)
+}
+
+const PARITY_POLICY: &str = r#"
+[[rule]]
+id = "audit.canary"
+object_class = "trueroot-canary"
+tags = ["AGENT"]
+action = "deny"
+
+[[object_class]]
+id = "pa"
+hook = "file_open"
+paths = ["/var/tmp/trueroot-policy/pa/*"]
+
+[[object_class]]
+id = "pb"
+hook = "file_open"
+paths = ["/var/tmp/trueroot-policy/pb/*"]
+
+[[object_class]]
+id = "pc"
+hook = "file_open"
+paths = ["/var/tmp/trueroot-policy/pc/*"]
+
+[[rule]]
+id = "pa.deny"
+object_class = "pa"
+tags = ["AGENT"]
+action = "deny"
+except_openers = ["/usr/bin/head"]
+
+[[rule]]
+id = "pa.allow"
+object_class = "pa"
+tags = ["PKG_MANAGER"]
+action = "allow"
+
+[[rule]]
+id = "pb.audit"
+object_class = "pb"
+tags = ["AGENT", "PKG_INSTALL"]
+action = "deny"
+
+[[rule]]
+id = "pb.enforce"
+object_class = "pb"
+tags = ["AGENT"]
+action = "deny"
+mode = "enforce"
+
+[[rule]]
+id = "pc.allow"
+object_class = "pc"
+tags = ["AGENT"]
+action = "allow"
+"#;
+
+struct Combo {
+    /// Shell that gives the opener its tags (`plain`: untagged `/bin/sh`).
+    shell: &'static str,
+    /// The tags the opener gets from `shell`.
+    tags: u32,
+    tool: &'static str,
+    class: &'static str,
+    /// The rule `evaluate` must pick (`None`: no match).
+    want: Option<(&'static str, Mode)>,
+}
+
+const COMBOS: &[Combo] = &[
+    Combo {
+        shell: "agent",
+        tags: tags::AGENT,
+        tool: "cat",
+        class: "pa",
+        want: Some(("pa.deny", Mode::Audit)),
+    },
+    Combo {
+        shell: "agent",
+        tags: tags::AGENT,
+        tool: "head",
+        class: "pa",
+        want: None,
+    },
+    Combo {
+        shell: "pmsh",
+        tags: tags::PKG_MANAGER,
+        tool: "cat",
+        class: "pa",
+        want: Some(("pa.allow", Mode::Audit)),
+    },
+    Combo {
+        shell: "agent+pmsh",
+        tags: tags::AGENT | tags::PKG_MANAGER,
+        tool: "head",
+        class: "pa",
+        want: Some(("pa.allow", Mode::Audit)),
+    },
+    Combo {
+        shell: "plain",
+        tags: 0,
+        tool: "cat",
+        class: "pa",
+        want: None,
+    },
+    Combo {
+        shell: "agent",
+        tags: tags::AGENT,
+        tool: "cat",
+        class: "pb",
+        want: Some(("pb.enforce", Mode::Enforce)),
+    },
+    Combo {
+        shell: "npm",
+        tags: tags::PKG_INSTALL,
+        tool: "cat",
+        class: "pb",
+        want: Some(("pb.audit", Mode::Audit)),
+    },
+    Combo {
+        shell: "pmsh",
+        tags: tags::PKG_MANAGER,
+        tool: "cat",
+        class: "pb",
+        want: None,
+    },
+    Combo {
+        shell: "agent",
+        tags: tags::AGENT,
+        tool: "cat",
+        class: "pc",
+        want: Some(("pc.allow", Mode::Audit)),
+    },
+    Combo {
+        shell: "plain",
+        tags: 0,
+        tool: "head",
+        class: "pc",
+        want: None,
+    },
+];
+
+/// Ten (tags, opener, class) combinations, each opening its own file: the
+/// kernel's decision (event or none, rule, mode) equals
+/// `trueroot_policy::evaluate` on the same policy compiled in the VM.
+fn kernel_matches_userspace_evaluator(ctx: &Ctx) -> Result<()> {
+    let d = begin(ctx, "", None)?;
+    let mut files = Vec::new();
+    for (i, c) in COMBOS.iter().enumerate() {
+        let f = format!("{WORK}/{}/{i}", c.class);
+        write(&f, "x\n")?;
+        files.push(f);
+    }
+    let src = format!("{CANARY_CLASS}{PARITY_POLICY}");
+    let pfile = format!("{WORK}/parity.toml");
+    write(&pfile, &src)?;
+    apply(ctx, &pfile)?;
+    let (_, compiled) = trueroot::policy_maps::compile_source(&src, &Default::default())
+        .context("compiling in the VM")?;
+
+    for (c, f) in COMBOS.iter().zip(&files) {
+        let open = format!("{} {f} >/dev/null; exit $?", c.tool);
+        let (shell, script) = match c.shell {
+            "agent" => (AGENT, open),
+            "pmsh" => (LT_PMSH, open),
+            "npm" => (LT_NPM, open),
+            "agent+pmsh" => (AGENT, format!("{LT_PMSH} -c '{open}'; exit $?")),
+            _ => ("/bin/sh", open),
+        };
+        let (_, code, err) = sh_in(shell, &script)?;
+        ensure!(
+            code == 0,
+            "{} {f} under {} exited {code}: {err}",
+            c.tool,
+            c.shell
+        );
+    }
+    agent_opens_canary(ctx)?; // everything before it is in the file now
+
+    for (i, (c, f)) in COMBOS.iter().zip(&files).enumerate() {
+        let object = fsid::inode_key_for(Path::new(f))?;
+        let opener: InodeKey = fsid::inode_key_for(Path::new(&format!("/usr/bin/{}", c.tool)))?;
+        let class_id = compiled
+            .obj_class
+            .iter()
+            .find(|(k, _)| *k == object)
+            .map(|(_, id)| *id)
+            .with_context(|| format!("{f} not in the compiled policy"))?;
+        let expected = match trueroot_policy::evaluate(&compiled, class_id, c.tags, opener) {
+            Decision::NoMatch => None,
+            Decision::Allow { rule } => {
+                Some((compiled.rule_ids[rule as usize].clone(), Mode::Audit))
+            }
+            Decision::Deny { rule, mode } => Some((compiled.rule_ids[rule as usize].clone(), mode)),
+        };
+        // Guard the table itself, so a drifted evaluator is noticed too.
+        ensure!(
+            expected.as_ref().map(|(r, m)| (r.as_str(), *m)) == c.want,
+            "combo {i}: evaluate says {expected:?}, the table {:?}",
+            c.want
+        );
+        let got: Vec<Event> = ctx.events_matching(|e| is_policy(e) && file_path(e) == Some(f));
+        let kernel = match got.as_slice() {
+            [] => None,
+            [e] => Some((
+                rule_id(e).unwrap_or_default().to_owned(),
+                mode(e).context("no mode")?,
+            )),
+            many => bail!("combo {i}: {} events for one open", many.len()),
+        };
+        println!(
+            "combo {i} ({} {} {}): evaluate {expected:?}, kernel {kernel:?}",
+            c.shell, c.tool, c.class
+        );
+        ensure!(
+            kernel == expected,
+            "combo {i}: kernel {kernel:?}, evaluate {expected:?}"
+        );
+    }
+    end(d)
+}
+
+const ENFORCE_POLICY: &str = r#"
+[[rule]]
+id = "enforce.canary"
+object_class = "trueroot-canary"
+tags = ["AGENT", "PKG_INSTALL", "ORPHAN_OF"]
+action = "deny"
+mode = "enforce"
+"#;
+
+/// K1: denial needs no live daemon until the heartbeat goes stale, then
+/// fails open; the watchdog then removes the programs.
+fn k1_denials_continue_after_sigkill(ctx: &Ctx) -> Result<()> {
+    let mut d = begin(
+        ctx,
+        "enforce_enabled = true\nheartbeat_timeout_s = 5\n",
+        Some(&format!("{CANARY_CLASS}{ENFORCE_POLICY}")),
+    )?;
+    let denied = |when: &str| -> Result<()> {
+        let (_, code, err) = sh_in(AGENT, CAT_CANARY)?;
+        println!("{when}: cat exited {code}: {}", err.trim());
+        ensure!(
+            code != 0 && err.contains("Permission denied"),
+            "{when}: want EACCES, cat exited {code}: {err}"
+        );
+        Ok(())
+    };
+    denied("daemon up")?;
+    let e = ctx.wait_event(|e| is_policy(e) && file_path(e) == Some(CANARY), EV)?;
+    ensure!(
+        rule_id(&e) == Some("enforce.canary")
+            && effective(&e) == Some(Effective::Denied)
+            && e.event.outcome.as_deref() == Some("failure"),
+        "denial event: {}",
+        show(&e)
+    );
+
+    d.sigkill();
+    let killed = Instant::now();
+    sleep(Duration::from_secs(1));
+    denied("+1 s after SIGKILL")?;
+    sleep((killed + Duration::from_secs(7)).saturating_duration_since(Instant::now()));
+    let (_, code, err) = sh_in(AGENT, CAT_CANARY)?;
+    ensure!(
+        code == 0,
+        "+7 s: heartbeat stale, want success; cat exited {code}: {err}"
+    );
+
+    let out = ctx.trueroot_cli(&["watchdog", "--once"]);
+    ensure!(
+        out.status.success(),
+        "watchdog --once exited {}",
+        out.status
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while ctx.trueroot_prog_count() > 0 && Instant::now() < deadline {
+        sleep(Duration::from_millis(50));
+    }
+    let n = ctx.trueroot_prog_count();
+    ensure!(n == 0, "{n} trueroot programs loaded after the watchdog");
+    end(d)
+}
+
+// ---------------------------------------------------------------------------
+// Task 14 Steps 4-5
+
+/// `trueroot explain <id>` of the canary audit event names the rule, the
+/// object class and the `lt-agent` that opened it. The store is written by
+/// the daemon, so the read is retried briefly.
+fn explain_end_to_end(ctx: &Ctx) -> Result<()> {
+    let d = begin(ctx, "", None)?;
+    let e = agent_opens_canary(ctx)?;
+    let id = e.event.id.to_string();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let out = loop {
+        let out = ctx.trueroot_cli(&["explain", &id, "--config", CONFIG_PATH]);
+        if out.status.success() || Instant::now() >= deadline {
+            break out;
+        }
+        sleep(Duration::from_millis(100));
+    };
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    println!("{stdout}");
+    ensure!(
+        out.status.success(),
+        "explain {id} exited {}: {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    for want in ["audit.canary", "trueroot-canary", "/usr/local/bin/lt-agent"] {
+        ensure!(stdout.contains(want), "explain stdout lacks {want:?}");
+    }
+    end(d)
+}
+
+/// Socket inodes of `/proc/<pid>/fd` (links read `socket:[<inode>]`).
+fn socket_inodes(pid: u32) -> Result<Vec<u64>> {
+    let dir = format!("/proc/{pid}/fd");
+    let mut v = Vec::new();
+    for ent in fs::read_dir(&dir).with_context(|| format!("reading {dir}"))? {
+        let Ok(target) = fs::read_link(ent?.path()) else {
+            continue; // fd closed meanwhile
+        };
+        if let Some(n) = target
+            .to_str()
+            .and_then(|t| t.strip_prefix("socket:["))
+            .and_then(|t| t.strip_suffix(']'))
+        {
+            v.push(n.parse()?);
+        }
+    }
+    Ok(v)
+}
+
+/// Inodes listed in a `/proc/net/{tcp,tcp6,udp,udp6}` table (column 10).
+fn net_inodes(table: &str) -> Result<Vec<u64>> {
+    let path = format!("/proc/net/{table}");
+    let body = fs::read_to_string(&path).with_context(|| format!("reading {path}"))?;
+    body.lines()
+        .skip(1)
+        .map(|l| {
+            l.split_whitespace()
+                .nth(9)
+                .and_then(|f| f.parse().ok())
+                .with_context(|| format!("{path}: no inode in {l:?}"))
+        })
+        .collect()
+}
+
+/// Spec P6: the daemon holds no inet socket.
+fn daemon_has_no_inet_sockets(ctx: &Ctx) -> Result<()> {
+    // Detector self-check: our own TCP listener must show up in /proc/net/tcp.
+    let probe = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let mine = socket_inodes(std::process::id())?;
+    ensure!(
+        net_inodes("tcp")?.iter().any(|i| mine.contains(i)),
+        "detector blind: own listener {probe:?} not found in /proc/net/tcp"
+    );
+    let d = begin(ctx, "", None)?;
+    let socks = socket_inodes(d.pid())?;
+    println!("daemon {} socket inodes: {socks:?}", d.pid());
+    for table in ["tcp", "tcp6", "udp", "udp6"] {
+        let net = net_inodes(table)?;
+        let hit: Vec<_> = socks.iter().filter(|i| net.contains(i)).collect();
+        ensure!(
+            hit.is_empty(),
+            "daemon socket inode(s) {hit:?} in /proc/net/{table}"
+        );
+    }
+    end(d)
+}

@@ -1,0 +1,55 @@
+=== S3: cgroup_skb link on the root cgroup
+kernel: 7.2.11-300.fc45.x86_64
+lsm: lockdown,capability,yama,selinux,bpf,landlock,ipe,ima,evm
+/sys/fs/cgroup filesystem type: cgroup2fs
+--- before the attach: sockets opened now are reused below
+    udp -> 47990: DELIVERED
+    udp -> 47991: DELIVERED
+    tcp -> 47990: DELIVERED (1 byte(s))
+    tcp -> 47991: DELIVERED (1 byte(s))
+--- attach in a separate process that then exits (lease 30 s)
+  load w5_egress (cgroup_skb/Egress): OK
+  attach w5_egress to /sys/fs/cgroup: OK, link pinned
+  load w5_ingress (cgroup_skb/Ingress): OK
+  attach w5_ingress to /sys/fs/cgroup: OK, link pinned
+  load w5_obs_skb (cgroup_skb/Ingress): OK
+  attach w5_obs_skb to /sys/fs/cgroup: OK, link pinned
+  load w5_obs_sk (cgroup_skb/Ingress): OK
+  attach w5_obs_sk to /sys/fs/cgroup: OK, link pinned
+  load w5_obs_skf (cgroup_skb/Ingress): OK
+  attach w5_obs_skf to /sys/fs/cgroup: OK, link pinned
+  load w5_obs_cur (cgroup_skb/Ingress): OK
+  attach w5_obs_cur to /sys/fs/cgroup: OK, link pinned
+  attacher pid 2569 exiting
+    attacher 2569 exit status: 0; /proc/2569 exists: false
+    pins in /sys/fs/bpf/w5spike: S3_SEEN S3_STATE S3_STATS link_w5_egress link_w5_ingress link_w5_obs_cur link_w5_obs_sk link_w5_obs_skb link_w5_obs_skf
+--- attacher gone: sockets opened BEFORE the attach
+    udp -> 47990 (egress drop): send error: Operation not permitted (os error 1)
+    udp -> 47991 (ingress drop): not delivered (700 ms)
+    tcp -> 47990 (egress drop): not delivered (700 ms)
+    tcp -> 47991 (ingress drop): not delivered (700 ms)
+    stats after pre-attach sockets: egress dropped 4, egress passed-lease-over 0, ingress dropped 4, ingress passed-lease-over 0
+--- sockets opened AFTER the attach, and a port that is not listed
+    udp (new socket) -> 47990: send error: Operation not permitted (os error 1)
+    udp -> 47993 (not a test port): DELIVERED
+    stats after post-attach sockets: egress dropped 5, egress passed-lease-over 0, ingress dropped 4, ingress passed-lease-over 0
+--- cgroup id seen on ingress (one UDP datagram to port 47992)
+    cgroup directory inodes: receiver 6577, sender 6642, root 1; runner's cgroup: 0::/user.slice/user-1000.slice/session-12.scope
+    receiver pid 2570 (in w5spike-rx): received; sender pid 2571 (in w5spike-tx)
+    bpf_skb_cgroup_id(skb): packets 1, id 6577 = RECEIVER cgroup; current tgid at the hook 2571 (dst port 47992)
+    bpf_sk_cgroup_id(skb->sk): packets 1, id 6577 = RECEIVER cgroup; current tgid at the hook 2571 (dst port 47992)
+    bpf_sk_cgroup_id(bpf_sk_fullsock(skb->sk)): packets 1, id 6577 = RECEIVER cgroup; current tgid at the hook 2571 (dst port 47992)
+    bpf_get_current_cgroup_id(): packets 1, id 6642 = sender cgroup; current tgid at the hook 2571 (dst port 47992)
+--- lease: 2.17400158s since the attacher exited; waiting for 32 s in total
+    (no spike process holds a program or link fd; only bpffs pins)
+    udp -> 47990: DELIVERED
+    udp -> 47991: DELIVERED
+    tcp -> 47990: DELIVERED (2 byte(s))
+    tcp -> 47991: DELIVERED (1 byte(s))
+    (both TCP reads returned within 22.197906423s)
+    stats after lease end: egress dropped 10, egress passed-lease-over 2, ingress dropped 10, ingress passed-lease-over 3
+--- removing the link pins detaches
+    udp -> 47990: DELIVERED
+    egress passed-lease-over counter moved by 0 (0 means the program no longer runs)
+    cleaned: /sys/fs/bpf/w5spike exists: false
+exit status: 0

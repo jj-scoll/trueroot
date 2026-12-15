@@ -1,0 +1,172 @@
+name: bench
+
+# Report-only. A job fails when a workload was skipped or a run was invalid
+# (the commands' exit codes); nothing compares an overhead with a threshold.
+# See docs/benchmarks.md.
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 4 * * 1"
+
+permissions:
+  contents: read
+
+# Two runs never overlap; a newer one waits for the one in progress.
+concurrency:
+  group: bench
+  cancel-in-progress: false
+
+jobs:
+  # Each bench job runs on its own ephemeral EC2 box (c8i.8xlarge, nested
+  # KVM), as in ci.yml; ubuntu-latest only when launch was skipped. The boxes
+  # power themselves off after their one job, or 320 minutes after boot (the
+  # fedora job's 300-minute timeout plus launch). See .github/aws-runner/.
+  launch:
+    if: github.repository == 'jj-scoll/trueroot'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      labels: ${{ steps.launch.outputs.labels }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          sparse-checkout: .github/aws-runner
+      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/trueroot-ci-runner
+          role-session-name: trueroot-bench-${{ github.run_id }}
+          aws-region: ca-central-1
+      - id: launch
+        name: launch the boxes
+        env:
+          # fedora, kernel-matrix's distros (keep the two in step), nixos.
+          KEYS: fedora km-debian12 km-ubuntu2404 km-ubuntu2404-nolsm km-alma9 nixos
+          LIFETIME_MIN: '320'
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ secrets.RUNNER_PAT }}
+          RUNNER_LAUNCH_TEMPLATE: ${{ secrets.RUNNER_LAUNCH_TEMPLATE }}
+          RUNNER_SUBNETS: ${{ secrets.RUNNER_SUBNETS }}
+        run: bash .github/aws-runner/launch.sh
+
+  fedora:
+    name: bench (fedora)
+    needs: launch
+    if: ${{ !cancelled() && (needs.launch.result == 'success' || needs.launch.result == 'skipped') }}
+    runs-on: ${{ fromJSON(needs.launch.outputs.labels || '{}').fedora || 'ubuntu-latest' }}
+    # Below the hosted runner's 360-minute job limit and the box's 320 minutes.
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
+      - name: enable KVM for the runner user
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: bench
+        run: nix develop -c cargo xtask bench --distro fedora --workload all
+      - name: A/A
+        if: always()
+        run: nix develop -c cargo xtask bench --distro fedora --workload exec_storm --arms off,off --label aa
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: bench-fedora
+          path: target/bench/
+          if-no-files-found: warn
+
+  kernel-matrix:
+    name: bench (kernel matrix)
+    needs: launch
+    if: ${{ !cancelled() && (needs.launch.result == 'success' || needs.launch.result == 'skipped') }}
+    runs-on: ${{ fromJSON(needs.launch.outputs.labels || '{}')[format('km-{0}', matrix.distro)] || 'ubuntu-latest' }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        distro: [debian12, ubuntu2404, ubuntu2404-nolsm, alma9]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
+      - name: enable KVM for the runner user
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: bench
+        run: nix develop -c cargo xtask bench --distro ${{ matrix.distro }} --workload calibration
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: bench-${{ matrix.distro }}
+          path: target/bench/
+          if-no-files-found: warn
+
+  nixos:
+    name: bench (nixos)
+    needs: launch
+    if: ${{ !cancelled() && (needs.launch.result == 'success' || needs.launch.result == 'skipped') }}
+    runs-on: ${{ fromJSON(needs.launch.outputs.labels || '{}').nixos || 'ubuntu-latest' }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
+      - name: enable KVM for the runner user
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: bench
+        run: nix build .#bench-nixos -L
+      - name: summary
+        if: always()
+        run: |
+          if [ -f result/summary.md ]; then
+            cat result/summary.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: bench-nixos
+          path: |
+            result/nixos.json
+            result/summary.md
+          if-no-files-found: warn
+
+  # Terminates every box this run launched, whatever became of its jobs
+  # (cancelled too). The boxes' own shutdown is the backstop.
+  cleanup:
+    needs: [launch, fedora, kernel-matrix, nixos]
+    if: ${{ always() && github.repository == 'jj-scoll/trueroot' && needs.launch.result != 'skipped' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/trueroot-ci-runner
+          role-session-name: trueroot-bench-${{ github.run_id }}
+          aws-region: ca-central-1
+      - name: terminate this run's boxes
+        env:
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          out=$(aws ec2 describe-instances \
+            --filters Name=tag:project,Values=trueroot-ci "Name=tag:gh-run-id,Values=$RUN_ID" \
+              Name=instance-state-name,Values=pending,running,stopping,stopped \
+            --query 'Reservations[].Instances[].InstanceId' --output text)
+          read -ra ids <<< "$out"
+          if [ "${#ids[@]}" -eq 0 ]; then
+            echo "no box of run $RUN_ID is left"
+            exit 0
+          fi
+          aws ec2 terminate-instances --instance-ids "${ids[@]}" \
+            --query 'TerminatingInstances[].[InstanceId,CurrentState.Name]' --output text

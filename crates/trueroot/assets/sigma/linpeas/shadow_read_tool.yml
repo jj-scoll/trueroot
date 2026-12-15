@@ -1,0 +1,28 @@
+title: shadow file read through a generic tool
+id: trueroot.cred.shadow_read_tool
+status: experimental
+description: A file viewer or copier given /etc/shadow or /etc/gshadow on its command line.
+author: trueroot
+license: MIT
+logsource:
+  category: process_creation
+  product: linux
+detection:
+  selection_image:
+    Image|endswith:
+      - /cat
+      - /head
+      - /tail
+      - /less
+      - /more
+      - /strings
+      - /base64
+      - /xxd
+      - /cp
+      - /dd
+  selection_path:
+    CommandLine|contains:
+      - /etc/shadow
+      - /etc/gshadow
+  condition: selection_image and selection_path
+level: high

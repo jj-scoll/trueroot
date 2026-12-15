@@ -1,0 +1,256 @@
+=== guest
+PRETTY_NAME="Debian GNU/Linux 12 (bookworm)"
+VERSION_ID="12"
+6.1.0-54-cloud-amd64
+lsm: lockdown,capability,landlock,yama,apparmor,tomoyo,bpf
+BOOT_IMAGE=/boot/vmlinuz-6.1.0-54-cloud-amd64 root=PARTUUID=180a0c80-c107-41f6-80a6-405b40df1b72 ro console=tty0 console=ttyS0,115200 earlyprintk=ttyS0,115200 consoleblank=0
+CONFIG_BPF_LSM=y
+CONFIG_PREEMPT_BUILD=y
+# CONFIG_PREEMPT_NONE is not set
+CONFIG_PREEMPT_VOLUNTARY=y
+# CONFIG_PREEMPT is not set
+CONFIG_PREEMPT_COUNT=y
+CONFIG_PREEMPTION=y
+CONFIG_PREEMPT_DYNAMIC=y
+CONFIG_PREEMPT_RCU=y
+CONFIG_X86_5LEVEL=y
+CONFIG_RANDOMIZE_MEMORY=y
+CONFIG_PAGE_TABLE_ISOLATION=y
+CONFIG_PREEMPT_NOTIFIERS=y
+CONFIG_DEBUG_INFO_BTF=y
+# CONFIG_PREEMPT_TRACER is not set
+# CONFIG_PREEMPTIRQ_DELAY_TEST is not set
+la57 in /proc/cpuinfo: 0
+=== setup
+bpftool v7.1.0
+ 116 -rwxr-xr-x 1 root root 35664 Nov 25 01:16 /usr/local/bin/argvtest
+6224 -rwxr-xr-x 1 root root    26 Nov 25 01:16 /usr/local/bin/argvtest-script
+kernel.bpf_stats_enabled = 1
+uid=1000(user) gid=1000(user) groups=1000(user)
+=== run
+KERNEL 6.1.0-54-cloud-amd64
+PAGING 4-level (no la57 in /proc/cpuinfo)
+GLOBAL OFF_BPRM_P=24
+GLOBAL OFF_BPRM_MM=16
+GLOBAL OFF_BPRM_ARGC=88
+GLOBAL OFF_BPRM_ENVC=92
+GLOBAL OFF_BPRM_FILENAME=96
+GLOBAL OFF_BPRM_FILE=64
+GLOBAL OFF_MM_PGD=72
+GLOBAL OFF_FILE_INODE=32
+GLOBAL OFF_INODE_INO=64
+GLOBAL PAGE_OFFSET_BASE_ADDR=<found in /proc/kallsyms>
+GLOBAL TARGET_INO=116
+LOAD chk_a (lsm/bprm_check_security): FAILED: the BPF_PROG_LOAD syscall returned Permission denied (os error 13). Verifier output: reg type unsupported for arg#0 function chk_a#50
+0: R1=ctx(off=0,imm=0) R10=fp0
+; #[lsm(hook = "bprm_check_security")]
+0: (bf) r8 = r1                       ; R1=ctx(off=0,imm=0) R8_w=ctx(off=0,imm=0)
+1: (b7) r7 = 0                        ; R7_w=0
+; unsafe { self.lookup(index).map(NonNull::as_ptr) }
+2: (63) *(u32 *)(r10 -8) = r7         ; R7_w=0 R10=fp0 fp-8=????0000
+3: (bf) r2 = r10                      ; R2_w=fp0 R10=fp0
+4: (07) r2 += -8                      ; R2_w=fp-8
+; fun(map, key)
+5: (18) r1 = 0xffff8c5842f5a000       ; R1_w=map_ptr(off=0,ks=4,vs=8,imm=0)
+7: (85) call bpf_map_lookup_elem#1    ; R0_w=map_value_or_null(id=1,off=0,ks=4,vs=8,imm=0)
+; if !ptr.is_null() {
+8: (15) if r0 == 0x0 goto pc+3        ; R0_w=map_value(off=0,ks=4,vs=8,imm=0)
+; unsafe { *p += 1 };
+9: (79) r1 = *(u64 *)(r0 +0)          ; R0_w=map_value(off=0,ks=4,vs=8,imm=0) R1_w=scalar()
+10: (07) r1 += 1                      ; R1_w=scalar()
+11: (7b) *(u64 *)(r0 +0) = r1         ; R0=map_value(off=0,ks=4,vs=8,imm=0) R1=scalar()
+; unsafe { self.lookup(index).map(NonNull::as_ptr) }
+12: (63) *(u32 *)(r10 -8) = r7        ; R7=0 R10=fp0 fp-8=????0000
+... 22907 verifier log lines elided ...
+; *lens.wrapping_add(i as usize) = arg_off;
+261: (63) *(u32 *)(r2 +0) = r8        ; R2_w=map_value(off=56,ks=4,vs=728,umax=316,var_off=(0x0; 0x1fc),s32_max=508,u32_max=508) R8_w=scalar(umax=4126,var_off=(0x0; 0x1fff))
+; if i >= 1
+262: (bf) r1 = r5                     ; R1_w=scalar(id=934,umax=79,var_off=(0x0; 0x7f)) R5_w=scalar(id=934,umax=79,var_off=(0x0; 0x7f))
+263: (07) r1 += -1                    ; R1_w=scalar(smin=-1,smax=78)
+264: (67) r1 <<= 32                   ; R1_w=scalar(smin=-4294967296,smax=335007449088,umax=18446744069414584320,var_off=(0x0; 0xffffffff00000000),s32_min=0,s32_max=0,u32_max=0)
+265: (77) r1 >>= 32                   ; R1_w=scalar(umax=4294967295,var_off=(0x0; 0xffffffff))
+266: (25) if r1 > 0x7 goto pc+3       ; R1_w=scalar(umax=7,var_off=(0x0; 0x7))
+267: (67) r8 <<= 32                   ; R8_w=scalar(umax=17721035063296,var_off=(0x0; 0x1fff00000000),s32_max=0,u32_max=0)
+268: (77) r8 >>= 32                   ; R8_w=scalar(umax=4126,var_off=(0x0; 0x1fff),s32_max=8191,u32_max=8191)
+269: (15) if r8 == 0x1e goto pc+124 394: R0=map_value(off=0,ks=4,vs=48,imm=0) R1=scalar(umax=7,var_off=(0x0; 0x7)) R2=map_value(off=56,ks=4,vs=728,umax=316,var_off=(0x0; 0x1fc),s32_max=508,u32_max=508) R3=scalar(umax=4095,var_off=(0x0; 0xfff)) R5=scalar(id=934,umax=79,var_off=(0x0; 0x7f)) R6=map_value(off=0,ks=4,vs=728,imm=0) R7=scalar(umin=1,umax=4096,var_off=(0x0; 0x1fff),s32_min=0,s32_max=8191,u32_max=8191) R8=30 R9=scalar(umin=1,umax=2147483647,var_off=(0x0; 0x7fffffff),s32_min=0) R10=fp0 fp-8= fp-16=ptr_ fp-24= fp-32=map_value fp-40=99 fp-48=mmmmmmmm fp-56=mmmmmmmm fp-64=mmmmmmmm fp-72=mmmmmmmm fp-80=map_value fp-88=1 fp-96= fp-104=map_value fp-112=map_value
+; intrinsics::volatile_load(src)
+394: (61) r1 = *(u32 *)(r0 +32)       ; R0=map_value(off=0,ks=4,vs=48,imm=0) R1_w=scalar(umax=4294967295,var_off=(0x0; 0xffffffff))
+395: (67) r1 <<= 32                   ; R1_w=scalar(smax=9223372032559808512,umax=18446744069414584320,var_off=(0x0; 0xffffffff00000000),s32_min=0,s32_max=0,u32_max=0)
+396: (c7) r1 s>>= 32                  ; R1_w=scalar(smin=-2147483648,smax=2147483647)
+; && vr(&raw const (*c).match_idx) < 0
+397: (65) if r1 s> 0xffffffff goto pc-128     ; R1_w=scalar(umin=18446744071562067968,var_off=(0xffffffff80000000; 0x7fffffff),u32_min=-2147483648)
+; && head_is_flag(heads.wrapping_add(i as usize * HEADLEN))
+398: (bf) r2 = r5                     ; R2_w=scalar(id=934,umax=79,var_off=(0x0; 0x7f)) R5=scalar(id=934,umax=79,var_off=(0x0; 0x7f))
+399: (67) r2 <<= 5                    ; R2_w=scalar(umax=2528,var_off=(0x0; 0xfe0))
+; unsafe { intrinsics::arith_offset(self, count) as *mut T }
+400: (79) r1 = *(u64 *)(r10 -104)     ; R1_w=map_value(off=376,ks=4,vs=728,imm=0) R10=fp0
+401: (0f) r1 += r2                    ; R1_w=map_value(off=376,ks=4,vs=728,umax=2528,var_off=(0x0; 0xfe0),s32_max=4064,u32_max=4064) R2_w=scalar(umax=2528,var_off=(0x0; 0xfe0))
+; crate::intrinsics::read_via_copy(src)
+402: (71) r2 = *(u8 *)(r1 +5)
+invalid access to map value, value_size=728 off=2909 size=1
+R1 max value is outside of the allowed memory range
+verification time 23590 usec
+stack depth 112
+processed 17439 insns (limit 1000000) max_states_per_insn 4 total_states 228 peak_states 228 mark_read 189
+LOAD chk_a (lsm/bprm_check_security):   caused by: Permission denied (os error 13)
+LOAD cff_a (lsm/bprm_creds_from_file): FAILED: the BPF_PROG_LOAD syscall returned Permission denied (os error 13). Verifier output: reg type unsupported for arg#0 function cff_a#46
+0: R1=ctx(off=0,imm=0) R10=fp0
+; #[lsm(hook = "bprm_creds_from_file")]
+0: (bf) r8 = r1                       ; R1=ctx(off=0,imm=0) R8_w=ctx(off=0,imm=0)
+; unsafe { self.lookup(index).map(NonNull::as_ptr) }
+1: (b7) r1 = 4                        ; R1_w=4
+2: (63) *(u32 *)(r10 -8) = r1         ; R1_w=4 R10=fp0 fp-8=4
+3: (bf) r2 = r10                      ; R2_w=fp0 R10=fp0
+4: (07) r2 += -8                      ; R2_w=fp-8
+; fun(map, key)
+5: (18) r1 = 0xffff8c5842f5a000       ; R1_w=map_ptr(off=0,ks=4,vs=8,imm=0)
+7: (85) call bpf_map_lookup_elem#1    ; R0_w=map_value_or_null(id=1,off=0,ks=4,vs=8,imm=0)
+; if !ptr.is_null() {
+8: (15) if r0 == 0x0 goto pc+3        ; R0_w=map_value(off=0,ks=4,vs=8,imm=0)
+; unsafe { *p += 1 };
+9: (79) r1 = *(u64 *)(r0 +0)          ; R0_w=map_value(off=0,ks=4,vs=8,imm=0) R1_w=scalar()
+10: (07) r1 += 1                      ; R1_w=scalar()
+11: (7b) *(u64 *)(r0 +0) = r1         ; R0=map_value(off=0,ks=4,vs=8,imm=0) R1=scalar()
+12: (b7) r7 = 0                       ; R7_w=0
+; unsafe { self.lookup(index).map(NonNull::as_ptr) }
+... 22909 verifier log lines elided ...
+; *lens.wrapping_add(i as usize) = arg_off;
+264: (63) *(u32 *)(r2 +0) = r8        ; R2_w=map_value(off=56,ks=4,vs=728,umax=316,var_off=(0x0; 0x1fc),s32_max=508,u32_max=508) R8_w=scalar(umax=4126,var_off=(0x0; 0x1fff))
+; if i >= 1
+265: (bf) r1 = r5                     ; R1_w=scalar(id=934,umax=79,var_off=(0x0; 0x7f)) R5_w=scalar(id=934,umax=79,var_off=(0x0; 0x7f))
+266: (07) r1 += -1                    ; R1_w=scalar(smin=-1,smax=78)
+267: (67) r1 <<= 32                   ; R1_w=scalar(smin=-4294967296,smax=335007449088,umax=18446744069414584320,var_off=(0x0; 0xffffffff00000000),s32_min=0,s32_max=0,u32_max=0)
+268: (77) r1 >>= 32                   ; R1_w=scalar(umax=4294967295,var_off=(0x0; 0xffffffff))
+269: (25) if r1 > 0x7 goto pc+3       ; R1_w=scalar(umax=7,var_off=(0x0; 0x7))
+270: (67) r8 <<= 32                   ; R8_w=scalar(umax=17721035063296,var_off=(0x0; 0x1fff00000000),s32_max=0,u32_max=0)
+271: (77) r8 >>= 32                   ; R8_w=scalar(umax=4126,var_off=(0x0; 0x1fff),s32_max=8191,u32_max=8191)
+272: (15) if r8 == 0x1e goto pc+124 397: R0=map_value(off=0,ks=4,vs=48,imm=0) R1=scalar(umax=7,var_off=(0x0; 0x7)) R2=map_value(off=56,ks=4,vs=728,umax=316,var_off=(0x0; 0x1fc),s32_max=508,u32_max=508) R3=scalar(umax=4095,var_off=(0x0; 0xfff)) R5=scalar(id=934,umax=79,var_off=(0x0; 0x7f)) R6=map_value(off=0,ks=4,vs=728,imm=0) R7=scalar(umin=1,umax=4096,var_off=(0x0; 0x1fff),s32_min=0,s32_max=8191,u32_max=8191) R8=30 R9=scalar(umin=1,umax=2147483647,var_off=(0x0; 0x7fffffff),s32_min=0) R10=fp0 fp-8= fp-16=ptr_ fp-24= fp-32=map_value fp-40=99 fp-48=mmmmmmmm fp-56=mmmmmmmm fp-64=mmmmmmmm fp-72=mmmmmmmm fp-80=map_value fp-88=1 fp-96= fp-104=map_value fp-112=map_value
+; intrinsics::volatile_load(src)
+397: (61) r1 = *(u32 *)(r0 +32)       ; R0=map_value(off=0,ks=4,vs=48,imm=0) R1_w=scalar(umax=4294967295,var_off=(0x0; 0xffffffff))
+398: (67) r1 <<= 32                   ; R1_w=scalar(smax=9223372032559808512,umax=18446744069414584320,var_off=(0x0; 0xffffffff00000000),s32_min=0,s32_max=0,u32_max=0)
+399: (c7) r1 s>>= 32                  ; R1_w=scalar(smin=-2147483648,smax=2147483647)
+; && vr(&raw const (*c).match_idx) < 0
+400: (65) if r1 s> 0xffffffff goto pc-128     ; R1_w=scalar(umin=18446744071562067968,var_off=(0xffffffff80000000; 0x7fffffff),u32_min=-2147483648)
+; && head_is_flag(heads.wrapping_add(i as usize * HEADLEN))
+401: (bf) r2 = r5                     ; R2_w=scalar(id=934,umax=79,var_off=(0x0; 0x7f)) R5=scalar(id=934,umax=79,var_off=(0x0; 0x7f))
+402: (67) r2 <<= 5                    ; R2_w=scalar(umax=2528,var_off=(0x0; 0xfe0))
+; unsafe { intrinsics::arith_offset(self, count) as *mut T }
+403: (79) r1 = *(u64 *)(r10 -104)     ; R1_w=map_value(off=376,ks=4,vs=728,imm=0) R10=fp0
+404: (0f) r1 += r2                    ; R1_w=map_value(off=376,ks=4,vs=728,umax=2528,var_off=(0x0; 0xfe0),s32_max=4064,u32_max=4064) R2_w=scalar(umax=2528,var_off=(0x0; 0xfe0))
+; crate::intrinsics::read_via_copy(src)
+405: (71) r2 = *(u8 *)(r1 +5)
+invalid access to map value, value_size=728 off=2909 size=1
+R1 max value is outside of the allowed memory range
+verification time 22498 usec
+stack depth 112
+processed 17442 insns (limit 1000000) max_states_per_insn 4 total_states 228 peak_states 228 mark_read 189
+LOAD cff_a (lsm/bprm_creds_from_file):   caused by: Permission denied (os error 13)
+LOAD chk_b (lsm/bprm_check_security): verifier OK, prog id 91, verified_insns Some(243) (limit 1000000)
+LOAD cff_b (lsm/bprm_creds_from_file): verifier OK, prog id 92, verified_insns Some(243) (limit 1000000)
+LOAD chk_cfut (lsm/bprm_check_security): verifier OK, prog id 93, verified_insns Some(586) (limit 1000000)
+=== PHASE chk_b (lsm/bprm_check_security) attached alone
+CASE chk_b args1_noflag: PASS exec=ok(exit 0) argc=2 (want 2) envc=12 filename="/usr/local/bin/argvtest" err=0 [argv contents not visible to method b]
+CASE chk_b args1_flag@1: PASS exec=ok(exit 0) argc=2 (want 2) envc=12 filename="/usr/local/bin/argvtest" err=0 [argv contents not visible to method b]
+CASE chk_b args8_noflag: PASS exec=ok(exit 0) argc=9 (want 9) envc=12 filename="/usr/local/bin/argvtest" err=0 [argv contents not visible to method b]
+CASE chk_b args8_flag@8: PASS exec=ok(exit 0) argc=9 (want 9) envc=12 filename="/usr/local/bin/argvtest" err=0 [argv contents not visible to method b]
+CASE chk_b args64_noflag: PASS exec=ok(exit 0) argc=65 (want 65) envc=12 filename="/usr/local/bin/argvtest" err=0 [argv contents not visible to method b]
+CASE chk_b args64_flag@8: PASS exec=ok(exit 0) argc=65 (want 65) envc=12 filename="/usr/local/bin/argvtest" err=0 [argv contents not visible to method b]
+CASE chk_b args64_flag@9: PASS exec=ok(exit 0) argc=65 (want 65) envc=12 filename="/usr/local/bin/argvtest" err=0 [argv contents not visible to method b]
+CASE chk_b args64_flag@64: PASS exec=ok(exit 0) argc=65 (want 65) envc=12 filename="/usr/local/bin/argvtest" err=0 [argv contents not visible to method b]
+CASE chk_b page5000_noflag: PASS exec=ok(exit 0) argc=2 (want 2) envc=12 filename="/usr/local/bin/argvtest" err=0 [argv contents not visible to method b]
+CASE chk_b page5000_flag@2: PASS exec=ok(exit 0) argc=3 (want 3) envc=12 filename="/usr/local/bin/argvtest" err=0 [argv contents not visible to method b]
+CASE chk_b page20000_flag@3: PASS exec=ok(exit 0) argc=4 (want 4) envc=12 filename="/usr/local/bin/argvtest" err=0 [argv contents not visible to method b]
+CASE chk_b nearmiss_flag=1: PASS exec=ok(exit 0) argc=2 (want 2) envc=12 filename="/usr/local/bin/argvtest" err=0 [argv contents not visible to method b]
+CASE chk_b nearmiss_prefix: PASS exec=ok(exit 0) argc=2 (want 2) envc=12 filename="/usr/local/bin/argvtest" err=0 [argv contents not visible to method b]
+TIMING chk_b small(4 args): execs=2000 (argc=5, exec_failures=0) delta_run_cnt=2000 delta_run_time_ns=409804 avg_ns_per_run=204 wall_ms=517
+  after small(4 args), cumulative since load:
+  bpftool| 91: lsm  name chk_b  tag 9195c60e34581636  gpl run_time_ns 424243 run_cnt 2014
+  bpftool| 	loaded_at 2026-11-25T01:16:38-0500  uid 0
+  bpftool| 	xlated 1528B  jited 823B  memlock 4096B  map_ids 19,14,15,17,16
+  bpftool| 	btf_id 110
+TIMING chk_b args64: execs=500 (argc=65, exec_failures=0) delta_run_cnt=500 delta_run_time_ns=94960 avg_ns_per_run=189 wall_ms=132
+  after args64, cumulative since load:
+  bpftool| 91: lsm  name chk_b  tag 9195c60e34581636  gpl run_time_ns 519414 run_cnt 2515
+  bpftool| 	loaded_at 2026-11-25T01:16:38-0500  uid 0
+  bpftool| 	xlated 1528B  jited 823B  memlock 4096B  map_ids 19,14,15,17,16
+  bpftool| 	btf_id 110
+TIMING chk_b page5000: execs=500 (argc=2, exec_failures=0) delta_run_cnt=500 delta_run_time_ns=124594 avg_ns_per_run=249 wall_ms=202
+  after page5000, cumulative since load:
+  bpftool| 91: lsm  name chk_b  tag 9195c60e34581636  gpl run_time_ns 644264 run_cnt 3016
+  bpftool| 	loaded_at 2026-11-25T01:16:38-0500  uid 0
+  bpftool| 	xlated 1528B  jited 823B  memlock 4096B  map_ids 19,14,15,17,16
+  bpftool| 	btf_id 110
+STATS after chk_b: [8]=3016
+DETACHED chk_b
+=== PHASE cff_b (lsm/bprm_creds_from_file) attached alone
+CASE cff_b args1_noflag: PASS exec=ok(exit 0) argc=2 (want 2) envc=12 filename="/usr/local/bin/argvtest" err=0 [argv contents not visible to method b]
+CASE cff_b args1_flag@1: PASS exec=ok(exit 0) argc=2 (want 2) envc=12 filename="/usr/local/bin/argvtest" err=0 [argv contents not visible to method b]
+CASE cff_b args8_noflag: PASS exec=ok(exit 0) argc=9 (want 9) envc=12 filename="/usr/local/bin/argvtest" err=0 [argv contents not visible to method b]
+CASE cff_b args8_flag@8: PASS exec=ok(exit 0) argc=9 (want 9) envc=12 filename="/usr/local/bin/argvtest" err=0 [argv contents not visible to method b]
+CASE cff_b args64_noflag: PASS exec=ok(exit 0) argc=65 (want 65) envc=12 filename="/usr/local/bin/argvtest" err=0 [argv contents not visible to method b]
+CASE cff_b args64_flag@8: PASS exec=ok(exit 0) argc=65 (want 65) envc=12 filename="/usr/local/bin/argvtest" err=0 [argv contents not visible to method b]
+CASE cff_b args64_flag@9: PASS exec=ok(exit 0) argc=65 (want 65) envc=12 filename="/usr/local/bin/argvtest" err=0 [argv contents not visible to method b]
+CASE cff_b args64_flag@64: PASS exec=ok(exit 0) argc=65 (want 65) envc=12 filename="/usr/local/bin/argvtest" err=0 [argv contents not visible to method b]
+CASE cff_b page5000_noflag: PASS exec=ok(exit 0) argc=2 (want 2) envc=12 filename="/usr/local/bin/argvtest" err=0 [argv contents not visible to method b]
+CASE cff_b page5000_flag@2: PASS exec=ok(exit 0) argc=3 (want 3) envc=12 filename="/usr/local/bin/argvtest" err=0 [argv contents not visible to method b]
+CASE cff_b page20000_flag@3: PASS exec=ok(exit 0) argc=4 (want 4) envc=12 filename="/usr/local/bin/argvtest" err=0 [argv contents not visible to method b]
+CASE cff_b nearmiss_flag=1: PASS exec=ok(exit 0) argc=2 (want 2) envc=12 filename="/usr/local/bin/argvtest" err=0 [argv contents not visible to method b]
+CASE cff_b nearmiss_prefix: PASS exec=ok(exit 0) argc=2 (want 2) envc=12 filename="/usr/local/bin/argvtest" err=0 [argv contents not visible to method b]
+TIMING cff_b small(4 args): execs=2000 (argc=5, exec_failures=0) delta_run_cnt=2000 delta_run_time_ns=400257 avg_ns_per_run=200 wall_ms=511
+  after small(4 args), cumulative since load:
+  bpftool| 92: lsm  name cff_b  tag c01122bf39d2d7fb  gpl run_time_ns 418920 run_cnt 2014
+  bpftool| 	loaded_at 2026-11-25T01:16:38-0500  uid 0
+  bpftool| 	xlated 1528B  jited 816B  memlock 4096B  map_ids 19,14,15,17,16
+  bpftool| 	btf_id 110
+TIMING cff_b args64: execs=500 (argc=65, exec_failures=0) delta_run_cnt=500 delta_run_time_ns=85396 avg_ns_per_run=170 wall_ms=121
+  after args64, cumulative since load:
+  bpftool| 92: lsm  name cff_b  tag c01122bf39d2d7fb  gpl run_time_ns 504507 run_cnt 2515
+  bpftool| 	loaded_at 2026-11-25T01:16:38-0500  uid 0
+  bpftool| 	xlated 1528B  jited 816B  memlock 4096B  map_ids 19,14,15,17,16
+  bpftool| 	btf_id 110
+TIMING cff_b page5000: execs=500 (argc=2, exec_failures=0) delta_run_cnt=500 delta_run_time_ns=119295 avg_ns_per_run=238 wall_ms=191
+  after page5000, cumulative since load:
+  bpftool| 92: lsm  name cff_b  tag c01122bf39d2d7fb  gpl run_time_ns 623993 run_cnt 3016
+  bpftool| 	loaded_at 2026-11-25T01:16:38-0500  uid 0
+  bpftool| 	xlated 1528B  jited 816B  memlock 4096B  map_ids 19,14,15,17,16
+  bpftool| 	btf_id 110
+STATS after cff_b: [8]=3016 [12]=3016
+DETACHED cff_b
+=== PHASE chk_cfut (lsm/bprm_check_security) attached alone
+CASE chk_cfut args1_noflag: FAIL exec=ok(exit 0) argc=2 p=0x7fffffffee48 copy_from_user_task(current)=-14 bytes="\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00" (want argv[0] "/usr/local/bin/argvtest")
+CASE chk_cfut args1_flag@1: FAIL exec=ok(exit 0) argc=2 p=0x7fffffffee2c copy_from_user_task(current)=-14 bytes="\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00" (want argv[0] "/usr/local/bin/argvtest")
+CASE chk_cfut args8_noflag: FAIL exec=ok(exit 0) argc=9 p=0x7fffffffedff copy_from_user_task(current)=-14 bytes="\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00" (want argv[0] "/usr/local/bin/argvtest")
+CASE chk_cfut args8_flag@8: FAIL exec=ok(exit 0) argc=9 p=0x7fffffffeded copy_from_user_task(current)=-14 bytes="\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00" (want argv[0] "/usr/local/bin/argvtest")
+CASE chk_cfut args64_noflag: FAIL exec=ok(exit 0) argc=65 p=0x7fffffffebcb copy_from_user_task(current)=-14 bytes="\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00" (want argv[0] "/usr/local/bin/argvtest")
+CASE chk_cfut args64_flag@8: FAIL exec=ok(exit 0) argc=65 p=0x7fffffffebb9 copy_from_user_task(current)=-14 bytes="\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00" (want argv[0] "/usr/local/bin/argvtest")
+CASE chk_cfut args64_flag@9: FAIL exec=ok(exit 0) argc=65 p=0x7fffffffebba copy_from_user_task(current)=-14 bytes="\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00" (want argv[0] "/usr/local/bin/argvtest")
+CASE chk_cfut args64_flag@64: FAIL exec=ok(exit 0) argc=65 p=0x7fffffffebba copy_from_user_task(current)=-14 bytes="\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00" (want argv[0] "/usr/local/bin/argvtest")
+CASE chk_cfut page5000_noflag: FAIL exec=ok(exit 0) argc=2 p=0x7fffffffdac2 copy_from_user_task(current)=-14 bytes="\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00" (want argv[0] "/usr/local/bin/argvtest")
+CASE chk_cfut page5000_flag@2: FAIL exec=ok(exit 0) argc=3 p=0x7fffffffdaa3 copy_from_user_task(current)=-14 bytes="\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00" (want argv[0] "/usr/local/bin/argvtest")
+CASE chk_cfut page20000_flag@3: FAIL exec=ok(exit 0) argc=4 p=0x7fffffffa009 copy_from_user_task(current)=-14 bytes="\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00" (want argv[0] "/usr/local/bin/argvtest")
+CASE chk_cfut nearmiss_flag=1: FAIL exec=ok(exit 0) argc=2 p=0x7fffffffee2a copy_from_user_task(current)=-14 bytes="\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00" (want argv[0] "/usr/local/bin/argvtest")
+CASE chk_cfut nearmiss_prefix: FAIL exec=ok(exit 0) argc=2 p=0x7fffffffee2d copy_from_user_task(current)=-14 bytes="\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00" (want argv[0] "/usr/local/bin/argvtest")
+TIMING chk_cfut small(4 args): execs=2000 (argc=5, exec_failures=0) delta_run_cnt=2000 delta_run_time_ns=965392 avg_ns_per_run=482 wall_ms=490
+  after small(4 args), cumulative since load:
+  bpftool| 93: lsm  name chk_cfut  tag cd3a998d14c3badd  gpl run_time_ns 1045773 run_cnt 2014
+  bpftool| 	loaded_at 2026-11-25T01:16:38-0500  uid 0
+  bpftool| 	xlated 2072B  jited 1141B  memlock 4096B  map_ids 19,14,15,17,16
+  bpftool| 	btf_id 110
+TIMING chk_cfut args64: execs=500 (argc=65, exec_failures=0) delta_run_cnt=500 delta_run_time_ns=240650 avg_ns_per_run=481 wall_ms=124
+  after args64, cumulative since load:
+  bpftool| 93: lsm  name chk_cfut  tag cd3a998d14c3badd  gpl run_time_ns 1287299 run_cnt 2515
+  bpftool| 	loaded_at 2026-11-25T01:16:38-0500  uid 0
+  bpftool| 	xlated 2072B  jited 1141B  memlock 4096B  map_ids 19,14,15,17,16
+  bpftool| 	btf_id 110
+TIMING chk_cfut page5000: execs=500 (argc=2, exec_failures=0) delta_run_cnt=500 delta_run_time_ns=293620 avg_ns_per_run=587 wall_ms=180
+  after page5000, cumulative since load:
+  bpftool| 93: lsm  name chk_cfut  tag cd3a998d14c3badd  gpl run_time_ns 1581535 run_cnt 3016
+  bpftool| 	loaded_at 2026-11-25T01:16:38-0500  uid 0
+  bpftool| 	xlated 2072B  jited 1141B  memlock 4096B  map_ids 19,14,15,17,16
+  bpftool| 	btf_id 110
+STATS after chk_cfut: [8]=3016 [12]=3016 [16]=3016 [18]=3016
+DETACHED chk_cfut
+SUMMARY chk_b: 13/13 cases pass
+SUMMARY cff_b: 13/13 cases pass
+SUMMARY chk_cfut: 0/13 cases pass
+exit=0

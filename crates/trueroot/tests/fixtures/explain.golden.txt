@@ -1,0 +1,23 @@
+Event
+  id:       01a20d6d-65b8-7000-8000-000000000001
+  time:     2026-11-24T12:00:03Z
+  action:   policy_match
+  outcome:  success
+
+Rule
+  id:       audit.canary
+  name:     canary
+  class:    credential_store
+  mode:     audit (effective: audit)
+  reason:   credential file read by an agent-tagged lineage
+  source:   trueroot-canary (license MIT)
+  file:     /home/u/.ssh/id_ed25519
+
+Lineage chain (root to self)
+  1. 01234567-100-1100  /usr/bin/claude  claude --resume
+       +AGENT: exe match, catalogue claude-code
+  2. 01234567-200-1200  /usr/bin/bash  bash -c lt-agent --run
+  3. 01234567-300-1300  /usr/local/bin/lt-agent  lt-agent --run
+
+Tags
+  AGENT

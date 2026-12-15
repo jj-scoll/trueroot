@@ -1,0 +1,16 @@
+# Phase 3 spikes S1-S3 and H-S1
+# (docs/superpowers/specs/2026-12-09-phase3-trust-handoff-design.md §13.1,
+# docs/superpowers/specs/2026-12-09-handoff-tag-addendum.md §9).
+#
+# Throwaway. This is its own workspace with its own lock file: it is not a
+# member of the product workspace, so `cargo ... --workspace`, `cargo xtask
+# dist` and nix/package.nix never build it, and nothing here ships.
+[workspace]
+resolver = "3"
+members = ["ebpf", "runner"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+publish = false

@@ -1,0 +1,2 @@
+[1795585694.623] DENIED-CAT   rc=1 out=[cat: /var/k1/canary: Operation not permitted]
+[1795585694.625] PLAIN-CAT    rc=0 out=[k1-canary-content]

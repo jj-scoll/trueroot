@@ -1,0 +1,3 @@
+# The linPEAS recon pack: 8 rules over process creation, written for
+# trueroot. Audit only: a match is an alert, never a block.
+license = "MIT"

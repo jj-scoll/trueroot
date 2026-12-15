@@ -1,0 +1,289 @@
+# trueroot tag catalogue (shipped default).
+#
+# [[entry]] fields:
+#   id               name; its numeric catalogue id is its 1-based position
+#   tags             set on the matching process: AGENT, PKG_INSTALL,
+#                    PKG_MANAGER, WEB_RUNTIME
+#   child_tags       set on its children instead (not WEB_RUNTIME)
+#   child_tags_when  child_tags apply only if the first non-flag token of
+#                    argv[1..=3] is one of these; empty means always
+#   exe              file names looked up in every search path; symlinks are
+#                    followed to the file the kernel executes
+#   scripts          absolute paths (`*` components allowed)
+#   argv             [{ interp = "node"|"python"|"npx"|"pnpm", value }]
+#   unsafe_flags     AGENT_UNSAFE_LAUNCH flags (at most 30 bytes each)
+#   basename         exact executable file names, matched wherever they live
+#   units            systemd units (cgroup v2 leaf names) the exe/scripts
+#                    files are WEB_RUNTIME in, and only there; such an entry
+#                    is tags = ["WEB_RUNTIME"] with exe/scripts and nothing
+#                    else. A unit under user.slice never matches.
+#
+# PKG_MANAGER relaxes policy (FIM auto-accept), so it is only granted to
+# files whose lookup path and target are root-controlled, only by exe or
+# scripts, and never on btrfs or bcachefs. See docs/limitations.md for what
+# this catalogue cannot see.
+#
+# WEB_RUNTIME marks a web server and the workers it forks; whatever such a
+# process execs that is not itself a web runtime is WEB_SPAWN (computed by
+# the kernel). Web runtimes are matched by exe only: a payload renamed
+# `php-fpm` must not pass as one. Interpreter-hosted servers (java, node)
+# are runtimes only inside their systemd unit (`units`): tagging every java
+# or node would tag a developer's desktop. Only the listed executable is the
+# runtime; a shell the server runs in the same unit is WEB_SPAWN, and so is
+# a server started through a wrapper (`npm start`), since the wrapper is not
+# a runtime.
+#
+# search_paths defaults to the list below when omitted.
+search_paths = [
+    "/run/current-system/sw/bin",
+    "/etc/profiles/per-user/*/bin",
+    "/home/*/.local/bin",
+    "/home/*/.npm-global/bin",
+    "/home/*/.nix-profile/bin",
+    "/home/*/.bun/bin",
+    "/usr/local/bin",
+    "/usr/bin",
+    "/usr/sbin",
+]
+
+# --- Interpreters: their exec makes the kernel read argv -------------------
+# bunx is left out: it is a symlink to bun, so it shares bun's inode and
+# cannot carry a second class.
+
+[[interpreter]]
+class = "node"
+exe = ["node", "nodejs", "bun", "deno"]
+
+[[interpreter]]
+class = "python"
+exe = [
+    "python",
+    "python3",
+    "python3.9",
+    "python3.10",
+    "python3.11",
+    "python3.12",
+    "python3.13",
+    "python3.14",
+]
+
+[[interpreter]]
+class = "npx"
+exe = ["npx"]
+
+[[interpreter]]
+class = "pnpm"
+exe = ["pnpm"]
+
+# --- AGENT: AI coding agent CLIs (report 06) --------------------------------
+
+[[entry]]
+id = "claude"
+tags = ["AGENT"]
+exe = ["claude"]
+argv = [
+    { interp = "npx", value = "@anthropic-ai/claude-code" },
+    { interp = "pnpm", value = "@anthropic-ai/claude-code" },
+]
+unsafe_flags = ["--dangerously-skip-permissions", "--yolo", "--trust-all-tools", "--no-interactive"]
+
+[[entry]]
+id = "codex"
+tags = ["AGENT"]
+exe = ["codex"]
+argv = [
+    { interp = "npx", value = "@openai/codex" },
+    { interp = "pnpm", value = "@openai/codex" },
+]
+unsafe_flags = ["--dangerously-skip-permissions", "--yolo", "--trust-all-tools", "--no-interactive", "--dangerously-bypass-approvals-and-sandbox"]
+
+[[entry]]
+id = "gemini"
+tags = ["AGENT"]
+exe = ["gemini"]
+argv = [
+    { interp = "npx", value = "@google/gemini-cli" },
+    { interp = "pnpm", value = "@google/gemini-cli" },
+]
+unsafe_flags = ["--dangerously-skip-permissions", "--yolo", "--trust-all-tools", "--no-interactive"]
+
+[[entry]]
+id = "cursor-agent"
+tags = ["AGENT"]
+exe = ["cursor-agent"]
+unsafe_flags = ["--dangerously-skip-permissions", "--yolo", "--trust-all-tools", "--no-interactive", "--force"]
+
+[[entry]]
+id = "aider"
+tags = ["AGENT"]
+exe = ["aider"]
+argv = [{ interp = "python", value = "aider" }]
+unsafe_flags = ["--dangerously-skip-permissions", "--yolo", "--trust-all-tools", "--no-interactive"]
+
+[[entry]]
+id = "q"
+tags = ["AGENT"]
+exe = ["q", "qchat"]
+unsafe_flags = ["--dangerously-skip-permissions", "--yolo", "--trust-all-tools", "--no-interactive"]
+
+# Kiro CLI: most public `--trust-all-tools` launches (docs/spikes/k2.md).
+[[entry]]
+id = "kiro"
+tags = ["AGENT"]
+exe = ["kiro-cli", "kiro-cli-chat"]
+unsafe_flags = ["--trust-all-tools"]
+
+# --- PKG_INSTALL: children of install-class subcommands ---------------------
+# `npm test`, `npm run` and `cargo run` stay untagged, so a developer's own
+# program keeps its credentials.
+
+[[entry]]
+id = "npm"
+child_tags = ["PKG_INSTALL"]
+child_tags_when = ["install", "i", "ci", "add"]
+exe = ["npm"]
+
+[[entry]]
+id = "pnpm"
+child_tags = ["PKG_INSTALL"]
+child_tags_when = ["install", "i", "ci", "add"]
+exe = ["pnpm"]
+
+[[entry]]
+id = "yarn"
+child_tags = ["PKG_INSTALL"]
+child_tags_when = ["install", "i", "ci", "add"]
+exe = ["yarn", "yarnpkg"]
+
+[[entry]]
+id = "pip"
+child_tags = ["PKG_INSTALL"]
+child_tags_when = ["install"]
+exe = ["pip", "pip3"]
+
+[[entry]]
+id = "uv"
+child_tags = ["PKG_INSTALL"]
+child_tags_when = ["sync", "add", "pip"]
+exe = ["uv"]
+
+[[entry]]
+id = "gem"
+child_tags = ["PKG_INSTALL"]
+child_tags_when = ["install"]
+exe = ["gem"]
+
+# Cargo generates dependency build scripts fresh per build, so no inode
+# catalogue can hold them; they are matched by file name instead. cargo
+# itself carries no child_tags.
+[[entry]]
+id = "cargo-build-script"
+tags = ["PKG_INSTALL"]
+basename = ["build-script-build"]
+
+# --- PKG_MANAGER: system package managers and NixOS activation --------------
+
+[[entry]]
+id = "dpkg"
+tags = ["PKG_MANAGER"]
+exe = ["dpkg"]
+
+[[entry]]
+id = "rpm"
+tags = ["PKG_MANAGER"]
+exe = ["rpm"]
+
+[[entry]]
+id = "pacman"
+tags = ["PKG_MANAGER"]
+exe = ["pacman"]
+
+[[entry]]
+id = "apk"
+tags = ["PKG_MANAGER"]
+exe = ["apk"]
+scripts = ["/sbin/apk"]
+
+# Every Nix install makes nix-daemon a symlink to the multicall `nix`
+# binary, which resolution rejects (PKG_MANAGER would reach every `nix`
+# command); the entry is kept so the rejection is reported.
+[[entry]]
+id = "nix-daemon"
+tags = ["PKG_MANAGER"]
+exe = ["nix-daemon"]
+scripts = ["/nix/var/nix/profiles/default/bin/nix-daemon"]
+
+[[entry]]
+id = "switch-to-configuration"
+tags = ["PKG_MANAGER"]
+scripts = [
+    "/run/current-system/bin/switch-to-configuration",
+    "/nix/var/nix/profiles/system/bin/switch-to-configuration",
+]
+
+# --- WEB_RUNTIME: web servers and application servers ----------------------
+# Debian and Ubuntu install php-fpm and php-cgi under versioned names
+# (php-fpm8.2 in /usr/sbin, php-cgi8.2 in /usr/bin); RHEL-family and
+# Alpine-style installs use the bare names.
+
+[[entry]]
+id = "php-fpm"
+tags = ["WEB_RUNTIME"]
+exe = [
+    "php-fpm", "php-fpm5.6", "php-fpm7.0", "php-fpm7.1", "php-fpm7.2",
+    "php-fpm7.3", "php-fpm7.4", "php-fpm8.0", "php-fpm8.1", "php-fpm8.2",
+    "php-fpm8.3", "php-fpm8.4", "php-fpm8.5",
+]
+
+[[entry]]
+id = "php-cgi"
+tags = ["WEB_RUNTIME"]
+exe = [
+    "php-cgi", "php-cgi5.6", "php-cgi7.0", "php-cgi7.1", "php-cgi7.2",
+    "php-cgi7.3", "php-cgi7.4", "php-cgi8.0", "php-cgi8.1", "php-cgi8.2",
+    "php-cgi8.3", "php-cgi8.4", "php-cgi8.5",
+]
+
+[[entry]]
+id = "apache2"
+tags = ["WEB_RUNTIME"]
+exe = ["apache2", "httpd"]
+
+[[entry]]
+id = "nginx"
+tags = ["WEB_RUNTIME"]
+exe = ["nginx"]
+
+[[entry]]
+id = "lighttpd"
+tags = ["WEB_RUNTIME"]
+exe = ["lighttpd"]
+
+[[entry]]
+id = "uwsgi"
+tags = ["WEB_RUNTIME"]
+exe = ["uwsgi"]
+
+[[entry]]
+id = "unitd"
+tags = ["WEB_RUNTIME"]
+exe = ["unitd"]
+
+# Tomcat's JVM in Tomcat's own units (Debian tomcat9/10/11, RHEL and
+# Fedora tomcat), from any JDK under /usr/lib/jvm. The catalina.sh wrapper
+# is not a runtime; the JVM it execs is.
+[[entry]]
+id = "tomcat"
+tags = ["WEB_RUNTIME"]
+exe = ["java"]
+scripts = ["/usr/lib/jvm/*/bin/java"]
+units = ["tomcat.service", "tomcat9.service", "tomcat10.service", "tomcat11.service"]
+
+# A node app has no standard unit name. Append an entry for yours, and run
+# node itself as the unit's ExecStart (ExecStart=/usr/bin/node server.js):
+#
+# [[entry]]
+# id = "myapp"
+# tags = ["WEB_RUNTIME"]
+# exe = ["node"]
+# units = ["myapp.service"]

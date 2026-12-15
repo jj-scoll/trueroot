@@ -1,0 +1,6 @@
+# Userspace toolchain. On NixOS there is no rustup: `nix develop` is the real
+# toolchain source (see flake.nix). This file serves rustup-based setups only.
+# The eBPF crate is built with a pinned nightly selected in flake.nix.
+[toolchain]
+channel = "stable"
+components = ["clippy", "rustfmt", "rust-src"]

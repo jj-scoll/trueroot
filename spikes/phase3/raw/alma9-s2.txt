@@ -1,0 +1,27 @@
+=== S2 taint_fopen cost
+kernel: 5.14.0-687.61.1.el9_8.x86_64
+lsm: lockdown,capability,landlock,yama,selinux,bpf
+os: PRETTY_NAME="AlmaLinux 9.8 (Olive Jaguar)"
+offsets: OFF_TASK_MM=2624 OFF_MM_EXE_FILE=1160 OFF_BPRM_FILE=64 OFF_BPRM_FILENAME=96 OFF_BPRM_INTERP=104 OFF_BPRM_ARGC=88 OFF_FILE_INODE=32 OFF_FILE_DENTRY=24 OFF_FILE_MODE=68 OFF_FILE_FLAGS=64 OFF_INODE_INO=64 OFF_INODE_SB=40 OFF_SB_DEV=16 OFF_DENTRY_NAME=40 OFF_DENTRY_INODE=48 OFF_INODE_GENERATION=624 OFF_INODE_MODE=0
+  load p3_s2_base: OK
+  p3_s2_base: verified=38152 translated=1086
+  load p3_s2_leaf: OK
+  p3_s2_leaf: verified=118832 translated=1289
+  load p3_s2_suffix: OK
+  p3_s2_suffix: verified=172597 translated=1494
+  attach p3_s2_suffix: OK
+  after WEB_SPAWN writes 5 files (index.php written untagged): set=5 read_tainted=0 leaf_hit=0 suffix_hit=0 rule_hit=0 ring_fail=0 create_fail=0
+  after WEB_RUNTIME reads zz.php: set=5 read_tainted=1 leaf_hit=0 suffix_hit=1 rule_hit=1 ring_fail=0 create_fail=0
+  after WEB_RUNTIME reads out.jpg: set=5 read_tainted=2 leaf_hit=0 suffix_hit=1 rule_hit=1 ring_fail=0 create_fail=0
+  after WEB_RUNTIME reads index.php: set=5 read_tainted=2 leaf_hit=0 suffix_hit=1 rule_hit=1 ring_fail=0 create_fail=0
+  after WEB_RUNTIME reads x.phtml: set=5 read_tainted=3 leaf_hit=0 suffix_hit=2 rule_hit=2 ring_fail=0 create_fail=0
+  after WEB_RUNTIME reads a.user.ini: set=5 read_tainted=4 leaf_hit=0 suffix_hit=3 rule_hit=3 ring_fail=0 create_fail=0
+  after WEB_SPAWN (the writer) reads zz.php: set=5 read_tainted=5 leaf_hit=0 suffix_hit=4 rule_hit=3 ring_fail=0 create_fail=0
+  after untagged reads .bashrc: set=5 read_tainted=6 leaf_hit=1 suffix_hit=4 rule_hit=4 ring_fail=0 create_fail=0
+  after untagged reads zz.php: set=5 read_tainted=7 leaf_hit=1 suffix_hit=5 rule_hit=4 ring_fail=0 create_fail=0
+  ring record: rule=0 name=zz.php (len 432)
+  ring record: rule=0 name=x.phtml (len 432)
+  ring record: rule=0 name=a.user.ini (len 432)
+  ring record: rule=1 name=.bashrc (len 432)
+  ring records: 4
+exit status: 0

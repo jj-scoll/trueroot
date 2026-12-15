@@ -1,0 +1,15 @@
+# trueroot for Debian/Ubuntu, ported from nix/module.nix.
+# Install at exactly /etc/systemd/system/trueroot.service: self-protection
+# expects the unit there (crates/trueroot/src/policy_maps.rs).
+[Unit]
+Description=trueroot lineage-aware EDR daemon
+
+[Service]
+ExecStart=/usr/local/bin/trueroot daemon --config /etc/trueroot/config.toml
+# SIGHUP re-resolves the catalogue (and reloads the policy).
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=always
+RestartSec=1
+
+[Install]
+WantedBy=multi-user.target

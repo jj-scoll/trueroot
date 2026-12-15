@@ -1,0 +1,14 @@
+# W5 feasibility spikes S1-S4 (docs/superpowers/specs/2026-12-01-w5-spike-results.md).
+#
+# Throwaway. This is its own workspace with its own lock file: it is not a
+# member of the product workspace, so `cargo ... --workspace`, `cargo xtask
+# dist` and nix/package.nix never build it, and nothing here ships.
+[workspace]
+resolver = "3"
+members = ["ebpf", "runner"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+license = "MIT"
+publish = false
