@@ -3,9 +3,14 @@
 //!
 //! The parsers here are pure: each takes the text of one kernel view
 //! (`enabled_functions`, `kprobes/list`, `/proc/kallsyms`) or the names
-//! under the livepatch tree, and never reads a file itself.
+//! under the livepatch tree, and never reads a file itself. [`assess`]
+//! turns one set of views into checks, each `clean`, `finding` or
+//! `unknown` (its view was unreadable: never read as clean), and into
+//! tamper when a view is filtered.
 
 use std::collections::{BTreeSet, HashSet};
+
+use trueroot_events::{IntegrityCheck, Tamper};
 
 /// Kernel functions on the path from a BPF program to its consumer: a hook
 /// on one of them can suppress or alter what the sensor sees. An entry
@@ -152,4 +157,195 @@ pub fn kallsyms_names(text: &str) -> HashSet<&str> {
             Some(sym.split_once('.').map_or(sym, |(name, _)| name))
         })
         .collect()
+}
+
+/// The kallsyms sentinel: of the kernel BTF's function names, those a
+/// rootkit's keyword filter on `/proc/kallsyms` would hide.
+pub fn sentinel_names<'a>(funcs: impl Iterator<Item = &'a str>) -> BTreeSet<String> {
+    funcs
+        .filter(|f| {
+            ["hook", "taint", "kallsyms_lookup_name"]
+                .iter()
+                .any(|k| f.contains(k))
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
+/// The kernel views of one run, each `None` when it could not be read.
+#[derive(Clone, Debug, Default)]
+pub struct Inputs {
+    /// tracefs `enabled_functions`.
+    pub enabled_functions: Option<String>,
+    /// debugfs `kprobes/list`; `None` also while debugfs is not mounted.
+    pub kprobes: Option<String>,
+    /// The `<func>,<sympos>` names under `/sys/kernel/livepatch/*/*/`;
+    /// `None` on a kernel without livepatch.
+    pub livepatch: Option<Vec<String>>,
+    /// `/proc/kallsyms`.
+    pub kallsyms: Option<String>,
+    /// `/proc/sys/net/core/bpf_jit_enable`.
+    pub jit_enable: Option<String>,
+}
+
+/// One run's verdict.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct IntegrityReport {
+    pub checks: Vec<IntegrityCheck>,
+    pub tamper: Vec<Tamper>,
+}
+
+fn check(name: &str, state: &str, detail: impl Into<String>) -> IntegrityCheck {
+    IntegrityCheck {
+        name: name.to_owned(),
+        state: state.to_owned(),
+        detail: detail.into(),
+    }
+}
+
+/// Assesses one set of views. `sites` are the functions the daemon's own
+/// trampolines are attached to (they must be in `enabled_functions`);
+/// `sentinel` is [`sentinel_names`] of the kernel's BTF (they must be in
+/// kallsyms). The checks, in order:
+///
+/// - `watch_list`: a `finding` naming each traced or kprobed [`WATCH`]
+///   function and its owner. A legitimate tracer produces it, so it is
+///   never tamper. A livepatched function is named and is not a finding.
+/// - `self_sentinel`: a `finding` and [`Tamper::TraceViewFiltered`] when a
+///   site is missing from the listing.
+/// - `kallsyms_sentinel`: a `finding` and [`Tamper::SymbolViewFiltered`]
+///   when a sentinel name is missing from kallsyms.
+/// - `kprobes`: whether the kprobe list was readable (its findings are in
+///   `watch_list`).
+/// - `interpreter`: a `finding` while the BPF JIT is off.
+pub fn assess(inp: &Inputs, sites: &[String], sentinel: &BTreeSet<String>) -> IntegrityReport {
+    let mut r = IntegrityReport::default();
+    let enabled = inp
+        .enabled_functions
+        .as_deref()
+        .map(parse_enabled_functions);
+    let kprobes = inp.kprobes.as_deref().map(parse_kprobes);
+
+    let patched = livepatched(inp.livepatch.as_deref().unwrap_or_default());
+    let mut found = Vec::new();
+    let mut downgraded = BTreeSet::new();
+    for e in enabled.iter().chain(&kprobes).flatten() {
+        if !watched(&e.func) {
+            continue;
+        }
+        if patched.contains(&e.func) {
+            downgraded.insert(e.func.as_str());
+            continue;
+        }
+        found.push(match &e.module {
+            Some(module) => format!("{} by {} [{module}]", e.func, e.owner),
+            None => format!("{} by {}", e.func, e.owner),
+        });
+    }
+    let mut detail = found.join("; ");
+    if !downgraded.is_empty() {
+        if !detail.is_empty() {
+            detail.push_str("; ");
+        }
+        detail.push_str("livepatched: ");
+        detail.push_str(&downgraded.into_iter().collect::<Vec<_>>().join(", "));
+    }
+    r.checks.push(if !found.is_empty() {
+        check("watch_list", "finding", detail)
+    } else if enabled.is_none() {
+        check("watch_list", "unknown", "enabled_functions is unreadable")
+    } else {
+        check("watch_list", "clean", detail)
+    });
+
+    r.checks.push(match &enabled {
+        _ if sites.is_empty() => check(
+            "self_sentinel",
+            "unknown",
+            "no trampoline site of the daemon's own to look for",
+        ),
+        None => check(
+            "self_sentinel",
+            "unknown",
+            "enabled_functions is unreadable",
+        ),
+        Some(entries) => {
+            let listed: HashSet<&str> = entries.iter().map(|e| e.func.as_str()).collect();
+            let missing: Vec<&str> = sites
+                .iter()
+                .map(String::as_str)
+                .filter(|site| !listed.contains(site))
+                .collect();
+            if missing.is_empty() {
+                check("self_sentinel", "clean", "")
+            } else {
+                r.tamper.push(Tamper::TraceViewFiltered);
+                check(
+                    "self_sentinel",
+                    "finding",
+                    format!(
+                        "{} of {} attached sites not in enabled_functions: {}",
+                        missing.len(),
+                        sites.len(),
+                        missing.join(", ")
+                    ),
+                )
+            }
+        }
+    });
+
+    r.checks.push(match &inp.kallsyms {
+        None => check("kallsyms_sentinel", "unknown", "kallsyms is unreadable"),
+        _ if sentinel.is_empty() => check(
+            "kallsyms_sentinel",
+            "unknown",
+            "no sentinel function names (kernel BTF unreadable)",
+        ),
+        Some(text) => {
+            let names = kallsyms_names(text);
+            let missing: Vec<&str> = sentinel
+                .iter()
+                .map(String::as_str)
+                .filter(|name| !names.contains(name))
+                .collect();
+            if missing.is_empty() {
+                check("kallsyms_sentinel", "clean", "")
+            } else {
+                r.tamper.push(Tamper::SymbolViewFiltered);
+                let first: Vec<&str> = missing.iter().copied().take(5).collect();
+                check(
+                    "kallsyms_sentinel",
+                    "finding",
+                    format!(
+                        "{} of {} BTF functions not in kallsyms: {}",
+                        missing.len(),
+                        sentinel.len(),
+                        first.join(", ")
+                    ),
+                )
+            }
+        }
+    });
+
+    r.checks.push(match &kprobes {
+        None => check(
+            "kprobes",
+            "unknown",
+            "kprobes/list is unreadable (debugfs not mounted?)",
+        ),
+        Some(_) => check("kprobes", "clean", ""),
+    });
+
+    r.checks
+        .push(match inp.jit_enable.as_deref().map(str::trim) {
+            None => check("interpreter", "unknown", "bpf_jit_enable is unreadable"),
+            // 2 is the JIT with its debug output on.
+            Some("1" | "2") => check("interpreter", "clean", ""),
+            Some(_) => check(
+                "interpreter",
+                "finding",
+                "BPF interpreter in use: one hook on ___bpf_prog_run blinds every program",
+            ),
+        });
+    r
 }
