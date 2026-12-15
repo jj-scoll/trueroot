@@ -60,6 +60,12 @@ fn zigbuild(target: &str, packages: &[&str], keep_symbols: bool) -> Result<()> {
     for p in packages {
         cmd.args(["--package", p]);
     }
+    // jemalloc fixes its page size at build time and fails at start on a
+    // kernel with larger pages. arm64 kernels use 4, 16 or 64 KiB; 64 KiB
+    // (2^16) runs on all three.
+    if target.starts_with("aarch64") {
+        cmd.env("JEMALLOC_SYS_WITH_LG_PAGE", "16");
+    }
     if keep_symbols {
         cmd.env("CARGO_PROFILE_RELEASE_STRIP", "none");
     } else {
