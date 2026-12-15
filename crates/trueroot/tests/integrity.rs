@@ -3,9 +3,12 @@
 
 use std::collections::BTreeSet;
 
+use trueroot::btf::{RawBtf, VMLINUX};
 use trueroot::integrity::{
-    FtraceEntry, kallsyms_names, livepatched, parse_enabled_functions, parse_kprobes, watched,
+    FtraceEntry, Inputs, IntegrityReport, assess, kallsyms_names, livepatched,
+    parse_enabled_functions, parse_kprobes, sentinel_names, watched,
 };
+use trueroot_events::Tamper;
 
 /// `(leg, enabled_functions.daemon, enabled_functions.clean,
 /// btf_keyword_funcs)`.
@@ -139,4 +142,219 @@ fn livepatch_names() {
         livepatched(&["bpf_map_update_elem,1".to_string()]),
         BTreeSet::from(["bpf_map_update_elem".to_string()])
     );
+}
+
+/// Kernel BTF names the keyword functions; `security_hook_heads` is a
+/// variable, so it is no sentinel. Skipped where the host has no BTF.
+#[test]
+fn btf_sentinel_on_host() {
+    let Ok(data) = std::fs::read(VMLINUX) else {
+        eprintln!("skipped: {VMLINUX} is unreadable");
+        return;
+    };
+    let btf = RawBtf::parse(data).unwrap();
+    let names = sentinel_names(btf.func_names());
+    assert!(names.contains("add_taint"));
+    assert!(names.contains("nf_hook_slow"));
+    assert!(!names.contains("security_hook_heads"));
+    assert!(
+        names.iter().all(|n| n.contains("hook")
+            || n.contains("taint")
+            || n.contains("kallsyms_lookup_name"))
+    );
+}
+
+/// A leg's healthy inputs: its daemon listing, its trampoline sites, its
+/// sentinel and a kallsyms that has every sentinel name.
+fn leg(daemon: &str, keywords: &str) -> (Inputs, Vec<String>, BTreeSet<String>) {
+    let sites = parse_enabled_functions(daemon)
+        .into_iter()
+        .map(|e| e.func)
+        .filter(|f| f == "security_bprm_check" || f.starts_with("bpf_lsm_"))
+        .collect();
+    let sentinel = sentinel_names(keywords.lines());
+    let kallsyms = sentinel
+        .iter()
+        .map(|name| format!("ffffffff81000000 T {name}\n"))
+        .collect();
+    let inp = Inputs {
+        enabled_functions: Some(daemon.to_string()),
+        kallsyms: Some(kallsyms),
+        ..Inputs::default()
+    };
+    (inp, sites, sentinel)
+}
+
+fn state<'a>(r: &'a IntegrityReport, name: &str) -> (&'a str, &'a str) {
+    let c = r
+        .checks
+        .iter()
+        .find(|c| c.name == name)
+        .unwrap_or_else(|| panic!("no check {name}: {r:?}"));
+    (c.state.as_str(), c.detail.as_str())
+}
+
+#[test]
+fn assess_daemon_fixtures_clean() {
+    for (name, daemon, _, keywords) in LEGS {
+        let (inp, sites, sentinel) = leg(daemon, keywords);
+        assert_eq!(sites.len(), 25, "{name}");
+        assert!(sentinel.len() >= 82, "{name}");
+        let r = assess(&inp, &sites, &sentinel);
+        let names: Vec<&str> = r.checks.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "watch_list",
+                "self_sentinel",
+                "kallsyms_sentinel",
+                "kprobes",
+                "interpreter"
+            ]
+        );
+        for check in ["watch_list", "self_sentinel", "kallsyms_sentinel"] {
+            assert_eq!(state(&r, check).0, "clean", "{name}: {r:?}");
+        }
+        // Their inputs are `None`: unreadable is never clean.
+        for check in ["kprobes", "interpreter"] {
+            assert_eq!(state(&r, check).0, "unknown", "{name}: {r:?}");
+        }
+        assert_eq!(r.tamper, [], "{name}");
+    }
+}
+
+/// An empty listing while the daemon's own sites are attached is a
+/// filtered view (a rootkit's "fake disabled" `enabled_functions`).
+#[test]
+fn assess_empty_view_is_trace_filtered() {
+    for (name, daemon, _, keywords) in LEGS {
+        let (mut inp, sites, sentinel) = leg(daemon, keywords);
+        inp.enabled_functions = Some(String::new());
+        let r = assess(&inp, &sites, &sentinel);
+        let (st, detail) = state(&r, "self_sentinel");
+        assert_eq!(st, "finding", "{name}");
+        assert!(detail.contains("security_bprm_check"), "{detail}");
+        assert_eq!(r.tamper, [Tamper::TraceViewFiltered], "{name}");
+    }
+}
+
+/// Review Focus 3: with no trampoline site to expect (T0 or T1), an empty
+/// listing proves nothing.
+#[test]
+fn assess_no_sites_is_unknown() {
+    let (mut inp, _, sentinel) = leg(LEGS[0].1, LEGS[0].3);
+    inp.enabled_functions = Some(String::new());
+    let r = assess(&inp, &[], &sentinel);
+    assert_eq!(state(&r, "self_sentinel").0, "unknown");
+    assert_eq!(r.tamper, []);
+    // An unreadable listing is unknown too, sites or not.
+    let (mut inp, sites, sentinel) = leg(LEGS[0].1, LEGS[0].3);
+    inp.enabled_functions = None;
+    let r = assess(&inp, &sites, &sentinel);
+    assert_eq!(state(&r, "self_sentinel").0, "unknown");
+    assert_eq!(state(&r, "watch_list").0, "unknown");
+    assert_eq!(r.tamper, []);
+}
+
+/// A keyword filter on kallsyms (every `hook` line gone) is a filtered
+/// symbol view.
+#[test]
+fn assess_hook_lines_removed_is_symbol_filtered() {
+    for (name, daemon, _, keywords) in LEGS {
+        let (mut inp, sites, sentinel) = leg(daemon, keywords);
+        let filtered: String = inp
+            .kallsyms
+            .take()
+            .unwrap()
+            .lines()
+            .filter(|l| !l.contains("hook"))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        inp.kallsyms = Some(filtered);
+        let r = assess(&inp, &sites, &sentinel);
+        let (st, detail) = state(&r, "kallsyms_sentinel");
+        assert_eq!(st, "finding", "{name}");
+        assert!(detail.contains("hook"), "{detail}");
+        // The count and at most five names.
+        assert!(detail.matches(", ").count() <= 4, "{detail}");
+        assert_eq!(r.tamper, [Tamper::SymbolViewFiltered], "{name}");
+    }
+    // No kallsyms, or no sentinel to look for: unknown, never tamper.
+    let (mut inp, sites, sentinel) = leg(LEGS[0].1, LEGS[0].3);
+    let r = assess(&inp, &sites, &BTreeSet::new());
+    assert_eq!(state(&r, "kallsyms_sentinel").0, "unknown");
+    inp.kallsyms = None;
+    let r = assess(&inp, &sites, &sentinel);
+    assert_eq!(state(&r, "kallsyms_sentinel").0, "unknown");
+    assert_eq!(r.tamper, []);
+}
+
+const TRACED: &str =
+    "bpf_map_update_elem (1)    \ttramp: ftrace_caller+0x0/0x50 ->function_trace_call+0x0/0x150\n";
+
+/// Review Focus 4: a legitimate tracer on a watch-list function is a
+/// finding with its owner, never tamper.
+#[test]
+fn assess_function_tracer_is_finding_only() {
+    let (mut inp, sites, sentinel) = leg(LEGS[1].1, LEGS[1].3);
+    inp.enabled_functions.as_mut().unwrap().push_str(TRACED);
+    let r = assess(&inp, &sites, &sentinel);
+    assert_eq!(
+        state(&r, "watch_list"),
+        ("finding", "bpf_map_update_elem by function_trace_call")
+    );
+    assert_eq!(state(&r, "self_sentinel").0, "clean");
+    assert_eq!(r.tamper, []);
+}
+
+/// A kprobe and a module's hook are findings with what the views say of
+/// their owner.
+#[test]
+fn assess_kprobe_and_module_owner() {
+    let (mut inp, sites, sentinel) = leg(LEGS[1].1, LEGS[1].3);
+    inp.enabled_functions.as_mut().unwrap().push_str(
+        "bpf_ringbuf_submit (1) R   \ttramp: 0xffffffffc0a01000 (fh_ftrace_thunk+0x0/0x30 [singularity])\n",
+    );
+    inp.kprobes = Some("ffffffff8f3f0d40  k  __x64_sys_bpf+0x0    [FTRACE]\n".into());
+    let r = assess(&inp, &sites, &sentinel);
+    assert_eq!(
+        state(&r, "watch_list"),
+        (
+            "finding",
+            "bpf_ringbuf_submit by fh_ftrace_thunk [singularity]; __x64_sys_bpf by kprobe"
+        )
+    );
+    assert_eq!(state(&r, "kprobes").0, "clean");
+    assert_eq!(r.tamper, []);
+}
+
+#[test]
+fn assess_livepatched_is_not_a_finding() {
+    let (mut inp, sites, sentinel) = leg(LEGS[1].1, LEGS[1].3);
+    inp.enabled_functions.as_mut().unwrap().push_str(TRACED);
+    inp.livepatch = Some(vec!["bpf_map_update_elem,1".into()]);
+    let r = assess(&inp, &sites, &sentinel);
+    assert_eq!(
+        state(&r, "watch_list"),
+        ("clean", "livepatched: bpf_map_update_elem")
+    );
+    assert_eq!(r.tamper, []);
+}
+
+#[test]
+fn assess_jit_off() {
+    let (mut inp, sites, sentinel) = leg(LEGS[1].1, LEGS[1].3);
+    inp.jit_enable = Some("0\n".into());
+    let r = assess(&inp, &sites, &sentinel);
+    let (st, detail) = state(&r, "interpreter");
+    assert_eq!(st, "finding");
+    assert!(detail.starts_with("BPF interpreter in use"), "{detail}");
+    for on in ["1\n", "2\n"] {
+        inp.jit_enable = Some(on.into());
+        assert_eq!(
+            state(&assess(&inp, &sites, &sentinel), "interpreter").0,
+            "clean"
+        );
+    }
+    assert_eq!(r.tamper, []);
 }
