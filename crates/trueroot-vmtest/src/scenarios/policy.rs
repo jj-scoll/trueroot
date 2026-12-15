@@ -52,6 +52,11 @@ pub const SCENARIOS: &[Scenario] = &[
         T2_LEGS,
         k1_denials_continue_after_sigkill,
     ),
+    s(
+        "plan_predicts_enforced_denials",
+        T2_LEGS,
+        plan_predicts_enforced_denials,
+    ),
 ];
 
 const fn s(
@@ -738,6 +743,89 @@ fn explain_end_to_end(ctx: &Ctx) -> Result<()> {
     for want in ["audit.canary", "trueroot-canary", "/usr/local/bin/lt-agent"] {
         ensure!(stdout.contains(want), "explain stdout lacks {want:?}");
     }
+    end(d)
+}
+
+/// `trueroot plan` end to end: an audited open is recorded with its
+/// opener, `plan` with an enforcing candidate lists it under the candidate's
+/// rule without touching the policy directory, and applying that candidate
+/// then denies the same open.
+fn plan_predicts_enforced_denials(ctx: &Ctx) -> Result<()> {
+    let d = begin(ctx, "enforce_enabled = true\n", None)?;
+    let e = agent_opens_canary(ctx)?;
+    ensure!(
+        effective(&e) == Some(Effective::Audit),
+        "the shipped rule audits: {}",
+        show(&e)
+    );
+    let candidate = format!("{WORK}/candidate.toml");
+    write(&candidate, &format!("{CANARY_CLASS}{ENFORCE_POLICY}"))?;
+
+    // The store is written by the daemon, so the read is retried briefly.
+    let args = [
+        "plan",
+        "--since",
+        "10m",
+        "--policy",
+        candidate.as_str(),
+        "--json",
+        "--config",
+        CONFIG_PATH,
+    ];
+    let records = |v: &serde_json::Value| v["rules"][0]["records"].as_u64().unwrap_or(0);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let (out, report) = loop {
+        let out = ctx.trueroot_cli(&args);
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
+        if records(&report) > 0 || Instant::now() >= deadline {
+            break (out, report);
+        }
+        sleep(Duration::from_millis(100));
+    };
+    println!("{report:#}");
+    // 1: the daemon has just started, so the record does not cover the
+    // ten minutes asked for.
+    ensure!(
+        matches!(out.status.code(), Some(0 | 1)),
+        "plan exited {}: {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let rule = &report["rules"][0];
+    ensure!(
+        rule["rule"] == "enforce.canary" && rule["mode"] == "enforce" && records(&report) > 0,
+        "plan does not list the open under the candidate's rule: {rule}"
+    );
+    let group = &rule["groups"][0];
+    ensure!(
+        group["path"] == CANARY
+            && group["hook"] == "file_open"
+            && group["recorded"]["audit"].as_u64() > Some(0)
+            && group["executable"]
+                .as_str()
+                .is_some_and(|x| x.ends_with("/cat")),
+        "group: {group}"
+    );
+    // This daemon records the opener, so nothing is assumed.
+    ensure!(
+        group["opener_assumed"] == false && report["opener_assumed"] == 0,
+        "the opener was not recorded: {group}"
+    );
+    // `plan` reads: nothing was handed to the daemon.
+    for name in ["active.toml", "pending.toml"] {
+        ensure!(
+            !Path::new(&format!("{POLICY_DIR}/{name}")).exists(),
+            "plan left {POLICY_DIR}/{name}"
+        );
+    }
+
+    // What `plan` predicted happens once the candidate is in force.
+    apply(ctx, &candidate)?;
+    let (_, code, err) = sh_in(AGENT, CAT_CANARY)?;
+    ensure!(
+        code != 0 && err.contains("Permission denied"),
+        "the candidate is enforced, want EACCES; cat exited {code}: {err}"
+    );
     end(d)
 }
 
