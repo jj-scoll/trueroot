@@ -157,6 +157,44 @@ deliberate trade-off of the Phase 1 design, not a bug. The tag catalogue is
   rejected (§6.3), and an untagged in-place `O_TRUNC` rewrite clears the
   taint (§14, owner decision 3). It is not planned to be closed.
 
+## Handoff (reserved, audit only)
+
+- **`HANDOFF` is never set.** The tag, its policy spelling, its
+  `tag_origin` kind (`handoff`) and the shipped rules exist
+  (`<class>.handoff` on ten `cred.*` and six `persist.*` classes,
+  `handoff-egress`, and `HANDOFF` on `audit.canary`), but no kernel
+  program sets the bit: that needs the Phase 3 taint programs
+  (`taint_bprm` and inode storage, design
+  `docs/superpowers/specs/2026-12-09-phase3-trust-handoff-design.md` §12
+  slice 1), which are not built. Until then every rule naming `HANDOFF`
+  matches nothing, at every tier, and nothing in `coverage` says so. "An
+  agent can plant a script that an untagged cron job, unit or shell runs
+  later" (under Agent identity) stays fully open.
+- **A rule naming `HANDOFF` cannot be enforce.** `policy check` refuses
+  it, so a rule that lists `HANDOFF` beside other tags is refused in
+  enforce as a whole; give the other tags their own rule. The exception
+  is self-protection: its mask holds `HANDOFF` and the self class is
+  enforce, so once the tag is set, a `HANDOFF` process is refused what an
+  agent is refused there. An agent-written admin script that cron runs to
+  restart trueroot will then fail.
+- **By design, once it is set** (handoff-tag addendum §5; none of this is
+  built or tested):
+  - *False positives.* "Unattended" is the launch guard's test, no
+    terminal on the task or its 16 nearest ancestors, so an IDE run
+    button, a file-manager double-click or a `.desktop` launcher on
+    agent-built code, and `ssh host cmd` without `-t`, Ansible or a CI
+    runner, are all tagged. A git hook an agent wrote is tagged even at a
+    terminal.
+  - *Interpreter reads are missed.* Cron runs each job through `sh -c`.
+    A crontab line `bash /tmp/x.sh` or `python3 x.py` reads the tainted
+    file; it does not exec it, so nothing is tagged. This is the largest
+    gap, left to detection (owner decision 3, 2026-12-10).
+  - *A terminal nobody sits at reads as attended*, as for
+    `AGENT_UNSAFE_LAUNCH` ("A terminal on any of 16 ancestors counts as a
+    person present").
+  - *Processes that predate the daemon are not tagged.* The seed has no
+    taint and no exec-time terminal state to derive `HANDOFF` from.
+
 ## Web runtimes (slices 1, 2, 4 and 5, audit only)
 
 - **A web runtime is matched by its executable, not its name.** The

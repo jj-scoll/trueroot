@@ -10,7 +10,7 @@ use trueroot_common::net::{
 use trueroot_common::{
     InodeKey, LAUNCH_UNITS_MAX, MAX_RULES_PER_CLASS, MAX_SUFFIXES, SUFFIX_MAX_LEN, UNTAGGED_OBJ_MAX,
 };
-use trueroot_events::Mode;
+use trueroot_events::{Mode, Tag};
 
 use crate::compile::{SELF_CLASS, SELF_RULE};
 use crate::model::{Action, Hook, Policy, Rule, WEB_PREFIX};
@@ -107,6 +107,11 @@ pub enum CheckError {
     UntaggedWithTags { rule: String },
     #[error("rule {rule:?} has untagged_paths and must be mode = \"audit\": it never denies")]
     UntaggedEnforce { rule: String },
+    #[error(
+        "rule {rule:?} names the HANDOFF tag and must be mode = \"audit\": enforce is not \
+         available until the handoff kill tests are recorded as passed"
+    )]
+    HandoffEnforce { rule: String },
     #[error("rule {rule:?} has untagged_paths and must be action = \"deny\": it records reads")]
     UntaggedAllow { rule: String },
     #[error("rule {rule:?} has untagged_paths and cannot be suffix_only")]
@@ -478,6 +483,12 @@ pub fn check(p: &Policy) -> Result<Vec<Warning>, Vec<CheckError>> {
                     rule: rule.id.clone(),
                 });
             }
+        }
+        // Handoff-tag addendum §4.5: audit only until the kill tests pass.
+        if rule.mode == Mode::Enforce && rule.tags.contains(&Tag::Handoff) {
+            errs.push(CheckError::HandoffEnforce {
+                rule: rule.id.clone(),
+            });
         }
         if rule.suffix_only
             && p.object_class

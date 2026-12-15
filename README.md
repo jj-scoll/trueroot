@@ -5,7 +5,8 @@ Linux, written in Rust with eBPF programs built on [aya](https://aya-rs.dev).
 It tags process trees in the kernel at exec time. The tags are `AGENT`,
 `PKG_INSTALL`, `AGENT_UNSAFE_LAUNCH`, `ORPHAN_OF`, `PKG_MANAGER`,
 `WEB_RUNTIME` and `WEB_SPAWN`, and they follow every fork and exec, including
-setuid exec. Policy is keyed on those tags and enforced through BPF-LSM.
+setuid exec. An eighth tag, `HANDOFF`, is reserved: policy can name it, and
+nothing sets it yet (`docs/limitations.md`, "Handoff"). Policy is keyed on those tags and enforced through BPF-LSM.
 Every shipped rule is in audit mode, and enforcement must be switched on
 deliberately. Events are written as ECS JSON lines.
 
