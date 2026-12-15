@@ -67,12 +67,12 @@ Shared files are touched additively: `Tamper` gets two variants at the end; `cov
 ## 4. `xcheck.rs`: the check, without a kernel
 - New `crates/trueroot/src/xcheck.rs`: `XCheck::new(k)`, `observe(exec_ok, exec_tp) -> Option<Tamper>`, `snapshot()`.
   - `gap = exec_ok - exec_tp` (wrapping, signed). The window is the last 10 gaps (design §2.3).
-  - The reader samples `EXEC_OK` before `EXEC_TP`, so both kinds of noise (an exec in flight between the tracepoint and the return; an exec that completes between the two reads) only lower a sample. The window's maximum is therefore the best estimate of the true gap and its minimum is a floor under it.
-  - No verdict until the window is full. The baseline is the first full window's maximum.
-  - `HookStarved` when `min(window) - reference >= K`; `TrampolineStarved` when `reference - max(window) >= K`. On either, the reference moves to the window's maximum, so the same loss fires once (design: "re-arm only after the baseline moves").
+  - A sample is noisy: an exec in flight between the two count points has bumped one counter alone (low on `bprm_execve`, where the tracepoint fires before the return; high on `begin_new_exec`, which returns before the tracepoint), and the two map reads are not atomic. So a verdict needs every sample of the window to agree.
+  - No verdict until the window is full. The reference is the first full window's lowest and highest sample; `baseline` is the highest.
+  - `HookStarved` when `min(window) - reference.high >= K`; `TrampolineStarved` when `reference.low - max(window) >= K`. On either, the reference becomes the current window's range, so the same loss fires once (design: "re-arm only after the baseline moves").
   - `lost_execs = max(0, min(window) - baseline)`, against the start baseline, which never moves.
   - K is 3 for `bprm_execve` and 5 for `begin_new_exec` (design §2.3).
-- Tests first (design §2.7 test 1): an in-flight dip does not fire; a step of K fires once and reports `lost_execs`; a step below K does not fire and a later rise to K does; a burst of 20 reports 20; a negative step of K fires `TrampolineStarved` once; counter wrap does not fire; a restart (counters already apart at the first reading) does not fire; nothing fires before the window is full.
+- Tests first (design §2.7 test 1): an in-flight dip does not fire; a step of K fires once and reports `lost_execs`; a step below K does not fire and a later rise to K does; a burst of 20 reports 20; a negative step of K fires `TrampolineStarved` once; counter wrap does not fire; a restart (counters already apart at the first reading) does not fire; noise in the first window is not a later verdict; nothing fires before the window is full.
 - verify: red on the assertions against a stub `observe` that returns `None` and a zero snapshot, then green.
 
 ## 5. Loader: attach the first candidate that fits
