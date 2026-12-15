@@ -81,6 +81,17 @@ Every task: write the test, run it, see it fail on the intended assertion, then 
 ### 7. Docs
 - `README.md` command table and example; `docs/spec.md` P5 and the CLI line; `docs/limitations.md` "Plan (replay)" section: matches-only record, no policy history, name-only paths, single hook, second name, opener on older records, file rules only.
 
+## As built
+
+Differences from the decisions above, found while building:
+
+- **Opener-dependent** is decided by asking the evaluator: a row is marked when one of the candidate's excepted executables would get another answer than "not an exception" does. That is the same set of rows as "a rule that could match has `except_openers`", minus those where the exception changes nothing.
+- **Promotion** (Decision 4) is done on the compiled candidate, after the compile. A rule that `policy check` would refuse in enforce mode on this host (an opener on btrfs) is therefore still replayed; `policy check` on the edited file is where it is refused.
+- **Skipped records** on `trueroot.self` are counted and shown but do not make the evidence incomplete (Decision 6): no policy file defines that class.
+- **A coverage report from below tier T2** makes the evidence incomplete as well: no file hook runs there, so nothing is recorded.
+- **Read-only** (Decision 5) holds at the level of the SQLite open flags, as for `explain` and `coverage`. SQLite itself creates an empty `-wal` and a `-shm` index next to a WAL-mode day file that no other process has open, for a read-only connection too. The test asserts that nothing else appears and that no existing file changes. Opening closed day files with `immutable=1` would avoid the two files, at the price of a torn read if the daemon writes a late event into that file during the scan; that trade is left to the owner.
+- `DayScan` carries the day file's size; the per-day wall time of the design's scan statistics is one total.
+
 ## Remaining after this plan
 - The policy archive and the design's exact "watched" test (O7).
 - Kill-test 2 and K-STORE-2 (they need a 30-day store).
