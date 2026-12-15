@@ -63,11 +63,15 @@ pub unsafe fn known_bad(file: u64, kind: u32) -> i32 {
     let Some(entry) = AV_DENY.get_ptr_mut(&object) else {
         return 0;
     };
-    let (Some(sec), Some(nsec), Some(size)) = (
-        rd::<u64>(inode, &OFF_INODE_CTIME_SEC),
-        rd::<u32>(inode, &OFF_INODE_CTIME_NSEC),
-        rd::<u64>(inode, &OFF_INODE_SIZE),
-    ) else {
+    // One read at a time, each with its own return: a value is on the
+    // stack only on the path that read it (see `offsets::inode_key`).
+    let Some(sec) = rd::<u64>(inode, &OFF_INODE_CTIME_SEC) else {
+        return 0;
+    };
+    let Some(nsec) = rd::<u32>(inode, &OFF_INODE_CTIME_NSEC) else {
+        return 0;
+    };
+    let Some(size) = rd::<u64>(inode, &OFF_INODE_SIZE) else {
         return 0;
     };
     // SAFETY: `entry` is the key's value, valid for this program run.
