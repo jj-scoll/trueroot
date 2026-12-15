@@ -881,6 +881,63 @@ exit is `exit_missing`; two in a row are `missing`. The round state is in
   verdict and the tamper, not a kernel-side blind.
 - **Off at Tx** (no exec program) and when the ring reader did not start.
 
+## Cross-hook exec count (EDR item 8 C)
+
+The kernel counts every exec twice in the shared `XCOUNT` map: an fexit
+program on `bprm_execve` counts each one that returned 0 (`EXEC_OK`, run
+by a BPF trampoline), and the `sched_process_exec` program counts each
+time it runs (`EXEC_TP`, run by `bpf_trace_run3`). The daemon reads both
+once a second and keeps the last ten gaps (`EXEC_OK - EXEC_TP`). When all
+ten are at least 3 above the highest gap of the reference window it raises
+`tamper: hook_starved` (execs succeeded that the tracepoint program never
+ran for) and counts them in `status.json` `cross_hook.lost_execs`; when
+all ten are at least 3 below its lowest, `tamper: trampoline_starved`.
+The reference is the first ten readings, then the ten at each verdict, so
+one loss is raised once (it stays in `last_tamper`).
+
+- **A hook on both paths is not seen.** A rootkit that also suppresses
+  the fexit, clears trueroot's whole `bpf_prog_array` and trampoline
+  together, or rewrites `XCOUNT` (it is a pinned map, writable by root)
+  keeps the counts level. So does one in place before the daemon's first
+  ten readings: the gap it found is the baseline.
+- **Fewer than 3 execs hidden in total stay below the threshold**, and a
+  loss is raised about ten seconds after it, not at once: every reading in
+  the window has to agree, because an exec in flight between the two count
+  points moves one reading.
+- **Noise in the first ten readings costs sensitivity in one direction.**
+  The reference keeps that window's highest and lowest gap, so execs in
+  flight then make `trampoline_starved` (on `bprm_execve`) or
+  `hook_starved` (on `begin_new_exec`) need that many more.
+- **On `begin_new_exec` the count is looser.** Where `bprm_execve` cannot
+  be attached, or its prototype has a parameter count no program reads
+  the return value after, the fexit goes on `begin_new_exec` and the
+  threshold is 5. An exec whose binary loader fails after that point is
+  counted with no tracepoint, so such failures add up over the daemon's
+  life and the fifth raises a false `hook_starved`. `cross_hook.variant`
+  names the function in use. The design's last fallback (the first-round
+  branch of the `security_bprm_check` program) is not built: its residual
+  is every `#!` round and every failed exec, which cannot be told from a
+  blinded one. With neither fexit attached the check is off, both
+  functions are in `hooks_failed` with the reason, and the tier is
+  unchanged.
+- **Only exec is counted.** The fork and exit pairs (`XCOUNT` slots 2 to
+  7) are not built.
+- **BPF run by the interpreter is not checked for.** The `XCOUNT` lookup
+  is inlined only in JITed programs; with `bpf_jit_enable = 0` both
+  increments call a helper a rootkit can filter. Nothing reads that
+  setting yet.
+- **`EXEC_TP` is not compared with the records received.** A program that
+  runs and whose records are then discarded is the ring sequence's to find
+  (`ring_gap`), not this check's.
+- **The VM legs move the counter, not the kernel.** No rootkit is loaded
+  in CI and a `tp_btf` link cannot be detached (see the canary above), so
+  `cross_hook_starved_detected` and
+  `cross_hook_trampoline_starved_detected` add 20 to one pinned `XCOUNT`
+  slot. They prove the verdict, the tamper and the count, not a
+  kernel-side blind. `cross_hook_balanced` proves the two counts stay
+  level under real execs.
+- **Off at Tx** (nothing is loaded).
+
 ## Package installs
 
 - **Proc-macros are never tagged PKG_INSTALL.** They are shared objects

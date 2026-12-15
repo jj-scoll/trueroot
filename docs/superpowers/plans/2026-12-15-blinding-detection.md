@@ -55,7 +55,7 @@ Shared files are touched additively: `Tamper` gets two variants at the end; `cov
   - verify with `llvm-objdump -d` on the built object: a `lock *(u64 *)(rX + 0) += rY` instruction in `trueroot_exec` and in each fexit program. If the toolchain cannot emit it, stop: a load-and-store on a shared slot loses counts and is not an acceptable substitute.
 - `crates/trueroot-ebpf/src/main.rs`:
   - `trueroot_exec` calls `count_x(EXEC_TP)` first, before `on_exec` (so before the `ARGV_WORK` lookup). This is the only change to an existing program; the design requires the count to be in that program (a separate program would have its own link and would not show a detached or starved `trueroot_exec`).
-  - Three new fexit programs, each `if ret == 0 { count_x(EXEC_OK) }`: `trueroot_xok` on `bprm_execve` with one parameter (return value at context slot 1), `trueroot_xok4` on `bprm_execve` with four (slot 4), `trueroot_xbne` on `begin_new_exec` (slot 1). The slot is fixed per program because `bpf_get_func_ret` needs 5.17 and the floor is 5.8; `bprm_execve` had four parameters until the 6.8 cycle and one since.
+  - Three new fexit programs, each `if ret == 0 { count_x(EXEC_OK) }`: `trueroot_xok` on `bprm_execve` with one parameter (return value at context slot 1), `trueroot_xok4` on `bprm_execve` with four (slot 4), `trueroot_xbne` on `begin_new_exec` (slot 1). The slot is fixed per program because `bpf_get_func_ret` needs 5.17 and the floor is 5.8; `bprm_execve` has four parameters on older kernels and one on newer ones; the loader reads the count from kernel BTF.
 - Test first: `object_has_the_cross_hook_programs` in `ebpf_object.rs` (the three symbols in their `fexit/...` sections, names within 15 bytes).
 - verify: red (sections absent), then green. Verifier counts cannot be measured locally; the VM legs' daemon logs (`verifier sched_process_exec:`) are compared with `docs/spikes/verifier-counts.md` in CI output.
 
@@ -76,16 +76,16 @@ Shared files are touched additively: `Tamper` gets two variants at the end; `cov
 - verify: red on the assertions against a stub `observe` that returns `None` and a zero snapshot, then green.
 
 ## 5. Loader: attach the first candidate that fits
-- `crates/trueroot/src/loader.rs`: `Attach::FExit`, the candidate list (`bprm_execve` by parameter count from kernel BTF, then `begin_new_exec`), `attach_xok` in the shape of `attach_fim`'s close-observer loop (first that attaches; a miss before that is logged; when none attaches each is in `hooks_failed` with its reason and the tier is unchanged), `Loaded::cross_hook` (the function attached to).
+- `crates/trueroot/src/loader.rs`: `Attach::FExit`, the candidate list (`bprm_execve` by parameter count from kernel BTF, then `begin_new_exec`), `attach_xok` in the shape of `attach_fim`'s close-observer loop (first that attaches; a miss before that is logged; when none attaches each is in `hooks_failed` with its reason and the tier is unchanged). It runs whenever the loader does, which is never at Tx, `Loaded::cross_hook` (the function attached to).
 - The link is pinned and listed in `hooks_attached` under the function's name, like every other hook.
-- Tests first, against a fake `attach` (as the close-observer tests do): one parameter picks `trueroot_xok`; four picks `trueroot_xok4`; another count skips `bprm_execve` and takes `begin_new_exec`; a failed `bprm_execve` attach falls back; none attaching lists both with reasons; nothing at Tx.
+- Tests first, against a fake `attach` (as the close-observer tests do): one parameter picks `trueroot_xok`; four picks `trueroot_xok4`; another count skips `bprm_execve` and takes `begin_new_exec`; a failed `bprm_execve` attach falls back; none attaching lists both with reasons.
 - verify: red then green; `cargo test -p trueroot loader`.
 
 ## 6. Daemon: read, check, report
 - `crates/trueroot/src/kernel_maps.rs`: `XCounters` (`take`, `read() -> io::Result<(u64, u64)>`, `EXEC_OK` first).
 - `crates/trueroot/src/status.rs`: `cross_hook: Option<CrossHookStatus>` `{variant, exec_ok, exec_tp, gap, window_min_gap, baseline, lost_execs}`; absent when C is off.
 - `crates/trueroot/src/daemon.rs`: take the map when a variant attached; each tick read it, feed `XCheck`, write the block, append the verdict to `status.tamper` after `tamper_of`, and log at ERROR when it fires. A new tamper already forces a coverage event (`coverage.rs`).
-- Test first: `crates/trueroot/tests/coverage.rs`: a status whose tamper holds `HookStarved` produces a degraded coverage event carrying it; a `status.json` without `cross_hook` still parses and one with it round-trips.
+- Test first: `xcheck::status` carries the snapshot into the block; a `status.json` without `cross_hook` still parses and one with it round-trips. `crates/trueroot/tests/coverage.rs` pins that a tick whose tamper holds either kind is a degraded coverage event carrying it (true of any tamper kind, so it passes as soon as the kinds exist). The tick wiring in `daemon.rs` has no seam below the VM scenarios; task 7 is its test.
 - verify: red then green; `cargo test -p trueroot`.
 
 ## 7. VM scenarios (CI runs them)
