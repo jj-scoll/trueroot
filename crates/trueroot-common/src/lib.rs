@@ -365,6 +365,19 @@ pub mod drop_idx {
     pub const LEN: u32 = 16;
 }
 
+/// `XCOUNT` slots: the cross-hook counts (blinding detection, item 8 C).
+/// Each pair counts the same events on two dispatch paths; userspace
+/// compares them.
+pub mod xcount {
+    /// Execs that succeeded, counted on a BPF trampoline (fexit on
+    /// `bprm_execve`, else on `begin_new_exec`).
+    pub const EXEC_OK: u32 = 0;
+    /// Times the `sched_process_exec` tracepoint program ran.
+    pub const EXEC_TP: u32 = 1;
+    // 2..=7 are reserved for the fork and exit pairs.
+    pub const LEN: u32 = 8;
+}
+
 /// Map symbol names; each value equals the map's symbol name in the BPF object.
 pub mod maps {
     pub const TASK_LINEAGE: &str = "TASK_LINEAGE";
@@ -380,6 +393,9 @@ pub mod maps {
     pub const DROPS: &str = "DROPS";
     /// Per-CPU count of records stamped with a ring sequence (EDR item 4).
     pub const SEQ: &str = "SEQ";
+    /// The cross-hook counts, indexed by [`xcount`](super::xcount) (item
+    /// 8 C). Shared, not per-CPU.
+    pub const XCOUNT: &str = "XCOUNT";
     pub const HEARTBEAT: &str = "HEARTBEAT";
     pub const CONFIG: &str = "CONFIG";
     pub const POLICY_SEL: &str = "POLICY_SEL";
@@ -490,6 +506,7 @@ pub mod maps {
         EVENTS,
         DROPS,
         SEQ,
+        XCOUNT,
         HEARTBEAT,
         CONFIG,
         POLICY_SEL,
