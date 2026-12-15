@@ -421,3 +421,14 @@ open that misses costs 47 to 65 ns more per run (+36 % to +50 %): the
 `UNTAGGED_OBJ` hash lookup, all before the miss is known. Which of these
 dominates is not measured. The owner accepted the alma9 `file_open`
 +13,629 on 2026-12-10.
+
+## W5 Task 10: the fork deny (`trueroot_rfork`, lsm/task_alloc)
+
+A new program, alone on its hook: one `RESP_ACTIVE` array read, then (only
+while an action is in progress) the caller's lineage, one `RESP_SESSIONS`
+lookup, `bpf_ktime_get_boot_ns` and `bpf_send_signal`. It has no loop and
+reads no hook argument. Its section in the object (`lsm/task_alloc`) is
+752 bytes, 94 instructions before loading (`readelf -S`, local build).
+The verified count per leg is the daemon's `verifier resp_task_alloc: N
+insns` line; no VM leg was run locally for this change, so the per-leg
+numbers are not recorded here.
