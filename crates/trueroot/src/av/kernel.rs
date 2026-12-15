@@ -1,12 +1,20 @@
-//! W2 Task 16: the kernel deny table as the response logic sees it. The
-//! BPF-backed `AV_DENY` map is Task 18; until then the daemon and the CLI
-//! use [`NoDenyMap`].
+//! W2 Task 16: the kernel deny table as the response logic sees it.
+//! [`BpfDenyMap`] is the kernel's `AV_DENY` (Task 18), which the daemon
+//! uses where the `av` hook attached; elsewhere, and in the CLI, it is
+//! [`NoDenyMap`].
 
 use std::io;
 
-use trueroot_common::InodeKey;
+use aya::Ebpf;
+use aya::maps::{Array, HashMap as BpfHashMap, MapData, MapError, PerCpuArray};
+use trueroot_common::{AvDenyEntry, InodeKey, av_config_idx, av_drop_idx, maps};
 
 use crate::av::cache::Cookie;
+use crate::config::{AvMode, Config};
+
+/// The loader's name for the hook that reads the deny table
+/// (`mmap_file`); in `hooks_attached` where it attached.
+pub const AV_MMAP_HOOK: &str = "av_mmap_file";
 
 /// The kernel's deny entries, keyed by inode.
 pub trait DenyMap {
@@ -44,6 +52,130 @@ impl DenyMap for NoDenyMap {
     }
 }
 
+/// The `AV_DENY` value for a file with cookie `c` that `rule_ref` matched.
+pub fn entry_of(c: Cookie, rule_ref: u32) -> AvDenyEntry {
+    AvDenyEntry {
+        ctime_sec: c.ctime_sec,
+        size: c.size,
+        last_report_ns: 0,
+        ctime_nsec: c.ctime_nsec,
+        rule_ref,
+        flags: 0,
+        hits: 0,
+    }
+}
+
+/// `AV_CONFIG[MODE]` for `cfg`: 1 (refuse) only for the antivirus enabled
+/// in enforce mode.
+pub fn av_mode_value(cfg: &Config) -> u64 {
+    u64::from(cfg.av_enabled && cfg.av_mode == AvMode::Enforce)
+}
+
+fn map_err(name: &'static str) -> impl Fn(MapError) -> io::Error {
+    move |e| match e {
+        // Keeps the errno: a full table is `E2BIG`.
+        MapError::SyscallError(s) => s.io_error,
+        e => io::Error::other(format!("map {name}: {e}")),
+    }
+}
+
+/// Writes `AV_CONFIG` for `cfg`. Called at every daemon start: the map is
+/// pinned and reused, so an earlier run's enforce mode would otherwise
+/// outlive a configuration that turned it off. Strict mode is not built;
+/// `STRICT` is written 0.
+pub fn write_av_config(ebpf: &mut Ebpf, cfg: &Config) -> io::Result<()> {
+    let map = ebpf.map_mut(maps::AV_CONFIG).ok_or_else(|| {
+        io::Error::other(format!(
+            "map {} missing from the loaded object",
+            maps::AV_CONFIG
+        ))
+    })?;
+    let mut config: Array<_, u64> = Array::try_from(map).map_err(map_err(maps::AV_CONFIG))?;
+    config
+        .set(av_config_idx::MODE, &av_mode_value(cfg), 0)
+        .map_err(map_err(maps::AV_CONFIG))?;
+    config
+        .set(av_config_idx::STRICT, &0, 0)
+        .map_err(map_err(maps::AV_CONFIG))
+}
+
+/// The kernel's `AV_DENY`.
+pub struct BpfDenyMap {
+    deny: BpfHashMap<MapData, InodeKey, AvDenyEntry>,
+}
+
+impl BpfDenyMap {
+    pub fn take(ebpf: &mut Ebpf) -> io::Result<Self> {
+        let deny = ebpf.take_map(maps::AV_DENY).ok_or_else(|| {
+            io::Error::other(format!(
+                "map {} missing from the loaded object",
+                maps::AV_DENY
+            ))
+        })?;
+        Ok(Self {
+            deny: BpfHashMap::try_from(deny).map_err(map_err(maps::AV_DENY))?,
+        })
+    }
+}
+
+impl DenyMap for BpfDenyMap {
+    fn insert(&mut self, key: InodeKey, c: Cookie, rule_ref: u32) -> io::Result<()> {
+        self.deny
+            .insert(&key, &entry_of(c, rule_ref), 0)
+            .map_err(map_err(maps::AV_DENY))
+    }
+    fn remove(&mut self, key: InodeKey) -> io::Result<()> {
+        match self.deny.remove(&key) {
+            Ok(()) | Err(MapError::KeyNotFound) => Ok(()),
+            Err(MapError::SyscallError(s)) if s.io_error.raw_os_error() == Some(libc::ENOENT) => {
+                Ok(())
+            }
+            Err(e) => Err(map_err(maps::AV_DENY)(e)),
+        }
+    }
+    fn hits(&self, key: InodeKey) -> io::Result<Option<u32>> {
+        match self.deny.get(&key, 0) {
+            Ok(e) => Ok(Some(e.hits)),
+            Err(MapError::KeyNotFound) => Ok(None),
+            Err(MapError::SyscallError(s)) if s.io_error.raw_os_error() == Some(libc::ENOENT) => {
+                Ok(None)
+            }
+            Err(e) => Err(map_err(maps::AV_DENY)(e)),
+        }
+    }
+    fn contains(&self, key: InodeKey) -> bool {
+        self.deny.get(&key, 0).is_ok()
+    }
+    fn len(&self) -> u64 {
+        self.deny.keys().filter(Result::is_ok).count() as u64
+    }
+}
+
+/// `AV_DROPS`, summed over CPUs.
+pub struct AvDrops(PerCpuArray<MapData, u64>);
+
+impl AvDrops {
+    pub fn take(ebpf: &mut Ebpf) -> io::Result<Self> {
+        let map = ebpf.take_map(maps::AV_DROPS).ok_or_else(|| {
+            io::Error::other(format!(
+                "map {} missing from the loaded object",
+                maps::AV_DROPS
+            ))
+        })?;
+        Ok(Self(
+            PerCpuArray::try_from(map).map_err(map_err(maps::AV_DROPS))?,
+        ))
+    }
+
+    /// Hit records the ring buffer had no room for.
+    pub fn hit(&self) -> u64 {
+        self.0
+            .get(&av_drop_idx::HIT, 0)
+            .map(|v| v.iter().copied().fold(0u64, u64::wrapping_add))
+            .unwrap_or(0)
+    }
+}
+
 /// A `Vec`-backed deny table for tests. `fail_insert` makes every insert
 /// fail as a full map does.
 #[derive(Debug, Default, Clone)]
@@ -73,5 +205,41 @@ impl DenyMap for VecDenyMap {
     }
     fn len(&self) -> u64 {
         self.entries.len() as u64
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What the kernel compares is exactly what the scan saw; the report
+    /// time and the hit count start at 0, so the first access reports.
+    #[test]
+    fn deny_entry_carries_the_cookie_and_the_rule() {
+        let c = Cookie {
+            ctime_sec: 1_700_000_000,
+            ctime_nsec: 999_999_999,
+            size: 4096,
+        };
+        let e = entry_of(c, 7);
+        assert_eq!(
+            (e.ctime_sec, e.ctime_nsec, e.size, e.rule_ref),
+            (1_700_000_000, 999_999_999, 4096, 7)
+        );
+        assert_eq!((e.last_report_ns, e.hits, e.flags), (0, 0, 0));
+    }
+
+    /// The kernel refuses only for `av_enabled` with `av_mode = "enforce"`;
+    /// the default configuration, and the antivirus off, write audit.
+    #[test]
+    fn kernel_mode_is_enforce_only_when_enabled_and_enforcing() {
+        let mut cfg = Config::default();
+        assert_eq!(av_mode_value(&cfg), 0);
+        cfg.av_mode = AvMode::Enforce;
+        assert_eq!(av_mode_value(&cfg), 0, "not enabled");
+        cfg.av_enabled = true;
+        assert_eq!(av_mode_value(&cfg), 1);
+        cfg.av_mode = AvMode::Audit;
+        assert_eq!(av_mode_value(&cfg), 0);
     }
 }
