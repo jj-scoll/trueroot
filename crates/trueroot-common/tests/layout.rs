@@ -522,3 +522,59 @@ fn unit_key_holds_unit_max_and_record_carries_its_index() {
     );
     assert_eq!(guard_flag::PARENT_UNIT, 32);
 }
+
+/// W2 Tasks 17-18: the antivirus deny table and its record. `RawAvHit` is
+/// the header (112 bytes) and 288 of its own.
+#[test]
+fn av_layouts_are_pinned() {
+    use core::mem::offset_of;
+    use trueroot_common::{
+        AV_REPORT_INTERVAL_NS, AvDenyEntry, RawAvHit, av_config_idx, av_drop_idx, av_hit_kind, maps,
+    };
+    assert_eq!(
+        (size_of::<AvDenyEntry>(), align_of::<AvDenyEntry>()),
+        (40, 8)
+    );
+    assert_eq!(offset_of!(AvDenyEntry, last_report_ns), 16);
+    assert_eq!(offset_of!(AvDenyEntry, ctime_nsec), 24);
+    assert_eq!(offset_of!(AvDenyEntry, hits), 36);
+    assert_eq!((size_of::<RawAvHit>(), align_of::<RawAvHit>()), (400, 8));
+    assert_eq!(offset_of!(RawAvHit, object), 120);
+    assert_eq!(offset_of!(RawAvHit, path), 144);
+    assert_eq!(AV_REPORT_INTERVAL_NS, 1_000_000_000);
+    assert_eq!(
+        (
+            av_config_idx::MODE,
+            av_config_idx::STRICT,
+            av_config_idx::RULES_EPOCH,
+            av_config_idx::LEN
+        ),
+        (0, 1, 2, 8)
+    );
+    assert_eq!(
+        (
+            av_drop_idx::HIT,
+            av_drop_idx::DENY_FULL,
+            av_drop_idx::WALK_TRUNCATED,
+            av_drop_idx::LEN
+        ),
+        (0, 1, 2, 8)
+    );
+    let names = [
+        (av_hit_kind::KNOWN_BAD_EXEC, "known_bad_exec"),
+        (av_hit_kind::KNOWN_BAD_MMAP, "known_bad_mmap"),
+        (av_hit_kind::KNOWN_BAD_OPEN, "known_bad_open"),
+        (av_hit_kind::STRICT_EXEC, "strict_exec"),
+        (av_hit_kind::STRICT_MMAP, "strict_mmap"),
+        (av_hit_kind::WRITE_OPEN, "write_open"),
+    ];
+    for (i, (kind, name)) in names.into_iter().enumerate() {
+        assert_eq!(kind as usize, i + 1);
+        assert_eq!(av_hit_kind::name(kind), Some(name));
+    }
+    assert_eq!(av_hit_kind::name(0), None);
+    assert_eq!(av_hit_kind::name(7), None);
+    for m in [maps::AV_DENY, maps::AV_CONFIG, maps::AV_DROPS] {
+        assert!(maps::ALL.contains(&m), "{m} not in maps::ALL");
+    }
+}

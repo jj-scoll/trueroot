@@ -468,6 +468,16 @@ pub mod maps {
     pub const DNS_RESOLVERS: &str = "DNS_RESOLVERS";
     /// One [`DnsHashKey`](super::net::DnsHashKey).
     pub const DNS_HASH_KEY: &str = "DNS_HASH_KEY";
+
+    // W2 (antivirus).
+
+    /// [`InodeKey`](super::InodeKey) → [`AvDenyEntry`](super::AvDenyEntry):
+    /// files a scan matched, which the `av` programs report or refuse.
+    pub const AV_DENY: &str = "AV_DENY";
+    /// Scanner settings, indexed by [`av_config_idx`](super::av_config_idx).
+    pub const AV_CONFIG: &str = "AV_CONFIG";
+    /// Per-CPU counters, indexed by [`av_drop_idx`](super::av_drop_idx).
+    pub const AV_DROPS: &str = "AV_DROPS";
     /// Per-CPU state of the DNS parser (kernel-only value).
     pub const DNS_SCRATCH: &str = "DNS_SCRATCH";
     /// [`EgressRule`](super::net::EgressRule) slots, per policy set.
@@ -537,6 +547,9 @@ pub mod maps {
         ISO_ALLOW,
         ISO_STATS,
         ISO_SAMPLE,
+        AV_DENY,
+        AV_CONFIG,
+        AV_DROPS,
     ];
 }
 
@@ -1012,6 +1025,92 @@ pub struct SelfSeen {
     pub _pad: u32,
 }
 
+// W2 (antivirus).
+
+/// `AV_CONFIG` indexes.
+pub mod av_config_idx {
+    /// 0 audit, 1 enforce.
+    pub const MODE: u32 = 0;
+    /// 0 off, 1 audit, 2 enforce. No program reads it yet (strict mode).
+    pub const STRICT: u32 = 1;
+    /// The rule-set generation. No program reads it yet (strict mode).
+    pub const RULES_EPOCH: u32 = 2;
+    pub const LEN: u32 = 8;
+}
+
+/// `AV_DROPS` indexes.
+pub mod av_drop_idx {
+    /// A `RawAvHit` the ring buffer had no room for.
+    pub const HIT: u32 = 0;
+    /// Reserved: userspace counts a failed `AV_DENY` insert itself.
+    pub const DENY_FULL: u32 = 1;
+    /// Reserved (strict mode's directory walk).
+    pub const WALK_TRUNCATED: u32 = 2;
+    pub const LEN: u32 = 8;
+}
+
+/// `RawAvHit.kind` values. Only `KNOWN_BAD_MMAP` is emitted so far.
+pub mod av_hit_kind {
+    pub const KNOWN_BAD_EXEC: u32 = 1;
+    pub const KNOWN_BAD_MMAP: u32 = 2;
+    pub const KNOWN_BAD_OPEN: u32 = 3;
+    pub const STRICT_EXEC: u32 = 4;
+    pub const STRICT_MMAP: u32 = 5;
+    /// A scan trigger, never an event.
+    pub const WRITE_OPEN: u32 = 6;
+
+    /// The `lineage.reason` of an `av_hit` event of kind `k`.
+    pub fn name(k: u32) -> Option<&'static str> {
+        Some(match k {
+            KNOWN_BAD_EXEC => "known_bad_exec",
+            KNOWN_BAD_MMAP => "known_bad_mmap",
+            KNOWN_BAD_OPEN => "known_bad_open",
+            STRICT_EXEC => "strict_exec",
+            STRICT_MMAP => "strict_mmap",
+            WRITE_OPEN => "write_open",
+            _ => return None,
+        })
+    }
+}
+
+/// An `av` program sends at most one `RawAvHit` per `AV_DENY` entry in
+/// this long; every access adds to the entry's `hits`.
+pub const AV_REPORT_INTERVAL_NS: u64 = 1_000_000_000;
+
+/// `AV_DENY` value: one file a scan matched. The entry applies only while
+/// the inode's change time and size are the ones scanned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct AvDenyEntry {
+    pub ctime_sec: u64,
+    pub size: u64,
+    /// `bpf_ktime_get_boot_ns` of the entry's last `RawAvHit`; kernel-owned.
+    pub last_report_ns: u64,
+    /// Nanoseconds of the change time, below 2^30.
+    pub ctime_nsec: u32,
+    /// Names the matched rule across restarts; 0 for an operator's entry.
+    pub rule_ref: u32,
+    pub flags: u32,
+    /// Accesses the entry matched; kernel-owned.
+    pub hits: u32,
+}
+
+/// One access to a file in `AV_DENY`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct RawAvHit {
+    pub hdr: EventHeader,
+    /// [`av_hit_kind`] value.
+    pub kind: u32,
+    /// As `RawPolicyMatch.effective`.
+    pub effective: u32,
+    pub object: InodeKey,
+    pub rule_ref: u32,
+    /// 1: `path` is absolute; 0: the dentry's name only.
+    pub path_full: u32,
+    pub path: [u8; 256],
+}
+
 // W5 (response).
 
 /// `SessionMark.mode`: the session is being killed. The response LSM
@@ -1272,6 +1371,8 @@ mod pod {
         UntaggedEntry,
         RawLaunchGuard,
         RawSelfProtection,
+        AvDenyEntry,
+        RawAvHit,
         DirClass,
         NameKey,
         LaunchCfg,

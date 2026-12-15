@@ -24,11 +24,11 @@ use trueroot_common::net::{
     NetCtl, RawDnsLearn, net_stat,
 };
 use trueroot_common::{
-    ArgKey, CatalogueEntry, DirClass, EventHeader, ExecScratch, FimWatch, FlagKey, GuardTest,
-    InodeKey, IsoAllowKey, IsolationState, LAUNCH_PARENTS_MAX, LAUNCH_UNITS_MAX, LaunchCfg,
-    NAMED_MAX, NameKey, OpenerKey, RuleSet, SelfId, SelfSeen, SelfSeenKey, SessionMark, SessionRef,
-    TaskLineage, UNTAGGED_OBJ_MAX, UnitKey, UntaggedEntry, WEB_UNITS_MAX, WebUnitKey, config_idx,
-    drop_idx, iso_stat,
+    ArgKey, AvDenyEntry, CatalogueEntry, DirClass, EventHeader, ExecScratch, FimWatch, FlagKey,
+    GuardTest, InodeKey, IsoAllowKey, IsolationState, LAUNCH_PARENTS_MAX, LAUNCH_UNITS_MAX,
+    LaunchCfg, NAMED_MAX, NameKey, OpenerKey, RuleSet, SelfId, SelfSeen, SelfSeenKey, SessionMark,
+    SessionRef, TaskLineage, UNTAGGED_OBJ_MAX, UnitKey, UntaggedEntry, WEB_UNITS_MAX, WebUnitKey,
+    av_config_idx, av_drop_idx, config_idx, drop_idx, iso_stat,
 };
 
 /// Lineage per task (BPF task storage). aya-ebpf 0.3 has no `TaskStorage`
@@ -251,6 +251,22 @@ pub static ISO_STATS: PerCpuArray<u64, { iso_stat::LEN as usize }> = PerCpuArray
 /// exist, so the sample is the first 64.
 #[btf_map]
 pub static ISO_SAMPLE: HashMap<IsoAllowKey, u64, 64> = HashMap::new();
+
+// W2 (antivirus).
+/// The files a scan found bad, with the change time and size it saw.
+/// Written by the daemon in enforce mode only; never LRU, so a full table
+/// is a failed insert the daemon counts.
+#[btf_map]
+pub static AV_DENY: HashMap<InodeKey, AvDenyEntry, 4096> = HashMap::new();
+
+/// Antivirus settings, indexed by `av_config_idx`. All 0 (audit) until the
+/// daemon writes them.
+#[btf_map]
+pub static AV_CONFIG: Array<u64, { av_config_idx::LEN as usize }> = Array::new();
+
+/// Per-CPU antivirus counters, indexed by `av_drop_idx`.
+#[btf_map]
+pub static AV_DROPS: PerCpuArray<u64, { av_drop_idx::LEN as usize }> = PerCpuArray::new();
 
 // W4 (network). Never LRU: a full map is a counted failed insert
 // (`NET_STATS`), not a silent eviction.

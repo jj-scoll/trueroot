@@ -607,6 +607,27 @@ const OPTIONAL_LSM: &[OptionalLsm] = &[
         "trueroot_kmr",
         &[]
     ),
+    // W2: the antivirus check of an executable file mapping. No twin: an
+    // fentry cannot refuse a mapping, and the scanner reports the file.
+    // Requires the cookie's offsets and the prototype the program reads.
+    OptionalLsm {
+        name: "av",
+        requires: &[
+            "OFF_INODE_CTIME_SEC",
+            "OFF_INODE_CTIME_NSEC",
+            "OFF_INODE_SIZE",
+            "ARG_MMAP_FILE_PROT",
+            "ARG_MMAP_FILE_RET",
+        ],
+        hooks: &[Hook {
+            name: "av_mmap_file",
+            program: "trueroot_avmmap",
+            attach: Attach::Lsm("mmap_file"),
+            test_reject: None,
+        }],
+        twins: &[],
+        twin_requires: &[],
+    },
     // Issue #86: the policy walk on the program an exec round runs (the
     // `exec_target` hook bit), with a twin like a W1 file hook. Named by
     // the hook bit: the guard already pins `bprm_check_security` and the
@@ -2535,6 +2556,59 @@ mod tests {
         assert!(out.failed.is_empty() && out.reasons.is_empty());
     }
 
+    /// W2 Task 18: the `av` group is the `mmap_file` program alone. It
+    /// loads only where the cookie's three offsets resolved and the hook's
+    /// prototype is the one the program reads, has no fentry twin (below
+    /// T2 nothing can refuse a mapping) and no reject stand-in.
+    #[test]
+    fn av_group_requires_its_offsets() {
+        let av = OPTIONAL_LSM
+            .iter()
+            .find(|g| g.name == "av")
+            .expect("an av group");
+        assert_eq!(
+            av.requires,
+            [
+                "OFF_INODE_CTIME_SEC",
+                "OFF_INODE_CTIME_NSEC",
+                "OFF_INODE_SIZE",
+                "ARG_MMAP_FILE_PROT",
+                "ARG_MMAP_FILE_RET",
+            ]
+        );
+        assert!(av.twins.is_empty() && av.twin_requires.is_empty());
+        let [hook] = av.hooks else {
+            panic!("one hook: {}", av.hooks.len());
+        };
+        assert_eq!(
+            (hook.name, hook.program, hook.test_reject),
+            ("av_mmap_file", "trueroot_avmmap", None)
+        );
+        assert_eq!(hook.name, crate::av::kernel::AV_MMAP_HOOK);
+        assert!(matches!(hook.attach, Attach::Lsm("mmap_file")));
+        // Any one of them unresolved: the program is never loaded, the
+        // tier stays T2 and the hook is listed with the reason.
+        for global in av.requires {
+            let global: &'static str = global;
+            let unresolved = [(global, format!("{global}: not in kernel BTF"))];
+            let (out, tried) = fake_lsm_at(Tier::T2, OPTIONAL_LSM, &unresolved, &[]);
+            assert!(!tried.contains(&"av_mmap_file"), "{global}");
+            assert_eq!(out.tier, Tier::T2);
+            assert!(out.failed.iter().any(|h| h == "av_mmap_file"), "{global}");
+            let reason = out
+                .hook_reasons
+                .iter()
+                .find(|(h, _)| h == "av_mmap_file")
+                .map(|(_, r)| r.clone())
+                .unwrap_or_default();
+            assert!(reason.contains(global), "{reason}");
+        }
+        // Below T2 it is not attempted and not a failure.
+        let (out, tried) = fake_lsm_at(Tier::T1, OPTIONAL_LSM, &[], &[]);
+        assert!(!tried.contains(&"av_mmap_file"));
+        assert!(!out.failed.iter().any(|h| h == "av_mmap_file"));
+    }
+
     /// What a group requires must be an optional offset or an LSM argument
     /// global: a typo would never be "unresolved", and a core one fails the
     /// load before any group. (The fixture `GROUPS` name globals no table
@@ -3025,9 +3099,13 @@ mod tests {
             assert!(symbols.contains(&v.at_1), "{} not in the object", v.at_1);
             assert!(v.at_1.len() <= 15, "{}", v.at_1);
         }
-        // And no row is resolved for nothing.
-        for (name, ..) in btf::LSM_ARGS {
-            assert!(covered.contains(name), "{name} picks no program");
+        // And no row is resolved for nothing: it picks a program, or it
+        // has one readable position and a group requires it (the group's
+        // program reads that position and loads on no other prototype).
+        for (name, _, _, readable) in btf::LSM_ARGS {
+            let gates =
+                readable.len() == 1 && OPTIONAL_LSM.iter().any(|g| g.requires.contains(name));
+            assert!(covered.contains(name) || gates, "{name} picks no program");
         }
     }
 
@@ -3095,8 +3173,9 @@ mod tests {
         // (group, hook name, kernel hook, program, requires): the hook name
         // is the link pin's, so the procfs open is named apart from the
         // policy's `file_open`.
+        // Then the `av` group (W2; `av_group_requires_its_offsets`).
         // Last, the `exec_target` group (issue #86).
-        assert_eq!(OPTIONAL_LSM.len(), want.len() + 1 + 12 + 1);
+        assert_eq!(OPTIONAL_LSM.len(), want.len() + 1 + 12 + 1 + 1);
         let xt = OPTIONAL_LSM.last().unwrap();
         assert_eq!(
             (xt.name, xt.requires, xt.twin_requires),
