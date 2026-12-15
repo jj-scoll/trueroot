@@ -134,6 +134,7 @@ fn status_structs_are_destructured_exhaustively() {
         net: _,
         response: _,
         canary: _,
+        cross_hook: _,
     } = Status::default();
     let ResponseStatus {
         enabled: _,
