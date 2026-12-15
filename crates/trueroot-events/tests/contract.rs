@@ -750,6 +750,29 @@ fn policy_match_hook_and_directory_are_additive() {
     assert_eq!(back, e);
 }
 
+/// `plan` replay: `lineage.opener` is additive. The golden, which predates
+/// it, is still written byte for byte; an event that sets it writes the key
+/// as two strings and reads back.
+#[test]
+fn policy_match_opener_is_additive() {
+    let golden = include_str!("golden/policy_match.json");
+    let old: Event = serde_json::from_str(golden).unwrap();
+    assert_eq!(old.lineage.as_ref().unwrap().opener, None);
+    assert_eq!(pretty(&old), golden);
+    assert!(!golden.contains("\"opener\""));
+
+    let mut e = policy_event();
+    e.lineage.as_mut().unwrap().opener = Some(trueroot_events::Opener {
+        device: "259".into(),
+        inode: "18446744073709551615".into(),
+    });
+    let v = serde_json::to_value(&e).unwrap();
+    assert_eq!(v["lineage"]["opener"]["device"], "259");
+    assert_eq!(v["lineage"]["opener"]["inode"], "18446744073709551615");
+    let back: Event = serde_json::from_value(v).unwrap();
+    assert_eq!(back, e);
+}
+
 /// W1: the three coverage blocks are additive in the same way.
 #[test]
 fn coverage_w1_blocks_are_additive() {
