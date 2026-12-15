@@ -221,10 +221,18 @@ impl<'a> Replay<'a> {
         }
         // The inode is not one the candidate keys (the file was replaced,
         // or did not exist when the candidate was compiled): by path.
-        if let Some(id) = self.obj_by_path.get(&r.path).and_then(|k| self.obj_class.get(k)) {
+        if let Some(id) = self
+            .obj_by_path
+            .get(&r.path)
+            .and_then(|k| self.obj_class.get(k))
+        {
             return member(*id);
         }
-        let dir = |path: &str| self.dir_by_path.get(path).and_then(|k| self.dir_class.get(k));
+        let dir = |path: &str| {
+            self.dir_by_path
+                .get(path)
+                .and_then(|k| self.dir_class.get(k))
+        };
         if !open && let Some(d) = dir(&r.path) {
             return Ok(Some(d.class_id));
         }
@@ -339,7 +347,7 @@ impl<'a> Replay<'a> {
         }
         let today = today(&r.executable)
             .into_iter()
-            .map(|k| eval(k))
+            .map(eval)
             .find(|o| *o != assumed);
         Decided {
             outcome: assumed,
@@ -560,7 +568,7 @@ impl Tally {
         }
         let mut rules: Vec<RuleReport> = rules.into_values().collect();
         for r in &mut rules {
-            r.groups.sort_by(|a, b| b.count.cmp(&a.count));
+            r.groups.sort_by_key(|g| std::cmp::Reverse(g.count));
         }
         Replayed {
             records: self.records,
@@ -655,7 +663,10 @@ impl Evidence {
             && self.userspace_lost == 0
             && self.store_degraded_reports == 0
             && self.below_t2_reports == 0
-            && self.classes.iter().all(|c| c.guarded_reports == self.reports)
+            && self
+                .classes
+                .iter()
+                .all(|c| c.guarded_reports == self.reports)
     }
 }
 
@@ -897,16 +908,7 @@ action = "deny"
     #[test]
     fn each_decision_of_the_evaluator_has_its_outcome() {
         let c = compiled();
-        let with = |tags: Vec<Tag>| {
-            decide(
-                &c,
-                &Recorded {
-                    tags,
-                    ..rec()
-                },
-            )
-            .outcome
-        };
+        let with = |tags: Vec<Tag>| decide(&c, &Recorded { tags, ..rec() }).outcome;
         assert_eq!(
             with(vec![Tag::Agent]),
             Outcome::WouldDeny {
@@ -1073,7 +1075,10 @@ action = "deny"
                 ..rec()
             },
         );
-        assert_eq!((d.outcome, d.opener), (Outcome::NoMatch, OpenerBasis::Recorded));
+        assert_eq!(
+            (d.outcome, d.opener),
+            (Outcome::NoMatch, OpenerBasis::Recorded)
+        );
     }
 
     #[test]
@@ -1198,7 +1203,13 @@ action = "deny"
     #[test]
     fn from_event_reads_every_input_and_names_what_it_skips() {
         let at = Timestamp::now();
-        let e = event(at, "/usr/bin/cat", "/home/u/.ssh/id_ed25519", ID, vec![Tag::Agent]);
+        let e = event(
+            at,
+            "/usr/bin/cat",
+            "/home/u/.ssh/id_ed25519",
+            ID,
+            vec![Tag::Agent],
+        );
         let r = Recorded::from_event(&e).unwrap();
         assert_eq!(
             r,
@@ -1259,7 +1270,13 @@ action = "deny"
         );
         t.add(
             &mut replay,
-            &event(at(55), "/usr/bin/cat", "/opt/elsewhere", key(996), vec![Tag::Agent]),
+            &event(
+                at(55),
+                "/usr/bin/cat",
+                "/opt/elsewhere",
+                key(996),
+                vec![Tag::Agent],
+            ),
             &none,
         );
         let mut own = event(at(56), "/usr/bin/cat", key_path, ID, vec![Tag::Agent]);
@@ -1321,7 +1338,10 @@ action = "deny"
         assert_eq!(r.opener_assumed, 1);
         let g = &r.rules[1].groups[0];
         assert!(g.opener_assumed);
-        assert_eq!(g.if_opener_is_todays_executable.as_deref(), Some("no match"));
+        assert_eq!(
+            g.if_opener_is_todays_executable.as_deref(),
+            Some("no match")
+        );
     }
 
     fn point(at: Timestamp, guarded: &[&str], kernel_lost: u64) -> CoveragePoint {

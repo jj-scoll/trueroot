@@ -30,6 +30,15 @@ Exit codes:
   70  other error (corrupt store)
   77  permission denied: the store is root-only, run with sudo";
 
+const PLAN_EXIT: &str = "\
+Exit codes:
+  0   replayed; the record covers the whole window for every rule
+  1   replayed, but the evidence is incomplete (the output says where)
+  2   the candidate policy is invalid, or --since is not a duration
+  4   no data: the store does not exist
+  70  other error (corrupt store)
+  77  permission denied: the store is root-only, run with sudo";
+
 #[derive(Parser)]
 #[command(name = "trueroot", version, about = "Lineage-aware Linux desktop EDR")]
 struct Cli {
@@ -116,6 +125,22 @@ enum Cmd {
     Explain {
         /// The event id (UUID v7), as in the ECS log's `event.id`.
         event_id: String,
+        #[arg(long, default_value = config::DEFAULT_PATH)]
+        config: PathBuf,
+    },
+    /// Replay recorded policy matches against a policy and list what it
+    /// would have denied (needs root; reads only).
+    #[command(after_help = PLAN_EXIT)]
+    Plan {
+        /// How far back to replay: 90s, 15m, 4h or 7d.
+        #[arg(long, default_value = "7d")]
+        since: String,
+        /// The candidate policy, evaluated as written. Without it: the
+        /// policy in force, with every deny rule promoted to enforce.
+        #[arg(long)]
+        policy: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
         #[arg(long, default_value = config::DEFAULT_PATH)]
         config: PathBuf,
     },
@@ -630,6 +655,16 @@ fn main() -> ExitCode {
         }
         Cmd::Explain { event_id, config } => {
             return run_cli(&config, |c| cli::explain::run(c, &event_id));
+        }
+        Cmd::Plan {
+            since,
+            policy,
+            json,
+            config,
+        } => {
+            return run_cli(&config, |c| {
+                cli::plan::run(c, &since, policy.as_deref(), json)
+            });
         }
         // `check` needs no config; it is accepted for symmetry with `apply`.
         Cmd::Sigma {

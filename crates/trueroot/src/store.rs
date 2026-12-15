@@ -444,6 +444,8 @@ pub struct ScanStats {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DayScan {
     pub day: Date,
+    /// Size of the day file with its WAL.
+    pub bytes: u64,
     /// Rows handed to the callback.
     pub rows: u64,
     /// Why the file could not be read (in full).
@@ -608,14 +610,14 @@ impl StoreReader {
         kinds: &[&str],
         f: &mut dyn FnMut(&str),
     ) -> Result<ScanStats, ReadError> {
-        let mut days: Vec<Date> = list_days(&self.dir).into_iter().map(|(d, _)| d).collect();
+        let mut days = list_days(&self.dir);
         days.sort_unstable();
         let sql = format!(
             "SELECT json FROM events WHERE ts >= ?1 AND ts <= ?2 AND kind IN ({}) ORDER BY ts",
             vec!["?"; kinds.len()].join(", ")
         );
         let mut stats = ScanStats::default();
-        for day in days {
+        for (day, bytes) in days {
             let mut rows = 0;
             let read = self.reader(day).and_then(|conn| {
                 let Some(conn) = conn else { return Ok(()) };
@@ -640,7 +642,12 @@ impl StoreReader {
                 Err(e @ ReadError::PermissionDenied(_)) => return Err(e),
                 Err(e) => Some(e.to_string()),
             };
-            stats.days.push(DayScan { day, rows, error });
+            stats.days.push(DayScan {
+                day,
+                bytes,
+                rows,
+                error,
+            });
         }
         Ok(stats)
     }
