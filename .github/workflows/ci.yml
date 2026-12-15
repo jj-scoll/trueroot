@@ -84,13 +84,18 @@ jobs:
   # run in this event, from the same conditions those jobs use; each box runs
   # one single-use (JIT) runner whose label ends in a random nonce, then
   # powers itself off. A job runs on ubuntu-latest only when launch was
-  # skipped (changes failed, or another repository); a failed launch skips
-  # the jobs rather than leaving them queued for a box. The repository is
-  # private and the role's OIDC trust admits any ref of it. See
+  # skipped (changes failed, a PR from a fork, or another repository); a
+  # failed launch skips the jobs rather than leaving them queued for a box,
+  # and ci-ok then fails. A fork's PR gets no secrets or OIDC token, so its
+  # code never reaches these boxes: it is tested on GitHub's runners instead.
+  # The role's OIDC trust admits any ref of this repository. See
   # .github/aws-runner/.
   launch:
     needs: changes
-    if: github.repository == 'jj-scoll/trueroot'
+    if: >-
+      github.repository == 'jj-scoll/trueroot' &&
+      (github.event_name != 'pull_request' ||
+       github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -171,13 +176,15 @@ jobs:
       - name: clippy
         run: nix develop -c cargo clippy --workspace -- -D warnings
       - name: shellcheck
-        run: nix develop -c shellcheck deploy/dogfood/*.sh .github/aws-runner/*.sh
+        run: nix develop -c shellcheck deploy/dogfood/*.sh .github/aws-runner/*.sh .github/scripts/*.sh
       - name: dogfood post-boot check
         run: sh deploy/dogfood/test-postboot.sh
       - name: dogfood setup
         run: sh deploy/dogfood/test-setup.sh
       - name: runner launch retries a failed listing
         run: bash .github/aws-runner/test-launch.sh
+      - name: ci-ok gate verdicts
+        run: bash .github/scripts/test-ci-gate.sh
       - name: test
         run: nix develop -c cargo test --workspace
       - name: failure table
@@ -464,3 +471,22 @@ jobs:
           fi
           aws ec2 terminate-instances --instance-ids "${ids[@]}" \
             --query 'TerminatingInstances[].[InstanceId,CurrentState.Name]' --output text
+
+  # The one required check on main (ruleset protect-main). Requiring the jobs
+  # themselves passed a run whose launch failed, since GitHub counts a skipped
+  # required check as passing, and blocked docs-only PRs on a vm leg that
+  # never reports. always(), so a cancelled or failed run still gets a red
+  # verdict rather than none. .github/scripts/ci-gate.sh holds the rules.
+  ci-ok:
+    needs: [changes, launch, check, dist, build, nixos, vm]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          sparse-checkout: .github/scripts
+      - name: every job succeeded or was skipped as intended
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: bash .github/scripts/ci-gate.sh
