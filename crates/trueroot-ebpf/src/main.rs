@@ -119,8 +119,8 @@ mod programs {
         0
     }
 
-    /// [`trueroot_xok`] for `bprm_execve` with four parameters (before the
-    /// 6.8 cycle): the return value is slot 4.
+    /// [`trueroot_xok`] for `bprm_execve` with four parameters (older
+    /// kernels): the return value is slot 4.
     #[fexit(function = "bprm_execve")]
     pub fn trueroot_xok4(ctx: FExitContext) -> i32 {
         if ctx.arg::<i32>(4) == 0 {

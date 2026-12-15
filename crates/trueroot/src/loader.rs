@@ -992,9 +992,10 @@ fn attach_fim<L>(
 /// succeeded, on the first of these functions it can attach to. Each
 /// program reads the function's return value at a fixed context slot
 /// (`bpf_get_func_ret` needs 5.17), so it fits only a prototype with that
-/// many parameters: `bprm_execve` had four until the 6.8 cycle and has one
-/// since. `begin_new_exec` is the fallback; it also counts the rare exec
-/// whose binary loader fails after it.
+/// many parameters: `bprm_execve` has four on older kernels and one on
+/// newer ones, and the kernel's BTF says which. `begin_new_exec` is the
+/// fallback; it also counts the rare exec whose binary loader fails after
+/// it.
 const XOK: &[(Hook, usize)] = &[
     (
         Hook {
