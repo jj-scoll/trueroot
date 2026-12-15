@@ -43,6 +43,8 @@ mod offsets;
 #[cfg(target_arch = "bpf")]
 mod policy;
 #[cfg(target_arch = "bpf")]
+mod response;
+#[cfg(target_arch = "bpf")]
 mod selfprot;
 
 // On the host build the programs are cfg'd out; keep the pinned aya-ebpf
@@ -274,6 +276,16 @@ mod programs {
     pub fn trueroot_spfo(ctx: LsmContext) -> i32 {
         // SAFETY: argument 0 of file_open is the `struct file *`.
         unsafe { crate::selfprot::on_proc_file_open(ctx.arg(0)) }
+    }
+
+    /// `resp.task_alloc` group (W5 Task 10): the fork deny for a session
+    /// that is being killed or frozen. It reads no hook argument, so the
+    /// hook's prototype does not matter; the previous verdict is not read
+    /// (see `trueroot_bpf`).
+    #[lsm(hook = "task_alloc")]
+    pub fn trueroot_rfork(_ctx: LsmContext) -> i32 {
+        // SAFETY: this is an LSM program.
+        unsafe { crate::response::on_task_alloc() }
     }
 
     /// Loaded in place of `trueroot_fopen` only under the daemon's

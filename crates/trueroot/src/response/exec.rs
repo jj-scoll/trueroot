@@ -18,6 +18,7 @@ use super::sock::{Command, Handler, Peer, Request, refused_unread};
 use super::state::{ActionRecord, Actions};
 use super::target::{self, Refusal};
 use super::{Enumerator, Marks, MemberRec, Signaller, kill, lease, pidfd};
+use crate::loader::{RESP_BPRM, RESP_TASK_ALLOC};
 use crate::status::{LastAction, MarkStatus, ResponseStatus};
 use crate::task_storage::TaskStorageMap;
 
@@ -600,6 +601,19 @@ impl Handler for Executor {
     }
 }
 
+/// The fork closure the attached hooks give (W5 plan Decision 4).
+///
+/// The fork deny is what closes the member set; the exec deny adds to it
+/// and is nothing alone.
+pub fn closure_of(hooks_attached: &[String]) -> Closure {
+    let has = |hook: &str| hooks_attached.iter().any(|h| h == hook);
+    match (has(RESP_TASK_ALLOC), has(RESP_BPRM)) {
+        (true, true) => Closure::Full,
+        (true, false) => Closure::ForkOnly,
+        (false, _) => Closure::None,
+    }
+}
+
 fn closure_str(c: Closure) -> &'static str {
     match c {
         Closure::Full => "full",
@@ -906,6 +920,26 @@ mod tests {
         let got = r.x.handle(&req(Command::KillLineage, true), ROOT);
         assert_eq!(got.members, Some(100));
         assert_eq!(got.member_sample.len(), SAMPLE);
+    }
+
+    #[test]
+    fn closure_follows_the_attached_hooks() {
+        let hooks = |names: &[&str]| names.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
+        assert_eq!(closure_of(&hooks(&[])), Closure::None);
+        assert_eq!(
+            closure_of(&hooks(&["file_open", "bprm_check_security"])),
+            Closure::None
+        );
+        assert_eq!(
+            closure_of(&hooks(&["file_open", "resp_task_alloc"])),
+            Closure::ForkOnly
+        );
+        assert_eq!(
+            closure_of(&hooks(&["resp_bprm", "resp_task_alloc"])),
+            Closure::Full
+        );
+        // The exec deny alone closes nothing: members still fork.
+        assert_eq!(closure_of(&hooks(&["resp_bprm"])), Closure::None);
     }
 
     #[test]
