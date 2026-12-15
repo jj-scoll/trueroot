@@ -23,6 +23,8 @@ use trueroot_events::{
 use trueroot_events::{NetDrops, NetworkCoverage};
 // W5 (response).
 use trueroot_events::{IsolationCoverage, ResponseCoverage};
+// Item 8 E (hook-site integrity).
+use trueroot_events::IntegrityCoverage;
 
 use crate::clock::Clock;
 use crate::config::Config;
@@ -106,6 +108,9 @@ pub struct Snapshot {
     /// W5: gap A / gap B ([`response_gaps`]), appended to the permanent
     /// gaps.
     pub response_gaps: Vec<String>,
+    /// Item 8 E: the latest hook-site integrity run; `None` while it is
+    /// off and until the first run finishes.
+    pub integrity: Option<IntegrityCoverage>,
 }
 
 /// W5 gap A: no fork closure for kill-lineage and freeze.
@@ -213,6 +218,9 @@ struct Last {
     /// File integrity's state, lost changes and whether its baseline
     /// verifies: a change in any is reported at once.
     fim: Option<(String, u64, bool)>,
+    /// The hook-site integrity checks that are a `finding`: a change is
+    /// reported at once.
+    integrity_findings: Vec<String>,
 }
 
 /// Decides when a coverage event is due and what status it carries.
@@ -267,6 +275,16 @@ impl CoverageTracker {
             .fim
             .as_ref()
             .is_some_and(|f| fim_degraded(f, snapshot.fim_watch_overflow));
+        // Item 8 E: a check that becomes a finding, or stops being one,
+        // makes an event due. A finding alone does not degrade the status
+        // (a legitimate tracer makes one); the tamper it may carry does.
+        let integrity_findings: Vec<String> = snapshot
+            .integrity
+            .iter()
+            .flat_map(|i| &i.checks)
+            .filter(|c| c.state == "finding")
+            .map(|c| c.name.clone())
+            .collect();
         // W4: a network loss counter that rose, or a changed network state,
         // makes an event due. Neither degrades the status by itself.
         let net_due = {
@@ -325,7 +343,8 @@ impl CoverageTracker {
                     // A backlog that appears or drains; its size while
                     // non-zero waits for the interval.
                     || snapshot.scan_backlog.map(|n| n == 0) != l.scan_backlog.map(|n| n == 0)
-                    || fim != l.fim;
+                    || fim != l.fim
+                    || integrity_findings != l.integrity_findings;
                 let elapsed = now.duration_since(l.at);
                 // A wall clock stepped backwards must not silence the report.
                 let periodic = elapsed.is_negative() || elapsed >= self.interval_signed();
@@ -388,6 +407,7 @@ impl CoverageTracker {
             scanner_state: snapshot.scanner_state,
             scanner_degraded: snapshot.scanner_degraded,
             fim,
+            integrity_findings,
         });
         Some(Event::coverage(
             now,
@@ -418,7 +438,7 @@ impl CoverageTracker {
                 fim: snapshot.fim,
                 network: snapshot.network,
                 response: snapshot.response,
-                integrity: None,
+                integrity: snapshot.integrity,
             },
         ))
     }
@@ -784,6 +804,7 @@ pub fn snapshot_from_status(
                 &status.response.freeze,
             )
         },
+        integrity: status.integrity.clone(),
     }
 }
 
@@ -816,12 +837,14 @@ fn response_coverage(status: &Status) -> Option<ResponseCoverage> {
 /// collision on a class with a deny rule (spec open item 11), then
 /// [`Tamper::RingGap`] when `drops.seq_gap` rose on this tick (EDR item 4),
 /// then [`Tamper::CanaryMissing`] while the canary's last verdict is a miss
-/// (item 8 D).
+/// (item 8 D), then what the latest hook-site integrity run found
+/// (`integrity`, item 8 E), each kind once.
 pub fn tamper_of(
     mut links: Vec<Tamper>,
     policy: &PolicyStatus,
     ring_gap: bool,
     canary_missing: bool,
+    integrity: &[Tamper],
 ) -> Vec<Tamper> {
     if policy.collision && !links.contains(&Tamper::ObjectInTwoClasses) {
         links.push(Tamper::ObjectInTwoClasses);
@@ -831,6 +854,11 @@ pub fn tamper_of(
     }
     if canary_missing {
         links.push(Tamper::CanaryMissing);
+    }
+    for t in integrity {
+        if !links.contains(t) {
+            links.push(*t);
+        }
     }
     links
 }
