@@ -115,6 +115,7 @@ pub const CLAIMS: &[(&str, &[&str])] = &[
         "response",
         &[
             "crates/trueroot-vmtest/src/scenarios/response.rs",
+            "crates/trueroot-vmtest/src/bomb.rs",
             "crates/trueroot/src/cli/response.rs",
         ],
     ),
