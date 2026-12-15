@@ -14,9 +14,10 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail, ensure};
 use trueroot_events::{Closure, Event, Mode, Outcome, Phase, Response};
 
-use super::Scenario;
+use super::coverage::{coverage, is_coverage};
 use super::lineage::{AGENT, CATALOGUE, command, install_fixtures};
 use super::loader::{READY, fresh, start_ready};
+use super::{Scenario, T2_LEGS};
 use crate::ctx::{Ctx, DaemonGuard, TRUEROOT_BIN};
 
 pub const SCENARIOS: &[Scenario] = &[
@@ -46,12 +47,33 @@ pub const SCENARIOS: &[Scenario] = &[
         "kill_lineage_spares_other_session",
         kill_lineage_spares_other_session,
     ),
+    t2(
+        "kill_lineage_fork_bomb_no_survivors",
+        kill_lineage_fork_bomb_no_survivors,
+    ),
+    t2("kill_lineage_clone_kinds", kill_lineage_clone_kinds),
+    t2(
+        "response_hooks_rejected_degrade",
+        response_hooks_rejected_degrade,
+    ),
+    t2(
+        "response_idle_fork_cost_reported",
+        response_idle_fork_cost_reported,
+    ),
 ];
 
 const fn s(name: &'static str, run: fn(&Ctx) -> Result<()>) -> Scenario {
     Scenario {
         name,
         distros: &[],
+        run,
+    }
+}
+
+const fn t2(name: &'static str, run: fn(&Ctx) -> Result<()>) -> Scenario {
+    Scenario {
+        name,
+        distros: T2_LEGS,
         run,
     }
 }
@@ -799,5 +821,295 @@ fn spares_other_session(ctx: &Ctx, sig: &str, sig_files: &dyn Fn() -> Vec<String
     ensure!(files.is_empty(), "session 2 caught signals: {files:?}");
     let _ = a2.kill();
     let _ = a2.wait();
+    Ok(())
+}
+
+/// The fork deny's link pin and its name in `hooks_attached`.
+const FORK_HOOK: &str = "resp_task_alloc";
+
+/// Live processes whose arguments are exactly `<argv0> helper <args>`.
+fn helpers(args: &[&str]) -> Vec<u32> {
+    let mut out = Vec::new();
+    for e in fs::read_dir("/proc").into_iter().flatten().flatten() {
+        let Some(pid) = e.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        let cmd = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+        let mut argv = cmd.strip_suffix(b"\0").unwrap_or(&cmd).split(|b| *b == 0);
+        let _argv0 = argv.next();
+        if argv.next() == Some(b"helper".as_slice())
+            && argv.eq(args.iter().map(|a| a.as_bytes()))
+            && alive(pid)
+        {
+            out.push(pid);
+        }
+    }
+    out
+}
+
+/// A tagged session whose root execs `trueroot-vmtest helper <args>` in a
+/// transient scope with `TasksMax=2000`, so the VM survives a session the
+/// kill does not end. Returns the root and the scope's cgroup directory.
+/// The session is named to `kill-lineage` by the root's pid, not looked up
+/// in the event log, which these sessions fill.
+fn bomb_session(args: &[&str]) -> Result<(Child, String)> {
+    let script = format!(
+        "exec systemd-run --scope --quiet -p TasksMax=2000 trueroot-vmtest helper {}",
+        args.join(" ")
+    );
+    let child = command(&[AGENT, "-c", &script])
+        .spawn()
+        .context("spawning lt-agent")?;
+    let pid = child.id();
+    wait_for("the helper running", || helpers(args).contains(&pid))
+        .with_context(|| session_ps(pid))?;
+    let cg = fs::read_to_string(format!("/proc/{pid}/cgroup"))
+        .unwrap_or_default()
+        .lines()
+        .find_map(|l| l.strip_prefix("0::").map(|p| format!("/sys/fs/cgroup{p}")))
+        .context("no cgroup v2 line for the helper")?;
+    ensure!(cg.ends_with(".scope"), "the helper is in {cg}, not a scope");
+    Ok((child, cg))
+}
+
+/// Ends whatever is left in the scope `cg` and reaps `root`.
+fn end_bomb(mut root: Child, cg: &str, args: &[&str]) {
+    let _ = fs::write(format!("{cg}/cgroup.kill"), "1");
+    for _ in 0..50 {
+        if helpers(args).is_empty() {
+            break;
+        }
+        let _ = command(&[
+            "pkill",
+            "-KILL",
+            "-f",
+            &format!("helper {}", args.join(" ")),
+        ])
+        .status();
+        sleep(Duration::from_millis(100));
+    }
+    let _ = root.kill();
+    let _ = root.wait();
+}
+
+/// One kill of a session running `helper <args>`: the reply, the wall time
+/// of the command, and the members alive in `/proc` when it returned.
+fn kill_bomb(ctx: &Ctx, args: &[&str]) -> Result<(Response, Duration, Vec<u32>)> {
+    let (root, cg) = bomb_session(args)?;
+    sleep(Duration::from_millis(300));
+    let before = helpers(args).len();
+    let pid = root.id().to_string();
+    let start = Instant::now();
+    let out = ctx.trueroot_cli(&["kill-lineage", "--pid", pid.as_str(), "--json"]);
+    let wall = start.elapsed();
+    let live = helpers(args);
+    end_bomb(root, cg.as_str(), args);
+    ensure!(
+        out.status.code() == Some(0),
+        "{before} members before; kill-lineage: {}",
+        show_out(&out)
+    );
+    let r: Response = serde_json::from_slice(&out.stdout)
+        .with_context(|| format!("parsing the reply: {}", show_out(&out)))?;
+    println!(
+        "{args:?}: {before} members, {wall:?}, outcome {:?}, closure {:?}, killed {:?}, counters {:?}",
+        r.outcome, r.closure, r.killed, r.counters
+    );
+    Ok((r, wall, live))
+}
+
+/// K-RESP-1: a fork bomb in a tagged session is dead, with no survivor in
+/// `/proc`, within 2 s of `kill-lineage`, 100 times out of 100, and the
+/// fork deny counted at least one denied fork each time.
+fn kill_lineage_fork_bomb_no_survivors(ctx: &Ctx) -> Result<()> {
+    const RUNS: usize = 100;
+    const ARGS: &[&str] = &["fork-bomb"];
+    let d = begin(ctx, ENABLED)?;
+    let result = (|| {
+        let mut slowest = (Duration::ZERO, 0);
+        for run in 1..=RUNS {
+            let (r, wall, live) = kill_bomb(ctx, ARGS).with_context(|| format!("run {run}"))?;
+            ensure!(
+                matches!(r.closure, Some(Closure::ForkOnly | Closure::Full)),
+                "run {run}: closure {:?}, expected fork_only or full",
+                r.closure
+            );
+            ensure!(
+                r.outcome == Some(Outcome::Complete),
+                "run {run}: outcome {:?}",
+                r.outcome
+            );
+            ensure!(live.is_empty(), "run {run}: alive afterwards: {live:?}");
+            ensure!(
+                wall <= Duration::from_secs(2),
+                "run {run}: the kill took {wall:?}"
+            );
+            let denied = r.counters.as_ref().map_or(0, |c| c.denied_forks);
+            ensure!(denied > 0, "run {run}: denied_forks is {denied}");
+            if wall > slowest.0 {
+                slowest = (wall, run);
+            }
+        }
+        println!("slowest run: {} at {:?}", slowest.1, slowest.0);
+        wait_no_marks(ctx)
+    })();
+    let r = end(d);
+    result.and(r)
+}
+
+/// G-4: `vfork` (as `posix_spawn` makes it), `clone3` and thread creation
+/// all go through the fork deny. Per kind, 20 kills: each is complete with
+/// no member left in `/proc`, and at least one counts a deny.
+fn kill_lineage_clone_kinds(ctx: &Ctx) -> Result<()> {
+    const RUNS: usize = 20;
+    let d = begin(ctx, ENABLED)?;
+    let result = (|| {
+        for kind in ["vfork", "clone3", "thread"] {
+            let args = ["clone-loop", kind];
+            let mut counted = 0;
+            for run in 1..=RUNS {
+                let (r, _, live) =
+                    kill_bomb(ctx, &args).with_context(|| format!("{kind} run {run}"))?;
+                ensure!(
+                    r.outcome == Some(Outcome::Complete),
+                    "{kind} run {run}: outcome {:?}",
+                    r.outcome
+                );
+                ensure!(
+                    live.is_empty(),
+                    "{kind} run {run}: alive afterwards: {live:?}"
+                );
+                if r.counters
+                    .as_ref()
+                    .is_some_and(|c| c.denied_forks + c.self_kills > 0)
+                {
+                    counted += 1;
+                }
+            }
+            println!("{kind}: a deny was counted in {counted} of {RUNS} runs");
+            ensure!(counted > 0, "{kind}: no run counted a deny");
+        }
+        wait_no_marks(ctx)
+    })();
+    let r = end(d);
+    result.and(r)
+}
+
+/// The fork deny rejected by the verifier: the tier stays T2, the hook is
+/// in `hooks_failed`, `response.closure` reads `none`, coverage is degraded
+/// and names the missing closure, and a kill still ends the session (by
+/// stop-the-world) and says `closure: none`.
+fn response_hooks_rejected_degrade(ctx: &Ctx) -> Result<()> {
+    fresh()?;
+    install_fixtures()?;
+    ctx.install_test_catalogue(CATALOGUE);
+    let (d, status) = start_ready(ctx, ENABLED, &["--test-reject-program", FORK_HOOK])?;
+    let result = (|| {
+        ensure!(status["tier"] == "T2", "tier {} (want T2)", status["tier"]);
+        ensure!(
+            status["hooks_failed"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|h| h == FORK_HOOK)),
+            "hooks_failed {}",
+            status["hooks_failed"]
+        );
+        wait_for("status response.closure none", || {
+            ctx.status_json()
+                .is_ok_and(|st| st["response"]["closure"] == "none")
+        })
+        .with_context(|| {
+            format!(
+                "response {:?}",
+                ctx.status_json().map(|s| s["response"].clone())
+            )
+        })?;
+        let gap = trueroot::coverage::RESPONSE_GAP_NO_CLOSURE;
+        let e = ctx
+            .wait_event(
+                |e| {
+                    is_coverage(e)
+                        && coverage(e).is_some_and(|c| {
+                            c.hooks_failed.iter().any(|h| h.hook == FORK_HOOK)
+                                && c.permanent_gaps.iter().any(|g| g == gap)
+                        })
+                },
+                READY,
+            )
+            .with_context(|| format!("no coverage event with {FORK_HOOK} failed and {gap:?}"))?;
+        let c = coverage(&e).context("coverage event without coverage")?;
+        println!("coverage: tier {} status {}", c.tier, c.status.as_str());
+        ensure!(c.tier == "T2", "coverage tier {} (want T2)", c.tier);
+        ensure!(
+            c.status.as_str() == "degraded",
+            "coverage status {} (want degraded)",
+            c.status.as_str()
+        );
+        let before = sleepers();
+        let (mut agent, session) =
+            tagged_session(ctx, &format!("{SLEEP} & {SLEEP} & exec {SLEEP}"))?;
+        let new = || -> Vec<u32> {
+            sleepers()
+                .into_iter()
+                .filter(|p| !before.contains(p))
+                .collect()
+        };
+        explained(wait_for("three sleepers", || new().len() == 3), &before)?;
+        let r = kill_json(ctx, &session)?;
+        ensure!(r.closure == Some(Closure::None), "closure {:?}", r.closure);
+        ensure!(
+            r.outcome == Some(Outcome::Complete),
+            "outcome {:?}",
+            r.outcome
+        );
+        wait_for("the three gone", || new().is_empty())?;
+        let _ = agent.wait();
+        wait_no_marks(ctx)
+    })();
+    let r = end(d);
+    result.and(r)
+}
+
+/// The median cost of `fork` + `wait` of a child that exits at once, in
+/// nanoseconds, over `n` rounds.
+fn fork_median_ns(n: usize) -> Result<u128> {
+    let mut ns = Vec::with_capacity(n);
+    for _ in 0..n {
+        let start = Instant::now();
+        // SAFETY: the child calls only `_exit`.
+        let pid = unsafe { libc::fork() };
+        ensure!(pid >= 0, "fork: {}", std::io::Error::last_os_error());
+        if pid == 0 {
+            // SAFETY: async-signal-safe, and it does not return.
+            unsafe { libc::_exit(0) };
+        }
+        // SAFETY: plain wait for the child just made.
+        unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
+        ns.push(start.elapsed().as_nanos());
+    }
+    ns.sort_unstable();
+    Ok(ns[n / 2])
+}
+
+/// Prints the median `fork` + `wait` with no daemon, with the daemon and
+/// the fork deny rejected, and with the fork deny attached and no action
+/// in progress. Asserts nothing about the numbers.
+fn response_idle_fork_cost_reported(ctx: &Ctx) -> Result<()> {
+    const N: usize = 20_000;
+    fresh()?;
+    println!("no daemon: median {} ns", fork_median_ns(N)?);
+    let (d, _) = start_ready(ctx, ENABLED, &["--test-reject-program", FORK_HOOK])?;
+    let rejected = fork_median_ns(N);
+    drop(d);
+    fresh()?;
+    println!("daemon, {FORK_HOOK} rejected: median {} ns", rejected?);
+    let (d, status) = start_ready(ctx, ENABLED, &[])?;
+    let attached = fork_median_ns(N);
+    println!("hooks_attached: {}", status["hooks_attached"]);
+    drop(d);
+    fresh()?;
+    println!(
+        "daemon, {FORK_HOOK} attached, idle: median {} ns",
+        attached?
+    );
     Ok(())
 }
