@@ -1,0 +1,15 @@
+[package]
+name = "w5spike-ebpf"
+description = "W5 spike eBPF programs (throwaway)"
+version.workspace = true
+edition.workspace = true
+license = "MIT OR GPL-2.0-only"
+publish.workspace = true
+
+[dependencies]
+aya-ebpf = "0.3"
+trueroot-common = { path = "../../../crates/trueroot-common" }
+
+[[bin]]
+name = "w5spike"
+path = "src/main.rs"

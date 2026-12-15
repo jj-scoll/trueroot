@@ -1,0 +1,8 @@
+# Fail-open: a dead daemon leaves its BPF links pinned; this unpins them once
+# the daemon is dead and its heartbeat stale. Run by trueroot-watchdog.timer.
+[Unit]
+Description=trueroot watchdog: unpin links if the daemon is dead and its heartbeat stale
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/trueroot watchdog --once

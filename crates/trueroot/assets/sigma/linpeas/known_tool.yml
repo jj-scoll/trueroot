@@ -1,0 +1,33 @@
+title: known Linux enumeration tool
+id: trueroot.recon.known_tool
+status: experimental
+description: >
+  A known enumeration tool by name, in the executable path or on the command
+  line (a script run as `bash ./linpeas.sh` has Image bash). `lse.sh` and
+  `les.sh` are substrings, so `false.sh` or `files.sh` match too.
+author: trueroot
+license: MIT
+logsource:
+  category: process_creation
+  product: linux
+detection:
+  sel_image:
+    Image|contains:
+      - linpeas
+      - pspy
+      - LinEnum
+      - lse.sh
+      - linux-exploit-suggester
+      - les.sh
+      - deepce
+  sel_cmd:
+    CommandLine|contains:
+      - linpeas
+      - pspy
+      - LinEnum
+      - lse.sh
+      - linux-exploit-suggester
+      - les.sh
+      - deepce
+  condition: 1 of sel_*
+level: high

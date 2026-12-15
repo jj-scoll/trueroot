@@ -1,0 +1,144 @@
+Package                 Arch   Version              Repository      Size
+Installing:
+ git                    x86_64 0:2.56.1-1.fc45      updates     57.7 KiB
+Installing dependencies:
+ git-core               x86_64 0:2.56.1-1.fc45      updates     27.7 MiB
+ git-core-doc           noarch 0:2.56.1-1.fc45      updates     19.1 MiB
+ perl-AutoLoader        noarch 0:5.74-527.fc45      fedora      20.6 KiB
+ perl-B                 x86_64 0:1.92-527.fc45      fedora     513.5 KiB
+ perl-Carp              noarch 0:1.54-527.fc45      fedora      46.6 KiB
+ perl-Class-Struct      noarch 0:0.68-527.fc45      fedora      25.4 KiB
+ perl-Data-Dumper       x86_64 0:2.192-528.fc45     fedora     115.5 KiB
+ perl-Digest            noarch 0:1.20-527.fc45      fedora      35.2 KiB
+ perl-Digest-MD5        x86_64 0:2.59-527.fc45      fedora      59.5 KiB
+ perl-DynaLoader        x86_64 0:1.57-527.fc45      fedora      32.1 KiB
+ perl-Encode            x86_64 4:3.24-527.fc45      fedora       4.7 MiB
+ perl-Errno             x86_64 0:1.39-527.fc45      fedora       8.4 KiB
+ perl-Error             noarch 1:0.17030-4.fc45     fedora      76.8 KiB
+ perl-Exporter          noarch 0:5.79-527.fc45      fedora      54.2 KiB
+ perl-Fcntl             x86_64 0:1.20-527.fc45      fedora      44.7 KiB
+ perl-File-Basename     noarch 0:2.86-527.fc45      fedora      14.0 KiB
+ perl-File-Path         noarch 0:2.18-527.fc45      fedora      63.4 KiB
+ perl-File-Temp         noarch 1:0.231.200-527.fc45 fedora     163.7 KiB
+ perl-File-stat         noarch 0:1.15-527.fc45      fedora      13.7 KiB
+ perl-FileHandle        noarch 0:2.05-527.fc45      fedora       9.4 KiB
+ perl-Getopt-Long       noarch 1:2.58-527.fc45      fedora     144.5 KiB
+ perl-Getopt-Std        noarch 0:1.15-527.fc45      fedora      12.5 KiB
+ perl-Git               noarch 0:2.56.1-1.fc45      updates     64.4 KiB
+ perl-HTTP-Tiny         noarch 0:0.096-528.fc45     fedora     162.4 KiB
+ perl-IO                x86_64 0:1.56-527.fc45      fedora     147.3 KiB
+ perl-IO-Socket-IP      noarch 0:0.44-527.fc45      fedora     100.5 KiB
+ perl-IO-Socket-SSL     noarch 0:2.099-2.fc45       fedora     726.9 KiB
+ perl-IPC-Open3         noarch 0:1.24-527.fc45      fedora      27.7 KiB
+ perl-MIME-Base32       noarch 0:1.303-26.fc45      fedora      30.7 KiB
+ perl-MIME-Base64       x86_64 0:3.16-527.fc45      fedora      41.9 KiB
+ perl-Net-SSLeay        x86_64 0:1.96-5.fc45        fedora       1.3 MiB
+ perl-POSIX             x86_64 0:2.26-527.fc45      fedora     229.3 KiB
+ perl-PathTools         x86_64 0:3.95-527.fc45      fedora     180.0 KiB
+ perl-Pod-Escapes       noarch 1:1.07-527.fc45      fedora      24.9 KiB
+ perl-Pod-Perldoc       noarch 0:3.28.01-527.fc45   fedora     163.8 KiB
+ perl-Pod-Simple        noarch 1:3.48-527.fc45      fedora     565.2 KiB
+ perl-Pod-Usage         noarch 4:2.05-527.fc45      fedora      86.3 KiB
+ perl-Scalar-List-Utils x86_64 5:1.70-527.fc45      fedora     144.8 KiB
+ perl-SelectSaver       noarch 0:1.03-527.fc45      fedora       2.1 KiB
+ perl-Socket            x86_64 4:2.043-1.fc45       fedora     121.7 KiB
+ perl-Storable          x86_64 1:3.41-527.fc45      fedora     234.9 KiB
+ perl-Symbol            noarch 0:1.09-527.fc45      fedora       6.8 KiB
+ perl-Term-ANSIColor    noarch 0:5.01-527.fc45      fedora      97.5 KiB
+ perl-Term-Cap          noarch 0:1.18-527.fc45      fedora      29.3 KiB
+ perl-TermReadKey       x86_64 0:2.38-29.fc45       fedora      63.8 KiB
+ perl-Text-ParseWords   noarch 0:3.31-527.fc45      fedora      13.6 KiB
+ perl-Text-Tabs+Wrap    noarch 0:2024.001-527.fc45  fedora      22.6 KiB
+ perl-Time-HiRes        x86_64 4:1.9780-527.fc45    fedora     115.6 KiB
+ perl-Time-Local        noarch 2:1.350-527.fc45     fedora      69.0 KiB
+ perl-URI               noarch 0:5.40-1.fc45        updates    278.2 KiB
+ perl-Unicode-Normalize x86_64 0:1.32-527.fc45      fedora     486.1 KiB
+ perl-base              noarch 0:2.27-527.fc45      fedora      12.6 KiB
+ perl-constant          noarch 0:1.33-528.fc45      fedora      26.3 KiB
+ perl-if                noarch 0:0.61.000-527.fc45  fedora       5.8 KiB
+ perl-interpreter       x86_64 4:5.44.0-527.fc45    fedora     119.8 KiB
+ perl-lib               x86_64 0:0.65-527.fc45      fedora       8.5 KiB
+ perl-libnet            noarch 0:3.17-1.fc45        updates    292.8 KiB
+ perl-libs              x86_64 4:5.44.0-527.fc45    fedora      12.0 MiB
+ perl-locale            noarch 0:1.13-527.fc45      fedora       6.1 KiB
+ perl-mro               x86_64 0:1.30-527.fc45      fedora      41.4 KiB
+ perl-overload          noarch 0:1.40-527.fc45      fedora      71.6 KiB
+ perl-overloading       noarch 0:0.03-527.fc45      fedora       4.8 KiB
+ perl-parent            noarch 1:0.244-527.fc45     fedora      10.3 KiB
+ perl-podlators         noarch 1:6.1.1-1.fc45       fedora     327.2 KiB
+ perl-vars              noarch 0:1.05-527.fc45      fedora       3.9 KiB
+Installing weak dependencies:
+ perl-NDBM_File         x86_64 0:1.18-527.fc45      fedora      28.3 KiB
+
+Transaction Summary:
+ Installing:        67 packages
+
+[ 1/69] Verify package files            100% |   1.4 KiB/s |  67.0   B |  00m00s
+[ 2/69] Prepare transaction             100% |   1.4 KiB/s |  67.0   B |  00m00s
+[ 3/69] Installing perl-Digest-0:1.20-5 100% |   1.3 MiB/s |  37.0 KiB |  00m00s
+[ 4/69] Installing perl-Digest-MD5-0:2. 100% |   5.0 MiB/s |  61.4 KiB |  00m00s
+[ 5/69] Installing perl-FileHandle-0:2. 100% |   1.4 MiB/s |   9.8 KiB |  00m00s
+[ 6/69] Installing perl-B-0:1.92-527.fc 100% |  25.2 MiB/s | 516.9 KiB |  00m00s
+[ 7/69] Installing perl-libnet-0:3.17-1 100% |  13.2 MiB/s | 298.2 KiB |  00m00s
+[ 8/69] Installing perl-Data-Dumper-0:2 100% |   5.5 MiB/s | 117.4 KiB |  00m00s
+[ 9/69] Installing perl-Unicode-Normali 100% |  14.0 MiB/s | 488.4 KiB |  00m00s
+[10/69] Installing perl-MIME-Base32-0:1 100% |   1.8 MiB/s |  32.2 KiB |  00m00s
+[11/69] Installing perl-URI-0:5.40-1.fc 100% |   7.7 MiB/s | 292.0 KiB |  00m00s
+[12/69] Installing perl-AutoLoader-0:5. 100% |   1.9 MiB/s |  21.0 KiB |  00m00s
+[13/69] Installing perl-IO-Socket-IP-0: 100% |   3.8 MiB/s | 102.3 KiB |  00m00s
+[14/69] Installing perl-IO-Socket-SSL-0 100% |  47.6 MiB/s | 731.0 KiB |  00m00s
+[15/69] Installing perl-Net-SSLeay-0:1. 100% |   7.6 MiB/s |   1.4 MiB |  00m00s
+[16/69] Installing perl-if-0:0.61.000-5 100% |  19.2 KiB/s |   6.2 KiB |  00m00s
+[17/69] Installing perl-Text-Tabs+Wrap- 100% | 683.0 KiB/s |  23.9 KiB |  00m00s
+[18/69] Installing perl-Pod-Escapes-1:1 100% | 863.0 KiB/s |  25.9 KiB |  00m00s
+[19/69] Installing perl-Time-Local-2:1. 100% |   2.8 MiB/s |  70.6 KiB |  00m00s
+[20/69] Installing perl-Time-HiRes-4:1. 100% |   6.8 MiB/s | 117.7 KiB |  00m00s
+[21/69] Installing perl-File-Path-0:2.1 100% |   7.9 MiB/s |  64.4 KiB |  00m00s
+[22/69] Installing perl-locale-0:1.13-5 100% | 408.9 KiB/s |   6.5 KiB |  00m00s
+[23/69] Installing perl-HTTP-Tiny-0:0.0 100% |   9.4 MiB/s | 164.5 KiB |  00m00s
+[24/69] Installing perl-Pod-Simple-1:3. 100% |  18.7 MiB/s | 574.8 KiB |  00m00s
+[25/69] Installing perl-File-Temp-1:0.2 100% |   8.5 MiB/s | 165.5 KiB |  00m00s
+[26/69] Installing perl-Class-Struct-0: 100% |   1.4 MiB/s |  25.9 KiB |  00m00s
+[27/69] Installing perl-IPC-Open3-0:1.2 100% |   1.7 MiB/s |  28.5 KiB |  00m00s
+[28/69] Installing perl-Term-Cap-0:1.18 100% |   3.7 MiB/s |  30.6 KiB |  00m00s
+[29/69] Installing perl-Term-ANSIColor- 100% |   5.1 MiB/s |  99.1 KiB |  00m00s
+[30/69] Installing perl-POSIX-0:2.26-52 100% |  13.2 MiB/s | 230.5 KiB |  00m00s
+[31/69] Installing perl-Pod-Perldoc-0:3 100% |   4.0 MiB/s | 169.4 KiB |  00m00s
+[32/69] Installing perl-podlators-1:6.1 100% |   6.5 MiB/s | 331.1 KiB |  00m00s
+[33/69] Installing perl-File-stat-0:1.1 100% |   1.0 MiB/s |  14.2 KiB |  00m00s
+[34/69] Installing perl-Socket-4:2.043- 100% |   7.1 MiB/s | 123.8 KiB |  00m00s
+[35/69] Installing perl-SelectSaver-0:1 100% | 181.1 KiB/s |   2.5 KiB |  00m00s
+[36/69] Installing perl-Symbol-0:1.09-5 100% | 362.7 KiB/s |   7.3 KiB |  00m00s
+[37/69] Installing perl-Pod-Usage-4:2.0 100% |   1.9 MiB/s |  87.8 KiB |  00m00s
+[38/69] Installing perl-IO-0:1.56-527.f 100% |   7.4 MiB/s | 151.5 KiB |  00m00s
+[39/69] Installing perl-overloading-0:0 100% | 323.3 KiB/s |   5.5 KiB |  00m00s
+[40/69] Installing perl-mro-0:1.30-527. 100% |   1.8 MiB/s |  42.5 KiB |  00m00s
+[41/69] Installing perl-Fcntl-0:1.20-52 100% |   2.0 MiB/s |  45.8 KiB |  00m00s
+[42/69] Installing perl-base-0:2.27-527 100% | 998.8 KiB/s |  13.0 KiB |  00m00s
+[43/69] Installing perl-Text-ParseWords 100% | 607.4 KiB/s |  14.6 KiB |  00m00s
+[44/69] Installing perl-File-Basename-0 100% | 972.9 KiB/s |  14.6 KiB |  00m00s
+[45/69] Installing perl-Getopt-Long-1:2 100% |   6.0 MiB/s | 147.2 KiB |  00m00s
+[46/69] Installing perl-Storable-1:3.41 100% |   5.4 MiB/s | 236.5 KiB |  00m00s
+[47/69] Installing perl-Getopt-Std-0:1. 100% | 651.2 KiB/s |  13.0 KiB |  00m00s
+[48/69] Installing perl-MIME-Base64-0:3 100% |   1.0 MiB/s |  44.1 KiB |  00m00s
+[49/69] Installing perl-parent-1:0.244- 100% | 645.5 KiB/s |  11.0 KiB |  00m00s
+[50/69] Installing perl-overload-0:1.40 100% |   7.8 MiB/s |  72.0 KiB |  00m00s
+[51/69] Installing perl-vars-0:1.05-527 100% | 286.7 KiB/s |   4.3 KiB |  00m00s
+[52/69] Installing perl-Scalar-List-Uti 100% |   8.5 MiB/s | 148.6 KiB |  00m00s
+[53/69] Installing perl-Errno-0:1.39-52 100% | 588.5 KiB/s |   8.8 KiB |  00m00s
+[54/69] Installing perl-constant-0:1.33 100% | 740.7 KiB/s |  27.4 KiB |  00m00s
+[55/69] Installing perl-Encode-4:3.24-5 100% |  69.0 MiB/s |   4.7 MiB |  00m00s
+[56/69] Installing perl-DynaLoader-0:1. 100% |   1.1 MiB/s |  32.5 KiB |  00m00s
+[57/69] Installing perl-PathTools-0:3.9 100% |   3.2 MiB/s | 184.5 KiB |  00m00s
+[58/69] Installing perl-Exporter-0:5.79 100% |   1.7 MiB/s |  55.5 KiB |  00m00s
+[59/69] Installing perl-Carp-0:1.54-527 100% |   1.4 MiB/s |  47.7 KiB |  00m00s
+[60/69] Installing perl-libs-4:5.44.0-5 100% |  59.3 MiB/s |  12.1 MiB |  00m00s
+[61/69] Installing perl-interpreter-4:5 100% |   2.4 MiB/s | 121.4 KiB |  00m00s
+[62/69] Installing git-core-0:2.56.1-1. 100% | 259.2 MiB/s |  27.7 MiB |  00m00s
+[63/69] Installing git-core-doc-0:2.56. 100% |  52.0 MiB/s |  19.3 MiB |  00m00s
+[64/69] Installing perl-TermReadKey-0:2 100% |   4.0 MiB/s |  66.1 KiB |  00m00s
+[65/69] Installing perl-lib-0:0.65-527. 100% | 558.8 KiB/s |   8.9 KiB |  00m00s
+[66/69] Installing perl-Error-1:0.17030 100% |   5.6 MiB/s |  80.0 KiB |  00m00s
+[67/69] Installing git-0:2.56.1-1.fc45. 100% |   4.4 MiB/s |  59.0 KiB |  00m00s
+[68/69] Installing perl-Git-0:2.56.1-1. 100% |   4.9 MiB/s |  65.4 KiB |  00m00s
+[69/69] Installing perl-NDBM_File-0:1.1 100% |  34.9 KiB/s |  29.5 KiB |  00m01s

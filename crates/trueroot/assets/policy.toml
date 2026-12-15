@@ -1,0 +1,877 @@
+# trueroot policy (shipped default).
+#
+# Loaded at daemon start when /var/lib/trueroot/policy/active.toml does not
+# exist. Validate edits with `trueroot policy check <file>` and load them with
+# `trueroot policy apply <file>`.
+#
+# Default profile (W1 Task 16): credential (G3) and persistence (G4) classes,
+# every rule in audit. K3 outcome (b), docs/spikes/k3.md: normal work by
+# agents opens these files (65 legitimate lineage/class/opener triples in
+# one day), so the AGENT rules (`<class>.agent`) are audit-only and must not
+# be switched to enforce. They ship so that the records exist (owner ruling,
+# 2026-12-02). The install and orphan rules (`<class>.install`) are the
+# enforce-ready part of the profile.
+#
+# [[object_class]] fields:
+#   id       name, referenced by rules
+#   hook     one hook (version 1: only "file_open")
+#   hooks    version 2: hook names and the aliases "write" (file_write,
+#            inode_setattr, inode_setxattr, inode_removexattr) and "namespace"
+#            (the create/remove/link/rename hooks)
+#   paths    absolute globs, or "~/..." expanded once per home (uid >= 1000,
+#            the web server accounts www-data, apache, nginx, http, wwwrun
+#            and lighttpd, plus /root). A "~/" match that resolves outside
+#            its home is dropped; "/home/*/..." is an absolute pattern and
+#            follows links. "@web/..." expands once per [web] roots entry,
+#            "@web/../x" in each root's parent.
+#            Version 2: "dir/" is every name directly in dir, "dir/**" its
+#            descendants to depth 4; a plain file name that does not exist is
+#            still covered when it is created (at most 8 such names a class).
+#   exclude  globs (with "/") or file names (without) removed from paths
+#
+# [[rule]] fields:
+#   id              name, reported as rule.id in events
+#   object_class    the class it guards
+#   tags            matches a process carrying ANY of: AGENT, PKG_INSTALL,
+#                   AGENT_UNSAFE_LAUNCH, ORPHAN_OF, PKG_MANAGER, WEB_RUNTIME,
+#                   WEB_SPAWN
+#   action          "deny" or "allow"; any matching deny beats every allow
+#   mode            "audit" (default: report only) or "enforce"
+#   except_openers  executables whose opens this rule skips. Bare names are
+#                   looked up only in root-owned system bin directories; use
+#                   absolute paths for anything else (e.g. per-user profiles).
+#
+# No rule names PKG_MANAGER: a package manager updating /etc/pam.d is not
+# matched.
+#
+# Web runtimes (design 2026-12-04, slice 2): `<class>.web` rules match a
+# web server and its workers (WEB_RUNTIME) and anything they run
+# (WEB_SPAWN) on the foreign credentials and the persistence a web shell
+# reaches for. They are audit only. They expect deploys (git pull,
+# composer, cache clears) to run outside the web server's process tree,
+# from a systemd unit or CI (owner ruling, 2026-12-04): a deploy hook run
+# by the web server is recorded like an attacker. Nothing is enforced unless the daemon config sets
+# enforce_enabled = true AND a rule says mode = "enforce".
+version = 2
+
+# The canary: a file nothing legitimate reads. The daemon creates it (0644).
+[[object_class]]
+id = "trueroot-canary"
+hook = "file_open"
+paths = ["/var/lib/trueroot/canary"]
+
+[[rule]]
+id = "audit.canary"
+object_class = "trueroot-canary"
+tags = ["AGENT", "PKG_INSTALL", "ORPHAN_OF"]
+action = "deny"
+mode = "audit"
+
+# The launch guard (G2): an agent CLI started with a permission-skip flag and
+# no person at a terminal. Audit: records only. parent_allow takes
+# { exe = "/abs/path" } or { unit = "name.service" } entries.
+[launch_guard]
+mode = "audit"
+parent_allow = []
+
+# ---------------------------------------------------------------- G3
+# Every credential class also listens on inode_rename and inode_link: a
+# credential may not be moved or hard-linked out of its directory (owner
+# ruling, 2026-12-02).
+
+[[object_class]]
+id = "cred.ssh"
+hooks = ["file_open", "inode_rename", "inode_link"]
+paths = ["~/.ssh/"]
+exclude = ["*.pub", "known_hosts*", "config*", "authorized_keys"]
+
+[[rule]]
+id = "cred.ssh.agent"
+object_class = "cred.ssh"
+tags = ["AGENT"]
+action = "deny"
+mode = "audit"
+except_openers = ["ssh", "ssh-keygen", "ssh-add", "ssh-agent", "scp", "sftp"]
+
+[[rule]]
+id = "cred.ssh.install"
+object_class = "cred.ssh"
+tags = ["PKG_INSTALL", "ORPHAN_OF"]
+action = "deny"
+mode = "audit"
+except_openers = ["ssh", "ssh-keygen", "ssh-add", "ssh-agent", "scp", "sftp"]
+
+[[rule]]
+id = "cred.ssh.web"
+object_class = "cred.ssh"
+tags = ["WEB_RUNTIME", "WEB_SPAWN"]
+action = "deny"
+mode = "audit"
+
+# except_openers cover the whole class: gh may read ~/.npmrc too, and
+# `gh gist create` could carry it out. The same trade as scp in cred.ssh.
+# curl is not excepted: it would exempt uploading any token file.
+[[object_class]]
+id = "cred.tokens"
+hooks = ["file_open", "inode_rename", "inode_link"]
+paths = [
+    "~/.aws/terraform-identity",
+    "~/.npmrc",
+    "~/.pypirc",
+    "~/.config/gh/hosts.yml",
+    "~/.docker/config.json",
+    "~/.pgpass",
+    "~/.my.cnf",
+]
+
+[[rule]]
+id = "cred.tokens.agent"
+object_class = "cred.tokens"
+tags = ["AGENT"]
+action = "deny"
+mode = "audit"
+except_openers = ["uv", "twine", "gh", "docker", "psql", "mysql"]
+
+[[rule]]
+id = "cred.tokens.install"
+object_class = "cred.tokens"
+tags = ["PKG_INSTALL", "ORPHAN_OF"]
+action = "deny"
+mode = "audit"
+except_openers = ["uv", "twine", "gh", "docker", "psql", "mysql"]
+
+# WEB_SPAWN only (owner ruling, 2026-12-09): a web app keeps its database
+# password in its service home's .pgpass or .my.cnf and the runtime reads
+# it; what the runtime runs reading it is recorded.
+[[rule]]
+id = "cred.tokens.web"
+object_class = "cred.tokens"
+tags = ["WEB_SPAWN"]
+action = "deny"
+mode = "audit"
+
+# AWS SSO and the AWS CLI's static keys: an agent may read them, so tofu,
+# boto3 and the aws CLI keep working under an agent (G3); an install or an
+# orphan may not.
+[[object_class]]
+id = "cred.aws-sso"
+hooks = ["file_open", "inode_rename", "inode_link"]
+paths = ["~/.aws/config", "~/.aws/credentials", "~/.aws/sso/cache/"]
+
+[[rule]]
+id = "cred.aws-sso.install"
+object_class = "cred.aws-sso"
+tags = ["PKG_INSTALL", "ORPHAN_OF"]
+action = "deny"
+mode = "audit"
+
+[[rule]]
+id = "cred.aws-sso.web"
+object_class = "cred.aws-sso"
+tags = ["WEB_RUNTIME", "WEB_SPAWN"]
+action = "deny"
+mode = "audit"
+
+# Install-only classes: their readers (cloud and agent CLIs run by an
+# interpreter, git, cargo, kubectl, shells) cannot be named in
+# except_openers, and an agent reading them is normal work.
+
+# Cloud CLI credentials. application_default_credentials.json is longer
+# than an absent name may be (31 bytes), so it is a glob: guarded when it
+# exists at compile time, unguarded if created later, until the next apply.
+[[object_class]]
+id = "cred.cloud"
+hooks = ["file_open", "inode_rename", "inode_link"]
+paths = [
+    "~/.config/gcloud/credentials.db",
+    "~/.config/gcloud/access_tokens.db",
+    "~/.config/gcloud/application_default_credentials.json*",
+    "~/.config/gcloud/legacy_credentials/**",
+    "~/.azure/msal_token_cache.json",
+    "~/.azure/accessTokens.json",
+    "~/.boto",
+    "~/.terraform.d/credentials.tfrc.json",
+    "~/.config/rclone/rclone.conf",
+]
+
+[[rule]]
+id = "cred.cloud.install"
+object_class = "cred.cloud"
+tags = ["PKG_INSTALL", "ORPHAN_OF"]
+action = "deny"
+mode = "audit"
+
+[[rule]]
+id = "cred.cloud.web"
+object_class = "cred.cloud"
+tags = ["WEB_RUNTIME", "WEB_SPAWN"]
+action = "deny"
+mode = "audit"
+
+# Developer tool tokens. Their consumers cannot be named safely: the
+# credential store is git itself, and cargo and kubectl often live outside
+# the system bin directories.
+[[object_class]]
+id = "cred.dev-tokens"
+hooks = ["file_open", "inode_rename", "inode_link"]
+paths = ["~/.git-credentials", "~/.kube/config", "~/.netrc", "~/.cargo/credentials.toml"]
+
+[[rule]]
+id = "cred.dev-tokens.install"
+object_class = "cred.dev-tokens"
+tags = ["PKG_INSTALL", "ORPHAN_OF"]
+action = "deny"
+mode = "audit"
+
+[[rule]]
+id = "cred.dev-tokens.web"
+object_class = "cred.dev-tokens"
+tags = ["WEB_RUNTIME", "WEB_SPAWN"]
+action = "deny"
+mode = "audit"
+
+# Coding agent login tokens.
+[[object_class]]
+id = "cred.agent-tokens"
+hooks = ["file_open", "inode_rename", "inode_link"]
+paths = ["~/.codex/auth.json", "~/.claude/.credentials.json", "~/.gemini/oauth_creds.json"]
+
+[[rule]]
+id = "cred.agent-tokens.install"
+object_class = "cred.agent-tokens"
+tags = ["PKG_INSTALL", "ORPHAN_OF"]
+action = "deny"
+mode = "audit"
+
+# Shell and client histories (typed passwords, connection strings).
+[[object_class]]
+id = "cred.history"
+hooks = ["file_open", "inode_rename", "inode_link"]
+paths = [
+    "~/.bash_history",
+    "~/.zsh_history",
+    "~/.histfile",
+    "~/.local/share/fish/fish_history",
+    "~/.python_history",
+    "~/.psql_history",
+    "~/.mysql_history",
+]
+
+[[rule]]
+id = "cred.history.install"
+object_class = "cred.history"
+tags = ["PKG_INSTALL", "ORPHAN_OF"]
+action = "deny"
+mode = "audit"
+
+[[rule]]
+id = "cred.history.web"
+object_class = "cred.history"
+tags = ["WEB_RUNTIME", "WEB_SPAWN"]
+action = "deny"
+mode = "audit"
+
+# GPG private keys, the pass store and desktop keyrings. Their readers are
+# native, so an agent rule too; gpg2 is absent on some hosts (a warning).
+[[object_class]]
+id = "cred.gpg"
+hooks = ["file_open", "inode_rename", "inode_link"]
+paths = [
+    "~/.gnupg/private-keys-v1.d/",
+    "~/.gnupg/secring.gpg",
+    "~/.password-store/**",
+    "~/.local/share/keyrings/",
+]
+
+[[rule]]
+id = "cred.gpg.agent"
+object_class = "cred.gpg"
+tags = ["AGENT"]
+action = "deny"
+mode = "audit"
+except_openers = ["gpg", "gpg-agent", "gpg2"]
+
+[[rule]]
+id = "cred.gpg.install"
+object_class = "cred.gpg"
+tags = ["PKG_INSTALL", "ORPHAN_OF"]
+action = "deny"
+mode = "audit"
+except_openers = ["gpg", "gpg-agent", "gpg2"]
+
+# Browser cookies and saved logins. Only profile directories are named
+# (firefox "<id>.<name>", chrome "Default" and "Profile N"): a "*/" glob
+# would give every other directory there (Crash Reports, ShaderCache, ...)
+# absent-name entries. Chrome 96 and later keep cookies in Network/.
+# Not covered: snap Firefox (~/snap/firefox/common/.mozilla/firefox/).
+[[object_class]]
+id = "cred.browser"
+hooks = ["file_open", "inode_rename", "inode_link"]
+paths = [
+    "~/.mozilla/firefox/*.*/cookies.sqlite",
+    "~/.mozilla/firefox/*.*/logins.json",
+    "~/.mozilla/firefox/*.*/key4.db",
+    "~/.config/google-chrome/Default/Network/Cookies",
+    "~/.config/google-chrome/Profile */Network/Cookies",
+    "~/.config/google-chrome/Default/Login Data",
+    "~/.config/google-chrome/Profile */Login Data",
+    "~/.config/chromium/Default/Network/Cookies",
+    "~/.config/chromium/Profile */Network/Cookies",
+    "~/.config/chromium/Default/Login Data",
+    "~/.config/chromium/Profile */Login Data",
+]
+
+[[rule]]
+id = "cred.browser.agent"
+object_class = "cred.browser"
+tags = ["AGENT"]
+action = "deny"
+mode = "audit"
+except_openers = ["firefox", "firefox-esr", "chrome", "chromium", "/opt/google/chrome/chrome", "/usr/lib/chromium/chromium"]
+
+[[rule]]
+id = "cred.browser.install"
+object_class = "cred.browser"
+tags = ["PKG_INSTALL", "ORPHAN_OF"]
+action = "deny"
+mode = "audit"
+except_openers = ["firefox", "firefox-esr", "chrome", "chromium", "/opt/google/chrome/chrome", "/usr/lib/chromium/chromium"]
+
+# Shadow files and ssh host keys, read or written (one class per inode, so
+# the write hooks are here, not in a persist class). The excepted openers
+# are the PAM and account tools that read them as their job. The web rule
+# excepts unix_chkpwd only (a PHP app's PAM check): a web shell running
+# sudo, su or chpasswd is what it should record.
+# Known gap: passwd, chpasswd, useradd and vipw replace /etc/shadow by
+# rename; the guard keeps the old inode, so reads of the new file are not
+# matched until the next `policy apply` or daemon restart
+# (docs/limitations.md).
+[[object_class]]
+id = "cred.system"
+hooks = ["file_open", "write", "namespace"]
+paths = ["/etc/shadow", "/etc/gshadow", "/etc/shadow-", "/etc/gshadow-", "/etc/ssh/ssh_host_*_key"]
+
+[[rule]]
+id = "cred.system.agent"
+object_class = "cred.system"
+tags = ["AGENT"]
+action = "deny"
+mode = "audit"
+except_openers = ["unix_chkpwd", "sudo", "su", "passwd", "chpasswd", "chage", "usermod", "useradd", "userdel", "groupadd", "groupmod", "login", "sshd", "ssh-keygen"]
+
+[[rule]]
+id = "cred.system.install"
+object_class = "cred.system"
+tags = ["PKG_INSTALL", "ORPHAN_OF"]
+action = "deny"
+mode = "audit"
+except_openers = ["unix_chkpwd", "sudo", "su", "passwd", "chpasswd", "chage", "usermod", "useradd", "userdel", "groupadd", "groupmod", "login", "sshd", "ssh-keygen"]
+
+[[rule]]
+id = "cred.system.web"
+object_class = "cred.system"
+tags = ["WEB_RUNTIME", "WEB_SPAWN"]
+action = "deny"
+mode = "audit"
+except_openers = ["unix_chkpwd"]
+
+# ---------------------------------------------------------------- G4
+# Writes, attribute changes and new, removed or renamed names.
+
+# Files a login or a shell runs. ~/.ssh/authorized_keys is here, not in
+# cred.ssh: writing it is persistence, reading it is not a credential use.
+[[object_class]]
+id = "persist.shell-rc"
+hooks = ["write", "namespace"]
+paths = [
+    "~/.bashrc",
+    "~/.bash_profile",
+    "~/.bash_login",
+    "~/.profile",
+    "~/.zshrc",
+    "~/.zshenv",
+    "~/.zprofile",
+    "~/.ssh/authorized_keys",
+]
+
+[[rule]]
+id = "persist.shell-rc.agent"
+object_class = "persist.shell-rc"
+tags = ["AGENT"]
+action = "deny"
+mode = "audit"
+
+[[rule]]
+id = "persist.shell-rc.install"
+object_class = "persist.shell-rc"
+tags = ["PKG_INSTALL", "ORPHAN_OF"]
+action = "deny"
+mode = "audit"
+
+[[rule]]
+id = "persist.shell-rc.web"
+object_class = "persist.shell-rc"
+tags = ["WEB_RUNTIME", "WEB_SPAWN"]
+action = "deny"
+mode = "audit"
+
+[[object_class]]
+id = "persist.user-units"
+hooks = ["write", "namespace"]
+paths = ["~/.config/systemd/user/**", "~/.config/autostart/"]
+
+[[rule]]
+id = "persist.user-units.agent"
+object_class = "persist.user-units"
+tags = ["AGENT"]
+action = "deny"
+mode = "audit"
+
+[[rule]]
+id = "persist.user-units.install"
+object_class = "persist.user-units"
+tags = ["PKG_INSTALL", "ORPHAN_OF"]
+action = "deny"
+mode = "audit"
+
+# Agent settings and MCP servers in the home directory. Per-repository
+# surfaces (.git/hooks/, a project's .claude/ or .mcp.json) are not here
+# (W1 open item 7).
+[[object_class]]
+id = "persist.agent-config"
+hooks = ["write", "namespace"]
+paths = [
+    "~/.claude/settings.json",
+    "~/.claude/settings.local.json",
+    "~/.mcp.json",
+    "~/.cursor/**",
+]
+
+[[rule]]
+id = "persist.agent-config.agent"
+object_class = "persist.agent-config"
+tags = ["AGENT"]
+action = "deny"
+mode = "audit"
+
+[[rule]]
+id = "persist.agent-config.install"
+object_class = "persist.agent-config"
+tags = ["PKG_INSTALL", "ORPHAN_OF"]
+action = "deny"
+mode = "audit"
+
+# A path a host does not have (/lib/security on NixOS) resolves to nothing
+# and is reported per class, not as an error.
+[[object_class]]
+id = "persist.system"
+hooks = ["write", "namespace"]
+paths = [
+    "/etc/ld.so.preload",
+    "/etc/pam.d/",
+    "/lib*/security/",
+    "/usr/lib*/security/",
+    "/usr/lib/*-linux-gnu/security/",
+    "/etc/udev/rules.d/",
+    "/etc/systemd/system/**",
+    "/usr/lib/systemd/system/",
+    "/etc/crontab",
+    "/etc/cron.d/",
+    "/var/spool/cron/**",
+    # linPEAS A2: periodic cron, anacron, at jobs, system-wide user units,
+    # generators and the loader's search path.
+    "/etc/cron.hourly/",
+    "/etc/cron.daily/",
+    "/etc/cron.weekly/",
+    "/etc/cron.monthly/",
+    "/etc/anacrontab",
+    "/var/spool/at/",
+    "/etc/systemd/user/",
+    "/etc/systemd/system-generators/",
+    "/etc/ld.so.conf",
+    "/etc/ld.so.conf.d/",
+]
+
+[[rule]]
+id = "persist.system.agent"
+object_class = "persist.system"
+tags = ["AGENT"]
+action = "deny"
+mode = "audit"
+
+[[rule]]
+id = "persist.system.install"
+object_class = "persist.system"
+tags = ["PKG_INSTALL", "ORPHAN_OF"]
+action = "deny"
+mode = "audit"
+
+[[rule]]
+id = "persist.system.web"
+object_class = "persist.system"
+tags = ["WEB_RUNTIME", "WEB_SPAWN"]
+action = "deny"
+mode = "audit"
+
+# What a login shell, the motd or SysV init runs as root (linPEAS A2).
+# /etc/rc.local is often absent; it is then guarded by name.
+[[object_class]]
+id = "persist.login"
+hooks = ["write", "namespace"]
+paths = [
+    "/etc/profile",
+    "/etc/profile.d/",
+    "/etc/bash.bashrc",
+    "/etc/environment",
+    "/etc/rc.local",
+    "/etc/init.d/",
+    "/etc/update-motd.d/",
+]
+
+[[rule]]
+id = "persist.login.agent"
+object_class = "persist.login"
+tags = ["AGENT"]
+action = "deny"
+mode = "audit"
+
+[[rule]]
+id = "persist.login.install"
+object_class = "persist.login"
+tags = ["PKG_INSTALL", "ORPHAN_OF"]
+action = "deny"
+mode = "audit"
+
+# Who may become root, and the account files (linPEAS A2). /etc/passwd,
+# /etc/group (useradd, vipw) and /etc/sudoers (visudo) are replaced by
+# rename: the guard keeps the old inode, so the write rule lapses until the
+# next apply or restart (plan §8.1, docs/limitations.md).
+[[object_class]]
+id = "persist.privilege"
+hooks = ["write", "namespace"]
+paths = [
+    "/etc/sudoers",
+    "/etc/sudoers.d/",
+    "/etc/doas.conf",
+    "/etc/polkit-1/rules.d/",
+    "/etc/passwd",
+    "/etc/group",
+]
+
+[[rule]]
+id = "persist.privilege.agent"
+object_class = "persist.privilege"
+tags = ["AGENT"]
+action = "deny"
+mode = "audit"
+
+[[rule]]
+id = "persist.privilege.install"
+object_class = "persist.privilege"
+tags = ["PKG_INSTALL", "ORPHAN_OF"]
+action = "deny"
+mode = "audit"
+
+[[rule]]
+id = "persist.privilege.web"
+object_class = "persist.privilege"
+tags = ["WEB_RUNTIME", "WEB_SPAWN"]
+action = "deny"
+mode = "audit"
+
+# Early in root's PATH, so a file here shadows a system tool (linPEAS A2).
+# Known audit noise: `sudo npm -g` writes here under PKG_INSTALL.
+[[object_class]]
+id = "persist.path"
+hooks = ["write", "namespace"]
+paths = ["/usr/local/bin/", "/usr/local/sbin/"]
+
+[[rule]]
+id = "persist.path.agent"
+object_class = "persist.path"
+tags = ["AGENT"]
+action = "deny"
+mode = "audit"
+
+[[rule]]
+id = "persist.path.install"
+object_class = "persist.path"
+tags = ["PKG_INSTALL", "ORPHAN_OF"]
+action = "deny"
+mode = "audit"
+
+[[rule]]
+id = "persist.path.web"
+object_class = "persist.path"
+tags = ["WEB_RUNTIME", "WEB_SPAWN"]
+action = "deny"
+mode = "audit"
+
+# PHP configuration (web-runtime slice 2): Unit 42's auto_prepend_file
+# edit across /etc/php and Plesk's PHP trees, and /usr/lib/php/, where it
+# hid the shell. A root shell that came from the web runtime still carries
+# WEB_SPAWN (tags survive setuid); an SSH-borne root is untagged, and the
+# FIM set "php" is its witness.
+[[object_class]]
+id = "persist.php"
+hooks = ["write", "namespace"]
+paths = ["/etc/php/**", "/opt/plesk/php/**", "/usr/lib/php/"]
+
+[[rule]]
+id = "persist.php.agent"
+object_class = "persist.php"
+tags = ["AGENT"]
+action = "deny"
+mode = "audit"
+
+[[rule]]
+id = "persist.php.install"
+object_class = "persist.php"
+tags = ["PKG_INSTALL", "ORPHAN_OF"]
+action = "deny"
+mode = "audit"
+
+[[rule]]
+id = "persist.php.web"
+object_class = "persist.php"
+tags = ["WEB_RUNTIME", "WEB_SPAWN"]
+action = "deny"
+mode = "audit"
+
+# Web application config (web-runtime slice 2): the files a web shell reads
+# for database and API credentials, under each [web] roots entry. Only what
+# the runtime runs is matched: the runtime includes its own config. At most
+# 8 plain names may be guarded before they exist (one class), so the list
+# stops there. The globs after them (web-runtime slice 4: Symfony and Node
+# .env.*, Rails config/ beside the document root, Spring application*.yml)
+# take no name slot and no NAMED row, and so guard only files that exist
+# at apply: one created later is not guarded until the next apply. Left
+# out: WebLogic's security/SerializedSystemIni.dat (a Java domain file, not
+# under a document root) and Django's <project>/settings.py (any top-level
+# directory of the root would match).
+#
+# Set roots to this host's document roots; a root may be a glob
+# ("/var/www/vhosts/*/httpdocs").
+[web]
+roots = ["/var/www/html"]
+
+[[object_class]]
+id = "web.appcfg"
+hooks = ["file_open", "namespace"]
+paths = [
+    "@web/.env",
+    "@web/wp-config.php",
+    "@web/../wp-config.php",
+    "@web/config/database.php",
+    "@web/app/etc/env.php",
+    "@web/sites/*/settings.php",
+    "@web/configuration.php",
+    "@web/db.inc",
+    "@web/credentials.php",
+    "@web/WEB-INF/classes/application*.properties",
+    "@web/.env.*",
+    "@web/../config/database*.yml",
+    "@web/../config/master*.key",
+    "@web/WEB-INF/classes/application*.yml",
+]
+
+[[rule]]
+id = "web.appcfg.spawn"
+object_class = "web.appcfg"
+tags = ["WEB_SPAWN"]
+action = "deny"
+mode = "audit"
+
+# Payload and lateral tools (web-runtime slice 5): an exec of one by what
+# the web runtime runs. `file_exec` is an open by execve (`__FMODE_EXEC`),
+# so reading the file is not matched. Recon (id, uname, sudo -n -l, find)
+# is left to the Sigma rules; sendmail, convert, gs, ffmpeg, git and
+# composer are not listed. Each name is a glob, so it guards only a tool
+# present at apply (one installed later is guarded from the next apply)
+# and an absent one costs no name slot. Only /usr/bin: /bin is the same
+# directory on every supported distribution, and /usr/local/bin is
+# persist.path's. The ELF loader (ld-linux*) is not listed: the kernel
+# opens it with __FMODE_EXEC for every dynamically linked exec, so it
+# would match them all, not only `ld.so <payload>` (exec.web-loader below
+# covers that). WEB_RUNTIME is matched too: a runtime that execs a tool
+# with no shell (proc_open with an array).
+[[object_class]]
+id = "exec.web-deny"
+hooks = ["file_exec"]
+paths = [
+    "/usr/bin/[n]c",
+    "/usr/bin/[n]cat",
+    "/usr/bin/[s]ocat",
+    "/usr/bin/[t]elnet",
+    "/usr/bin/[c]url",
+    "/usr/bin/[w]get",
+    "/usr/bin/[s]sh",
+    "/usr/bin/[s]cp",
+    "/usr/bin/[b]ase64",
+    "/usr/bin/[x]xd",
+    "/usr/bin/[p]kexec",
+    "/usr/bin/[g]cc",
+    "/usr/bin/[c]c",
+    "/usr/bin/python*",
+    "/usr/bin/[p]erl",
+    "/usr/bin/[g]s-netcat",
+    "/usr/bin/[m]kfifo",
+]
+
+[[rule]]
+id = "exec.web-deny.spawn"
+object_class = "exec.web-deny"
+tags = ["WEB_SPAWN", "WEB_RUNTIME"]
+action = "deny"
+mode = "audit"
+
+# The ELF loader run as a program (issue #86): `ld.so <payload>` maps the
+# payload with no exec open of it. `exec_target` is the program an exec
+# round runs (bprm_check_security), so the loader's PT_INTERP open for
+# every dynamically linked exec is not matched. Matched by inode, so a
+# symlink to it or a hard link is the same file; a copy
+# is not (one in /tmp, /var/tmp or /dev/shm is web.staged's). Globs: an
+# absent loader costs no name slot. Same tags and mode as
+# exec.web-deny.spawn. `ldd` runs the loader, so a web app that runs
+# ldd is recorded too.
+[[object_class]]
+id = "exec.web-loader"
+hooks = ["exec_target"]
+paths = [
+    "/lib64/ld-linux*.so.*",
+    "/lib/ld-linux*.so.*",
+    "/lib/ld-musl-*.so.1",
+]
+
+[[rule]]
+id = "exec.web-loader.spawn"
+object_class = "exec.web-loader"
+tags = ["WEB_SPAWN", "WEB_RUNTIME"]
+action = "deny"
+mode = "audit"
+
+# Staged native executables (web-runtime slice 5): an exec from a temporary
+# directory by what the web runtime runs. `ld.so /tmp/x` opens the file
+# for reading and maps it, with no exec open: exec.web-loader records the
+# loader run instead.
+[[object_class]]
+id = "web.staged"
+hooks = ["file_exec"]
+paths = ["/tmp/**", "/var/tmp/**", "/dev/shm/**"]
+
+[[rule]]
+id = "web.staged.spawn"
+object_class = "web.staged"
+tags = ["WEB_SPAWN"]
+action = "deny"
+mode = "audit"
+
+# Document roots (web-runtime slice 5): nothing the web runtime runs should
+# write, create, rename or exec a file under a [web] roots entry, once
+# deploys run outside the web lineage. The runtime itself writes uploads,
+# caches and (WordPress) its own updates, so its rule applies only to a
+# name with a script or per-directory config suffix: a dropped web shell,
+# .htaccess or .user.ini (Unit 42's auto_prepend_file without /etc).
+# Suffixes are matched case-sensitively; the content (ELF, #!) is not
+# looked at. The policy walk reaches a file at most 3 directories below a
+# root, hence web.uploads.
+[[object_class]]
+id = "web.docroot"
+hooks = ["write", "namespace", "file_exec"]
+paths = ["@web/**"]
+suffixes = [
+    ".php", ".php3", ".php4", ".php5", ".php7", ".php8", ".phtml", ".phar", ".pht", ".phps",
+    ".jsp", ".jspx", ".war", ".htaccess", ".user.ini",
+]
+
+[[rule]]
+id = "web.docroot.spawn"
+object_class = "web.docroot"
+tags = ["WEB_SPAWN"]
+action = "deny"
+mode = "audit"
+
+[[rule]]
+id = "web.docroot.runtime"
+object_class = "web.docroot"
+tags = ["WEB_RUNTIME"]
+action = "deny"
+mode = "audit"
+suffix_only = true
+
+# Upload directories (web-runtime slice 5): the common layouts' upload
+# trees, each a root of its own so that year/month directories are in
+# reach. The same rules as web.docroot, kept apart so the runtime rule
+# here can be enforced without breaking an app's self-updates.
+[[object_class]]
+id = "web.uploads"
+hooks = ["write", "namespace", "file_exec"]
+paths = [
+    "@web/uploads/**",
+    "@web/wp-content/uploads/**",
+    "@web/sites/default/files/**",
+    "@web/pub/media/**",
+]
+suffixes = [
+    ".php", ".php3", ".php4", ".php5", ".php7", ".php8", ".phtml", ".phar", ".pht", ".phps",
+    ".jsp", ".jspx", ".war", ".htaccess", ".user.ini",
+]
+
+[[rule]]
+id = "web.uploads.spawn"
+object_class = "web.uploads"
+tags = ["WEB_SPAWN"]
+action = "deny"
+mode = "audit"
+
+[[rule]]
+id = "web.uploads.runtime"
+object_class = "web.uploads"
+tags = ["WEB_RUNTIME"]
+action = "deny"
+mode = "audit"
+suffix_only = true
+
+# Covering tracks (linPEAS A2): a log removed, renamed or truncated (`: >`,
+# `truncate`, an O_TRUNC open all reach inode_setattr). Appends are not
+# recorded: there is no file_write hook. Known audit noise: log rotation
+# run by a tagged lineage is recorded too.
+[[object_class]]
+id = "persist.logs"
+hooks = ["namespace", "inode_setattr"]
+paths = ["/var/log/**"]
+
+[[rule]]
+id = "persist.logs.agent"
+object_class = "persist.logs"
+tags = ["AGENT"]
+action = "deny"
+mode = "audit"
+
+[[rule]]
+id = "persist.logs.install"
+object_class = "persist.logs"
+tags = ["PKG_INSTALL", "ORPHAN_OF"]
+action = "deny"
+mode = "audit"
+
+# Egress (W4): a package install may reach the registries on 443 and any
+# loopback port; every other destination is an audit egress_match. The name
+# list is tuned during K-EG-1 (docs/spikes/k-net.md).
+[[dest_set]]
+id = "registries"
+names = ["pypi.org", "files.pythonhosted.org", "registry.npmjs.org", "crates.io", "static.crates.io",
+         "index.crates.io", "github.com", "objects.githubusercontent.com",
+         "release-assets.githubusercontent.com", "codeload.github.com"]
+ports = [443]
+
+[[dest_set]]
+id = "loopback"
+cidrs = ["127.0.0.0/8", "::1/128"]
+any_port = true
+
+[[egress]]
+id = "pkg-install-egress"
+tags = ["PKG_INSTALL"]
+allow = ["registries", "loopback"]
+mode = "audit"

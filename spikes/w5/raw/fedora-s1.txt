@@ -1,0 +1,27 @@
+=== S1: lsm/task_alloc deny + bpf_send_signal(SIGKILL)
+kernel: 7.2.11-300.fc45.x86_64
+lsm: lockdown,capability,yama,selinux,bpf,landlock,ipe,ima,evm
+  load w5_ta_deny (lsm/task_alloc): OK
+  load w5_ta_kill (lsm/task_alloc): OK
+  load w5_bprm_kill (lsm/bprm_check_security): OK
+  [control, nothing attached] Fork: child said "fork() succeeded errno=0"; child exited 0
+      stats delta: ta_deny denied +0, ta_kill denied +0, bprm denied +0; last send_signal rc: task_alloc=0, bprm=0
+  [deny attached, child NOT marked] Fork: child said "fork() succeeded errno=0"; child exited 0
+      stats delta: ta_deny denied +0, ta_kill denied +0, bprm denied +0; last send_signal rc: task_alloc=0, bprm=0
+  [deny attached, child marked] Fork: child said "fork() failed errno=1"; child exited 0
+      stats delta: ta_deny denied +1, ta_kill denied +0, bprm denied +0; last send_signal rc: task_alloc=0, bprm=0
+  [deny attached, child marked] Thread: child said "thread create failed: Resource temporarily unavailable (os error 11)"; child exited 0
+      stats delta: ta_deny denied +1, ta_kill denied +0, bprm denied +0; last send_signal rc: task_alloc=0, bprm=0
+  [deny+SIGKILL attached, child NOT marked] Fork: child said "fork() succeeded errno=0"; child exited 0
+      stats delta: ta_deny denied +0, ta_kill denied +0, bprm denied +0; last send_signal rc: task_alloc=0, bprm=0
+  [deny+SIGKILL attached, child marked] Fork: child said "<nothing>"; child killed by signal 9
+      stats delta: ta_deny denied +0, ta_kill denied +1, bprm denied +0; last send_signal rc: task_alloc=0, bprm=0
+  [deny+SIGKILL attached, child marked] Thread: child said "<nothing>"; child killed by signal 9
+      stats delta: ta_deny denied +0, ta_kill denied +1, bprm denied +0; last send_signal rc: task_alloc=0, bprm=0
+  [bprm deny+SIGKILL attached, child NOT marked] Exec: child said "<nothing>"; child exited 0
+      stats delta: ta_deny denied +0, ta_kill denied +0, bprm denied +0; last send_signal rc: task_alloc=0, bprm=0
+  [bprm deny+SIGKILL attached, child marked] Exec: child said "<nothing>"; child killed by signal 9
+      stats delta: ta_deny denied +0, ta_kill denied +0, bprm denied +1; last send_signal rc: task_alloc=0, bprm=0
+  [control, all detached again] Fork: child said "fork() succeeded errno=0"; child exited 0
+      stats delta: ta_deny denied +0, ta_kill denied +0, bprm denied +0; last send_signal rc: task_alloc=0, bprm=0
+exit status: 0

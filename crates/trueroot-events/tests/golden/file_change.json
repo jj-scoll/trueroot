@@ -1,0 +1,94 @@
+{
+  "@timestamp": "2026-11-24T12:00:00.123Z",
+  "ecs": {
+    "version": "9.5.0"
+  },
+  "event": {
+    "id": "01a20d6d-5a7b-7000-8000-000000000011",
+    "kind": "alert",
+    "category": [
+      "file"
+    ],
+    "type": [
+      "change"
+    ],
+    "action": "file_change"
+  },
+  "process": {
+    "entity_id": "01234567-4242-1000000000",
+    "pid": 4242,
+    "executable": "/usr/bin/example",
+    "args": [
+      "example",
+      "/etc/example.conf"
+    ],
+    "parent": {
+      "entity_id": "01234567-4200-900000000",
+      "pid": 4200
+    }
+  },
+  "user": {
+    "id": "0",
+    "effective": {
+      "id": "0"
+    }
+  },
+  "file": {
+    "path": "/etc/example.conf",
+    "inode": "131077",
+    "device": "259",
+    "hash": {
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "mode": "0644",
+    "uid": "0",
+    "gid": "0",
+    "size": 0,
+    "type": "file"
+  },
+  "rule": {
+    "id": "fim.unexpected_change",
+    "name": "Unexpected change to a watched file",
+    "ruleset": "trueroot.fim"
+  },
+  "lineage": {
+    "schema_version": 2,
+    "tags": [
+      "AGENT"
+    ],
+    "chain": [
+      "01234567-4200-900000000",
+      "01234567-4242-1000000000"
+    ],
+    "tag_origin": [
+      {
+        "tag": "AGENT",
+        "entity": "01234567-4200-900000000",
+        "match_kind": "exe",
+        "catalogue_id": "example-agent"
+      }
+    ],
+    "object_class": "example.conf",
+    "fim": {
+      "op": "close_write",
+      "set": "example.conf",
+      "verdict": "finding",
+      "mode": "alert",
+      "previous": {
+        "sha256": "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03",
+        "type": "file",
+        "mode": "0644",
+        "uid": "0",
+        "gid": "0",
+        "size": 6
+      },
+      "truth": {
+        "source": "rpm",
+        "strength": "strong",
+        "package": "example-1.0-1"
+      },
+      "baseline_seq": 42
+    },
+    "reason": "a process tagged AGENT changed a watched file"
+  }
+}

@@ -1,0 +1,12 @@
+Output of `nix develop -c spikes/w5/cgroup-type.sh <leg> w5s` on a freshly
+booted instance of each image, 2026-12-01. alma9 and fedora are in the
+banners of their own s5 outputs.
+
+leg debian12: kernel 6.1.0-54-cloud-amd64; systemd 252 (252.39-1~deb12u2)
+  /sys/fs/cgroup type: cgroup2fs
+  cgroup mounts: 0 v1, 1 v2
+  cgroup.freeze present: /sys/fs/cgroup/system.slice/cgroup.freeze
+leg ubuntu2404-nolsm: kernel 6.8.0-147-generic; systemd 255 (255.4-1ubuntu8.18)
+  /sys/fs/cgroup type: cgroup2fs
+  cgroup mounts: 0 v1, 1 v2
+  cgroup.freeze present: /sys/fs/cgroup/system.slice/cgroup.freeze

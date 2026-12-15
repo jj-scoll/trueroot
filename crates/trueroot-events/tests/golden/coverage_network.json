@@ -1,0 +1,53 @@
+{
+  "@timestamp": "2026-11-24T12:00:00.123Z",
+  "ecs": {
+    "version": "9.5.0"
+  },
+  "event": {
+    "id": "01a20d6d-5a7b-7000-8000-000000000004",
+    "kind": "state",
+    "category": [
+      "host"
+    ],
+    "type": [
+      "info"
+    ],
+    "action": "coverage"
+  },
+  "lineage": {
+    "schema_version": 2,
+    "coverage": {
+      "status": "degraded",
+      "tier": "T2",
+      "tier_reasons": [],
+      "hooks_attached": [],
+      "hooks_failed": [],
+      "kernel_drops": {
+        "exec": 0,
+        "exit": 0,
+        "policy_match": 0,
+        "scratch_miss": 0,
+        "tgid_map_full": 0
+      },
+      "userspace_drops": {
+        "telemetry": 0,
+        "alerts": 0
+      },
+      "store_degraded": false,
+      "objects": [],
+      "permanent_gaps": [],
+      "seeded": 0,
+      "seed_fixups": 0,
+      "catalogue_unmatchable": [],
+      "policy_generation": 0,
+      "network": {
+        "state": "partial",
+        "dns_learning": "off",
+        "egress": "audit-only-no-dns",
+        "drops": {
+          "dns_full": 2
+        }
+      }
+    }
+  }
+}

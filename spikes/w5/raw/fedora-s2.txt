@@ -1,0 +1,28 @@
+=== S2: iter/task through aya 0.16 reading TASK_LINEAGE
+kernel: 7.2.11-300.fc45.x86_64
+lsm: lockdown,capability,yama,selinux,bpf,landlock,ipe,ima,evm
+kernel BTF: bpf_iter__task.meta at offset 0
+kernel BTF: bpf_iter__task.task at offset 8
+kernel BTF: bpf_iter_meta.seq at offset 0
+--- part A: spike-owned TASK_LINEAGE map, one seeded row
+  load w5_iter_task (iter/task): OK
+  runner pid 2612; iterator returned 1 record(s):
+    Rec { pid: 2612, tgid: 2612, start_ns: 180644643737, exit_state: 0, tags: 1, session_tgid: 2612, session_start_ns: 42 }
+  tasks visited 170, with storage 1, seq_write failures 0
+--- part B: the daemon's pinned TASK_LINEAGE
+  daemon pid 2613 up; status.json tier: "T2",
+  "r
+  load w5_iter_task (iter/task): OK
+  iterator pass took 234.033µs; 5 record(s) with storage; tasks visited 182, with storage 5, seq_write failures 0
+  agent root pid 2619; records whose agent_session.root_tgid == 2619:
+    pid 2619 tgid 2619 tags 0x1 exit_state 0 start_ns 184330187517 (/10^7 = 18433; /proc starttime ticks 18433) session_start_ns 184330187517
+    pid 2621 tgid 2621 tags 0x1 exit_state 0 start_ns 184353142483 (/10^7 = 18435; /proc starttime ticks 18435) session_start_ns 184330187517
+    pid 2622 tgid 2622 tags 0x1 exit_state 0 start_ns 184353468180 (/10^7 = 18435; /proc starttime ticks 18435) session_start_ns 184330187517
+    pid 2623 tgid 2623 tags 0x1 exit_state 0 start_ns 184353623694 (/10^7 = 18435; /proc starttime ticks 18435) session_start_ns 184330187517
+    pid 2624 tgid 2624 tags 0x1 exit_state 0 start_ns 184355259426 (/10^7 = 18435; /proc starttime ticks 18435) session_start_ns 184330187517
+  /proc descendants of 2619: {2619, 2621, 2622, 2623, 2624}
+  iterator session members:   {2619, 2621, 2622, 2623, 2624}
+  sets equal: true
+  untagged control pid 2620: in iterator output at all: false
+  other records (not this session): 0
+exit status: 0

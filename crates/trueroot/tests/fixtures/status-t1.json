@@ -1,0 +1,21 @@
+{
+  "pid": 1,
+  "tier": "T1",
+  "reasons": [
+    "BPF-LSM is built into the kernel but not in the active LSM list"
+  ],
+  "heartbeat_ns": 1,
+  "hooks_attached": ["sched_process_exec", "sched_process_exit"],
+  "hooks_failed": [],
+  "drops": { "exec": 0, "exit": 0, "policy_match": 0, "scratch_miss": 0, "tgid_map_full": 0 },
+  "catalogue": { "entries": 12, "unmatchable": 1 },
+  "policy": { "generation": 3, "last_error": null },
+  "pipeline": {
+    "started": true,
+    "alive": true,
+    "error": null,
+    "decode_drops": { "truncated": 0, "unknown_kind": 0, "version": 0 },
+    "sink_failures": 0,
+    "clock_fallbacks": 0
+  }
+}

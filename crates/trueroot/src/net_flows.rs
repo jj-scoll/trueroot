@@ -1,0 +1,276 @@
+//! W4: the `NET_FLOWS` drain.
+//!
+//! The kernel keeps one row per (process, destination, port, protocol);
+//! once per window the thread here reads each row, deletes it and sends it
+//! down the raw channel as a `RawNetConn` with `op = FLOW_ROW`, so a flow
+//! row takes the same decode and entity path as a ring-buffer record.
+//!
+//! A call that lands between the read and the delete of its row is lost
+//! from the count (the map has no read-and-delete on the 5.14 floor).
+//!
+//! The same thread sweeps the DNS maps once per window ([`DnsSweep`]):
+//! `DNS_LEARNED` rows past their expiry and `DNS_SOCK` rows not sent
+//! from for two windows.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::SyncSender;
+use std::thread::{self, JoinHandle, sleep};
+use std::time::{Duration, Instant};
+
+use std::path::Path;
+
+use aya::maps::{HashMap, Map, MapData};
+use trueroot_common::maps;
+use trueroot_common::net::{DnsKey, DnsSockVal, DnsVal, FlowKey, FlowVal, RawNetConn, op};
+use trueroot_common::{EventHeader, KIND_NET_CONN, RAW_VERSION, SessionRef, TaskLineage};
+
+use crate::clock::{Clock, SystemClock};
+
+const NO_SESSION: SessionRef = SessionRef {
+    root_tgid: 0,
+    _pad: 0,
+    root_start_ns: 0,
+};
+
+/// The record a drained row becomes. `now_boot_ns` stands in for a row
+/// with no last-call time.
+pub fn row_to_record(k: &FlowKey, v: &FlowVal, now_boot_ns: u64) -> RawNetConn {
+    RawNetConn {
+        hdr: EventHeader {
+            kind: KIND_NET_CONN,
+            version: RAW_VERSION,
+            len: size_of::<RawNetConn>() as u32,
+            ts_boot_ns: if v.last_ns == 0 {
+                now_boot_ns
+            } else {
+                v.last_ns
+            },
+            tgid: k.tgid,
+            pid: k.tgid,
+            ppid: 0,
+            uid: 0,
+            euid: 0,
+            // Built here, never in the ring: no ring sequence.
+            seq: 0,
+            start_ns: 0,
+            lineage: TaskLineage {
+                tags: v.tags,
+                orphan_of: 0,
+                child_tags: 0,
+                parent_tgid_at_fork: 0,
+                agent_session: NO_SESSION,
+                pkg_session: NO_SESSION,
+                web_session: NO_SESSION,
+            },
+        },
+        daddr: k.daddr,
+        dport: k.dport,
+        family: k.family,
+        proto: k.proto,
+        op: op::FLOW_ROW,
+        grade: 0,
+        verdict: 0,
+        reason: 0,
+        rule_idx: 0,
+        mode: 0,
+        effective: 0,
+        policy_gen: 0,
+        name_hash: 0,
+        first_ns: v.first_ns,
+        count: u32::try_from(v.count).unwrap_or(u32::MAX),
+        connects: v.connects,
+    }
+}
+
+/// The record's bytes, as the ring buffer would carry them.
+pub fn record_bytes(r: &RawNetConn) -> Vec<u8> {
+    // SAFETY: `RawNetConn` is `Pod`: `repr(C)`, no padding, so all of its
+    // `size_of` bytes are initialised.
+    unsafe {
+        std::slice::from_raw_parts(std::ptr::from_ref(r).cast::<u8>(), size_of::<RawNetConn>())
+    }
+    .to_vec()
+}
+
+/// Reads then deletes every row and sends each as a record. A full raw
+/// channel blocks; a closed one ends the drain. Returns the rows sent.
+fn drain(flows: &mut HashMap<MapData, FlowKey, FlowVal>, raw: &SyncSender<Vec<u8>>) -> usize {
+    let keys: Vec<FlowKey> = flows.keys().filter_map(Result::ok).collect();
+    let now = SystemClock.boot_ns().unwrap_or(0);
+    let mut sent = 0;
+    for k in keys {
+        let Ok(v) = flows.get(&k, 0) else { continue };
+        let _ = flows.remove(&k);
+        if raw.send(record_bytes(&row_to_record(&k, &v, now))).is_err() {
+            break;
+        }
+        sent += 1;
+    }
+    sent
+}
+
+/// Whether a learned row's time is up.
+pub fn expired(v: &DnsVal, now_boot_ns: u64) -> bool {
+    v.expires_ns < now_boot_ns
+}
+
+/// Whether a query socket was last sent from more than two windows ago.
+pub fn sock_stale(v: &DnsSockVal, now_boot_ns: u64, window: Duration) -> bool {
+    let limit = u64::try_from(window.as_nanos())
+        .unwrap_or(u64::MAX)
+        .saturating_mul(2);
+    now_boot_ns.saturating_sub(v.last_ns) > limit
+}
+
+/// The pinned `DNS_LEARNED` and `DNS_SOCK`, for the sweep.
+pub struct DnsSweep {
+    learned: HashMap<MapData, DnsKey, DnsVal>,
+    socks: HashMap<MapData, u64, DnsSockVal>,
+}
+
+impl DnsSweep {
+    pub fn open(maps_dir: &Path) -> std::io::Result<Self> {
+        let pin = |name: &'static str| {
+            MapData::from_pin(maps_dir.join(name))
+                .map(Map::HashMap)
+                .map_err(|e| std::io::Error::other(format!("{name}: {e}")))
+        };
+        let other = |e: aya::maps::MapError| std::io::Error::other(e.to_string());
+        Ok(Self {
+            learned: HashMap::try_from(pin(maps::DNS_LEARNED)?).map_err(other)?,
+            socks: HashMap::try_from(pin(maps::DNS_SOCK)?).map_err(other)?,
+        })
+    }
+
+    /// Deletes what [`expired`] and [`sock_stale`] name.
+    fn sweep(&mut self, window: Duration) {
+        let Some(now) = SystemClock.boot_ns() else {
+            return;
+        };
+        let old: Vec<DnsKey> = self
+            .learned
+            .iter()
+            .filter_map(Result::ok)
+            .filter(|(_, v)| expired(v, now))
+            .map(|(k, _)| k)
+            .collect();
+        for k in old {
+            let _ = self.learned.remove(&k);
+        }
+        let stale: Vec<u64> = self
+            .socks
+            .iter()
+            .filter_map(Result::ok)
+            .filter(|(_, v)| sock_stale(v, now, window))
+            .map(|(k, _)| k)
+            .collect();
+        for k in stale {
+            let _ = self.socks.remove(&k);
+        }
+    }
+}
+
+/// Starts the `trueroot-net` thread: one drain, and one sweep of `dns`,
+/// per `window` until `stop`.
+pub fn spawn_drain(
+    mut flows: HashMap<MapData, FlowKey, FlowVal>,
+    mut dns: Option<DnsSweep>,
+    raw: SyncSender<Vec<u8>>,
+    window: Duration,
+    stop: Arc<AtomicBool>,
+) -> std::io::Result<JoinHandle<()>> {
+    thread::Builder::new()
+        .name("trueroot-net".into())
+        .spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                let began = Instant::now();
+                while !stop.load(Ordering::Relaxed) && began.elapsed() < window {
+                    sleep(Duration::from_millis(50));
+                }
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                drain(&mut flows, &raw);
+                if let Some(d) = dns.as_mut() {
+                    d.sweep(window);
+                }
+            }
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::decode::{RawEvent, decode};
+    use trueroot_common::net::v4_mapped;
+    use trueroot_common::tags;
+
+    #[test]
+    fn sweep_rules() {
+        let session = NO_SESSION;
+        let learned = DnsVal {
+            expires_ns: 1_000,
+            q_tgid: 1,
+            q_tags: 0,
+            q_session: session,
+        };
+        assert!(!expired(&learned, 1_000));
+        assert!(expired(&learned, 1_001));
+        let sock = DnsSockVal {
+            tgid: 1,
+            tags: 0,
+            session,
+            last_ns: 10_000_000_000,
+        };
+        let window = Duration::from_secs(1);
+        assert!(!sock_stale(&sock, 12_000_000_000, window));
+        assert!(sock_stale(&sock, 12_000_000_001, window));
+        // A send stamped after `now` (two clock reads) is not stale.
+        assert!(!sock_stale(&sock, 1, window));
+    }
+
+    fn row() -> (FlowKey, FlowVal) {
+        (
+            FlowKey {
+                tgid: 4242,
+                dport: 443,
+                family: 4,
+                proto: 6,
+                daddr: v4_mapped([127, 0, 0, 9]),
+            },
+            FlowVal {
+                count: 17,
+                first_ns: 1_000,
+                last_ns: 59_000,
+                tags: tags::PKG_INSTALL,
+                connects: 5,
+            },
+        )
+    }
+
+    #[test]
+    fn row_to_record_carries_key_and_window() {
+        let (k, v) = row();
+        let bytes = record_bytes(&row_to_record(&k, &v, 99_000));
+        let Ok(RawEvent::NetConn(n)) = decode(&bytes) else {
+            panic!("a flow row must decode as a net record");
+        };
+        assert_eq!(n.op, op::FLOW_ROW);
+        assert_eq!(n.count, 17);
+        assert_eq!(n.connects, 5);
+        assert_eq!(n.first_ns, 1_000);
+        assert_eq!(n.hdr.ts_boot_ns, 59_000);
+        assert_eq!(n.hdr.tgid, 4242);
+        assert_eq!(n.hdr.lineage.tags, tags::PKG_INSTALL);
+        assert_eq!((n.daddr, n.dport, n.family, n.proto), (k.daddr, 443, 4, 6));
+    }
+
+    #[test]
+    fn row_to_record_is_176_bytes() {
+        let (k, v) = row();
+        let r = row_to_record(&k, &v, 0);
+        assert_eq!(r.hdr.len, 176);
+        assert_eq!(record_bytes(&r).len(), 176);
+    }
+}

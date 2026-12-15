@@ -1,0 +1,23 @@
+[package]
+name = "trueroot-ebpf"
+description = "Kernel eBPF programs (licence string: Dual MIT/GPL)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+# SPDX for the kernel side; userspace crates are plain MIT.
+license = "MIT OR GPL-2.0-only"
+publish.workspace = true
+
+[dependencies]
+aya-ebpf = { workspace = true }
+trueroot-common = { path = "../trueroot-common" }
+
+[[bin]]
+name = "trueroot"
+path = "src/main.rs"
+
+# K-NET-3 measurement prototype (docs/spikes/k-net-3.md): its own object, so
+# the daemon's `trueroot` object is unchanged. Only the bench harness loads it.
+[[bin]]
+name = "trueroot-knet3"
+path = "src/knet3.rs"

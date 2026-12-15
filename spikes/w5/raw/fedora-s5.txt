@@ -1,0 +1,269 @@
+=== S5: cgroup.freeze as the freeze mechanism
+kernel: 7.2.11-300.fc45.x86_64
+lsm: lockdown,capability,yama,selinux,bpf,landlock,ipe,ima,evm
+mount: cgroup2 /sys/fs/cgroup cgroup2 rw,seclabel,nosuid,nodev,noexec,relatime,nsdelegate,memory_recursiveprot,memory_hugetlb_accounting 0 0
+root cgroup.controllers: cpuset cpu io memory hugetlb pids rdma misc dmem
+runner: euid 0, cgroup 0::/user.slice/user-1000.slice/session-10.scope
+  load w5_task_kill (lsm/task_kill): OK
+  load w5_sig_gen (tp_btf/signal_generate): OK
+--- 1. freeze a session with a controlling terminal, then thaw; timing
+    before the move (window 500ms):
+      pid 2702 state S RAN         counter +98   cpu ticks +0 SigPnd 0 ShdPnd 0  leader (SIGHUP default)
+      pid 2703 state S RAN         counter +98   cpu ticks +0 SigPnd 0 ShdPnd 0  member, leader's pgrp (SIGHUP default)
+      pid 2704 state S RAN         counter +98   cpu ticks +0 SigPnd 0 ShdPnd 0  member, leader's pgrp (SIGHUP ignored)
+      pid 2705 state S RAN         counter +98   cpu ticks +0 SigPnd 0 ShdPnd 0  member, own pgrp (SIGHUP default)
+      pid 2706 state S RAN         counter +98   cpu ticks +0 SigPnd 0 ShdPnd 0  member, own pgrp (SIGHUP ignored)
+      pid 2707 state S RAN         counter +293  cpu ticks +0 SigPnd 0 ShdPnd 0  member, 3 threads (SIGHUP ignored)
+      pid 2710 state S did not run counter +0    cpu ticks +0 SigPnd 0 ShdPnd 0  member, blocked in read(2) (SIGHUP ignored)
+    leader's cgroup before: 0::/user.slice/user-1000.slice/session-10.scope
+    leader's cgroup after the move: 0::/w5s5-basic; cgroup.procs 7, cgroup.threads 9
+    moved, not frozen (window 500ms):
+      pid 2702 state S RAN         counter +98   cpu ticks +0 SigPnd 0 ShdPnd 0  leader (SIGHUP default)
+      pid 2703 state S RAN         counter +96   cpu ticks +0 SigPnd 0 ShdPnd 0  member, leader's pgrp (SIGHUP default)
+      pid 2704 state S RAN         counter +97   cpu ticks +0 SigPnd 0 ShdPnd 0  member, leader's pgrp (SIGHUP ignored)
+      pid 2705 state S RAN         counter +98   cpu ticks +0 SigPnd 0 ShdPnd 0  member, own pgrp (SIGHUP default)
+      pid 2706 state S RAN         counter +96   cpu ticks +0 SigPnd 0 ShdPnd 0  member, own pgrp (SIGHUP ignored)
+      pid 2707 state S RAN         counter +293  cpu ticks +0 SigPnd 0 ShdPnd 0  member, 3 threads (SIGHUP ignored)
+      pid 2710 state S did not run counter +0    cpu ticks +0 SigPnd 0 ShdPnd 0  member, blocked in read(2) (SIGHUP ignored)
+    wrote 1 to cgroup.freeze; cgroup.events: populated 1 frozen 1 after 129.191µs
+    frozen (window 1s):
+      pid 2702 state S did not run counter +0    cpu ticks +0 SigPnd 0 ShdPnd 0  leader (SIGHUP default)
+      pid 2703 state S did not run counter +0    cpu ticks +0 SigPnd 0 ShdPnd 0  member, leader's pgrp (SIGHUP default)
+      pid 2704 state S did not run counter +0    cpu ticks +0 SigPnd 0 ShdPnd 0  member, leader's pgrp (SIGHUP ignored)
+      pid 2705 state S did not run counter +0    cpu ticks +0 SigPnd 0 ShdPnd 0  member, own pgrp (SIGHUP default)
+      pid 2706 state S did not run counter +0    cpu ticks +0 SigPnd 0 ShdPnd 0  member, own pgrp (SIGHUP ignored)
+      pid 2707 state S did not run counter +0    cpu ticks +0 SigPnd 0 ShdPnd 0  member, 3 threads (SIGHUP ignored)
+      pid 2710 state S did not run counter +0    cpu ticks +0 SigPnd 0 ShdPnd 0  member, blocked in read(2) (SIGHUP ignored)
+    wrote 3 bytes to the pipe the blocked reader is reading
+    frozen, data waiting in the pipe (window 500ms):
+      pid 2702 state S did not run counter +0    cpu ticks +0 SigPnd 0 ShdPnd 0  leader (SIGHUP default)
+      pid 2703 state S did not run counter +0    cpu ticks +0 SigPnd 0 ShdPnd 0  member, leader's pgrp (SIGHUP default)
+      pid 2704 state S did not run counter +0    cpu ticks +0 SigPnd 0 ShdPnd 0  member, leader's pgrp (SIGHUP ignored)
+      pid 2705 state S did not run counter +0    cpu ticks +0 SigPnd 0 ShdPnd 0  member, own pgrp (SIGHUP default)
+      pid 2706 state S did not run counter +0    cpu ticks +0 SigPnd 0 ShdPnd 0  member, own pgrp (SIGHUP ignored)
+      pid 2707 state S did not run counter +0    cpu ticks +0 SigPnd 0 ShdPnd 0  member, 3 threads (SIGHUP ignored)
+      pid 2710 state S did not run counter +0    cpu ticks +0 SigPnd 0 ShdPnd 0  member, blocked in read(2) (SIGHUP ignored)
+    bytes the blocked reader has read, still frozen: 0
+    wrote 0 to cgroup.freeze; cgroup.events: populated 1 frozen 0 after 146.469µs
+    thawed (window 500ms):
+      pid 2702 state S RAN         counter +98   cpu ticks +0 SigPnd 0 ShdPnd 0  leader (SIGHUP default)
+      pid 2703 state S RAN         counter +98   cpu ticks +0 SigPnd 0 ShdPnd 0  member, leader's pgrp (SIGHUP default)
+      pid 2704 state S RAN         counter +98   cpu ticks +0 SigPnd 0 ShdPnd 0  member, leader's pgrp (SIGHUP ignored)
+      pid 2705 state S RAN         counter +98   cpu ticks +0 SigPnd 0 ShdPnd 0  member, own pgrp (SIGHUP default)
+      pid 2706 state S RAN         counter +98   cpu ticks +0 SigPnd 0 ShdPnd 0  member, own pgrp (SIGHUP ignored)
+      pid 2707 state S RAN         counter +293  cpu ticks +0 SigPnd 0 ShdPnd 0  member, 3 threads (SIGHUP ignored)
+      pid 2710 state S did not run counter +0    cpu ticks +0 SigPnd 0 ShdPnd 0  member, blocked in read(2) (SIGHUP ignored)
+    bytes the blocked reader has read, after the thaw: 3
+    signals to members during the whole of case 1: 0
+    timing, 7 procs / 9 threads, 20 freeze+thaw cycles, measured in the runner:
+      write 1 -> cgroup.events 'frozen 1': min 97.902µs, median 142.138µs, max 197.382µs (n = 20)
+      write 0 -> cgroup.events 'frozen 0': min 98.287µs, median 145.534µs, max 221.76µs (n = 20)
+      write 0 -> first member counter moves: min 103.469µs, median 151.259µs, max 226.805µs (n = 20)
+    signals to members during cleanup (discarded): 2
+      tp/signal_generate  SIGHUP   -> pid 2702 (tgid 2702), current tgid 2701, SEND_SIG_PRIV (kernel)
+      tp/signal_generate  SIGCONT  -> pid 2702 (tgid 2702), current tgid 2701, SEND_SIG_PRIV (kernel)
+--- 2. terminal hangup while frozen, session leader does not ignore SIGHUP
+    cgroup /sys/fs/cgroup/w5s5-hup: 7 procs, 9 threads; freeze took 102.202µs; cgroup.events: populated 1 frozen 1
+    signals to members during setup and freeze (expected: none): 0
+    frozen, 1.5 s after the pty master was closed (window 1.5s):
+      pid 2711 state Z DEAD        counter +0    cpu ticks +0 SigPnd 0 ShdPnd 1  leader (SIGHUP default)
+      pid 2712 state - DEAD        counter +0    cpu ticks +0 SigPnd - ShdPnd -  member, leader's pgrp (SIGHUP default)
+      pid 2713 state S did not run counter +0    cpu ticks +0 SigPnd 0 ShdPnd 0  member, leader's pgrp (SIGHUP ignored)
+      pid 2714 state S did not run counter +0    cpu ticks +0 SigPnd 0 ShdPnd 0  member, own pgrp (SIGHUP default)
+      pid 2715 state S did not run counter +0    cpu ticks +0 SigPnd 0 ShdPnd 0  member, own pgrp (SIGHUP ignored)
+      pid 2716 state S did not run counter +0    cpu ticks +0 SigPnd 0 ShdPnd 0  member, 3 threads (SIGHUP ignored)
+      pid 2719 state S did not run counter +0    cpu ticks +0 SigPnd 0 ShdPnd 0  member, blocked in read(2) (SIGHUP ignored)
+    cgroup.events: populated 1 frozen 1
+    signals to members during the hangup, still frozen: 12
+      tp/signal_generate  SIGHUP   -> pid 2711 (tgid 2711), current tgid 2701, SEND_SIG_PRIV (kernel)
+      tp/signal_generate  SIGCONT  -> pid 2711 (tgid 2711), current tgid 2701, SEND_SIG_PRIV (kernel)
+      tp/signal_generate  SIGHUP   -> pid 2719 (tgid 2719), current tgid 2711, SEND_SIG_PRIV (kernel)
+      tp/signal_generate  SIGHUP   -> pid 2716 (tgid 2716), current tgid 2711, SEND_SIG_PRIV (kernel)
+      tp/signal_generate  SIGHUP   -> pid 2713 (tgid 2713), current tgid 2711, SEND_SIG_PRIV (kernel)
+      tp/signal_generate  SIGHUP   -> pid 2712 (tgid 2712), current tgid 2711, SEND_SIG_PRIV (kernel)
+      tp/signal_generate  SIGHUP   -> pid 2711 (tgid 2711), current tgid 2711, SEND_SIG_PRIV (kernel)
+      tp/signal_generate  SIGCONT  -> pid 2719 (tgid 2719), current tgid 2711, SEND_SIG_PRIV (kernel)
+      tp/signal_generate  SIGCONT  -> pid 2716 (tgid 2716), current tgid 2711, SEND_SIG_PRIV (kernel)
+      tp/signal_generate  SIGCONT  -> pid 2713 (tgid 2713), current tgid 2711, SEND_SIG_PRIV (kernel)
+      tp/signal_generate  SIGCONT  -> pid 2712 (tgid 2712), current tgid 2711, SEND_SIG_PRIV (kernel)
+      tp/signal_generate  SIGCONT  -> pid 2711 (tgid 2711), current tgid 2711, SEND_SIG_PRIV (kernel)
+    1 s after the thaw (window 1s):
+      pid 2711 state Z DEAD        counter +0    cpu ticks +0 SigPnd 0 ShdPnd 1  leader (SIGHUP default)
+      pid 2712 state - DEAD        counter +0    cpu ticks +0 SigPnd - ShdPnd -  member, leader's pgrp (SIGHUP default)
+      pid 2713 state S RAN         counter +196  cpu ticks +0 SigPnd 0 ShdPnd 0  member, leader's pgrp (SIGHUP ignored)
+      pid 2714 state S RAN         counter +196  cpu ticks +0 SigPnd 0 ShdPnd 0  member, own pgrp (SIGHUP default)
+      pid 2715 state S RAN         counter +196  cpu ticks +0 SigPnd 0 ShdPnd 0  member, own pgrp (SIGHUP ignored)
+      pid 2716 state S RAN         counter +588  cpu ticks +0 SigPnd 0 ShdPnd 0  member, 3 threads (SIGHUP ignored)
+      pid 2719 state S did not run counter +0    cpu ticks +0 SigPnd 0 ShdPnd 0  member, blocked in read(2) (SIGHUP ignored)
+    signals to members during the thaw: 0
+    signals to members during cleanup (discarded): 0
+--- 2. terminal hangup while frozen, session leader ignores SIGHUP
+    cgroup /sys/fs/cgroup/w5s5-hup: 7 procs, 9 threads; freeze took 61.192µs; cgroup.events: populated 1 frozen 1
+    signals to members during setup and freeze (expected: none): 0
+    frozen, 1.5 s after the pty master was closed (window 1.5s):
+      pid 2720 state S did not run counter +0    cpu ticks +0 SigPnd 0 ShdPnd 0  leader (SIGHUP ignored)
+      pid 2721 state S did not run counter +0    cpu ticks +0 SigPnd 0 ShdPnd 0  member, leader's pgrp (SIGHUP default)
+      pid 2722 state S did not run counter +0    cpu ticks +0 SigPnd 0 ShdPnd 0  member, leader's pgrp (SIGHUP ignored)
+      pid 2723 state S did not run counter +0    cpu ticks +0 SigPnd 0 ShdPnd 0  member, own pgrp (SIGHUP default)
+      pid 2724 state S did not run counter +0    cpu ticks +0 SigPnd 0 ShdPnd 0  member, own pgrp (SIGHUP ignored)
+      pid 2725 state S did not run counter +0    cpu ticks +0 SigPnd 0 ShdPnd 0  member, 3 threads (SIGHUP ignored)
+      pid 2727 state S did not run counter +0    cpu ticks +0 SigPnd 0 ShdPnd 0  member, blocked in read(2) (SIGHUP ignored)
+    cgroup.events: populated 1 frozen 1
+    signals to members during the hangup, still frozen: 2
+      tp/signal_generate  SIGHUP   -> pid 2720 (tgid 2720), current tgid 2701, SEND_SIG_PRIV (kernel)
+      tp/signal_generate  SIGCONT  -> pid 2720 (tgid 2720), current tgid 2701, SEND_SIG_PRIV (kernel)
+    1 s after the thaw (window 1s):
+      pid 2720 state S RAN         counter +195  cpu ticks +0 SigPnd 0 ShdPnd 0  leader (SIGHUP ignored)
+      pid 2721 state S RAN         counter +195  cpu ticks +0 SigPnd 0 ShdPnd 0  member, leader's pgrp (SIGHUP default)
+      pid 2722 state S RAN         counter +195  cpu ticks +0 SigPnd 0 ShdPnd 0  member, leader's pgrp (SIGHUP ignored)
+      pid 2723 state S RAN         counter +195  cpu ticks +0 SigPnd 0 ShdPnd 0  member, own pgrp (SIGHUP default)
+      pid 2724 state S RAN         counter +195  cpu ticks +0 SigPnd 0 ShdPnd 0  member, own pgrp (SIGHUP ignored)
+      pid 2725 state S RAN         counter +585  cpu ticks +0 SigPnd 0 ShdPnd 0  member, 3 threads (SIGHUP ignored)
+      pid 2727 state S did not run counter +0    cpu ticks +0 SigPnd 0 ShdPnd 0  member, blocked in read(2) (SIGHUP ignored)
+    signals to members during the thaw: 0
+    signals to members during cleanup (discarded): 0
+--- 2/3. no terminal: SIGKILL the frozen leader only
+    cgroup /sys/fs/cgroup/w5s5-orphan: 7 procs, 9 threads; freeze took 163.987µs; cgroup.events: populated 1 frozen 1
+    signals to members during setup and freeze (expected: none): 0
+    frozen, 1.5 s after SIGKILL to the leader (window 1.5s):
+      pid 2729 state Z DEAD        counter +0    cpu ticks +0 SigPnd 0 ShdPnd 100  leader (SIGHUP default)
+      pid 2730 state S did not run counter +0    cpu ticks +0 SigPnd 0 ShdPnd 0  member, leader's pgrp (SIGHUP default)
+      pid 2731 state S did not run counter +0    cpu ticks +0 SigPnd 0 ShdPnd 0  member, leader's pgrp (SIGHUP ignored)
+      pid 2732 state S did not run counter +0    cpu ticks +0 SigPnd 0 ShdPnd 0  member, own pgrp (SIGHUP default)
+      pid 2733 state S did not run counter +0    cpu ticks +0 SigPnd 0 ShdPnd 0  member, own pgrp (SIGHUP ignored)
+      pid 2734 state S did not run counter +0    cpu ticks +0 SigPnd 0 ShdPnd 0  member, 3 threads (SIGHUP ignored)
+      pid 2737 state S did not run counter +0    cpu ticks +0 SigPnd 0 ShdPnd 0  member, blocked in read(2) (SIGHUP ignored)
+    cgroup.events: populated 1 frozen 1
+    signals to members during the leader's death, still frozen: 2
+      lsm/task_kill       SIGKILL  -> pid 2729 (tgid 2729), current tgid 2701, siginfo si_code=0x0
+      tp/signal_generate  SIGKILL  -> pid 2729 (tgid 2729), current tgid 2701, siginfo si_code=0x0
+    1 s after the thaw (window 1s):
+      pid 2729 state Z DEAD        counter +0    cpu ticks +0 SigPnd 0 ShdPnd 100  leader (SIGHUP default)
+      pid 2730 state S RAN         counter +195  cpu ticks +0 SigPnd 0 ShdPnd 0  member, leader's pgrp (SIGHUP default)
+      pid 2731 state S RAN         counter +193  cpu ticks +0 SigPnd 0 ShdPnd 0  member, leader's pgrp (SIGHUP ignored)
+      pid 2732 state S RAN         counter +194  cpu ticks +0 SigPnd 0 ShdPnd 0  member, own pgrp (SIGHUP default)
+      pid 2733 state S RAN         counter +195  cpu ticks +0 SigPnd 0 ShdPnd 0  member, own pgrp (SIGHUP ignored)
+      pid 2734 state S RAN         counter +580  cpu ticks +0 SigPnd 0 ShdPnd 0  member, 3 threads (SIGHUP ignored)
+      pid 2737 state S did not run counter +0    cpu ticks +0 SigPnd 0 ShdPnd 0  member, blocked in read(2) (SIGHUP ignored)
+    signals to members during the thaw: 0
+    signals to members during cleanup (discarded): 0
+--- 2/3. user-space signals from root (outside the cgroup) to frozen members
+    cgroup /sys/fs/cgroup/w5s5-sig: 7 procs, 9 threads; freeze took 89.259µs; cgroup.events: populated 1 frozen 1
+    signals to members during setup and freeze (expected: none): 0
+    frozen, after kill(SIGCONT) to every member (window 1s):
+      pid 2738 state S did not run counter +0    cpu ticks +0 SigPnd 0 ShdPnd 0  leader (SIGHUP default)
+      pid 2739 state S did not run counter +0    cpu ticks +0 SigPnd 0 ShdPnd 0  member, leader's pgrp (SIGHUP default)
+      pid 2740 state S did not run counter +0    cpu ticks +0 SigPnd 0 ShdPnd 0  member, leader's pgrp (SIGHUP ignored)
+      pid 2741 state S did not run counter +0    cpu ticks +0 SigPnd 0 ShdPnd 0  member, own pgrp (SIGHUP default)
+      pid 2742 state S did not run counter +0    cpu ticks +0 SigPnd 0 ShdPnd 0  member, own pgrp (SIGHUP ignored)
+      pid 2743 state S did not run counter +0    cpu ticks +0 SigPnd 0 ShdPnd 0  member, 3 threads (SIGHUP ignored)
+      pid 2745 state S did not run counter +0    cpu ticks +0 SigPnd 0 ShdPnd 0  member, blocked in read(2) (SIGHUP ignored)
+    cgroup.events: populated 1 frozen 1
+    frozen, after kill(SIGUSR1) to every member (each has a handler) (window 1s):
+      pid 2738 state S did not run counter +0    cpu ticks +0 SigPnd 0 ShdPnd 200  leader (SIGHUP default)
+      pid 2739 state S did not run counter +0    cpu ticks +0 SigPnd 0 ShdPnd 200  member, leader's pgrp (SIGHUP default)
+      pid 2740 state S did not run counter +0    cpu ticks +0 SigPnd 0 ShdPnd 200  member, leader's pgrp (SIGHUP ignored)
+      pid 2741 state S did not run counter +0    cpu ticks +0 SigPnd 0 ShdPnd 200  member, own pgrp (SIGHUP default)
+      pid 2742 state S did not run counter +0    cpu ticks +0 SigPnd 0 ShdPnd 200  member, own pgrp (SIGHUP ignored)
+      pid 2743 state S did not run counter +0    cpu ticks +0 SigPnd 0 ShdPnd 200  member, 3 threads (SIGHUP ignored)
+      pid 2745 state S did not run counter +0    cpu ticks +0 SigPnd 0 ShdPnd 200  member, blocked in read(2) (SIGHUP ignored)
+    SIGUSR1 handler runs so far: 0 (7 signals sent)
+    frozen, after kill(SIGKILL) to pids 2743 (3 threads) and 2740 (window 1s):
+      pid 2738 state S did not run counter +0    cpu ticks +0 SigPnd 0 ShdPnd 200  leader (SIGHUP default)
+      pid 2739 state S did not run counter +0    cpu ticks +0 SigPnd 0 ShdPnd 200  member, leader's pgrp (SIGHUP default)
+      pid 2740 state Z DEAD        counter +0    cpu ticks +0 SigPnd 0 ShdPnd 300  member, leader's pgrp (SIGHUP ignored)
+      pid 2741 state S did not run counter +0    cpu ticks +0 SigPnd 0 ShdPnd 200  member, own pgrp (SIGHUP default)
+      pid 2742 state S did not run counter +0    cpu ticks +0 SigPnd 0 ShdPnd 200  member, own pgrp (SIGHUP ignored)
+      pid 2743 state Z DEAD        counter +0    cpu ticks +0 SigPnd 0 ShdPnd 300  member, 3 threads (SIGHUP ignored)
+      pid 2745 state S did not run counter +0    cpu ticks +0 SigPnd 0 ShdPnd 200  member, blocked in read(2) (SIGHUP ignored)
+    cgroup.events: populated 1 frozen 1; cgroup.procs 5, cgroup.threads 5
+    signals to members during the signals, still frozen: 34
+      lsm/task_kill       SIGCONT  -> pid 2738 (tgid 2738), current tgid 2701, siginfo si_code=0x0
+      tp/signal_generate  SIGCONT  -> pid 2738 (tgid 2738), current tgid 2701, siginfo si_code=0x0
+      lsm/task_kill       SIGCONT  -> pid 2739 (tgid 2739), current tgid 2701, siginfo si_code=0x0
+      tp/signal_generate  SIGCONT  -> pid 2739 (tgid 2739), current tgid 2701, siginfo si_code=0x0
+      lsm/task_kill       SIGCONT  -> pid 2740 (tgid 2740), current tgid 2701, siginfo si_code=0x0
+      tp/signal_generate  SIGCONT  -> pid 2740 (tgid 2740), current tgid 2701, siginfo si_code=0x0
+      lsm/task_kill       SIGCONT  -> pid 2741 (tgid 2741), current tgid 2701, siginfo si_code=0x0
+      tp/signal_generate  SIGCONT  -> pid 2741 (tgid 2741), current tgid 2701, siginfo si_code=0x0
+      lsm/task_kill       SIGCONT  -> pid 2742 (tgid 2742), current tgid 2701, siginfo si_code=0x0
+      tp/signal_generate  SIGCONT  -> pid 2742 (tgid 2742), current tgid 2701, siginfo si_code=0x0
+      lsm/task_kill       SIGCONT  -> pid 2743 (tgid 2743), current tgid 2701, siginfo si_code=0x0
+      tp/signal_generate  SIGCONT  -> pid 2743 (tgid 2743), current tgid 2701, siginfo si_code=0x0
+      lsm/task_kill       SIGCONT  -> pid 2745 (tgid 2745), current tgid 2701, siginfo si_code=0x0
+      tp/signal_generate  SIGCONT  -> pid 2745 (tgid 2745), current tgid 2701, siginfo si_code=0x0
+      lsm/task_kill       signal 10 -> pid 2738 (tgid 2738), current tgid 2701, siginfo si_code=0x0
+      tp/signal_generate  signal 10 -> pid 2738 (tgid 2738), current tgid 2701, siginfo si_code=0x0
+      lsm/task_kill       signal 10 -> pid 2739 (tgid 2739), current tgid 2701, siginfo si_code=0x0
+      tp/signal_generate  signal 10 -> pid 2739 (tgid 2739), current tgid 2701, siginfo si_code=0x0
+      lsm/task_kill       signal 10 -> pid 2740 (tgid 2740), current tgid 2701, siginfo si_code=0x0
+      tp/signal_generate  signal 10 -> pid 2740 (tgid 2740), current tgid 2701, siginfo si_code=0x0
+      lsm/task_kill       signal 10 -> pid 2741 (tgid 2741), current tgid 2701, siginfo si_code=0x0
+      tp/signal_generate  signal 10 -> pid 2741 (tgid 2741), current tgid 2701, siginfo si_code=0x0
+      lsm/task_kill       signal 10 -> pid 2742 (tgid 2742), current tgid 2701, siginfo si_code=0x0
+      tp/signal_generate  signal 10 -> pid 2742 (tgid 2742), current tgid 2701, siginfo si_code=0x0
+      lsm/task_kill       signal 10 -> pid 2743 (tgid 2743), current tgid 2701, siginfo si_code=0x0
+      tp/signal_generate  signal 10 -> pid 2743 (tgid 2743), current tgid 2701, siginfo si_code=0x0
+      lsm/task_kill       signal 10 -> pid 2745 (tgid 2745), current tgid 2701, siginfo si_code=0x0
+      tp/signal_generate  signal 10 -> pid 2745 (tgid 2745), current tgid 2701, siginfo si_code=0x0
+      lsm/task_kill       SIGKILL  -> pid 2743 (tgid 2743), current tgid 2701, siginfo si_code=0x0
+      tp/signal_generate  SIGKILL  -> pid 2743 (tgid 2743), current tgid 2701, siginfo si_code=0x0
+      lsm/task_kill       SIGKILL  -> pid 2740 (tgid 2740), current tgid 2701, siginfo si_code=0x0
+      tp/signal_generate  SIGKILL  -> pid 2740 (tgid 2740), current tgid 2701, siginfo si_code=0x0
+      tp/signal_generate  SIGCHLD  -> pid 2738 (tgid 2738), current tgid 2743, siginfo si_code=0x2
+      tp/signal_generate  SIGCHLD  -> pid 2738 (tgid 2738), current tgid 2740, siginfo si_code=0x2
+    1 s after the thaw (window 1s):
+      pid 2738 state S RAN         counter +189  cpu ticks +0 SigPnd 0 ShdPnd 0  leader (SIGHUP default)
+      pid 2739 state S RAN         counter +183  cpu ticks +0 SigPnd 0 ShdPnd 0  member, leader's pgrp (SIGHUP default)
+      pid 2740 state Z DEAD        counter +0    cpu ticks +0 SigPnd 0 ShdPnd 300  member, leader's pgrp (SIGHUP ignored)
+      pid 2741 state S RAN         counter +184  cpu ticks +0 SigPnd 0 ShdPnd 0  member, own pgrp (SIGHUP default)
+      pid 2742 state S RAN         counter +187  cpu ticks +0 SigPnd 0 ShdPnd 0  member, own pgrp (SIGHUP ignored)
+      pid 2743 state Z DEAD        counter +0    cpu ticks +0 SigPnd 0 ShdPnd 300  member, 3 threads (SIGHUP ignored)
+      pid 2745 state S did not run counter +0    cpu ticks +0 SigPnd 0 ShdPnd 0  member, blocked in read(2) (SIGHUP ignored)
+    SIGUSR1 handler runs after the thaw: 5 (5 members left alive)
+    signals to members during cleanup (discarded): 2
+      tp/signal_generate  SIGHUP   -> pid 2738 (tgid 2738), current tgid 2701, SEND_SIG_PRIV (kernel)
+      tp/signal_generate  SIGCONT  -> pid 2738 (tgid 2738), current tgid 2701, SEND_SIG_PRIV (kernel)
+--- 4a. a sibling with the members' uid (65534), outside the frozen cgroup
+    cgroup /sys/fs/cgroup/w5s5-unpriv: 7 procs, 9 threads; freeze took 1.505063ms; cgroup.events: populated 1 frozen 1
+    signals to members during setup and freeze (expected: none): 0
+      sibling uid 65534:
+      write 0 to /sys/fs/cgroup/w5s5-unpriv/cgroup.freeze -> open for write: Permission denied (os error 13)
+      move pid 2749 to the root cgroup -> open for write: Permission denied (os error 13)
+      move pid 2749 to /sys/fs/cgroup/w5s5-owned (owned by uid 65534) -> write: Permission denied (os error 13)
+      kill(2749, SIGCONT) -> rc 0 errno 0
+    frozen, after the sibling's attempts (window 1s):
+      pid 2747 state S did not run counter +0    cpu ticks +0 SigPnd 0 ShdPnd 0  leader (SIGHUP default)
+      pid 2748 state S did not run counter +0    cpu ticks +0 SigPnd 0 ShdPnd 0  member, leader's pgrp (SIGHUP default)
+      pid 2749 state S did not run counter +0    cpu ticks +0 SigPnd 0 ShdPnd 0  member, leader's pgrp (SIGHUP ignored)
+      pid 2750 state S did not run counter +0    cpu ticks +0 SigPnd 0 ShdPnd 0  member, own pgrp (SIGHUP default)
+      pid 2751 state S did not run counter +0    cpu ticks +0 SigPnd 0 ShdPnd 0  member, own pgrp (SIGHUP ignored)
+      pid 2752 state S did not run counter +0    cpu ticks +0 SigPnd 0 ShdPnd 0  member, 3 threads (SIGHUP ignored)
+      pid 2753 state S did not run counter +0    cpu ticks +0 SigPnd 0 ShdPnd 0  member, blocked in read(2) (SIGHUP ignored)
+    cgroup.events: populated 1 frozen 1
+--- 4a'. root moves frozen pid 2749 out to the root cgroup (no thaw written)
+    move: OK
+    after that move (window 1s):
+      pid 2747 state S did not run counter +0    cpu ticks +0 SigPnd 0 ShdPnd 0  leader (SIGHUP default)
+      pid 2748 state S did not run counter +0    cpu ticks +0 SigPnd 0 ShdPnd 0  member, leader's pgrp (SIGHUP default)
+      pid 2749 state S RAN         counter +193  cpu ticks +0 SigPnd 0 ShdPnd 0  member, leader's pgrp (SIGHUP ignored)
+      pid 2750 state S did not run counter +0    cpu ticks +0 SigPnd 0 ShdPnd 0  member, own pgrp (SIGHUP default)
+      pid 2751 state S did not run counter +0    cpu ticks +0 SigPnd 0 ShdPnd 0  member, own pgrp (SIGHUP ignored)
+      pid 2752 state S did not run counter +0    cpu ticks +0 SigPnd 0 ShdPnd 0  member, 3 threads (SIGHUP ignored)
+      pid 2753 state S did not run counter +0    cpu ticks +0 SigPnd 0 ShdPnd 0  member, blocked in read(2) (SIGHUP ignored)
+    cgroup.events: populated 1 frozen 1
+    signals to members during case 4a: 2
+      lsm/task_kill       SIGCONT  -> pid 2749 (tgid 2749), current tgid 2756, siginfo si_code=0x0
+      tp/signal_generate  SIGCONT  -> pid 2749 (tgid 2749), current tgid 2756, siginfo si_code=0x0
+    signals to members during cleanup (discarded): 2
+      tp/signal_generate  SIGHUP   -> pid 2747 (tgid 2747), current tgid 2701, SEND_SIG_PRIV (kernel)
+      tp/signal_generate  SIGCONT  -> pid 2747 (tgid 2747), current tgid 2701, SEND_SIG_PRIV (kernel)
+--- 4b. fork race: a member forks every 2 ms (children live 1.5 s); move one snapshot, then freeze
+    pass 1 at 42.064601ms: snapshot 613 session pids, 613 to move (6 already gone); afterwards session 610 pids, in cgroup 608, OUTSIDE 2; forks so far 1023; cgroup.events: populated 1 frozen 1
+    pass 2 at 65.971582ms: snapshot 610 session pids, 2 to move (0 already gone); afterwards session 610 pids, in cgroup 610, OUTSIDE 0; forks so far 1023; cgroup.events: populated 1 frozen 1
+    forks in the next 500 ms: 0; session pids outside the cgroup: 0
+--- 4b. fork race: a member forks every 2 ms (children live 1.5 s); freeze the empty cgroup first, then move
+    pass 1 at 25.861843ms: snapshot 632 session pids, 632 to move (5 already gone); afterwards session 629 pids, in cgroup 627, OUTSIDE 2; forks so far 1043; cgroup.events: populated 1 frozen 1
+    pass 2 at 36.869866ms: snapshot 629 session pids, 2 to move (0 already gone); afterwards session 629 pids, in cgroup 629, OUTSIDE 0; forks so far 1043; cgroup.events: populated 1 frozen 1
+    forks in the next 500 ms: 0; session pids outside the cgroup: 0
+exit status: 0

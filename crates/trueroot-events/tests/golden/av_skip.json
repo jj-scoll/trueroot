@@ -1,0 +1,33 @@
+{
+  "@timestamp": "2026-11-24T12:00:00.123Z",
+  "ecs": {
+    "version": "9.5.0"
+  },
+  "event": {
+    "id": "01a20d6d-5a7b-7000-8000-000000000007",
+    "kind": "event",
+    "category": [
+      "malware"
+    ],
+    "type": [
+      "info"
+    ],
+    "action": "av_skip",
+    "outcome": "success"
+  },
+  "file": {
+    "path": "/home/user/Downloads/example",
+    "inode": "131077",
+    "device": "259",
+    "size": 536870912
+  },
+  "lineage": {
+    "schema_version": 2,
+    "effective": "audit",
+    "scan": {
+      "rules_epoch": 7,
+      "trigger": "sweep",
+      "skip_reason": "size"
+    }
+  }
+}

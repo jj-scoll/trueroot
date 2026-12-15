@@ -1,0 +1,4 @@
+[1795585694.453] holder started; log tail:
+1795585692.463 denied
+/usr/local/bin/k1-parent: line 1: /var/k1/canary: Operation not permitted
+1795585693.472 denied

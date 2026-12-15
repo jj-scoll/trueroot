@@ -1,0 +1,69 @@
+driver exit status: 0
+=== S5 systemd/logind
+kernel: 5.14.0-687.61.1.el9_8.x86_64; systemd: systemd 252 (252-67.el9_8.6.alma.1)
+cgroup fs: cgroup2fs; driver: euid 0, cgroup 0::/system.slice/w5s5-driver.service
+driver CapEff: 000001ffffffffff
+--- A. a service's main process moved out, frozen, thawed, moved back
+before:           MainPID=4898 ControlGroup=/system.slice/w5s5svc.service ActiveState=active SubState=running 
+moved pid 4898: 0::/w5s5-sd
+frozen (frozen 1): MainPID=4898 ControlGroup=/system.slice/w5s5svc.service ActiveState=active SubState=running 
+unit cgroup dir exists: yes; pid 4898 alive, state S
+● w5s5svc.service - /usr/bin/sleep 600
+     Loaded: loaded (/run/systemd/transient/w5s5svc.service; transient)
+  Transient: yes
+     Active: active (running) since Tue 2026-12-01 17:49:50 EST; 3s ago
+   Main PID: 4898 (sleep)
+      Tasks: 0 (limit: 24469)
+     Memory: 196.0K (peak: 292.0K)
+        CPU: 1ms
+moved back: 0::/system.slice/w5s5svc.service
+after:            MainPID=4898 ControlGroup=/system.slice/w5s5svc.service ActiveState=active SubState=running 
+after stop:       MainPID=0 ControlGroup= ActiveState=inactive SubState=dead ; pid 4898 gone
+--- A2. the same with a child cgroup INSIDE the service's cgroup
+moved pid 4928: 0::/system.slice/w5s5svc3.service/w5s5-child
+frozen (frozen 1): MainPID=4928 ControlGroup=/system.slice/w5s5svc3.service ActiveState=active SubState=running 
+     Active: active (running) since Tue 2026-12-01 17:49:54 EST; 3s ago
+   Main PID: 4928 (sleep)
+      Tasks: 1 (limit: 24469)
+     Memory: 204.0K (peak: 292.0K)
+        CPU: 1ms
+moved back, child removed
+after:            MainPID=4928 ControlGroup=/system.slice/w5s5svc3.service ActiveState=active SubState=running 
+--- B. systemctl stop while the main process is away and frozen (TimeoutStopSec=5)
+stop returned after 0 s: MainPID=0 ControlGroup= ActiveState=inactive SubState=dead ; pid 4947 gone; frozen 1
+after thaw: pid 4947 gone
+--- C. a login session (logind scope)
+sleep pid 4800 in /user.slice/user-1000.slice/session-5.scope (logind session 5)
+scope procs: 1551 1554 4800 4842 4885 
+before:                 ControlGroup=/user.slice/user-1000.slice/session-5.scope ActiveState=active SubState=running 
+before, logind:         Scope=session-5.scope Leader=1551 Active=yes State=active 
+- C1. move only the sleep, freeze 2 s, thaw, move back
+frozen:                 ControlGroup=/user.slice/user-1000.slice/session-5.scope ActiveState=active SubState=running 
+frozen, logind:         Scope=session-5.scope Leader=1551 Active=yes State=active 
+moved back: 0::/user.slice/user-1000.slice/session-5.scope
+after:                  ControlGroup=/user.slice/user-1000.slice/session-5.scope ActiveState=active SubState=running 
+- C1b. a child cgroup INSIDE the scope: move every process of the scope into it, freeze, daemon-reload, thaw, move back
+scope cgroup.subtree_control: ''
+mkdir /sys/fs/cgroup/user.slice/user-1000.slice/session-5.scope/w5s5-child: OK
+frozen (frozen 1): ControlGroup=/user.slice/user-1000.slice/session-5.scope ActiveState=active SubState=running 
+frozen, logind:         Scope=session-5.scope Leader=1551 Active=yes State=active 
+after daemon-reload:    ControlGroup=/user.slice/user-1000.slice/session-5.scope ActiveState=active SubState=running ; child procs: 1551 1554 4842 4885 4800 ; frozen 1
+child removed
+after:                  ControlGroup=/user.slice/user-1000.slice/session-5.scope ActiveState=active SubState=running ; scope procs: 1551 1554 4842 4885 4800 
+after, logind:          Scope=session-5.scope Leader=1551 Active=yes State=active 
+- C2. move every process of the scope, freeze 3 s, thaw, move back
+frozen:                 ControlGroup= ActiveState=inactive SubState=dead 
+frozen, logind:         Scope=session-5.scope Leader=1551 Active=yes State=active 
+scope cgroup dir exists: no
+  list-sessions: 5 1000 jeff   n/a active no 
+moved back 0 of 5 processes
+after:                  ControlGroup= ActiveState=inactive SubState=dead 
+after, logind:          Scope=session-5.scope Leader=1551 Active=yes State=active 
+  pid 1551 alive, state S cgroup 0::/w5s5-sd
+  pid 1554 alive, state S cgroup 0::/w5s5-sd
+  pid 4842 alive, state S cgroup 0::/w5s5-sd
+  pid 4885 alive, state S cgroup 0::/w5s5-sd
+  pid 4800 alive, state S cgroup 0::/w5s5-sd
+--- D. the same mkdir from a service with ProtectControlGroups=yes
+mkdir: cannot create directory ‘/sys/fs/cgroup/w5s5-pcg’: Read-only file system
+cleanup: spike cgroup removed

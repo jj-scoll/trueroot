@@ -1,0 +1,15 @@
+# Records, once per boot, whether trueroot came back fully (tier T2, status
+# 0, no5lvl on la57 CPUs) in /var/log/trueroot-dogfood/postboot.jsonl.
+# The unit fails when the check does, so `systemctl --failed` shows it too.
+[Unit]
+Description=trueroot dogfood: post-boot health record
+After=trueroot.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/trueroot-dogfood/postboot-check.sh
+# The check waits up to 120 s for the daemon.
+TimeoutStartSec=180
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,22 @@
+title: cloud instance metadata request
+id: trueroot.cred.imds_request
+status: experimental
+description: curl or wget aimed at a cloud instance metadata endpoint (AWS, GCP, Alibaba, AWS IPv6).
+author: trueroot
+license: MIT
+logsource:
+  category: process_creation
+  product: linux
+detection:
+  selection_image:
+    Image|endswith:
+      - /curl
+      - /wget
+  selection_endpoint:
+    CommandLine|contains:
+      - 169.254.169.254
+      - metadata.google.internal
+      - 100.100.100.200
+      - 'fd00:ec2::254'
+  condition: selection_image and selection_endpoint
+level: high

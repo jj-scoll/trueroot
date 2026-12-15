@@ -1,0 +1,432 @@
+//! Task 11 scenario: a ring-buffer overflow is reported, at once, in a
+//! coverage event that agrees with `status.json`. EDR item 4 scenario: ring
+//! records that never arrive are `drops.seq_gap` and `tamper: ring_gap`.
+
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, ensure};
+use aya::maps::{Map, MapData, PerCpuArray, PerCpuValues};
+use trueroot_common::maps;
+use trueroot_events::{Coverage, CoverageStatus, Event, Tamper};
+
+use super::Scenario;
+use super::loader::{fresh, start_ready};
+use crate::ctx::{Ctx, PIN_ROOT};
+
+pub const SCENARIOS: &[Scenario] = &[
+    Scenario {
+        name: "ringbuf_overflow_emits_coverage",
+        distros: &[],
+        run: ringbuf_overflow_emits_coverage,
+    },
+    Scenario {
+        name: "ring_gap_detected",
+        distros: &[],
+        run: ring_gap_detected,
+    },
+    Scenario {
+        name: "canary_round_trips",
+        distros: &[],
+        run: canary_round_trips,
+    },
+    Scenario {
+        name: "canary_late_under_consumer_pause",
+        distros: &[],
+        run: canary_late_under_consumer_pause,
+    },
+    Scenario {
+        name: "canary_missing_when_exec_blinded",
+        distros: &[],
+        run: canary_missing_when_exec_blinded,
+    },
+    Scenario {
+        name: "canary_quiet_under_ring_flood",
+        distros: &[],
+        run: canary_quiet_under_ring_flood,
+    },
+];
+
+/// At most this many `/bin/true` execs.
+const EXECS: u32 = 20_000;
+/// The helper gives up after this long even if it has not run [`EXECS`]
+/// (a slow emulated guest); overflow only needs the first few hundred.
+const FLOOD_BUDGET: Duration = Duration::from_secs(60);
+/// The consumer pause (`--test-pause-consumer-ms`).
+const PAUSE: Duration = Duration::from_millis(3000);
+/// A coverage event must appear this soon after the drops.
+const WITHIN: Duration = Duration::from_secs(10);
+
+pub(super) fn coverage(e: &Event) -> Option<&Coverage> {
+    e.lineage.as_ref()?.coverage.as_ref()
+}
+
+pub(super) fn is_coverage(e: &Event) -> bool {
+    e.event.action == "coverage"
+}
+
+/// Runs `/bin/true` up to [`EXECS`] times (or until [`FLOOD_BUDGET`]),
+/// stopping early once `done()` holds (checked every 100 execs).
+fn flood(done: impl Fn() -> bool) -> Result<u32> {
+    let start = Instant::now();
+    let mut n = 0;
+    while n < EXECS && start.elapsed() < FLOOD_BUDGET {
+        if n % 100 == 0 && n > 0 && done() {
+            break;
+        }
+        let status = Command::new("/bin/true")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .context("running /bin/true")?;
+        ensure!(status.success(), "/bin/true exited {status}");
+        n += 1;
+    }
+    Ok(n)
+}
+
+/// A 64 KiB ring with a consumer paused for 3 s overflows under the flood.
+/// `coverage_interval_s` is an hour, so every event after the first can only
+/// be the immediate, change-triggered one.
+fn ringbuf_overflow_emits_coverage(ctx: &Ctx) -> Result<()> {
+    fresh()?;
+    let (d, _) = start_ready(
+        ctx,
+        "ringbuf_bytes = 65536\ncoverage_interval_s = 3600\n",
+        &["--test-pause-consumer-ms", &PAUSE.as_millis().to_string()],
+    )?;
+    let ready = Instant::now();
+
+    // The 3 s pause starts when the reader thread starts, which is before the
+    // first status write `start_ready` waits for, so the flood begins inside
+    // the window with ~2.9 s to spare; overflow needs only the first few
+    // hundred execs. The flood runs until the pause is surely over and
+    // `status.json` (read from the kernel counters each heartbeat) shows
+    // exec drops, not for a fixed count.
+    let ran = flood(|| {
+        ready.elapsed() >= PAUSE
+            && ctx
+                .status_json()
+                .is_ok_and(|s| s["drops"]["exec"].as_u64() > Some(0))
+    })?;
+    println!("ran {ran} execs of /bin/true");
+
+    let first = ctx
+        .wait_event(
+            |e| is_coverage(e) && coverage(e).is_some_and(|c| c.kernel_drops.exec > 0),
+            WITHIN,
+        )
+        .context("no coverage event with kernel_drops.exec > 0")?;
+    let c = coverage(&first).context("coverage event without coverage data")?;
+    ensure!(
+        c.status == CoverageStatus::Degraded,
+        "new drops must read degraded, got {}",
+        c.status.as_str()
+    );
+
+    // The drops have stopped (the consumer resumed and the flood is over):
+    // wait until two heartbeats' status writes agree on drops.exec, so the
+    // last change has been reported, then compare with the status file the
+    // same daemon writes.
+    let deadline = Instant::now() + WITHIN;
+    let mut last = (0u64, None::<u64>);
+    let exec = loop {
+        let status = ctx.status_json()?;
+        let beat = status["heartbeat_ns"].as_u64().unwrap_or(0);
+        let exec = status["drops"]["exec"]
+            .as_u64()
+            .context("status.json has no drops.exec")?;
+        if beat > last.0 {
+            if last.1 == Some(exec) {
+                break exec;
+            }
+            last = (beat, Some(exec));
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "status.json drops.exec still changing after {WITHIN:?}: {exec}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    ensure!(exec > 0, "status.json drops.exec is {exec}");
+    // A refused reserve stamps no sequence (EDR item 4): an overflow is not
+    // a ring gap.
+    let status = ctx.status_json()?;
+    ensure!(
+        status["drops"]["seq_gap"].as_u64() == Some(0),
+        "an overflow must not read as a ring gap: drops.seq_gap {}",
+        status["drops"]["seq_gap"]
+    );
+    let matching = ctx
+        .wait_event(
+            |e| is_coverage(e) && coverage(e).is_some_and(|c| c.kernel_drops.exec == exec),
+            WITHIN,
+        )
+        .with_context(|| format!("no coverage event with kernel_drops.exec == {exec}"))?;
+    println!(
+        "coverage event {} reports kernel_drops.exec {exec}, as status.json does",
+        matching.event.id
+    );
+
+    // The same event reached the store: `trueroot coverage` reads it there.
+    let deadline = Instant::now() + WITHIN;
+    loop {
+        let out = ctx.trueroot_cli(&["coverage", "--json"]);
+        if out.status.success()
+            && let Ok(e) = serde_json::from_slice::<Event>(&out.stdout)
+            && coverage(&e).is_some_and(|c| c.kernel_drops.exec > 0)
+        {
+            break;
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "`trueroot coverage` shows no event with drops within {WITHIN:?}: exit {:?}, {}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+
+    drop(d);
+    fresh()
+}
+
+/// Counters each CPU's `SEQ` skips in [`ring_gap_detected`].
+const SKIP: u64 = 1000;
+
+/// EDR item 4: stands in for a rootkit that discards reserved records (a
+/// hook on `bpf_ringbuf_submit`) by moving every CPU's pinned `SEQ` counter
+/// [`SKIP`] ahead, so [`SKIP`] sequences per CPU are never delivered. The
+/// reader's flush to a later `SEQ` reading counts them: `status.json`
+/// `drops.seq_gap` reaches at least [`SKIP`] / 2 and an immediate coverage
+/// event reads degraded with `tamper: ring_gap`.
+fn ring_gap_detected(ctx: &Ctx) -> Result<()> {
+    fresh()?;
+    let (d, _) = start_ready(ctx, "coverage_interval_s = 3600\n", &[])?;
+    // The reader takes its baseline `SEQ` reading when its thread starts,
+    // before the first status write `start_ready` waits for.
+    let status = ctx.status_json()?;
+    ensure!(
+        status["drops"]["seq_gap"].as_u64() == Some(0),
+        "a fresh daemon reads drops.seq_gap {}",
+        status["drops"]["seq_gap"]
+    );
+
+    let pin = std::path::Path::new(PIN_ROOT).join("maps").join(maps::SEQ);
+    let data = MapData::from_pin(&pin).with_context(|| format!("opening {}", pin.display()))?;
+    let mut seq: PerCpuArray<MapData, u64> =
+        PerCpuArray::try_from(Map::PerCpuArray(data)).context("SEQ as PerCpuArray<u64>")?;
+    let now = seq.get(&0, 0).context("reading SEQ[0]")?;
+    let ahead: Vec<u64> = now.iter().map(|v| v + SKIP).collect();
+    println!("moving SEQ on {} CPUs by {SKIP}", ahead.len());
+    seq.set(0, PerCpuValues::try_from(ahead)?, 0)
+        .context("writing SEQ[0]")?;
+    // Some records after the skip (the flush does not need them: it counts
+    // a CPU that delivers nothing).
+    let ran = flood(|| true)?;
+    println!("ran {ran} execs of /bin/true");
+
+    // A stamp racing the read and the write above can shrink one CPU's skip
+    // only by the few records it stamped in between.
+    let deadline = Instant::now() + WITHIN;
+    let gap = loop {
+        let gap = ctx.status_json()?["drops"]["seq_gap"].as_u64().unwrap_or(0);
+        if gap >= SKIP / 2 {
+            break gap;
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "status.json drops.seq_gap still {gap} after {WITHIN:?}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    println!("status.json drops.seq_gap {gap}");
+
+    let e = ctx
+        .wait_event(
+            |e| {
+                is_coverage(e)
+                    && coverage(e).is_some_and(|c| {
+                        c.kernel_drops.seq_gap >= SKIP / 2 && c.tamper.contains(&Tamper::RingGap)
+                    })
+            },
+            WITHIN,
+        )
+        .context("no coverage event with kernel_drops.seq_gap and tamper ring_gap")?;
+    let c = coverage(&e).context("coverage event without coverage data")?;
+    ensure!(
+        c.status == CoverageStatus::Degraded,
+        "a ring gap must read degraded, got {}",
+        c.status.as_str()
+    );
+    println!(
+        "coverage event {} reports seq_gap {} with tamper ring_gap",
+        e.event.id, c.kernel_drops.seq_gap
+    );
+
+    drop(d);
+    fresh()
+}
+
+/// A canary every 2 s, judged after 1 s (item 8 D).
+const CANARY_CFG: &str =
+    "canary_interval_s = 2\ncanary_deadline_ms = 1000\ncoverage_interval_s = 3600\n";
+/// How long each canary scenario watches.
+const CANARY_WATCH: Duration = Duration::from_secs(25);
+
+/// `status.json` `canary`, printed.
+fn canary_status(ctx: &Ctx) -> Result<serde_json::Value> {
+    let c = ctx.status_json()?["canary"].clone();
+    ensure!(c.is_object(), "status.json has no canary block");
+    Ok(c)
+}
+
+/// Watches [`CANARY_WATCH`]: `canary_missing` must never be in
+/// `status.json` `tamper`. Returns the last `canary` block.
+fn watch_no_missing(ctx: &Ctx) -> Result<serde_json::Value> {
+    let end = Instant::now() + CANARY_WATCH;
+    while Instant::now() < end {
+        let s = ctx.status_json()?;
+        let tamper = s["tamper"].to_string();
+        ensure!(
+            !tamper.contains("canary_missing"),
+            "tamper {tamper} with canary {}",
+            s["canary"]
+        );
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    let c = canary_status(ctx)?;
+    println!("canary: {c}");
+    Ok(c)
+}
+
+fn field(c: &serde_json::Value, k: &str) -> u64 {
+    c[k].as_u64().unwrap_or(0)
+}
+
+/// Item 8 D, healthy: about a dozen rounds come back, every one judged ok
+/// with `rtt_ms` under 500, and no canary reaches the ECS file (the
+/// matcher drops them before the sinks).
+fn canary_round_trips(ctx: &Ctx) -> Result<()> {
+    fresh()?;
+    let (d, _) = start_ready(ctx, CANARY_CFG, &[])?;
+    let c = watch_no_missing(ctx)?;
+    ensure!(c["state"] == "ok", "canary state {}, want ok", c["state"]);
+    for k in ["missed", "late", "exit_missing", "spawn_errors"] {
+        ensure!(field(&c, k) == 0, "canary.{k} is {}, want 0", c[k]);
+    }
+    let rtt = field(&c, "rtt_ms");
+    ensure!(rtt < 500, "canary rtt_ms {rtt}, want under 500");
+    ensure!(c["last_ok"].is_string(), "no canary.last_ok");
+    let leaked = ctx.events_matching(|e| {
+        e.process
+            .as_ref()
+            .is_some_and(|p| p.args.get(1).is_some_and(|a| a == "canary"))
+    });
+    ensure!(
+        leaked.is_empty(),
+        "{} canary exec(s) reached the ECS file, first {:?}",
+        leaked.len(),
+        leaked[0].event.id
+    );
+    drop(d);
+    fresh()
+}
+
+/// Item 8 D: rounds issued while the consumer is paused
+/// (`--test-pause-consumer-ms 8000`) are late, never missing, and rounds
+/// come back ok once it resumes.
+fn canary_late_under_consumer_pause(ctx: &Ctx) -> Result<()> {
+    fresh()?;
+    let (d, _) = start_ready(ctx, CANARY_CFG, &["--test-pause-consumer-ms", "8000"])?;
+    let c = watch_no_missing(ctx)?;
+    ensure!(
+        field(&c, "late") >= 1,
+        "no late round during the pause: {c}"
+    );
+    ensure!(field(&c, "missed") == 0, "a missed round: {c}");
+    ensure!(
+        c["state"] == "ok",
+        "canary state {} after the pause, want ok",
+        c["state"]
+    );
+    drop(d);
+    fresh()
+}
+
+/// Parallel flood threads in [`canary_quiet_under_ring_flood`]: twice the
+/// legs' 4 vCPUs. One serial flooder never overflowed even a 16 KiB ring.
+const FLOODERS: usize = 8;
+
+/// Item 8 D: an exec flood into a 16 KiB ring (`drops.exec` may move) never
+/// reads as `canary_missing`; a round it delays is late. One flooder into
+/// 64 KiB never overflowed (20,000 execs, `drops.exec` 0 on fedora and
+/// ubuntu2404).
+fn canary_quiet_under_ring_flood(ctx: &Ctx) -> Result<()> {
+    fresh()?;
+    let cfg = format!("ringbuf_bytes = 16384\n{CANARY_CFG}");
+    let (d, _) = start_ready(ctx, &cfg, &[])?;
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flooders: Vec<_> = (0..FLOODERS)
+        .map(|_| {
+            let stop = stop.clone();
+            std::thread::spawn(move || flood(|| stop.load(std::sync::atomic::Ordering::Relaxed)))
+        })
+        .collect();
+    let watched = watch_no_missing(ctx);
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let mut ran = 0;
+    for f in flooders {
+        ran += f.join().map_err(|_| anyhow::anyhow!("flood panicked"))??;
+    }
+    let c = watched?;
+    let drops = ctx.status_json()?["drops"]["exec"].clone();
+    println!("ran {ran} execs; drops.exec {drops}; canary {c}");
+    ensure!(field(&c, "missed") == 0, "a missed round under load: {c}");
+    drop(d);
+    fresh()
+}
+
+/// Item 8 D: with exec and exit records swallowed and no loss counted
+/// (`--test-blind-exec`, standing in for a detached or no-op exec program,
+/// which cannot be staged: a `tp_btf` link has no detach), the first round
+/// is `missing`: `tamper: canary_missing` in `status.json` and a degraded
+/// coverage event, while `drops.exec` and `drops.seq_gap` stay 0.
+fn canary_missing_when_exec_blinded(ctx: &Ctx) -> Result<()> {
+    fresh()?;
+    let (d, _) = start_ready(ctx, CANARY_CFG, &["--test-blind-exec"])?;
+    let e = ctx
+        .wait_event(
+            |e| {
+                is_coverage(e)
+                    && coverage(e).is_some_and(|c| c.tamper.contains(&Tamper::CanaryMissing))
+            },
+            WITHIN,
+        )
+        .context("no coverage event with tamper canary_missing")?;
+    let cov = coverage(&e).context("coverage event without coverage data")?;
+    ensure!(
+        cov.status == CoverageStatus::Degraded,
+        "a missing canary must read degraded, got {}",
+        cov.status.as_str()
+    );
+    let s = ctx.status_json()?;
+    let c = &s["canary"];
+    println!("canary: {c}; tamper {}", s["tamper"]);
+    ensure!(
+        c["state"] == "missing",
+        "canary state {}, want missing",
+        c["state"]
+    );
+    ensure!(field(c, "missed") >= 1, "canary.missed is {}", c["missed"]);
+    for k in ["exec", "seq_gap"] {
+        ensure!(
+            s["drops"][k].as_u64() == Some(0),
+            "drops.{k} {}: the blind must not read as loss",
+            s["drops"][k]
+        );
+    }
+    drop(d);
+    fresh()
+}

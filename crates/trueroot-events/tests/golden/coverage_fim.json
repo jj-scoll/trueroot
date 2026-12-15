@@ -1,0 +1,79 @@
+{
+  "@timestamp": "2026-11-24T12:00:00.123Z",
+  "ecs": {
+    "version": "9.5.0"
+  },
+  "event": {
+    "id": "01a20d6d-5a7b-7000-8000-000000000013",
+    "kind": "state",
+    "category": [
+      "host"
+    ],
+    "type": [
+      "info"
+    ],
+    "action": "coverage"
+  },
+  "lineage": {
+    "schema_version": 2,
+    "coverage": {
+      "status": "full",
+      "tier": "T2",
+      "tier_reasons": [],
+      "hooks_attached": [
+        "sched_process_exec",
+        "file_open"
+      ],
+      "hooks_failed": [],
+      "kernel_drops": {
+        "exec": 0,
+        "exit": 0,
+        "policy_match": 0,
+        "scratch_miss": 0,
+        "tgid_map_full": 0
+      },
+      "userspace_drops": {
+        "telemetry": 0,
+        "alerts": 0
+      },
+      "store_degraded": false,
+      "objects": [],
+      "permanent_gaps": [],
+      "seeded": 0,
+      "seed_fixups": 0,
+      "catalogue_unmatchable": [],
+      "policy_generation": 7,
+      "fim": {
+        "state": "scan_only",
+        "capture": "scan_only",
+        "mode": "audit",
+        "watched_files": 120,
+        "watched_dirs": 14,
+        "dirty_roots": 0,
+        "lost_events": 0,
+        "hash_backlog": 0,
+        "skipped_by_size": 1,
+        "unreadable": 0,
+        "too_deep": 2,
+        "weak_accepts": 0,
+        "findings_open": 3,
+        "baseline_ok": true,
+        "baseline_head": {
+          "seq": 42,
+          "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        },
+        "truth_sources": [
+          {
+            "name": "rpm",
+            "state": "ok"
+          },
+          {
+            "name": "dpkg",
+            "state": "absent"
+          }
+        ],
+        "last_reconcile": "2026-11-24T11:59:00Z"
+      }
+    }
+  }
+}

@@ -1,0 +1,57 @@
+{
+  "@timestamp": "2026-11-24T12:00:00.123Z",
+  "ecs": {
+    "version": "9.5.0"
+  },
+  "event": {
+    "id": "01a20d6d-5a7b-7000-8000-000000000006",
+    "kind": "alert",
+    "category": [
+      "configuration"
+    ],
+    "type": [
+      "denied"
+    ],
+    "action": "self_protection",
+    "outcome": "failure"
+  },
+  "process": {
+    "entity_id": "01234567-4242-1000000000",
+    "pid": 4242,
+    "executable": "/usr/bin/example",
+    "parent": {
+      "entity_id": "01234567-4200-900000000",
+      "pid": 4200
+    }
+  },
+  "user": {
+    "id": "1000",
+    "effective": {
+      "id": "1000"
+    }
+  },
+  "rule": {
+    "id": "self.protect",
+    "name": "self.protect"
+  },
+  "lineage": {
+    "schema_version": 2,
+    "tags": [
+      "AGENT"
+    ],
+    "chain": [
+      "01234567-4200-900000000",
+      "01234567-4242-1000000000"
+    ],
+    "object_class": "trueroot.self",
+    "mode": "enforce",
+    "effective": "denied",
+    "self_protection": {
+      "hook": "bpf",
+      "target": "program load of type kprobe, probe-shaped",
+      "suppressed": 4,
+      "probe_shaped": true
+    },
+    "reason": "deny bpf on program load of type kprobe, probe-shaped by rule self.protect on class trueroot.self; mode enforce; 4 repeats since the previous record"
+  }
+}

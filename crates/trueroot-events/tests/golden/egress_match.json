@@ -1,0 +1,61 @@
+{
+  "@timestamp": "2026-11-24T12:00:00.123Z",
+  "ecs": {
+    "version": "9.5.0"
+  },
+  "event": {
+    "id": "01a20d6d-5a7b-7000-8000-000000000009",
+    "kind": "alert",
+    "category": [
+      "network"
+    ],
+    "type": [
+      "info"
+    ],
+    "action": "egress_match",
+    "outcome": "success"
+  },
+  "process": {
+    "entity_id": "01234567-4242-1000000000",
+    "pid": 4242,
+    "executable": "/usr/bin/example",
+    "parent": {
+      "entity_id": "01234567-4200-900000000",
+      "pid": 4200
+    }
+  },
+  "user": {
+    "id": "1000",
+    "effective": {
+      "id": "1000"
+    }
+  },
+  "rule": {
+    "id": "pkg-install-egress",
+    "name": "pkg-install-egress"
+  },
+  "lineage": {
+    "schema_version": 2,
+    "tags": [
+      "PKG_INSTALL"
+    ],
+    "chain": [
+      "01234567-4200-900000000",
+      "01234567-4242-1000000000"
+    ],
+    "mode": "audit",
+    "effective": "audit",
+    "policy_generation": 3,
+    "reason": "never_learned"
+  },
+  "destination": {
+    "ip": "93.184.216.34",
+    "port": 443,
+    "domain": "files.pythonhosted.org"
+  },
+  "network": {
+    "transport": "tcp",
+    "type": "ipv4",
+    "direction": "egress"
+  }
+}

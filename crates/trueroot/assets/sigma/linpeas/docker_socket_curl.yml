@@ -1,0 +1,18 @@
+title: raw Docker API over the socket
+id: trueroot.priv.docker_socket_curl
+status: experimental
+description: curl talking to the Docker daemon's Unix socket directly, a common container-escape step.
+author: trueroot
+license: MIT
+logsource:
+  category: process_creation
+  product: linux
+detection:
+  selection_image:
+    Image|endswith: /curl
+  selection_socket:
+    CommandLine|contains|all:
+      - '--unix-socket'
+      - docker.sock
+  condition: selection_image and selection_socket
+level: high

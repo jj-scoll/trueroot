@@ -1,0 +1,162 @@
+# Failure table (P2)
+
+What trueroot does when each part of it fails, and the VM scenario that
+proves it. `cargo xtask failure-table-check` (CI) fails when a `Test` cell
+names a scenario that `trueroot-vmtest list` does not know, so a row can't
+outlive its test. Only the rows for later work packages (W2, W5) may say
+`pending:W2` / `pending:W5`.
+
+| Condition | Resulting state | Test |
+|---|---|---|
+| Agent crash (`kill -9`) | Pinned links keep enforcing until `heartbeat_timeout_s`. In-kernel fail-open follows, then the watchdog unpins (loud ERR) | `k1_denials_continue_after_sigkill` |
+| Agent OOM | Same as a crash | `agent_oom_same_as_crash` |
+| Ring-buffer overflow | Verdicts unaffected; drops counted; coverage event within one tick | `ringbuf_overflow_emits_coverage` |
+| Ring records reserved and never delivered (a hook on `bpf_ringbuf_submit` discards them) | Counted in `drops.seq_gap` from the per-CPU ring sequence within about two `SEQ` checks (2 s each); `tamper: ring_gap`; coverage degraded at once | `ring_gap_detected` |
+| Exec telemetry delayed while the canary waits: consumer paused, ring overflow | Canary round `late` (inconclusive), `canary.late` counted; never `tamper: canary_missing` | `canary_late_under_consumer_pause`, `canary_quiet_under_ring_flood` |
+| Exec and exit records stop arriving with no loss counted (exec program detached or replaced, all tracepoint BPF suppressed) | Canary round `missing`; `tamper: canary_missing`; coverage degraded at once | `canary_missing_when_exec_blinded` |
+| Healthy sensor: canary execs every `canary_interval_s` | Every round `ok` with `canary.rtt_ms`; canary records dropped before the sinks (none in the ECS file) | `canary_round_trips` |
+| Verifier rejection after a kernel update | No partial attach of that group; tier drops (T2 → T1); coverage names the program | `verifier_reject_degrades_tier` |
+| A W1 file hook fails to attach or verify | Tier stays T2; the hook is in hooks_failed with its reason; its fentry twin records; classes naming it read audit; coverage degraded | `hook_reject_degrades_class`, `optional_offset_unresolved_keeps_tier` |
+| Launch-guard argument scan cannot finish | Unattended, non-allowlisted agent launch is denied in enforce and reported in audit; counted in guard_scan_incomplete; coverage degraded | `guard_scan_incomplete` |
+| Launch-guard argv not readable at bprm (5-level paging, no page_offset_base, memory encryption, failed self-test) | Guard is audit-only from the exec-time argv window; coverage names the reason; no deny | `guard_argv_unavailable`, `guard_selftest_fails_disarms` |
+| Corrupt policy | `check` rejects it, old maps stay live, generation unchanged | `corrupt_policy_keeps_old_maps` |
+| Daemon restart or upgrade | Links adopted without a gap; tags kept via the pinned maps | `restart_adopts_links_without_gap`, `tags_survive_daemon_restart` |
+| Root tamper (untagged root removes the pins) | Daemon detects it within 2 heartbeats, re-attaches and re-pins, and emits coverage `tamper: links_removed` (`links_replaced` for an impostor in a pin's place or in place of `links/`). Gap ≤ 2 s, documented. Not detected: `BPF_LINK_DETACH` by link id, removal of the `maps/` pins, root killing the daemon (see Notes). A tagged root (an agent's or a package install's lineage) is denied every one of these at T2 with enforcement on, and reported with it off (see Notes) | `root_tamper_unpin_detected`, `selfprot_tagged_denied` |
+| Daemon tgid stale after a crash | Self-protection covers whatever process reuses the pid for at most heartbeat_timeout_s, then every deny stops (stale heartbeat) | `selfprot_stale_tgid_expires` |
+| Enforcement armed on boots that never confirmed healthy (3 by default) | Daemon runs observe-only, coverage degraded with the reason on every clamped class; cleared only by `trueroot enforce rearm` | `boot_assess_fallback` |
+| Store disk full | Telemetry dropped and counted, `store_degraded=true`; verdicts unaffected; the ECS sink is unaffected only when it is on a different filesystem (with the defaults the store and ECS share `/var`, so a full store makes ECS evict its own chunks, by design); daemon alive | `store_disk_full_keeps_running` |
+| ECS disk full or burst | ECS evicts its own oldest chunks (past the cap on ENOSPC), keeps writing the newest events; burst telemetry over the rate limit is dropped and counted; coverage `degraded`; store and verdicts unaffected | `ecs_burst_bounded`, `ecs_disk_full_evicts_past_cap` |
+| ECS dir unwritable | Store, hooks and heartbeat unaffected; ECS closed, lines counted in `dropped_closed`, coverage `degraded`, `trueroot status` exits 1; recovers without restart once writable | `ecs_dir_unwritable_store_continues` |
+| Sigma rule does not load | That rule is skipped and counted; the others run; a failed reload keeps the previous set; `status` exits 1; coverage shows it (O5) | `sigma_bad_rule_skipped_and_counted` |
+| Detection overloaded or its thread dead | Verdicts, store and ECS feed unaffected; unevaluated events counted; coverage `degraded`; `status` exits 1 while the thread is dead | `sigma_overload_counts_unevaluated` |
+| Forward feed full, unwritable or over its rate | Store, ECS feed and verdicts unaffected; alert lines dropped and counted; coverage `degraded`; `status` exits 1 while closed | `forward_feed_alerts_only_bounded` |
+| Files changed while the agent was down | The start scan reports `fim.offline_change` for each, once; `fim.state = reconciling` (coverage `degraded`) until the scan is done | `fim_offline_change_reported_at_start` |
+| FIM state directory full or unwritable | The scan, store, ECS feed and heartbeat continue; the baseline is frozen and findings are still emitted; `fim.state = dirty`, coverage `degraded`; the baseline catches up without a restart once it can be written | `fim_state_full_keeps_running` |
+| Baseline chain broken or rolled back | One `fim.baseline_broken` finding, `baseline_ok = false`, coverage `degraded`; nothing is re-adopted until `trueroot fim accept --rebuild-baseline-after-break <id>`. Not detected: root rewriting the whole chain consistently | `fim_baseline_break_detected` |
+| Scanner-worker crash | The file in flight has no verdict: counted `unscanned.worker_crash`, never clean. The worker is replaced and the file retried once; a second crash on the same file caches `failed` for that cookie and epoch and emits `av_skip`. Hooks, verdict lookups, store and heartbeat are unaffected. With no worker for `av_strict_grace_s`, `state = down`, coverage `degraded` every tick, `status` exits 1, and strict mode drops to audit (`strict_suspended`); known-bad denies stay | `scanner_worker_crash_is_unscanned` |
+| Quarantine of a killed holder | (W2) | `pending:W2` |
+| Isolation-lease expiry | (W5) | `pending:W5` |
+| A net program fails to load or attach | File and exec tier unchanged; network state `partial` or `unavailable`; program in `hooks_failed`; coverage `degraded` | `net_attach_failure_is_coverage` |
+| Daemon dead and heartbeat stale (network) | The pinned net links keep counting until the watchdog removes them; after that no net program runs and every connect and DNS exchange proceeds (fail open) | `net_fail_open_on_watchdog` |
+| Flow map full | The connect or send proceeds; that destination is missing from the flow rows until the next drain empties the map; `net.kernel.flow_full` rises and a coverage event carries `network.drops.flow_full` | `net_flow_map_full_counted` |
+| DNS parser rejected by the verifier | Flows and tagged connects are still recorded; `cgroup_skb_ingress` in `hooks_failed`, network state `partial`, `dns_learning` `off`, coverage `degraded`; nothing is learned, so egress reports `dns_unavailable` and denies nothing | `dns_reject_falls_back` |
+| DNS-learning map full | The reply reaches the client; its new addresses are not learned (a tagged connect to one reads `never_learned`); `net.kernel.dns_full` rises and a coverage event carries `network.drops.dns_full` | `dns_map_full_counted` |
+| Resolver list empty or unreadable | Every program stays attached and network state stays `active`; `dns_learning` is `off` and a coverage event says so; replies are not parsed. A configured list with no usable address is an empty list, not a fallback to `/etc/resolv.conf` | `dns_reject_falls_back` |
+
+## Notes
+
+**Agent OOM.** `agent_oom_same_as_crash` runs the daemon in a transient
+systemd unit with `MemoryMax=128M` and the hidden, test-only
+`--test-alloc-balloon` flag, which makes the daemon allocate memory until the
+cgroup's OOM killer ends it. A memcg OOM kill is a SIGKILL, so the outcome is
+the crash row's. On a host with `vm.panic_on_oom=2` (the NixOS test VM sets it)
+even a cgroup-confined OOM panics the kernel, so the scenario sets it to 1 while
+it runs and restores it afterwards.
+
+**Root tamper: the 2 s gap.** The daemon checks every heartbeat (1 s) that
+each of its links is still pinned under `/sys/fs/bpf/trueroot/links/`:
+the pin must exist, must not be a symlink, and must open (`BPF_OBJ_GET`) as
+the very link the daemon holds (same link id; a map, a program or another
+link does not count). A pin that is gone is `links_removed`. Anything else in
+its place is `links_replaced`: a symlink, a directory, another BPF object, or
+a non-directory where `links/` belongs. bpffs has no regular files, so root
+cannot plant one (`EACCES`). In both cases the daemon logs an ERROR, removes
+any impostor, pins the link again and emits a coverage event with `tamper`
+naming the kind and status `degraded`. That event keeps the tamper even when
+the re-pin succeeds. `status.json` (`last_tamper`) and every later coverage
+event (`trueroot coverage`: `last tamper: ... at <time>`) keep the latest
+tamper until the daemon restarts.
+
+The gap is a gap in the pins, not in the hooks. The daemon holds an fd for
+every link it attached, so removing the pins detaches nothing while the
+daemon lives. "Re-attach" therefore needs no new attach: the re-pin uses
+those same links. What the gap does remove is crash survival. If the daemon
+dies in the up-to-2 s window between the removal and the re-pin, nothing pins
+the links and the kernel detaches them (fail-open), the same as after the
+watchdog unpins. `root_tamper_unpin_detected` checks three things: the
+trueroot program count never drops, the pins are back within 2 heartbeats,
+and the re-pinned links survive a `kill -9` of the daemon.
+
+An attacker with root can also kill the daemon itself. Tamper detection makes
+pin removal visible and short-lived. It does not stop a root attacker.
+
+Still undetected:
+
+- `BPF_LINK_DETACH` on a link by id (`bpftool link detach id N`). This
+  detaches the program while the pin and the daemon's fd stay, so the pin
+  check passes.
+- Removal of the `maps/` pins. Enforcement goes on while the daemon lives,
+  but a restarted daemon starts with empty maps (tags lost).
+- A tamper that is made and undone between two heartbeats.
+- Root killing the daemon. The watchdog and the heartbeat timeout handle that
+  (the crash row).
+
+**Self-protection (W1).** At T2, a lineage tagged `AGENT`, `PKG_INSTALL`,
+`AGENT_UNSAFE_LAUNCH` or `ORPHAN_OF` (not `PKG_MANAGER` or the web tags;
+the self class's rule) is refused, with `EPERM`, any signal but 0 to the
+daemon (`task_kill`), any ptrace access to it, including opens of
+`/proc/<pid>/mem` (`ptrace_access_check`; that open fails with `EACCES`),
+an open of its `/proc/<pid>/` or `task/<tid>/` `environ`, `maps`, `smaps`,
+`smaps_rollup`, `numa_maps`, `pagemap` or `auxv`, or of any of its `/proc`
+files for writing (`proc_file_open`, on `file_open`, before the 6.15+
+`CAP_PERFMON` read path), an unmount, a move or a mount onto the bpffs that
+holds the pins (`sb_umount`, `move_mount`, `sb_mount`), every
+read-write `BPF_OBJ_GET` of a pin (`bpf`; a read-only or write-only one
+is left to the kernel, which opens a link or program pin only read-write,
+and to `bpf_map`), a new fd for the daemon's links (`bpf`), maps
+(`bpf_map`) and programs (`bpf_prog`), by id or by pin, so
+`bpftool link detach id N` cannot get the link (these three answer
+`ENOENT`, not `EPERM`, so a tagged `bpftool prog list` skips trueroot's
+objects as if they were gone); a `BPF_PROG_LOAD` of a
+program that runs as kernel code (kprobe, tracepoint, perf_event,
+raw_tracepoint and its writable form, tracing, struct_ops, ext, lsm) or
+that from 6.13 can signal the daemon (sched_cls, xdp, cgroup_skb,
+syscall) (`bpf`), and a module or kexec
+image from a file (`kernel_read_file`) or from memory (`kernel_load_data`),
+or a module autoload such as `ip link add ... type dummy`
+(`kernel_module_request`; the `modprobe` the kernel starts is outside the
+lineage), so it cannot load kernel code that drops events; and, with
+`EACCES`, writes
+and namespace changes to the `trueroot.self` class (the pin root, the state
+directory, the config file, the catalogue, the binary and its unit file,
+and the tracefs `kprobe_events`, `uprobe_events` and `dynamic_events`),
+including a rename over one of those files. Each refusal is a
+`self_protection` or `policy_match` record, except that one process
+repeating the same refusal (same hook, target and detail; for the three
+by-id gets, the same hook, whatever the id) within 10 s of its record makes
+no new one: the repeats are counted, every one is still refused, and the
+next record after the 10 s carries the count
+(`lineage.self_protection.suppressed`). A refused `BPF_PROG_LOAD` of at
+most 8 instructions with no name, the shape of a libbpf feature probe, is
+marked `probe_shaped` and still refused and recorded. With `enforce_enabled = false`
+(the shipped default) nothing is refused and every case is reported with
+`effective: audit`. Below T2 the twelve process, `/proc`, mount, BPF and
+kernel-code hooks are not attached (`self_protection.state` is `off` with
+the reason); the file class still reports through the inode twins. Not
+stopped:
+
+- untagged root, which is the root tamper row above;
+- a tagged process asking PID 1 to stop the unit (`systemctl stop
+  trueroot`): systemd, not the tagged process, sends the signal;
+- anything while the heartbeat is stale: enforcement falls open, and so does
+  self-protection (with the G3, G4 and launch-guard denies;
+  `stale_heartbeat_fails_open_w1`, a stopped daemon, all refused again
+  within two heartbeats of it resuming);
+- a lazy unmount of, or a mount over, a directory above the pins' bpffs
+  (`umount -l /sys`, a mount on `/sys/fs`), and a `mount(2)` `MS_MOVE` of
+  it (older util-linux `mount --move`): those name the bpffs only through
+  an ancestor or a source string (see `docs/limitations.md`,
+  Self-protection);
+- the daemon's other `/proc` files read (`stat`, `status`, `cmdline`, what
+  `ps` reads), `process_madvise(2)` on it, and a `perf_event_open(2)`
+  kprobe or uprobe event, which needs no tracefs file.
+
+Until a VM run on each leg, the item-5 cases (`environ` through
+`oom_score_adj_write`, `umount_pins`, `move_mount_pins`, `mount_onto_pins`,
+`kprobe_events`, `uprobe_events`, `dynamic_events`) are written, not seen:
+fedora (7.2) read `/proc/<daemon>/environ` despite the ptrace hook's
+`denied` record before `proc_file_open` existed.
+
+**Store disk full.** `store_disk_full_keeps_running` puts `state_dir` (and so
+the store) on a 4 MiB tmpfs. The ECS sink (`/var/log/trueroot/ecs`) stays on
+another filesystem.

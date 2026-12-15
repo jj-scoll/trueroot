@@ -1,0 +1,83 @@
+=== guest
+VERSION_ID=45
+PRETTY_NAME="Fedora Linux 45 (Cloud Edition)"
+7.2.11-300.fc45.x86_64
+4
+cgroup fs: cgroup2fs
+=== staged files (hashes inside the guest)
+97ef7d76268679c0f1635789719740381b3b3254ff69130531f079ef9e7bf15b  /tmp/dp/dnsparse
+c01445a5f1c1fe7c471ba968b7a7c70a2eb6ed4616323b0ac02c97dcff66b697  /tmp/dp/dnsparse.bpf.o
+3aee74c072641044f83fd0b18f9f66a4517a4166c9319c91d95bd90587e60d3a  /tmp/dp/dnsparse-steps512.bpf.o
+d1f334fa2503bc9869233b5a3b2db3bf38ac569ab8f14c387ce19e2c05d9593d  /tmp/dp/vm-run.sh
+=== setup
+bpftool v7.7.0
+UDP listeners on port 53 before the run:
+UNCONN 0      0         127.0.0.54:53 0.0.0.0:*
+UNCONN 0      0      127.0.0.53%lo:53 0.0.0.0:*
+kernel.bpf_stats_enabled = 1
+=== run
+KERNEL 7.2.11-300.fc45.x86_64
+LOAD dns_in (cgroup_skb/ingress): verifier OK, prog id 172, verified_insns Some(172157), aya load() wall time 69.552 ms
+RAWLOAD log_level=4: result OK (errno 0), syscall wall time 84.354 ms, log:
+  stats| verification time 84185 usec
+  stats| stack depth 112 max 112
+  stats| insns processed 172157
+  stats| processed 172157 insns (limit 1000000) max_states_per_insn 31 total_states 6302 peak_states 407 mark_read 0
+CGROUP /sys/fs/cgroup/dnsparse-spike: attached ingress, this process moved in; responder socket created before the move
+CASE full_8cname_16a: PASS resp_len=428 delivered=yes prog_runs=1 | err=0 (ok) steps=187 rrs=24 chain=8 learned=16 offchain=0 ancount=24 | LEARNED entries=16 under final-name hash=16 (want 16 = 10.0.0.1..) | final_name=c8.example.test name_hash=0xb1984e8b4893b1e6 kernel_cur=0xb1984e8b4893b1e6 qhash=0xb6dbf62cead28d49 | brief's response
+  name_hash(start.example.test)=0xb6dbf62cead28d49
+  LEARNED h=0xb1984e8b4893b1e6 ip=10.0.0.14 ts=60265673899
+  LEARNED h=0xb1984e8b4893b1e6 ip=10.0.0.3 ts=60265670179
+  LEARNED h=0xb1984e8b4893b1e6 ip=10.0.0.9 ts=60265672397
+  LEARNED h=0xb1984e8b4893b1e6 ip=10.0.0.10 ts=60265672631
+  LEARNED h=0xb1984e8b4893b1e6 ip=10.0.0.5 ts=60265670826
+  LEARNED h=0xb1984e8b4893b1e6 ip=10.0.0.8 ts=60265672165
+  LEARNED h=0xb1984e8b4893b1e6 ip=10.0.0.4 ts=60265670552
+  LEARNED h=0xb1984e8b4893b1e6 ip=10.0.0.11 ts=60265672850
+  LEARNED h=0xb1984e8b4893b1e6 ip=10.0.0.1 ts=60265666697
+  LEARNED h=0xb1984e8b4893b1e6 ip=10.0.0.7 ts=60265671942
+  LEARNED h=0xb1984e8b4893b1e6 ip=10.0.0.6 ts=60265671696
+  LEARNED h=0xb1984e8b4893b1e6 ip=10.0.0.2 ts=60265669887
+  LEARNED h=0xb1984e8b4893b1e6 ip=10.0.0.16 ts=60265674349
+  LEARNED h=0xb1984e8b4893b1e6 ip=10.0.0.13 ts=60265673255
+  LEARNED h=0xb1984e8b4893b1e6 ip=10.0.0.15 ts=60265674111
+  LEARNED h=0xb1984e8b4893b1e6 ip=10.0.0.12 ts=60265673050
+CASE simple_1a: PASS resp_len=52 delivered=yes prog_runs=1 | err=0 (ok) steps=9 rrs=1 chain=0 learned=1 offchain=0 ancount=1 | LEARNED entries=1 under final-name hash=1 (want 1 = 10.0.0.1..) | final_name=start.example.test name_hash=0xb6dbf62cead28d49 kernel_cur=0xb6dbf62cead28d49 qhash=0xb6dbf62cead28d49
+CASE mixed_case: PASS resp_len=428 delivered=yes prog_runs=1 | err=0 (ok) steps=187 rrs=24 chain=8 learned=16 offchain=0 ancount=24 | LEARNED entries=16 under final-name hash=16 (want 16 = 10.0.0.1..) | final_name=c8.example.test name_hash=0xb1984e8b4893b1e6 kernel_cur=0xb1984e8b4893b1e6 qhash=0xb6dbf62cead28d49 | names in mixed case hash like lowercase
+CASE trunc_in_chain: PASS resp_len=92 delivered=yes prog_runs=1 | err=-1 (E_TRUNC) steps=42 rrs=3 chain=3 learned=0 offchain=0 ancount=24 | LEARNED entries=0 under final-name hash=0 (want 0 = 10.0.0.1..) | final_name=c8.example.test name_hash=0xb1984e8b4893b1e6 kernel_cur=0xe651b1dbbc371ae6 qhash=0xb6dbf62cead28d49 | datagram cut inside the 4th CNAME, ancount still 24
+CASE trunc_in_6th_a: PASS resp_len=260 delivered=yes prog_runs=1 | err=-1 (E_TRUNC) steps=127 rrs=13 chain=8 learned=5 offchain=0 ancount=24 | LEARNED entries=5 under final-name hash=5 (want 5 = 10.0.0.1..) | final_name=c8.example.test name_hash=0xb1984e8b4893b1e6 kernel_cur=0xb1984e8b4893b1e6 qhash=0xb6dbf62cead28d49 | cut inside the 6th A; the 5 complete A RRs before it are learned
+CASE ptr_self: PASS resp_len=52 delivered=yes prog_runs=1 | err=-2 (E_PTR) steps=5 rrs=0 chain=0 learned=0 offchain=0 ancount=1 | LEARNED entries=0 under final-name hash=0 (want 0 = 10.0.0.1..) | final_name=start.example.test name_hash=0xb6dbf62cead28d49 kernel_cur=0xb6dbf62cead28d49 qhash=0xb6dbf62cead28d49 | owner is a pointer to itself
+CASE ptr_label_loop: PASS resp_len=54 delivered=yes prog_runs=1 | err=-2 (E_PTR) steps=6 rrs=0 chain=0 learned=0 offchain=0 ancount=1 | LEARNED entries=0 under final-name hash=0 (want 0 = 10.0.0.1..) | final_name=start.example.test name_hash=0xb6dbf62cead28d49 kernel_cur=0xb6dbf62cead28d49 qhash=0xb6dbf62cead28d49 | owner 'x' + pointer back to its own start (x.x.x...)
+CASE ptr_mutual: PASS resp_len=66 delivered=yes prog_runs=1 | err=-2 (E_PTR) steps=10 rrs=0 chain=0 learned=0 offchain=0 ancount=2 | LEARNED entries=0 under final-name hash=0 (want 0 = 10.0.0.1..) | final_name=start.example.test name_hash=0xb6dbf62cead28d49 kernel_cur=0xb6dbf62cead28d49 qhash=0xb6dbf62cead28d49 | two pointers pointing at each other (needs one forward pointer)
+CASE ptr_ladder_20: PASS resp_len=104 delivered=yes prog_runs=1 | err=-3 (E_HOPS) steps=26 rrs=1 chain=0 learned=0 offchain=0 ancount=2 | LEARNED entries=0 under final-name hash=0 (want 0 = 10.0.0.1..) | final_name=start.example.test name_hash=0xb6dbf62cead28d49 kernel_cur=0xb6dbf62cead28d49 qhash=0xb6dbf62cead28d49 | legal backward pointers, 21 hops > MAX_HOPS 16
+CASE bad_label_type: PASS resp_len=53 delivered=yes prog_runs=1 | err=-4 (E_LABEL) steps=5 rrs=0 chain=0 learned=0 offchain=0 ancount=1 | LEARNED entries=0 under final-name hash=0 (want 0 = 10.0.0.1..) | final_name=start.example.test name_hash=0xb6dbf62cead28d49 kernel_cur=0xb6dbf62cead28d49 qhash=0xb6dbf62cead28d49 | label type 0b10 (reserved)
+CASE offchain_a: PASS resp_len=428 delivered=yes prog_runs=1 | err=0 (ok) steps=171 rrs=24 chain=8 learned=0 offchain=16 ancount=24 | LEARNED entries=0 under final-name hash=0 (want 0 = 10.0.0.1..) | final_name=c8.example.test name_hash=0xb1984e8b4893b1e6 kernel_cur=0xb1984e8b4893b1e6 qhash=0xb6dbf62cead28d49 | 16 A RRs owned by the query name, not the chain's final name
+CASE over_budget_8c_40a: PASS resp_len=812 delivered=yes prog_runs=1 | err=-7 (E_BUDGET) steps=256 rrs=35 chain=8 learned=27 offchain=0 ancount=48 | LEARNED entries=27 under final-name hash=27 (want 27 = 10.0.0.1..) | final_name=c8.example.test name_hash=0xb1984e8b4893b1e6 kernel_cur=0xb1984e8b4893b1e6 qhash=0xb6dbf62cead28d49 | expected 27 = floor((256 - 91) / 6) by step arithmetic
+CASES 12/12 pass
+STATS [runs, udp53, parsed_ok, err, budget] = [12, 12, 4, 7, 1]
+TIMING full_8cname_16a: exchanges=10000 resp_len=428 failures=0 delta_run_cnt=10000 delta_run_time_ns=44680972 avg_ns_per_run=4468 wall_ms=161
+  after full_8cname_16a, cumulative since load:
+  bpftool| 172: cgroup_skb  name dns_in  tag 5fe25d67ca802765  gpl run_time_ns 44723253 run_cnt 10012
+  bpftool| 	loaded_at 2026-11-25T01:55:24-0500  uid 0
+  bpftool| 	xlated 5992B  jited 3217B  memlock 8192B  map_ids 28,27,29,26
+  bpftool| 	btf_id 90
+  bpftool| 	pids dnsparse(2932)
+TIMING simple_1a: exchanges=10000 resp_len=52 failures=0 delta_run_cnt=10000 delta_run_time_ns=3515015 avg_ns_per_run=351 wall_ms=107
+  after simple_1a, cumulative since load:
+  bpftool| 172: cgroup_skb  name dns_in  tag 5fe25d67ca802765  gpl run_time_ns 48238268 run_cnt 20012
+  bpftool| 	loaded_at 2026-11-25T01:55:24-0500  uid 0
+  bpftool| 	xlated 5992B  jited 3217B  memlock 8192B  map_ids 28,27,29,26
+  bpftool| 	btf_id 90
+  bpftool| 	pids dnsparse(2932)
+STATS [runs, udp53, parsed_ok, err, budget] = [20012, 20012, 20004, 7, 1]
+CLEANUP detached, left and removed /sys/fs/cgroup/dnsparse-spike
+exit=0
+=== load-only: MAX_STEPS=512 variant
+KERNEL 7.2.11-300.fc45.x86_64
+LOAD dns_in (cgroup_skb/ingress): verifier OK, prog id 193, verified_insns Some(343553), aya load() wall time 115.274 ms
+RAWLOAD log_level=4: result OK (errno 0), syscall wall time 113.211 ms, log:
+  stats| verification time 113083 usec
+  stats| stack depth 112 max 112
+  stats| insns processed 343553
+  stats| processed 343553 insns (limit 1000000) max_states_per_insn 29 total_states 12656 peak_states 618 mark_read 0
+exit=0

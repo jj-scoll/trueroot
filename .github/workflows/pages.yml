@@ -1,0 +1,50 @@
+name: pages
+
+# Builds the mdBook docs site (site/build.py) and, once Pages is turned on,
+# publishes it. `build` always runs, so a broken page or internal link fails
+# here even while Pages is off. `deploy` waits for the owner to set the repo
+# variable PAGES_ENABLED=true (after Settings > Pages > Source: GitHub Actions).
+on:
+  push:
+    branches: [main]
+    paths:
+      - README.md
+      - docs/**
+      - site/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: DeterminateSystems/nix-installer-action@v23
+      # mdbook from the flake's pinned nixpkgs (the dev shell's version)
+      # without building the whole dev shell.
+      - run: nix shell --inputs-from . nixpkgs#mdbook nixpkgs#python3 -c python3 site/build.py
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: site/book
+
+  deploy:
+    needs: build
+    if: vars.PAGES_ENABLED == 'true' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v5

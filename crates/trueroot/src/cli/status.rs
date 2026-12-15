@@ -1,0 +1,524 @@
+//! `trueroot status [--json]`: render `run_dir/status.json`.
+//!
+//! Exit 0 when the daemon is alive at T2 with a healthy pipeline, 1 when
+//! alive below T2 or with an unhealthy pipeline (not started, a thread died,
+//! the ECS sink or forward feed closed or out of space, the detection thread
+//! dead, or Sigma rules that failed to load) or with an antivirus scanner
+//! that is configured and not running, 3 when it is not running (no status
+//! file, or its pid is dead). Drop and scanner counters never affect the
+//! exit code.
+
+use std::fmt::Write as _;
+use std::fs;
+use std::io::ErrorKind;
+use std::path::Path;
+
+use super::{EXIT_ERROR, EXIT_NOT_RUNNING, EXIT_PERMISSION, sanitize};
+use crate::clock::{Clock, SystemClock};
+use crate::config::Config;
+use crate::probe::{self, Tier, TierDecision};
+use crate::status::{self, EcsStatus, SigmaStatus, Status};
+use crate::watchdog;
+
+pub fn run(cfg: &Config, json: bool) -> u8 {
+    let path = cfg.run_dir.join(status::FILE_NAME);
+    let raw = match fs::read(&path) {
+        Ok(r) => r,
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            return not_running(json, &format!("no status file at {}", path.display()));
+        }
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+            eprintln!(
+                "trueroot: permission denied reading {}: run as root, e.g. with sudo",
+                path.display()
+            );
+            return EXIT_PERMISSION;
+        }
+        Err(e) => {
+            eprintln!("trueroot: reading {}: {e}", path.display());
+            return EXIT_ERROR;
+        }
+    };
+    let st: Status = match serde_json::from_slice(&raw) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("trueroot: {} does not parse: {e}", path.display());
+            return EXIT_ERROR;
+        }
+    };
+    if !pid_alive(st.pid, &cfg.pid_path()) {
+        return not_running(
+            json,
+            &format!("pid {} from {} is dead", st.pid, path.display()),
+        );
+    }
+
+    let age_ns = heartbeat_age_ns(&SystemClock, st.heartbeat_ns);
+    let (decision, tier) = decision(&st);
+    if json {
+        let v = serde_json::json!({
+            "running": true,
+            "tier_line": probe::status_line(&decision),
+            "heartbeat_age_ns": age_ns,
+            "status": st,
+        });
+        match serde_json::to_string_pretty(&v) {
+            Ok(s) => println!("{s}"),
+            Err(e) => {
+                eprintln!("trueroot: {e}");
+                return EXIT_ERROR;
+            }
+        }
+    } else {
+        print!(
+            "{}",
+            render(&st, &decision, age_ns, cfg.heartbeat_timeout_s)
+        );
+    }
+    // A hung daemon (pid alive, heartbeat older than the timeout) is not
+    // healthy: it exits like a daemon below T2.
+    let stale = age_ns.is_some_and(|ns| ns / 1_000_000_000 > cfg.heartbeat_timeout_s);
+    let p = &st.pipeline;
+    let ecs_unhealthy = p.ecs.as_ref().is_some_and(|e| !e.open || e.last_write_full);
+    let forward_unhealthy = p
+        .forward
+        .as_ref()
+        .is_some_and(|f| !f.open || f.last_write_full);
+    // `sigma` is present exactly when `sigma_rules_dir` is configured.
+    let sigma_unhealthy = p
+        .sigma
+        .as_ref()
+        .is_some_and(|s| !s.alive || s.rules_failed > 0 || s.load_error.is_some());
+    let pipeline_unhealthy =
+        !p.started || !p.alive || ecs_unhealthy || forward_unhealthy || sigma_unhealthy;
+    // A configured scanner that is not running; its counters never count.
+    let scanner_unhealthy = st.scanner.as_ref().is_some_and(|s| s.state != "running");
+    u8::from(tier != Tier::T2 || stale || pipeline_unhealthy || scanner_unhealthy)
+}
+
+fn not_running(json: bool, why: &str) -> u8 {
+    if json {
+        println!("{}", serde_json::json!({ "running": false, "reason": why }));
+    } else {
+        println!("trueroot: not running ({why})");
+    }
+    EXIT_NOT_RUNNING
+}
+
+/// The pid is alive, and when a pid file exists it names the same process
+/// (a crashed daemon leaves its status file behind, and the pid may have
+/// been recycled).
+pub(crate) fn pid_alive(pid: u32, pid_path: &Path) -> bool {
+    let Ok(p) = i32::try_from(pid) else {
+        return false;
+    };
+    if p <= 0 {
+        return false;
+    }
+    // SAFETY: signal 0 only checks that the process exists.
+    let exists = unsafe { libc::kill(p, 0) } == 0
+        || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
+    exists && (!pid_path.exists() || watchdog::daemon_alive(pid_path))
+}
+
+/// `None` before the first heartbeat or when the boot clock is unreadable.
+fn heartbeat_age_ns(clock: &dyn Clock, heartbeat_ns: u64) -> Option<u64> {
+    if heartbeat_ns == 0 {
+        return None;
+    }
+    Some(clock.boot_ns()?.saturating_sub(heartbeat_ns))
+}
+
+fn decision(st: &Status) -> (TierDecision, Tier) {
+    let mut reasons = st.reasons.clone();
+    let tier = st.tier.parse().unwrap_or_else(|()| {
+        reasons.push(format!("unrecognised tier {:?} in status file", st.tier));
+        Tier::Tx
+    });
+    (TierDecision { tier, reasons }, tier)
+}
+
+fn names(v: &[String]) -> String {
+    if v.is_empty() {
+        "none".to_owned()
+    } else {
+        v.iter().map(|s| sanitize(s)).collect::<Vec<_>>().join(", ")
+    }
+}
+
+pub fn render(st: &Status, d: &TierDecision, age_ns: Option<u64>, timeout_s: u64) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "{}", sanitize(&probe::status_line(d)));
+    for r in &d.reasons {
+        let _ = writeln!(out, "reason: {}", sanitize(r));
+    }
+    let _ = writeln!(out, "pid: {}", st.pid);
+    match age_ns {
+        None => {
+            let _ = writeln!(out, "heartbeat: none yet");
+        }
+        Some(ns) => {
+            let secs = ns / 1_000_000_000;
+            let stale = if secs > timeout_s {
+                format!(" STALE (timeout {timeout_s}s)")
+            } else {
+                String::new()
+            };
+            let _ = writeln!(out, "heartbeat: {secs}s ago{stale}");
+        }
+    }
+    let err = st
+        .policy
+        .last_error
+        .as_deref()
+        .map_or("none".into(), sanitize);
+    let _ = writeln!(
+        out,
+        "policy: generation {}, last error: {err}",
+        st.policy.generation
+    );
+    if let Some(e) = &st.enforcement {
+        let line = match (e.configured, e.armed, e.reason.as_deref()) {
+            (false, ..) => "off (enforce_enabled = false)".to_owned(),
+            (true, true, _) => "armed".to_owned(),
+            (true, false, r) => format!(
+                "observe-only ({}; run \"trueroot enforce rearm\")",
+                sanitize(r.unwrap_or("no reason recorded"))
+            ),
+        };
+        let _ = writeln!(out, "enforcement: {line}");
+    }
+    let _ = writeln!(out, "hooks attached: {}", names(&st.hooks_attached));
+    let _ = writeln!(out, "hooks failed: {}", names(&st.hooks_failed));
+    if let Some(n) = &st.net {
+        let k = &n.kernel;
+        let _ = writeln!(
+            out,
+            "net: {}; dns learning {}; egress {}; resolver grade {}; connects {}, sends {}, unspecified udp connects {}, sends with no address {}, dns replies {}, learned {}, would deny {}",
+            sanitize(&n.state),
+            sanitize(&n.dns_learning),
+            sanitize(&n.egress),
+            n.resolver_grade.as_deref().map_or("none".into(), sanitize),
+            k.conn_seen,
+            k.send_seen,
+            k.udp_connect_unspec,
+            k.udp_send_unspec,
+            k.dns_seen,
+            k.dns_learned,
+            k.egress_would_deny
+        );
+        let _ = writeln!(
+            out,
+            "net drops: ring_full {} flow_full {} dns_full {} dns_budget {} dns_truncated {} dns_malformed {} dns_busy {} dns_sock_full {} unattributed {} name_table_evicted {}",
+            k.ring_full,
+            k.flow_full,
+            k.dns_full,
+            k.dns_budget,
+            k.dns_truncated,
+            k.dns_malformed,
+            k.dns_busy,
+            k.dns_sock_full,
+            n.user.unattributed,
+            n.user.name_table_evicted
+        );
+    }
+    let dr = &st.drops;
+    let _ = writeln!(
+        out,
+        "drops: exec {}, exit {}, policy_match {}, scratch_miss {}, tgid_map_full {}, fork {}, argv_truncated {}, file_change {}",
+        dr.exec,
+        dr.exit,
+        dr.policy_match,
+        dr.scratch_miss,
+        dr.tgid_map_full,
+        dr.fork,
+        dr.argv_truncated,
+        dr.file_change
+    );
+    let _ = writeln!(
+        out,
+        "       guard_scan_incomplete {}, guard_argv_unreadable {}, ancestor_walk_truncated {}, dir_walk_truncated {}",
+        dr.guard_scan_incomplete,
+        dr.guard_argv_unreadable,
+        dr.ancestor_walk_truncated,
+        dr.dir_walk_truncated
+    );
+    let _ = writeln!(
+        out,
+        "catalogue: {} entries, {} unmatchable",
+        st.catalogue.entries, st.catalogue.unmatchable
+    );
+    if let Some(s) = &st.scanner {
+        let state = if s.state == "running" {
+            sanitize(&s.state)
+        } else {
+            sanitize(&s.state.to_uppercase())
+        };
+        let _ = writeln!(
+            out,
+            "scanner: {state}, mode {}, strict {}, backlog {}, unscanned {}",
+            sanitize(&s.mode),
+            sanitize(&s.strict),
+            s.backlog,
+            s.unscanned.total()
+        );
+    }
+    match &st.fim {
+        None => {
+            let _ = writeln!(out, "fim: disabled");
+        }
+        Some(f) => {
+            let broken = if f.baseline_ok {
+                ""
+            } else {
+                ", BASELINE BROKEN"
+            };
+            let _ = writeln!(
+                out,
+                "fim: {}, capture {}, mode {}, {} open findings, watching {} files and {} directories, {} lost, backlog {}{broken}",
+                sanitize(&f.state),
+                sanitize(&f.capture),
+                f.mode.as_str(),
+                f.findings_open,
+                f.watched_files,
+                f.watched_dirs,
+                f.lost_events(),
+                f.hash_backlog
+            );
+        }
+    }
+    render_response(&mut out, st, age_ns);
+    let p = &st.pipeline;
+    if !p.started {
+        let why = p
+            .error
+            .as_deref()
+            .map_or("no reason recorded".into(), sanitize);
+        let _ = writeln!(out, "pipeline: NOT STARTED, no event log is written: {why}");
+    } else {
+        let alive = if p.alive { "running" } else { "A THREAD DIED" };
+        let dd = &p.decode_drops;
+        let _ = writeln!(
+            out,
+            "pipeline: {alive}; decode drops truncated {}, unknown_kind {}, version {}; sink failures {}; clock fallbacks {}",
+            dd.truncated, dd.unknown_kind, dd.version, p.sink_failures, p.clock_fallbacks
+        );
+        let Some(e) = &p.ecs else {
+            let _ = writeln!(out, "ecs: not reported (older daemon)");
+            return out;
+        };
+        render_feed(&mut out, "ecs", e);
+        if let Some(f) = &p.forward {
+            render_feed(&mut out, "forward", f);
+        }
+        if let Some(s) = &p.sigma {
+            render_sigma(&mut out, s);
+        }
+    }
+    out
+}
+
+/// W5: one line per mark, one for the isolation and one for the last
+/// action; nothing while idle with response off. The lease left is
+/// measured from the heartbeat plus its age (both `CLOCK_BOOTTIME`).
+fn render_response(out: &mut String, st: &Status, age_ns: Option<u64>) {
+    let r = &st.response;
+    let now = st.heartbeat_ns.saturating_add(age_ns.unwrap_or(0));
+    let left = |until: u64| short_duration(until.saturating_sub(now) / 1_000_000_000);
+    for m in &r.marks {
+        let verb = if m.mode == "doom" { "kill" } else { "freeze" };
+        let _ = writeln!(
+            out,
+            "response: {verb} {} lease {}, {} forks denied",
+            sanitize(&m.session),
+            left(m.until_boot_ns),
+            m.denied_forks
+        );
+    }
+    if let Some(i) = &r.isolation {
+        let state = if i.state == "active" {
+            String::new()
+        } else {
+            format!(", {}", sanitize(&i.state).to_uppercase())
+        };
+        let _ = writeln!(
+            out,
+            "response: host isolated ({}), {} left, {} in / {} out blocked{state}",
+            sanitize(&i.mode),
+            left(i.until_boot_ns),
+            i.blocked_in,
+            i.blocked_out
+        );
+    }
+    if let Some(l) = &r.last {
+        let _ = writeln!(
+            out,
+            "response: last {} {} {}",
+            sanitize(&l.action),
+            sanitize(&l.phase),
+            l.outcome.as_deref().map_or("-".into(), sanitize)
+        );
+    }
+    if r.enabled && r.marks.is_empty() && r.isolation.is_none() && r.last.is_none() {
+        let _ = writeln!(out, "response: enabled, nothing live");
+    }
+}
+
+/// `3h59m`, `10m0s`, `42s`.
+fn short_duration(s: u64) -> String {
+    match (s / 3600, s % 3600 / 60, s % 60) {
+        (0, 0, s) => format!("{s}s"),
+        (0, m, s) => format!("{m}m{s}s"),
+        (h, m, _) => format!("{h}h{m}m"),
+    }
+}
+
+/// The detection stage's lines.
+fn render_sigma(out: &mut String, s: &SigmaStatus) {
+    let state = if s.alive { "running" } else { "THREAD DEAD" };
+    let _ = writeln!(
+        out,
+        "sigma: {state}, {} rules loaded, {} skipped (logsource), {} unsupported, {} failed",
+        s.rules_loaded, s.rules_skipped, s.rules_unsupported, s.rules_failed
+    );
+    if let Some(e) = &s.load_error {
+        let _ = writeln!(
+            out,
+            "sigma: RULES NOT LOADED (previous set kept): {}",
+            sanitize(e)
+        );
+    }
+    let _ = writeln!(
+        out,
+        "sigma: evaluated {}, matches {}, dropped input {}, eval panics {}, parent miss {}, \
+         command line maybe truncated {}",
+        s.evaluated,
+        s.matches,
+        s.dropped_input,
+        s.eval_panics,
+        s.parent_miss,
+        s.cmdline_maybe_truncated
+    );
+}
+
+/// The state line of one JSON-lines feed (`ecs`, `forward`).
+fn render_feed(out: &mut String, name: &str, e: &EcsStatus) {
+    let counters = format!(
+        "dropped rate {}, full {}, closed {}, write errors {}; chunks deleted {}",
+        e.dropped_rate, e.dropped_full, e.dropped_closed, e.write_errors, e.chunks_deleted
+    );
+    if !e.open {
+        let why = e
+            .error
+            .as_deref()
+            .map_or("no reason recorded".into(), sanitize);
+        let _ = writeln!(out, "{name}: CLOSED: {why}");
+        let _ = writeln!(out, "{name} drops: {counters}");
+    } else if e.last_write_full {
+        let _ = writeln!(out, "{name}: LAST WRITE FAILED: disk full");
+        let _ = writeln!(out, "{name} drops: {counters}");
+    } else {
+        let _ = writeln!(out, "{name}: open, {} bytes; {counters}", e.bytes);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fim::FimStatus;
+
+    #[test]
+    fn render_shows_fim_line_and_file_change_drop() {
+        let mut st = Status {
+            tier: "T2".into(),
+            ..Status::default()
+        };
+        st.drops.file_change = 4;
+        let (d, _) = decision(&st);
+        let off = render(&st, &d, None, 30);
+        assert!(off.contains("argv_truncated 0, file_change 4\n"), "{off}");
+        assert!(off.contains("fim: disabled\n"), "{off}");
+
+        st.fim = Some(FimStatus {
+            state: "dirty".into(),
+            capture: "scan_only".into(),
+            watched_files: 12,
+            watched_dirs: 3,
+            findings_open: 2,
+            lost: [("ring_drop".to_owned(), 5)].into(),
+            hash_backlog: 1,
+            baseline_ok: false,
+            ..FimStatus::default()
+        });
+        let on = render(&st, &d, None, 30);
+        assert!(
+            on.contains(
+                "fim: dirty, capture scan_only, mode audit, 2 open findings, \
+                 watching 12 files and 3 directories, 5 lost, backlog 1, BASELINE BROKEN\n"
+            ),
+            "{on}"
+        );
+    }
+
+    /// W5 Task 6: one line per mark and isolation, and the last action;
+    /// nothing while idle with response off.
+    #[test]
+    fn status_text_lists_live_actions() {
+        use crate::status::{IsoStatus, LastAction, MarkStatus};
+        let mut st = Status {
+            tier: "T2".into(),
+            heartbeat_ns: 100_000_000_000,
+            ..Status::default()
+        };
+        let (d, _) = decision(&st);
+        let idle = render(&st, &d, Some(0), 30);
+        assert!(!idle.contains("response:"), "{idle}");
+
+        st.response.enabled = true;
+        st.response.marks = vec![
+            MarkStatus {
+                session: "e-1-2".into(),
+                mode: "doom".into(),
+                until_boot_ns: 142_000_000_000,
+                denied_forks: 3,
+                ..MarkStatus::default()
+            },
+            MarkStatus {
+                session: "e-3-4".into(),
+                mode: "hold".into(),
+                until_boot_ns: 700_000_000_000,
+                ..MarkStatus::default()
+            },
+        ];
+        st.response.isolation = Some(IsoStatus {
+            mode: "enforce".into(),
+            until_boot_ns: 100_000_000_000 + (3 * 3600 + 59 * 60) * 1_000_000_000,
+            blocked_in: 120,
+            blocked_out: 88,
+            state: "active".into(),
+            ..IsoStatus::default()
+        });
+        st.response.last = Some(LastAction {
+            id: "i".into(),
+            action: "kill_lineage".into(),
+            phase: "completed".into(),
+            outcome: Some("complete".into()),
+            at: jiff::Timestamp::UNIX_EPOCH,
+        });
+        let out = render(&st, &d, Some(0), 30);
+        for want in [
+            "response: kill e-1-2 lease 42s, 3 forks denied\n",
+            "response: freeze e-3-4 lease 10m0s, 0 forks denied\n",
+            "response: host isolated (enforce), 3h59m left, 120 in / 88 out blocked\n",
+            "response: last kill_lineage completed complete\n",
+        ] {
+            assert!(out.contains(want), "{want:?} not in:\n{out}");
+        }
+        // Enabled with nothing live still says so.
+        st.response.marks.clear();
+        st.response.isolation = None;
+        st.response.last = None;
+        let on = render(&st, &d, Some(0), 30);
+        assert!(on.contains("response: enabled, nothing live\n"), "{on}");
+    }
+}

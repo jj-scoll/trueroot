@@ -1,0 +1,345 @@
+use object::{Object, ObjectSection, ObjectSymbol};
+use trueroot::ebpf_obj::EBPF_OBJ;
+use trueroot_common::maps;
+
+/// Names of the symbols defined in section `name`.
+fn symbols_in<'a>(file: &'a object::File<'a>, name: &str) -> Vec<&'a str> {
+    let idx = file
+        .section_by_name(name)
+        .unwrap_or_else(|| panic!("section {name:?} missing from embedded eBPF object"))
+        .index();
+    file.symbols()
+        .filter(|s| s.section_index() == Some(idx) && s.is_definition())
+        .filter_map(|s| s.name().ok())
+        .collect()
+}
+
+#[test]
+fn object_declares_every_contract_map() {
+    let file = object::File::parse(EBPF_OBJ).unwrap();
+    let defined = symbols_in(&file, ".maps");
+    for m in maps::ALL {
+        assert!(
+            defined.contains(m),
+            "map {m} missing from .maps: {defined:?}"
+        );
+    }
+    // 49 + LAUNCH_UNITS_A/B (K2 6(b)) + WEB_UNITS (web-runtime slice 4)
+    // + SUFFIX_KEY (slice 5) + SEQ (EDR item 4) + SELF_SEEN (self-protection
+    // relief iii-b) + UNTAGGED_OBJ_A/B (issue #83).
+    assert_eq!(maps::ALL.len(), 57);
+    assert!(maps::ALL.contains(&maps::SELF_SEEN));
+    assert!(maps::ALL.contains(&maps::WEB_UNITS));
+    assert!(maps::ALL.contains(&maps::SEQ));
+    assert!(maps::ALL.contains(&maps::SUFFIX_KEY));
+    for m in [maps::FIM_INODE, maps::FIM_DIR] {
+        assert!(maps::ALL.contains(&m), "{m} not in maps::ALL");
+    }
+}
+
+/// The launch guard's `parent_allow` maps hold 1024 entries per policy set
+/// (was 64), the bounds `policy check` enforces.
+#[test]
+fn launch_allow_maps_hold_1024_entries() {
+    use trueroot_common::{LAUNCH_PARENTS_MAX, LAUNCH_UNITS_MAX};
+    assert_eq!((LAUNCH_UNITS_MAX, LAUNCH_PARENTS_MAX), (1024, 1024));
+    let obj = aya_obj::Object::parse(EBPF_OBJ).unwrap();
+    for (m, want) in [
+        (maps::LAUNCH_UNITS_A, LAUNCH_UNITS_MAX),
+        (maps::LAUNCH_UNITS_B, LAUNCH_UNITS_MAX),
+        (maps::LAUNCH_PARENTS_A, LAUNCH_PARENTS_MAX),
+        (maps::LAUNCH_PARENTS_B, LAUNCH_PARENTS_MAX),
+    ] {
+        let max = obj
+            .maps
+            .get(m)
+            .unwrap_or_else(|| panic!("{m} missing"))
+            .max_entries();
+        assert_eq!(max as usize, want, "{m}");
+    }
+}
+
+/// U10 (issue #83): the untagged decoy maps, one per policy set, each
+/// holding `UNTAGGED_OBJ_MAX` (64) inodes, the bound `check` enforces.
+#[test]
+fn untagged_obj_maps_hold_their_cap() {
+    use trueroot_common::{InodeKey, UNTAGGED_OBJ_MAX, UntaggedEntry};
+    let obj = aya_obj::Object::parse(EBPF_OBJ).unwrap();
+    for m in [maps::UNTAGGED_OBJ_A, maps::UNTAGGED_OBJ_B] {
+        let map = obj.maps.get(m).unwrap_or_else(|| panic!("{m} missing"));
+        assert_eq!(map.max_entries() as usize, UNTAGGED_OBJ_MAX, "{m}");
+        assert_eq!(map.key_size() as usize, size_of::<InodeKey>(), "{m}");
+        assert_eq!(map.value_size() as usize, size_of::<UntaggedEntry>(), "{m}");
+    }
+}
+
+/// Web-runtime slice 5 (owner ruling 2026-12-09): `NAMED_A` and `NAMED_B`
+/// hold `NAMED_MAX` (512) names of files that do not exist yet; the
+/// userspace budget tests read the same constant.
+#[test]
+fn named_maps_hold_their_cap() {
+    use trueroot_common::{NAMED_MAX, NameKey};
+    assert_eq!(NAMED_MAX, 512);
+    let obj = aya_obj::Object::parse(EBPF_OBJ).unwrap();
+    for m in [maps::NAMED_A, maps::NAMED_B] {
+        let map = obj.maps.get(m).unwrap_or_else(|| panic!("{m} missing"));
+        assert_eq!(map.max_entries() as usize, NAMED_MAX, "{m}");
+        assert_eq!(map.key_size() as usize, size_of::<NameKey>(), "{m}");
+    }
+}
+
+/// Web-runtime slice 4: `WEB_UNITS` holds `WEB_UNITS_MAX` (exe, unit)
+/// rows; `resolve` rejects the rows past it.
+#[test]
+fn web_units_map_holds_its_cap() {
+    let obj = aya_obj::Object::parse(EBPF_OBJ).unwrap();
+    let m = obj.maps.get(maps::WEB_UNITS).expect("WEB_UNITS missing");
+    assert_eq!(m.max_entries() as usize, trueroot_common::WEB_UNITS_MAX);
+    assert_eq!(
+        m.key_size() as usize,
+        size_of::<trueroot_common::WebUnitKey>()
+    );
+}
+
+#[test]
+fn object_has_the_task6_programs() {
+    let file = object::File::parse(EBPF_OBJ).unwrap();
+    let exec = symbols_in(&file, "tp_btf/sched_process_exec");
+    assert!(exec.contains(&"trueroot_exec"), "{exec:?}");
+    assert!(exec.contains(&"test_reject_exec"), "{exec:?}");
+    let lsm = symbols_in(&file, "lsm/file_open");
+    assert!(lsm.contains(&"trueroot_fopen"), "{lsm:?}");
+    assert!(lsm.contains(&"test_verifier_reject"), "{lsm:?}");
+    for name in ["trueroot_exec", "trueroot_fopen"] {
+        assert!(
+            name.len() <= 15,
+            "{name} exceeds the kernel's 15-byte program name"
+        );
+    }
+}
+
+#[test]
+fn object_has_the_task9_core_programs() {
+    let file = object::File::parse(EBPF_OBJ).unwrap();
+    for (sec, prog) in [
+        ("tp_btf/sched_process_fork", "trueroot_fork"),
+        ("tp_btf/sched_process_exit", "trueroot_exit"),
+        ("fentry/security_bprm_check", "trueroot_bprm"),
+    ] {
+        let syms = symbols_in(&file, sec);
+        assert!(syms.contains(&prog), "{sec}: {syms:?}");
+        assert!(prog.starts_with("trueroot_") && prog.len() <= 15, "{prog}");
+    }
+}
+
+/// Every offset the loader writes exists in the object (`override_global`
+/// with `must_exist` would otherwise fail every load).
+#[test]
+fn object_has_every_btf_offset_global() {
+    let file = object::File::parse(EBPF_OBJ).unwrap();
+    let names: Vec<&str> = file.symbols().filter_map(|s| s.name().ok()).collect();
+    for (global, ..) in trueroot::btf::OFFSETS {
+        assert!(
+            names.contains(global),
+            "{global} missing from the eBPF object"
+        );
+    }
+}
+
+/// W1: each inode hook has an LSM program and an fentry twin on
+/// `security_<hook>`, the twin named as the LSM program plus `f`.
+#[test]
+fn object_has_the_w1_file_hook_programs() {
+    let file = object::File::parse(EBPF_OBJ).unwrap();
+    for (hook, prog) in [
+        ("inode_create", "trueroot_icre"),
+        ("inode_mknod", "trueroot_imkn"),
+        ("inode_mkdir", "trueroot_imkd"),
+        ("inode_symlink", "trueroot_isym"),
+        ("inode_unlink", "trueroot_iunl"),
+        ("inode_rmdir", "trueroot_irmd"),
+        ("inode_link", "trueroot_ilnk"),
+        ("inode_rename", "trueroot_iren"),
+        ("inode_setattr", "trueroot_isat"),
+        ("inode_setxattr", "trueroot_isxa"),
+        ("inode_removexattr", "trueroot_irxa"),
+    ] {
+        let lsm = symbols_in(&file, &format!("lsm/{hook}"));
+        assert!(lsm.contains(&prog), "lsm/{hook}: {lsm:?}");
+        let twin = format!("{prog}f");
+        let fentry = symbols_in(&file, &format!("fentry/security_{hook}"));
+        assert!(
+            fentry.contains(&twin.as_str()),
+            "fentry/security_{hook}: {fentry:?}"
+        );
+        assert!(twin.len() <= 15, "{twin} exceeds the kernel's 15 bytes");
+    }
+    // The three hooks whose dentry moved have a second program and twin.
+    for (hook, prog) in [
+        ("inode_setattr", "trueroot_isat1"),
+        ("inode_setxattr", "trueroot_isxa1"),
+        ("inode_removexattr", "trueroot_irxa1"),
+    ] {
+        let lsm = symbols_in(&file, &format!("lsm/{hook}"));
+        assert!(lsm.contains(&prog), "lsm/{hook}: {lsm:?}");
+        let twin = format!("{prog}f");
+        let fentry = symbols_in(&file, &format!("fentry/security_{hook}"));
+        assert!(
+            fentry.contains(&twin.as_str()),
+            "fentry/security_{hook}: {fentry:?}"
+        );
+        assert!(twin.len() <= 15, "{twin} exceeds the kernel's 15 bytes");
+    }
+}
+
+fn section<'a>(file: &'a object::File<'a>, name: &str) -> &'a [u8] {
+    file.section_by_name(name)
+        .unwrap_or_else(|| panic!("section {name:?} missing from embedded eBPF object"))
+        .data()
+        .unwrap_or_else(|e| panic!("section {name:?} unreadable: {e}"))
+}
+
+#[test]
+fn license_section_is_dual_mit_gpl() {
+    let file = object::File::parse(EBPF_OBJ).expect("embedded eBPF object is a parseable ELF");
+    assert_eq!(
+        file.architecture(),
+        object::Architecture::Bpf,
+        "embedded object is not a BPF object (host build mis-wired?)"
+    );
+    assert_eq!(file.kind(), object::ObjectKind::Relocatable);
+    assert_eq!(section(&file, "license"), b"Dual MIT/GPL\0");
+}
+
+#[test]
+fn object_has_the_task13_policy_programs() {
+    let file = object::File::parse(EBPF_OBJ).unwrap();
+    // T1/T0 audit-only fallback for the LSM `trueroot_fopen`.
+    let syms = symbols_in(&file, "fentry/security_file_open");
+    assert!(syms.contains(&"trueroot_fopenf"), "{syms:?}");
+    assert!("trueroot_fopenf".len() <= 15);
+    // `current->mm->exe_file` (the opener) needs this offset.
+    let names: Vec<&str> = file.symbols().filter_map(|s| s.name().ok()).collect();
+    assert!(
+        names.contains(&"OFF_MM_EXE_FILE"),
+        "OFF_MM_EXE_FILE missing"
+    );
+    assert!(
+        trueroot::btf::OFFSETS
+            .iter()
+            .any(|(g, _, alts)| *g == "OFF_MM_EXE_FILE"
+                && *alts == [&[("mm_struct", "exe_file")][..]])
+    );
+}
+
+/// Phase 2 preparatory change: the offsets W1/W2/W3 share have their
+/// globals in the object (no program reads them yet, so nothing but the
+/// `no_mangle` keeps them).
+#[test]
+fn object_has_the_phase2_shared_offsets() {
+    let file = object::File::parse(EBPF_OBJ).unwrap();
+    let names: Vec<&str> = file.symbols().filter_map(|s| s.name().ok()).collect();
+    for g in ["OFF_DENTRY_PARENT", "OFF_DENTRY_INODE", "OFF_FILE_MODE"] {
+        assert!(names.contains(&g), "{g} missing from the eBPF object");
+        assert!(
+            trueroot::btf::OFFSETS.iter().any(|(o, ..)| *o == g),
+            "{g} missing from OFFSETS"
+        );
+    }
+}
+
+/// W1 Task 9: the launch guard and the test-only second program on its hook
+/// (`--test-extra-bprm`, the G-15 cost measurement).
+#[test]
+fn object_has_the_guard_and_the_bprm_noop() {
+    let file = object::File::parse(EBPF_OBJ).unwrap();
+    let syms = symbols_in(&file, "lsm/bprm_check_security");
+    // `trueroot_xtgt`: the `exec_target` policy walk (issue #86); its twin
+    // is on `security_bprm_check` beside the core `trueroot_bprm`.
+    let fentry = symbols_in(&file, "fentry/security_bprm_check");
+    assert!(fentry.contains(&"trueroot_xtgtf"), "{fentry:?}");
+    assert!(fentry.contains(&"trueroot_bprm"), "{fentry:?}");
+    for prog in ["trueroot_guard", "test_bprm_noop", "trueroot_xtgt"] {
+        assert!(syms.contains(&prog), "{syms:?}");
+        assert!(prog.len() <= 15, "{prog}");
+    }
+    assert!(
+        symbols_in(&file, ".rodata").contains(&"PAGE_OFFSET_BASE_ADDR")
+            || file
+                .symbols()
+                .any(|s| object::ObjectSymbol::name(&s) == Ok("PAGE_OFFSET_BASE_ADDR")),
+        "PAGE_OFFSET_BASE_ADDR is not a global of the object"
+    );
+}
+
+/// W4: the five net programs and their always-rejected stand-ins.
+#[test]
+fn object_has_the_net_programs() {
+    let file = object::File::parse(EBPF_OBJ).unwrap();
+    for (sec, progs) in [
+        (
+            "cgroup/connect4",
+            &["trueroot_conn4", "test_reject_conn"][..],
+        ),
+        ("cgroup/connect6", &["trueroot_conn6"]),
+        ("cgroup/sendmsg4", &["trueroot_send4"]),
+        ("cgroup/sendmsg6", &["trueroot_send6"]),
+        ("cgroup_skb/ingress", &["trueroot_dnsin", "test_reject_skb"]),
+    ] {
+        let syms = symbols_in(&file, sec);
+        for prog in progs {
+            assert!(syms.contains(prog), "{sec}: {syms:?}");
+        }
+    }
+}
+
+/// W3 Task 14: the close observer candidates, the two mount observers and
+/// the always-rejected fentry stand-in. aya names an fentry section after
+/// the function the macro was given; the loader attaches each program to
+/// the function its `Hook` names.
+#[test]
+fn object_has_the_fim_programs() {
+    let file = object::File::parse(EBPF_OBJ).unwrap();
+    for (sec, prog) in [
+        ("fentry/security_file_release", "trueroot_frel"),
+        ("fentry/security_file_free", "trueroot_ffree"),
+        ("fentry/__fput", "trueroot_fput"),
+        ("fentry/security_sb_mount", "trueroot_sbmnt"),
+        ("fentry/security_move_mount", "trueroot_mvmnt"),
+        ("fentry/security_file_free", "test_reject_fentry"),
+    ] {
+        let syms = symbols_in(&file, sec);
+        assert!(syms.contains(&prog), "{sec}: {syms:?}");
+    }
+    let names: Vec<&str> = file.symbols().filter_map(|s| s.name().ok()).collect();
+    assert!(
+        names.contains(&"OFF_PATH_DENTRY"),
+        "OFF_PATH_DENTRY missing"
+    );
+}
+
+/// Item 5 self-protection: the bpffs mount guards and the procfs open guard,
+/// each an LSM program on its own hook.
+#[test]
+fn object_has_the_selfprot_mount_and_proc_programs() {
+    let file = object::File::parse(EBPF_OBJ).unwrap();
+    for (sec, prog) in [
+        ("lsm/sb_umount", "trueroot_spum"),
+        ("lsm/move_mount", "trueroot_spmv"),
+        ("lsm/sb_mount", "trueroot_spmnt"),
+        ("lsm/file_open", "trueroot_spfo"),
+    ] {
+        let syms = symbols_in(&file, sec);
+        assert!(syms.contains(&prog), "{sec}: {syms:?}");
+        assert!(prog.len() <= 15, "{prog}");
+    }
+}
+
+/// W5 Task 8: the response task iterator, loaded on demand.
+#[test]
+fn object_has_the_response_iterator() {
+    let file = object::File::parse(EBPF_OBJ).unwrap();
+    let syms = symbols_in(&file, "iter/task");
+    assert!(syms.contains(&"trueroot_iter"), "{syms:?}");
+    assert!("trueroot_iter".len() <= 15);
+}

@@ -1,0 +1,2 @@
+[1795585438.422] baseline lsm links (before tetragon): 1
+	prog_type lsm  attach_type lsm_mac  

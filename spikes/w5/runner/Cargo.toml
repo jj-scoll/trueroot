@@ -1,0 +1,18 @@
+[package]
+name = "w5spike"
+description = "W5 spike runner (throwaway): loads the spike programs in a VM guest and prints what it sees"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow = "1"
+aya = "0.16"
+libc = "0.2"
+# Reused read-only: the raw BTF offset reader and the task-storage syscall wrapper.
+trueroot = { path = "../../../crates/trueroot" }
+trueroot-common = { path = "../../../crates/trueroot-common", features = ["user"] }
+
+[build-dependencies]
+aya-build = "0.2"

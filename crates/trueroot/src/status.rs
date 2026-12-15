@@ -1,0 +1,733 @@
+//! `run_dir/status.json`: the daemon's state, rewritten every heartbeat.
+//! The CLI (Task 14) only renders this file. `policy` is the daemon's
+//! `PolicyRuntime` status (Task 13): generation and last error are written
+//! here; its per-class `objects` go only to the coverage event.
+
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::PoisonError;
+use std::sync::atomic::Ordering;
+
+use serde::{Deserialize, Serialize};
+use trueroot_events::{ObjectCoverage, Tamper, TamperRecord};
+
+use crate::av::cache::SkipReason;
+use crate::av::manager::ScannerSnapshot;
+use crate::config::{AvMode, AvStrict, Config};
+use crate::detect::SigmaStats;
+use crate::sink::EcsStats;
+
+pub const FILE_NAME: &str = "status.json";
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Drops {
+    pub exec: u64,
+    pub exit: u64,
+    pub policy_match: u64,
+    pub scratch_miss: u64,
+    pub tgid_map_full: u64,
+    /// Absent in files written by an older daemon (as is the next).
+    #[serde(default)]
+    pub fork: u64,
+    /// Execs whose argv walk stopped before every argument the rules read.
+    #[serde(default)]
+    pub argv_truncated: u64,
+    /// Phase 2 slots (`drop_idx` 7..=11), 0 until W1 and W3 count into
+    /// them. Absent in files written by an older daemon.
+    #[serde(default)]
+    pub guard_scan_incomplete: u64,
+    #[serde(default)]
+    pub guard_argv_unreadable: u64,
+    #[serde(default)]
+    pub ancestor_walk_truncated: u64,
+    #[serde(default)]
+    pub dir_walk_truncated: u64,
+    #[serde(default)]
+    pub file_change: u64,
+    /// EDR item 4: ring records reserved and never delivered, counted by
+    /// the ring reader from their sequence (`ring_seq`), not read from
+    /// `DROPS`. A rise is `tamper: ring_gap`. Absent in older files.
+    #[serde(default)]
+    pub seq_gap: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CatalogueStatus {
+    pub entries: u64,
+    pub unmatchable: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolicyStatus {
+    pub generation: u64,
+    pub last_error: Option<String>,
+    /// Issue #83 (B2): decoy files of untagged rules in the policy in force
+    /// (a missing one is a compile warning, not counted).
+    #[serde(default)]
+    pub untagged_entries: u64,
+    /// Per-class coverage of the policy in force (the latest successful
+    /// apply), as `PolicyRuntime::object_coverage` reports it. Not written
+    /// to `status.json`: it reaches the coverage event, under the same lock
+    /// as `generation`, so the two never disagree.
+    #[serde(skip)]
+    pub objects: Vec<ObjectCoverage>,
+    /// The kernel hooks each class of that policy listens on (class name,
+    /// hook names). Not written to `status.json`, as `objects`.
+    #[serde(skip)]
+    pub class_hooks: Vec<(String, Vec<String>)>,
+    /// The `[launch_guard]` mode of that policy; `None` without the
+    /// table. Not written to `status.json`: it decides `launch_guard`.
+    #[serde(skip)]
+    pub launch_mode: Option<u32>,
+    /// That policy put an inode in two classes, one of them with a deny
+    /// rule (`Warning::ObjectInTwoClasses`): reported as tamper. Not
+    /// written to `status.json` itself; `tamper` carries it.
+    #[serde(skip)]
+    pub collision: bool,
+}
+
+/// Raw records `decode` dropped, by reason.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DecodeDrops {
+    pub truncated: u64,
+    pub unknown_kind: u64,
+    pub version: u64,
+    /// Records with `start_ns == 0` (Task 9 context item 7).
+    pub zero_start: u64,
+}
+
+/// The ECS JSON-lines sink, as `EcsStats` reports it. `open: false` with
+/// `error` is a closed sink; `last_write_full` is ENOSPC on the last write.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EcsStatus {
+    pub open: bool,
+    pub error: Option<String>,
+    pub last_write_full: bool,
+    /// Total size of all chunks in the ECS directory.
+    pub bytes: u64,
+    pub chunks_deleted: u64,
+    pub dropped_rate: u64,
+    pub dropped_full: u64,
+    pub dropped_closed: u64,
+    pub write_errors: u64,
+}
+
+impl EcsStatus {
+    /// Events the ECS feed did not get: the four drop counters, summed.
+    pub fn dropped(&self) -> u64 {
+        self.dropped_rate
+            .saturating_add(self.dropped_full)
+            .saturating_add(self.dropped_closed)
+            .saturating_add(self.write_errors)
+    }
+
+    pub fn from_stats(s: &EcsStats) -> Self {
+        Self {
+            open: s.open.load(Ordering::Relaxed),
+            error: s
+                .error
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
+            last_write_full: s.last_write_full.load(Ordering::Relaxed),
+            bytes: s.bytes.load(Ordering::Relaxed),
+            chunks_deleted: s.chunks_deleted.load(Ordering::Relaxed),
+            dropped_rate: s.dropped_rate.load(Ordering::Relaxed),
+            dropped_full: s.dropped_full.load(Ordering::Relaxed),
+            dropped_closed: s.dropped_closed.load(Ordering::Relaxed),
+            write_errors: s.write_errors.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// Sigma detection (W6), as `SigmaStats` reports it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SigmaStatus {
+    pub rules_loaded: u64,
+    pub rules_skipped: u64,
+    pub rules_unsupported: u64,
+    pub rules_failed: u64,
+    /// Why the rules directory was refused on the latest load. The previous
+    /// rule set, if any, is still in use.
+    pub load_error: Option<String>,
+    /// Exec events every loaded rule evaluated without a panic.
+    pub evaluated: u64,
+    pub matches: u64,
+    /// Exec events detection never got (queue full, or left in the queue at
+    /// stop).
+    pub dropped_input: u64,
+    /// Rule evaluations that panicked.
+    pub eval_panics: u64,
+    /// Evaluations without the parent fields: the parent is not in the
+    /// detection thread's table.
+    pub parent_miss: u64,
+    /// Evaluations whose command line may have been cut at 512 bytes.
+    pub cmdline_maybe_truncated: u64,
+    /// `web_burst` alerts raised by the web burst detector.
+    pub web_bursts: u64,
+    /// Web spawn execs whose web session could not be told; they count in
+    /// one host-wide bucket.
+    pub web_burst_unattributed: u64,
+    /// Web sessions the burst detector dropped at its cap (1024).
+    pub web_burst_sessions_evicted: u64,
+    /// The detection thread is running.
+    pub alive: bool,
+}
+
+impl SigmaStatus {
+    /// Exec events detection did not evaluate.
+    pub fn unevaluated(&self) -> u64 {
+        self.dropped_input.saturating_add(self.eval_panics)
+    }
+
+    pub fn from_stats(s: &SigmaStats) -> Self {
+        let n = |a: &std::sync::atomic::AtomicU64| a.load(Ordering::Relaxed);
+        Self {
+            rules_loaded: n(&s.rules_loaded),
+            rules_skipped: n(&s.rules_skipped),
+            rules_unsupported: n(&s.rules_unsupported),
+            rules_failed: n(&s.rules_failed),
+            load_error: s
+                .load_error
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone(),
+            evaluated: n(&s.evaluated),
+            matches: n(&s.matches),
+            dropped_input: n(&s.dropped_input),
+            eval_panics: n(&s.eval_panics),
+            parent_miss: n(&s.parent_miss),
+            cmdline_maybe_truncated: n(&s.cmdline_maybe_truncated),
+            web_bursts: n(&s.web_bursts),
+            web_burst_unattributed: n(&s.web_burst_unattributed),
+            web_burst_sessions_evicted: n(&s.web_burst_sessions_evicted),
+            alive: s.alive.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// The decode/entity/sink pipeline (Task 8). A daemon whose pipeline failed
+/// to start keeps enforcing but writes no event log; `started: false` with
+/// `error` is how status and the watchdog see that.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PipelineStatus {
+    pub started: bool,
+    /// Both pipeline threads are running; false with `started: true` means
+    /// a decoder or writer thread died.
+    pub alive: bool,
+    pub error: Option<String>,
+    pub decode_drops: DecodeDrops,
+    /// Failed event-sink writes, summed over sinks.
+    pub sink_failures: u64,
+    /// Events stamped with the daemon's `now` because the boot clock could
+    /// not be read.
+    pub clock_fallbacks: u64,
+    /// Ring-buffer records dropped because the pipeline queue was full.
+    pub queue_drops: u64,
+    /// The ECS file sink. `None` in files written by an older daemon (and
+    /// before the pipeline starts): status reports it as not reported and
+    /// does not count it against the exit code.
+    pub ecs: Option<EcsStatus>,
+    /// The alerts-and-coverage feed (W6). `None` while `forward_dir` is
+    /// unset, and in files written by an older daemon.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub forward: Option<EcsStatus>,
+    /// Sigma detection (W6). `None` while `sigma_rules_dir` is unset, and
+    /// in files written by an older daemon.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sigma: Option<SigmaStatus>,
+}
+
+impl PipelineStatus {
+    pub fn from_snapshot(s: &crate::pipeline::PipelineSnapshot) -> Self {
+        Self {
+            started: true,
+            alive: s.alive,
+            error: None,
+            decode_drops: DecodeDrops {
+                truncated: s.decode.truncated,
+                unknown_kind: s.decode.unknown_kind,
+                version: s.decode.version,
+                zero_start: s.decode.zero_start,
+            },
+            sink_failures: s.sink_failures,
+            clock_fallbacks: s.clock_fallbacks,
+            queue_drops: 0,
+            ecs: None,
+            forward: None,
+            sigma: None,
+        }
+    }
+
+    pub fn failed(error: String) -> Self {
+        Self {
+            started: false,
+            error: Some(error),
+            ..Self::default()
+        }
+    }
+}
+
+/// The event store (Task 10). A daemon whose store cannot open keeps
+/// running; `open: false` with `error` is how status and coverage see that.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StoreStatus {
+    pub open: bool,
+    pub error: Option<String>,
+    /// ENOSPC: telemetry is not being stored. May stay set until the next
+    /// UTC day (Task 10 review M-5).
+    pub degraded: bool,
+    pub dropped_telemetry: u64,
+    pub dropped_alerts: u64,
+}
+
+/// The launch guard (W1), as `loader::guard_status` derives it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuardStatus {
+    /// `enforce` or `audit`.
+    pub state: String,
+    /// `bprm` (the guard reads argv at `bprm_check_security`) or `exec`
+    /// (the exec-time argv window, audit only).
+    pub argv_source: String,
+    /// Why the guard is not armed; none when it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// The load-time self-test: `passed` or `failed`; absent when it did
+    /// not run (the guard was not attached or cannot read argv).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selftest: Option<String>,
+}
+
+/// Whether enforce rules deny (W1 Task 12).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnforcementStatus {
+    /// `enforce_enabled` in the config.
+    pub configured: bool,
+    /// Configured, and the boot assessment armed it.
+    pub armed: bool,
+    /// Why it is configured and not armed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Self-protection (W1 Task 11), as `loader::selfprot_status` derives it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SelfProtStatus {
+    /// `enforce`, `audit` or `off`.
+    pub state: String,
+    /// The self-protection hooks attached; empty when `off`.
+    pub hooks: Vec<String>,
+    /// Why it is `off`; none otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// What the scan workers report of their own sandbox.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SandboxStatus {
+    /// `null` when landlock is not available (or no worker has reported).
+    pub landlock_abi: Option<i32>,
+    pub seccomp: bool,
+    pub uid: u32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct QuarantineStatus {
+    pub items: u64,
+    pub bytes: u64,
+    /// Quarantine attempts that left the file where it was.
+    pub failed: u64,
+}
+
+/// The CLI's event outbox (`state_dir/av/outbox`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OutboxStatus {
+    /// Events the last drain left for the next one (the pipeline was full).
+    pub pending: u64,
+    /// Spool files set aside under `refused/` since the daemon started.
+    pub refused: u64,
+}
+
+/// Files due a scan that got no verdict, by reason. `size`, `fs` and
+/// `vanished` are by design; the rest are scans that should have happened.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Unscanned {
+    pub size: u64,
+    pub fs: u64,
+    pub vanished: u64,
+    pub unresolved: u64,
+    pub timeout: u64,
+    pub worker_crash: u64,
+    pub io_error: u64,
+    pub queue_overflow: u64,
+    pub down: u64,
+    pub kernel_record_drops: u64,
+}
+
+impl Unscanned {
+    pub fn total(&self) -> u64 {
+        [
+            self.size,
+            self.fs,
+            self.vanished,
+            self.unresolved,
+            self.timeout,
+            self.worker_crash,
+            self.io_error,
+            self.queue_overflow,
+            self.down,
+            self.kernel_record_drops,
+        ]
+        .into_iter()
+        .fold(0, u64::saturating_add)
+    }
+}
+
+/// The antivirus scanner (W2). Present exactly when `av_enabled` is true.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ScannerStatus {
+    /// `"off"`, `"starting"`, `"running"` or `"down"`.
+    pub state: String,
+    pub mode: String,
+    pub strict: String,
+    pub strict_suspended: bool,
+    pub workers: u64,
+    pub rules_epoch: u64,
+    pub rules: u64,
+    pub sandbox: SandboxStatus,
+    pub backlog: u64,
+    pub scanned: u64,
+    pub matches: u64,
+    pub skipped_by_size: u64,
+    pub deny_entries: u64,
+    pub quarantine: QuarantineStatus,
+    pub outbox: OutboxStatus,
+    pub unscanned: Unscanned,
+}
+
+impl ScannerStatus {
+    /// A scanner that did not start: `down`, with the configured mode.
+    pub fn down(cfg: &Config) -> Self {
+        Self {
+            state: "down".into(),
+            mode: match cfg.av_mode {
+                AvMode::Audit => "audit",
+                AvMode::Enforce => "enforce",
+            }
+            .into(),
+            strict: match cfg.av_strict {
+                AvStrict::Off => "off",
+                AvStrict::Audit => "audit",
+                AvStrict::Enforce => "enforce",
+            }
+            .into(),
+            ..Self::default()
+        }
+    }
+
+    pub fn from_snapshot(s: &ScannerSnapshot, cfg: &Config) -> Self {
+        Self {
+            state: s.state.as_str().into(),
+            workers: s.workers,
+            rules_epoch: s.rules_epoch,
+            rules: s.rules,
+            sandbox: SandboxStatus {
+                landlock_abi: s.landlock_abi,
+                seccomp: s.seccomp,
+                uid: s.uid,
+            },
+            backlog: s.backlog,
+            scanned: s.scanned,
+            matches: s.matches,
+            skipped_by_size: s.skipped_by_size,
+            deny_entries: s.deny_entries,
+            quarantine: QuarantineStatus {
+                items: s.quarantine_items,
+                bytes: s.quarantine_bytes,
+                failed: s.quarantine_failed,
+            },
+            outbox: OutboxStatus {
+                pending: s.outbox_pending,
+                refused: s.outbox_refused,
+            },
+            unscanned: Unscanned {
+                size: s.unscanned(SkipReason::Size),
+                fs: s.unscanned(SkipReason::Fs),
+                vanished: s.unscanned(SkipReason::Vanished),
+                unresolved: s.unscanned(SkipReason::Unresolved),
+                timeout: s.unscanned(SkipReason::Timeout),
+                worker_crash: s.unscanned(SkipReason::WorkerCrash),
+                io_error: s.unscanned(SkipReason::IoError),
+                queue_overflow: s.unscanned(SkipReason::QueueOverflow),
+                down: s.unscanned(SkipReason::Down),
+                kernel_record_drops: s.kernel_record_drops,
+            },
+            ..Self::down(cfg)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Status {
+    pub pid: u32,
+    /// `Tier`'s `Display`: `"T2"`, `"T1"`, `"T0"` or `"Tx"`.
+    pub tier: String,
+    pub reasons: Vec<String>,
+    /// `CLOCK_BOOTTIME` ns of the last heartbeat; 0 before the first.
+    pub heartbeat_ns: u64,
+    pub hooks_attached: Vec<String>,
+    pub hooks_failed: Vec<String>,
+    /// `(hook, reason)` for each of `hooks_failed` (`Loaded::hook_reasons`).
+    /// Absent in files written by an older daemon and while none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hook_reasons: Vec<(String, String)>,
+    pub drops: Drops,
+    pub catalogue: CatalogueStatus,
+    pub policy: PolicyStatus,
+    /// Absent in files written by an older daemon.
+    #[serde(default)]
+    pub pipeline: PipelineStatus,
+    /// Absent in files written by an older daemon.
+    #[serde(default)]
+    pub store: StoreStatus,
+    /// Tamper detected on this heartbeat (see `daemon::check_link_pins`).
+    /// Absent in older files and while none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tamper: Vec<Tamper>,
+    /// The latest tamper since the daemon started, kept after the repair.
+    /// Absent in older files and while none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_tamper: Option<TamperRecord>,
+    /// The launch guard; absent when the policy has no `[launch_guard]`
+    /// table, and in files written by an older daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_guard: Option<GuardStatus>,
+    /// Self-protection; absent in files written by an older daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub self_protection: Option<SelfProtStatus>,
+    /// Absent in files written by an older daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enforcement: Option<EnforcementStatus>,
+    /// The boot assessment's state file; absent when enforcement is not
+    /// configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_assess: Option<crate::boot_assess::BootState>,
+    /// The antivirus scanner. Absent while `av_enabled` is false (and in
+    /// older files): absent means "no scanner", never "healthy".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scanner: Option<ScannerStatus>,
+    /// File integrity (W3). Absent while `fim_enabled` is false and in
+    /// older files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fim: Option<crate::fim::FimStatus>,
+    /// W4. Absent in older files and when `net_enabled = false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub net: Option<NetStatus>,
+    /// W5: response actions (kill-lineage, freeze, isolation). Always
+    /// written; the defaults when no response thread reported.
+    #[serde(default)]
+    pub response: ResponseStatus,
+    /// The exec canary (item 8 D); absent when it is off or not started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canary: Option<CanaryStatus>,
+}
+
+/// `status.json` `canary`: the last verdict and the counters since start.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CanaryStatus {
+    /// `pending` (no verdict yet), `ok`, `late` (inconclusive: losses
+    /// moved) or `missing` (tamper).
+    pub state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_ok: Option<jiff::Timestamp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rtt_ms: Option<u64>,
+    #[serde(default)]
+    pub missed: u64,
+    #[serde(default)]
+    pub late: u64,
+    #[serde(default)]
+    pub exit_missing: u64,
+    #[serde(default)]
+    pub spawn_errors: u64,
+    /// Records of a round that came back after it was judged.
+    #[serde(default)]
+    pub late_arrivals: u64,
+}
+
+/// `status.json` `response` (W5 Task 6). Daemon-internal, not frozen.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ResponseStatus {
+    /// `response_enabled`: false means every command is a dry run.
+    pub enabled: bool,
+    /// `full`, `fork_only` or `none` (W5 plan Decision 4).
+    pub closure: String,
+    /// `available` or `unavailable: <reason>`.
+    pub freeze: String,
+    /// The live rows of `RESP_SESSIONS`.
+    pub marks: Vec<MarkStatus>,
+    /// Kill actions whose outcome is `pending`.
+    pub kill_pending: u64,
+    /// Held members found outside their freeze cgroup, since start.
+    pub thawed: u64,
+    /// Held members whose freeze cgroup does not read `frozen 1`.
+    pub not_frozen: u64,
+    /// Requests refused, since start.
+    pub refused: u64,
+    /// The host isolation; `None` while none is attached.
+    pub isolation: Option<IsoStatus>,
+    /// The last action's result.
+    pub last: Option<LastAction>,
+}
+
+impl Default for ResponseStatus {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            closure: "none".into(),
+            freeze: "unavailable: not probed".into(),
+            marks: Vec::new(),
+            kill_pending: 0,
+            thawed: 0,
+            not_frozen: 0,
+            refused: 0,
+            isolation: None,
+            last: None,
+        }
+    }
+}
+
+/// One `RESP_SESSIONS` row.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MarkStatus {
+    /// The session root's entity id.
+    pub session: String,
+    /// `doom` or `hold`.
+    pub mode: String,
+    /// `CLOCK_BOOTTIME` ns the mark's lease ends.
+    pub until_boot_ns: u64,
+    pub denied_forks: u64,
+    pub denied_execs: u64,
+    pub self_kills: u64,
+}
+
+/// The host isolation (`ISOLATION`, `ISO_STATS`). Counters are `blocked_*`,
+/// not `dropped_*`: a blocked packet is the feature working (W5 plan
+/// Decision 9).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IsoStatus {
+    /// `audit` or `enforce`.
+    pub mode: String,
+    pub until_boot_ns: u64,
+    pub blocked_in: u64,
+    pub blocked_out: u64,
+    pub would_block_in: u64,
+    pub would_block_out: u64,
+    pub passed_rule: u64,
+    pub passed_expired: u64,
+    pub unparsable: u64,
+    pub raw_denied: u64,
+    pub gaps: Vec<String>,
+    /// `active`, `expired_unremoved` or `state_lost`.
+    pub state: String,
+}
+
+/// The last response action's result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LastAction {
+    pub id: String,
+    pub action: String,
+    pub phase: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<String>,
+    pub at: jiff::Timestamp,
+}
+
+/// `NET_STATS`, summed over CPUs. The first eight and `dns_sock_full` are
+/// losses; the rest are informational.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NetKernel {
+    pub ring_full: u64,
+    pub flow_full: u64,
+    pub dns_full: u64,
+    pub dns_budget: u64,
+    pub dns_truncated: u64,
+    pub dns_malformed: u64,
+    pub dns_busy: u64,
+    pub dns_untrusted_source: u64,
+    pub dns_no_query: u64,
+    pub dns_sock_full: u64,
+    pub dns_learned: u64,
+    pub egress_would_deny: u64,
+    pub egress_no_dns: u64,
+    pub conn_seen: u64,
+    pub send_seen: u64,
+    pub dns_seen: u64,
+    pub udp_connect_unspec: u64,
+    pub udp_send_unspec: u64,
+}
+
+/// The daemon's own net counters (`net_names::NetUserStats`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NetUser {
+    pub unattributed: u64,
+    pub name_table_evicted: u64,
+    pub flow_rows_emitted: u64,
+    pub net_decode_ns: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NetStatus {
+    /// `"active"`, `"partial"` or `"unavailable"`.
+    pub state: String,
+    /// `"kernel"` or `"off"`.
+    pub dns_learning: String,
+    /// `"off"`, `"audit"` or `"audit-only-no-dns"`.
+    pub egress: String,
+    /// `"own-socket"`, `"host-wide"`, `"mixed"`; `null` before any allowed
+    /// connect was graded.
+    pub resolver_grade: Option<String>,
+    pub resolvers: Vec<String>,
+    pub kernel: NetKernel,
+    pub user: NetUser,
+}
+
+/// Writes [`Status`] to `run_dir/status.json` atomically (temp file and
+/// rename), so a reader never sees a half-written file.
+pub struct StatusFile {
+    path: PathBuf,
+}
+
+impl StatusFile {
+    pub fn new(run_dir: &Path) -> Self {
+        Self {
+            path: run_dir.join(FILE_NAME),
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn write(&self, s: &Status) -> io::Result<()> {
+        let mut json = serde_json::to_vec_pretty(s)?;
+        json.push(b'\n');
+        crate::secure::write_atomic(&self.path, &json)
+    }
+}

@@ -1,0 +1,16 @@
+== before: target/stage/taskstorage.bpf.o
+
+Hex dump of section 'license':
+  0x00000000 4475616c 204d4954 2f47504c 00       Dual MIT/GPL.
+
+18c33dd4faf95622dd407bfa2becc98dbd76dfd4a2fa43ffd42561ebcfc93609  target/stage/taskstorage.bpf.o
+== after:  <scratchpad>/ctl.o
+
+Hex dump of section 'license':
+  0x00000000 4475616c 204d4954 2f425344 00       Dual MIT/BSD.
+
+1ef2a552a07a750fe72deec5096e2eacd3bba9c709d531419f9b891a8a3a892f  <scratchpad>/ctl.o
+== differing bytes (cmp -l):
+  4642 107 102
+  4643 120 123
+  4644 114 104

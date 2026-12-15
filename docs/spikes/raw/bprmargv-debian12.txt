@@ -1,0 +1,232 @@
+=== guest
+PRETTY_NAME="Debian GNU/Linux 12 (bookworm)"
+VERSION_ID="12"
+6.1.0-54-cloud-amd64
+lsm: lockdown,capability,landlock,yama,apparmor,tomoyo,bpf
+BOOT_IMAGE=/boot/vmlinuz-6.1.0-54-cloud-amd64 root=PARTUUID=180a0c80-c107-41f6-80a6-405b40df1b72 ro console=tty0 console=ttyS0,115200 earlyprintk=ttyS0,115200 consoleblank=0
+CONFIG_BPF_LSM=y
+CONFIG_PREEMPT_BUILD=y
+# CONFIG_PREEMPT_NONE is not set
+CONFIG_PREEMPT_VOLUNTARY=y
+# CONFIG_PREEMPT is not set
+CONFIG_PREEMPT_COUNT=y
+CONFIG_PREEMPTION=y
+CONFIG_PREEMPT_DYNAMIC=y
+CONFIG_PREEMPT_RCU=y
+CONFIG_X86_5LEVEL=y
+CONFIG_RANDOMIZE_MEMORY=y
+CONFIG_PAGE_TABLE_ISOLATION=y
+CONFIG_PREEMPT_NOTIFIERS=y
+CONFIG_DEBUG_INFO_BTF=y
+# CONFIG_PREEMPT_TRACER is not set
+# CONFIG_PREEMPTIRQ_DELAY_TEST is not set
+la57 in /proc/cpuinfo: 0
+=== setup
+bpftool v7.1.0
+ 116 -rwxr-xr-x 1 root root 35664 Nov 25 01:17 /usr/local/bin/argvtest
+6224 -rwxr-xr-x 1 root root    26 Nov 25 01:17 /usr/local/bin/argvtest-script
+kernel.bpf_stats_enabled = 1
+uid=1000(jeff) gid=1000(jeff) groups=1000(jeff)
+=== run
+KERNEL 6.1.0-54-cloud-amd64
+PAGING 4-level (no la57 in /proc/cpuinfo)
+GLOBAL OFF_BPRM_P=24
+GLOBAL OFF_BPRM_MM=16
+GLOBAL OFF_BPRM_ARGC=88
+GLOBAL OFF_BPRM_ENVC=92
+GLOBAL OFF_BPRM_FILENAME=96
+GLOBAL OFF_BPRM_FILE=64
+GLOBAL OFF_MM_PGD=72
+GLOBAL OFF_FILE_INODE=32
+GLOBAL OFF_INODE_INO=64
+GLOBAL PAGE_OFFSET_BASE_ADDR=<found in /proc/kallsyms>
+GLOBAL TARGET_INO=116
+LOAD chk_a (lsm/bprm_check_security): verifier OK, prog id 96, verified_insns Some(78713) (limit 1000000)
+LOAD cff_a (lsm/bprm_creds_from_file): verifier OK, prog id 97, verified_insns Some(78716) (limit 1000000)
+LOAD chk_b (lsm/bprm_check_security): verifier OK, prog id 98, verified_insns Some(243) (limit 1000000)
+LOAD cff_b (lsm/bprm_creds_from_file): verifier OK, prog id 99, verified_insns Some(243) (limit 1000000)
+LOAD chk_cfut (lsm/bprm_check_security): verifier OK, prog id 100, verified_insns Some(586) (limit 1000000)
+=== PHASE chk_a (lsm/bprm_check_security) attached alone
+CASE chk_a args1_noflag: PASS exec=ok(exit 0) argc=2 nparsed=2/2 err=0 steps=2 pages=1 p=0x7fffffffee48 max_len=23 lens_bad=[] heads_bad=[] match=-1 want=-1 ret=0
+CASE chk_a args1_flag@1: PASS exec=EPERM argc=2 nparsed=2/2 err=0 steps=2 pages=1 p=0x7fffffffee2c max_len=30 lens_bad=[] heads_bad=[] match=1 want=1 ret=-1
+CASE chk_a args8_noflag: PASS exec=ok(exit 0) argc=9 nparsed=9/9 err=0 steps=9 pages=1 p=0x7fffffffedff max_len=23 lens_bad=[] heads_bad=[] match=-1 want=-1 ret=0
+CASE chk_a args8_flag@8: PASS exec=EPERM argc=9 nparsed=9/9 err=0 steps=9 pages=1 p=0x7fffffffeded max_len=30 lens_bad=[] heads_bad=[] match=8 want=8 ret=-1
+CASE chk_a args64_noflag: PASS exec=ok(exit 0) argc=65 nparsed=65/65 err=0 steps=65 pages=1 p=0x7fffffffebcb max_len=23 lens_bad=[] heads_bad=[] match=-1 want=-1 ret=0
+CASE chk_a args64_flag@8: PASS exec=EPERM argc=65 nparsed=65/65 err=0 steps=65 pages=1 p=0x7fffffffebb9 max_len=30 lens_bad=[] heads_bad=[] match=8 want=8 ret=-1
+CASE chk_a args64_flag@9: PASS exec=ok(exit 0) argc=65 nparsed=65/65 err=0 steps=65 pages=1 p=0x7fffffffebba max_len=30 lens_bad=[] heads_bad=[] match=-1 want=-1 ret=0
+CASE chk_a args64_flag@64: PASS exec=ok(exit 0) argc=65 nparsed=65/65 err=0 steps=65 pages=1 p=0x7fffffffebba max_len=30 lens_bad=[] heads_bad=[] match=-1 want=-1 ret=0
+CASE chk_a page5000_noflag: PASS exec=ok(exit 0) argc=2 nparsed=2/2 err=0 steps=3 pages=2 p=0x7fffffffdac2 max_len=5000 lens_bad=[] heads_bad=[] match=-1 want=-1 ret=0
+CASE chk_a page5000_flag@2: PASS exec=EPERM argc=3 nparsed=3/3 err=0 steps=4 pages=2 p=0x7fffffffdaa3 max_len=5000 lens_bad=[] heads_bad=[] match=2 want=2 ret=-1
+CASE chk_a page20000_flag@3: PASS exec=EPERM argc=4 nparsed=4/4 err=0 steps=8 pages=5 p=0x7fffffffa009 max_len=20000 lens_bad=[] heads_bad=[] match=3 want=3 ret=-1
+CASE chk_a nearmiss_flag=1: PASS exec=ok(exit 0) argc=2 nparsed=2/2 err=0 steps=2 pages=1 p=0x7fffffffee2a max_len=32 lens_bad=[] heads_bad=[] match=-1 want=-1 ret=0
+CASE chk_a nearmiss_prefix: PASS exec=ok(exit 0) argc=2 nparsed=2/2 err=0 steps=2 pages=1 p=0x7fffffffee2d max_len=29 lens_bad=[] heads_bad=[] match=-1 want=-1 ret=0
+SWEEP chk_a argv[1]=flag argv[2]="y"*0..4095 (every page offset): denied 4096/4096
+SWEEP chk_a argv[1]=nearmiss argv[2]="y"*0..4095 (every page offset): denied 0/4096
+SCRIPT chk_a /usr/local/bin/argvtest-script --dangerously-skip-permissions: exec=Err(1)
+SCRIPT chk_a /usr/local/bin/argvtest-script x: exec=Ok(0)
+TIMING chk_a small(4 args): execs=2000 (argc=5, exec_failures=0) delta_run_cnt=2000 delta_run_time_ns=747493 avg_ns_per_run=373 wall_ms=472
+  after small(4 args), cumulative since load:
+  bpftool| 96: lsm  name chk_a  tag a0c0bc391e559b03  gpl run_time_ns 9831039 run_cnt 10209
+  bpftool| 	loaded_at 2026-11-25T01:17:08-0500  uid 0
+  bpftool| 	xlated 5160B  jited 2737B  memlock 8192B  map_ids 24,22,25,26,27,21,23
+  bpftool| 	btf_id 116
+TIMING chk_a args64: execs=500 (argc=65, exec_failures=0) delta_run_cnt=500 delta_run_time_ns=616448 avg_ns_per_run=1232 wall_ms=130
+  after args64, cumulative since load:
+  bpftool| 96: lsm  name chk_a  tag a0c0bc391e559b03  gpl run_time_ns 10447926 run_cnt 10710
+  bpftool| 	loaded_at 2026-11-25T01:17:08-0500  uid 0
+  bpftool| 	xlated 5160B  jited 2737B  memlock 8192B  map_ids 24,22,25,26,27,21,23
+  bpftool| 	btf_id 116
+TIMING chk_a page5000: execs=500 (argc=2, exec_failures=0) delta_run_cnt=500 delta_run_time_ns=1091955 avg_ns_per_run=2183 wall_ms=182
+  after page5000, cumulative since load:
+  bpftool| 96: lsm  name chk_a  tag a0c0bc391e559b03  gpl run_time_ns 11541211 run_cnt 11211
+  bpftool| 	loaded_at 2026-11-25T01:17:08-0500  uid 0
+  bpftool| 	xlated 5160B  jited 2737B  memlock 8192B  map_ids 24,22,25,26,27,21,23
+  bpftool| 	btf_id 116
+STATS after chk_a: [0]=11211 [1]=4102
+DETACHED chk_a
+=== PHASE cff_a (lsm/bprm_creds_from_file) attached alone
+CASE cff_a args1_noflag: PASS exec=ok(exit 0) argc=2 nparsed=2/2 err=0 steps=2 pages=1 p=0x7fffffffee48 max_len=23 lens_bad=[] heads_bad=[] match=-1 want=-1 ret=0
+CASE cff_a args1_flag@1: PASS exec=EPERM argc=2 nparsed=2/2 err=0 steps=2 pages=1 p=0x7fffffffee2c max_len=30 lens_bad=[] heads_bad=[] match=1 want=1 ret=-1
+CASE cff_a args8_noflag: PASS exec=ok(exit 0) argc=9 nparsed=9/9 err=0 steps=9 pages=1 p=0x7fffffffedff max_len=23 lens_bad=[] heads_bad=[] match=-1 want=-1 ret=0
+CASE cff_a args8_flag@8: PASS exec=EPERM argc=9 nparsed=9/9 err=0 steps=9 pages=1 p=0x7fffffffeded max_len=30 lens_bad=[] heads_bad=[] match=8 want=8 ret=-1
+CASE cff_a args64_noflag: PASS exec=ok(exit 0) argc=65 nparsed=65/65 err=0 steps=65 pages=1 p=0x7fffffffebcb max_len=23 lens_bad=[] heads_bad=[] match=-1 want=-1 ret=0
+CASE cff_a args64_flag@8: PASS exec=EPERM argc=65 nparsed=65/65 err=0 steps=65 pages=1 p=0x7fffffffebb9 max_len=30 lens_bad=[] heads_bad=[] match=8 want=8 ret=-1
+CASE cff_a args64_flag@9: PASS exec=ok(exit 0) argc=65 nparsed=65/65 err=0 steps=65 pages=1 p=0x7fffffffebba max_len=30 lens_bad=[] heads_bad=[] match=-1 want=-1 ret=0
+CASE cff_a args64_flag@64: PASS exec=ok(exit 0) argc=65 nparsed=65/65 err=0 steps=65 pages=1 p=0x7fffffffebba max_len=30 lens_bad=[] heads_bad=[] match=-1 want=-1 ret=0
+CASE cff_a page5000_noflag: PASS exec=ok(exit 0) argc=2 nparsed=2/2 err=0 steps=3 pages=2 p=0x7fffffffdac2 max_len=5000 lens_bad=[] heads_bad=[] match=-1 want=-1 ret=0
+CASE cff_a page5000_flag@2: PASS exec=EPERM argc=3 nparsed=3/3 err=0 steps=4 pages=2 p=0x7fffffffdaa3 max_len=5000 lens_bad=[] heads_bad=[] match=2 want=2 ret=-1
+CASE cff_a page20000_flag@3: PASS exec=EPERM argc=4 nparsed=4/4 err=0 steps=8 pages=5 p=0x7fffffffa009 max_len=20000 lens_bad=[] heads_bad=[] match=3 want=3 ret=-1
+CASE cff_a nearmiss_flag=1: PASS exec=ok(exit 0) argc=2 nparsed=2/2 err=0 steps=2 pages=1 p=0x7fffffffee2a max_len=32 lens_bad=[] heads_bad=[] match=-1 want=-1 ret=0
+CASE cff_a nearmiss_prefix: PASS exec=ok(exit 0) argc=2 nparsed=2/2 err=0 steps=2 pages=1 p=0x7fffffffee2d max_len=29 lens_bad=[] heads_bad=[] match=-1 want=-1 ret=0
+SWEEP cff_a argv[1]=flag argv[2]="y"*0..4095 (every page offset): denied 4096/4096
+SWEEP cff_a argv[1]=nearmiss argv[2]="y"*0..4095 (every page offset): denied 0/4096
+SCRIPT cff_a /usr/local/bin/argvtest-script --dangerously-skip-permissions: exec=Err(1)
+SCRIPT cff_a /usr/local/bin/argvtest-script x: exec=Ok(0)
+TIMING cff_a small(4 args): execs=2000 (argc=5, exec_failures=0) delta_run_cnt=2000 delta_run_time_ns=769048 avg_ns_per_run=384 wall_ms=466
+  after small(4 args), cumulative since load:
+  bpftool| 97: lsm  name cff_a  tag f0e7c4da85b568e1  gpl run_time_ns 10488018 run_cnt 10208
+  bpftool| 	loaded_at 2026-11-25T01:17:08-0500  uid 0
+  bpftool| 	xlated 5184B  jited 2751B  memlock 8192B  map_ids 24,22,25,26,27,21,23
+  bpftool| 	btf_id 116
+TIMING cff_a args64: execs=500 (argc=65, exec_failures=0) delta_run_cnt=500 delta_run_time_ns=516787 avg_ns_per_run=1033 wall_ms=114
+  after args64, cumulative since load:
+  bpftool| 97: lsm  name cff_a  tag f0e7c4da85b568e1  gpl run_time_ns 11005270 run_cnt 10709
+  bpftool| 	loaded_at 2026-11-25T01:17:08-0500  uid 0
+  bpftool| 	xlated 5184B  jited 2751B  memlock 8192B  map_ids 24,22,25,26,27,21,23
+  bpftool| 	btf_id 116
+TIMING cff_a page5000: execs=500 (argc=2, exec_failures=0) delta_run_cnt=500 delta_run_time_ns=1075235 avg_ns_per_run=2150 wall_ms=177
+  after page5000, cumulative since load:
+  bpftool| 97: lsm  name cff_a  tag f0e7c4da85b568e1  gpl run_time_ns 12081356 run_cnt 11210
+  bpftool| 	loaded_at 2026-11-25T01:17:08-0500  uid 0
+  bpftool| 	xlated 5184B  jited 2751B  memlock 8192B  map_ids 24,22,25,26,27,21,23
+  bpftool| 	btf_id 116
+STATS after cff_a: [0]=11211 [1]=4102 [4]=11210 [5]=4102
+DETACHED cff_a
+=== PHASE chk_b (lsm/bprm_check_security) attached alone
+CASE chk_b args1_noflag: PASS exec=ok(exit 0) argc=2 (want 2) envc=12 filename="/usr/local/bin/argvtest" err=0 [argv contents not visible to method b]
+CASE chk_b args1_flag@1: PASS exec=ok(exit 0) argc=2 (want 2) envc=12 filename="/usr/local/bin/argvtest" err=0 [argv contents not visible to method b]
+CASE chk_b args8_noflag: PASS exec=ok(exit 0) argc=9 (want 9) envc=12 filename="/usr/local/bin/argvtest" err=0 [argv contents not visible to method b]
+CASE chk_b args8_flag@8: PASS exec=ok(exit 0) argc=9 (want 9) envc=12 filename="/usr/local/bin/argvtest" err=0 [argv contents not visible to method b]
+CASE chk_b args64_noflag: PASS exec=ok(exit 0) argc=65 (want 65) envc=12 filename="/usr/local/bin/argvtest" err=0 [argv contents not visible to method b]
+CASE chk_b args64_flag@8: PASS exec=ok(exit 0) argc=65 (want 65) envc=12 filename="/usr/local/bin/argvtest" err=0 [argv contents not visible to method b]
+CASE chk_b args64_flag@9: PASS exec=ok(exit 0) argc=65 (want 65) envc=12 filename="/usr/local/bin/argvtest" err=0 [argv contents not visible to method b]
+CASE chk_b args64_flag@64: PASS exec=ok(exit 0) argc=65 (want 65) envc=12 filename="/usr/local/bin/argvtest" err=0 [argv contents not visible to method b]
+CASE chk_b page5000_noflag: PASS exec=ok(exit 0) argc=2 (want 2) envc=12 filename="/usr/local/bin/argvtest" err=0 [argv contents not visible to method b]
+CASE chk_b page5000_flag@2: PASS exec=ok(exit 0) argc=3 (want 3) envc=12 filename="/usr/local/bin/argvtest" err=0 [argv contents not visible to method b]
+CASE chk_b page20000_flag@3: PASS exec=ok(exit 0) argc=4 (want 4) envc=12 filename="/usr/local/bin/argvtest" err=0 [argv contents not visible to method b]
+CASE chk_b nearmiss_flag=1: PASS exec=ok(exit 0) argc=2 (want 2) envc=12 filename="/usr/local/bin/argvtest" err=0 [argv contents not visible to method b]
+CASE chk_b nearmiss_prefix: PASS exec=ok(exit 0) argc=2 (want 2) envc=12 filename="/usr/local/bin/argvtest" err=0 [argv contents not visible to method b]
+TIMING chk_b small(4 args): execs=2000 (argc=5, exec_failures=0) delta_run_cnt=2000 delta_run_time_ns=378334 avg_ns_per_run=189 wall_ms=481
+  after small(4 args), cumulative since load:
+  bpftool| 98: lsm  name chk_b  tag 9195c60e34581636  gpl run_time_ns 398659 run_cnt 2014
+  bpftool| 	loaded_at 2026-11-25T01:17:08-0500  uid 0
+  bpftool| 	xlated 1528B  jited 823B  memlock 4096B  map_ids 24,22,25,21,23
+  bpftool| 	btf_id 116
+TIMING chk_b args64: execs=500 (argc=65, exec_failures=0) delta_run_cnt=500 delta_run_time_ns=98110 avg_ns_per_run=196 wall_ms=129
+  after args64, cumulative since load:
+  bpftool| 98: lsm  name chk_b  tag 9195c60e34581636  gpl run_time_ns 497031 run_cnt 2515
+  bpftool| 	loaded_at 2026-11-25T01:17:08-0500  uid 0
+  bpftool| 	xlated 1528B  jited 823B  memlock 4096B  map_ids 24,22,25,21,23
+  bpftool| 	btf_id 116
+TIMING chk_b page5000: execs=500 (argc=2, exec_failures=0) delta_run_cnt=500 delta_run_time_ns=156353 avg_ns_per_run=312 wall_ms=179
+  after page5000, cumulative since load:
+  bpftool| 98: lsm  name chk_b  tag 9195c60e34581636  gpl run_time_ns 653624 run_cnt 3016
+  bpftool| 	loaded_at 2026-11-25T01:17:08-0500  uid 0
+  bpftool| 	xlated 1528B  jited 823B  memlock 4096B  map_ids 24,22,25,21,23
+  bpftool| 	btf_id 116
+STATS after chk_b: [0]=11211 [1]=4102 [4]=11210 [5]=4102 [8]=3016
+DETACHED chk_b
+=== PHASE cff_b (lsm/bprm_creds_from_file) attached alone
+CASE cff_b args1_noflag: PASS exec=ok(exit 0) argc=2 (want 2) envc=12 filename="/usr/local/bin/argvtest" err=0 [argv contents not visible to method b]
+CASE cff_b args1_flag@1: PASS exec=ok(exit 0) argc=2 (want 2) envc=12 filename="/usr/local/bin/argvtest" err=0 [argv contents not visible to method b]
+CASE cff_b args8_noflag: PASS exec=ok(exit 0) argc=9 (want 9) envc=12 filename="/usr/local/bin/argvtest" err=0 [argv contents not visible to method b]
+CASE cff_b args8_flag@8: PASS exec=ok(exit 0) argc=9 (want 9) envc=12 filename="/usr/local/bin/argvtest" err=0 [argv contents not visible to method b]
+CASE cff_b args64_noflag: PASS exec=ok(exit 0) argc=65 (want 65) envc=12 filename="/usr/local/bin/argvtest" err=0 [argv contents not visible to method b]
+CASE cff_b args64_flag@8: PASS exec=ok(exit 0) argc=65 (want 65) envc=12 filename="/usr/local/bin/argvtest" err=0 [argv contents not visible to method b]
+CASE cff_b args64_flag@9: PASS exec=ok(exit 0) argc=65 (want 65) envc=12 filename="/usr/local/bin/argvtest" err=0 [argv contents not visible to method b]
+CASE cff_b args64_flag@64: PASS exec=ok(exit 0) argc=65 (want 65) envc=12 filename="/usr/local/bin/argvtest" err=0 [argv contents not visible to method b]
+CASE cff_b page5000_noflag: PASS exec=ok(exit 0) argc=2 (want 2) envc=12 filename="/usr/local/bin/argvtest" err=0 [argv contents not visible to method b]
+CASE cff_b page5000_flag@2: PASS exec=ok(exit 0) argc=3 (want 3) envc=12 filename="/usr/local/bin/argvtest" err=0 [argv contents not visible to method b]
+CASE cff_b page20000_flag@3: PASS exec=ok(exit 0) argc=4 (want 4) envc=12 filename="/usr/local/bin/argvtest" err=0 [argv contents not visible to method b]
+CASE cff_b nearmiss_flag=1: PASS exec=ok(exit 0) argc=2 (want 2) envc=12 filename="/usr/local/bin/argvtest" err=0 [argv contents not visible to method b]
+CASE cff_b nearmiss_prefix: PASS exec=ok(exit 0) argc=2 (want 2) envc=12 filename="/usr/local/bin/argvtest" err=0 [argv contents not visible to method b]
+TIMING cff_b small(4 args): execs=2000 (argc=5, exec_failures=0) delta_run_cnt=2000 delta_run_time_ns=371853 avg_ns_per_run=185 wall_ms=503
+  after small(4 args), cumulative since load:
+  bpftool| 99: lsm  name cff_b  tag c01122bf39d2d7fb  gpl run_time_ns 421318 run_cnt 2014
+  bpftool| 	loaded_at 2026-11-25T01:17:08-0500  uid 0
+  bpftool| 	xlated 1528B  jited 816B  memlock 4096B  map_ids 24,22,25,21,23
+  bpftool| 	btf_id 116
+TIMING cff_b args64: execs=500 (argc=65, exec_failures=0) delta_run_cnt=500 delta_run_time_ns=84117 avg_ns_per_run=168 wall_ms=119
+  after args64, cumulative since load:
+  bpftool| 99: lsm  name cff_b  tag c01122bf39d2d7fb  gpl run_time_ns 505663 run_cnt 2515
+  bpftool| 	loaded_at 2026-11-25T01:17:08-0500  uid 0
+  bpftool| 	xlated 1528B  jited 816B  memlock 4096B  map_ids 24,22,25,21,23
+  bpftool| 	btf_id 116
+TIMING cff_b page5000: execs=500 (argc=2, exec_failures=0) delta_run_cnt=500 delta_run_time_ns=112139 avg_ns_per_run=224 wall_ms=184
+  after page5000, cumulative since load:
+  bpftool| 99: lsm  name cff_b  tag c01122bf39d2d7fb  gpl run_time_ns 618013 run_cnt 3016
+  bpftool| 	loaded_at 2026-11-25T01:17:08-0500  uid 0
+  bpftool| 	xlated 1528B  jited 816B  memlock 4096B  map_ids 24,22,25,21,23
+  bpftool| 	btf_id 116
+STATS after cff_b: [0]=11211 [1]=4102 [4]=11210 [5]=4102 [8]=3016 [12]=3016
+DETACHED cff_b
+=== PHASE chk_cfut (lsm/bprm_check_security) attached alone
+CASE chk_cfut args1_noflag: FAIL exec=ok(exit 0) argc=2 p=0x7fffffffee48 copy_from_user_task(current)=-14 bytes="\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00" (want argv[0] "/usr/local/bin/argvtest")
+CASE chk_cfut args1_flag@1: FAIL exec=ok(exit 0) argc=2 p=0x7fffffffee2c copy_from_user_task(current)=-14 bytes="\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00" (want argv[0] "/usr/local/bin/argvtest")
+CASE chk_cfut args8_noflag: FAIL exec=ok(exit 0) argc=9 p=0x7fffffffedff copy_from_user_task(current)=-14 bytes="\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00" (want argv[0] "/usr/local/bin/argvtest")
+CASE chk_cfut args8_flag@8: FAIL exec=ok(exit 0) argc=9 p=0x7fffffffeded copy_from_user_task(current)=-14 bytes="\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00" (want argv[0] "/usr/local/bin/argvtest")
+CASE chk_cfut args64_noflag: FAIL exec=ok(exit 0) argc=65 p=0x7fffffffebcb copy_from_user_task(current)=-14 bytes="\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00" (want argv[0] "/usr/local/bin/argvtest")
+CASE chk_cfut args64_flag@8: FAIL exec=ok(exit 0) argc=65 p=0x7fffffffebb9 copy_from_user_task(current)=-14 bytes="\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00" (want argv[0] "/usr/local/bin/argvtest")
+CASE chk_cfut args64_flag@9: FAIL exec=ok(exit 0) argc=65 p=0x7fffffffebba copy_from_user_task(current)=-14 bytes="\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00" (want argv[0] "/usr/local/bin/argvtest")
+CASE chk_cfut args64_flag@64: FAIL exec=ok(exit 0) argc=65 p=0x7fffffffebba copy_from_user_task(current)=-14 bytes="\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00" (want argv[0] "/usr/local/bin/argvtest")
+CASE chk_cfut page5000_noflag: FAIL exec=ok(exit 0) argc=2 p=0x7fffffffdac2 copy_from_user_task(current)=-14 bytes="\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00" (want argv[0] "/usr/local/bin/argvtest")
+CASE chk_cfut page5000_flag@2: FAIL exec=ok(exit 0) argc=3 p=0x7fffffffdaa3 copy_from_user_task(current)=-14 bytes="\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00" (want argv[0] "/usr/local/bin/argvtest")
+CASE chk_cfut page20000_flag@3: FAIL exec=ok(exit 0) argc=4 p=0x7fffffffa009 copy_from_user_task(current)=-14 bytes="\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00" (want argv[0] "/usr/local/bin/argvtest")
+CASE chk_cfut nearmiss_flag=1: FAIL exec=ok(exit 0) argc=2 p=0x7fffffffee2a copy_from_user_task(current)=-14 bytes="\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00" (want argv[0] "/usr/local/bin/argvtest")
+CASE chk_cfut nearmiss_prefix: FAIL exec=ok(exit 0) argc=2 p=0x7fffffffee2d copy_from_user_task(current)=-14 bytes="\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00\\x00" (want argv[0] "/usr/local/bin/argvtest")
+TIMING chk_cfut small(4 args): execs=2000 (argc=5, exec_failures=0) delta_run_cnt=2000 delta_run_time_ns=961035 avg_ns_per_run=480 wall_ms=497
+  after small(4 args), cumulative since load:
+  bpftool| 100: lsm  name chk_cfut  tag cd3a998d14c3badd  gpl run_time_ns 981417 run_cnt 2014
+  bpftool| 	loaded_at 2026-11-25T01:17:08-0500  uid 0
+  bpftool| 	xlated 2072B  jited 1141B  memlock 4096B  map_ids 24,22,25,21,23
+  bpftool| 	btf_id 116
+TIMING chk_cfut args64: execs=500 (argc=65, exec_failures=0) delta_run_cnt=500 delta_run_time_ns=235930 avg_ns_per_run=471 wall_ms=124
+  after args64, cumulative since load:
+  bpftool| 100: lsm  name chk_cfut  tag cd3a998d14c3badd  gpl run_time_ns 1217777 run_cnt 2515
+  bpftool| 	loaded_at 2026-11-25T01:17:08-0500  uid 0
+  bpftool| 	xlated 2072B  jited 1141B  memlock 4096B  map_ids 24,22,25,21,23
+  bpftool| 	btf_id 116
+TIMING chk_cfut page5000: execs=500 (argc=2, exec_failures=0) delta_run_cnt=500 delta_run_time_ns=311470 avg_ns_per_run=622 wall_ms=194
+  after page5000, cumulative since load:
+  bpftool| 100: lsm  name chk_cfut  tag cd3a998d14c3badd  gpl run_time_ns 1530024 run_cnt 3016
+  bpftool| 	loaded_at 2026-11-25T01:17:08-0500  uid 0
+  bpftool| 	xlated 2072B  jited 1141B  memlock 4096B  map_ids 24,22,25,21,23
+  bpftool| 	btf_id 116
+STATS after chk_cfut: [0]=11211 [1]=4102 [4]=11210 [5]=4102 [8]=3016 [12]=3016 [16]=3016 [18]=3016
+DETACHED chk_cfut
+SUMMARY chk_a: 13/13 cases pass
+SUMMARY cff_a: 13/13 cases pass
+SUMMARY chk_b: 13/13 cases pass
+SUMMARY cff_b: 13/13 cases pass
+SUMMARY chk_cfut: 0/13 cases pass
+exit=0

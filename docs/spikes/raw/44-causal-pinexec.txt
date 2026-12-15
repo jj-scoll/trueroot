@@ -1,0 +1,2 @@
+[1795585744.988] exec raw_tp link id=[507]
+[1795585745.006] pinned at /sys/fs/bpf/k1-exec-pin

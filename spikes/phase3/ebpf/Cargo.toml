@@ -1,0 +1,15 @@
+[package]
+name = "p3spike-ebpf"
+description = "Phase 3 spike eBPF programs (throwaway)"
+version.workspace = true
+edition.workspace = true
+license = "MIT OR GPL-2.0-only"
+publish.workspace = true
+
+[dependencies]
+aya-ebpf = "0.3"
+trueroot-common = { path = "../../../crates/trueroot-common" }
+
+[[bin]]
+name = "p3spike"
+path = "src/main.rs"

@@ -1,0 +1,33 @@
+# trueroot vmtest leg `debian12` (instance trueroot-debian12): Debian 12
+# genericcloud, kernel 6.1, AppArmor, BPF-LSM active by default.
+# Digest from the official checksum file:
+#   https://cloud.debian.org/images/cloud/bookworm/20261026-2643/SHA512SUMS
+# Debian removes dated builds after some months; bump the date and digest then.
+minimumLimaVersion: 2.0.0
+vmType: qemu
+images:
+- location: "https://cloud.debian.org/images/cloud/bookworm/20261026-2643/debian-12-genericcloud-amd64-20261026-2643.qcow2"
+  arch: x86_64
+  digest: "sha512:0464b5d4ae3aa4f658468d88da83af7857b71548b30d46dcb6282770955a747fb95a983476db90d25afd0653af607224c7ebd05122ab71faa106fd712aaad652"
+cpus: 4
+memory: 4GiB
+# Mask 5-level paging: the launch guard's page walk is 4-level only, and a
+# guest that lists `la57` is refused the guard (audit, "5-level paging").
+# A GitHub runner's CPU passed `la57` through to the fedora guest
+# (CI run 46824142669), so every leg masks it to always test enforce.
+vmOpts:
+  qemu:
+    cpuType:
+      x86_64: "host,-la57"
+# No host mounts and no containerd: binaries are copied in with `limactl copy`.
+mounts: []
+containerd:
+  system: false
+  user: false
+# Forward no guest ports to the host (0.0.0.0 with guestIPMustBeZero false
+# matches every bound address, so Lima's 127.0.0.1 fallback never applies).
+portForwards:
+- guestIP: 0.0.0.0
+  guestIPMustBeZero: false
+  proto: any
+  ignore: true

@@ -1,0 +1,1815 @@
+//! File integrity (W3): a ledger of changes to a small watch set.
+//!
+//! One worker thread owns everything here. It scans the watch set against
+//! the baseline at start and on an interval, takes file-change records from
+//! the pipeline's decoder when the kernel reports them, lets each changed
+//! inode settle, reads it, judges it and writes one baseline record and at
+//! most one event per change. It never answers the kernel: nothing here
+//! denies or delays a write.
+//!
+//! The pipeline talks to it through [`FimHandle::try_send`], which never
+//! blocks: a full queue is counted as a loss and everything is scanned
+//! again.
+
+pub mod baseline;
+pub mod hasher;
+pub mod journal;
+pub mod judge;
+pub mod maps;
+pub mod scan;
+pub mod settle;
+pub mod truth;
+pub mod watch;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
+use std::fs;
+use std::io;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use jiff::Timestamp;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use trueroot_common::{FimWatch, InodeKey, RawFileChange, fim_flag, fim_op};
+use trueroot_events::{
+    EntityId, Event, EventId, File, FileHash, Fim, FimAdopted, FimHead, FimMode, FimOp, FimState,
+    FimStrength, FimTruthSource, FimVerdict, Rule, Tag,
+};
+
+use crate::clock::Clock;
+use crate::config::Config;
+use crate::fim::baseline::{Baseline, ChainError, Record, RecordKind};
+use crate::fim::hasher::HashOutcome;
+use crate::fim::journal::{
+    DirtySet, Journal, Journalled, Request, RequestAction, RequestResult, Who,
+};
+use crate::fim::judge::{TruthAnswer, Writer};
+use crate::fim::maps::FimMaps;
+use crate::fim::scan::{Observed, PathIndex, ScanResult};
+use crate::fim::settle::{Pending, Settler};
+use crate::fim::truth::TruthSource;
+use crate::fim::watch::{Judge, WatchFile};
+use crate::secure;
+use crate::token_bucket::TokenBucket;
+
+/// Bound of the queue between the pipeline's decoder and the worker.
+pub const FIM_QUEUE: usize = 16_384;
+/// Inodes that may wait to settle at once.
+const SETTLE_CAP: usize = 65_536;
+/// Baseline records kept in memory while the state directory cannot be
+/// written.
+const UNWRITTEN_CAP: usize = 4_096;
+
+/// Entries of a new directory taken one by one; more and it is scanned.
+const NEW_DIR_CAP: usize = 1_024;
+/// How long the worker waits for a message before it looks at the clock.
+const POLL: Duration = Duration::from_millis(200);
+/// How long a create's record waits for its name to appear (see
+/// [`Unmade`]); past it, a name still not there made nothing that stays,
+/// and the record is dropped.
+const UNMADE_WAIT: Duration = Duration::from_secs(1);
+/// Create records that may wait for their names at once; for more, a name
+/// not there yet is left to the scan.
+const UNMADE_CAP: usize = 256;
+/// The least time between two scans the dirty set asks for, and between
+/// two attempts to write what could not be written.
+const RETRY: Duration = Duration::from_secs(5);
+/// The baseline record that holds the digest of the watch set the baseline
+/// was last reconciled against. Not an absolute path, so no file has it.
+const WATCH_DIGEST: &[u8] = b"trueroot:watch-set";
+/// `lineage.fim.set` of an adoption summary: it covers every set.
+const ALL_SETS: &str = "*";
+/// The alert file's name under `run_dir/fim`.
+pub const ALERT: &str = "alert";
+/// What `trueroot fim apply` leaves for the daemon under `fim_dir()`.
+pub const PENDING: &str = "pending.toml";
+
+/// Why a change was not seen as it happened. Each one ends in a scan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LossReason {
+    /// The kernel's ring buffer was full.
+    RingDrop,
+    /// The worker's queue was full.
+    ChannelFull,
+    /// A record with an operation this build does not know.
+    Undecodable,
+    /// Neither the object nor its directory is in the path index, or a
+    /// create's name was not there and it could not wait ([`UNMADE_CAP`]).
+    Unresolved,
+    /// More inodes were waiting to settle than fit.
+    HasherOverflow,
+    /// The file kept changing while it was read.
+    ChangedWhileHashing,
+    /// Something was mounted over a watched path.
+    MountOver,
+    /// The kernel's watch maps were full.
+    WatchOverflow,
+}
+
+impl LossReason {
+    pub const ALL: [LossReason; 8] = [
+        Self::RingDrop,
+        Self::ChannelFull,
+        Self::Undecodable,
+        Self::Unresolved,
+        Self::HasherOverflow,
+        Self::ChangedWhileHashing,
+        Self::MountOver,
+        Self::WatchOverflow,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::RingDrop => "ring_drop",
+            Self::ChannelFull => "channel_full",
+            Self::Undecodable => "undecodable",
+            Self::Unresolved => "unresolved",
+            Self::HasherOverflow => "hasher_overflow",
+            Self::ChangedWhileHashing => "changed_while_hashing",
+            Self::MountOver => "mount_over",
+            Self::WatchOverflow => "watch_overflow",
+        }
+    }
+}
+
+/// How changes reach the worker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Capture {
+    /// No kernel hooks: changes are found by scanning.
+    ScanOnly,
+    Hooks,
+}
+
+impl Capture {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ScanOnly => "scan_only",
+            Self::Hooks => "hooks",
+        }
+    }
+}
+
+pub enum FimMsg {
+    /// One kernel record; `writer` is the process in its header, `None`
+    /// when the header names none.
+    Change {
+        raw: Box<RawFileChange>,
+        writer: Option<Box<Who>>,
+    },
+    /// A process tagged as a package manager exited.
+    Exit(EntityId),
+    Lost(LossReason),
+    /// SIGHUP: look for requests from `trueroot fim`.
+    Request,
+    Shutdown,
+}
+
+/// `status.json` `fim`: the worker's state and counters.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FimStatus {
+    /// `"reconciling"`, `"dirty"`, `"covered"` or `"scan_only"`.
+    pub state: String,
+    /// `"hooks"` or `"scan_only"`.
+    pub capture: String,
+    /// The kernel function the close observer is attached to; `None` when
+    /// none of the candidates attached.
+    pub close_observer: Option<String>,
+    pub mode: FimMode,
+    /// Watched objects that are not directories, and directories.
+    pub watched_files: u64,
+    pub watched_dirs: u64,
+    pub dirty_roots: u64,
+    /// Changes not seen as they happened, by [`LossReason`].
+    pub lost: BTreeMap<String, u64>,
+    /// Inodes waiting to settle.
+    pub hash_backlog: u64,
+    pub oldest_settle_ms: u64,
+    /// Inodes judged with a write open still outstanding.
+    pub expired_opens: u64,
+    pub hasher_bytes_per_s: u64,
+    /// The worker thread runs at idle CPU and I/O priority.
+    pub hasher_idle: bool,
+    pub skipped_by_size: u64,
+    pub unreadable: u64,
+    pub too_deep: u64,
+    /// Records for an entry of a directory watched for some of its
+    /// entries only that named none of them: dropped.
+    pub entries_discarded: u64,
+    /// Observations that matched the baseline: nothing was recorded.
+    pub noop: u64,
+    /// Observations an open finding already reports.
+    pub repeats: u64,
+    pub weak_accepts: u64,
+    pub findings_open: u64,
+    pub events: u64,
+    pub scans: u64,
+    /// The watch set names more than the kernel's maps hold.
+    pub watch_overflow: u64,
+    /// The active watch file is invalid; the default set is used.
+    pub watch_error: Option<String>,
+    pub truth_errors: u64,
+    pub truth_sources: Vec<FimTruthSource>,
+    /// Failed writes under `fim_dir()`.
+    pub state_write_errors: u64,
+    /// Baseline records waiting in memory for the state directory.
+    pub unwritten: u64,
+    /// Paths the broken baseline does not know, held until it is rebuilt.
+    pub held: u64,
+    pub baseline_ok: bool,
+    pub baseline_head: Option<FimHead>,
+    /// The `fim.baseline_broken` finding a rebuild must name.
+    pub broken_finding: Option<String>,
+    pub last_reconcile: Option<Timestamp>,
+    pub last_request: Option<RequestResult>,
+}
+
+impl FimStatus {
+    pub fn lost_events(&self) -> u64 {
+        self.lost.values().sum()
+    }
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What the worker shares with the threads that feed and read it.
+#[derive(Default)]
+pub struct FimShared {
+    lost: [AtomicU64; LossReason::ALL.len()],
+    /// A loss the worker has not turned into a scan yet.
+    dirty_all: AtomicBool,
+    stop: AtomicBool,
+    status: Mutex<FimStatus>,
+    thread: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl FimShared {
+    /// Counts one loss: everything is scanned again.
+    fn lose(&self, why: LossReason) {
+        let n = self.lost[why as usize].fetch_add(1, Ordering::Relaxed) + 1;
+        self.dirty_all.store(true, Ordering::Relaxed);
+        // The first and then every 1024th, not every one.
+        if n % 1024 == 1 {
+            log::warn!(
+                "fim: a change was not seen as it happened ({}, {n} so far); scanning",
+                why.as_str()
+            );
+        }
+    }
+
+    fn lost(&self) -> BTreeMap<String, u64> {
+        LossReason::ALL
+            .iter()
+            .map(|r| (*r, self.lost[*r as usize].load(Ordering::Relaxed)))
+            .filter(|(_, n)| *n > 0)
+            .map(|(r, n)| (r.as_str().to_owned(), n))
+            .collect()
+    }
+}
+
+/// The pipeline's and the daemon's end of the worker.
+#[derive(Clone)]
+pub struct FimHandle {
+    tx: SyncSender<FimMsg>,
+    shared: Arc<FimShared>,
+}
+
+impl FimHandle {
+    /// Never blocks. A full queue is a loss: counted, and everything is
+    /// scanned again.
+    pub fn try_send(&self, m: FimMsg) {
+        match self.tx.try_send(m) {
+            Ok(()) | Err(TrySendError::Disconnected(_)) => {}
+            Err(TrySendError::Full(_)) => self.shared.lose(LossReason::ChannelFull),
+        }
+    }
+
+    pub fn snapshot(&self) -> FimStatus {
+        let mut s = lock(&self.shared.status).clone();
+        s.lost = self.shared.lost();
+        s
+    }
+
+    /// Stops the worker and waits for it. It holds a pipeline sender, so
+    /// this comes before the pipeline's own shutdown.
+    pub fn shutdown(&self) {
+        self.shared.stop.store(true, Ordering::Relaxed);
+        let _ = self.tx.try_send(FimMsg::Shutdown);
+        if let Some(t) = lock(&self.shared.thread).take()
+            && t.join().is_err()
+        {
+            log::error!("file-integrity worker thread panicked");
+        }
+    }
+}
+
+/// A queue of `queue` messages and the handle that feeds it. The handle
+/// goes to the pipeline first; [`spawn`] then starts the worker on the
+/// receiver with the pipeline's event sender.
+pub fn channel(queue: usize) -> (FimHandle, Receiver<FimMsg>) {
+    let (tx, rx) = sync_channel(queue.max(1));
+    (
+        FimHandle {
+            tx,
+            shared: Arc::new(FimShared::default()),
+        },
+        rx,
+    )
+}
+
+/// Where the worker looks. Everything but `capture` exists for tests.
+pub struct Options {
+    pub capture: Capture,
+    /// The root the truth sources read below.
+    pub root: PathBuf,
+    /// Add the daemon's own two trust-channel sets to the watch set.
+    pub built_ins: bool,
+    /// What `~/` stands for.
+    pub homes: Vec<PathBuf>,
+    /// The function the loader attached the close observer to
+    /// (`Loaded::close_observer`), for `status.json`.
+    pub close_observer: Option<String>,
+}
+
+impl Options {
+    pub fn host(capture: Capture, close_observer: Option<String>) -> Self {
+        Self {
+            capture,
+            root: PathBuf::from("/"),
+            built_ins: true,
+            homes: watch::system_homes(),
+            close_observer,
+        }
+    }
+}
+
+/// What the worker keeps for an inode waiting to settle, beside the
+/// settler's own entry: enough to journal it and to write its event.
+#[derive(Default)]
+struct Side {
+    ops: Vec<u8>,
+    paths: BTreeSet<PathBuf>,
+    who: Option<Who>,
+    /// The first task with an identity that opened it for writing: the
+    /// settler's `opener`, with what the event shows of it.
+    opener: Option<Who>,
+    writer: Option<Writer>,
+    txn: Option<EntityId>,
+    /// A writer that was not a package manager alone has been seen.
+    mixed: bool,
+}
+
+impl Side {
+    fn journalled(&self, key: InodeKey) -> Journalled {
+        Journalled {
+            pending: Pending {
+                key,
+                ops: self.ops.clone(),
+                writer: self.writer.clone(),
+                txn: self.txn.clone(),
+                opener: self.opener.as_ref().map(|(p, _, _)| p.entity_id.clone()),
+            },
+            paths: self.paths.clone(),
+            // With an opener, the opener is who the event names.
+            who: self.opener.clone().or_else(|| self.who.clone()),
+        }
+    }
+}
+
+/// The event of one judged change, less the baseline sequence number.
+struct Emit {
+    ts: Timestamp,
+    id: EventId,
+    who: Option<Who>,
+    file: File,
+    fim: Fim,
+    rule: Option<Rule>,
+    reason: String,
+}
+
+/// One baseline record and, unless it is a quiet one, its event.
+struct Judged {
+    record: Record,
+    emit: Option<Emit>,
+}
+
+#[derive(Default)]
+struct Counters {
+    watched_files: u64,
+    watched_dirs: u64,
+    skipped_by_size: u64,
+    unreadable: u64,
+    too_deep: u64,
+    entries_discarded: u64,
+    noop: u64,
+    repeats: u64,
+    weak_accepts: u64,
+    events: u64,
+    scans: u64,
+    watch_overflow: u64,
+    truth_errors: u64,
+    state_write_errors: u64,
+    held: u64,
+}
+
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    bytes.iter().fold(String::new(), |mut s, b| {
+        let _ = write!(s, "{b:02x}");
+        s
+    })
+}
+
+fn c_bytes(buf: &[u8]) -> &[u8] {
+    &buf[..buf.iter().position(|b| *b == 0).unwrap_or(buf.len())]
+}
+
+/// The operation an event names when several were seen on one inode.
+fn headline(ops: &[u8]) -> FimOp {
+    const ORDER: [u8; 13] = [
+        fim_op::RENAME,
+        fim_op::CREATE,
+        fim_op::MKDIR,
+        fim_op::SYMLINK,
+        fim_op::LINK,
+        fim_op::UNLINK,
+        fim_op::RMDIR,
+        fim_op::CLOSE_WRITE,
+        fim_op::TRUNCATE,
+        fim_op::OPEN_WRITE,
+        fim_op::SETATTR,
+        fim_op::SETXATTR,
+        fim_op::REMOVEXATTR,
+    ];
+    ORDER
+        .iter()
+        .find(|op| ops.contains(op))
+        .and_then(|op| FimOp::from_raw(*op))
+        .unwrap_or(FimOp::Reconcile)
+}
+
+/// `state` as an event shows it: without the hash for a `redact` set.
+fn shown(state: Option<&FimState>, redact: bool) -> Option<FimState> {
+    state.map(|s| FimState {
+        sha256: s.sha256.clone().filter(|_| !redact),
+        ..s.clone()
+    })
+}
+
+fn file_of(path: &Path, key: Option<InodeKey>, state: Option<&FimState>, redact: bool) -> File {
+    let s = shown(state, redact).unwrap_or_default();
+    File {
+        path: path.to_string_lossy().into_owned(),
+        inode: key.map(|k| k.ino.to_string()),
+        device: key.map(|k| k.dev.to_string()),
+        hash: s.sha256.map(|sha256| FileHash { sha256 }),
+        mode: s.mode,
+        uid: s.uid,
+        gid: s.gid,
+        size: s.size,
+        r#type: s.r#type,
+        target_path: s.target_path,
+        ..File::default()
+    }
+}
+
+fn rule(id: &str) -> Rule {
+    Rule {
+        id: id.to_owned(),
+        name: id.to_owned(),
+        ruleset: None,
+        license: None,
+        author: None,
+    }
+}
+
+/// The active watch set, the digest of its text and why the active file
+/// was not used. An invalid or unreadable active file means the default
+/// set: the paths that matter most stay watched.
+fn load_watch(cfg: &Config, built_ins: bool) -> (WatchFile, String, Option<String>) {
+    const DEFAULT: &str = include_str!("../../assets/fim.toml");
+    let path = cfg.fim_dir().join(watch::ACTIVE);
+    let (w, text, err) = match fs::read_to_string(&path) {
+        Ok(text) => match watch::parse(&text) {
+            Ok(w) => (w, text, None),
+            Err(e) => (
+                watch::default_watch(),
+                DEFAULT.to_owned(),
+                Some(format!("{}: {e}", path.display())),
+            ),
+        },
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            (watch::default_watch(), DEFAULT.to_owned(), None)
+        }
+        Err(e) => (
+            watch::default_watch(),
+            DEFAULT.to_owned(),
+            Some(format!("reading {}: {e}", path.display())),
+        ),
+    };
+    let w = if built_ins {
+        watch::with_built_ins(w, cfg)
+    } else {
+        w
+    };
+    (w, hex(&Sha256::digest(text.as_bytes())), err)
+}
+
+/// A create's record read before its name was there. The `inode_create`,
+/// `inode_mkdir` and `inode_symlink` hooks run before the filesystem makes
+/// the object, so the worker can read the record first (seen with XFS on
+/// alma9). Without the new inode's key a directory is never indexed, and
+/// every record for what is made in it names an unknown parent. The record
+/// is taken again before the next record or tick once the name is there.
+struct Unmade {
+    raw: Box<RawFileChange>,
+    who: Option<Who>,
+    path: PathBuf,
+    since: Instant,
+}
+
+pub struct Worker {
+    cfg: Config,
+    opts: Options,
+    clock: Arc<dyn Clock>,
+    events: SyncSender<Event>,
+    shared: Arc<FimShared>,
+    watch: WatchFile,
+    /// Digest of the watch set's text.
+    digest: String,
+    watch_error: Option<String>,
+    baseline: Baseline,
+    broken_finding: Option<String>,
+    /// The next scan adopts what the rebuilt baseline does not know.
+    adopt_after_rebuild: bool,
+    index: PathIndex,
+    /// Create records waiting for their names, oldest first.
+    unmade: Vec<Unmade>,
+    settler: Settler,
+    side: BTreeMap<InodeKey, Side>,
+    journal: Journal,
+    dirty: DirtySet,
+    /// Paths that changed while they were read: scanned again.
+    unstable: BTreeSet<PathBuf>,
+    sources: Vec<Box<dyn TruthSource>>,
+    /// The truth databases' sizes and times when they were last read.
+    truth_stamp: Vec<Option<(u64, i128)>>,
+    bucket: TokenBucket,
+    /// Records the state directory would not take; written first by the
+    /// next batch.
+    unwritten: Vec<Record>,
+    frozen: bool,
+    started: bool,
+    hasher_idle: bool,
+    next_rescan: Instant,
+    next_retry: Instant,
+    last_reconcile: Option<Timestamp>,
+    last_request: Option<RequestResult>,
+    /// The kernel's watch maps; `None` when nothing was loaded (or in
+    /// tests that do not ask for them).
+    maps: Option<FimMaps>,
+    c: Counters,
+}
+
+impl Worker {
+    /// Loads the watch set, opens the baseline (a broken chain emits one
+    /// `fim.baseline_broken` finding), marks everything dirty and replays
+    /// the journal. Nothing is scanned until [`Worker::start`].
+    pub fn new(
+        cfg: &Config,
+        events: SyncSender<Event>,
+        clock: Arc<dyn Clock>,
+        shared: Arc<FimShared>,
+        opts: Options,
+        now: Instant,
+    ) -> Self {
+        let dir = cfg.fim_dir();
+        let (baseline, opened) = Baseline::open(&dir);
+        let (watch, digest, watch_error) = load_watch(cfg, opts.built_ins);
+        if let Some(e) = &watch_error {
+            log::error!("fim: the active watch set is not used: {e}");
+        }
+        let settle = Duration::from_millis(cfg.fim_settle_ms);
+        let rate = cfg.fim_hash_bytes_per_s.max(1);
+        let mut w = Self {
+            cfg: cfg.clone(),
+            sources: truth::sources(&opts.root),
+            opts,
+            clock,
+            events,
+            shared,
+            watch,
+            digest,
+            watch_error,
+            baseline,
+            broken_finding: None,
+            adopt_after_rebuild: false,
+            index: PathIndex::default(),
+            unmade: Vec::new(),
+            settler: Settler::new(settle, Duration::from_secs(cfg.fim_txn_max_s), SETTLE_CAP),
+            side: BTreeMap::new(),
+            journal: Journal::new(&dir),
+            // Whatever the last run left: this start scans everything.
+            dirty: DirtySet {
+                all: true,
+                roots: DirtySet::load(&dir).roots,
+            },
+            unstable: BTreeSet::new(),
+            truth_stamp: Vec::new(),
+            bucket: TokenBucket::new(rate, rate, now),
+            unwritten: Vec::new(),
+            frozen: false,
+            started: false,
+            hasher_idle: false,
+            next_rescan: now,
+            next_retry: now,
+            last_reconcile: None,
+            last_request: None,
+            maps: None,
+            c: Counters::default(),
+        };
+        w.truth_stamp = w.stamp_truth();
+        match opened {
+            Ok(()) => {}
+            Err(e @ ChainError::Io(_)) => {
+                w.c.state_write_errors += 1;
+                log::error!("fim: {e}; the baseline is not written until it can be opened");
+            }
+            Err(e) => w.report_break(&e),
+        }
+        for j in Journal::replay(&dir) {
+            let key = j.pending.key;
+            // The transaction's process cannot be watched for any more:
+            // what was held for it goes when it has settled.
+            let txn = j.pending.txn.clone();
+            w.settler.restore(j.pending.clone(), now);
+            if let Some(t) = &txn {
+                w.settler.exit(t, now);
+            }
+            w.side.insert(
+                key,
+                Side {
+                    ops: j.pending.ops,
+                    paths: j.paths,
+                    opener: j.pending.opener.as_ref().and(j.who.clone()),
+                    who: j.who,
+                    mixed: txn.is_none(),
+                    writer: j.pending.writer,
+                    txn,
+                },
+            );
+        }
+        w.publish(now);
+        w
+    }
+
+    /// Judges what the journal held, then the first scan: it adopts on a
+    /// first run and reports what changed while the daemon was not running.
+    pub fn start(&mut self, now: Instant) {
+        // What the last run saw and did not judge has long settled. Judged
+        // before the scan, it keeps its writer; the scan would report it
+        // as changed while nobody watched.
+        self.settle(now + Duration::from_millis(self.cfg.fim_settle_ms));
+        self.enable_capture();
+        self.rescan(now);
+        self.started = true;
+        self.publish(now);
+    }
+
+    /// Hands the worker the kernel's watch maps; [`Worker::start`] fills
+    /// them and turns the hooks' records on.
+    pub fn set_maps(&mut self, maps: FimMaps) {
+        self.maps = Some(maps);
+    }
+
+    /// Writes the watch set's directories and singly-watched files into
+    /// the kernel maps, then sets `CONFIG[FIM_ENABLED]`. When they do not
+    /// fit, the switch stays off: the set is watched by scanning only.
+    fn enable_capture(&mut self) {
+        let Some(maps) = &mut self.maps else {
+            return;
+        };
+        let expanded = match watch::expand_in(
+            &self.watch,
+            &self.opts.homes,
+            watch::CAP_FILES,
+            watch::CAP_DIRS,
+        ) {
+            Ok(e) => e,
+            Err(e) => {
+                log::error!("fim: {e}; the kernel hooks stay off");
+                return;
+            }
+        };
+        let stats = maps.sync_roots(&expanded);
+        if stats.overflow > 0 {
+            log::error!(
+                "fim: {} watched roots do not fit the kernel's watch maps; \
+                 the kernel hooks stay off",
+                stats.overflow
+            );
+            self.c.watch_overflow += stats.overflow;
+            self.shared.lose(LossReason::WatchOverflow);
+            return;
+        }
+        if let Err(e) = maps.set_enabled(true) {
+            log::error!("fim: turning the kernel hooks on: {e}");
+        }
+    }
+
+    /// Brings the kernel maps to what the scan found.
+    fn sync_maps(&mut self, expanded: &watch::Expanded) {
+        let Some(maps) = &mut self.maps else {
+            return;
+        };
+        let stats = maps.sync(expanded, &self.index);
+        if stats.overflow > 0 {
+            log::warn!(
+                "fim: {} watched objects do not fit the kernel's watch maps",
+                stats.overflow
+            );
+            self.c.watch_overflow += stats.overflow;
+            self.shared.lose(LossReason::WatchOverflow);
+        }
+    }
+
+    /// Adds an object a record found to `FIM_INODE`.
+    fn watch_inode(&mut self, key: InodeKey, path: &Path) {
+        let (Some(maps), Some(set)) = (&mut self.maps, self.watch.set_for(path, &self.opts.homes))
+        else {
+            return;
+        };
+        let w = FimWatch {
+            set_id: u32::try_from(set).unwrap_or(u32::MAX),
+            flags: 0,
+        };
+        if maps.add_inode(key, w).is_err() {
+            self.c.watch_overflow += 1;
+            self.shared.lose(LossReason::WatchOverflow);
+        }
+    }
+
+    /// Takes a gone or replaced object out of `FIM_INODE`.
+    fn unwatch_inode(&mut self, key: InodeKey) {
+        if let Some(maps) = &mut self.maps {
+            maps.remove_inode(key);
+        }
+    }
+
+    fn now(&self) -> Timestamp {
+        self.clock.now_utc()
+    }
+
+    fn report_break(&mut self, e: &ChainError) {
+        log::error!("fim: {e}; nothing is adopted until the baseline is rebuilt");
+        let ts = self.now();
+        let id = EventId::new_at(ts);
+        self.broken_finding = Some(id.to_string());
+        let dir = self.cfg.fim_dir();
+        let emit = Emit {
+            ts,
+            id,
+            who: None,
+            file: file_of(&dir, None, None, false),
+            fim: self.fim(FimOp::Reconcile, watch::STATE_SET, FimVerdict::Finding),
+            rule: Some(rule("fim.baseline_broken")),
+            reason: e.to_string(),
+        };
+        self.emit(vec![emit]);
+    }
+
+    fn fim(&self, op: FimOp, set: &str, verdict: FimVerdict) -> Fim {
+        Fim {
+            op,
+            set: set.to_owned(),
+            verdict,
+            mode: self.cfg.fim_mode,
+            previous: None,
+            truth: None,
+            txn: None,
+            baseline_seq: None,
+            redacted: false,
+            skipped_by_size: false,
+            adopted: None,
+        }
+    }
+
+    /// Sends the events; a finding in alert mode touches the alert file.
+    fn emit(&mut self, emits: Vec<Emit>) {
+        let mut alert = None;
+        for e in emits {
+            if e.fim.verdict.is_finding() && e.fim.mode == FimMode::Alert {
+                alert = Some(e.id.to_string());
+            }
+            let ev = Event::file_change(e.ts, e.id, e.who, e.file, e.fim, e.rule, Some(e.reason));
+            self.c.events += 1;
+            // A closed pipeline is the daemon stopping.
+            let _ = self.events.send(ev);
+        }
+        if let Some(id) = alert {
+            let dir = self.cfg.run_dir.join("fim");
+            // SAFETY: geteuid(2) cannot fail.
+            let r = secure::ensure_dir(&dir, unsafe { libc::geteuid() })
+                .and_then(|()| fs::write(dir.join(ALERT), format!("{id}\n")));
+            if let Err(e) = r {
+                log::error!("fim: touching {}: {e}", dir.join(ALERT).display());
+            }
+        }
+    }
+
+    /// The newest record for `path`: one not written yet, else the
+    /// baseline's.
+    fn current(&self, path: &[u8]) -> Option<&Record> {
+        self.unwritten
+            .iter()
+            .rev()
+            .find(|r| r.kind == RecordKind::State && r.path == path)
+            .or_else(|| self.baseline.current(path))
+    }
+
+    fn is_repeat(&self, path: &[u8], new: Option<&FimState>, deleted: bool) -> bool {
+        let mut open = self.baseline.open_findings();
+        open.extend(self.unwritten.iter().filter(|r| r.is_finding()));
+        judge::is_repeat(&open, path, new, deleted)
+    }
+
+    fn mark_dirty(&mut self, root: Option<PathBuf>) {
+        match root {
+            Some(r) => {
+                self.dirty.roots.insert(r);
+            }
+            None => self.dirty.all = true,
+        }
+        self.store_dirty();
+    }
+
+    fn store_dirty(&mut self) {
+        if let Err(e) = self.dirty.store(&self.cfg.fim_dir()) {
+            self.write_failed("the dirty set", &e.to_string());
+        }
+    }
+
+    fn write_failed(&mut self, what: &str, why: &str) {
+        self.c.state_write_errors += 1;
+        if !self.frozen {
+            log::error!("fim: writing {what}: {why}; findings are still reported");
+        }
+        self.frozen = true;
+    }
+
+    fn stamp_truth(&self) -> Vec<Option<(u64, i128)>> {
+        self.sources
+            .iter()
+            .flat_map(|s| s.db_paths())
+            .map(|p| {
+                let md = fs::metadata(p).ok()?;
+                let mtime = md.modified().ok()?;
+                let ns = mtime
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos() as i128);
+                Some((md.len(), ns))
+            })
+            .collect()
+    }
+
+    /// Reads the truth databases again when one of them changed.
+    fn refresh_truth(&mut self) {
+        let stamp = self.stamp_truth();
+        if stamp != self.truth_stamp {
+            for s in &mut self.sources {
+                s.refresh();
+            }
+            self.truth_stamp = stamp;
+        }
+    }
+
+    /// Judges one observation. `None` when there is nothing to record.
+    fn judge_obs(
+        &mut self,
+        obs: Observed,
+        op: FimOp,
+        who: Option<Who>,
+        writer: Option<&Writer>,
+        txn: Option<&EntityId>,
+        reconcile: bool,
+    ) -> Option<Judged> {
+        let set = self.watch.set.get(obs.set)?.clone();
+        let path = obs.path.as_os_str().as_bytes().to_vec();
+        let deleted = obs.new.is_none();
+        let mut md5 = None;
+        let mut skipped = false;
+        let mut stamp = None;
+        let state = match &obs.new {
+            None => None,
+            Some((meta, outcome)) => {
+                let Some(st) = scan::state_of(meta, outcome) else {
+                    self.shared.lose(LossReason::ChangedWhileHashing);
+                    self.unstable.insert(obs.path.clone());
+                    return None;
+                };
+                let read_at = match outcome {
+                    HashOutcome::Hashed { meta, md5: sum, .. } => {
+                        md5.clone_from(sum);
+                        meta
+                    }
+                    HashOutcome::SkippedBySize(m) => {
+                        skipped = true;
+                        m
+                    }
+                    HashOutcome::MetaOnly(m) | HashOutcome::Symlink { meta: m, .. } => m,
+                    _ => meta,
+                };
+                stamp = Some(read_at.stamp());
+                Some(st)
+            }
+        };
+        let prev = self.current(&path).cloned();
+        let ts = self.now();
+        let mut record = Record::new(RecordKind::State, ts);
+        record.path = path;
+        record.state.clone_from(&state);
+        record.deleted = deleted;
+        record.redacted = set.redact;
+        record.stat = stamp;
+        if judge::is_noop(prev.as_ref(), state.as_ref(), deleted) {
+            self.c.noop += 1;
+            // Same state, read at another time: keep the times current so
+            // the next scan does not read the file again.
+            let moved = !deleted && prev.is_some_and(|p| p.stat != stamp);
+            return moved.then_some(Judged { record, emit: None });
+        }
+        if self.is_repeat(&record.path, state.as_ref(), deleted) {
+            self.c.repeats += 1;
+            return None;
+        }
+        if obs.grew_only {
+            // An append-only file that only grew: not a change to report.
+            record.verdict = Some(FimVerdict::Recorded);
+            return Some(Judged { record, emit: None });
+        }
+        let truth = if matches!(set.judge, Judge::Truth | Judge::TrustChannel) {
+            let asked = state.clone().unwrap_or_default();
+            truth::ask(&self.sources, &obs.path, &asked, md5.as_deref())
+        } else {
+            TruthAnswer::Unknown
+        };
+        if matches!(truth, TruthAnswer::Unavailable(_)) {
+            self.c.truth_errors += 1;
+        }
+        let d = judge::judge(&set, writer, reconcile, &truth);
+        if d.weak_accept {
+            self.c.weak_accepts += 1;
+        }
+        let id = EventId::new_at(ts);
+        let txn = txn.map(|t| t.as_str().to_owned());
+        record.verdict = Some(d.verdict);
+        record.rule = d.rule.map(str::to_owned);
+        record.truth.clone_from(&d.truth);
+        record.event_id = Some(id.to_string());
+        record.txn.clone_from(&txn);
+        let emit = Emit {
+            ts,
+            id,
+            who,
+            file: file_of(&obs.path, obs.key, state.as_ref(), set.redact),
+            fim: Fim {
+                previous: shown(prev.as_ref().and_then(|p| p.state.as_ref()), set.redact),
+                truth: d.truth,
+                txn,
+                redacted: set.redact,
+                skipped_by_size: skipped,
+                ..self.fim(op, &set.id, d.verdict)
+            },
+            rule: d.rule.map(rule),
+            reason: d.reason,
+        };
+        Some(Judged {
+            record,
+            emit: Some(emit),
+        })
+    }
+
+    /// Writes the batch's records (after any that are still unwritten) and
+    /// sends its events. A failed write keeps the records in memory and
+    /// the events are sent all the same.
+    fn commit(&mut self, mut batch: Vec<Judged>) {
+        let mut recs = std::mem::take(&mut self.unwritten);
+        recs.extend(batch.iter().map(|j| j.record.clone()));
+        if recs.is_empty() {
+            return;
+        }
+        match self.baseline.append(recs.clone()) {
+            Ok(head) => {
+                let n = batch.len() as u64;
+                for (i, j) in batch.iter_mut().enumerate() {
+                    if let Some(e) = &mut j.emit {
+                        e.fim.baseline_seq = Some(head.seq + 1 + i as u64 - n);
+                    }
+                }
+                if self.frozen {
+                    log::info!("fim: the state directory is writable again");
+                }
+                self.frozen = false;
+            }
+            Err(e) => {
+                if self.baseline.ok() {
+                    self.write_failed("the baseline", &e.to_string());
+                }
+                let extra = recs.len().saturating_sub(UNWRITTEN_CAP);
+                recs.drain(..extra);
+                self.unwritten = recs;
+            }
+        }
+        self.emit(batch.into_iter().filter_map(|j| j.emit).collect());
+    }
+
+    /// What `path` is now, when that differs from the baseline.
+    fn read(&mut self, path: &Path) -> Option<Observed> {
+        let set = self.watch.set_for(path, &self.opts.homes)?;
+        let mut out = ScanResult::default();
+        let md5 = truth::wants_md5(&self.sources, path);
+        let there = scan::observe_one(
+            path,
+            set,
+            &self.watch,
+            &self.baseline,
+            self.cfg.fim_max_hash_bytes,
+            &mut self.bucket,
+            true,
+            md5,
+            &mut out,
+        );
+        let was = self.index.key_of(path);
+        if !there {
+            if let Some(key) = was {
+                self.index.remove(key);
+                self.unwatch_inode(key);
+            }
+            return self
+                .current(path.as_os_str().as_bytes())
+                .is_some_and(|r| !r.deleted)
+                .then(|| Observed {
+                    path: path.to_owned(),
+                    key: None,
+                    new: None,
+                    set,
+                    grew_only: false,
+                });
+        }
+        if let Some(key) = out.index.key_of(path) {
+            self.index.insert(key, path.to_owned());
+            if let Some(old) = was.filter(|old| *old != key) {
+                self.unwatch_inode(old);
+            }
+        }
+        out.changes.pop()
+    }
+
+    /// The root a scan must cover for a record that was not understood:
+    /// the watched object its kernel key names, else everything.
+    fn root_of(&self, raw: &RawFileChange) -> Option<PathBuf> {
+        self.index.path_of(raw.watch).map(Path::to_owned)
+    }
+
+    fn change(&mut self, raw: &RawFileChange, who: Option<Who>, now: Instant) {
+        self.take_unmade(now);
+        self.apply(raw, who, now, true);
+    }
+
+    /// Applies the waiting create records whose names are now there, or
+    /// whose wait is over, in the order they came.
+    fn take_unmade(&mut self, now: Instant) {
+        if self.unmade.is_empty() {
+            return;
+        }
+        let (ready, waiting): (Vec<Unmade>, Vec<Unmade>) = std::mem::take(&mut self.unmade)
+            .into_iter()
+            .partition(|u| now >= u.since + UNMADE_WAIT || fs::symlink_metadata(&u.path).is_ok());
+        self.unmade = waiting;
+        for u in ready {
+            self.apply(&u.raw, u.who, now, false);
+        }
+    }
+
+    /// One record. With `may_wait`, a create whose name is not there yet
+    /// waits for it ([`Unmade`]).
+    fn apply(&mut self, raw: &RawFileChange, who: Option<Who>, now: Instant, may_wait: bool) {
+        let op = raw.op;
+        if op == fim_op::MOUNT {
+            self.shared.lose(LossReason::MountOver);
+            return;
+        }
+        if FimOp::from_raw(op).is_none() {
+            self.shared.lose(LossReason::Undecodable);
+            return;
+        }
+        let known = self.index.path_of(raw.object).map(Path::to_owned);
+        let named = self.index.resolve(raw.parent, c_bytes(&raw.name));
+        let mut paths: Vec<PathBuf> = Vec::new();
+        // The name the operation creates, when it creates one.
+        let mut dest = None;
+        match op {
+            fim_op::RENAME | fim_op::LINK => {
+                let new_name = c_bytes(&raw.new_name);
+                let to = self.index.resolve(raw.new_parent, new_name);
+                paths.extend(named.or(known));
+                if op == fim_op::RENAME {
+                    // The object a rename replaces is gone.
+                    let over = to
+                        .as_deref()
+                        .and_then(|t| self.index.key_of(t))
+                        .filter(|k| *k != raw.object);
+                    self.index.rename(raw.object, raw.new_parent, new_name);
+                    if let Some(to) = &to {
+                        self.index.insert(raw.object, to.clone());
+                    }
+                    if let Some(k) = over {
+                        self.unwatch_inode(k);
+                    }
+                }
+                dest.clone_from(&to);
+                paths.extend(to);
+            }
+            _ => {
+                let p = named.or(known);
+                if matches!(op, fim_op::CREATE | fim_op::MKDIR | fim_op::SYMLINK) {
+                    dest.clone_from(&p);
+                }
+                paths.extend(p);
+            }
+        }
+        if paths.is_empty() {
+            self.shared.lose(LossReason::Unresolved);
+            self.mark_dirty(self.root_of(raw));
+            return;
+        }
+        // A directory watched for one of its entries reports all of them.
+        paths.retain(|p| self.watch.set_for(p, &self.opts.homes).is_some());
+        if paths.is_empty() {
+            if raw.flags & fim_flag::DIR_HIT != 0 {
+                self.c.entries_discarded += 1;
+            }
+            return;
+        }
+        // A create's record has no inode (the kernel had none yet): the
+        // name it made is looked up now, and that key is the one settled.
+        let made = match dest.as_deref().map(hasher::lstat_meta) {
+            Some(Err(e))
+                if may_wait
+                    && e.kind() == io::ErrorKind::NotFound
+                    && matches!(op, fim_op::CREATE | fim_op::MKDIR | fim_op::SYMLINK)
+                    && self.unmade.len() < UNMADE_CAP =>
+            {
+                self.unmade.push(Unmade {
+                    raw: Box::new(*raw),
+                    who,
+                    path: dest.unwrap_or_default(),
+                    since: now,
+                });
+                return;
+            }
+            m => m.and_then(Result::ok).map(|m| m.key),
+        };
+        let key = match made {
+            Some(k) => k,
+            // No inode: keyed by the record's empty object, every such
+            // create would share one entry, and a file would be read again
+            // under the key its writes carry. One that waited and whose name
+            // is gone made nothing that stays (a temporary renamed away: the
+            // rename's record names what stays). One that could not wait
+            // may have made what nothing else reports: the scan finds it.
+            None if raw.object == (InodeKey { dev: 0, ino: 0 }) => {
+                if may_wait {
+                    self.shared.lose(LossReason::Unresolved);
+                    self.mark_dirty(self.root_of(raw));
+                }
+                return;
+            }
+            None => raw.object,
+        };
+        if let (Some(k), Some(d)) = (made, dest.clone()) {
+            if op != fim_op::RENAME {
+                self.index.insert(k, d.clone());
+            }
+            self.watch_inode(k, &d);
+            if op == fim_op::MKDIR {
+                self.entries_of_new_dir(raw, &d, now);
+            }
+        }
+        self.note(raw, key, op, paths, who, now);
+    }
+
+    /// What a new directory already holds when its record arrives: each
+    /// entry is indexed, watched and judged once, as if created now.
+    fn entries_of_new_dir(&mut self, raw: &RawFileChange, dir: &Path, now: Instant) {
+        let mut stack = vec![dir.to_owned()];
+        let mut seen = 0usize;
+        while let Some(d) = stack.pop() {
+            let Ok(rd) = fs::read_dir(&d) else {
+                continue;
+            };
+            for entry in rd.flatten() {
+                seen += 1;
+                if seen > NEW_DIR_CAP {
+                    // Too many to take one by one: the scan does it.
+                    self.mark_dirty(Some(dir.to_owned()));
+                    return;
+                }
+                let p = entry.path();
+                if self.watch.set_for(&p, &self.opts.homes).is_none() {
+                    continue;
+                }
+                let Ok(m) = hasher::lstat_meta(&p) else {
+                    continue;
+                };
+                if m.kind == hasher::Kind::Dir {
+                    stack.push(p.clone());
+                }
+                self.index.insert(m.key, p.clone());
+                self.watch_inode(m.key, &p);
+                // Nobody is known to have made it: no writer.
+                self.note(raw, m.key, fim_op::CREATE, vec![p], None, now);
+            }
+        }
+    }
+
+    /// Hands one inode's operation to the settler and the journal.
+    fn note(
+        &mut self,
+        raw: &RawFileChange,
+        key: InodeKey,
+        op: u8,
+        paths: Vec<PathBuf>,
+        who: Option<Who>,
+        now: Instant,
+    ) {
+        // A close can run in a task with no identity: it names no writer.
+        let who = who.filter(|_| raw.hdr.start_ns != 0);
+        let writer = who.as_ref().map(|(p, _, l)| Writer {
+            tags: l.tags.clone().unwrap_or_default(),
+            txn: l
+                .tag_origin
+                .iter()
+                .find(|o| o.tag == Tag::PkgManager)
+                .map(|o| o.entity.clone()),
+            entity: Some(p.entity_id.clone()),
+        });
+        let seen = match &writer {
+            Some(_) => self.settler.observe(key, op, writer.clone(), now),
+            None => self.settler.observe_anon(key, op, now),
+        };
+        if seen.is_err() {
+            self.shared.lose(LossReason::HasherOverflow);
+            self.mark_dirty(self.root_of(raw));
+            return;
+        }
+        let side = self.side.entry(key).or_default();
+        let fresh = side.ops.is_empty();
+        if !side.ops.contains(&op) {
+            side.ops.push(op);
+        }
+        side.paths.extend(paths);
+        if op == fim_op::OPEN_WRITE && side.opener.is_none() {
+            side.opener.clone_from(&who);
+        }
+        // The settler's own rules for whose change this is, mirrored so
+        // the journal holds what the settler would hand out.
+        match writer {
+            Some(w) if w.pkg_only() => {
+                if fresh {
+                    side.txn.clone_from(&w.txn);
+                    side.writer = Some(w);
+                    side.who = who;
+                }
+            }
+            Some(w) => {
+                let keep = side.mixed && side.writer.as_ref().is_some_and(|w| !w.tags.is_empty());
+                if !keep {
+                    side.writer = Some(w);
+                    side.who = who;
+                }
+                side.mixed = true;
+                side.txn = None;
+            }
+            None => side.mixed |= fresh,
+        }
+        let line = side.journalled(key);
+        if let Err(e) = self.journal.append(&line) {
+            self.write_failed("the journal", &e.to_string());
+        }
+    }
+
+    /// Reads and judges every inode that has settled.
+    fn settle(&mut self, now: Instant) {
+        let due = self.settler.due(now);
+        if due.is_empty() {
+            return;
+        }
+        let mut batch = Vec::new();
+        for p in due {
+            let side = self.side.remove(&p.key).unwrap_or_default();
+            let op = headline(&p.ops);
+            for path in &side.paths {
+                let Some(obs) = self.read(path) else {
+                    self.c.noop += 1;
+                    continue;
+                };
+                // Attribution is at open (`Pending::opener`).
+                let who = match p.opener {
+                    Some(_) => side.opener.clone().or_else(|| side.who.clone()),
+                    None => side.who.clone(),
+                };
+                batch.extend(self.judge_obs(
+                    obs,
+                    op,
+                    who,
+                    p.writer.as_ref(),
+                    p.txn.as_ref(),
+                    false,
+                ));
+            }
+        }
+        self.commit(batch);
+        let left: Vec<Journalled> = self.side.iter().map(|(k, s)| s.journalled(*k)).collect();
+        if let Err(e) = self.journal.compact(&left) {
+            self.write_failed("the journal", &e.to_string());
+        }
+    }
+
+    /// The digest of the watch set the baseline was last reconciled with.
+    fn recorded_digest(&self) -> Option<String> {
+        self.current(WATCH_DIGEST)
+            .and_then(|r| r.state.as_ref())
+            .and_then(|s| s.sha256.clone())
+    }
+
+    /// Scans the watch set (or one set of it) against the baseline.
+    ///
+    /// A path the baseline does not know is adopted when the watch set is
+    /// not the one the baseline was last reconciled with (a first run, a
+    /// changed set): its state is recorded and one summary event counts
+    /// them. With the same watch set it was created while nobody watched,
+    /// and it is a finding. The active watch file itself is never adopted
+    /// after the first run: changing it outside `trueroot fim apply` is a
+    /// finding.
+    fn scan(&mut self, only: Option<usize>, full: bool) -> Result<(), String> {
+        self.c.scans += 1;
+        self.refresh_truth();
+        let expanded = match watch::expand_in(
+            &self.watch,
+            &self.opts.homes,
+            watch::CAP_FILES,
+            watch::CAP_DIRS,
+        ) {
+            Ok(e) => e,
+            Err(e) => {
+                self.c.watch_overflow += 1;
+                log::error!("fim: {e}; nothing is scanned");
+                return Err(e.to_string());
+            }
+        };
+        let sources = &self.sources;
+        let res = scan::scan(
+            &expanded,
+            &self.watch,
+            &self.opts.homes,
+            &self.baseline,
+            self.cfg.fim_max_hash_bytes,
+            &mut self.bucket,
+            &|_| full,
+            &|p| truth::wants_md5(sources, p),
+        );
+        self.c.watched_files = res.files;
+        self.c.watched_dirs = res.dirs;
+        self.c.too_deep = res.too_deep;
+        self.c.unreadable = res.unreadable;
+        self.c.skipped_by_size = res.skipped_by_size;
+        self.c.held = 0;
+        self.index = res.index;
+        self.sync_maps(&expanded);
+
+        let recorded = self.recorded_digest();
+        let changed_set = recorded.as_deref() != Some(&self.digest);
+        let adopt = self.baseline.ok() && (changed_set || self.adopt_after_rebuild);
+        let active = self.cfg.fim_dir().join(watch::ACTIVE);
+        let ts = self.now();
+        let summary = EventId::new_at(ts);
+        let mut adopted = FimAdopted {
+            files: 0,
+            accepted_truth: 0,
+        };
+        let mut batch = Vec::new();
+        for obs in res.changes {
+            if only.is_some_and(|s| s != obs.set) {
+                continue;
+            }
+            let known = self.current(obs.path.as_os_str().as_bytes()).is_some();
+            if !known && !self.baseline.ok() {
+                self.c.held += 1;
+                continue;
+            }
+            let own = obs.path == active && recorded.is_some();
+            if known || !adopt || own {
+                batch.extend(self.judge_obs(obs, FimOp::Reconcile, None, None, None, true));
+                continue;
+            }
+            let Some(mut j) = self.judge_obs(obs.clone(), FimOp::Adopt, None, None, None, true)
+            else {
+                continue;
+            };
+            let vouched = j.emit.as_ref().is_some_and(|e| {
+                e.fim
+                    .truth
+                    .as_ref()
+                    .is_some_and(|t| t.strength != FimStrength::Weak)
+                    && j.record.verdict == Some(FimVerdict::AcceptedTruth)
+            });
+            j.record.verdict = Some(if vouched {
+                FimVerdict::AcceptedTruth
+            } else {
+                FimVerdict::AdoptedInitial
+            });
+            if !vouched {
+                j.record.truth = None;
+            }
+            j.record.rule = None;
+            j.record.event_id = Some(summary.to_string());
+            j.emit = None;
+            let is_dir = obs
+                .new
+                .as_ref()
+                .is_some_and(|(m, _)| m.kind == hasher::Kind::Dir);
+            if !is_dir {
+                adopted.files += 1;
+                adopted.accepted_truth += u64::from(vouched);
+            }
+            batch.push(j);
+        }
+        if adopt && changed_set && only.is_none() {
+            // Paths the new watch set no longer names are forgotten.
+            let gone: Vec<Vec<u8>> = self
+                .baseline
+                .records()
+                .filter(|r| r.path.first() == Some(&b'/'))
+                .filter(|r| {
+                    let p = Path::new(OsStr::from_bytes(&r.path));
+                    self.watch.set_for(p, &self.opts.homes).is_none()
+                })
+                .map(|r| r.path.clone())
+                .collect();
+            for path in gone {
+                let mut r = Record::new(RecordKind::Forget, ts);
+                r.path = path;
+                batch.push(Judged {
+                    record: r,
+                    emit: None,
+                });
+            }
+            let mut r = Record::new(RecordKind::State, ts);
+            r.path = WATCH_DIGEST.to_vec();
+            r.state = Some(FimState {
+                sha256: Some(self.digest.clone()),
+                ..FimState::default()
+            });
+            r.verdict = Some(FimVerdict::Recorded);
+            batch.push(Judged {
+                record: r,
+                emit: None,
+            });
+        }
+        if adopted.files > 0 {
+            // Last, so its sequence number is the batch's head.
+            let mut r = Record::new(RecordKind::State, ts);
+            r.path = b"trueroot:adopted".to_vec();
+            r.verdict = Some(FimVerdict::AdoptedInitial);
+            r.event_id = Some(summary.to_string());
+            let dir = self.cfg.fim_dir();
+            batch.push(Judged {
+                record: r,
+                emit: Some(Emit {
+                    ts,
+                    id: summary,
+                    who: None,
+                    file: file_of(&dir, None, None, false),
+                    fim: Fim {
+                        adopted: Some(adopted),
+                        ..self.fim(FimOp::Adopt, ALL_SETS, FimVerdict::AdoptedInitial)
+                    },
+                    rule: None,
+                    reason: format!(
+                        "{} paths were watched for the first time; their state is the baseline",
+                        adopted.files
+                    ),
+                }),
+            });
+        }
+        self.commit(batch);
+        if only.is_none() {
+            self.adopt_after_rebuild = false;
+            self.dirty = DirtySet {
+                all: false,
+                roots: std::mem::take(&mut self.unstable),
+            };
+            self.store_dirty();
+            self.last_reconcile = Some(ts);
+        }
+        Ok(())
+    }
+
+    fn rescan(&mut self, now: Instant) {
+        let _ = self.scan(None, false);
+        self.next_rescan = now + Duration::from_secs(self.cfg.fim_rescan_interval_s);
+        self.next_retry = now + RETRY;
+    }
+
+    /// False when the worker should stop.
+    pub fn handle(&mut self, msg: FimMsg, now: Instant) -> bool {
+        match msg {
+            FimMsg::Change { raw, writer } => self.change(&raw, writer.map(|w| *w), now),
+            FimMsg::Exit(entity) => self.settler.exit(&entity, now),
+            FimMsg::Lost(why) => self.shared.lose(why),
+            FimMsg::Request => self.requests(now),
+            FimMsg::Shutdown => return false,
+        }
+        true
+    }
+
+    /// What is due at `now`: settled inodes, a scan the dirty set or the
+    /// interval asks for, records still to be written.
+    pub fn tick(&mut self, now: Instant) {
+        if self.shared.dirty_all.swap(false, Ordering::Relaxed) {
+            self.mark_dirty(None);
+        }
+        self.take_unmade(now);
+        self.settle(now);
+        let dirty = !self.dirty.is_clean() && now >= self.next_retry;
+        // Hooks see a directory only within `DIR_WALK_DEPTH` of its root:
+        // deeper ones are scanned on the interval in every capture mode.
+        let interval = (self.opts.capture == Capture::ScanOnly || self.c.too_deep > 0)
+            && now >= self.next_rescan;
+        if dirty || interval {
+            self.rescan(now);
+        } else if !self.unwritten.is_empty() && now >= self.next_retry && self.baseline.ok() {
+            self.next_retry = now + RETRY;
+            self.commit(Vec::new());
+        }
+        self.publish(now);
+    }
+
+    fn requests(&mut self, now: Instant) {
+        for req in Request::take_all(&self.cfg.fim_dir()) {
+            let res = self.request(&req, now);
+            if let Err(e) = &res {
+                log::warn!("fim: request {} refused: {e}", req.id);
+            }
+            self.last_request = Some(RequestResult {
+                id: req.id,
+                ok: res.is_ok(),
+                message: res.unwrap_or_else(|e| e),
+            });
+        }
+        self.publish(now);
+    }
+
+    fn append_one(&mut self, r: Record) -> Result<(), String> {
+        self.baseline.append(vec![r]).map(|_| ()).map_err(|e| {
+            if self.baseline.ok() {
+                self.write_failed("the baseline", &e.to_string());
+            }
+            e.to_string()
+        })
+    }
+
+    fn request(&mut self, req: &Request, now: Instant) -> Result<String, String> {
+        match &req.action {
+            RequestAction::Scan { set } => {
+                let only = match set {
+                    Some(id) => Some(
+                        self.watch
+                            .index_of(id)
+                            .ok_or_else(|| format!("no watch set `{id}`"))?,
+                    ),
+                    None => None,
+                };
+                let before = self.c.events;
+                self.scan(only, true)?;
+                Ok(format!("scanned; {} events", self.c.events - before))
+            }
+            RequestAction::Accept { event_ids } => {
+                // All or nothing: one unknown id and nothing is accepted.
+                let open: Vec<String> = self
+                    .baseline
+                    .open_findings()
+                    .iter()
+                    .filter_map(|r| r.event_id.clone())
+                    .collect();
+                if event_ids.is_empty() {
+                    return Err("no finding named".to_owned());
+                }
+                if let Some(id) = event_ids.iter().find(|id| !open.contains(id)) {
+                    return Err(format!("{id} is not an open finding; nothing accepted"));
+                }
+                let mut r = Record::new(RecordKind::Accept, self.now());
+                r.accepts.clone_from(event_ids);
+                r.accepted_by = Some(req.by);
+                self.append_one(r)?;
+                Ok(format!("accepted {} findings", event_ids.len()))
+            }
+            RequestAction::AcceptTxn { txn } => {
+                let n = self
+                    .baseline
+                    .open_findings()
+                    .iter()
+                    .filter(|r| r.txn.as_ref() == Some(txn))
+                    .count();
+                if n == 0 {
+                    return Err(format!("no open finding belongs to transaction {txn}"));
+                }
+                let mut r = Record::new(RecordKind::Accept, self.now());
+                r.txn = Some(txn.clone());
+                r.accepted_by = Some(req.by);
+                self.append_one(r)?;
+                Ok(format!("accepted {n} findings"))
+            }
+            RequestAction::RebuildAfterBreak { finding } => {
+                if self.broken_finding.as_ref() != Some(finding) {
+                    return Err(match &self.broken_finding {
+                        Some(id) => format!("the break is finding {id}, not {finding}"),
+                        None => "the baseline is not broken".to_owned(),
+                    });
+                }
+                self.baseline
+                    .rebuild(finding, req.by)
+                    .map_err(|e| e.to_string())?;
+                self.broken_finding = None;
+                self.adopt_after_rebuild = true;
+                self.rescan(now);
+                Ok("the baseline chain was restarted".to_owned())
+            }
+            RequestAction::Apply => {
+                let dir = self.cfg.fim_dir();
+                let pending = dir.join(PENDING);
+                let text = fs::read_to_string(&pending)
+                    .map_err(|e| format!("reading {}: {e}", pending.display()))?;
+                watch::parse(&text).map_err(|e| e.to_string())?;
+                let active = dir.join(watch::ACTIVE);
+                secure::write_atomic(&active, text.as_bytes())
+                    .map_err(|e| format!("writing {}: {e}", active.display()))?;
+                let _ = fs::remove_file(&pending);
+                let (w, digest, err) = load_watch(&self.cfg, self.opts.built_ins);
+                (self.watch, self.digest, self.watch_error) = (w, digest, err);
+                // The new active file is what root asked for, not a finding.
+                if let Some(obs) = self.read(&active)
+                    && let Some(mut j) =
+                        self.judge_obs(obs, FimOp::Reconcile, None, None, None, true)
+                {
+                    j.record.verdict = Some(FimVerdict::AdoptedInitial);
+                    j.record.rule = None;
+                    j.record.accepted_by = Some(req.by);
+                    j.emit = None;
+                    self.commit(vec![j]);
+                }
+                self.rescan(now);
+                Ok(format!("watching {} sets", self.watch.set.len()))
+            }
+        }
+    }
+
+    fn state(&self) -> &'static str {
+        if !self.started {
+            "reconciling"
+        } else if !self.dirty.is_clean()
+            || self.shared.dirty_all.load(Ordering::Relaxed)
+            // What was seen is not in the baseline on disk: after a
+            // crash only a scan would find it again.
+            || !self.unwritten.is_empty()
+        {
+            "dirty"
+        } else {
+            match self.opts.capture {
+                Capture::Hooks => "covered",
+                Capture::ScanOnly => "scan_only",
+            }
+        }
+    }
+
+    pub fn status(&self, now: Instant) -> FimStatus {
+        FimStatus {
+            state: self.state().to_owned(),
+            capture: self.opts.capture.as_str().to_owned(),
+            close_observer: self.opts.close_observer.clone(),
+            mode: self.cfg.fim_mode,
+            watched_files: self.c.watched_files,
+            watched_dirs: self.c.watched_dirs,
+            dirty_roots: self.dirty.roots.len() as u64 + u64::from(self.dirty.all),
+            lost: self.shared.lost(),
+            hash_backlog: self.settler.len() as u64,
+            oldest_settle_ms: self
+                .settler
+                .oldest_age(now)
+                .map_or(0, |d| d.as_millis() as u64),
+            expired_opens: self.settler.expired_opens(),
+            hasher_bytes_per_s: self.cfg.fim_hash_bytes_per_s,
+            hasher_idle: self.hasher_idle,
+            skipped_by_size: self.c.skipped_by_size,
+            unreadable: self.c.unreadable,
+            too_deep: self.c.too_deep,
+            entries_discarded: self.c.entries_discarded,
+            noop: self.c.noop,
+            repeats: self.c.repeats,
+            weak_accepts: self.c.weak_accepts,
+            findings_open: self.baseline.open_findings().len() as u64
+                + self.unwritten.iter().filter(|r| r.is_finding()).count() as u64
+                + u64::from(self.broken_finding.is_some()),
+            events: self.c.events,
+            scans: self.c.scans,
+            watch_overflow: self.c.watch_overflow,
+            watch_error: self.watch_error.clone(),
+            truth_errors: self.c.truth_errors,
+            truth_sources: truth::states(&self.sources),
+            state_write_errors: self.c.state_write_errors,
+            unwritten: self.unwritten.len() as u64,
+            held: self.c.held,
+            baseline_ok: self.baseline.ok(),
+            baseline_head: self.baseline.head().map(|h| FimHead {
+                seq: h.seq,
+                sha256: h.sha256,
+            }),
+            broken_finding: self.broken_finding.clone(),
+            last_reconcile: self.last_reconcile,
+            last_request: self.last_request.clone(),
+        }
+    }
+
+    fn publish(&self, now: Instant) {
+        *lock(&self.shared.status) = self.status(now);
+    }
+
+    fn run(mut self, rx: &Receiver<FimMsg>) {
+        self.hasher_idle = hasher::set_idle_priority()
+            .inspect_err(|e| log::warn!("fim: the worker does not run at idle priority: {e}"))
+            .is_ok();
+        self.start(Instant::now());
+        while !self.shared.stop.load(Ordering::Relaxed) {
+            match rx.recv_timeout(POLL) {
+                Ok(first) => {
+                    let mut next = Some(first);
+                    let mut n = 0;
+                    while let Some(msg) = next {
+                        if !self.handle(msg, Instant::now()) {
+                            return;
+                        }
+                        n += 1;
+                        next = (n < 1024).then(|| rx.try_recv().ok()).flatten();
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+            self.tick(Instant::now());
+        }
+    }
+}
+
+/// Starts the worker thread. `events` is the pipeline's event sender: the
+/// worker must be shut down ([`FimHandle::shutdown`]) before the pipeline.
+pub fn spawn(
+    handle: &FimHandle,
+    rx: Receiver<FimMsg>,
+    cfg: &Config,
+    events: SyncSender<Event>,
+    clock: Arc<dyn Clock>,
+    opts: Options,
+    maps: Option<FimMaps>,
+) -> io::Result<()> {
+    let (cfg, shared) = (cfg.clone(), handle.shared.clone());
+    *lock(&handle.shared.status) = FimStatus {
+        state: "reconciling".to_owned(),
+        capture: opts.capture.as_str().to_owned(),
+        close_observer: opts.close_observer.clone(),
+        mode: cfg.fim_mode,
+        ..FimStatus::default()
+    };
+    let t = thread::Builder::new()
+        .name("trueroot-fim".into())
+        .spawn(move || {
+            let mut w = Worker::new(&cfg, events, clock, shared, opts, Instant::now());
+            if let Some(m) = maps {
+                w.set_maps(m);
+            }
+            w.run(&rx);
+        })?;
+    *lock(&handle.shared.thread) = Some(t);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

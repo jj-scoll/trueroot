@@ -1,0 +1,23 @@
+title: setuid or setgid enumeration with find
+id: trueroot.recon.suid_find
+status: experimental
+description: find searching for setuid or setgid files, as linPEAS and similar recon scripts do.
+author: trueroot
+license: MIT
+logsource:
+  category: process_creation
+  product: linux
+detection:
+  selection_image:
+    Image|endswith: /find
+  selection_perm:
+    CommandLine|contains:
+      - '-perm -4000'
+      - '-perm -u=s'
+      - '-perm -2000'
+      - '-perm -g=s'
+      - '-perm -6000'
+      - '-perm /4000'
+      - '-perm /6000'
+  condition: selection_image and selection_perm
+level: medium

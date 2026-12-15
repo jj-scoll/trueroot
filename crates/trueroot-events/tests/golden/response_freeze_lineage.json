@@ -1,0 +1,58 @@
+{
+  "@timestamp": "2026-11-24T12:00:00.123Z",
+  "ecs": {
+    "version": "9.5.0"
+  },
+  "event": {
+    "id": "01a20d6d-5a7b-7000-8000-000000000008",
+    "kind": "alert",
+    "category": [
+      "process"
+    ],
+    "type": [
+      "info"
+    ],
+    "action": "freeze_lineage",
+    "outcome": "success"
+  },
+  "lineage": {
+    "schema_version": 2,
+    "response": {
+      "id": "01a20d6d-5a7b-7000-8000-0000000000a2",
+      "phase": "completed",
+      "mode": "enforce",
+      "requester": {
+        "pid": 5150,
+        "uid": 0
+      },
+      "session": "01234567-4200-900000000",
+      "outcome": "complete",
+      "members": 2,
+      "member_sample": [
+        {
+          "pid": 4200,
+          "entity_id": "01234567-4200-900000000",
+          "executable": "/usr/bin/example-agent",
+          "state": "S"
+        },
+        {
+          "pid": 4242,
+          "entity_id": "01234567-4242-1000000000",
+          "executable": "/usr/bin/example",
+          "state": "S"
+        }
+      ],
+      "closure": "full",
+      "enumeration": "iterator",
+      "lease_until": "2026-11-24T12:10:00.123Z",
+      "freezer": {
+        "cgroups": 1,
+        "frozen": 2,
+        "not_frozen": 0,
+        "died_while_frozen": 0,
+        "thawed": 0,
+        "left_in_child": 0
+      }
+    }
+  }
+}

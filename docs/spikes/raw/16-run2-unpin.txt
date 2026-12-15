@@ -1,0 +1,6 @@
+[1795585614.100] unpin: rm -rf /sys/fs/bpf/tetragon
+[1795585614.116] DENIED-CAT   rc=0 out=[k1-canary-content]
+[1795585614.118] PLAIN-CAT    rc=0 out=[k1-canary-content]
+[1795585615.134] DENIED-CAT   rc=0 out=[k1-canary-content]
+[1795585615.144] PLAIN-CAT    rc=0 out=[k1-canary-content]
+[1795585615.291] lsm link count after unpin: 1

@@ -1,0 +1,1199 @@
+//! The scanner manager against fake workers, a worker that replies garbage
+//! and one real worker. Every file here, rule files and marked files alike,
+//! lives under the build's own temporary directory.
+
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::os::fd::{AsFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::os::unix::fs::{FileExt, symlink};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, sync_channel};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use trueroot::av::cache::{SkipReason, Verdict};
+use trueroot::av::engine::RuleMeta;
+use trueroot::av::kernel::{DenyMap, NoDenyMap, VecDenyMap};
+use trueroot::av::manager::{
+    LinkResult, Manager, ScannerState, SocketLink, TEST_CRASH_MARKER, WorkerLink, spawn_worker,
+};
+use trueroot::av::opener::HangFs;
+use trueroot::av::outbox;
+use trueroot::av::proto;
+use trueroot::av::quarantine::{KnownBad, QuarantineStore, Sidecar};
+use trueroot::av::queue::{Job, Priority, Trigger};
+use trueroot::av::rules::{RuleStore, sha256_hex};
+use trueroot::av::sweep::{expand_watch_dirs, walk};
+use trueroot::av::worker::Hello;
+use trueroot::clock::{Clock, FakeClock, SystemClock};
+use trueroot::config::Config;
+use trueroot_common::fsid;
+use trueroot_events::Event;
+
+const MARKER: &str = "TRUEROOT-AV-TEST-MARKER";
+const RULE: &str = "rule marker_rule { meta: author = \"trueroot tests\" license = \"MIT\" \
+     strings: $m = \"TRUEROOT-AV-TEST-MARKER\" condition: $m }\n";
+
+type Link = Box<dyn WorkerLink + Send>;
+
+fn hello() -> Hello {
+    Hello {
+        landlock_abi: Some(4),
+        seccomp: true,
+        uid: 65534,
+        rules: vec![RuleMeta {
+            identifier: "marker".into(),
+            namespace: "testset".into(),
+            author: Some("trueroot tests".into()),
+            license: Some("MIT".into()),
+        }],
+    }
+}
+
+/// What the fake workers of one test share. A fake worker decides by the
+/// file's text: `CRASH` dies, `HANG` never answers, the marker matches rule
+/// 0, anything else is clean.
+#[derive(Clone, Default)]
+struct Fake {
+    spawn_fails: Arc<AtomicBool>,
+    spawns: Arc<AtomicU64>,
+    kills: Arc<AtomicU64>,
+    /// Scans seen, by the file's first line.
+    scans: Arc<Mutex<BTreeMap<String, u64>>>,
+    /// Called with the file's first line when a scan starts.
+    on_scan: Arc<Mutex<Option<Box<dyn FnMut(&str) + Send>>>>,
+}
+
+impl Fake {
+    fn spawn(&self) -> io::Result<Link> {
+        if self.spawn_fails.load(Ordering::SeqCst) {
+            return Err(io::Error::other("no worker in this test"));
+        }
+        self.spawns.fetch_add(1, Ordering::SeqCst);
+        Ok(Box::new(FakeLink(self.clone(), hello())))
+    }
+
+    fn scans_of(&self, tag: &str) -> u64 {
+        self.scans.lock().unwrap().get(tag).copied().unwrap_or(0)
+    }
+
+    fn total(&self) -> u64 {
+        self.scans.lock().unwrap().values().sum()
+    }
+
+    fn spawns(&self) -> u64 {
+        self.spawns.load(Ordering::SeqCst)
+    }
+}
+
+struct FakeLink(Fake, Hello);
+
+impl WorkerLink for FakeLink {
+    fn info(&self) -> &Hello {
+        &self.1
+    }
+
+    fn scan(&mut self, fd: BorrowedFd, _size: u64, _deadline: Duration) -> LinkResult {
+        let mut buf = vec![0u8; 4096];
+        let n = File::from(fd.try_clone_to_owned().unwrap())
+            .read_at(&mut buf, 0)
+            .unwrap();
+        let text = String::from_utf8_lossy(&buf[..n]).into_owned();
+        let tag = text.lines().next().unwrap_or("").to_owned();
+        *self.0.scans.lock().unwrap().entry(tag.clone()).or_default() += 1;
+        if let Some(hook) = self.0.on_scan.lock().unwrap().as_mut() {
+            hook(&tag);
+        }
+        if text.contains("CRASH") {
+            LinkResult::Crash
+        } else if text.contains("HANG") {
+            LinkResult::Hung
+        } else if text.contains(MARKER) {
+            LinkResult::Match(vec![0])
+        } else {
+            LinkResult::Clean
+        }
+    }
+
+    fn kill(&mut self) {
+        self.0.kills.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+fn tmp() -> tempfile::TempDir {
+    tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap()
+}
+
+fn config(dir: &Path, extra: &str) -> Config {
+    let mut text = format!(
+        "state_dir = {:?}\necs_dir = {:?}\nav_enabled = true\n{extra}",
+        dir.join("state"),
+        dir.join("ecs"),
+    );
+    for (key, default) in [("av_workers", "1"), ("av_watch_dirs", "[]")] {
+        if !extra.contains(key) {
+            text.push_str(&format!("{key} = {default}\n"));
+        }
+    }
+    Config::parse(&text).unwrap()
+}
+
+fn wait(what: &str, mut ok: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !ok() {
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "timed out: {what}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn skip_reason(e: &Event) -> Option<&str> {
+    e.lineage.as_ref()?.scan.as_ref()?.skip_reason.as_deref()
+}
+
+fn trigger(e: &Event) -> Option<&str> {
+    e.lineage.as_ref()?.scan.as_ref()?.trigger.as_deref()
+}
+
+struct Rig {
+    dir: tempfile::TempDir,
+    mgr: Option<Manager>,
+    rx: Receiver<Event>,
+    fake: Fake,
+    seen: Vec<Event>,
+}
+
+impl Drop for Rig {
+    fn drop(&mut self) {
+        if let Some(m) = self.mgr.take() {
+            m.shutdown();
+        }
+    }
+}
+
+impl Rig {
+    fn start(
+        dir: tempfile::TempDir,
+        cfg: Config,
+        fake: Fake,
+        spawn: impl Fn() -> io::Result<Link> + Send + Sync + 'static,
+    ) -> Rig {
+        Self::start_full(
+            dir,
+            cfg,
+            fake,
+            Arc::new(SystemClock),
+            Box::new(NoDenyMap),
+            spawn,
+        )
+    }
+
+    fn start_full(
+        dir: tempfile::TempDir,
+        cfg: Config,
+        fake: Fake,
+        clock: Arc<dyn Clock>,
+        deny: Box<dyn DenyMap + Send>,
+        spawn: impl Fn() -> io::Result<Link> + Send + Sync + 'static,
+    ) -> Rig {
+        fs::create_dir_all(dir.path().join("files")).unwrap();
+        let store = RuleStore::load(&cfg.sigs_dir()).unwrap();
+        let (tx, rx) = sync_channel(4096);
+        let mgr = Manager::start_with_deny(&cfg, store, tx, clock, deny, spawn);
+        Rig {
+            dir,
+            mgr: Some(mgr),
+            rx,
+            fake,
+            seen: Vec::new(),
+        }
+    }
+
+    /// A manager over fake workers.
+    fn new(extra: &str) -> Rig {
+        Self::with(extra, Fake::default())
+    }
+
+    fn with(extra: &str, fake: Fake) -> Rig {
+        let dir = tmp();
+        let cfg = config(dir.path(), extra);
+        let f = fake.clone();
+        Self::start(dir, cfg, fake, move || f.spawn())
+    }
+
+    fn mgr(&self) -> &Manager {
+        self.mgr.as_ref().unwrap()
+    }
+
+    /// A file whose first line is `tag`.
+    fn file(&self, tag: &str, body: &str) -> PathBuf {
+        let p = self.dir.path().join("files").join(tag);
+        fs::write(&p, format!("{tag}\n{body}\n")).unwrap();
+        p
+    }
+
+    fn submit(&self, path: &Path) -> bool {
+        self.mgr().job_sender().try_send(Job {
+            key: fsid::inode_key_for(path).unwrap(),
+            path: path.to_owned(),
+            trigger: Trigger::Write,
+            priority: Priority::Normal,
+            tgid: None,
+            context: None,
+        })
+    }
+
+    /// Waits until nothing is queued, delayed or being scanned.
+    fn idle(&self) {
+        wait("the scanner to go idle", || {
+            self.mgr().snapshot().backlog == 0
+        });
+    }
+
+    fn scan(&self, path: &Path) {
+        assert!(self.submit(path));
+        self.idle();
+    }
+
+    fn verdict(&self, path: &Path) -> Option<Verdict> {
+        self.mgr().verdict(fsid::inode_key_for(path).unwrap())
+    }
+
+    fn events(&mut self, action: &str) -> Vec<Event> {
+        self.seen.extend(self.rx.try_iter());
+        self.seen
+            .iter()
+            .filter(|e| e.event.action == action)
+            .cloned()
+            .collect()
+    }
+
+    fn unscanned(&self, reason: SkipReason) -> u64 {
+        self.mgr().snapshot().unscanned(reason)
+    }
+}
+
+#[test]
+fn oversize_is_skipped_not_clean_and_counted() {
+    let mut r = Rig::new("av_max_scan_bytes = 1048576\n");
+    let p = r.file("big", "");
+    let len = (1 << 20) + 1;
+    File::options()
+        .write(true)
+        .open(&p)
+        .unwrap()
+        .set_len(len)
+        .unwrap();
+    r.scan(&p);
+    let s = r.mgr().snapshot();
+    assert_eq!((s.skipped_by_size, s.scanned), (1, 0));
+    assert_eq!(s.unscanned(SkipReason::Size), 1);
+    assert_eq!(r.fake.total(), 0, "never handed to a worker");
+    assert_eq!(r.verdict(&p), Some(Verdict::Failed(SkipReason::Size)));
+    let skips = r.events("av_skip");
+    assert_eq!(skips.len(), 1);
+    assert_eq!(skip_reason(&skips[0]), Some("size"));
+    assert_eq!(skips[0].file.as_ref().unwrap().size, Some(len));
+    // Asked again, unchanged: still failed, not rescanned, not re-reported.
+    r.scan(&p);
+    assert_eq!(r.events("av_skip").len(), 1);
+    assert_eq!(r.mgr().snapshot().skipped_by_size, 1);
+    assert_eq!(r.verdict(&p), Some(Verdict::Failed(SkipReason::Size)));
+}
+
+fn socketpair() -> (OwnedFd, OwnedFd) {
+    let mut fds = [0; 2];
+    // SAFETY: `fds` is a valid array of two ints.
+    let rc = unsafe {
+        libc::socketpair(
+            libc::AF_UNIX,
+            libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC,
+            0,
+            fds.as_mut_ptr(),
+        )
+    };
+    assert_eq!(rc, 0);
+    // SAFETY: both descriptors were just created and nothing else owns them.
+    unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) }
+}
+
+/// A worker that answers every request with bytes that are not a frame.
+fn garbage_worker() -> io::Result<Link> {
+    let (ours, theirs) = socketpair();
+    std::thread::spawn(move || {
+        let mut buf = vec![0u8; proto::MAX_FRAME];
+        while let Ok((n, _fds)) = proto::recv(theirs.as_fd(), &mut buf) {
+            if n == 0 || proto::send(theirs.as_fd(), &[0xff; 9], &[]).is_err() {
+                break;
+            }
+        }
+    });
+    Ok(Box::new(SocketLink::new(ours, hello(), None)))
+}
+
+#[test]
+fn bad_reply_counts_worker_crash_never_clean() {
+    let dir = tmp();
+    let cfg = config(dir.path(), "");
+    let mut r = Rig::start(dir, cfg, Fake::default(), garbage_worker);
+    let p = r.file("plain", "nothing to see");
+    r.scan(&p);
+    let s = r.mgr().snapshot();
+    assert_eq!(
+        s.unscanned(SkipReason::WorkerCrash),
+        2,
+        "the try and the retry"
+    );
+    assert_eq!(s.scanned, 0);
+    assert_eq!(
+        r.verdict(&p),
+        Some(Verdict::Failed(SkipReason::WorkerCrash)),
+        "a reply that does not decode is never clean"
+    );
+    let skips = r.events("av_skip");
+    assert_eq!(skips.len(), 1);
+    assert_eq!(skip_reason(&skips[0]), Some("worker_crash"));
+}
+
+#[test]
+fn crash_retries_once_then_caches_failed() {
+    let mut r = Rig::new("");
+    let p = r.file("poison", "CRASH");
+    r.scan(&p);
+    assert_eq!(r.fake.scans_of("poison"), 2, "retried once");
+    assert_eq!(r.unscanned(SkipReason::WorkerCrash), 2);
+    assert_eq!(
+        r.verdict(&p),
+        Some(Verdict::Failed(SkipReason::WorkerCrash))
+    );
+    let skips = r.events("av_skip");
+    assert_eq!(skips.len(), 1);
+    assert_eq!(skip_reason(&skips[0]), Some("worker_crash"));
+    // Cached for this cookie and epoch: not tried a third time.
+    r.scan(&p);
+    assert_eq!(r.fake.scans_of("poison"), 2);
+    // The worker was replaced each time, and its replacement works.
+    let marked = r.file("marked", MARKER);
+    r.scan(&marked);
+    assert!(r.fake.spawns() >= 3, "spawns: {}", r.fake.spawns());
+    assert_eq!(r.events("av_match").len(), 1);
+    assert_eq!(r.mgr().snapshot().state, ScannerState::Running);
+}
+
+#[test]
+fn timeout_kills_and_replaces_the_worker() {
+    let mut r = Rig::new("");
+    let p = r.file("stuck", "HANG");
+    r.scan(&p);
+    assert_eq!(r.fake.scans_of("stuck"), 1, "a timeout is not retried");
+    assert_eq!(r.unscanned(SkipReason::Timeout), 1);
+    assert_eq!(r.verdict(&p), Some(Verdict::Failed(SkipReason::Timeout)));
+    assert!(r.fake.kills.load(Ordering::SeqCst) >= 1);
+    let skips = r.events("av_skip");
+    assert_eq!(skips.len(), 1);
+    assert_eq!(skip_reason(&skips[0]), Some("timeout"));
+    let plain = r.file("plain", "nothing to see");
+    r.scan(&plain);
+    assert_eq!(r.verdict(&plain), Some(Verdict::Clean));
+    assert!(r.fake.spawns() >= 2);
+}
+
+#[test]
+fn no_worker_for_grace_is_down() {
+    let fake = Fake::default();
+    fake.spawn_fails.store(true, Ordering::SeqCst);
+    // Five seconds is the least the config allows.
+    let mut r = Rig::with("av_strict_grace_s = 5\n", fake);
+    let started = Instant::now();
+    assert_eq!(r.mgr().snapshot().state, ScannerState::Starting);
+    wait("the scanner to be down", || {
+        r.mgr().snapshot().state == ScannerState::Down
+    });
+    assert!(started.elapsed() >= Duration::from_millis(4900));
+    assert_eq!(r.mgr().snapshot().workers, 0);
+    let p = r.file("plain", "nothing to see");
+    r.scan(&p);
+    assert_eq!(r.unscanned(SkipReason::Down), 1);
+    assert_eq!(r.verdict(&p), None, "no verdict of any kind while down");
+    let skips = r.events("av_skip");
+    assert_eq!(skips.len(), 1);
+    assert_eq!(skip_reason(&skips[0]), Some("down"));
+    // A worker that starts brings it back.
+    r.fake.spawn_fails.store(false, Ordering::SeqCst);
+    wait("the scanner to be running", || {
+        r.mgr().snapshot().state == ScannerState::Running
+    });
+    wait("the file to be scanned", || {
+        r.scan(&p);
+        r.verdict(&p) == Some(Verdict::Clean)
+    });
+}
+
+#[test]
+fn queue_overflow_is_counted_and_skipped() {
+    let fake = Fake::default();
+    fake.spawn_fails.store(true, Ordering::SeqCst);
+    let mut r = Rig::with("av_queue_max = 16\n", fake);
+    let files: Vec<PathBuf> = (0..40)
+        .map(|i| r.file(&format!("f{i}"), "nothing to see"))
+        .collect();
+    for p in &files {
+        assert!(r.submit(p));
+    }
+    // 16 stay queued and at most two more are with the opener.
+    wait("the overflow to be counted", || {
+        r.unscanned(SkipReason::QueueOverflow) >= 22
+    });
+    let overflowed = r.unscanned(SkipReason::QueueOverflow);
+    assert!(overflowed <= 24, "{overflowed}");
+    assert!(r.mgr().snapshot().backlog <= 18);
+    wait("one av_skip per file dropped", || {
+        r.events("av_skip").len() as u64 == overflowed
+    });
+    for e in r.events("av_skip") {
+        assert_eq!(skip_reason(&e), Some("queue_overflow"));
+    }
+    for p in &files {
+        assert_eq!(r.verdict(p), None);
+    }
+    assert_eq!(r.mgr().snapshot().scanned, 0);
+}
+
+#[test]
+fn changed_during_scan_is_requeued_not_clean() {
+    let r = Rig::new("");
+    let p = r.file("changing", "one");
+    let (path, mut changed) = (p.clone(), false);
+    *r.fake.on_scan.lock().unwrap() = Some(Box::new(move |tag| {
+        if tag == "changing" && !changed {
+            changed = true;
+            let mut f = File::options().append(true).open(&path).unwrap();
+            f.write_all(b"two\n").unwrap();
+        }
+    }));
+    r.scan(&p);
+    assert!(
+        r.fake.scans_of("changing") >= 2,
+        "the first clean was for bytes that are gone"
+    );
+    assert_eq!(r.verdict(&p), Some(Verdict::Clean));
+    assert_eq!(r.mgr().snapshot().scanned, 1, "one result was recorded");
+}
+
+#[test]
+fn racy_clean_is_requeued() {
+    let r = Rig::new("");
+    // A file scanned within 50 ms of its last change is scanned again. A
+    // loaded machine can take longer than that to reach the first scan, so
+    // any one of several fresh files showing it is enough.
+    let twice = (0..20).any(|i| {
+        let tag = format!("fresh{i}");
+        let p = r.file(&tag, "nothing to see");
+        r.scan(&p);
+        assert_eq!(r.verdict(&p), Some(Verdict::Clean));
+        r.fake.scans_of(&tag) >= 2
+    });
+    assert!(twice, "no fresh file was scanned a second time");
+}
+
+#[test]
+fn match_emits_once_and_repeats_collapse() {
+    let mut r = Rig::new("av_dedup_interval_s = 2\n");
+    let p = r.file("marked", MARKER);
+    r.scan(&p);
+    let first = r.events("av_match");
+    assert_eq!(first.len(), 1);
+    let e = &first[0];
+    let rule = e.rule.as_ref().unwrap();
+    assert_eq!(rule.id, "testset.marker");
+    assert_eq!(rule.ruleset.as_deref(), Some("testset"));
+    assert_eq!(rule.license.as_deref(), Some("MIT"));
+    assert_eq!(rule.author.as_deref(), Some("trueroot tests"));
+    let file = e.file.as_ref().unwrap();
+    assert_eq!(file.path, p.display().to_string());
+    assert_eq!(file.size, Some(fs::metadata(&p).unwrap().len()));
+    assert_eq!(
+        file.hash.as_ref().unwrap().sha256,
+        sha256_hex(&fs::read(&p).unwrap())
+    );
+    assert_eq!(trigger(e), Some("write"));
+    assert!(e.process.is_none());
+    assert_eq!(r.verdict(&p), Some(Verdict::Match(vec![0])));
+    // Unchanged: nothing to do.
+    r.scan(&p);
+    assert_eq!(r.fake.scans_of("marked"), 1);
+    // Changed: scanned and matched again, reported as a repeat.
+    File::options()
+        .append(true)
+        .open(&p)
+        .unwrap()
+        .write_all(b"more\n")
+        .unwrap();
+    r.scan(&p);
+    let s = r.mgr().snapshot();
+    assert_eq!((s.matches, s.scanned), (2, 2));
+    assert_eq!(r.events("av_match").len(), 1);
+    wait("the summary", || r.events("av_match").len() == 2);
+    let summary = &r.events("av_match")[1];
+    let scan = summary.lineage.as_ref().unwrap().scan.as_ref().unwrap();
+    assert_eq!(scan.repeat_count, Some(1));
+    assert_eq!(scan.first_event_id, Some(first[0].event.id));
+    assert_eq!(r.events("av_skip").len(), 0);
+}
+
+#[test]
+fn epoch_change_restarts_workers_and_queues_sweep() {
+    let dir = tmp();
+    let watch = dir.path().join("watch");
+    fs::create_dir_all(&watch).unwrap();
+    fs::write(watch.join("watched"), format!("watched\n{MARKER}\n")).unwrap();
+    let cfg = config(dir.path(), &format!("av_watch_dirs = [{watch:?}]\n"));
+    fs::create_dir_all(&cfg.state_dir).unwrap();
+    let mut store = RuleStore::open(&cfg.sigs_dir()).unwrap();
+    let fake = Fake::default();
+    let f = fake.clone();
+    let mut r = Rig::start(dir, cfg, fake, move || f.spawn());
+    // The sweep at start finds the file.
+    wait("the first sweep", || r.events("av_match").len() == 1);
+    let found = &r.events("av_match")[0];
+    assert_eq!(trigger(found), Some("sweep"));
+    assert!(found.process.is_none());
+    r.idle();
+    assert_eq!((r.fake.spawns(), r.fake.scans_of("watched")), (1, 1));
+    assert_eq!(r.mgr().snapshot().rules_epoch, store.epoch());
+    // A new rule set: every worker starts again with it and every watched
+    // file is due again.
+    let rules = r.dir.path().join("testset.yar");
+    fs::write(&rules, RULE).unwrap();
+    let before = store.epoch();
+    store.add(&rules, "MIT").unwrap();
+    assert_ne!(store.epoch(), before);
+    wait("the workers to restart", || {
+        r.fake.spawns() >= 2 && r.mgr().snapshot().rules_epoch == store.epoch()
+    });
+    wait("the sweep after the change", || {
+        r.fake.scans_of("watched") == 2
+    });
+    r.idle();
+    assert_eq!(r.events("av_match").len(), 1, "the same match is a repeat");
+}
+
+#[test]
+fn excluded_roots_are_never_queued() {
+    let dir = tmp();
+    let cfg = config(dir.path(), "");
+    let state = cfg.state_dir.clone();
+    let cfg = config(dir.path(), &format!("av_watch_dirs = [{state:?}]\n"));
+    for sub in ["sigs", "quarantine", "store", "elsewhere"] {
+        fs::create_dir_all(state.join(sub)).unwrap();
+        fs::write(state.join(sub).join("f"), format!("in-{sub}\n{MARKER}\n")).unwrap();
+    }
+    let fake = Fake::default();
+    let f = fake.clone();
+    let mut r = Rig::start(dir, cfg, fake, move || f.spawn());
+    // The sweep covers the whole state directory but for the scanner's own.
+    wait("the sweep", || r.events("av_match").len() == 1);
+    r.idle();
+    let found = &r.events("av_match")[0];
+    assert_eq!(
+        found.file.as_ref().unwrap().path,
+        state.join("elsewhere/f").display().to_string()
+    );
+    assert_eq!(r.fake.total(), 1);
+    // Nor does asking by name queue one.
+    for sub in ["sigs", "quarantine", "store"] {
+        assert!(!r.submit(&state.join(sub).join("f")), "{sub}");
+    }
+    r.idle();
+    assert_eq!(r.fake.total(), 1);
+    let s = r.mgr().snapshot();
+    assert_eq!((s.scanned, s.matches), (1, 1));
+    assert_eq!(r.events("av_skip").len(), 0);
+}
+
+#[test]
+fn walk_skips_symlinks_and_hang_mounts() {
+    let dir = tmp();
+    let root = dir.path().join("root");
+    let deep16 = (1..=15).fold(root.join("deep"), |p, i| p.join(i.to_string()));
+    let deep17 = deep16.join("16");
+    for d in [
+        root.join("sub"),
+        root.join("net/inner"),
+        root.join("own"),
+        deep17.clone(),
+    ] {
+        fs::create_dir_all(d).unwrap();
+    }
+    for f in [
+        root.join("a"),
+        root.join("sub/b"),
+        root.join("net/c"),
+        root.join("net/inner/d"),
+        root.join("own/e"),
+        deep16.join("at-the-cap"),
+        deep17.join("past-the-cap"),
+    ] {
+        fs::write(f, b"x").unwrap();
+    }
+    symlink(root.join("a"), root.join("link-to-file")).unwrap();
+    symlink(root.join("sub"), root.join("link-to-dir")).unwrap();
+    let fifo = std::ffi::CString::new(root.join("fifo").to_str().unwrap()).unwrap();
+    // SAFETY: `fifo` is a valid NUL-terminated path.
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    let hang = HangFs::from_mountinfo(&format!(
+        "22 1 8:2 / / rw - ext4 /dev/sda2 rw\n\
+         30 22 0:40 / {} rw - nfs4 server:/export rw\n",
+        root.join("net").display()
+    ));
+    let mut seen = Vec::new();
+    walk(&root, &[root.join("own")], &hang, |path, md| {
+        assert!(md.is_file());
+        seen.push(path.strip_prefix(&root).unwrap().to_owned());
+    });
+    seen.sort();
+    let mut want = vec![
+        PathBuf::from("a"),
+        deep16.strip_prefix(&root).unwrap().join("at-the-cap"),
+        PathBuf::from("sub/b"),
+    ];
+    want.sort();
+    assert_eq!(seen, want);
+    // A root that is itself excluded, on a hang-prone mount, a symlink or
+    // missing is not walked at all.
+    let mut none = 0;
+    for bad in [
+        root.join("own"),
+        root.join("net"),
+        root.join("link-to-dir"),
+        root.join("missing"),
+    ] {
+        walk(&bad, &[root.join("own")], &hang, |_, _| none += 1);
+    }
+    assert_eq!(none, 0);
+}
+
+#[test]
+fn watch_dirs_expand_per_home() {
+    let homes = [PathBuf::from("/root"), PathBuf::from("/home/a")];
+    let dirs: Vec<String> = ["~/Downloads", "/tmp", "~", "relative", "/tmp"]
+        .map(String::from)
+        .into();
+    assert_eq!(
+        expand_watch_dirs(&dirs, &homes),
+        [
+            "/root/Downloads",
+            "/home/a/Downloads",
+            "/tmp",
+            "/root",
+            "/home/a"
+        ]
+        .map(PathBuf::from)
+    );
+    assert!(expand_watch_dirs(&dirs[..1], &[]).is_empty());
+}
+
+/// The real thing: `trueroot scan-worker` processes behind the manager.
+#[test]
+fn real_worker_scans_through_the_manager() {
+    let dir = tmp();
+    let cfg = config(dir.path(), "");
+    fs::create_dir_all(&cfg.state_dir).unwrap();
+    let mut store = RuleStore::open(&cfg.sigs_dir()).unwrap();
+    let rules = dir.path().join("testset.yar");
+    fs::write(&rules, RULE).unwrap();
+    store.add(&rules, "MIT").unwrap();
+    let sigs = cfg.sigs_dir();
+    // SAFETY: no arguments, no side effects.
+    let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+    let mut r = Rig::start(dir, cfg, Fake::default(), move || {
+        spawn_worker(
+            Path::new(env!("CARGO_BIN_EXE_trueroot")),
+            uid,
+            gid,
+            &sigs,
+            false,
+        )
+    });
+    let marked = r.file("marked", MARKER);
+    let plain = r.file("plain", "nothing to see");
+    r.scan(&marked);
+    r.scan(&plain);
+    assert_eq!(r.verdict(&plain), Some(Verdict::Clean));
+    let found = r.events("av_match");
+    assert_eq!(found.len(), 1);
+    let rule = found[0].rule.as_ref().unwrap();
+    assert_eq!(rule.id, "testset.marker_rule");
+    assert_eq!(rule.license.as_deref(), Some("MIT"));
+    assert_eq!(rule.author.as_deref(), Some("trueroot tests"));
+    let s = r.mgr().snapshot();
+    assert_eq!(s.state, ScannerState::Running);
+    assert_eq!(s.workers, 1);
+    assert_eq!(s.uid, uid);
+    assert!(s.seccomp);
+    assert!(s.rules >= 2, "the bundled rules and the imported one");
+    assert_eq!(s.rules_epoch, store.epoch());
+    assert_eq!((s.scanned, s.matches), (2, 1));
+    assert_eq!(r.events("av_skip").len(), 0);
+}
+
+impl Rig {
+    fn submit_exec(&self, path: &Path) -> bool {
+        self.mgr().job_sender().try_send(Job {
+            key: fsid::inode_key_for(path).unwrap(),
+            path: path.to_owned(),
+            trigger: Trigger::Exec,
+            priority: Priority::High,
+            tgid: None,
+            context: None,
+        })
+    }
+}
+
+/// Slice 1's known-bad hit: every exec of a file whose match is current is
+/// counted as a hit, and none of them scans the file again.
+#[test]
+fn exec_of_a_known_bad_file_is_a_hit_not_a_rescan() {
+    let mut r = Rig::new("av_dedup_interval_s = 2\n");
+    let bad = r.file("bad", MARKER);
+    let good = r.file("good", "nothing to see");
+    assert!(r.submit_exec(&bad));
+    assert!(r.submit_exec(&good));
+    r.idle();
+    assert_eq!(r.events("av_match").len(), 1);
+    assert_eq!(r.events("av_hit").len(), 0, "the first exec is the match");
+    // A file this new is scanned again before its clean answer is believed.
+    let good_scans = r.fake.scans_of("good");
+    assert_eq!(r.verdict(&good), Some(Verdict::Clean));
+
+    // Six execs in a burst: the queue keeps one job, the count keeps six.
+    for _ in 0..6 {
+        assert!(r.submit_exec(&bad));
+        assert!(r.submit_exec(&good));
+    }
+    r.idle();
+    assert_eq!(r.fake.scans_of("bad"), 1, "not scanned again");
+    assert_eq!(
+        r.fake.scans_of("good"),
+        good_scans,
+        "a clean verdict stands"
+    );
+    assert_eq!(r.events("av_match").len(), 1);
+    let hits = r.events("av_hit");
+    assert_eq!(hits.len(), 1, "one event, the rest counted");
+    assert_eq!(hits[0].rule.as_ref().unwrap().id, "testset.marker");
+    assert_eq!(trigger(&hits[0]), Some("exec"));
+    let file = hits[0].file.as_ref().unwrap();
+    assert_eq!(file.path, bad.display().to_string());
+    assert!(file.size.is_some());
+
+    wait("the summary", || r.events("av_hit").len() == 2);
+    let summary = &r.events("av_hit")[1];
+    let scan = summary.lineage.as_ref().unwrap().scan.as_ref().unwrap();
+    assert_eq!(scan.repeat_count, Some(5));
+    assert_eq!(scan.first_event_id, Some(hits[0].event.id));
+
+    // A sweep or a write of the same file is not an access: no hit.
+    r.scan(&bad);
+    assert_eq!(r.events("av_hit").len(), 2);
+
+    // Rewritten clean, the next exec is a scan and no hit.
+    fs::write(&bad, "bad\nnow harmless, and longer than before\n").unwrap();
+    assert!(r.submit_exec(&bad));
+    r.idle();
+    assert!(r.fake.scans_of("bad") >= 2, "scanned again, as it changed");
+    assert_eq!(r.verdict(&bad), Some(Verdict::Clean));
+    assert_eq!(r.events("av_hit").len(), 2);
+}
+
+/// `--test-av-crash-marker`: only a link made with the flag turns the crash
+/// marker into `ToWorker::Crash`; without it the file is an ordinary one.
+#[test]
+fn crash_marker_crashes_a_real_worker_only_when_asked() {
+    for (asked, want) in [
+        (false, Verdict::Clean),
+        (true, Verdict::Failed(SkipReason::WorkerCrash)),
+    ] {
+        let dir = tmp();
+        let cfg = config(dir.path(), "");
+        fs::create_dir_all(&cfg.state_dir).unwrap();
+        RuleStore::open(&cfg.sigs_dir()).unwrap();
+        let sigs = cfg.sigs_dir();
+        // SAFETY: no arguments, no side effects.
+        let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        let mut r = Rig::start(dir, cfg, Fake::default(), move || {
+            spawn_worker(
+                Path::new(env!("CARGO_BIN_EXE_trueroot")),
+                uid,
+                gid,
+                &sigs,
+                asked,
+            )
+        });
+        let p = r.dir.path().join("files").join("crasher");
+        let mut body = TEST_CRASH_MARKER.to_vec();
+        body.extend_from_slice(b"the rest of the file\n");
+        fs::write(&p, body).unwrap();
+        r.scan(&p);
+        assert_eq!(r.verdict(&p), Some(want.clone()), "asked: {asked}");
+        let crashes = r.unscanned(SkipReason::WorkerCrash);
+        assert_eq!(crashes, if asked { 2 } else { 0 }, "asked: {asked}");
+        assert_eq!(r.events("av_skip").len(), usize::from(asked));
+        // The worker was replaced: the next file gets its verdict.
+        let plain = r.file("plain", "nothing to see");
+        r.scan(&plain);
+        assert_eq!(r.verdict(&plain), Some(Verdict::Clean));
+    }
+}
+
+/// `status.json`'s `scanner` is the manager's snapshot plus the configured
+/// mode; every unscanned reason lands under its own name.
+#[test]
+fn scanner_status_is_the_snapshot_and_the_configured_mode() {
+    use trueroot::av::manager::ScannerSnapshot;
+    use trueroot::status::ScannerStatus;
+
+    let cfg = Config::parse("av_enabled = true\nav_strict = \"audit\"\n").unwrap();
+    let snap = ScannerSnapshot {
+        state: ScannerState::Running,
+        workers: 2,
+        rules_epoch: 7,
+        rules: 3,
+        landlock_abi: Some(4),
+        seccomp: true,
+        uid: 65534,
+        backlog: 5,
+        scanned: 100,
+        matches: 9,
+        skipped_by_size: 11,
+        unscanned_by_reason: [11, 12, 13, 14, 15, 16, 17, 18, 19],
+        kernel_record_drops: 20,
+        deny_entries: 21,
+        quarantine_items: 22,
+        quarantine_bytes: 23,
+        quarantine_failed: 24,
+        outbox_pending: 25,
+        outbox_refused: 26,
+    };
+    let s = ScannerStatus::from_snapshot(&snap, &cfg);
+    assert_eq!(s.state, "running");
+    assert_eq!((s.mode.as_str(), s.strict.as_str()), ("audit", "audit"));
+    assert!(!s.strict_suspended);
+    assert_eq!((s.workers, s.rules_epoch, s.rules), (2, 7, 3));
+    assert_eq!(s.sandbox.landlock_abi, Some(4));
+    assert!(s.sandbox.seccomp);
+    assert_eq!(s.sandbox.uid, 65534);
+    assert_eq!((s.backlog, s.scanned, s.matches), (5, 100, 9));
+    assert_eq!(s.skipped_by_size, 11);
+    let u = &s.unscanned;
+    assert_eq!(
+        [
+            u.size,
+            u.fs,
+            u.vanished,
+            u.unresolved,
+            u.timeout,
+            u.worker_crash,
+            u.io_error,
+            u.queue_overflow,
+            u.down,
+            u.kernel_record_drops
+        ],
+        [11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+    );
+    assert_eq!(s.deny_entries, 21);
+    assert_eq!(
+        (s.quarantine.items, s.quarantine.bytes, s.quarantine.failed),
+        (22, 23, 24)
+    );
+    assert_eq!((s.outbox.pending, s.outbox.refused), (25, 26));
+
+    // A scanner that could not start: down, and nothing else claimed.
+    let down = ScannerStatus::down(&Config::parse("av_mode = \"enforce\"\n").unwrap());
+    assert_eq!(down.state, "down");
+    assert_eq!(
+        (down.mode.as_str(), down.strict.as_str()),
+        ("enforce", "off")
+    );
+    assert_eq!(down.workers, 0);
+    assert!(!down.sandbox.seccomp);
+}
+
+// ---- W2 Task 16: response, retention and outbox wiring ----
+
+fn euid() -> u32 {
+    // SAFETY: geteuid has no failure mode.
+    unsafe { libc::geteuid() }
+}
+
+fn key_of(p: &Path) -> trueroot_common::InodeKey {
+    fsid::inode_key_for(p).unwrap()
+}
+
+/// A temp dir with its `files/` and the config the rig would use.
+fn prepared(extra: &str) -> (tempfile::TempDir, Config) {
+    let dir = tmp();
+    fs::create_dir_all(dir.path().join("files")).unwrap();
+    let cfg = config(dir.path(), extra);
+    fs::create_dir_all(cfg.av_dir()).unwrap();
+    (dir, cfg)
+}
+
+fn plain_file(dir: &Path, tag: &str, body: &str) -> PathBuf {
+    let p = dir.join("files").join(tag);
+    fs::write(&p, format!("{tag}\n{body}\n")).unwrap();
+    p
+}
+
+fn fake_spawn(fake: &Fake) -> impl Fn() -> io::Result<Link> + Send + Sync + 'static {
+    let f = fake.clone();
+    move || f.spawn()
+}
+
+#[test]
+fn known_bad_is_requeued_high_at_start() {
+    let (dir, cfg) = prepared("");
+    let p = plain_file(dir.path(), "kb", "clean now");
+    KnownBad::open(&cfg.av_dir().join("known-bad.json"))
+        .unwrap()
+        .add(&p, &"0".repeat(64))
+        .unwrap();
+    let fake = Fake::default();
+    let rig = Rig::start(dir, cfg, fake.clone(), fake_spawn(&fake));
+    wait("the known-bad path to be scanned", || {
+        fake.scans_of("kb") == 1
+    });
+    rig.idle();
+}
+
+#[test]
+fn clean_rescan_of_a_denied_key_clears_it() {
+    let (dir, cfg) = prepared("");
+    let p = plain_file(dir.path(), "was-bad", "rule removed");
+    let kb = cfg.av_dir().join("known-bad.json");
+    KnownBad::open(&kb)
+        .unwrap()
+        .add(&p, &"0".repeat(64))
+        .unwrap();
+    let key = key_of(&p);
+    let mut deny = VecDenyMap::default();
+    let cookie = trueroot::av::cache::Cookie::of(&fs::metadata(&p).unwrap());
+    deny.insert(key, cookie, 7).unwrap();
+    let fake = Fake::default();
+    let rig = Rig::start_full(
+        dir,
+        cfg,
+        fake.clone(),
+        Arc::new(SystemClock),
+        Box::new(deny),
+        fake_spawn(&fake),
+    );
+    wait("the deny entry to be cleared", || !rig.mgr().denied(key));
+    assert_eq!(rig.mgr().snapshot().deny_entries, 0);
+    assert!(KnownBad::open(&kb).unwrap().all().is_empty());
+}
+
+fn stored_item(cfg: &Config, dir: &Path, at: jiff::Timestamp) -> String {
+    let p = plain_file(dir, "old-item", "quarantined long ago");
+    let store = QuarantineStore::open(&cfg.quarantine_dir(), cfg.quarantine_max_bytes).unwrap();
+    let sc = Sidecar {
+        id: String::new(),
+        path: p.clone(),
+        key: key_of(&p),
+        uid: 0,
+        gid: 0,
+        mode: 0,
+        mtime_ns: 0,
+        size: 0,
+        sha256: String::new(),
+        nlink: 0,
+        rules: vec![trueroot_events::Rule {
+            id: "testset.marker".into(),
+            name: "marker".into(),
+            ruleset: Some("testset".into()),
+            license: None,
+            author: None,
+        }],
+        rules_epoch: 1,
+        chain: Vec::new(),
+        killed_pids: vec![],
+        holders_remaining: 0,
+        action: "quarantined".into(),
+        at,
+    };
+    let f = File::open(&p).unwrap();
+    store.put(f.as_fd(), sc).unwrap()
+}
+
+/// A manager whose clock is 31 days past an item's quarantine time.
+fn retention_rig() -> (Rig, String, Config) {
+    let (dir, cfg) = prepared("");
+    let at: jiff::Timestamp = "2026-11-01T00:00:00Z".parse().unwrap();
+    let id = stored_item(&cfg, dir.path(), at);
+    let later = at + jiff::SignedDuration::from_hours(31 * 24);
+    let fake = Fake::default();
+    let rig = Rig::start_full(
+        dir,
+        cfg.clone(),
+        fake.clone(),
+        Arc::new(FakeClock::new(later)),
+        Box::new(NoDenyMap),
+        fake_spawn(&fake),
+    );
+    (rig, id, cfg)
+}
+
+#[test]
+fn expired_items_are_purged_on_the_sweep_tick() {
+    let (mut rig, id, cfg) = retention_rig();
+    wait("one av_purge", || rig.events("av_purge").len() == 1);
+    let store = QuarantineStore::open(&cfg.quarantine_dir(), cfg.quarantine_max_bytes).unwrap();
+    assert!(store.get(&id).is_none(), "the item is gone");
+    assert_eq!(store.usage(), (0, 0));
+}
+
+#[test]
+fn retention_purge_event_is_av_purge_with_retention_trigger() {
+    let (mut rig, id, _) = retention_rig();
+    wait("one av_purge", || rig.events("av_purge").len() == 1);
+    let e = &rig.events("av_purge")[0];
+    let scan = e.lineage.as_ref().unwrap().scan.as_ref().unwrap();
+    assert_eq!(scan.quarantine_id.as_deref(), Some(id.as_str()));
+    assert_eq!(trigger(e), Some("retention"));
+    assert!(scan.quarantine_error.is_none());
+    assert!(e.user.is_none());
+    assert_eq!(e.rule.as_ref().unwrap().id, "testset.marker");
+}
+
+fn purge_at(secs: i64) -> Event {
+    let now = jiff::Timestamp::from_second(1_765_000_000 + secs).unwrap();
+    let mut l = trueroot_events::Lineage::new(vec![]);
+    l.tags = None;
+    l.scan = Some(trueroot_events::Scan {
+        quarantine_id: Some(format!("q-{secs}")),
+        trigger: Some("operator".into()),
+        ..Default::default()
+    });
+    Event::av(
+        now,
+        trueroot_events::EventId::new_at(now),
+        trueroot_events::AvAction::Purge,
+        None,
+        None,
+        trueroot_events::File {
+            path: "/x".into(),
+            ..Default::default()
+        },
+        None,
+        trueroot_events::Effective::Audit,
+        l,
+    )
+}
+
+#[test]
+fn file_left_before_start_is_picked_up_by_the_first_drain() {
+    let (dir, cfg) = prepared("");
+    let es = [purge_at(3), purge_at(1), purge_at(2)];
+    for e in &es {
+        outbox::write(&cfg.outbox_dir(), euid(), e).unwrap();
+    }
+    let mut want: Vec<_> = es.iter().map(|e| e.event.id.to_string()).collect();
+    want.sort();
+    let outbox_dir = cfg.outbox_dir();
+    let fake = Fake::default();
+    let rig = Rig::start(dir, cfg, fake.clone(), fake_spawn(&fake));
+    // Drained in `start`, before any thread ran: the first three events.
+    let got: Vec<String> = (0..3)
+        .map(|_| {
+            rig.rx
+                .recv_timeout(Duration::from_secs(10))
+                .unwrap()
+                .event
+                .id
+                .to_string()
+        })
+        .collect();
+    assert_eq!(got, want);
+    assert_eq!(fs::read_dir(&outbox_dir).unwrap().count(), 0);
+}
+
+#[test]
+fn outbox_counts_reach_status() {
+    use trueroot::status::ScannerStatus;
+    let (dir, cfg) = prepared("");
+    let ob = cfg.outbox_dir();
+    fs::create_dir_all(&ob).unwrap();
+    let id = trueroot_events::EventId::new_at(jiff::Timestamp::now());
+    fs::write(ob.join(format!("{id}.json")), b"{not json").unwrap();
+    fs::set_permissions(
+        ob.join(format!("{id}.json")),
+        std::os::unix::fs::PermissionsExt::from_mode(0o600),
+    )
+    .unwrap();
+    let fake = Fake::default();
+    let rig = Rig::start(dir, cfg.clone(), fake.clone(), fake_spawn(&fake));
+    let s = ScannerStatus::from_snapshot(&rig.mgr().snapshot(), &cfg);
+    assert_eq!((s.outbox.refused, s.outbox.pending), (1, 0));
+    // A later tick drains a newly spooled event.
+    outbox::write(&ob, euid(), &purge_at(5)).unwrap();
+    rig.mgr().drain_outbox();
+    assert_eq!(rig.mgr().snapshot().outbox_refused, 1, "cumulative");
+}
+
+/// Enforce mode with the response enabled: a match under a non-system
+/// path is denied, quarantined and its name removed. Nothing holds the
+/// file (the test only wrote it), so no process is signalled.
+#[test]
+fn enforce_match_is_quarantined_and_reported() {
+    let (dir, cfg) = prepared("av_mode = \"enforce\"\nenforce_enabled = true\n");
+    let p = plain_file(dir.path(), "bad", MARKER);
+    let key = key_of(&p);
+    let fake = Fake::default();
+    let mut rig = Rig::start_full(
+        dir,
+        cfg.clone(),
+        fake.clone(),
+        Arc::new(SystemClock),
+        Box::new(VecDenyMap::default()),
+        fake_spawn(&fake),
+    );
+    rig.scan(&p);
+    wait("one av_quarantine", || {
+        rig.events("av_quarantine").len() == 1
+    });
+    assert!(
+        rig.events("av_match").is_empty(),
+        "a quarantine is not also a match"
+    );
+    let e = &rig.events("av_quarantine")[0];
+    let scan = e.lineage.as_ref().unwrap().scan.as_ref().unwrap();
+    let id = scan.quarantine_id.clone().expect("quarantine id");
+    assert_eq!(scan.holders_remaining, Some(0));
+    assert!(scan.quarantine_error.is_none());
+    assert_eq!(e.event.types, vec!["denied".to_owned()]);
+    assert!(!p.exists(), "the name is removed");
+    let store = QuarantineStore::open(&cfg.quarantine_dir(), cfg.quarantine_max_bytes).unwrap();
+    assert_eq!(store.get(&id).unwrap().key, key);
+    let snap = rig.mgr().snapshot();
+    assert_eq!(snap.quarantine_items, 1);
+    assert_eq!(snap.quarantine_failed, 0);
+    assert_eq!(snap.deny_entries, 0, "single link: the entry leaves");
+}
+
+/// Audit mode (the default): a match is an alert only, nothing moves.
+#[test]
+fn audit_match_is_an_alert_only() {
+    let (dir, cfg) = prepared("");
+    let p = plain_file(dir.path(), "bad", MARKER);
+    let fake = Fake::default();
+    let mut rig = Rig::start(dir, cfg.clone(), fake.clone(), fake_spawn(&fake));
+    rig.scan(&p);
+    wait("one av_match", || rig.events("av_match").len() == 1);
+    assert!(rig.events("av_quarantine").is_empty());
+    assert!(p.exists());
+    assert_eq!(rig.mgr().snapshot().quarantine_items, 0);
+}

@@ -1,0 +1,690 @@
+//! The `file_open` policy walk, shared by `lsm/file_open` (T2) and
+//! `fentry/security_file_open` (T1/T0, which can never deny).
+//!
+//! Every W1 file hook enters through [`policy_hook`] (`hooks.rs` has the
+//! `inode_*` entry points), which calls `fim::fim_observe` before
+//! anything else and then reads the task's lineage.
+//!
+//! It reproduces `trueroot_policy::evaluate` (the reference evaluator):
+//! - `sel = POLICY_SEL[0]` is read once, and only that set is used, so a
+//!   hook sees one whole policy generation across an A/B swap;
+//! - the class is looked up for the name the hook is about and then, for a
+//!   link or a rename, for its other name ([`class_at`]): the inode in
+//!   `OBJ_CLASS`, else `(directory, name)` in `NAMED`, else the nearest of
+//!   `DIR_WALK_DEPTH` parent directories in `DIR_CLASS` whose depth reaches
+//!   down to the name;
+//! - a rule applies on the hooks its class lists (`RuleEntry.hooks`; 0 is
+//!   `file_open`); `file_write` is a `file_open` with `FMODE_WRITE`,
+//!   `file_exec` one with `__FMODE_EXEC` in `f_flags`; `exec_target` is
+//!   `bprm_check_security`'s `bprm->file` (`hooks.rs`);
+//! - an entry matches when `tag_mask & tags != 0` and the opener
+//!   (`current->mm->exe_file`'s inode) is not in its opener set;
+//! - the decision is the first matching enforce-mode deny, else the first
+//!   matching deny, else the first matching allow, else no match.
+//!
+//! One `RawPolicyMatch` is emitted per invocation whose decision is Deny or
+//! Allow (none for no match), stamped with the generation of the set
+//! walked (`CONFIG[POLICY_GEN_A + sel]`).
+//!
+//! A task with no lineage tag ends the walk at once, except on `file_open`
+//! of a decoy (`UNTAGGED_OBJ`, issue #83): [`untagged_pick`] decides that
+//! open as an audit deny, recorded and never enforced.
+
+use aya_ebpf::helpers::generated::{bpf_probe_read_kernel, bpf_probe_read_kernel_str};
+use aya_ebpf::{bindings::task_struct, helpers::generated::bpf_get_current_task_btf};
+use trueroot_common::{
+    CLASS_EXCLUDED, DIR_WALK_DEPTH, DirClass, InodeKey, KIND_POLICY_MATCH, MAX_RULES_PER_CLASS,
+    NameKey, OpenerKey, RawPolicyMatch, RuleSet, SUFFIX_DEV, SUFFIX_MAX_LEN, action, config_idx,
+    drop_idx, hook_bit, mode, suffix,
+};
+
+use crate::events::{count_drop, fill_header, reserve};
+use crate::fim::fim_observe;
+use crate::lineage::{EMPTY, lineage_get};
+use crate::maps::{
+    DIR_CLASS_A, DIR_CLASS_B, NAMED_A, NAMED_B, OBJ_CLASS_A, OBJ_CLASS_B, OPENERS_A, OPENERS_B,
+    POLICY_SEL, RULES_A, RULES_B, SUFFIX_KEY, UNTAGGED_OBJ_A, UNTAGGED_OBJ_B, config, enforcing,
+};
+use crate::offsets::{
+    NO_INODE, OFF_DENTRY_NAME, OFF_DENTRY_PARENT, OFF_FILE_DENTRY, OFF_FILE_FLAGS, OFF_FILE_MODE,
+    OFF_MM_EXE_FILE, OFF_TASK_MM, dentry_key, file_inode_key, rd,
+};
+
+const EACCES: i32 = 13;
+const PATH_LEN: u32 = 256;
+const NO_RULE: u32 = u32::MAX;
+/// `FMODE_WRITE` in `file.f_mode`.
+pub(crate) const FMODE_WRITE: u32 = 2;
+/// `__FMODE_EXEC` in `file.f_flags`: `open_exec` opens with it (the
+/// program, its ELF interpreter, a `#!` interpreter), and `open(2)` cannot
+/// set it (`VALID_OPEN_FLAGS` leaves it out). The flag AppArmor, TOMOYO and
+/// Landlock test for an exec open.
+const FMODE_EXEC_FLAG: u32 = 0x20;
+/// `FMODE_EXEC_FLAG << EXEC_SHIFT` is `hook_bit::FILE_EXEC`.
+const EXEC_SHIFT: u32 = 8;
+const _: () = assert!(FMODE_EXEC_FLAG << EXEC_SHIFT == hook_bit::FILE_EXEC);
+const _: () = assert!(FMODE_WRITE == hook_bit::FILE_WRITE);
+
+/// `effective` values (`RawPolicyMatch.effective`).
+const EFF_AUDIT: u32 = 0;
+const EFF_DENIED: u32 = 1;
+const EFF_STALE: u32 = 2;
+
+#[inline(always)]
+fn excepted(sel: u32, set: u32, exe: InodeKey) -> bool {
+    if set == 0 {
+        return false;
+    }
+    let key = OpenerKey { set, _pad: 0, exe };
+    // SAFETY: plain map lookups; the value is not read.
+    unsafe {
+        if sel == 0 {
+            OPENERS_A.get(&key).is_some()
+        } else {
+            OPENERS_B.get(&key).is_some()
+        }
+    }
+}
+
+/// The class of the name `dentry`, whose inode is `object` (`NO_INODE` for
+/// a name that has none yet), and the key of the directory the name is in
+/// (zero when unknown). Class 0 is "none".
+///
+/// 1. `OBJ_CLASS[object]`; a `CLASS_EXCLUDED` value ends the lookup.
+/// 2. Not for `file_open`: `DIR_CLASS[object]`. Removing, renaming or
+///    changing a directory a class names is an operation on that class.
+/// 3. `NAMED[(directory, name)]`, for a name of at most 31 bytes.
+/// 4. `DIR_CLASS` of up to `DIR_WALK_DEPTH` parents, nearest first; a hit
+///    counts when its `depth` reaches down to the name. A walk that ends at
+///    the bound below the filesystem root counts `DIR_WALK_TRUNCATED`.
+///
+/// # Safety
+/// `dentry` must be 0 or a `struct dentry *` from the running hook.
+#[inline(always)]
+unsafe fn class_at(sel: u32, hook: u32, object: InodeKey, dentry: u64) -> (u32, InodeKey) {
+    let dir = dentry_key(rd::<u64>(dentry, &OFF_DENTRY_PARENT).unwrap_or(0));
+    if object != NO_INODE {
+        // SAFETY: plain map lookups.
+        let class = unsafe {
+            if sel == 0 {
+                OBJ_CLASS_A.get(&object)
+            } else {
+                OBJ_CLASS_B.get(&object)
+            }
+        };
+        if let Some(&c) = class {
+            return (if c == CLASS_EXCLUDED { 0 } else { c }, dir);
+        }
+        if hook != hook_bit::FILE_OPEN
+            && let Some(d) = dir_class(sel, &object)
+        {
+            return (d.class_id, dir);
+        }
+    }
+    if dentry == 0 {
+        return (0, dir);
+    }
+    // `qstr.len` is the four bytes before `qstr.name` (`hash_len`'s upper
+    // half, little-endian).
+    let len = rd::<u32>(dentry.wrapping_sub(4), &OFF_DENTRY_NAME).unwrap_or(0);
+    if dir != NO_INODE
+        && len != 0
+        && len < 32
+        && let Some(name) = rd::<u64>(dentry, &OFF_DENTRY_NAME)
+    {
+        let mut key = NameKey { dir, name: [0; 32] };
+        // SAFETY: at most 32 bytes into `key.name`; a failed read leaves a
+        // key that matches nothing.
+        unsafe { bpf_probe_read_kernel_str(key.name.as_mut_ptr().cast(), 32, name as *const _) };
+        // SAFETY: plain map lookups.
+        let class = unsafe {
+            if sel == 0 {
+                NAMED_A.get(&key)
+            } else {
+                NAMED_B.get(&key)
+            }
+        };
+        if let Some(&c) = class {
+            return (c, dir);
+        }
+    }
+    let mut d = dentry;
+    let mut level = 1;
+    while level <= DIR_WALK_DEPTH {
+        let p = rd::<u64>(d, &OFF_DENTRY_PARENT).unwrap_or(0);
+        if p == 0 || p == d {
+            // The root of the filesystem: nothing above names this one.
+            return (0, dir);
+        }
+        let k = dentry_key(p);
+        if k != NO_INODE
+            && let Some(c) = dir_class(sel, &k)
+            && c.depth >= level
+        {
+            return (c.class_id, dir);
+        }
+        d = p;
+        level += 1;
+    }
+    if rd::<u64>(d, &OFF_DENTRY_PARENT).is_some_and(|p| p != 0 && p != d) {
+        count_drop(drop_idx::DIR_WALK_TRUNCATED);
+    }
+    (0, dir)
+}
+
+#[inline(always)]
+fn dir_class(sel: u32, key: &InodeKey) -> Option<DirClass> {
+    // SAFETY: plain map lookups; the value is copied out.
+    unsafe {
+        if sel == 0 {
+            DIR_CLASS_A.get(key).copied()
+        } else {
+            DIR_CLASS_B.get(key).copied()
+        }
+    }
+}
+
+/// The name a hook invocation is decided on and its class.
+#[repr(C)]
+struct Found {
+    class: u32,
+    _pad: u32,
+    /// Zero for a name with no inode.
+    object: InodeKey,
+    dir: InodeKey,
+    dentry: u64,
+}
+
+/// What the rule walk has picked so far.
+#[repr(C)]
+struct Pick {
+    deny: u32,
+    deny_enforce: u32,
+    allow: u32,
+    /// The hook bits the picked rule applied on.
+    via: u32,
+}
+
+/// [`Best::rank`]: an enforce-mode deny beats an audit-mode deny, which
+/// beats an allow; 0 is no decision.
+const RANK_ENFORCE: u32 = 3;
+const RANK_DENY: u32 = 2;
+const RANK_ALLOW: u32 = 1;
+
+/// The strictest decision over the names of one operation, and the name it
+/// was taken on.
+#[repr(C)]
+struct Best {
+    rank: u32,
+    rule_idx: u32,
+    via: u32,
+    class: u32,
+    object: InodeKey,
+    dir: InodeKey,
+    dentry: u64,
+}
+
+/// What every name of one invocation is decided against.
+struct Decide {
+    sel: u32,
+    hook: u32,
+    on: u32,
+    tags: u32,
+    opener: InodeKey,
+}
+
+/// Decides the name `dentry` (inode `object`) and keeps the decision in
+/// `best` when it is stricter than what `best` holds.
+///
+/// # Safety
+/// `dentry` must be 0 or a `struct dentry *` from the running hook; `best`
+/// must be on the running program's stack.
+#[inline(always)]
+unsafe fn consider(c: &Decide, best: &mut Best, object: InodeKey, dentry: u64) {
+    // SAFETY: the caller's dentry.
+    let (class, dir) = unsafe { class_at(c.sel, c.hook, object, dentry) };
+    let mut f = Found {
+        class,
+        _pad: 0,
+        object,
+        dir,
+        dentry,
+    };
+    // SAFETY: `f` is on this stack.
+    unsafe { launder(&raw mut f) };
+    // SAFETY: the value stays valid for this program run (RCU).
+    let rules: Option<&RuleSet> = unsafe {
+        if f.class == 0 {
+            None
+        } else if c.sel == 0 {
+            RULES_A.get(&f.class)
+        } else {
+            RULES_B.get(&f.class)
+        }
+    };
+    if let Some(rules) = rules {
+        // `suffix_only` slots apply only to a name with one of the class's
+        // suffixes (web-runtime slice 5).
+        let gated = rules.suffix >> suffix::GATE_SHIFT;
+        let mut skip = gated;
+        // SAFETY: the caller's dentry.
+        if gated != 0 && unsafe { suffix_hit(c.sel, f.dentry, rules.suffix) } {
+            skip = 0;
+        }
+        // SAFETY: `skip` is on this stack.
+        unsafe { launder(&raw mut skip) };
+        // SAFETY: a policy map value, valid for this run.
+        let p = unsafe { pick(rules, c.on, c.tags, c.sel, c.opener, skip) };
+        let rank = if p.deny != NO_RULE {
+            if p.deny_enforce != 0 {
+                RANK_ENFORCE
+            } else {
+                RANK_DENY
+            }
+        } else if p.allow != NO_RULE {
+            RANK_ALLOW
+        } else {
+            0
+        };
+        if rank > best.rank {
+            *best = Best {
+                rank,
+                rule_idx: if p.deny != NO_RULE { p.deny } else { p.allow },
+                via: p.via,
+                class: f.class,
+                object: f.object,
+                dir: f.dir,
+                dentry: f.dentry,
+            };
+        }
+    }
+    // SAFETY: `best` is on the caller's stack.
+    unsafe { launder(best as *mut Best) };
+}
+
+/// The state of [`suffix_hit`]'s scan, laundered each step so that every
+/// path through a step continues as one.
+#[repr(C)]
+struct SuffixScan {
+    len: u32,
+    lens: u32,
+    hit: u32,
+    _pad: u32,
+    name: u64,
+}
+
+/// Whether the name of `dentry` ends with a suffix of the set in `word`
+/// (`RuleSet.suffix`): for each length `L` set in its length mask, the
+/// name's last `L` bytes are looked up in `NAMED` under
+/// `{ SUFFIX_DEV, set }`.
+///
+/// # Safety
+/// `dentry` must be 0 or a `struct dentry *` from the running hook.
+#[inline(always)]
+unsafe fn suffix_hit(sel: u32, dentry: u64, word: u32) -> bool {
+    let mut s = SuffixScan {
+        // `qstr.len`, as in `class_at`.
+        len: rd::<u32>(dentry.wrapping_sub(4), &OFF_DENTRY_NAME).unwrap_or(0),
+        lens: word & suffix::LEN_MASK,
+        hit: 0,
+        _pad: 0,
+        name: rd::<u64>(dentry, &OFF_DENTRY_NAME).unwrap_or(0),
+    };
+    let Some(key) = SUFFIX_KEY.get_ptr_mut(0) else {
+        return false;
+    };
+    // SAFETY: `key` is this CPU's `SUFFIX_KEY` value. Its name bytes past
+    // the longest read stay zero.
+    unsafe {
+        key.write(NameKey {
+            dir: InodeKey {
+                dev: SUFFIX_DEV,
+                ino: u64::from(word >> suffix::SET_SHIFT),
+            },
+            name: [0; 32],
+        })
+    };
+    for l in 1..=SUFFIX_MAX_LEN as u32 {
+        // SAFETY: `s` is on this stack.
+        unsafe { launder(&raw mut s) };
+        if s.hit == 0 && s.name != 0 && s.lens & (1 << (l - 1)) != 0 && s.len >= l {
+            // SAFETY: `l` bytes into `key.name` (32); lengths ascend, so
+            // the read covers every byte an earlier one wrote. A failed
+            // read zeroes them: a key that matches nothing.
+            unsafe {
+                bpf_probe_read_kernel(
+                    (&raw mut (*key).name).cast(),
+                    l,
+                    (s.name + u64::from(s.len - l)) as *const _,
+                )
+            };
+            // SAFETY: plain map lookups keyed by this CPU's `SUFFIX_KEY`
+            // value; the value is not read.
+            let found = unsafe {
+                if sel == 0 {
+                    NAMED_A.get(&*key).is_some()
+                } else {
+                    NAMED_B.get(&*key).is_some()
+                }
+            };
+            if found {
+                s.hit = 1;
+            }
+        }
+    }
+    s.hit != 0
+}
+
+/// The rules of one class that apply to this invocation: the first deny
+/// (an enforce-mode one over an audit-mode one) and the first allow.
+///
+/// # Safety
+/// `rules` must be a policy map value valid for this program run.
+#[inline(always)]
+unsafe fn pick(rules: &RuleSet, on: u32, tags: u32, sel: u32, opener: InodeKey, skip: u32) -> Pick {
+    let n = rules.n;
+    let mut pick = Pick {
+        deny: NO_RULE,
+        deny_enforce: 0,
+        allow: NO_RULE,
+        via: 0,
+    };
+    for i in 0..MAX_RULES_PER_CLASS {
+        if i as u32 >= n {
+            break;
+        }
+        let e = &rules.rules[i];
+        // 0 is what a version 1 policy stores: `file_open`.
+        let hooks = if e.hooks == 0 {
+            hook_bit::FILE_OPEN
+        } else {
+            e.hooks
+        };
+        if skip & (1 << i) == 0
+            && hooks & on != 0
+            && e.tag_mask & tags != 0
+            && !excepted(sel, e.opener_set, opener)
+        {
+            if e.action == action::DENY {
+                let enforce = (e.mode == mode::ENFORCE) as u32;
+                if pick.deny == NO_RULE || (enforce != 0 && pick.deny_enforce == 0) {
+                    pick.deny = e.rule_idx;
+                    pick.deny_enforce = enforce;
+                    pick.via = hooks & on;
+                }
+            } else if e.action == action::ALLOW && pick.allow == NO_RULE {
+                pick.allow = e.rule_idx;
+                if pick.deny == NO_RULE {
+                    pick.via = hooks & on;
+                }
+            }
+        }
+        // SAFETY: `pick` is on this stack.
+        unsafe { launder(&raw mut pick) };
+    }
+    pick
+}
+
+/// Makes `*p` unknown to the verifier, by having a helper copy it onto
+/// itself: every path that reaches the call then continues as one state,
+/// instead of the rest of the program being verified once per way the
+/// class was found (without it `file_open` took 579,714 instructions to
+/// verify on fedora and each inode hook 123,414 to 294,825). The exec
+/// program does the same through its per-CPU scratch; a hook that can be
+/// preempted keeps the state on its own stack. A failed copy zeroes `*p`:
+/// no class, no match.
+///
+/// # Safety
+/// `p` must point at a value of the running program's stack.
+#[inline(always)]
+pub(crate) unsafe fn launder<T>(p: *mut T) {
+    // SAFETY: source and destination are the caller's `T`.
+    unsafe { bpf_probe_read_kernel(p.cast(), size_of::<T>() as u32, p.cast()) };
+}
+
+/// What one hook invocation is about, as its entry point read it from the
+/// hook's arguments.
+pub struct HookArgs {
+    /// One `trueroot_common::hook_bit`.
+    pub hook: u32,
+    /// The existing inode acted on; `NO_INODE` when the operation creates
+    /// one (or it could not be read).
+    pub object: InodeKey,
+    /// The `struct dentry *` whose name is reported (the new name for a
+    /// create or link); 0 when unknown.
+    pub dentry: u64,
+    /// The other name of a two-name operation: the existing name for a
+    /// link, the new name for a rename (whose inode, if it has one, is the
+    /// file the rename replaces); 0 otherwise.
+    pub other: u64,
+    /// `file_open` only: the file is opened for writing.
+    pub write: bool,
+    /// `file_open` only: `hook_bit::FILE_WRITE` and `hook_bit::FILE_EXEC`
+    /// as the open has them, computed without a branch (each path would
+    /// cost a walk of its own in the verifier).
+    pub open_bits: u32,
+    /// `inode_setattr` only: `iattr.ia_valid` (W3, filled in its Task 15).
+    pub attr_mask: u32,
+    /// `inode_setattr` only: mode, uid, gid, each 0 unless its `ATTR_*` bit
+    /// is in `attr_mask`.
+    pub attr: [u32; 3],
+}
+
+/// The policy decision for `file`; returns `-EACCES` only when `lsm` and
+/// the decision is an enforce-mode deny while `enforcing()` holds.
+///
+/// # Safety
+/// `file` must be the `struct file *` argument of `security_file_open`.
+#[inline(always)]
+pub unsafe fn policy_file_open(file: u64, lsm: bool) -> i32 {
+    let mode = rd::<u32>(file, &OFF_FILE_MODE).unwrap_or(0);
+    let flags = rd::<u32>(file, &OFF_FILE_FLAGS).unwrap_or(0);
+    let a = HookArgs {
+        hook: hook_bit::FILE_OPEN,
+        object: file_inode_key(file),
+        dentry: rd::<u64>(file, &OFF_FILE_DENTRY).unwrap_or(0),
+        other: 0,
+        write: mode & FMODE_WRITE != 0,
+        open_bits: (mode & FMODE_WRITE) | ((flags & FMODE_EXEC_FLAG) << EXEC_SHIFT),
+        attr_mask: 0,
+        attr: [0; 3],
+    };
+    // SAFETY: the current task is the one opening `file`.
+    unsafe { policy_hook(&a, lsm) }
+}
+
+/// Issue #83 (B2): the decision for a `file_open` by an untagged task. A
+/// decoy (`UNTAGGED_OBJ`) whose rule's opener set does not hold the task's
+/// executable fills `best` as an audit deny of that rule, which the shared
+/// record tail of [`policy_hook`] reports and never enforces; anything else
+/// returns false (no record).
+///
+/// # Safety
+/// `a` must be the running `file_open`'s arguments.
+#[inline(always)]
+unsafe fn untagged_pick(sel: u32, a: &HookArgs, opener: InodeKey, best: &mut Best) -> bool {
+    // SAFETY: plain map lookups; the value is copied out.
+    let entry = unsafe {
+        if sel == 0 {
+            UNTAGGED_OBJ_A.get(&a.object)
+        } else {
+            UNTAGGED_OBJ_B.get(&a.object)
+        }
+    };
+    let Some(&e) = entry else {
+        return false;
+    };
+    if excepted(sel, e.opener_set, opener) {
+        return false;
+    }
+    *best = Best {
+        rank: RANK_DENY,
+        rule_idx: e.rule_idx,
+        via: hook_bit::FILE_OPEN,
+        class: e.class_id,
+        object: a.object,
+        dir: dentry_key(rd::<u64>(a.dentry, &OFF_DENTRY_PARENT).unwrap_or(0)),
+        dentry: a.dentry,
+    };
+    true
+}
+
+/// The policy decision for one hook invocation, for the current task;
+/// returns `-EACCES` only when `lsm` and the decision is an enforce-mode
+/// deny while `enforcing()` holds.
+///
+/// [`fim_observe`] runs first, so it sees every invocation; the walk itself
+/// ends early for an untagged task (except [`untagged_pick`]'s decoys on
+/// `file_open`).
+///
+/// # Safety
+/// Must run in the context of the task performing the operation (an LSM
+/// hook or an fentry on its `security_*` function).
+#[inline(always)]
+pub unsafe fn policy_hook(a: &HookArgs, lsm: bool) -> i32 {
+    // Read before `fim_observe`: `a` escapes into that BPF-to-BPF call, so
+    // a load after it is not the entry point's constant, and the untagged
+    // branch below would be kept (and verified) in every program, not only
+    // `file_open` (debian12 `inode_link` 354,506 -> 621,612).
+    let hook = a.hook;
+    // SAFETY: the hook's own arguments.
+    unsafe { fim_observe(a) };
+    // SAFETY: no arguments; LSM and tracing programs may call it (5.11+).
+    let task: *mut task_struct = unsafe { bpf_get_current_task_btf() };
+    // SAFETY: a `bpf_get_current_task_btf` pointer, as `lineage_get` needs.
+    let lp = unsafe { lineage_get(task) };
+    // SAFETY: a non-null lineage pointer is valid for this program run.
+    let l = lp.map_or(EMPTY, |p| unsafe { *p });
+    let sel = POLICY_SEL.get(0).copied().unwrap_or(0) & 1;
+    // `check` forbids tagged rules with empty tags: an untagged opener
+    // matches only an untagged rule's decoy, on `file_open`, and only when
+    // the set in force has one. `hook` is a constant in every program, so
+    // the others keep only `return 0` here.
+    if l.tags == 0 && (hook != hook_bit::FILE_OPEN || config(config_idx::UNTAGGED_N_A + sel) == 0) {
+        return 0;
+    }
+    let opener = file_inode_key(
+        rd::<u64>(task as u64, &OFF_TASK_MM)
+            .and_then(|mm| rd::<u64>(mm, &OFF_MM_EXE_FILE))
+            .unwrap_or(0),
+    );
+
+    // Each name of the operation is decided on its own, and the strictest
+    // decision wins: a rename or link whose source is in a class that has
+    // no rule for this hook must still be refused by the destination's.
+    let mut best = Best {
+        rank: 0,
+        rule_idx: NO_RULE,
+        via: 0,
+        class: 0,
+        object: NO_INODE,
+        dir: NO_INODE,
+        dentry: 0,
+    };
+    if l.tags == 0 {
+        // SAFETY: `hook` is `file_open` here, so `a` is its arguments.
+        if !unsafe { untagged_pick(sel, a, opener, &mut best) } {
+            return 0;
+        }
+    } else {
+        // The hooks this invocation counts as: a write open is also
+        // `file_write`, an exec open also `file_exec`. Four constant masks
+        // would have the verifier walk every class lookup once per mask
+        // (debian12's file_open passed 1M insns): as an unknown scalar
+        // they share one walk.
+        let mut on = a.hook | a.open_bits;
+        // SAFETY: `on` is on this stack.
+        unsafe { launder(&mut on) };
+        let ctx = Decide {
+            sel,
+            hook: a.hook,
+            on,
+            tags: l.tags,
+            opener,
+        };
+        // Straight-line, not a two-step loop: 6.1's CFG check rejects the
+        // loop LLVM closes with a fall-through edge ("back-edge from
+        // insn"). With two names each is decided by its own inode: a
+        // link's `object` is the source's inode, which must not stand for
+        // the new name (a source with an `OBJ_CLASS` entry would end the
+        // destination's lookup).
+        let first = if a.other != 0 {
+            dentry_key(a.dentry)
+        } else {
+            a.object
+        };
+        // SAFETY: the hook's own dentries; `best` is on this stack.
+        unsafe { consider(&ctx, &mut best, first, a.dentry) };
+        if a.other != 0 {
+            // SAFETY: as above.
+            unsafe { consider(&ctx, &mut best, dentry_key(a.other), a.other) };
+        }
+    }
+    let (rule_idx, act, md, via, class) = match best.rank {
+        RANK_ENFORCE => (
+            best.rule_idx,
+            action::DENY,
+            mode::ENFORCE,
+            best.via,
+            best.class,
+        ),
+        RANK_DENY => (
+            best.rule_idx,
+            action::DENY,
+            mode::AUDIT,
+            best.via,
+            best.class,
+        ),
+        RANK_ALLOW => (
+            best.rule_idx,
+            action::ALLOW,
+            mode::AUDIT,
+            best.via,
+            best.class,
+        ),
+        _ => return 0,
+    };
+
+    let would_deny = act == action::DENY && md == mode::ENFORCE && lsm;
+    let enabled = config(config_idx::ENFORCE_ENABLED) == 1;
+    let effective = if would_deny && enabled {
+        if enforcing() { EFF_DENIED } else { EFF_STALE }
+    } else {
+        EFF_AUDIT
+    };
+
+    if let Some(mut ev) = reserve::<RawPolicyMatch>(drop_idx::POLICY_MATCH) {
+        let r = ev.as_mut_ptr();
+        // SAFETY: `r` is the zeroed reservation.
+        unsafe {
+            fill_header(
+                &raw mut (*r).hdr,
+                KIND_POLICY_MATCH,
+                size_of::<RawPolicyMatch>(),
+                task as u64,
+                &l,
+            );
+            (*r).rule_idx = rule_idx;
+            (*r).class_id = class;
+            (*r).action = act;
+            (*r).mode = md;
+            (*r).effective = effective;
+            (*r).policy_gen = config(config_idx::POLICY_GEN_A + sel) as u32;
+            // A write open reports `file_write`, an exec open `file_exec`,
+            // when only that made the rule apply.
+            (*r).hook = if via & hook_bit::FILE_OPEN != 0 {
+                hook_bit::FILE_OPEN
+            } else {
+                via
+            };
+            (*r).opener = opener;
+            (*r).object = best.object;
+            (*r).parent = best.dir;
+            if let Some(name) = rd::<u64>(best.dentry, &OFF_DENTRY_NAME) {
+                bpf_probe_read_kernel_str((&raw mut (*r).path).cast(), PATH_LEN, name as *const _);
+            }
+        }
+        ev.submit(0);
+    }
+    if effective == EFF_DENIED { -EACCES } else { 0 }
+}

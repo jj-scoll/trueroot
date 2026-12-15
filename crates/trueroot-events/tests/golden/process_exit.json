@@ -1,0 +1,26 @@
+{
+  "@timestamp": "2026-11-24T12:00:00.123Z",
+  "ecs": {
+    "version": "9.5.0"
+  },
+  "event": {
+    "id": "01a20d6d-5a7b-7000-8000-000000000002",
+    "kind": "event",
+    "category": [
+      "process"
+    ],
+    "type": [
+      "end"
+    ],
+    "action": "exit"
+  },
+  "process": {
+    "entity_id": "01234567-4242-1000000000",
+    "pid": 4242,
+    "executable": "/usr/bin/example"
+  },
+  "lineage": {
+    "schema_version": 2,
+    "tags": []
+  }
+}
