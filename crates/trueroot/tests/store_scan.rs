@@ -163,7 +163,11 @@ fn scan_names_a_day_file_it_cannot_read_and_reads_the_rest() {
     for sfx in ["-wal", "-shm"] {
         let _ = fs::remove_file(format!("{}{sfx}", broken.display()));
     }
-    fs::write(&broken, b"not a database, and long enough to be read as one").unwrap();
+    fs::write(
+        &broken,
+        b"not a database, and long enough to be read as one",
+    )
+    .unwrap();
 
     let (seen, _, failed) = actions(&f, f.now - HOUR * 60, &["policy_match"]);
     assert_eq!(failed, 1);
