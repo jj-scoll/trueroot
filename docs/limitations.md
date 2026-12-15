@@ -1164,6 +1164,46 @@ File integrity (W3) is off unless `fim_enabled = true`.
   packages, and the scan's I/O cost on a real desktop. The rpm header
   layout is checked against the databases of the VM legs only.
 
+## Response (kill-lineage)
+
+- **Fork closure only.** At T2 the `task_alloc` program
+  (`resp_task_alloc`) denies every fork, `vfork`, `clone3` and thread
+  creation by a member of a session that has a live mark, and SIGKILLs the
+  member that tried. `response.closure` then reads `fork_only`. There is no
+  exec deny (`resp_bprm` is not built), so `closure` never reads `full`: a
+  member can still `exec` between the mark and its SIGKILL. The exec keeps
+  the pid and the lineage, so the kill still reaches it.
+- **Below T2, or with the hook rejected, there is no closure.**
+  `response.closure` reads `none`, the kill uses stop-the-world rounds, and
+  coverage lists "kill-lineage and freeze run without fork closure" as a
+  permanent gap. A kernel where `task_alloc` does not attach reads the same.
+- **Freeze is not enforced.** With `response_enabled = true`,
+  `trueroot freeze` is refused ("not implemented in this build"); in audit
+  it lists the members and changes nothing. The kernel program already
+  denies forks for a hold mark (without the SIGKILL), but nothing writes a
+  hold mark yet.
+- **A mark outlives the daemon until its lease.** The fork deny does not
+  check the heartbeat or the enforce switch: a daemon that dies in the
+  middle of a kill leaves the session unable to fork until the mark's
+  `until_boot_ns` passes (`kill_lease_s`) or the watchdog unpins the
+  program. Only that session is affected.
+- **The deny fails open.** A task with no lineage record, no session, no
+  mark for its session, an expired mark, a mark whose mode the program does
+  not know, or a tag filter that matches none of its tags is allowed to
+  fork. The tag filter is always 0 (every member) today.
+- **The counters are a floor.** `denied_forks` and `self_kills` are added
+  without a lock, so forks denied at the same instant on two CPUs can count
+  once. `self_kills` counts only the signals the kernel accepted. A kill
+  that ends before any member tries to fork reports 0 for both.
+- **Every fork on the host runs the program.** With no action in progress
+  it reads one array element and returns.
+  `response_idle_fork_cost_reported` prints the cost; no bound is asserted.
+- **Not tested.** A kill whose member will not die (`pending`) has no VM
+  scenario: the plan's hidden `--test-resp-spare-comm` switch is not built.
+  The 2 s bound of `kill_lineage_fork_bomb_no_survivors` is for a session
+  held to 2000 tasks by its unit's `TasksMax`; a larger tree is not
+  measured.
+
 ## Benchmarks
 
 The numbers and how they are taken are in [`benchmarks.md`](benchmarks.md).
