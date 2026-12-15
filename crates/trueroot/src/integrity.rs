@@ -9,8 +9,18 @@
 //! tamper when a view is filtered.
 
 use std::collections::{BTreeSet, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::{self, JoinHandle, sleep};
+use std::time::{Duration, Instant};
 
-use trueroot_events::{IntegrityCheck, Tamper};
+use jiff::Timestamp;
+use trueroot_events::{IntegrityCheck, IntegrityCoverage, Tamper};
+
+use crate::btf;
+use crate::clock::Clock;
 
 /// Kernel functions on the path from a BPF program to its consumer: a hook
 /// on one of them can suppress or alter what the sensor sees. An entry
@@ -348,4 +358,90 @@ pub fn assess(inp: &Inputs, sites: &[String], sentinel: &BTreeSet<String>) -> In
             ),
         });
     r
+}
+
+/// Reads the views under `root` (`/` in production). tracefs is read at
+/// `sys/kernel/tracing`, else where debugfs shows it. The livepatch list
+/// is empty on a kernel with livepatch and no patch, `None` without
+/// livepatch.
+pub fn read_inputs(root: &Path) -> Inputs {
+    let read = |rel: &str| fs::read_to_string(root.join(rel)).ok();
+    let dirs = |dir: &Path| -> Vec<PathBuf> {
+        fs::read_dir(dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect()
+    };
+    let livepatch = root.join("sys/kernel/livepatch");
+    Inputs {
+        enabled_functions: read("sys/kernel/tracing/enabled_functions")
+            .or_else(|| read("sys/kernel/debug/tracing/enabled_functions")),
+        kprobes: read("sys/kernel/debug/kprobes/list"),
+        livepatch: livepatch.is_dir().then(|| {
+            dirs(&livepatch)
+                .iter()
+                .flat_map(|patch| dirs(patch))
+                .flat_map(|object| dirs(&object))
+                .filter_map(|func| Some(func.file_name()?.to_str()?.to_owned()))
+                .collect()
+        }),
+        kallsyms: read("proc/kallsyms"),
+        jit_enable: read("proc/sys/net/core/bpf_jit_enable"),
+    }
+}
+
+/// The latest run and when it finished; `None` until the first one has.
+pub type Latest = Arc<Mutex<Option<(Timestamp, IntegrityReport)>>>;
+
+/// `status.json` `integrity` and this tick's tamper, from the latest run.
+pub fn latest(l: &Latest) -> (Option<IntegrityCoverage>, Vec<Tamper>) {
+    match &*l.lock().unwrap_or_else(PoisonError::into_inner) {
+        Some((at, r)) => (
+            Some(IntegrityCoverage {
+                checked_at: *at,
+                checks: r.checks.clone(),
+            }),
+            r.tamper.clone(),
+        ),
+        None => (None, Vec::new()),
+    }
+}
+
+/// Starts the integrity thread: one run at once and one every `interval`
+/// until `stop`, off the heartbeat thread (a run reads all of kallsyms).
+/// The sentinel is read once, from the kernel's real BTF whatever `root`
+/// is; without BTF it is empty and `kallsyms_sentinel` is `unknown`.
+pub fn spawn(
+    root: PathBuf,
+    sites: Vec<String>,
+    interval: Duration,
+    clock: Arc<dyn Clock>,
+    stop: &'static AtomicBool,
+) -> (Latest, JoinHandle<()>) {
+    let latest = Latest::default();
+    let out = latest.clone();
+    let handle = thread::spawn(move || {
+        let sentinel = btf::kernel_btf()
+            .map(|b| sentinel_names(b.func_names()))
+            .unwrap_or_default();
+        let mut shown = IntegrityReport::default();
+        while !stop.load(Ordering::Relaxed) {
+            let report = assess(&read_inputs(&root), &sites, &sentinel);
+            if report != shown {
+                for c in report.checks.iter().filter(|c| c.state == "finding") {
+                    log::warn!("hook-site integrity: {}: {}", c.name, c.detail);
+                }
+                shown.clone_from(&report);
+            }
+            *out.lock().unwrap_or_else(PoisonError::into_inner) = Some((clock.now_utc(), report));
+            let next = Instant::now() + interval;
+            while !stop.load(Ordering::Relaxed) && Instant::now() < next {
+                sleep(Duration::from_millis(100));
+            }
+        }
+    });
+    (latest, handle)
 }

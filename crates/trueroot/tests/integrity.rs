@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use trueroot::btf::{RawBtf, VMLINUX};
 use trueroot::integrity::{
     FtraceEntry, Inputs, IntegrityReport, assess, kallsyms_names, livepatched,
-    parse_enabled_functions, parse_kprobes, sentinel_names, watched,
+    parse_enabled_functions, parse_kprobes, read_inputs, sentinel_names, watched,
 };
 use trueroot_events::Tamper;
 
@@ -357,4 +357,58 @@ fn assess_jit_off() {
         );
     }
     assert_eq!(r.tamper, []);
+}
+
+/// Review Focus 5: tracefs is read where it is mounted, the tracefs path
+/// first; a view that is not there is `None` (unknown), never empty.
+#[test]
+fn read_inputs_tree() {
+    let t = tempfile::tempdir().unwrap();
+    let write = |rel: &str, text: &str| {
+        let path = t.path().join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    let none = read_inputs(t.path());
+    assert_eq!(none.enabled_functions, None);
+    assert_eq!(none.kprobes, None);
+    assert_eq!(none.livepatch, None);
+    assert_eq!(none.kallsyms, None);
+    assert_eq!(none.jit_enable, None);
+    let r = assess(
+        &none,
+        &["security_bprm_check".to_string()],
+        &BTreeSet::new(),
+    );
+    assert!(r.checks.iter().all(|c| c.state == "unknown"), "{r:?}");
+    assert_eq!(r.tamper, []);
+
+    write("sys/kernel/debug/tracing/enabled_functions", "debugfs\n");
+    write("sys/kernel/debug/kprobes/list", "");
+    write("proc/kallsyms", "0000000000000000 T add_taint\n");
+    write("proc/sys/net/core/bpf_jit_enable", "1\n");
+    std::fs::create_dir_all(t.path().join("sys/kernel/livepatch")).unwrap();
+    let inp = read_inputs(t.path());
+    assert_eq!(inp.enabled_functions.as_deref(), Some("debugfs\n"));
+    assert_eq!(inp.kprobes.as_deref(), Some(""));
+    assert_eq!(inp.livepatch, Some(vec![]));
+    assert_eq!(
+        inp.kallsyms.as_deref(),
+        Some("0000000000000000 T add_taint\n")
+    );
+    assert_eq!(inp.jit_enable.as_deref(), Some("1\n"));
+
+    write("sys/kernel/tracing/enabled_functions", "tracefs\n");
+    std::fs::create_dir_all(
+        t.path()
+            .join("sys/kernel/livepatch/patch1/vmlinux/bpf_map_update_elem,1"),
+    )
+    .unwrap();
+    write("sys/kernel/livepatch/patch1/enabled", "1\n");
+    let inp = read_inputs(t.path());
+    assert_eq!(inp.enabled_functions.as_deref(), Some("tracefs\n"));
+    assert_eq!(
+        inp.livepatch,
+        Some(vec!["bpf_map_update_elem,1".to_string()])
+    );
 }
