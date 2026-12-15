@@ -37,5 +37,6 @@ pub mod store;
 pub mod task_storage;
 pub mod token_bucket;
 pub mod watchdog;
+pub mod xcheck;
 
 pub mod av;
