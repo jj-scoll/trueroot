@@ -1,13 +1,16 @@
 //! Task 11 scenario: a ring-buffer overflow is reported, at once, in a
 //! coverage event that agrees with `status.json`. EDR item 4 scenario: ring
 //! records that never arrive are `drops.seq_gap` and `tamper: ring_gap`.
+//! EDR item 8 C scenarios: the two exec counts stay level under load, and a
+//! count that runs ahead of the other is `tamper: hook_starved` or
+//! `trampoline_starved`.
 
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
-use aya::maps::{Map, MapData, PerCpuArray, PerCpuValues};
-use trueroot_common::maps;
+use aya::maps::{Array, Map, MapData, PerCpuArray, PerCpuValues};
+use trueroot_common::{maps, xcount};
 use trueroot_events::{Coverage, CoverageStatus, Event, Tamper};
 
 use super::Scenario;
@@ -44,6 +47,21 @@ pub const SCENARIOS: &[Scenario] = &[
         name: "canary_quiet_under_ring_flood",
         distros: &[],
         run: canary_quiet_under_ring_flood,
+    },
+    Scenario {
+        name: "cross_hook_balanced",
+        distros: &[],
+        run: cross_hook_balanced,
+    },
+    Scenario {
+        name: "cross_hook_starved_detected",
+        distros: &[],
+        run: cross_hook_starved_detected,
+    },
+    Scenario {
+        name: "cross_hook_trampoline_starved_detected",
+        distros: &[],
+        run: cross_hook_trampoline_starved_detected,
     },
 ];
 
@@ -429,4 +447,217 @@ fn canary_missing_when_exec_blinded(ctx: &Ctx) -> Result<()> {
     }
     drop(d);
     fresh()
+}
+
+/// How long a cross-hook scenario waits for the check's first window (ten
+/// one-second readings) or for a verdict (ten more, for the window to hold
+/// nothing from before the change).
+const XC_WITHIN: Duration = Duration::from_secs(30);
+/// How far the staged scenarios move one count.
+const XC_BURST: u64 = 20;
+/// Where [`cross_hook_balanced`] keeps its script and its non-binary.
+const XC_WORK: &str = "/var/tmp/trueroot-xc";
+
+/// `status.json` `cross_hook` once it has a baseline: before that the
+/// check gives no verdict, and a change would be taken as the start state.
+fn xc_armed(ctx: &Ctx) -> Result<serde_json::Value> {
+    let deadline = Instant::now() + XC_WITHIN;
+    loop {
+        let s = ctx.status_json()?;
+        let x = &s["cross_hook"];
+        ensure!(
+            x.is_object(),
+            "status.json has no cross_hook block; hooks_failed {}",
+            s["hooks_failed"]
+        );
+        if x["baseline"].is_i64() {
+            println!("cross_hook armed: {x}");
+            return Ok(x.clone());
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "cross_hook has no baseline after {XC_WITHIN:?}: {x}"
+        );
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// Item 8 C, healthy: 1,200 `/bin/true` execs from four threads, 100 `#!`
+/// script execs (two binfmt rounds each) and 50 execs of a file that is no
+/// binary (`ENOEXEC`) leave the two counts level: both grew by at least the 1,300
+/// that succeeded, `lost_execs` is 0, and neither `hook_starved` nor
+/// `trampoline_starved` was raised.
+fn cross_hook_balanced(ctx: &Ctx) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    const THREADS: u64 = 4;
+    const EACH: u64 = 300;
+    const SCRIPTS: u64 = 100;
+
+    fresh()?;
+    let (d, _) = start_ready(ctx, "coverage_interval_s = 3600\n", &[])?;
+    let s = ctx.status_json()?;
+    let before = xc_armed(ctx)?;
+    let variant = before["variant"].as_str().unwrap_or_default().to_owned();
+    ensure!(
+        ["bprm_execve", "begin_new_exec"].contains(&variant.as_str()),
+        "cross_hook.variant is {}",
+        before["variant"]
+    );
+    ensure!(
+        s["hooks_attached"].to_string().contains(&variant),
+        "{variant} is not in hooks_attached {}",
+        s["hooks_attached"]
+    );
+
+    let _ = std::fs::remove_dir_all(XC_WORK);
+    std::fs::create_dir_all(XC_WORK)?;
+    let script = format!("{XC_WORK}/ok.sh");
+    let bad = format!("{XC_WORK}/not-a-binary");
+    for (path, text) in [(&script, "#!/bin/sh\nexit 0\n"), (&bad, "not a binary\n")] {
+        std::fs::write(path, text)?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))?;
+    }
+    let run = |path: &str| {
+        Command::new(path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+    };
+    std::thread::scope(|scope| -> Result<()> {
+        let floods: Vec<_> = (0..THREADS)
+            .map(|_| {
+                scope.spawn(|| -> Result<()> {
+                    for _ in 0..EACH {
+                        let status = run("/bin/true").context("running /bin/true")?;
+                        ensure!(status.success(), "/bin/true exited {status}");
+                    }
+                    Ok(())
+                })
+            })
+            .collect();
+        for _ in 0..SCRIPTS {
+            let status = run(&script).with_context(|| format!("running {script}"))?;
+            ensure!(status.success(), "{script} exited {status}");
+        }
+        // Counted by neither side whichever way it goes: the kernel refuses
+        // it (`ENOEXEC`), unless the libc falls back to a shell, which is
+        // one more exec that succeeds.
+        let refused = (0..50).filter(|_| run(&bad).is_err()).count();
+        println!("{refused} of 50 execs of {bad} were refused");
+        for f in floods {
+            f.join().expect("a flood thread panicked")?;
+        }
+        Ok(())
+    })?;
+
+    // Twelve more readings: a verdict on the load would have come by now.
+    let end = Instant::now() + Duration::from_secs(12);
+    while Instant::now() < end {
+        let tamper = ctx.status_json()?["tamper"].to_string();
+        ensure!(!tamper.contains("starved"), "tamper {tamper}");
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    let s = ctx.status_json()?;
+    let after = &s["cross_hook"];
+    println!("cross_hook after the load: {after}");
+    let want = THREADS * EACH + SCRIPTS;
+    for count in ["exec_ok", "exec_tp"] {
+        let grew = field(after, count).saturating_sub(field(&before, count));
+        ensure!(grew >= want, "{count} grew by {grew}, want at least {want}");
+    }
+    ensure!(
+        field(after, "lost_execs") == 0,
+        "lost_execs {} on a healthy host",
+        after["lost_execs"]
+    );
+    let last = s["last_tamper"].to_string();
+    ensure!(!last.contains("starved"), "last_tamper {last}");
+
+    drop(d);
+    let _ = std::fs::remove_dir_all(XC_WORK);
+    fresh()
+}
+
+/// Adds [`XC_BURST`] to the pinned `XCOUNT[idx]`.
+fn xc_bump(idx: u32) -> Result<()> {
+    let pin = std::path::Path::new(PIN_ROOT)
+        .join("maps")
+        .join(maps::XCOUNT);
+    let data = MapData::from_pin(&pin).with_context(|| format!("opening {}", pin.display()))?;
+    let mut x: Array<MapData, u64> =
+        Array::try_from(Map::Array(data)).context("XCOUNT as Array<u64>")?;
+    let now = x.get(&idx, 0).context("reading XCOUNT")?;
+    x.set(idx, &(now + XC_BURST), 0).context("writing XCOUNT")?;
+    println!("moved XCOUNT[{idx}] from {now} by {XC_BURST}");
+    Ok(())
+}
+
+/// Moves one count [`XC_BURST`] ahead of the other once the check has its
+/// baseline, and expects an immediate degraded coverage event with `want`
+/// and `lost_execs` within `lost`. An exec racing the read and the write
+/// in [`xc_bump`] shrinks the move by one.
+fn xc_starved(
+    ctx: &Ctx,
+    idx: u32,
+    want: Tamper,
+    lost: std::ops::RangeInclusive<u64>,
+) -> Result<()> {
+    fresh()?;
+    let (d, _) = start_ready(ctx, "coverage_interval_s = 3600\n", &[])?;
+    xc_armed(ctx)?;
+    xc_bump(idx)?;
+
+    let e = ctx
+        .wait_event(
+            |e| is_coverage(e) && coverage(e).is_some_and(|c| c.tamper.contains(&want)),
+            XC_WITHIN,
+        )
+        .with_context(|| format!("no coverage event with tamper {}", want.as_str()))?;
+    let c = coverage(&e).context("coverage event without coverage data")?;
+    ensure!(
+        c.status == CoverageStatus::Degraded,
+        "{} must read degraded, got {}",
+        want.as_str(),
+        c.status.as_str()
+    );
+    let s = ctx.status_json()?;
+    let x = &s["cross_hook"];
+    println!(
+        "coverage event {} reports tamper {}; cross_hook {x}",
+        e.event.id,
+        want.as_str()
+    );
+    ensure!(
+        lost.contains(&field(x, "lost_execs")),
+        "lost_execs {}, want {lost:?}",
+        x["lost_execs"]
+    );
+    let last = s["last_tamper"]["kinds"].to_string();
+    ensure!(last.contains(want.as_str()), "last_tamper.kinds {last}");
+
+    drop(d);
+    fresh()
+}
+
+/// Item 8 C: stands in for a hook that keeps the `sched_process_exec`
+/// program from running for some execs (a filter in `bpf_trace_run3`, or
+/// the program detached while its pin remains) by moving the pinned
+/// trampoline count [`XC_BURST`] ahead, which is what those execs leave
+/// behind: `tamper: hook_starved`, with the execs counted in
+/// `cross_hook.lost_execs`.
+fn cross_hook_starved_detected(ctx: &Ctx) -> Result<()> {
+    xc_starved(
+        ctx,
+        xcount::EXEC_OK,
+        Tamper::HookStarved,
+        XC_BURST - 5..=XC_BURST,
+    )
+}
+
+/// Item 8 C, the reverse: the tracepoint program's count moved ahead, as
+/// when trampoline programs are kept from running:
+/// `tamper: trampoline_starved`, and no exec is counted lost.
+fn cross_hook_trampoline_starved_detected(ctx: &Ctx) -> Result<()> {
+    xc_starved(ctx, xcount::EXEC_TP, Tamper::TrampolineStarved, 0..=0)
 }
