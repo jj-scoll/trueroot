@@ -751,7 +751,7 @@ fn self_protection_renders_suppressed_count_and_probe_shape() {
 /// recorded when the kernel read one, and left out when it sent zero.
 #[test]
 fn policy_match_records_the_opener_key() {
-    let clock = FakeClock::at("2026-11-24T12:00:00Z");
+    let clock = FakeClock::at(&Timestamp::now().to_string());
     let mut c = cache();
     let mut m: RawPolicyMatch = zeroed();
     m.hdr = header::<RawPolicyMatch>(KIND_POLICY_MATCH, 10, 1, 100, tags::AGENT);
