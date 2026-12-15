@@ -288,13 +288,21 @@ fn start_with_the_shipped_policy_writes_pkg_install_egress() {
     let st = rt.status().lock().unwrap().clone();
     assert_eq!((st.generation, st.last_error), (1, None));
     let n = names.get(1).unwrap();
-    assert_eq!(n.egress_rule(0), Some("pkg-install-egress"));
+    // Rules are indexed in id order: `handoff-egress`, then this one.
+    assert_eq!(n.egress_rule(0), Some("handoff-egress"));
+    assert_eq!(n.egress_rule(1), Some("pkg-install-egress"));
     let set = live(&rt);
-    assert_eq!(set.egress_rules.len(), 1, "{:?}", set.egress_rules);
-    let r = set.egress_rules[&0];
+    assert_eq!(set.egress_rules.len(), 2, "{:?}", set.egress_rules);
+    let h = set.egress_rules[&0];
+    assert_eq!(
+        (h.tag_mask, h.mode, h.rule_idx),
+        (tags::HANDOFF, mode::AUDIT, 0)
+    );
+    assert_eq!(h.set_mask.count_ones(), 1, "loopback only");
+    let r = set.egress_rules[&1];
     assert_eq!(
         (r.tag_mask, r.mode, r.rule_idx, r.set_mask),
-        (tags::PKG_INSTALL, mode::AUDIT, 0, 0b11),
+        (tags::PKG_INSTALL, mode::AUDIT, 1, 0b11),
         "audit stays audit"
     );
     assert_eq!(set.egress_sets.len(), 2, "loopback and registries");
@@ -366,5 +374,5 @@ fn enforce_egress_in_pending_is_rejected_and_active_kept() {
     let err = st.last_error.expect("the rejection is reported");
     assert!(err.contains("K-EG-1"), "{err}");
     // The shipped rule is still the live one.
-    assert_eq!(live(&rt).egress_rules[&0].tag_mask, tags::PKG_INSTALL);
+    assert_eq!(live(&rt).egress_rules[&1].tag_mask, tags::PKG_INSTALL);
 }

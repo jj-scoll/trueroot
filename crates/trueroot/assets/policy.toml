@@ -50,7 +50,16 @@
 # reaches for. They are audit only. They expect deploys (git pull,
 # composer, cache clears) to run outside the web server's process tree,
 # from a systemd unit or CI (owner ruling, 2026-12-04): a deploy hook run
-# by the web server is recorded like an attacker. Nothing is enforced unless the daemon config sets
+# by the web server is recorded like an attacker.
+#
+# Handoff (design addendum 2026-12-09): `<class>.handoff` rules match
+# HANDOFF, a process started by an unattended exec of a file a tagged
+# lineage wrote, and its descendants. They are audit only, and `check`
+# refuses mode = "enforce" on a rule naming HANDOFF. Nothing sets HANDOFF
+# yet (docs/limitations.md, "HANDOFF"), so these rules match nothing
+# until the taint programs exist.
+#
+# Nothing is enforced unless the daemon config sets
 # enforce_enabled = true AND a rule says mode = "enforce".
 version = 2
 
@@ -63,7 +72,7 @@ paths = ["/var/lib/trueroot/canary"]
 [[rule]]
 id = "audit.canary"
 object_class = "trueroot-canary"
-tags = ["AGENT", "PKG_INSTALL", "ORPHAN_OF"]
+tags = ["AGENT", "PKG_INSTALL", "ORPHAN_OF", "HANDOFF"]
 action = "deny"
 mode = "audit"
 
@@ -108,6 +117,14 @@ tags = ["WEB_RUNTIME", "WEB_SPAWN"]
 action = "deny"
 mode = "audit"
 
+[[rule]]
+id = "cred.ssh.handoff"
+object_class = "cred.ssh"
+tags = ["HANDOFF"]
+action = "deny"
+mode = "audit"
+except_openers = ["ssh", "ssh-keygen", "ssh-add", "ssh-agent", "scp", "sftp"]
+
 # except_openers cover the whole class: gh may read ~/.npmrc too, and
 # `gh gist create` could carry it out. The same trade as scp in cred.ssh.
 # curl is not excepted: it would exempt uploading any token file.
@@ -150,6 +167,14 @@ tags = ["WEB_SPAWN"]
 action = "deny"
 mode = "audit"
 
+[[rule]]
+id = "cred.tokens.handoff"
+object_class = "cred.tokens"
+tags = ["HANDOFF"]
+action = "deny"
+mode = "audit"
+except_openers = ["uv", "twine", "gh", "docker", "psql", "mysql"]
+
 # AWS SSO and the AWS CLI's static keys: an agent may read them, so tofu,
 # boto3 and the aws CLI keep working under an agent (G3); an install or an
 # orphan may not.
@@ -169,6 +194,13 @@ mode = "audit"
 id = "cred.aws-sso.web"
 object_class = "cred.aws-sso"
 tags = ["WEB_RUNTIME", "WEB_SPAWN"]
+action = "deny"
+mode = "audit"
+
+[[rule]]
+id = "cred.aws-sso.handoff"
+object_class = "cred.aws-sso"
+tags = ["HANDOFF"]
 action = "deny"
 mode = "audit"
 
@@ -208,6 +240,13 @@ tags = ["WEB_RUNTIME", "WEB_SPAWN"]
 action = "deny"
 mode = "audit"
 
+[[rule]]
+id = "cred.cloud.handoff"
+object_class = "cred.cloud"
+tags = ["HANDOFF"]
+action = "deny"
+mode = "audit"
+
 # Developer tool tokens. Their consumers cannot be named safely: the
 # credential store is git itself, and cargo and kubectl often live outside
 # the system bin directories.
@@ -230,6 +269,13 @@ tags = ["WEB_RUNTIME", "WEB_SPAWN"]
 action = "deny"
 mode = "audit"
 
+[[rule]]
+id = "cred.dev-tokens.handoff"
+object_class = "cred.dev-tokens"
+tags = ["HANDOFF"]
+action = "deny"
+mode = "audit"
+
 # Coding agent login tokens.
 [[object_class]]
 id = "cred.agent-tokens"
@@ -240,6 +286,13 @@ paths = ["~/.codex/auth.json", "~/.claude/.credentials.json", "~/.gemini/oauth_c
 id = "cred.agent-tokens.install"
 object_class = "cred.agent-tokens"
 tags = ["PKG_INSTALL", "ORPHAN_OF"]
+action = "deny"
+mode = "audit"
+
+[[rule]]
+id = "cred.agent-tokens.handoff"
+object_class = "cred.agent-tokens"
+tags = ["HANDOFF"]
 action = "deny"
 mode = "audit"
 
@@ -271,6 +324,13 @@ tags = ["WEB_RUNTIME", "WEB_SPAWN"]
 action = "deny"
 mode = "audit"
 
+[[rule]]
+id = "cred.history.handoff"
+object_class = "cred.history"
+tags = ["HANDOFF"]
+action = "deny"
+mode = "audit"
+
 # GPG private keys, the pass store and desktop keyrings. Their readers are
 # native, so an agent rule too; gpg2 is absent on some hosts (a warning).
 [[object_class]]
@@ -295,6 +355,14 @@ except_openers = ["gpg", "gpg-agent", "gpg2"]
 id = "cred.gpg.install"
 object_class = "cred.gpg"
 tags = ["PKG_INSTALL", "ORPHAN_OF"]
+action = "deny"
+mode = "audit"
+except_openers = ["gpg", "gpg-agent", "gpg2"]
+
+[[rule]]
+id = "cred.gpg.handoff"
+object_class = "cred.gpg"
+tags = ["HANDOFF"]
 action = "deny"
 mode = "audit"
 except_openers = ["gpg", "gpg-agent", "gpg2"]
@@ -337,6 +405,14 @@ action = "deny"
 mode = "audit"
 except_openers = ["firefox", "firefox-esr", "chrome", "chromium", "/opt/google/chrome/chrome", "/usr/lib/chromium/chromium"]
 
+[[rule]]
+id = "cred.browser.handoff"
+object_class = "cred.browser"
+tags = ["HANDOFF"]
+action = "deny"
+mode = "audit"
+except_openers = ["firefox", "firefox-esr", "chrome", "chromium", "/opt/google/chrome/chrome", "/usr/lib/chromium/chromium"]
+
 # Shadow files and ssh host keys, read or written (one class per inode, so
 # the write hooks are here, not in a persist class). The excepted openers
 # are the PAM and account tools that read them as their job. The web rule
@@ -374,6 +450,14 @@ tags = ["WEB_RUNTIME", "WEB_SPAWN"]
 action = "deny"
 mode = "audit"
 except_openers = ["unix_chkpwd"]
+
+[[rule]]
+id = "cred.system.handoff"
+object_class = "cred.system"
+tags = ["HANDOFF"]
+action = "deny"
+mode = "audit"
+except_openers = ["unix_chkpwd", "sudo", "su", "passwd", "chpasswd", "chage", "usermod", "useradd", "userdel", "groupadd", "groupmod", "login", "sshd", "ssh-keygen"]
 
 # ---------------------------------------------------------------- G4
 # Writes, attribute changes and new, removed or renamed names.
@@ -415,6 +499,13 @@ tags = ["WEB_RUNTIME", "WEB_SPAWN"]
 action = "deny"
 mode = "audit"
 
+[[rule]]
+id = "persist.shell-rc.handoff"
+object_class = "persist.shell-rc"
+tags = ["HANDOFF"]
+action = "deny"
+mode = "audit"
+
 [[object_class]]
 id = "persist.user-units"
 hooks = ["write", "namespace"]
@@ -431,6 +522,13 @@ mode = "audit"
 id = "persist.user-units.install"
 object_class = "persist.user-units"
 tags = ["PKG_INSTALL", "ORPHAN_OF"]
+action = "deny"
+mode = "audit"
+
+[[rule]]
+id = "persist.user-units.handoff"
+object_class = "persist.user-units"
+tags = ["HANDOFF"]
 action = "deny"
 mode = "audit"
 
@@ -513,6 +611,13 @@ tags = ["WEB_RUNTIME", "WEB_SPAWN"]
 action = "deny"
 mode = "audit"
 
+[[rule]]
+id = "persist.system.handoff"
+object_class = "persist.system"
+tags = ["HANDOFF"]
+action = "deny"
+mode = "audit"
+
 # What a login shell, the motd or SysV init runs as root (linPEAS A2).
 # /etc/rc.local is often absent; it is then guarded by name.
 [[object_class]]
@@ -539,6 +644,13 @@ mode = "audit"
 id = "persist.login.install"
 object_class = "persist.login"
 tags = ["PKG_INSTALL", "ORPHAN_OF"]
+action = "deny"
+mode = "audit"
+
+[[rule]]
+id = "persist.login.handoff"
+object_class = "persist.login"
+tags = ["HANDOFF"]
 action = "deny"
 mode = "audit"
 
@@ -579,6 +691,13 @@ tags = ["WEB_RUNTIME", "WEB_SPAWN"]
 action = "deny"
 mode = "audit"
 
+[[rule]]
+id = "persist.privilege.handoff"
+object_class = "persist.privilege"
+tags = ["HANDOFF"]
+action = "deny"
+mode = "audit"
+
 # Early in root's PATH, so a file here shadows a system tool (linPEAS A2).
 # Known audit noise: `sudo npm -g` writes here under PKG_INSTALL.
 [[object_class]]
@@ -604,6 +723,13 @@ mode = "audit"
 id = "persist.path.web"
 object_class = "persist.path"
 tags = ["WEB_RUNTIME", "WEB_SPAWN"]
+action = "deny"
+mode = "audit"
+
+[[rule]]
+id = "persist.path.handoff"
+object_class = "persist.path"
+tags = ["HANDOFF"]
 action = "deny"
 mode = "audit"
 
@@ -874,4 +1000,12 @@ any_port = true
 id = "pkg-install-egress"
 tags = ["PKG_INSTALL"]
 allow = ["registries", "loopback"]
+mode = "audit"
+
+# HANDOFF (see the header): a cron or systemd payload a tagged lineage left
+# behind may reach loopback only. Audit.
+[[egress]]
+id = "handoff-egress"
+tags = ["HANDOFF"]
+allow = ["loopback"]
 mode = "audit"
