@@ -868,6 +868,21 @@ mod daemon_side {
         assert_eq!(cov(&e).tamper, [Tamper::CanaryMissing]);
     }
 
+    /// Item 8 C: the cross-hook exec count's verdict is appended to the
+    /// tick's tamper by the daemon; the coverage event carries it.
+    #[test]
+    fn a_starved_hook_is_tamper() {
+        for kind in [Tamper::HookStarved, Tamper::TrampolineStarved] {
+            let mut s = open_status();
+            s.tamper = vec![Tamper::RingGap, kind];
+            let e = CoverageTracker::new(INTERVAL, clock())
+                .tick(snapshot_from_status(&s, (0, 0), vec![], Enforce::Off))
+                .unwrap();
+            assert_eq!(cov(&e).status, CoverageStatus::Degraded);
+            assert_eq!(cov(&e).tamper, [Tamper::RingGap, kind]);
+        }
+    }
+
     #[test]
     fn a_ring_gap_is_tamper() {
         use trueroot::coverage::tamper_of;

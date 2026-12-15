@@ -32,8 +32,8 @@ use std::path::{Path, PathBuf};
 use aya::maps::{Array, MapData, MapError};
 use aya::programs::links::FdLink;
 use aya::programs::{
-    BtfTracePoint, CgroupAttachMode, CgroupSkb, CgroupSkbAttachType, CgroupSockAddr, FEntry, FExit, Lsm,
-    ProgramError,
+    BtfTracePoint, CgroupAttachMode, CgroupSkb, CgroupSkbAttachType, CgroupSockAddr, FEntry, FExit,
+    Lsm, ProgramError,
 };
 use aya::{Btf, BtfError, Ebpf, EbpfError, EbpfLoader};
 use trueroot_common::{config_idx, maps};
@@ -1630,7 +1630,10 @@ pub fn load_and_attach_with(
     let xok = attach_xok(
         |func| {
             let i = XOK_FUNCS.iter().position(|f| *f == func);
-            i.map_or_else(|| Err("not a candidate".to_string()), |i| xok_params[i].clone())
+            i.map_or_else(
+                || Err("not a candidate".to_string()),
+                |i| xok_params[i].clone(),
+            )
         },
         |hook, program| attach(&mut loaded.ebpf, &btf, hook, program),
     );
@@ -4021,7 +4024,11 @@ mod tests {
             .chain(NET)
             .chain(FIM)
             .chain(CLOSE_OBSERVERS)
-            .chain(OPTIONAL_LSM.iter().flat_map(|g| g.hooks.iter().chain(g.twins)));
+            .chain(
+                OPTIONAL_LSM
+                    .iter()
+                    .flat_map(|g| g.hooks.iter().chain(g.twins)),
+            );
         for h in taken {
             assert!(!XOK_FUNCS.contains(&h.name), "{}", h.name);
         }

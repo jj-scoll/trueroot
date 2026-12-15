@@ -39,7 +39,7 @@ use crate::entity::{self, EntityCache};
 use crate::fim;
 use crate::forward;
 use crate::heartbeat;
-use crate::kernel_maps::{BpfCatalogueMaps, DropCounters, RingCounters, RingReader};
+use crate::kernel_maps::{BpfCatalogueMaps, DropCounters, RingCounters, RingReader, XCounters};
 use crate::loader::{self, LoadError, Loaded, PinLayout, TestSwitches};
 use crate::pipeline::{CanaryTap, EventSink, ExecTap, Pipeline, Taps};
 use crate::policy_maps::{self, AyaBackend, PolicyNames, PolicyRuntime};
@@ -54,6 +54,7 @@ use crate::status::{
 use crate::store::{Store, StoreHandle};
 use crate::task_storage::TaskStorageMap;
 use crate::watchdog;
+use crate::xcheck::{self, XCheck};
 // W4 (network).
 use crate::net_flows;
 use crate::net_names::{NameTable, NetUserStats};
@@ -267,6 +268,15 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
             .inspect_err(|e| log::warn!("drop counters unavailable: {e}"))
             .ok();
     }
+    // Item 8 C: off when no trampoline program attached (the loader said
+    // why in `hooks_failed`).
+    let mut cross_hook = loaded.as_mut().and_then(|l| {
+        let variant = l.cross_hook?;
+        XCounters::take(&mut l.ebpf)
+            .inspect_err(|e| log::warn!("cross-hook counters unavailable: {e}"))
+            .ok()
+            .map(|c| (variant, c, XCheck::new(xcheck::threshold(variant))))
+    });
     let fim_maps = loaded.as_mut().filter(|_| cfg.fim_enabled).and_then(|l| {
         fim::maps::FimMaps::take(&mut l.ebpf, &pins)
             .inspect_err(|e| log::error!("file-integrity watch maps unavailable: {e}"))
@@ -587,6 +597,28 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
             status.drops.seq_gap > prev_gap,
             canary_missing,
         );
+        if let Some((variant, counters, check)) = cross_hook.as_mut() {
+            match counters.read() {
+                Ok((exec_ok, exec_tp)) => {
+                    let verdict = check.observe(exec_ok, exec_tp);
+                    let block = xcheck::status(variant, &check.snapshot());
+                    if let Some(t) = verdict {
+                        log::error!(
+                            "cross-hook exec count: {}: {variant} counted {} execs, \
+                             sched_process_exec ran {} times (gap {}, lost {})",
+                            t.as_str(),
+                            block.exec_ok,
+                            block.exec_tp,
+                            block.gap,
+                            block.lost_execs
+                        );
+                        status.tamper.push(t);
+                    }
+                    status.cross_hook = Some(block);
+                }
+                Err(e) => log::warn!("cross-hook counters: {e}"),
+            }
+        }
         if !status.tamper.is_empty() {
             status.last_tamper = Some(TamperRecord {
                 kinds: status.tamper.clone(),

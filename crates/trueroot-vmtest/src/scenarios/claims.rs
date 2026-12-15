@@ -183,6 +183,7 @@ pub const RUN_ALL: &[&str] = &[
     "crates/trueroot/src/task_storage.rs",
     "crates/trueroot/src/token_bucket.rs",
     "crates/trueroot/src/watchdog.rs",
+    "crates/trueroot/src/xcheck.rs",
     "crates/trueroot/src/cli/coverage.rs",
     "crates/trueroot/src/cli/enable_lsm.rs",
     "crates/trueroot/src/cli/enforce.rs",

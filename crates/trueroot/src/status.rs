@@ -540,6 +540,35 @@ pub struct Status {
     /// The exec canary (item 8 D); absent when it is off or not started.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub canary: Option<CanaryStatus>,
+    /// The cross-hook exec count (item 8 C); absent when its trampoline
+    /// program is not attached.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cross_hook: Option<CrossHookStatus>,
+}
+
+/// `status.json` `cross_hook`: execs counted on two dispatch paths
+/// ([`crate::xcheck`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CrossHookStatus {
+    /// The function the trampoline count is attached to: `bprm_execve` or
+    /// `begin_new_exec`.
+    pub variant: String,
+    /// Execs that succeeded, counted on the trampoline.
+    pub exec_ok: u64,
+    /// Times the `sched_process_exec` program ran.
+    pub exec_tp: u64,
+    /// `exec_ok - exec_tp` at the last reading.
+    pub gap: i64,
+    /// The lowest gap of the last ten readings.
+    pub window_min_gap: i64,
+    /// The gap the check measures from; absent for the first ten seconds,
+    /// while there is no verdict.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline: Option<i64>,
+    /// Execs that succeeded and the tracepoint program never counted,
+    /// since start.
+    #[serde(default)]
+    pub lost_execs: u64,
 }
 
 /// `status.json` `canary`: the last verdict and the counters since start.

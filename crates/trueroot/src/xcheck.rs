@@ -142,9 +142,64 @@ impl XCheck {
     }
 }
 
+/// The `status.json` block for a check on `variant`.
+pub fn status(variant: &str, snap: &Snapshot) -> crate::status::CrossHookStatus {
+    crate::status::CrossHookStatus {
+        variant: variant.to_owned(),
+        exec_ok: snap.exec_ok,
+        exec_tp: snap.exec_tp,
+        gap: snap.gap,
+        window_min_gap: snap.window_min_gap,
+        baseline: snap.baseline,
+        lost_execs: snap.lost_execs,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::status::{CrossHookStatus, Status};
+
+    #[test]
+    fn the_status_block_carries_the_snapshot() {
+        let mut x = XCheck::new(3);
+        feed(&mut x, &[0; WINDOW]);
+        feed(&mut x, &[4; WINDOW]);
+        assert_eq!(
+            status("bprm_execve", &x.snapshot()),
+            CrossHookStatus {
+                variant: "bprm_execve".into(),
+                exec_ok: 104,
+                exec_tp: 100,
+                gap: 4,
+                window_min_gap: 4,
+                baseline: Some(0),
+                lost_execs: 4,
+            }
+        );
+    }
+
+    #[test]
+    fn the_status_block_is_additive() {
+        let old = serde_json::to_value(Status::default()).unwrap();
+        assert!(old.get("cross_hook").is_none(), "absent when off");
+        let back: Status = serde_json::from_value(old).unwrap();
+        assert_eq!(back.cross_hook, None);
+        let mut x = XCheck::new(5);
+        x.observe(7, 9);
+        let s = Status {
+            cross_hook: Some(status("begin_new_exec", &x.snapshot())),
+            ..Status::default()
+        };
+        let json = serde_json::to_string(&s).unwrap();
+        assert!(
+            json.contains(
+                r#""cross_hook":{"variant":"begin_new_exec","exec_ok":7,"exec_tp":9,"gap":-2,"window_min_gap":-2,"lost_execs":0}"#
+            ),
+            "{json}"
+        );
+        assert_eq!(serde_json::from_str::<Status>(&json).unwrap(), s);
+    }
 
     /// Feeds `gaps` as (`100 + gap`, 100) readings; the verdict of each.
     fn feed(x: &mut XCheck, gaps: &[i64]) -> Vec<Option<Tamper>> {
