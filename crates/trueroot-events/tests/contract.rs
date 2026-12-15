@@ -825,6 +825,24 @@ fn tamper_canary_missing_serialises() {
     assert_eq!(serde_json::from_str::<Tamper>(&json).unwrap(), t);
 }
 
+#[test]
+fn tamper_hook_starved_serialises() {
+    let t = Tamper::HookStarved;
+    assert_eq!(t.as_str(), "hook_starved");
+    let json = serde_json::to_string(&t).unwrap();
+    assert_eq!(json, "\"hook_starved\"");
+    assert_eq!(serde_json::from_str::<Tamper>(&json).unwrap(), t);
+}
+
+#[test]
+fn tamper_trampoline_starved_serialises() {
+    let t = Tamper::TrampolineStarved;
+    assert_eq!(t.as_str(), "trampoline_starved");
+    let json = serde_json::to_string(&t).unwrap();
+    assert_eq!(json, "\"trampoline_starved\"");
+    assert_eq!(serde_json::from_str::<Tamper>(&json).unwrap(), t);
+}
+
 /// `kernel_drops.seq_gap` is additive: omitted at 0 (so the golden, which
 /// predates it, is still written byte for byte), written and read back
 /// when set.
