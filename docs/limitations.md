@@ -590,6 +590,53 @@ lines (`lineage.burst`). It never denies.
 - **No hook is listed as failed on any leg at this build**
   (`docs/spikes/w1-hooks.md`): no leg-specific hook gaps to state.
 
+## Plan (replay)
+
+`trueroot plan` re-evaluates stored `policy_match` events against a
+candidate policy with the reference evaluator. It answers "what would this
+policy have denied of what was recorded", which is less than "what would it
+have denied".
+
+- **Only matches are recorded.** An open that no rule of the policy then in
+  force matched left no record. A class, a path, a tag or a hook that the
+  candidate adds has nothing to replay, and a rule that lists nothing may
+  simply never have been watched. `plan` prints, per class of the
+  candidate, in how many of the window's coverage reports a class of that
+  name was guarded by a rule, and exits 1 when that is not all of them.
+- **That check goes by class name.** There is no archive of past policy
+  texts, so a class that kept its name while its paths, its rules' tags or
+  their `except_openers` changed is not detected. The design's exact
+  "watched" test needs that archive and is not built.
+- **Records from before `lineage.opener` have no opener.** They are
+  evaluated as "not one of the rule's exceptions"; where an exception could
+  change the answer the row says so, shows what today's file at
+  `process.executable` would get, and the exit code is 1.
+- **A file below the top of a tree class is recorded by bare name**, as the
+  recording daemon knew no path for it. It is placed by its inode only; if
+  the candidate does not key that inode the record is listed as unresolved,
+  never as "no match".
+- **Inodes and paths are today's.** The candidate is compiled against the
+  filesystem as it is when `plan` runs. A file replaced since is found by
+  its recorded path; a file removed since, or an inode number reused by
+  another file, is not told apart from the original.
+- **One hook per record.** A write or exec open that was recorded as
+  `file_open` is replayed as a plain open, so a rule on a class that hooks
+  only `write` does not see it. The second name of a link or rename is not
+  in the record.
+- **File rules only.** Egress rules, the launch guard and the response
+  actions (kill, freeze, isolate) are not replayed.
+- **Promotion skips the host check.** Without `--policy`, deny rules are
+  promoted to enforce after the compile, so a rule that `policy check`
+  refuses in enforce mode on this host (an opener on btrfs) is still
+  replayed.
+- **Counted losses are lower bounds.** Dropped match records and refused
+  alerts are read from the counters in consecutive coverage reports; what
+  was lost before the first report of the window is not known, and the
+  daemon's alert counter also counts alerts the forward feed missed.
+- **Reading leaves SQLite's side files.** The store is opened read-only,
+  and SQLite still creates an empty `-wal` and a `-shm` file next to a day
+  file no other process has open, as `explain` and `coverage` do.
+
 ## Self-protection
 
 - **The twelve self-protection hooks report nothing below T2.** They are LSM
