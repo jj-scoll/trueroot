@@ -418,6 +418,7 @@ impl CoverageTracker {
                 fim: snapshot.fim,
                 network: snapshot.network,
                 response: snapshot.response,
+                integrity: None,
             },
         ))
     }
