@@ -399,6 +399,7 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
         &cfg,
         decision.tier,
         &pins,
+        &status.hooks_attached,
         pipeline.as_ref().map(Pipeline::event_sender),
         response_status.clone(),
     );
@@ -1247,6 +1248,7 @@ fn spawn_response(
     cfg: &Config,
     tier: Tier,
     pins: &PinLayout,
+    hooks_attached: &[String],
     events: Option<SyncSender<Event>>,
     status: Arc<Mutex<ResponseStatus>>,
 ) {
@@ -1289,19 +1291,13 @@ fn spawn_response(
             r.inspect_err(|e| log::warn!("response: kill_lineage cannot be enforced: {e}"))
                 .ok()
         });
+    let closure = exec::closure_of(hooks_attached);
     let spawned = thread::Builder::new()
         .name("response".into())
         .spawn(move || {
             let procs = Box::new(exec::HostProcs::new(task, boot_id.clone()));
-            let mut x = exec::Executor::new(
-                enabled,
-                boot_id,
-                trueroot_events::Closure::None,
-                events,
-                status,
-                enumerator,
-                procs,
-            );
+            let mut x =
+                exec::Executor::new(enabled, boot_id, closure, events, status, enumerator, procs);
             if let Some(k) = kill {
                 x = x.with_kill(k);
             }
