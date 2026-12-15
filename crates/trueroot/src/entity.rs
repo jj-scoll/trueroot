@@ -22,13 +22,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use trueroot_common::{
-    EventHeader, InodeKey, RawExec, RawExit, RawFork, RawLaunchGuard, RawPolicyMatch,
-    RawSelfProtection, SessionRef, guard_flag, hook_bit, match_kind, self_flag, self_hook,
-    self_proc, tags as tagbits,
+    EventHeader, InodeKey, RawAvHit, RawExec, RawExit, RawFork, RawLaunchGuard, RawPolicyMatch,
+    RawSelfProtection, SessionRef, av_hit_kind, guard_flag, hook_bit, match_kind, self_flag,
+    self_hook, self_proc, tags as tagbits,
 };
 use trueroot_events::{
-    ArgvSource, Effective, EntityId, Event, EventId, File, GuardInfo, Lineage, MatchKind, Mode,
-    Parent, Process, Rule, SelfProtInfo, Tag, TagOrigin, User,
+    ArgvSource, AvAction, Effective, EntityId, Event, EventId, File, GuardInfo, Lineage, MatchKind,
+    Mode, Parent, Process, Rule, Scan, SelfProtInfo, Tag, TagOrigin, User,
 };
 use trueroot_policy::{SELF_CLASS, SELF_RULE};
 // W4 (network).
@@ -565,6 +565,7 @@ impl EntityCache {
             RawEvent::LaunchGuard(g) => self.launch_guard(&g, clock),
             RawEvent::SelfProtection(s) => self.self_protection(&s, clock),
             RawEvent::NetConn(n) => self.net_conn(&n, clock),
+            RawEvent::AvHit(a) => return self.av_hit(&a, clock),
             RawEvent::FileChange(_) => return None,
         })
     }
@@ -1182,6 +1183,55 @@ impl EntityCache {
             lineage,
             fixed_rule(GUARD_RULE),
         )
+    }
+
+    /// An access to a file in the antivirus deny table (W2). `None` for a
+    /// write open (a scan trigger, not an alert) and for a kind this build
+    /// does not know. `lineage.reason` is the hit kind. The record's path
+    /// is the event's only when the kernel sent an absolute one; a name
+    /// alone is not a path, and the file is then named by inode and device.
+    fn av_hit(&mut self, a: &RawAvHit, clock: &dyn Clock) -> Option<Event> {
+        let kind = av_hit_kind::name(a.kind).filter(|_| a.kind != av_hit_kind::WRITE_OPEN)?;
+        let h = &a.hdr;
+        let (process, chain, origins) = self.existing(h);
+        let mut lineage = self.lineage(h, chain, origins, false);
+        // 3 is a network value: the `av` programs write 0, 1 or 2.
+        let effective = u8::try_from(a.effective)
+            .ok()
+            .filter(|e| *e <= 2)
+            .and_then(Effective::from_raw);
+        lineage.reason = Some(match effective {
+            Some(_) => kind.to_owned(),
+            None => format!(
+                "{kind}; decode problem: unknown effective value {}",
+                a.effective
+            ),
+        });
+        lineage.scan = Some(Scan {
+            trigger: Some("hit".into()),
+            ..Scan::default()
+        });
+        let ts = self.stamp(clock, h.ts_boot_ns);
+        Some(Event::av(
+            ts,
+            EventId::new_at(ts),
+            AvAction::Hit,
+            Some(process),
+            Some(Self::user(h)),
+            File {
+                path: if a.path_full == 1 {
+                    cstr(&a.path)
+                } else {
+                    String::new()
+                },
+                inode: Some(a.object.ino.to_string()),
+                device: Some(a.object.dev.to_string()),
+                ..File::default()
+            },
+            None,
+            effective.unwrap_or(Effective::Audit),
+            lineage,
+        ))
     }
 
     fn self_protection(&mut self, s: &RawSelfProtection, clock: &dyn Clock) -> Event {

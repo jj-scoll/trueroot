@@ -2672,3 +2672,80 @@ fn pkg_exit_is_forwarded_only_for_pkg_tagged() {
         .collect();
     assert_eq!(actions, ["exec", "exit", "exit"]);
 }
+
+fn raw_av_hit(kind: u32, effective: u32) -> trueroot_common::RawAvHit {
+    let mut r: trueroot_common::RawAvHit = zeroed();
+    r.hdr =
+        header::<trueroot_common::RawAvHit>(trueroot_common::KIND_AV_HIT, 10, 1, 100, tags::AGENT);
+    r.kind = kind;
+    r.effective = effective;
+    r.object = InodeKey {
+        dev: 259,
+        ino: 131_077,
+    };
+    r.rule_ref = 7;
+    put(&mut r.path, "libexample.so");
+    r
+}
+
+/// W2 Task 17: a kernel hit is an `av_hit` whose `lineage.reason` is the
+/// hit kind. The kernel sent the file's name only (`path_full` 0), which
+/// is not a path: the event names the file by inode and device.
+#[test]
+fn av_hit_event_carries_kind_in_reason_and_no_basename_path() {
+    use trueroot_common::av_hit_kind;
+    let clock = FakeClock::at("2026-11-24T12:00:00Z");
+    let mut c = cache();
+    let r = raw_av_hit(av_hit_kind::KNOWN_BAD_MMAP, 1);
+    assert!(matches!(decode(&bytes_of(&r)), Ok(RawEvent::AvHit(d)) if d == r));
+    let ev = c.observe(RawEvent::AvHit(r), &*clock).expect("an event");
+    assert_eq!(ev.event.action, "av_hit");
+    assert_eq!(ev.event.kind, "alert");
+    assert_eq!(ev.event.category, vec!["malware"]);
+    assert_eq!(ev.event.outcome.as_deref(), Some("failure"));
+    assert_eq!(ev.process.as_ref().map(|p| p.pid), Some(10));
+    assert_eq!(ev.user.as_ref().map(|u| u.id.as_str()), Some("1000"));
+    assert!(ev.rule.is_none());
+    let f = ev.file.unwrap();
+    assert_eq!(f.path, "");
+    assert_eq!(
+        (f.inode.as_deref(), f.device.as_deref()),
+        (Some("131077"), Some("259"))
+    );
+    let l = ev.lineage.unwrap();
+    assert_eq!(l.effective, Some(Effective::Denied));
+    assert_eq!(l.reason.as_deref(), Some("known_bad_mmap"));
+    assert_eq!(l.tags, Some(vec![Tag::Agent]));
+    assert_eq!(l.scan.unwrap().trigger.as_deref(), Some("hit"));
+
+    // An absolute path from the kernel is the event's path; audit is not
+    // a failure.
+    let mut full = raw_av_hit(av_hit_kind::KNOWN_BAD_MMAP, 0);
+    full.path_full = 1;
+    full.path = zeroed();
+    put(&mut full.path, "/opt/app/libexample.so");
+    let ev = c.observe(RawEvent::AvHit(full), &*clock).unwrap();
+    assert_eq!(ev.file.unwrap().path, "/opt/app/libexample.so");
+    assert_eq!(ev.event.outcome.as_deref(), Some("success"));
+    assert_eq!(ev.lineage.unwrap().effective, Some(Effective::Audit));
+}
+
+/// A write open is a scan trigger and an unknown kind is nothing this
+/// build knows: neither is an event.
+#[test]
+fn write_open_builds_no_event() {
+    use trueroot_common::av_hit_kind;
+    let clock = FakeClock::at("2026-11-24T12:00:00Z");
+    let mut c = cache();
+    for kind in [av_hit_kind::WRITE_OPEN, 0, 99] {
+        let r = raw_av_hit(kind, 0);
+        assert!(c.observe(RawEvent::AvHit(r), &*clock).is_none(), "{kind}");
+    }
+    // An effective value this build does not know is still reported.
+    let r = raw_av_hit(av_hit_kind::KNOWN_BAD_MMAP, 9);
+    let l = c.observe(RawEvent::AvHit(r), &*clock).unwrap().lineage;
+    assert_eq!(
+        l.unwrap().reason.as_deref(),
+        Some("known_bad_mmap; decode problem: unknown effective value 9")
+    );
+}
