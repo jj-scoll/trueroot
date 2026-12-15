@@ -100,6 +100,15 @@ pub enum Tamper {
     /// when the exec program is detached or replaced, or every tracepoint
     /// program is suppressed.
     CanaryMissing,
+    /// Execs succeeded that the `sched_process_exec` program never ran for
+    /// (item 8 C): the count taken on a BPF trampoline ran ahead of the
+    /// tracepoint program's own. Something keeps tracepoint programs from
+    /// running, for some processes at least.
+    HookStarved,
+    /// The reverse (item 8 C): the tracepoint program's count ran ahead of
+    /// the trampoline's, so something keeps trampoline programs from
+    /// running.
+    TrampolineStarved,
 }
 
 impl Tamper {
@@ -110,6 +119,8 @@ impl Tamper {
             Self::ObjectInTwoClasses => "object_in_two_classes",
             Self::RingGap => "ring_gap",
             Self::CanaryMissing => "canary_missing",
+            Self::HookStarved => "hook_starved",
+            Self::TrampolineStarved => "trampoline_starved",
         }
     }
 }
