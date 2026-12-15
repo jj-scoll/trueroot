@@ -187,9 +187,10 @@ Enforcement uses a **small typed policy** (object class × lineage tag × action
 
 ```
  kernel (BPF-LSM + cgroup + tracepoints, CO-RE, links pinned in bpffs)
-   bprm_check_security ── lineage tagging, launch guard ([launch_guard] policy table), AV verdict lookup
+   bprm_check_security ── lineage tagging, launch guard ([launch_guard] policy table) (AV verdict lookup: planned, not built)
    sched_process_fork ─── inherit lineage (task storage; tgid map below T2)
-   file_open ─ credential firewall, AV verdict/strict mode (mmap_file: planned, not built)
+   file_open ─ credential firewall (AV verdict/strict mode: planned, not built)
+   mmap_file ─ AV deny table on executable file mappings (strict mode: planned, not built)
    inode_* / file_release ─ persistence firewall + FIM change events (W1: inode_* only, no path_*)
    cgroup connect/sendmsg/skb ─ net telemetry, DNS learn, egress, isolation lease
    iterator ─ kill-lineage (task_alloc deny: planned, not built)

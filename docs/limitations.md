@@ -1102,6 +1102,60 @@ A Wazuh agent can ship the forward feed with this `ossec.conf` block
 - **`forward_dir` must not be `ecs_dir`.** The daemon refuses to start
   when they name the same directory, by path or through a symlink.
 
+## Antivirus
+
+The scanner runs in the daemon (`av_enabled`, off by default; `av_mode`
+is `audit` by default). One kernel hook reads its verdicts: `mmap_file`,
+on executable mappings of a file.
+
+- **The default refuses nothing.** In audit mode a match is an alert and
+  no deny entry is written, so the hook finds nothing and reports nothing.
+  A mapping is refused only with `av_mode = "enforce"`, `enforce_enabled`
+  and a fresh daemon heartbeat; with a stale heartbeat the hit is reported
+  (`audit_stale_heartbeat`) and the mapping proceeds.
+- **Only executable file mappings are checked.** `mmap` with `PROT_EXEC`
+  of a file in the deny table is refused, which covers a shared object
+  loaded by the dynamic linker or `dlopen`. Not covered: a file mapped
+  without `PROT_EXEC` and made executable later (`mprotect`), a file read
+  into anonymous executable memory, and a script given to an interpreter.
+- **`execve` and `open` of a denied file are not refused.** The `av`
+  hooks on `bprm_check_security` and `file_open` are not built. An exec of
+  a denied file is expected to fail when the kernel maps its text, after
+  the point where `execve` can return an error, so the process dies
+  instead of seeing `EACCES` (**not measured**; no VM scenario runs it).
+- **A deny entry rarely outlives the response.** In enforce mode the
+  entry is written first, then the holders are killed and the file is
+  quarantined, and the entry is removed with the file's last name. It
+  remains only while the file does: holders that would not die, a failed
+  quarantine, or other hard links. For a hard link the entry stops
+  matching anyway, because removing the quarantined name changes the
+  inode's change time and the entry holds the change time the scan saw
+  (**not measured**; from the kernel's unlink path).
+  The other name is reported the next time the scanner sees it.
+- **A changed file is a different file.** The entry matches on the
+  change time and size the scan saw. A file changed after its scan passes
+  the hook until it is scanned again.
+- **Strict mode is not built.** `av_strict` is parsed and has no kernel
+  effect: nothing unscanned is refused or reported by the hook.
+- **The kernel hit names the file by inode and device.** `av_hit` carries
+  `file.inode` and `file.device` and an empty `file.path`; the scanner's
+  `av_match` for the same file carries the path. `rule` is absent, and
+  the per-entry hit count is kept in the kernel but shown nowhere.
+- **At most one `av_hit` per file per second**, however many mappings are
+  refused; the rest are counted on the entry only. A hit the ring buffer
+  had no room for is counted in `scanner.unscanned.kernel_record_drops`.
+- **The hook runs with the antivirus off.** At T2 it is attached whenever
+  the daemon runs. Each executable file mapping then costs the inode-key
+  reads and one failed map lookup; other mappings return after two
+  argument reads. **Not measured.** Entries a previous run left in the
+  pinned table are reported in audit mode and never refused.
+- **Where the hook is not attached** (below T2, a kernel without the
+  offsets or the `mmap_file` prototype it reads, a verifier rejection),
+  the scanner still alerts and quarantines; nothing is refused at map
+  time, and the hook is listed in `hooks_failed`.
+- **`trueroot quarantine add` writes no deny entry.** The CLI does not
+  open the kernel table.
+
 ## File integrity
 
 File integrity (W3) is off unless `fim_enabled = true`.
