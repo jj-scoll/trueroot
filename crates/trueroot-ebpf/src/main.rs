@@ -51,7 +51,7 @@ mod selfprot;
 use aya_ebpf as _;
 
 // Compile-time proof the kernel side links the shared contract.
-const _: () = assert!(trueroot_common::tags::ALL == 127);
+const _: () = assert!(trueroot_common::tags::ALL == 255);
 // The kernel side of the record boundary (`trueroot-common/tests/layout.rs`
 // pins the same on the user side): web-runtime slice 4's `web_session` is
 // the lineage's last 16 bytes, and every header grows by them.
