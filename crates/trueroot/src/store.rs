@@ -433,6 +433,23 @@ pub enum ReadError {
     Other(String),
 }
 
+/// What one [`StoreReader::scan`] read.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ScanStats {
+    /// Every day file, oldest first.
+    pub days: Vec<DayScan>,
+}
+
+/// One day file of a [`StoreReader::scan`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DayScan {
+    pub day: Date,
+    /// Rows handed to the callback.
+    pub rows: u64,
+    /// Why the file could not be read (in full).
+    pub error: Option<String>,
+}
+
 /// Read-only access to a store directory: opens nothing for writing and
 /// creates nothing, so an unprivileged CLI can use it. Reads the day files
 /// the writer produced.
@@ -574,6 +591,58 @@ impl StoreReader {
             }
         }
         first_err.map_or(Ok(None), Err)
+    }
+
+    /// Hands `f` the JSON of every event whose kind (`event.action`) is one
+    /// of `kinds` and whose time is in `since..=until`: every day file,
+    /// oldest first, in time order within a file. Every day file is read
+    /// because a clamped event sits in a file its own time does not name.
+    ///
+    /// A day file that cannot be read (corrupt, or removed by the retention
+    /// sweep mid-scan) is named in the result and the scan goes on; a file
+    /// this user may not read is an `Err`.
+    pub fn scan(
+        &self,
+        since: Timestamp,
+        until: Timestamp,
+        kinds: &[&str],
+        f: &mut dyn FnMut(&str),
+    ) -> Result<ScanStats, ReadError> {
+        let mut days: Vec<Date> = list_days(&self.dir).into_iter().map(|(d, _)| d).collect();
+        days.sort_unstable();
+        let sql = format!(
+            "SELECT json FROM events WHERE ts >= ?1 AND ts <= ?2 AND kind IN ({}) ORDER BY ts",
+            vec!["?"; kinds.len()].join(", ")
+        );
+        let mut stats = ScanStats::default();
+        for day in days {
+            let mut rows = 0;
+            let read = self.reader(day).and_then(|conn| {
+                let Some(conn) = conn else { return Ok(()) };
+                use rusqlite::types::Value;
+                let params = [since, until]
+                    .into_iter()
+                    .map(|t| Value::Integer(ts_ns(t)))
+                    .chain(kinds.iter().map(|k| Value::Text((*k).to_owned())));
+                let run = || -> rusqlite::Result<()> {
+                    let mut stmt = conn.prepare(&sql)?;
+                    let mut found = stmt.query(rusqlite::params_from_iter(params))?;
+                    while let Some(row) = found.next()? {
+                        f(row.get_ref(0)?.as_str()?);
+                        rows += 1;
+                    }
+                    Ok(())
+                };
+                run().map_err(|e| ReadError::Other(format!("reading {day}: {e}")))
+            });
+            let error = match read {
+                Ok(()) => None,
+                Err(e @ ReadError::PermissionDenied(_)) => return Err(e),
+                Err(e) => Some(e.to_string()),
+            };
+            stats.days.push(DayScan { day, rows, error });
+        }
+        Ok(stats)
     }
 
     /// Today first, then newest to oldest.
