@@ -32,7 +32,7 @@ use std::path::{Path, PathBuf};
 use aya::maps::{Array, MapData, MapError};
 use aya::programs::links::FdLink;
 use aya::programs::{
-    BtfTracePoint, CgroupAttachMode, CgroupSkb, CgroupSkbAttachType, CgroupSockAddr, FEntry, Lsm,
+    BtfTracePoint, CgroupAttachMode, CgroupSkb, CgroupSkbAttachType, CgroupSockAddr, FEntry, FExit, Lsm,
     ProgramError,
 };
 use aya::{Btf, BtfError, Ebpf, EbpfError, EbpfLoader};
@@ -123,6 +123,8 @@ impl PinLayout {
 enum Attach {
     BtfTracePoint(&'static str),
     FEntry(&'static str),
+    /// Like `FEntry`, run when the function returns.
+    FExit(&'static str),
     Lsm(&'static str),
     /// A cgroup sock_addr program on [`NET_CGROUP`]; its ELF section names
     /// the hook (`cgroup/connect4`, ...).
@@ -643,7 +645,9 @@ fn log_prototypes(btf: &btf::RawBtf) {
         for hook in group.hooks.iter().chain(group.twins) {
             let func = match hook.attach {
                 Attach::Lsm(name) => format!("bpf_lsm_{name}"),
-                Attach::FEntry(name) | Attach::BtfTracePoint(name) => name.to_string(),
+                Attach::FEntry(name) | Attach::FExit(name) | Attach::BtfTracePoint(name) => {
+                    name.to_string()
+                }
                 // A cgroup program has no kernel function; none is optional.
                 Attach::CgroupSockAddr | Attach::CgroupSkb => continue,
             };
@@ -983,6 +987,104 @@ fn attach_fim<L>(
     out
 }
 
+/// The trampoline side of the cross-hook exec count (item 8 C,
+/// [`crate::xcheck`]): an fexit program that counts each exec that
+/// succeeded, on the first of these functions it can attach to. Each
+/// program reads the function's return value at a fixed context slot
+/// (`bpf_get_func_ret` needs 5.17), so it fits only a prototype with that
+/// many parameters: `bprm_execve` had four until the 6.8 cycle and has one
+/// since. `begin_new_exec` is the fallback; it also counts the rare exec
+/// whose binary loader fails after it.
+const XOK: &[(Hook, usize)] = &[
+    (
+        Hook {
+            name: "bprm_execve",
+            program: "trueroot_xok",
+            attach: Attach::FExit("bprm_execve"),
+            test_reject: None,
+        },
+        1,
+    ),
+    (
+        Hook {
+            name: "bprm_execve",
+            program: "trueroot_xok4",
+            attach: Attach::FExit("bprm_execve"),
+            test_reject: None,
+        },
+        4,
+    ),
+    (
+        Hook {
+            name: "begin_new_exec",
+            program: "trueroot_xbne",
+            attach: Attach::FExit("begin_new_exec"),
+            test_reject: None,
+        },
+        1,
+    ),
+];
+
+/// The functions of [`XOK`], in the order they are tried.
+const XOK_FUNCS: [&str; 2] = ["bprm_execve", "begin_new_exec"];
+
+/// What came of [`XOK`]. `L` is the link type (a unit in tests).
+#[derive(Debug)]
+struct XokOutcome<L> {
+    /// The function the count is attached to, and its link.
+    attached: Option<(&'static str, L)>,
+    /// `(function, reason)` for every candidate, when none attached.
+    failed: Vec<(String, String)>,
+}
+
+/// Attaches the first [`XOK`] candidate that fits, through
+/// `attach(hook, program)`. `params(function)` is how many parameters the
+/// kernel's BTF gives the function. A function that is passed over before
+/// one attaches is only logged; when none attaches, each is listed with
+/// its reason and the cross-hook check is off (the tier is unchanged).
+fn attach_xok<L>(
+    params: impl Fn(&str) -> Result<usize, String>,
+    mut attach: impl FnMut(&Hook, &'static str) -> Result<L, LoadError>,
+) -> XokOutcome<L> {
+    let mut misses = Vec::new();
+    for func in XOK_FUNCS {
+        let fits = params(func).and_then(|n| {
+            XOK.iter()
+                .find(|(h, want)| h.name == func && *want == n)
+                .map(|(h, _)| h)
+                .ok_or_else(|| {
+                    format!("has {n} parameters: no program reads its return value there")
+                })
+        });
+        let reason = match fits {
+            Ok(hook) => match attach(hook, hook.program) {
+                Ok(link) => {
+                    return XokOutcome {
+                        attached: Some((hook.name, link)),
+                        failed: Vec::new(),
+                    };
+                }
+                Err(e) => e.to_string(),
+            },
+            Err(why) => format!("{func} {why}"),
+        };
+        log::info!("exec count candidate {func} not attached: {reason}");
+        misses.push((func, reason));
+    }
+    XokOutcome {
+        attached: None,
+        failed: misses
+            .into_iter()
+            .map(|(func, reason)| {
+                let reason = format!(
+                    "{reason}; no trampoline exec count: the cross-hook check is off (tier unchanged)"
+                );
+                (func.to_string(), reason)
+            })
+            .collect(),
+    }
+}
+
 /// Names of the `core` group's hooks.
 pub fn core_hooks() -> Vec<String> {
     CORE.iter().map(|h| h.name.to_string()).collect()
@@ -1054,6 +1156,9 @@ pub struct Loaded {
     /// The function the `fim` group's close observer is attached to; `None`
     /// when none of [`CLOSE_OBSERVERS`] attached or FIM is off.
     pub close_observer: Option<&'static str>,
+    /// The function the cross-hook exec count (item 8 C) is attached to;
+    /// `None` when none of its candidates attached, and the check is off.
+    pub cross_hook: Option<&'static str>,
     /// Maps whose incompatible pin was replaced by a fresh map.
     pub state_resets: Vec<String>,
     pub heartbeat: Heartbeat,
@@ -1313,6 +1418,12 @@ pub fn load_and_attach_with(
     let mut offsets = btf::resolve_offsets(&raw_btf)?;
     let mut args = btf::resolve_lsm_args(&raw_btf);
     log_prototypes(&raw_btf);
+    let xok_params = XOK_FUNCS.map(|func| {
+        raw_btf
+            .func_proto(func)
+            .map(|proto| proto.params.len())
+            .map_err(|e| e.to_string())
+    });
     drop(raw_btf);
     if let Some(global) = &t.unresolve_offset {
         unresolve(global, &mut offsets, &mut args)?;
@@ -1383,6 +1494,7 @@ pub fn load_and_attach_with(
         hooks_failed: Vec::new(),
         hook_reasons: Vec::new(),
         close_observer: None,
+        cross_hook: None,
         state_resets,
         heartbeat,
         guard_readiness,
@@ -1514,6 +1626,23 @@ pub fn load_and_attach_with(
                 "no cgroup2 hierarchy at {NET_CGROUP}: net programs not attempted"
             ));
         }
+    }
+    let xok = attach_xok(
+        |func| {
+            let i = XOK_FUNCS.iter().position(|f| *f == func);
+            i.map_or_else(|| Err("not a candidate".to_string()), |i| xok_params[i].clone())
+        },
+        |hook, program| attach(&mut loaded.ebpf, &btf, hook, program),
+    );
+    if let Some((name, link)) = xok.attached {
+        loaded.unpinned.push((name, link));
+        loaded.hooks_attached.push(name.to_string());
+        loaded.cross_hook = Some(name);
+    }
+    for (name, reason) in xok.failed {
+        loaded.reasons.push(reason.clone());
+        loaded.hooks_failed.push(name.clone());
+        loaded.hook_reasons.push((name, reason));
     }
     Ok(loaded)
 }
@@ -1758,6 +1887,12 @@ fn attach(
         }
         Attach::FEntry(f) => {
             let p: &mut FEntry = prog.try_into().map_err(prog_err)?;
+            p.load(f, btf).map_err(prog_err)?;
+            let id = p.attach().map_err(prog_err)?;
+            p.take_link(id).map_err(prog_err)?.into()
+        }
+        Attach::FExit(f) => {
+            let p: &mut FExit = prog.try_into().map_err(prog_err)?;
             p.load(f, btf).map_err(prog_err)?;
             let id = p.attach().map_err(prog_err)?;
             p.take_link(id).map_err(prog_err)?.into()
@@ -3842,5 +3977,118 @@ mod tests {
                 ..g
             })
         );
+    }
+
+    fn xok_tried(
+        params: impl Fn(&str) -> Result<usize, String>,
+        fails: &[&str],
+    ) -> (XokOutcome<()>, Vec<&'static str>) {
+        let mut tried = Vec::new();
+        let out = attach_xok(params, |hook, program| {
+            tried.push(program);
+            if fails.contains(&program) {
+                Err(rejected(hook))
+            } else {
+                Ok(())
+            }
+        });
+        (out, tried)
+    }
+
+    #[test]
+    fn xok_candidates_are_fexit_programs_on_their_own_names() {
+        let funcs: Vec<&str> = XOK.iter().map(|(h, _)| h.name).collect();
+        assert_eq!(funcs, ["bprm_execve", "bprm_execve", "begin_new_exec"]);
+        for (h, _) in XOK {
+            assert!(XOK_FUNCS.contains(&h.name), "{}", h.name);
+            assert!(
+                matches!(h.attach, Attach::FExit(f) if f == h.name),
+                "{}",
+                h.name
+            );
+            assert!(
+                h.program.starts_with("trueroot_") && h.program.len() <= 15,
+                "{}",
+                h.program
+            );
+            assert_eq!(h.test_reject, None);
+        }
+        // A link is pinned under its hook's name: none may be taken.
+        let taken = CORE
+            .iter()
+            .chain(LSM)
+            .chain(AUDIT)
+            .chain(NET)
+            .chain(FIM)
+            .chain(CLOSE_OBSERVERS)
+            .chain(OPTIONAL_LSM.iter().flat_map(|g| g.hooks.iter().chain(g.twins)));
+        for h in taken {
+            assert!(!XOK_FUNCS.contains(&h.name), "{}", h.name);
+        }
+    }
+
+    /// The program is picked by how many parameters `bprm_execve` has:
+    /// the return value sits in the context slot after them.
+    #[test]
+    fn xok_program_follows_the_prototype() {
+        let (out, tried) = xok_tried(|_| Ok(1), &[]);
+        assert_eq!(out.attached, Some(("bprm_execve", ())));
+        assert_eq!(tried, ["trueroot_xok"]);
+        assert!(out.failed.is_empty());
+
+        let (out, tried) = xok_tried(|f| Ok(if f == "bprm_execve" { 4 } else { 1 }), &[]);
+        assert_eq!(out.attached, Some(("bprm_execve", ())));
+        assert_eq!(tried, ["trueroot_xok4"]);
+        assert!(out.failed.is_empty());
+    }
+
+    #[test]
+    fn xok_falls_back_to_begin_new_exec() {
+        // A prototype no program fits: nothing is loaded against it.
+        let (out, tried) = xok_tried(|f| Ok(if f == "bprm_execve" { 2 } else { 1 }), &[]);
+        assert_eq!(out.attached, Some(("begin_new_exec", ())));
+        assert_eq!(tried, ["trueroot_xbne"]);
+        assert!(out.failed.is_empty());
+
+        // Not in BTF (inlined, or renamed).
+        let (out, tried) = xok_tried(
+            |f| match f {
+                "bprm_execve" => Err("no such function".to_string()),
+                _ => Ok(1),
+            },
+            &[],
+        );
+        assert_eq!(out.attached, Some(("begin_new_exec", ())));
+        assert_eq!(tried, ["trueroot_xbne"]);
+
+        // In BTF, and the kernel refuses the attach.
+        let (out, tried) = xok_tried(|_| Ok(1), &["trueroot_xok"]);
+        assert_eq!(out.attached, Some(("begin_new_exec", ())));
+        assert_eq!(tried, ["trueroot_xok", "trueroot_xbne"]);
+        assert!(out.failed.is_empty());
+    }
+
+    #[test]
+    fn xok_none_lists_each_function_with_its_reason() {
+        let (out, tried) = xok_tried(
+            |f| match f {
+                "bprm_execve" => Ok(3),
+                _ => Ok(1),
+            },
+            &["trueroot_xbne"],
+        );
+        assert_eq!(out.attached, None);
+        assert_eq!(tried, ["trueroot_xbne"]);
+        let funcs: Vec<&str> = out.failed.iter().map(|(f, _)| f.as_str()).collect();
+        assert_eq!(funcs, XOK_FUNCS);
+        assert!(out.failed[0].1.contains("3 parameters"), "{:?}", out.failed);
+        assert!(
+            out.failed[1].1.contains("verifier rejected begin_new_exec"),
+            "{:?}",
+            out.failed
+        );
+        for (_, r) in &out.failed {
+            assert!(r.contains("the cross-hook check is off"), "{r}");
+        }
     }
 }
