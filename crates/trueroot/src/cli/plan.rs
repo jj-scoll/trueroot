@@ -1,0 +1,567 @@
+//! `trueroot plan [--since 7d] [--policy FILE] [--json]`: what a policy
+//! would have denied, replayed from the stored `policy_match` events with
+//! the reference evaluator ([`crate::replay`]).
+//!
+//! Read-only: it opens the store read-only, reads the candidate, the policy
+//! in force and `status.json`, and writes nothing. It never hands a policy
+//! to the daemon.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::fs;
+use std::io::ErrorKind;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use jiff::Timestamp;
+use serde::Serialize;
+use trueroot_common::{InodeKey, fsid::Mounts};
+use trueroot_events::{Event, Mode};
+use trueroot_policy::{ACTION_DENY, CompiledPolicy, MODE_ENFORCE, PolicyError, SelfPaths};
+
+use super::{EXIT_ERROR, EXIT_PERMISSION, label, report_read_error, sanitize};
+use crate::config::Config;
+use crate::policy_maps::{self, ACTIVE, SHIPPED, SourceError};
+use crate::replay::{
+    CoveragePoint, Evidence, Replay, Replayed, Tally, Unresolved, deny_classes, evidence,
+};
+use crate::status;
+use crate::store::{DayScan, StoreReader};
+
+/// The replay ran, and the record does not cover all of it.
+pub const EXIT_INCOMPLETE: u8 = 1;
+/// The candidate does not parse, check or compile, or `--since` is no
+/// duration.
+pub const EXIT_INVALID: u8 = 2;
+
+/// What a replay cannot reproduce, printed with every report.
+const LIMITS: [&str; 6] = [
+    "Only matches are recorded: an open that no rule of the policy then in force matched \
+     left no record, so a class, path or tag the candidate adds has nothing to replay.",
+    "\"Guarded\" compares class names with the stored coverage reports; a class that kept \
+     its name while its paths, tags or exceptions changed is not detected.",
+    "A record names one hook: a write or exec open recorded as file_open, and the second \
+     name of a link or rename, are not replayed.",
+    "A record with a bare file name (a file below a tree class's top directory) is placed \
+     only by its inode; inodes and paths are looked up in today's filesystem.",
+    "File rules only: egress, the launch guard and response actions (kill, isolate) are \
+     not replayed.",
+    "Nothing is denied below tier T2 or with enforce_enabled = false, whatever a rule's \
+     mode.",
+];
+
+#[derive(Serialize)]
+struct Candidate {
+    /// The file, or `shipped policy`.
+    source: String,
+    /// Every deny rule was promoted to enforce (no `--policy`).
+    promoted: bool,
+}
+
+#[derive(Serialize)]
+struct Window {
+    since: Timestamp,
+    until: Timestamp,
+    /// `--since` reached past `retention_days` and was shortened.
+    clamped: bool,
+}
+
+/// The host as it is now, from the config and `status.json`.
+#[derive(Serialize)]
+struct Host {
+    /// `None`: no daemon is running.
+    tier: Option<String>,
+    enforce_enabled: bool,
+}
+
+#[derive(Serialize)]
+struct Day {
+    day: String,
+    bytes: u64,
+    rows: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+#[derive(Serialize)]
+struct Scan {
+    days: Vec<Day>,
+    /// Stored rows that are not an event this build can read.
+    unparsed: u64,
+    elapsed_ms: u64,
+}
+
+#[derive(Serialize)]
+struct Report {
+    candidate: Candidate,
+    window: Window,
+    host: Host,
+    #[serde(flatten)]
+    replay: Replayed,
+    evidence: Evidence,
+    scan: Scan,
+    /// Nothing below says a record is missing or an answer assumed.
+    complete: bool,
+    incomplete: Vec<String>,
+    limits: [&'static str; 6],
+}
+
+/// `90`, `90s`, `15m`, `4h` or `7d`, in seconds.
+fn parse_since(s: &str) -> Result<u64, String> {
+    let bad = || format!("{s:?} is not a duration (90s, 15m, 4h, 7d)");
+    match s.strip_suffix('d') {
+        Some(days) if !days.is_empty() && days.bytes().all(|b| b.is_ascii_digit()) => days
+            .parse::<u64>()
+            .ok()
+            .and_then(|n| n.checked_mul(86_400))
+            .ok_or_else(bad),
+        Some(_) => Err(bad()),
+        None => super::response::parse_duration(s).map_err(|_| bad()),
+    }
+}
+
+/// Reads `path`; on failure prints why and returns the exit code.
+fn read(path: &Path) -> Result<String, u8> {
+    fs::read_to_string(path).map_err(|e| {
+        eprintln!("trueroot: reading {}: {e}", path.display());
+        if e.kind() == ErrorKind::PermissionDenied {
+            EXIT_PERMISSION
+        } else {
+            EXIT_ERROR
+        }
+    })
+}
+
+/// Compiles the candidate against this host, as `policy check` does and
+/// with its messages.
+fn compile(shown: &str, src: &str) -> Result<CompiledPolicy, u8> {
+    match policy_maps::compile_source(src, &SelfPaths::default()) {
+        Ok((_, c)) => {
+            for w in &c.warnings {
+                eprintln!("{shown}: warning: {}", sanitize(&w.to_string()));
+            }
+            Ok(c)
+        }
+        Err(SourceError::Policy(PolicyError::Parse { line, col, message })) => {
+            eprintln!("{shown}:{line}:{col}: {}", sanitize(message.trim_end()));
+            Err(EXIT_INVALID)
+        }
+        Err(SourceError::Policy(PolicyError::Check(errs))) => {
+            for e in errs {
+                eprintln!("{shown}: {}", sanitize(&e.to_string()));
+            }
+            Err(EXIT_INVALID)
+        }
+        Err(SourceError::Policy(e)) => {
+            eprintln!("{shown}: {}", sanitize(&e.to_string()));
+            Err(EXIT_INVALID)
+        }
+        Err(e @ SourceError::Host(_)) => {
+            eprintln!("trueroot: {e}");
+            Err(EXIT_ERROR)
+        }
+    }
+}
+
+/// The candidate: `--policy` as written, else the policy in force (the
+/// shipped one when none was ever applied) with every deny rule promoted to
+/// enforce.
+fn candidate(cfg: &Config, file: Option<&Path>) -> Result<(Candidate, CompiledPolicy), u8> {
+    if let Some(file) = file {
+        let shown = file.display().to_string();
+        let c = compile(&shown, &read(file)?)?;
+        return Ok((
+            Candidate {
+                source: shown,
+                promoted: false,
+            },
+            c,
+        ));
+    }
+    let active = policy_maps::policy_dir(&cfg.state_dir).join(ACTIVE);
+    let (shown, src) = if active.exists() {
+        (active.display().to_string(), read(&active)?)
+    } else {
+        ("shipped policy".to_owned(), SHIPPED.to_owned())
+    };
+    let mut c = compile(&shown, &src)?;
+    // Promoted after the compile: the question is what these rules would
+    // deny, and `policy check` on the edited file is where a rule that
+    // cannot be enforced on this host is refused.
+    for (_, set) in &mut c.rules {
+        for e in set.rules.iter_mut().filter(|e| e.action == ACTION_DENY) {
+            e.mode = MODE_ENFORCE;
+        }
+    }
+    Ok((
+        Candidate {
+            source: shown,
+            promoted: true,
+        },
+        c,
+    ))
+}
+
+/// The running daemon's tier, from `status.json`.
+fn tier(cfg: &Config) -> Option<String> {
+    let raw = fs::read(cfg.run_dir.join(status::FILE_NAME)).ok()?;
+    let v: serde_json::Value = serde_json::from_slice(&raw).ok()?;
+    v.get("tier")?.as_str().map(str::to_owned)
+}
+
+/// Everything that makes the answer less than the whole truth of the window.
+fn incomplete(r: &Replayed, e: &Evidence, days: &[DayScan], unparsed: u64) -> Vec<String> {
+    let mut why = Vec::new();
+    let mut add = |n: u64, what: &str| {
+        if n > 0 {
+            why.push(format!("{n} {what}"));
+        }
+    };
+    add(
+        r.unresolved.iter().map(|u| u.count).sum(),
+        "record(s) could not be placed in the candidate (unresolved)",
+    );
+    add(
+        r.opener_assumed,
+        "record(s) decided without the opener, which was not recorded and matters",
+    );
+    add(
+        r.skipped.decode_problem + r.skipped.unreadable + unparsed,
+        "stored record(s) could not be read",
+    );
+    add(
+        u64::from(e.reports == 0),
+        "window without a single coverage report (no coverage report at all)",
+    );
+    add(
+        e.gaps.len() as u64,
+        "stretch(es) with no coverage report: the daemon was not running, or the store \
+         does not reach back that far",
+    );
+    add(
+        e.kernel_lost,
+        "match record(s) the kernel counted as dropped",
+    );
+    add(e.userspace_lost, "alert(s) the daemon counted as dropped");
+    add(
+        e.store_degraded_reports,
+        "coverage report(s) written while the store was degraded",
+    );
+    add(
+        e.below_t2_reports,
+        "coverage report(s) from below tier T2, where no file hook runs",
+    );
+    add(
+        days.iter().filter(|d| d.error.is_some()).count() as u64,
+        "day file(s) could not be read",
+    );
+    for c in e.classes.iter().filter(|c| c.guarded_reports < e.reports) {
+        why.push(format!(
+            "class {} was guarded by a rule in {} of {} coverage reports; its opens were \
+             not recorded for the rest",
+            c.class, c.guarded_reports, e.reports
+        ));
+    }
+    why
+}
+
+fn render(r: &Report) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, "Plan: replay of recorded policy matches");
+    let _ = writeln!(
+        out,
+        "  candidate: {}, {}",
+        sanitize(&r.candidate.source),
+        if r.candidate.promoted {
+            "every deny rule promoted to enforce"
+        } else {
+            "as written"
+        }
+    );
+    let _ = writeln!(out, "  window:    {} to {}", r.window.since, r.window.until);
+    let _ = writeln!(
+        out,
+        "  host now:  {}, enforce_enabled = {} (nothing is denied below T2 or with \
+         enforcement off)",
+        r.host.tier.as_deref().map_or_else(
+            || "no daemon running".to_owned(),
+            |t| format!("tier {}", sanitize(t))
+        ),
+        r.host.enforce_enabled
+    );
+    let _ = writeln!(out, "  records:   {} policy_match", r.replay.records);
+
+    for rule in &r.replay.rules {
+        let _ = writeln!(
+            out,
+            "\nrule {} (class {}, {}): would {} {}",
+            sanitize(&rule.rule),
+            sanitize(&rule.class),
+            label(&rule.mode),
+            if rule.mode == Mode::Enforce {
+                "deny"
+            } else {
+                "audit"
+            },
+            rule.records
+        );
+        for g in &rule.groups {
+            let tags: Vec<String> = g.tags.iter().map(label).collect();
+            let _ = writeln!(
+                out,
+                "  {:>6}  {} -> {}  [{}] {}",
+                g.count,
+                sanitize(&g.executable),
+                sanitize(&g.path),
+                tags.join(", "),
+                sanitize(&g.hook)
+            );
+            let then: Vec<String> = g.recorded.iter().map(|(k, n)| format!("{k} {n}")).collect();
+            let _ = writeln!(
+                out,
+                "          {} to {}; recorded then: {}",
+                g.first,
+                g.last,
+                then.join(", ")
+            );
+            if g.opener_assumed {
+                let _ = writeln!(
+                    out,
+                    "          opener not recorded: assumes it was not one of the rule's \
+                     exceptions{}",
+                    g.if_opener_is_todays_executable.as_deref().map_or_else(
+                        String::new,
+                        |o| format!("; with today's file at that path: {}", sanitize(o))
+                    )
+                );
+            }
+            let _ = writeln!(out, "          e.g. trueroot explain {}", g.example);
+        }
+    }
+
+    let _ = writeln!(
+        out,
+        "\nallowed by an allow rule: {}\nno rule matched: {}",
+        r.replay.allowed, r.replay.no_match
+    );
+    let unresolved: u64 = r.replay.unresolved.iter().map(|u| u.count).sum();
+    let _ = writeln!(out, "unresolved: {unresolved}");
+    for u in &r.replay.unresolved {
+        let _ = writeln!(
+            out,
+            "  {:>6}  {}  ({}; e.g. {})",
+            u.count,
+            sanitize(&u.path),
+            match u.reason {
+                Unresolved::NameOnly => "name only, inode not in the candidate",
+                Unresolved::NotInCandidate => "not in a class of the candidate, or replaced since",
+            },
+            u.example
+        );
+    }
+    let s = &r.replay.skipped;
+    let _ = writeln!(
+        out,
+        "skipped: {} on trueroot's own files, {} decode problems, {} unreadable",
+        s.self_class,
+        s.decode_problem,
+        s.unreadable + r.scan.unparsed
+    );
+
+    let e = &r.evidence;
+    let _ = writeln!(out, "\nEvidence");
+    let _ = writeln!(out, "  coverage reports: {}", e.reports);
+    for g in &e.gaps {
+        let _ = writeln!(out, "  no coverage report from {} to {}", g.from, g.to);
+    }
+    let _ = writeln!(
+        out,
+        "  records lost: {} in the kernel, {} in the daemon",
+        e.kernel_lost, e.userspace_lost
+    );
+    for c in &e.classes {
+        let _ = writeln!(
+            out,
+            "  class {}: guarded in {} of {} reports",
+            sanitize(&c.class),
+            c.guarded_reports,
+            e.reports
+        );
+    }
+    let rows: u64 = r.scan.days.iter().map(|d| d.rows).sum();
+    let bytes: u64 = r.scan.days.iter().map(|d| d.bytes).sum();
+    let _ = writeln!(
+        out,
+        "  store: {} day files, {} bytes, {} rows read in {} ms",
+        r.scan.days.len(),
+        bytes,
+        rows,
+        r.scan.elapsed_ms
+    );
+    for d in &r.scan.days {
+        if let Some(err) = &d.error {
+            let _ = writeln!(out, "  day {} not read: {}", d.day, sanitize(err));
+        }
+    }
+
+    if r.complete {
+        let _ = writeln!(out, "\nEvidence is complete for this window.");
+    } else {
+        let _ = writeln!(out, "\nEvidence is INCOMPLETE:");
+        for why in &r.incomplete {
+            let _ = writeln!(out, "  - {}", sanitize(why));
+        }
+    }
+    let _ = writeln!(out, "\nLimits of this replay");
+    for l in &r.limits {
+        let _ = writeln!(out, "  - {l}");
+    }
+    out
+}
+
+pub fn run(cfg: &Config, since: &str, policy: Option<&Path>, json: bool) -> u8 {
+    let wanted = match parse_since(since) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("trueroot: --since: {e}");
+            return EXIT_INVALID;
+        }
+    };
+    let (candidate, compiled) = match candidate(cfg, policy) {
+        Ok(c) => c,
+        Err(code) => return code,
+    };
+    let reader = match StoreReader::from_config(cfg) {
+        Ok(r) => r,
+        Err(e) => return report_read_error(&e),
+    };
+    let retention = cfg.retention_days.saturating_mul(86_400);
+    let clamped = wanted > retention;
+    if clamped {
+        eprintln!(
+            "trueroot: note: --since {since} is longer than the store keeps \
+             (retention_days = {}); replaying that much",
+            cfg.retention_days
+        );
+    }
+    let until = Timestamp::now();
+    let since = until - Duration::from_secs(wanted.min(retention));
+
+    // The file an executable's path names today, for records without an
+    // opener; asked once per path.
+    let mounts = Mounts::read().ok();
+    let seen: RefCell<HashMap<String, Vec<InodeKey>>> = RefCell::new(HashMap::new());
+    let today = |path: &str| -> Vec<InodeKey> {
+        seen.borrow_mut()
+            .entry(path.to_owned())
+            .or_insert_with(|| {
+                mounts
+                    .as_ref()
+                    .and_then(|m| m.inode_key_for(Path::new(path)).ok())
+                    .into_iter()
+                    .collect()
+            })
+            .clone()
+    };
+
+    let started = Instant::now();
+    let mut replay = Replay::new(&compiled);
+    let mut tally = Tally::default();
+    let mut points = Vec::new();
+    let mut unparsed = 0u64;
+    let scanned = reader.scan(since, until, &["policy_match", "coverage"], &mut |json| {
+        let Ok(e) = serde_json::from_str::<Event>(json) else {
+            unparsed += 1;
+            return;
+        };
+        if e.event.action == "coverage" {
+            points.extend(CoveragePoint::from_event(&e));
+        } else {
+            tally.add(&mut replay, &e, &today);
+        }
+    });
+    let scanned = match scanned {
+        Ok(s) => s,
+        Err(e) => return report_read_error(&e),
+    };
+    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+    let replayed = tally.finish(&compiled);
+    let evidence = evidence(
+        &points,
+        since,
+        until,
+        cfg.coverage_interval_s,
+        &deny_classes(&compiled),
+    );
+    let incomplete = incomplete(&replayed, &evidence, &scanned.days, unparsed);
+    let report = Report {
+        candidate,
+        window: Window {
+            since,
+            until,
+            clamped,
+        },
+        host: Host {
+            tier: tier(cfg),
+            enforce_enabled: cfg.enforce_enabled,
+        },
+        replay: replayed,
+        evidence,
+        scan: Scan {
+            days: scanned
+                .days
+                .into_iter()
+                .map(|d| Day {
+                    day: d.day.to_string(),
+                    bytes: d.bytes,
+                    rows: d.rows,
+                    error: d.error,
+                })
+                .collect(),
+            unparsed,
+            elapsed_ms,
+        },
+        complete: incomplete.is_empty(),
+        incomplete,
+        limits: LIMITS,
+    };
+    if json {
+        match serde_json::to_string_pretty(&report) {
+            Ok(s) => println!("{s}"),
+            Err(e) => {
+                eprintln!("trueroot: {e}");
+                return EXIT_ERROR;
+            }
+        }
+    } else {
+        print!("{}", render(&report));
+    }
+    if report.complete { 0 } else { EXIT_INCOMPLETE }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn since_takes_seconds_minutes_hours_and_days() {
+        assert_eq!(parse_since("90"), Ok(90));
+        assert_eq!(parse_since("90s"), Ok(90));
+        assert_eq!(parse_since("15m"), Ok(900));
+        assert_eq!(parse_since("4h"), Ok(14_400));
+        assert_eq!(parse_since("7d"), Ok(604_800));
+        for bad in [
+            "",
+            "d",
+            "-1d",
+            "1.5d",
+            "7 d",
+            "soon",
+            "99999999999999999999d",
+        ] {
+            assert!(parse_since(bad).is_err(), "{bad}");
+        }
+    }
+}
