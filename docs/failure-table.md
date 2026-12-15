@@ -93,7 +93,8 @@ Still undetected:
 
 **Self-protection (W1).** At T2, a lineage tagged `AGENT`, `PKG_INSTALL`,
 `AGENT_UNSAFE_LAUNCH` or `ORPHAN_OF` (not `PKG_MANAGER` or the web tags;
-the self class's rule) is refused, with `EPERM`, any signal but 0 to the
+the self class's rule; the mask also holds `HANDOFF`, which nothing sets
+yet, so no test covers it) is refused, with `EPERM`, any signal but 0 to the
 daemon (`task_kill`), any ptrace access to it, including opens of
 `/proc/<pid>/mem` (`ptrace_access_check`; that open fails with `EACCES`),
 an open of its `/proc/<pid>/` or `task/<tid>/` `environ`, `maps`, `smaps`,

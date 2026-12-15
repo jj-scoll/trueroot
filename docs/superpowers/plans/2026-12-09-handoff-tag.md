@@ -7,6 +7,8 @@ Design: `docs/superpowers/specs/2026-12-09-handoff-tag-addendum.md` (below, "the
 - Phase 3 slice 1 (`taint_bprm`, inode storage, the `[[consumer]]` table);
 - slice 2 (durability) before H-K1's delayed variant.
 
+**Preparatory slice (built ahead of the block).** The parts that need no taint program: task 1 in full; task 5's `origins()` arm (U6); task 6 (U4, U5, U8). Still blocked, unchanged: tasks 0, 2, 3 and 4, task 5's `explain` join and coverage line, task 7, and task 8's verifier table.
+
 Branch off origin/main at the time; local commits only. Every task writes its test first and records the failing output (the failure must be the intended assertion, not a missing symbol or fixture) before the change.
 
 ## 0. Baseline and spikes
