@@ -38,6 +38,41 @@ Exit codes:
   70  other error (corrupt store)
   77  permission denied: the store is root-only, run with sudo";
 
+const PLAN_EXIT: &str = "\
+Exit codes:
+  0   replayed, and all of these hold (whatever the replay would deny):
+      - at least two coverage reports span the window, all at tier T2,
+        with no gap and no degraded store, none with tamper or with a
+        failed hook of a deny rule's class, and no rise in a counter that
+        can stand for a lost match (kernel_drops policy_match, seq_gap,
+        scratch_miss, tgid_map_full, argv_truncated; userspace_drops
+        alerts, and telemetry less detection.unevaluated);
+      - each report lists the signature of every deny rule of the policy:
+        the policy then in force had a rule with the same tags or decoy
+        paths, suffix_only and except_openers, on a class with the same
+        hooks and suffixes, and the same id, paths and exclusions for
+        every class (with the same [web] roots and policy version);
+      - every stored record was read and placed in the policy;
+      - every except_openers entry names a file today, and wherever one
+        could change an answer, the recorded opener is the file its
+        executable's path names today.
+      Not checked, so exit 0 does not cover them: the files the paths
+      matched then, what an except_openers name resolved to then, the
+      daemon's own files, the second hook or second name (link, rename)
+      of an operation, of which a record holds one, a catalogue change
+      in the window (it changes who is tagged, so earlier opens left no
+      record), files below the kernel's directory walk bound
+      (dir_walk_truncated, not counted), and an inode in two classes
+      neither of which had a deny rule then
+  1   replayed, but one of those does not hold (the output says which);
+      also the result of any change to any class or to [web] roots a
+      class uses, and on a store written before coverage reports carried
+      these signatures
+  2   the candidate policy is invalid, or --since is not a duration
+  4   no data: the store does not exist
+  70  other error (corrupt store)
+  77  permission denied: the store is root-only, run with sudo";
+
 #[derive(Parser)]
 #[command(name = "trueroot", version, about = "Lineage-aware Linux desktop EDR")]
 struct Cli {
@@ -129,6 +164,22 @@ enum Cmd {
     Explain {
         /// The event id (UUID v7), as in the ECS log's `event.id`.
         event_id: String,
+        #[arg(long, default_value = config::DEFAULT_PATH)]
+        config: PathBuf,
+    },
+    /// Replay recorded policy matches against a policy and list what it
+    /// would have denied (needs root; reads only).
+    #[command(after_help = PLAN_EXIT)]
+    Plan {
+        /// How far back to replay: 90s, 15m, 4h or 7d.
+        #[arg(long, default_value = "7d")]
+        since: String,
+        /// The candidate policy, evaluated as written. Without it: the
+        /// policy in force, with every deny rule promoted to enforce.
+        #[arg(long)]
+        policy: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
         #[arg(long, default_value = config::DEFAULT_PATH)]
         config: PathBuf,
     },
@@ -643,6 +694,16 @@ fn main() -> ExitCode {
         }
         Cmd::Explain { event_id, config } => {
             return run_cli(&config, |c| cli::explain::run(c, &event_id));
+        }
+        Cmd::Plan {
+            since,
+            policy,
+            json,
+            config,
+        } => {
+            return run_cli(&config, |c| {
+                cli::plan::run(c, &since, policy.as_deref(), json)
+            });
         }
         // `check` needs no config; it is accepted for symmetry with `apply`.
         Cmd::Sigma {

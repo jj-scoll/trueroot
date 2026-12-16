@@ -590,6 +590,159 @@ lines (`lineage.burst`). It never denies.
 - **No hook is listed as failed on any leg at this build**
   (`docs/spikes/w1-hooks.md`): no leg-specific hook gaps to state.
 
+## Plan (replay)
+
+`trueroot plan` re-evaluates stored `policy_match` events against a
+candidate policy with the reference evaluator. It answers "what would this
+policy have denied of what was recorded", which is less than "what would it
+have denied".
+
+- **Only matches are recorded.** An open that no rule of the policy then in
+  force matched left no record. A class, a path, a tag, a hook or a decoy
+  that the candidate adds has nothing to replay, and a rule that lists
+  nothing may simply never have been recorded. Each coverage report
+  carries one signature per file rule of the policy then in force
+  (`lineage.coverage.watched`): a digest of the rule's tags or decoy
+  paths, `suffix_only` and `except_openers`, of its class's hooks and
+  suffixes, and of the id, paths and exclusions of every class of the
+  policy (with `@web/` expanded by `[web] roots`, read as policy version 1
+  or 2), without the rule's id, action or mode.
+  `plan` prints, per deny rule of the candidate (untagged rules included),
+  in how many of the window's reports its signature appears. A rule that
+  is missing from any report is marked "NOT RECORDED", and the exit code
+  is 1.
+- **That check is all or nothing per rule.** A candidate rule whose tags
+  are a subset of a recorded rule's, or whose class lists fewer paths, was
+  in fact recorded and still reads as not recorded: the signatures are
+  compared for equality. There is no archive of past policy texts to
+  compare in more detail.
+- **Any change to any class makes every rule read as not recorded.** Which
+  files a class holds depends on the other classes: a file or directory
+  that two classes reach is in neither, the nearest directory entry of any
+  class takes a file, an exclusion yields to another class's file, and
+  classes claim in id order. A policy that had such an overlap recorded
+  nothing for those files, and a candidate without it would watch them.
+  The signatures cannot tell which classes overlapped, so every rule's
+  signature covers every class: a candidate that adds, drops or renames a
+  class, changes a path or an exclusion of one, or changes `[web] roots`
+  that a class is expanded with, exits 1 with all its rules "NOT
+  RECORDED", including a change that in fact took nothing from anyone.
+  What `plan` can confirm is a change of mode, action or rule id, and of
+  another class's hooks or suffixes.
+- **The daemon's own files are not in a signature.** No class can take a
+  file of the built-in `trueroot.self` class, and every untagged rule
+  excepts the daemon's executable. Both come from the daemon's
+  configuration, not the policy, and `plan` compiles the candidate
+  without them. A file that was the daemon's own during the window and is
+  not any more (after a change of `state_dir`) was not recorded for the
+  class that names it today, and `plan` does not notice.
+- **A store from before the signatures always reads as incomplete.**
+  Coverage reports written by an older daemon list no signatures, so every
+  rule counts as not recorded in them, and `plan` exits 1 until the window
+  holds only newer reports.
+- **A signature is of the policy text, not of the files.** A glob that
+  matched other files then than it does today, and an `except_openers`
+  name that resolved to another program, are not detected by it.
+- **Records from before `lineage.opener` have no opener.** They are
+  evaluated as "not one of the rule's exceptions"; where an exception could
+  change the answer the row says so, shows what today's file at
+  `process.executable` would get, and the exit code is 1.
+- **`except_openers` are today's files, the recorded opener is from then.**
+  A package update gives an excepted program a new inode, so its opens from
+  before the update carry a key the candidate does not except. Where an
+  exception could change the answer, `plan` checks the recorded key
+  against the file `process.executable` names today. If they differ and
+  today's file would get another answer, or the file is gone, the record
+  is marked "opener uncertain" and the exit code is 1. A gone program's
+  name does not clear it: `except_openers = ["python3"]` excepts the file
+  `python3` resolves to, so a removed `/usr/bin/python3.11` may have been
+  the exception. The price is that every record of a since-removed
+  program under a rule with exceptions (a deleted build output, a path
+  inside a container the host cannot see) is uncertain too. Not detected:
+  a program that still exists unchanged and is no longer what an
+  `except_openers` name resolves to (`python3` now links to
+  `python3.12`, `python3.11` is still installed): its old opens were
+  excepted then and are replayed as today's policy would decide them,
+  which is a deny. The same holds when the program was replaced in place
+  as well: the old `python3.11` inode is gone, a new file is at the same
+  path, and `python3` now names `python3.12`. The recorded key does not
+  fit today's file, today's file gets the same answer (not excepted), and
+  the record reads as decided on its recorded opener. Also not detected:
+  a program replaced by a file that got the old inode number back. An
+  `except_openers` entry that names no file at all today makes the exit
+  code 1, as that exception is empty in the replay.
+- **A file below the top of a tree class is recorded by bare name**, as the
+  recording daemon knew no path for it. It is placed by its inode only; if
+  the candidate does not key that inode the record is listed as unresolved,
+  never as "no match".
+- **Inodes and paths are today's.** The candidate is compiled against the
+  filesystem as it is when `plan` runs. A file replaced since is found by
+  its recorded path; a file removed since, or an inode number reused by
+  another file, is not told apart from the original.
+- **One hook per record.** A write or exec open that was recorded as
+  `file_open` is replayed as a plain open, so a rule on a class that hooks
+  only `write` does not see it. The second name of a link or rename is not
+  in the record.
+- **File rules only.** Egress rules, the launch guard and the response
+  actions (kill, freeze, isolate) are not replayed.
+- **Promotion skips the host check.** Without `--policy`, deny rules are
+  promoted to enforce after the compile, so a rule that `policy check`
+  refuses in enforce mode on this host (an opener on btrfs) is still
+  replayed.
+- **Counted losses are lower bounds.** Dropped match records and refused
+  alerts are read from the counters in consecutive coverage reports; what
+  was lost before the first report of the window is not known, and the
+  daemon's alert counter also counts alerts the forward feed missed.
+- **What clears "complete" besides those.** A rise between reports in
+  `kernel_drops.seq_gap` (ring records never delivered), `scratch_miss`
+  or `argv_truncated` (an exec decided without all its inputs, so a
+  process may have gone untagged), `tgid_map_full`, or
+  `userspace_drops.telemetry`; a report with any `tamper` value, or
+  whose `last_tamper` is from a tick in the window; a report whose
+  `hooks_failed` names a hook that a deny rule's class listens on; and a
+  window with fewer than two reports, as a loss is a counter's rise
+  between two. Some of these are coarse. `telemetry` is read less
+  `detection.unevaluated` (exec events detection did not evaluate, which
+  never were on the way to the store). What is left still counts lines
+  the ECS file refused and process telemetry the store refused, next to
+  the ring records a full queue or the decoder dropped. Only the last can
+  be a policy match, the event has no field that tells them apart, and
+  so a host that drops ECS lines reads as incomplete although no match
+  was lost. A failed LSM hook whose fentry twin attached still recorded,
+  and reads as incomplete too.
+- **`ancestor_walk_truncated` is a note, not a loss.** A walk for a
+  terminal that stops at its bound reads as "no terminal", which adds
+  `AGENT_UNSAFE_LAUNCH`. A rule on that tag may list more than it should;
+  no record is missing. `plan` prints the rise and the exit code is
+  unchanged.
+- **A restart the counters do not show.** The counters start at 0 with a
+  new daemon, and `plan` reads a counter that went down as a restart. A
+  restart with every counter at 0 before and after looks like no restart
+  if the reports leave no gap. What the old daemon lost after its last
+  report is not in any report, and events still in its queues when it
+  crashed (up to 10 000 alerts) are lost without a count.
+- **`dir_walk_truncated` is not counted.** A file more than
+  `DIR_WALK_DEPTH` directories below a class's directory is in no class,
+  for the kernel that denies as much as for the one that records, and the
+  counter rises on every open that deep on the host. Such a file is never
+  in the record and never denied.
+- **The two-class flag covers deny classes only.** `tamper` has
+  `object_in_two_classes` only while one of the two classes has a deny
+  rule (in any mode) in the recording policy. An inode that two classes
+  with only allow rules cancelled out left no record and no flag. A
+  candidate that adds a deny rule on either class has a signature no
+  report lists and exits 1. One that turns the existing allow rule into a
+  deny keeps its signature (the action is not in it): if the hard link
+  was removed since, `plan` exits 0 and the candidate would watch a file
+  the record never held.
+- **A catalogue change in the window is not checked.** The catalogue
+  decides which programs are tagged. Opens by a program that was untagged
+  before the change left no record, and the reports do not say when the
+  catalogue changed.
+- **Reading leaves SQLite's side files.** The store is opened read-only,
+  and SQLite still creates an empty `-wal` and a `-shm` file next to a day
+  file no other process has open, as `explain` and `coverage` do.
+
 ## Self-protection
 
 - **The twelve self-protection hooks report nothing below T2.** They are LSM
