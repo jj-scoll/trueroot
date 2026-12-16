@@ -80,6 +80,9 @@ pub const TABLE: &[(&str, Class)] = &[
     ("canary", Class::Ignore),
     // Likewise `tamper: hook_starved`; the counters only grow with execs.
     ("cross_hook", Class::Ignore),
+    // A filtered view already shows as `tamper`; a watch-list finding (a
+    // tracer on a BPF function) is not loss of work.
+    ("integrity", Class::Ignore),
     ("last_tamper", Class::Health),
     ("heartbeat_ns", Class::Ignore),
     ("reasons", Class::Ignore),

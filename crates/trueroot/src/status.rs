@@ -544,6 +544,10 @@ pub struct Status {
     /// program is not attached.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cross_hook: Option<CrossHookStatus>,
+    /// The latest hook-site integrity run (item 8 E); absent while
+    /// `integrity_interval_s` is 0 and until the first run finishes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integrity: Option<trueroot_events::IntegrityCoverage>,
 }
 
 /// `status.json` `cross_hook`: execs counted on two dispatch paths
