@@ -1,0 +1,100 @@
+# Install and use
+
+## Build
+
+The dev shell from `flake.nix` provides the Rust toolchains, `bpf-linker`,
+`cargo-zigbuild` and `zig`:
+
+```sh
+nix develop -c cargo xtask dist --target x86_64-unknown-linux-musl
+```
+
+This writes a static binary to
+`target/x86_64-unknown-linux-musl/release/trueroot`. Without `--target` it
+builds both targets.
+
+## Install and run (systemd)
+
+The units in `packaging/systemd/` expect the binary at
+`/usr/local/bin/trueroot`. The daemon unit must sit at exactly
+`/etc/systemd/system/trueroot.service`, because self-protection expects it
+there.
+
+```sh
+sudo install -m 0755 target/x86_64-unknown-linux-musl/release/trueroot /usr/local/bin/trueroot
+sudo install -m 0644 packaging/systemd/trueroot.service \
+  packaging/systemd/trueroot-watchdog.service \
+  packaging/systemd/trueroot-watchdog.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now trueroot.service trueroot-watchdog.timer
+```
+
+Every 10 seconds the watchdog unpins trueroot's BPF links if the daemon is
+dead and its heartbeat stale, so the host fails open. No file under
+`/etc/trueroot` is required: without one the daemon uses its built-in
+config, tag catalogue and policy.
+
+On NixOS, use the flake's module:
+
+```nix
+imports = [ trueroot.nixosModules.default ];
+services.trueroot.enable = true;
+```
+
+It writes `services.trueroot.settings` to `/etc/trueroot/config.toml`.
+
+## Commands
+
+Every subcommand of `trueroot --help`. Run `trueroot <command> --help` for
+options and exit codes.
+
+| Command | What it does |
+|---|---|
+| `daemon` | Run the agent in the foreground (systemd runs this) |
+| `watchdog` | Unpin trueroot's links if the daemon is dead and its heartbeat stale |
+| `status` | Show the running daemon's tier and counters |
+| `coverage` | Show the latest coverage report from the event store |
+| `explain` | Explain one event: its rule, lineage chain and tags |
+| `plan` | Replay recorded policy matches against a policy and list what it would have denied |
+| `policy` | Validate (`check`) or load (`apply`) a policy file |
+| `enforce` | Boot assessment of enforcement; `rearm` clears the observe-only latch |
+| `enable-bpf-lsm` | Add `bpf` to the kernel's LSM list (Ubuntu GRUB only; dry run unless `--apply`) |
+| `sigma` | Check a directory of Sigma rules |
+| `sigs` | List, import or remove antivirus (YARA) rule files |
+| `quarantine` | List, add, restore or purge quarantined files |
+| `fim` | File integrity: findings, the watch set and the baseline |
+| `kill-lineage` | Kill every process of an agent session |
+| `freeze` / `thaw` | Freeze, or thaw, every process of an agent session |
+| `isolate` | Isolate the host from the network, renew the isolation or release it |
+
+The response commands (`kill-lineage`, `freeze`, `isolate`) are dry runs
+until the config sets `response_enabled = true`. `sudo trueroot status` exits
+0 when the daemon is alive at T2, 1 below T2 or with a stale heartbeat, and 3
+when it is not running.
+
+## Where events land
+
+| What | Default path | Retention |
+|---|---|---|
+| ECS JSON lines | `/var/log/trueroot/ecs/events-YYYY-MM-DD.N.jsonl` | 3 days, 512 MiB cap, 64 MiB chunks |
+| SQLite event store | `/var/lib/trueroot/store/events-YYYY-MM-DD.db` | 30 days |
+| Daemon status | `/run/trueroot/status.json` | rewritten every heartbeat |
+
+Each line in the ECS feed is one event. Process events carry `lineage.tags`,
+and policy matches carry `rule.id`:
+
+```sh
+sudo sh -c 'cat /var/log/trueroot/ecs/events-*.jsonl' \
+  | jq -c 'select(.rule) | {id: .event.id, action: .event.action, rule: .rule.id, tags: .lineage.tags}'
+```
+
+The ECS feed is rate-limited and lossy by design. The SQLite store keeps what
+the feed drops. See [docs/limitations.md](limitations.md#ecs-feed).
+
+## Configuration
+
+The daemon reads `/etc/trueroot/config.toml` (override with
+`trueroot daemon --config <path>`). Every key is optional and unknown keys
+are ignored. The key defaults are in `crates/trueroot/src/config.rs`.
+[docs/config.md](config.md) covers the timing keys, their units and
+their clamps.
