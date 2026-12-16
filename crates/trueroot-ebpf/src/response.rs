@@ -13,7 +13,15 @@
 //! already running on the CPU (it was preempted mid-run), so under a fork
 //! storm on a preemptible kernel some children got no lineage from it and
 //! left the session: nothing could list, refuse or kill them. The kernel
-//! never skips an LSM program.
+//! does not skip an LSM program that way from mainline 6.2 on, in the 6.1
+//! stable series from 6.1.56 at the latest, and in CentOS Stream 9; an
+//! older 6.1 can, and then the creation is allowed and only
+//! `trueroot_fork` is left to write the lineage.
+//!
+//! A creation that fails after this hook (the cgroup's task limit, a
+//! pending signal, no pid) frees what was written: the kernel's error path
+//! calls `security_task_free`, and the BPF LSM's `task_free` hook is
+//! `bpf_task_storage_free` (`response_failed_fork_frees_storage`).
 //!
 //! The program sits on every task creation on the host, so every path that
 //! is not "this task's session has a live mark" returns 0: the caller has
