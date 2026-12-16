@@ -625,7 +625,7 @@ fn is_mmap_hit(e: &Event, ino: u64) -> bool {
 /// W2 Task 18: a file in the deny table cannot be mapped executable in
 /// enforce mode, can still be mapped readable, and each refusal is an
 /// `av_hit`. After a restart in audit mode the entry (the map is pinned)
-/// reports and no longer refuses.
+/// reports and no longer refuses. A quarantine that succeeds removes it.
 fn av_mmap_exec_denied_enforce(ctx: &Ctx) -> Result<()> {
     let cfg = av_prepare(ctx, ENFORCE_NO_ROOM)?;
     let bait = bait()?;
@@ -636,8 +636,15 @@ fn av_mmap_exec_denied_enforce(ctx: &Ctx) -> Result<()> {
         attached.iter().any(|h| h == MMAP_HOOK),
         "{MMAP_HOOK} not attached: {attached:?}"
     );
-    ctx.wait_event(|e| is_av(e, "av_match", &bait), SOON)
-        .context("av_match for the file in the watch directory")?;
+    // In enforce mode a match is reported with its response.
+    let e = ctx
+        .wait_event(|e| is_av(e, "av_quarantine", &bait), SOON)
+        .context("av_quarantine for the file in the watch directory")?;
+    ensure!(
+        scan_of(&e).is_some_and(|s| s.quarantine_error.is_some()),
+        "a quarantine with no room: {}",
+        show(&e)
+    );
     wait_scanner(ctx, "a deny entry", |s| s["deny_entries"] == 1)?;
 
     let denied = map_file(&bait, libc::PROT_READ | libc::PROT_EXEC);
@@ -683,6 +690,24 @@ fn av_mmap_exec_denied_enforce(ctx: &Ctx) -> Result<()> {
         "effective: {}",
         show(&e)
     );
+
+    // Enforce with room: the quarantine takes the file's only name and the
+    // entry goes with it, so the pinned table is empty for the next daemon.
+    drop(d);
+    let cfg = cfg.replace("quarantine_max_bytes = 1\n", "av_mode = \"enforce\"\n");
+    let d = av_start(ctx, &cfg, &[])?;
+    ctx.wait_event(
+        |e| {
+            is_av(e, "av_quarantine", &bait)
+                && scan_of(e).is_some_and(|s| s.quarantine_id.is_some())
+        },
+        SOON,
+    )
+    .context("av_quarantine with room")?;
+    wait_scanner(ctx, "no deny entry after the quarantine", |s| {
+        s["deny_entries"] == 0
+    })?;
+    ensure!(!bait.exists(), "{} is still there", bait.display());
     drop(d);
     fresh()
 }
@@ -741,8 +766,9 @@ fn av_mmap_hook_unresolved_fails_open(ctx: &Ctx) -> Result<()> {
             && r.contains("is not attached (tier unchanged)")),
         "no reason for {MMAP_HOOK}: {reasons:?}"
     );
-    ctx.wait_event(|e| is_av(e, "av_match", &bait), SOON)
-        .context("av_match with the hook unattached")?;
+    // The scanner still reports the match, with its failed quarantine.
+    ctx.wait_event(|e| is_av(e, "av_quarantine", &bait), SOON)
+        .context("av_quarantine with the hook unattached")?;
     wait_scanner(ctx, "an empty backlog", |s| s["backlog"] == 0)?;
     let entries = ctx.status_json()?["scanner"]["deny_entries"].take();
     ensure!(entries == 0, "{entries} deny entries with no hook");
