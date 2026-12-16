@@ -1184,21 +1184,45 @@ File integrity (W3) is off unless `fim_enabled = true`.
   it lists the members and changes nothing. The kernel program already
   denies forks for a hold mark (without the SIGKILL), but nothing writes a
   hold mark yet.
-- **A mark outlives the daemon until its lease.** The fork deny does not
-  check the heartbeat or the enforce switch: a daemon that dies in the
-  middle of a kill leaves the session unable to fork until the mark's
-  `until_boot_ns` passes (`kill_lease_s`) or the watchdog unpins the
-  program. Only that session is affected.
-- **The deny fails open.** A task with no lineage record, no session, no
-  mark for its session, an expired mark, a mark whose mode the program does
-  not know, or a tag filter that matches none of its tags is allowed to
-  fork. The tag filter is always 0 (every member) today.
+- **A mark outlives the daemon until its lease, the watchdog, or the next
+  start.** The fork deny does not check the heartbeat or the enforce
+  switch: a daemon that dies in the middle of a kill leaves the session
+  unable to fork until the mark's `until_boot_ns` passes (`kill_lease_s`),
+  the watchdog removes the pinned links (it removes all of them, this
+  program's included, once it finds the daemon dead), or a daemon starts.
+  A starting daemon removes every mark and zeroes `RESP_ACTIVE` before it
+  attaches the program, with `response_enabled = false` as well; it does
+  not take over an action a previous daemon began. Only that session is
+  affected.
+- **The deny fails open.** A task with no lineage in its task storage, no
+  session, no mark for its session, an expired mark, a mark whose mode the
+  program does not know, or a tag filter that matches none of its tags is
+  allowed to fork. The tag filter is always 0 (every member) today. The
+  program does not read `LINEAGE_BY_TGID`: a member whose task storage
+  could not be allocated is not refused, and a row an earlier process left
+  under a reused pid refuses nobody.
+- **Without the hook, a fork can leave the session.** Lineage is inherited
+  by a tracing program on `sched_process_fork`. The kernel does not run a
+  tracing program on a CPU where it is already running, which happens when
+  it was preempted mid-run; it counts the skip (`recursion_misses` in the
+  program's fdinfo) and the child gets nothing. On a preemptible kernel
+  (Fedora, 7.2, `PREEMPT_LAZY`) a 2000-task fork bomb caused thousands of
+  skips in 100 runs; on Ubuntu 24.04, AlmaLinux 9 and Debian 12 the
+  scenarios saw none fail this way. Where `resp_task_alloc` is attached it
+  gives the new task its lineage as well, and the kernel never skips an LSM
+  program, so the session keeps the child: it is listed, refused and
+  killed. Such a child has no `LINEAGE_BY_TGID` row and no fork event.
+  Below T2, or with the hook rejected, the child and everything it forks
+  are outside the session: `kill-lineage` cannot list them and reports
+  `complete` for the members it can see. trueroot does not report the
+  skip count.
 - **The counters are a floor.** `denied_forks` and `self_kills` are added
   without a lock, so forks denied at the same instant on two CPUs can count
   once. `self_kills` counts only the signals the kernel accepted. A kill
   that ends before any member tries to fork reports 0 for both.
-- **Every fork on the host runs the program.** With no action in progress
-  it reads one array element and returns.
+- **Every fork on the host runs the program.** For a task without lineage
+  it is one task storage lookup. For a task with lineage it also reads
+  `RESP_ACTIVE` and writes the new task's storage.
   `response_idle_fork_cost_reported` prints the cost; no bound is asserted.
 - **Not tested.** A kill whose member will not die (`pending`) has no VM
   scenario: the plan's hidden `--test-resp-spare-comm` switch is not built.
