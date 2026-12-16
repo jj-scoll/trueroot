@@ -1673,6 +1673,29 @@ File integrity (W3) is off unless `fim_enabled = true`.
   that CPU. That is not a skipped run and `recursion_misses` does not
   count it. It applies to the fork program and to the fentry twin, not to
   the LSM programs. trueroot does not detect it.
+- **A kernel bug can discard a process's lineage: run a kernel with the
+  fix.** trueroot keeps each process's lineage in task storage. On an
+  affected kernel a fork that fails early can discard the forking
+  task's task storage, so the process loses its lineage and policy that
+  depends on lineage no longer applies to it. The upstream fix is
+  "bpf,fork: wipe ->bpf_storage before bailouts that access it"
+  (9b51a6155d14). Affected: mainline 6.4 up to the fix. First fixed
+  releases: 7.2, 7.1.5, 6.18.40, 6.12.97, 6.6.145, 6.1.184 (6.1.34 to
+  6.1.183 are affected) and 5.15.217 (5.15.117 to 5.15.216 are
+  affected). Not affected: mainline 6.3 and older, 6.1.33 and older,
+  5.15.116 and older, and the RHEL 9 family kernel as read (CentOS
+  Stream 9). Distribution changelogs list the fix in Debian 12 from
+  6.1.187-1 and in Ubuntu 24.04 from 6.8.0-147. All of this is read
+  from the kernel sources and changelogs; it has not been measured on a
+  trueroot host. The daemon does not detect an affected kernel and does
+  not warn about one.
+- **Before 6.4 a failed fork leaves the twin's storage with a freed
+  owner.** This corrects "leave its storage allocated" in the fentry
+  twin entry above: on a kernel without "bpf: Fix UAF in task local
+  storage" (b0fd1852bcc2, first in 6.4; also in stable 5.15.117, 6.1.34
+  and 6.3.8) the storage is not only left allocated, its owner is a
+  task the kernel has freed. That is why the twin is withheld below
+  6.4. Read from the kernel sources, not measured.
 - **A session that takes the CPU slows its own kill.** The response
   thread and the `kill-lineage` command run at the default scheduling
   priority. A session with thousands of runnable tasks on a host with
