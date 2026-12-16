@@ -145,6 +145,7 @@ fn status_structs_are_destructured_exhaustively() {
         thawed: _,
         not_frozen: _,
         refused: _,
+        fork_skipped: _,
         isolation: _,
         last: _,
     } = ResponseStatus::default();

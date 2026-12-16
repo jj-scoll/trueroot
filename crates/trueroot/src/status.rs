@@ -589,6 +589,10 @@ pub struct ResponseStatus {
     pub not_frozen: u64,
     /// Requests refused, since start.
     pub refused: u64,
+    /// Forks the kernel ran without the fork program while a kill had no
+    /// fork closure, summed over the kills that ended since start. Each
+    /// may be a child the kill did not see.
+    pub fork_skipped: u64,
     /// The host isolation; `None` while none is attached.
     pub isolation: Option<IsoStatus>,
     /// The last action's result.
@@ -606,6 +610,7 @@ impl Default for ResponseStatus {
             thawed: 0,
             not_frozen: 0,
             refused: 0,
+            fork_skipped: 0,
             isolation: None,
             last: None,
         }
