@@ -747,6 +747,34 @@ fn self_protection_renders_suppressed_count_and_probe_shape() {
     );
 }
 
+/// `plan` replay needs every input of the evaluator: the opener's key is
+/// recorded when the kernel read one, and left out when it sent zero.
+#[test]
+fn policy_match_records_the_opener_key() {
+    let clock = FakeClock::at(&Timestamp::now().to_string());
+    let mut c = cache();
+    let mut m: RawPolicyMatch = zeroed();
+    m.hdr = header::<RawPolicyMatch>(KIND_POLICY_MATCH, 10, 1, 100, tags::AGENT);
+    m.class_id = 1;
+    m.action = 1;
+    m.opener = InodeKey { dev: 3, ino: 77 };
+    let l = c
+        .observe(RawEvent::PolicyMatch(m), &*clock)
+        .unwrap()
+        .lineage
+        .unwrap();
+    let o = l.opener.expect("opener recorded");
+    assert_eq!((o.device.as_str(), o.inode.as_str()), ("3", "77"));
+
+    m.opener = InodeKey { dev: 0, ino: 0 };
+    let l = c
+        .observe(RawEvent::PolicyMatch(m), &*clock)
+        .unwrap()
+        .lineage
+        .unwrap();
+    assert_eq!(l.opener, None);
+}
+
 /// W1: every kernel `policy_match` names its hook, and one from a hook that
 /// has a name also carries the directory the name is in.
 #[test]

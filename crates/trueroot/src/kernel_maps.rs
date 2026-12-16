@@ -13,8 +13,10 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use aya::Ebpf;
-use aya::maps::{HashMap as BpfHashMap, Map, MapData, MapError, PerCpuArray, RingBuf};
-use trueroot_common::{ArgKey, CatalogueEntry, FlagKey, InodeKey, WebUnitKey, drop_idx, maps};
+use aya::maps::{Array, HashMap as BpfHashMap, Map, MapData, MapError, PerCpuArray, RingBuf};
+use trueroot_common::{
+    ArgKey, CatalogueEntry, FlagKey, InodeKey, WebUnitKey, drop_idx, maps, xcount,
+};
 
 use crate::catalogue::{CatalogueKeys, CatalogueMaps};
 use crate::decode::seq_of;
@@ -183,6 +185,29 @@ impl SeqCounters {
             .get(&0, 0)
             .map_err(|e| io::Error::other(format!("map {}: {e}", maps::SEQ)))?;
         Ok(v.iter().copied().collect())
+    }
+}
+
+/// `XCOUNT`: the cross-hook counts (item 8 C, [`crate::xcheck`]).
+pub struct XCounters(Array<MapData, u64>);
+
+impl XCounters {
+    pub fn take(ebpf: &mut Ebpf) -> io::Result<Self> {
+        Ok(Self(
+            Array::try_from(take(ebpf, maps::XCOUNT)?).map_err(map_err(maps::XCOUNT))?,
+        ))
+    }
+
+    /// `(EXEC_OK, EXEC_TP)`. `EXEC_OK` is read first, so an exec that
+    /// completes between the two reads lowers the gap and never raises it.
+    pub fn read(&self) -> io::Result<(u64, u64)> {
+        let get = |idx| {
+            self.0
+                .get(&idx, 0)
+                .map_err(|e| io::Error::other(format!("map {}: {e}", maps::XCOUNT)))
+        };
+        let exec_ok = get(xcount::EXEC_OK)?;
+        Ok((exec_ok, get(xcount::EXEC_TP)?))
     }
 }
 

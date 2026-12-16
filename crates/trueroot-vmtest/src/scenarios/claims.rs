@@ -34,9 +34,14 @@ pub const CLAIMS: &[(&str, &[&str])] = &[
         "coverage",
         &["crates/trueroot-vmtest/src/scenarios/coverage.rs"],
     ),
+    // `trueroot plan` runs only in `plan_predicts_enforced_denials`.
     (
         "policy",
-        &["crates/trueroot-vmtest/src/scenarios/policy.rs"],
+        &[
+            "crates/trueroot-vmtest/src/scenarios/policy.rs",
+            "crates/trueroot/src/cli/plan.rs",
+            "crates/trueroot/src/replay.rs",
+        ],
     ),
     // `ecs.rs` imports helpers from `failure.rs`, so ecs claims it too.
     (
@@ -115,6 +120,7 @@ pub const CLAIMS: &[(&str, &[&str])] = &[
         "response",
         &[
             "crates/trueroot-vmtest/src/scenarios/response.rs",
+            "crates/trueroot-vmtest/src/bomb.rs",
             "crates/trueroot/src/cli/response.rs",
         ],
     ),
@@ -167,6 +173,7 @@ pub const RUN_ALL: &[&str] = &[
     "crates/trueroot/src/entity.rs",
     "crates/trueroot/src/forward.rs",
     "crates/trueroot/src/heartbeat.rs",
+    "crates/trueroot/src/integrity.rs",
     "crates/trueroot/src/kallsyms.rs",
     "crates/trueroot/src/kernel_maps.rs",
     "crates/trueroot/src/loader.rs",
@@ -186,6 +193,7 @@ pub const RUN_ALL: &[&str] = &[
     "crates/trueroot/src/task_storage.rs",
     "crates/trueroot/src/token_bucket.rs",
     "crates/trueroot/src/watchdog.rs",
+    "crates/trueroot/src/xcheck.rs",
     "crates/trueroot/src/cli/coverage.rs",
     "crates/trueroot/src/cli/enable_lsm.rs",
     "crates/trueroot/src/cli/enforce.rs",

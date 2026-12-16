@@ -12,12 +12,22 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
+use aya::maps::{Array, Map, MapData};
+use trueroot::clock::{Clock, SystemClock};
+use trueroot::loader::PinLayout;
+use trueroot::response::Marks;
+use trueroot::response::marks::PinnedMarks;
+use trueroot::response::pidfd::pidfd_open;
+use trueroot::response::skips::ForkSkips;
+use trueroot::task_storage::TaskStorageMap;
+use trueroot_common::{RESP_MODE_HOLD, SessionRef, TaskLineage, maps};
 use trueroot_events::{Closure, Event, Mode, Outcome, Phase, Response};
 
-use super::Scenario;
+use super::coverage::{coverage, is_coverage};
 use super::lineage::{AGENT, CATALOGUE, command, install_fixtures};
 use super::loader::{READY, fresh, start_ready};
-use crate::ctx::{Ctx, DaemonGuard, TRUEROOT_BIN};
+use super::{Scenario, T2_LEGS};
+use crate::ctx::{Ctx, DaemonGuard, PIN_ROOT, TRUEROOT_BIN};
 
 pub const SCENARIOS: &[Scenario] = &[
     s(
@@ -46,12 +56,46 @@ pub const SCENARIOS: &[Scenario] = &[
         "kill_lineage_spares_other_session",
         kill_lineage_spares_other_session,
     ),
+    t2(
+        "kill_lineage_fork_bomb_no_survivors",
+        kill_lineage_fork_bomb_no_survivors,
+    ),
+    t2("kill_lineage_clone_kinds", kill_lineage_clone_kinds),
+    t2(
+        "response_hooks_rejected_degrade",
+        response_hooks_rejected_degrade,
+    ),
+    t2(
+        "response_idle_fork_cost_reported",
+        response_idle_fork_cost_reported,
+    ),
+    t2("response_mark_scope", response_mark_scope),
+    t2(
+        "response_dry_run_leaves_no_mark",
+        response_dry_run_leaves_no_mark,
+    ),
+    t2(
+        "response_failed_fork_frees_storage",
+        response_failed_fork_frees_storage,
+    ),
+    t2(
+        "response_child_inherits_without_fork_program",
+        response_child_inherits_without_fork_program,
+    ),
 ];
 
 const fn s(name: &'static str, run: fn(&Ctx) -> Result<()>) -> Scenario {
     Scenario {
         name,
         distros: &[],
+        run,
+    }
+}
+
+const fn t2(name: &'static str, run: fn(&Ctx) -> Result<()>) -> Scenario {
+    Scenario {
+        name,
+        distros: T2_LEGS,
         run,
     }
 }
@@ -800,4 +844,808 @@ fn spares_other_session(ctx: &Ctx, sig: &str, sig_files: &dyn Fn() -> Vec<String
     let _ = a2.kill();
     let _ = a2.wait();
     Ok(())
+}
+
+/// The fork deny's link pin and its name in `hooks_attached`.
+const FORK_HOOK: &str = "resp_task_alloc";
+
+/// Live processes whose arguments are exactly `<argv0> helper <args>`.
+fn helpers(args: &[&str]) -> Vec<u32> {
+    let mut out = Vec::new();
+    for e in fs::read_dir("/proc").into_iter().flatten().flatten() {
+        let Some(pid) = e.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        if is_helper(pid, args) {
+            out.push(pid);
+        }
+    }
+    out
+}
+
+/// Whether `pid` is live and its arguments are `<argv0> helper <args>`.
+fn is_helper(pid: u32, args: &[&str]) -> bool {
+    let cmd = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+    let mut argv = cmd.strip_suffix(b"\0").unwrap_or(&cmd).split(|b| *b == 0);
+    let _argv0 = argv.next();
+    argv.next() == Some(b"helper".as_slice())
+        && argv.eq(args.iter().map(|a| a.as_bytes()))
+        && alive(pid)
+}
+
+/// The cgroup directory of `pid`, when it has one.
+fn cgroup_of(pid: u32) -> Option<String> {
+    fs::read_to_string(format!("/proc/{pid}/cgroup"))
+        .ok()?
+        .lines()
+        .find_map(|l| l.strip_prefix("0::").map(|p| format!("/sys/fs/cgroup{p}")))
+}
+
+/// A tagged session whose root execs `trueroot-vmtest helper <args>` in a
+/// transient scope with `TasksMax=2000`, so the VM survives a session the
+/// kill does not end. Returns the root and the scope's cgroup directory.
+/// The session is named to `kill-lineage` by the root's pid, not looked up
+/// in the event log, which these sessions fill.
+fn bomb_session(args: &[&str]) -> Result<(Child, String)> {
+    let script = format!(
+        "exec systemd-run --scope --quiet -p TasksMax=2000 trueroot-vmtest helper {}",
+        args.join(" ")
+    );
+    let mut child = command(&[AGENT, "-c", &script])
+        .spawn()
+        .context("spawning lt-agent")?;
+    let pid = child.id();
+    let started = wait_for("the helper running", || is_helper(pid, args))
+        .with_context(|| session_ps(pid))
+        .and_then(|()| {
+            let cg = cgroup_of(pid).context("no cgroup v2 line for the helper")?;
+            ensure!(cg.ends_with(".scope"), "the helper is in {cg}, not a scope");
+            Ok(cg)
+        });
+    match started {
+        Ok(cg) => Ok((child, cg)),
+        // Whatever did start is ended here: nobody else knows of it, and a
+        // session left running takes the CPU of every scenario after this.
+        Err(e) => {
+            if let Some(cg) = cgroup_of(pid).filter(|cg| cg.ends_with(".scope")) {
+                let _ = fs::write(format!("{cg}/cgroup.kill"), "1");
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            Err(e)
+        }
+    }
+}
+
+/// Ends whatever is left in the scope `cg` and reaps `root`. An error,
+/// with [`bomb_report`], when the root is not gone 10 s after its SIGKILL:
+/// the wait for it is bounded, so a task that cannot be killed fails the
+/// scenario and does not hang the run.
+fn end_bomb(mut root: Child, cg: &str, args: &[&str]) -> Result<()> {
+    let _ = fs::write(format!("{cg}/cgroup.kill"), "1");
+    for _ in 0..50 {
+        if helpers(args).is_empty() {
+            break;
+        }
+        let _ = command(&[
+            "pkill",
+            "-KILL",
+            "-f",
+            &format!("helper {}", args.join(" ")),
+        ])
+        .status();
+        sleep(Duration::from_millis(100));
+    }
+    let _ = root.kill();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if matches!(root.try_wait(), Ok(Some(_)) | Err(_)) {
+            return Ok(());
+        }
+        sleep(Duration::from_millis(50));
+    }
+    bail!(
+        "the session root {} is not gone 10 s after SIGKILL and cgroup.kill\n{}",
+        root.id(),
+        bomb_report(cg, root.id())
+    )
+}
+
+/// The first `n` lines of a `/proc` file, joined; empty when unreadable.
+fn head(path: &str, n: usize) -> String {
+    fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .take(n)
+        .map(str::trim)
+        .collect::<Vec<_>>()
+        .join(" | ")
+}
+
+/// One task for a report: state, what it sleeps in, its signal masks and
+/// its kernel stack.
+fn task_report(pid: u32, tid: u32) -> String {
+    let dir = format!("/proc/{pid}/task/{tid}");
+    let stat = fs::read_to_string(format!("{dir}/stat")).unwrap_or_default();
+    let state = stat
+        .rfind(')')
+        .and_then(|i| stat[i + 1..].split_ascii_whitespace().next())
+        .unwrap_or("?")
+        .to_owned();
+    let status = fs::read_to_string(format!("{dir}/status")).unwrap_or_default();
+    let sig: Vec<&str> = status
+        .lines()
+        .filter(|l| {
+            ["PPid", "SigPnd", "ShdPnd", "SigBlk"]
+                .iter()
+                .any(|k| l.starts_with(k))
+        })
+        .collect();
+    format!(
+        "    {pid}/{tid} {state} wchan {:?} {} stack: {}",
+        head(&format!("{dir}/wchan"), 1),
+        sig.join(" ").replace('\t', " "),
+        head(&format!("{dir}/stack"), 14)
+    )
+}
+
+/// What is left of a bomb session and what the daemon is doing, for the
+/// message of a kill that did not end: the scope's counters, the load, the
+/// first few members and every daemon thread with its run and wait times.
+/// It reads a few dozen files and no more, whatever the session's size:
+/// it runs while the session does, and may get as little CPU as the
+/// daemon did.
+fn bomb_report(cg: &str, root: u32) -> String {
+    let mut out = format!(
+        "scope {cg}: pids.current {:?}, cgroup.events {:?}, cgroup.freeze {:?}\n  \
+         loadavg {:?}, cpu pressure {:?}",
+        head(&format!("{cg}/pids.current"), 1),
+        head(&format!("{cg}/cgroup.events"), 4),
+        head(&format!("{cg}/cgroup.freeze"), 1),
+        head("/proc/loadavg", 1),
+        head("/proc/pressure/cpu", 1)
+    );
+    out += &format!("\n  root:\n{}", task_report(root, root));
+    let members: Vec<u32> = fs::read_to_string(format!("{cg}/cgroup.procs"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| l.parse().ok())
+        .collect();
+    out += &format!("\n  {} members in cgroup.procs; the first:", members.len());
+    for &pid in members.iter().take(4) {
+        out += &format!("\n{}", task_report(pid, pid));
+    }
+    let status = fs::read_to_string(crate::ctx::STATUS_PATH)
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok());
+    if let Some(pid) = status
+        .as_ref()
+        .and_then(|v| v["pid"].as_u64())
+        .and_then(|p| u32::try_from(p).ok())
+    {
+        out += &format!("\n  daemon {pid} threads (schedstat: ns run, ns waiting to run, slices):");
+        for t in fs::read_dir(format!("/proc/{pid}/task"))
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            if let Some(tid) = t.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) {
+                out += &format!(
+                    "\n{} comm {:?} schedstat {:?}",
+                    task_report(pid, tid),
+                    head(&format!("/proc/{pid}/task/{tid}/comm"), 1),
+                    head(&format!("/proc/{pid}/task/{tid}/schedstat"), 1)
+                );
+            }
+        }
+    }
+    out += &format!(
+        "\n  status.response: {}",
+        status.map_or_else(|| "unreadable".to_owned(), |v| v["response"].to_string())
+    );
+    out
+}
+
+/// How long a `kill-lineage` on a bomb may take to answer: the kill
+/// deadline (5 s), after which the reply is `pending`, and slack.
+const KILL_REPLY: Duration = Duration::from_secs(30);
+
+/// One kill of a session running `helper <args>`: the reply, the wall time
+/// of the command, and the members alive in `/proc` when it returned.
+fn kill_bomb(ctx: &Ctx, args: &[&str]) -> Result<(Response, Duration, Vec<u32>)> {
+    let (root, cg) = bomb_session(args)?;
+    sleep(Duration::from_millis(300));
+    // Counted from the scope, not from every command line in /proc: a read
+    // of a member's command line waits for its address space, which a
+    // session creating threads keeps locked.
+    let before = fs::read_to_string(format!("{cg}/cgroup.procs"))
+        .unwrap_or_default()
+        .lines()
+        .count();
+    let pid = root.id().to_string();
+    let start = Instant::now();
+    let Some(out) = ctx.trueroot_cli_within(
+        &["kill-lineage", "--pid", pid.as_str(), "--json"],
+        KILL_REPLY,
+    ) else {
+        let report = bomb_report(cg.as_str(), root.id());
+        let ended = end_bomb(root, cg.as_str(), args);
+        bail!(
+            "{before} members before; kill-lineage did not answer in {KILL_REPLY:?}\n{report}\n\
+             ending the session afterwards: {ended:?}"
+        );
+    };
+    let wall = start.elapsed();
+    let live = helpers(args);
+    end_bomb(root, cg.as_str(), args)?;
+    ensure!(
+        out.status.code() == Some(0),
+        "{before} members before; kill-lineage: {}",
+        show_out(&out)
+    );
+    let r: Response = serde_json::from_slice(&out.stdout)
+        .with_context(|| format!("parsing the reply: {}", show_out(&out)))?;
+    println!(
+        "{args:?}: {before} members, {wall:?}, outcome {:?}, closure {:?}, killed {:?}, counters {:?}, fork program skips so far {:?}",
+        r.outcome,
+        r.closure,
+        r.killed,
+        r.counters,
+        fork_skips()
+    );
+    Ok((r, wall, live))
+}
+
+/// The bound on one fork-bomb kill: 2 s with four CPUs or more, and the
+/// kill deadline (5 s) with fewer, where the 2000 members and the daemon
+/// share too few CPUs for 2 s to hold every time.
+fn bomb_bound(cpus: usize) -> Duration {
+    Duration::from_secs(if cpus >= 4 { 2 } else { 5 })
+}
+
+/// K-RESP-1: a fork bomb in a tagged session is dead, with no survivor in
+/// `/proc`, within [`bomb_bound`] of `kill-lineage`, 100 times out of 100,
+/// and the fork deny counted at least one denied fork each time.
+fn kill_lineage_fork_bomb_no_survivors(ctx: &Ctx) -> Result<()> {
+    const RUNS: usize = 100;
+    const ARGS: &[&str] = &["fork-bomb"];
+    let cpus = std::thread::available_parallelism().map_or(1, usize::from);
+    let bound = bomb_bound(cpus);
+    let d = begin(ctx, ENABLED)?;
+    let result = (|| {
+        let mut slowest = (Duration::ZERO, 0);
+        for run in 1..=RUNS {
+            let (r, wall, live) = kill_bomb(ctx, ARGS).with_context(|| format!("run {run}"))?;
+            ensure!(
+                matches!(r.closure, Some(Closure::ForkOnly | Closure::Full)),
+                "run {run}: closure {:?}, expected fork_only or full",
+                r.closure
+            );
+            ensure!(
+                r.outcome == Some(Outcome::Complete),
+                "run {run}: outcome {:?}",
+                r.outcome
+            );
+            ensure!(live.is_empty(), "run {run}: alive afterwards: {live:?}");
+            ensure!(
+                wall <= bound,
+                "run {run}: the kill took {wall:?} (bound {bound:?}, {cpus} CPUs)"
+            );
+            let denied = r.counters.as_ref().map_or(0, |c| c.denied_forks);
+            ensure!(denied > 0, "run {run}: denied_forks is {denied}");
+            if wall > slowest.0 {
+                slowest = (wall, run);
+            }
+        }
+        println!(
+            "slowest run: {} at {:?} (bound {bound:?}, {cpus} CPUs)",
+            slowest.1, slowest.0
+        );
+        wait_no_marks(ctx)
+    })();
+    let r = end(d);
+    result.and(r)
+}
+
+/// G-4: `vfork` (as `posix_spawn` makes it), `clone3` and thread creation
+/// all go through the fork deny. Per kind, 20 kills: each is complete with
+/// no member left in `/proc`, and at least one counts a deny.
+fn kill_lineage_clone_kinds(ctx: &Ctx) -> Result<()> {
+    const RUNS: usize = 20;
+    let d = begin(ctx, ENABLED)?;
+    let result = (|| {
+        for kind in ["vfork", "clone3", "thread"] {
+            let args = ["clone-loop", kind];
+            let mut counted = 0;
+            for run in 1..=RUNS {
+                let (r, _, live) =
+                    kill_bomb(ctx, &args).with_context(|| format!("{kind} run {run}"))?;
+                ensure!(
+                    r.outcome == Some(Outcome::Complete),
+                    "{kind} run {run}: outcome {:?}",
+                    r.outcome
+                );
+                ensure!(
+                    live.is_empty(),
+                    "{kind} run {run}: alive afterwards: {live:?}"
+                );
+                if r.counters
+                    .as_ref()
+                    .is_some_and(|c| c.denied_forks + c.self_kills > 0)
+                {
+                    counted += 1;
+                }
+            }
+            println!("{kind}: a deny was counted in {counted} of {RUNS} runs");
+            ensure!(counted > 0, "{kind}: no run counted a deny");
+        }
+        wait_no_marks(ctx)
+    })();
+    let r = end(d);
+    result.and(r)
+}
+
+/// The fork deny rejected by the verifier: the tier stays T2, the hook is
+/// in `hooks_failed`, `response.closure` reads `none`, coverage is degraded
+/// and names the hook, and a kill still ends the session (by
+/// stop-the-world) and says `closure: none`.
+fn response_hooks_rejected_degrade(ctx: &Ctx) -> Result<()> {
+    fresh()?;
+    install_fixtures()?;
+    ctx.install_test_catalogue(CATALOGUE);
+    let (d, status) = start_ready(ctx, ENABLED, &["--test-reject-program", FORK_HOOK])?;
+    let result = (|| {
+        ensure!(status["tier"] == "T2", "tier {} (want T2)", status["tier"]);
+        ensure!(
+            status["hooks_failed"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|h| h == FORK_HOOK)),
+            "hooks_failed {}",
+            status["hooks_failed"]
+        );
+        wait_for("status response.closure none", || {
+            ctx.status_json()
+                .is_ok_and(|st| st["response"]["closure"] == "none")
+        })
+        .with_context(|| {
+            format!(
+                "response {:?}",
+                ctx.status_json().map(|s| s["response"].clone())
+            )
+        })?;
+        // Coverage's "no fork closure" gap is not asserted: it is held
+        // back until the freeze probe reports, and no build has one yet.
+        let e = ctx
+            .wait_event(
+                |e| {
+                    is_coverage(e)
+                        && coverage(e)
+                            .is_some_and(|c| c.hooks_failed.iter().any(|h| h.hook == FORK_HOOK))
+                },
+                READY,
+            )
+            .with_context(|| format!("no coverage event listing {FORK_HOOK} in hooks_failed"))?;
+        let c = coverage(&e).context("coverage event without coverage")?;
+        println!("coverage: tier {} status {}", c.tier, c.status.as_str());
+        ensure!(c.tier == "T2", "coverage tier {} (want T2)", c.tier);
+        ensure!(
+            c.status.as_str() == "degraded",
+            "coverage status {} (want degraded)",
+            c.status.as_str()
+        );
+        let before = sleepers();
+        let (mut agent, session) =
+            tagged_session(ctx, &format!("{SLEEP} & {SLEEP} & exec {SLEEP}"))?;
+        let new = || -> Vec<u32> {
+            sleepers()
+                .into_iter()
+                .filter(|p| !before.contains(p))
+                .collect()
+        };
+        explained(wait_for("three sleepers", || new().len() == 3), &before)?;
+        let r = kill_json(ctx, &session)?;
+        ensure!(r.closure == Some(Closure::None), "closure {:?}", r.closure);
+        // Without closure a fork the kernel skipped the fork program for,
+        // anywhere on the host, makes the kill `partial`; status counts it.
+        let skipped = ctx.status_json()?["response"]["fork_skipped"]
+            .as_u64()
+            .context("no response.fork_skipped in status")?;
+        ensure!(
+            r.outcome == Some(Outcome::Complete) && skipped == 0
+                || r.outcome == Some(Outcome::Partial) && skipped > 0,
+            "outcome {:?} with {skipped} skipped fork(s)",
+            r.outcome
+        );
+        wait_for("the three gone", || new().is_empty())?;
+        let _ = agent.wait();
+        wait_no_marks(ctx)
+    })();
+    let r = end(d);
+    result.and(r)
+}
+
+/// The median cost of `fork` + `wait` of a child that exits at once, in
+/// nanoseconds, over `n` rounds.
+fn fork_median_ns(n: usize) -> Result<u128> {
+    let mut ns = Vec::with_capacity(n);
+    for _ in 0..n {
+        let start = Instant::now();
+        // SAFETY: the child calls only `_exit`.
+        let pid = unsafe { libc::fork() };
+        ensure!(pid >= 0, "fork: {}", std::io::Error::last_os_error());
+        if pid == 0 {
+            // SAFETY: async-signal-safe, and it does not return.
+            unsafe { libc::_exit(0) };
+        }
+        // SAFETY: plain wait for the child just made.
+        unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
+        ns.push(start.elapsed().as_nanos());
+    }
+    ns.sort_unstable();
+    Ok(ns[n / 2])
+}
+
+/// Prints the median `fork` + `wait` with no daemon, with the daemon and
+/// the fork deny rejected, and with the fork deny attached and no action
+/// in progress. Asserts nothing about the numbers.
+fn response_idle_fork_cost_reported(ctx: &Ctx) -> Result<()> {
+    const N: usize = 20_000;
+    fresh()?;
+    println!("no daemon: median {} ns", fork_median_ns(N)?);
+    let (d, _) = start_ready(ctx, ENABLED, &["--test-reject-program", FORK_HOOK])?;
+    let rejected = fork_median_ns(N);
+    drop(d);
+    fresh()?;
+    println!("daemon, {FORK_HOOK} rejected: median {} ns", rejected?);
+    let (d, status) = start_ready(ctx, ENABLED, &[])?;
+    let attached = fork_median_ns(N);
+    println!("hooks_attached: {}", status["hooks_attached"]);
+    drop(d);
+    fresh()?;
+    println!(
+        "daemon, {FORK_HOOK} attached, idle: median {} ns",
+        attached?
+    );
+    Ok(())
+}
+
+const PROBE: &str = "/run/w5-probe-";
+
+/// A tagged session whose root runs `helper fork-probe` into
+/// `PROBE<name>`; returns it with its session as the kernel holds it.
+fn probe_session(ctx: &Ctx, name: &str) -> Result<(Child, SessionRef)> {
+    use std::os::fd::AsRawFd;
+    let file = format!("{PROBE}{name}");
+    let _ = fs::remove_file(&file);
+    let (child, _) = tagged_session(
+        ctx,
+        &format!("exec trueroot-vmtest helper fork-probe {file}"),
+    )?;
+    wait_for("the probe's first line", || {
+        fs::read_to_string(&file).is_ok_and(|t| !t.is_empty())
+    })?;
+    let storage = MapData::from_pin(Path::new(PIN_ROOT).join("maps").join(maps::TASK_LINEAGE))
+        .map(TaskStorageMap::new)
+        .context("opening TASK_LINEAGE")?;
+    let fd = pidfd_open(child.id()).context("pidfd_open")?;
+    let session = storage
+        .get(fd.as_raw_fd())
+        .context("reading the probe's task storage")?
+        .context("the probe has no lineage")?
+        .agent_session;
+    ensure!(session.root_tgid != 0, "the probe has no agent session");
+    Ok((child, session))
+}
+
+/// The outcome of a fork the probe `name` started after this call: the
+/// line after the next one, since the next attempt may already be under
+/// way.
+fn probe_next(name: &str) -> Result<String> {
+    let file = format!("{PROBE}{name}");
+    let lines = || fs::read_to_string(&file).map_or(0, |t| t.lines().count());
+    let have = lines();
+    wait_for("two more probe lines", || lines() >= have + 2)?;
+    let text = fs::read_to_string(&file).context("reading the probe file")?;
+    Ok(text.lines().last().unwrap_or_default().to_owned())
+}
+
+fn end_probes(children: Vec<Child>) {
+    for mut c in children {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+    for name in ["a", "b"] {
+        let _ = fs::remove_file(format!("{PROBE}{name}"));
+    }
+}
+
+fn resp_active() -> Result<u32> {
+    let pin = Path::new(PIN_ROOT).join("maps").join(maps::RESP_ACTIVE);
+    let data = MapData::from_pin(&pin).with_context(|| format!("opening {}", pin.display()))?;
+    let a: Array<MapData, u32> = Array::try_from(Map::Array(data)).context("RESP_ACTIVE")?;
+    a.get(&0, 0).context("reading RESP_ACTIVE")
+}
+
+/// What a mark may refuse, and what removes it. With a live hold mark on
+/// session A: A's fork fails with `EPERM` and A lives; session B (lineage,
+/// no mark) and the harness (no lineage) fork as before. An expired mark
+/// refuses nothing. A mark that is in the maps when a daemon starts is
+/// removed by it, with `response_enabled` off as well, and A forks again.
+fn response_mark_scope(ctx: &Ctx) -> Result<()> {
+    let d = begin(ctx, ENABLED)?;
+    let mut children = Vec::new();
+    let result = mark_scope(ctx, d, &mut children);
+    end_probes(children);
+    let _ = command(&["pkill", "-KILL", "-f", PROBE]).status();
+    result.and_then(end)
+}
+
+fn mark_scope(ctx: &Ctx, d: DaemonGuard, children: &mut Vec<Child>) -> Result<DaemonGuard> {
+    const EPERM: &str = "errno 1";
+    const LEASE_NS: u64 = 120_000_000_000;
+    let (a, sa) = probe_session(ctx, "a")?;
+    let a_pid = a.id();
+    children.push(a);
+    let (b, sb) = probe_session(ctx, "b")?;
+    children.push(b);
+    ensure!(sa != sb, "both probes share a session");
+    let status = ctx.status_json()?;
+    ensure!(
+        status["hooks_attached"]
+            .as_array()
+            .is_some_and(|h| h.iter().any(|x| x == FORK_HOOK)),
+        "{FORK_HOOK} is not attached: {}",
+        status["hooks_attached"]
+    );
+    let now = || SystemClock.boot_ns().context("boot clock");
+    let mut marks = PinnedMarks::open(&PinLayout::default()).context("opening the mark maps")?;
+    ensure!(probe_next("a")? == "ok", "A cannot fork before any mark");
+
+    marks
+        .put(sa, RESP_MODE_HOLD, now()? + LEASE_NS)
+        .map_err(anyhow::Error::msg)?;
+    let got = probe_next("a")?;
+    ensure!(got == EPERM, "live hold mark: A's fork: {got}");
+    ensure!(alive(a_pid), "a hold mark killed A");
+    let got = probe_next("b")?;
+    ensure!(got == "ok", "live mark on A: B's fork: {got}");
+    ensure!(
+        command(&["true"]).status().is_ok_and(|s| s.success()),
+        "live mark on A: the harness cannot fork"
+    );
+    let denied = marks.get(sa).map_or(0, |m| m.denied_forks);
+    ensure!(denied > 0, "denied_forks is {denied}");
+
+    marks
+        .put(sa, RESP_MODE_HOLD, now()?.saturating_sub(1))
+        .map_err(anyhow::Error::msg)?;
+    let got = probe_next("a")?;
+    ensure!(got == "ok", "expired mark: A's fork: {got}");
+
+    // A daemon that dies leaves its mark; the next one removes it.
+    marks
+        .put(sa, RESP_MODE_HOLD, now()? + LEASE_NS)
+        .map_err(anyhow::Error::msg)?;
+    let got = probe_next("a")?;
+    ensure!(got == EPERM, "renewed mark: A's fork: {got}");
+    drop(d);
+    let got = probe_next("a")?;
+    ensure!(got == EPERM, "daemon killed, lease live: A's fork: {got}");
+    let (d, _) = start_ready(ctx, "", &[])?;
+    let left = marks.all();
+    ensure!(left.is_empty(), "marks after a restart: {left:?}");
+    let n = resp_active()?;
+    ensure!(n == 0, "RESP_ACTIVE after a restart: {n}");
+    let got = probe_next("a")?;
+    ensure!(got == "ok", "after a restart: A's fork: {got}");
+    Ok(d)
+}
+
+/// A dry run of `kill-lineage` writes no mark: none is in the maps after
+/// it, `RESP_ACTIVE` is 0, and the session's member forks through it and
+/// lives.
+fn response_dry_run_leaves_no_mark(ctx: &Ctx) -> Result<()> {
+    let d = begin(ctx, ENABLED)?;
+    let mut children = Vec::new();
+    let result = (|| {
+        let (a, sa) = probe_session(ctx, "a")?;
+        let pid = a.id();
+        children.push(a);
+        let marks = PinnedMarks::open(&PinLayout::default()).context("opening the mark maps")?;
+        let pid_arg = pid.to_string();
+        let out = ctx.trueroot_cli(&["kill-lineage", "--pid", &pid_arg, "--dry-run", "--json"]);
+        ensure!(
+            out.status.code() == Some(0),
+            "kill-lineage --dry-run: {}",
+            show_out(&out)
+        );
+        let r: Response = serde_json::from_slice(&out.stdout).context("parsing the reply")?;
+        ensure!(r.mode == Mode::Audit, "mode {:?}", r.mode);
+        ensure!(r.members.is_some_and(|n| n >= 1), "members {:?}", r.members);
+        let left = marks.all();
+        ensure!(left.is_empty(), "marks after a dry run: {left:?}");
+        ensure!(marks.get(sa).is_none(), "the session is marked");
+        let n = resp_active()?;
+        ensure!(n == 0, "RESP_ACTIVE after a dry run: {n}");
+        let got = probe_next("a")?;
+        ensure!(got == "ok", "after a dry run: A's fork: {got}");
+        // The probe forks every 100 ms: a mark put and taken away again
+        // by the dry run would have refused one of them.
+        let log = fs::read_to_string(format!("{PROBE}a")).context("reading the probe file")?;
+        ensure!(
+            log.lines().all(|l| l == "ok"),
+            "a fork was refused around the dry run: {log:?}"
+        );
+        ensure!(alive(pid), "the dry run killed the member");
+        Ok(())
+    })();
+    end_probes(children);
+    let _ = command(&["pkill", "-KILL", "-f", PROBE]).status();
+    let r = end(d);
+    result.and(r)
+}
+
+/// The lineage the kernel holds for `pid`, from its task storage.
+fn stored_lineage(pid: u32) -> Result<Option<TaskLineage>> {
+    use std::os::fd::AsRawFd;
+    let storage = MapData::from_pin(Path::new(PIN_ROOT).join("maps").join(maps::TASK_LINEAGE))
+        .map(TaskStorageMap::new)
+        .context("opening TASK_LINEAGE")?;
+    let fd = pidfd_open(pid).context("pidfd_open")?;
+    storage
+        .get(fd.as_raw_fd())
+        .with_context(|| format!("reading the task storage of {pid}"))
+}
+
+/// With the fork program not attached (`--test-no-fork-program`, standing
+/// in for a kernel that skips every run of it), the child of a tagged
+/// process still has its parent's session: `resp_task_alloc` wrote it.
+fn response_child_inherits_without_fork_program(ctx: &Ctx) -> Result<()> {
+    fresh()?;
+    install_fixtures()?;
+    ctx.install_test_catalogue(CATALOGUE);
+    let (d, status) = start_ready(ctx, ENABLED, &["--test-no-fork-program"])?;
+    let mut session = None;
+    let result = (|| {
+        ensure!(
+            status["hooks_attached"]
+                .as_array()
+                .is_some_and(|a| !a.iter().any(|h| h == "sched_process_fork")),
+            "hooks_attached {}",
+            status["hooks_attached"]
+        );
+        // Two commands, so the shell forks for the first.
+        let (child, _) = tagged_session(ctx, "sleep 300; true")?;
+        let pid = child.id();
+        session = Some(child);
+        let children = || {
+            fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"))
+                .unwrap_or_default()
+                .split_whitespace()
+                .filter_map(|c| c.parse::<u32>().ok())
+                .collect::<Vec<_>>()
+        };
+        wait_for("the session's child", || !children().is_empty())?;
+        let kid = children()[0];
+        let parent = stored_lineage(pid)?.context("the session root has no lineage")?;
+        ensure!(
+            parent.agent_session.root_tgid != 0,
+            "the root has no session"
+        );
+        let got =
+            stored_lineage(kid)?.with_context(|| format!("child {kid} of {pid} has no lineage"))?;
+        ensure!(
+            got.agent_session == parent.agent_session,
+            "child session {:?}, parent {:?}",
+            got.agent_session,
+            parent.agent_session
+        );
+        ensure!(
+            got.parent_tgid_at_fork == pid,
+            "parent_tgid_at_fork {} (want {pid})",
+            got.parent_tgid_at_fork
+        );
+        Ok(())
+    })();
+    if let Some(mut c) = session {
+        let _ = command(&["pkill", "-KILL", "-P", &c.id().to_string()]).status();
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+    let r = end(d);
+    result.and(r)
+}
+
+/// `SUnreclaim` of `/proc/meminfo`, in kB: slab memory the kernel cannot
+/// give back, which is where a leaked task storage element stays.
+fn sunreclaim_kb() -> Result<u64> {
+    let text = fs::read_to_string("/proc/meminfo").context("reading /proc/meminfo")?;
+    text.lines()
+        .find_map(|l| l.strip_prefix("SUnreclaim:"))
+        .and_then(|v| v.trim().trim_end_matches("kB").trim().parse().ok())
+        .context("no SUnreclaim line")
+}
+
+/// The growth of `SUnreclaim` (kB, may be negative) over `n` forks of a
+/// tagged process that all fail after `task_alloc`, with a daemon started
+/// with `extra`: from before the forks to its lowest in the 6 s after.
+fn failed_forks_growth_kb(ctx: &Ctx, n: u64, extra: &[&str]) -> Result<i64> {
+    const FILE: &str = "/run/w5-fork-fail";
+    fresh()?;
+    install_fixtures()?;
+    ctx.install_test_catalogue(CATALOGUE);
+    let (d, status) = start_ready(ctx, ENABLED, extra)?;
+    let _ = fs::remove_file(FILE);
+    let result = (|| {
+        // The run "with" the program has it attached, the other has not.
+        let attached = status["hooks_attached"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|h| h == FORK_HOOK));
+        ensure!(
+            attached == extra.is_empty(),
+            "{FORK_HOOK} attached: {attached}, daemon arguments {extra:?}"
+        );
+        let before = sunreclaim_kb()?;
+        let (mut child, _) = tagged_session(
+            ctx,
+            &format!(
+                "exec systemd-run --scope --quiet -p TasksMax=1 \
+                 trueroot-vmtest helper fork-fail {n} {FILE}"
+            ),
+        )?;
+        let done = wait_for("the failed forks", || Path::new(FILE).exists());
+        // Else `task_alloc` wrote nothing and the comparison shows nothing.
+        let tagged = stored_lineage(child.id());
+        // The lowest reading over 6 s: the kernel frees task storage after
+        // an RCU grace period and can hold a batch for 5 s before it does.
+        let mut after = sunreclaim_kb();
+        for _ in 0..12 {
+            sleep(Duration::from_millis(500));
+            after = after.and_then(|least| Ok(least.min(sunreclaim_kb()?)));
+        }
+        let failed = fs::read_to_string(FILE).unwrap_or_default();
+        let _ = child.kill();
+        let _ = child.wait();
+        done?;
+        ensure!(
+            tagged?.is_some_and(|l| l.agent_session.root_tgid != 0),
+            "the forking process has no session"
+        );
+        ensure!(
+            failed.trim().parse() == Ok(n),
+            "{} of {n} forks failed with EAGAIN",
+            failed.trim()
+        );
+        Ok(i64::try_from(after?).unwrap_or(i64::MAX) - i64::try_from(before).unwrap_or(0))
+    })();
+    let _ = fs::remove_file(FILE);
+    let r = end(d);
+    let kb = result?;
+    r?;
+    Ok(kb)
+}
+
+/// A fork that fails after `task_alloc` (here at the cgroup's task limit)
+/// leaves nothing behind: 300,000 of them by a tagged process grow the
+/// kernel's unreclaimable slab no more with `resp_task_alloc` attached than
+/// with it rejected. A task storage element per failed fork would be tens
+/// of MiB.
+fn response_failed_fork_frees_storage(ctx: &Ctx) -> Result<()> {
+    const N: u64 = 300_000;
+    const ALLOWED_KB: i64 = 8 * 1024;
+    let without = failed_forks_growth_kb(ctx, N, &["--test-reject-program", FORK_HOOK])?;
+    let with = failed_forks_growth_kb(ctx, N, &[])?;
+    println!(
+        "{N} failed forks: SUnreclaim grew {without} kB with {FORK_HOOK} rejected, {with} kB with it attached"
+    );
+    ensure!(
+        with - without <= ALLOWED_KB,
+        "{N} failed forks grew SUnreclaim by {with} kB with {FORK_HOOK} attached, {without} kB without"
+    );
+    Ok(())
+}
+
+/// How often the kernel has skipped `trueroot_fork` since it was loaded.
+fn fork_skips() -> Option<u64> {
+    ForkSkips::newest_loaded()?.read()
 }

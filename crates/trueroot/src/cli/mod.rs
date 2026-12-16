@@ -1,4 +1,5 @@
-//! The user-facing commands: `status`, `coverage`, `explain` (read-only),
+//! The user-facing commands: `status`, `coverage`, `explain`, `plan`
+//! (read-only),
 //! `policy check | apply`, `sigs list | add | remove`,
 //! `quarantine list | add | restore | purge`, `kill-lineage`, `freeze`,
 //! `thaw`, `isolate`, `fim`, `sigma check`,
@@ -17,6 +18,7 @@ pub mod enable_lsm;
 pub mod enforce;
 pub mod explain;
 pub mod fim;
+pub mod plan;
 pub mod policy;
 pub mod quarantine;
 pub mod response;

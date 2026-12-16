@@ -20,7 +20,7 @@ pub use coverage::{
 pub use ecs::FileHash;
 pub use ecs::{
     ArgvSource, BurstTrigger, Ecs, Effective, EffectiveUser, Event, EventMeta, File, GuardInfo,
-    Lineage, Mode, Parent, Process, Rule, SelfProtInfo, User, WebBurst,
+    Lineage, Mode, Opener, Parent, Process, Rule, SelfProtInfo, User, WebBurst,
 };
 pub use ecs::{AvAction, Scan};
 pub use fim::{
@@ -29,6 +29,8 @@ pub use fim::{
 };
 // W4 (network).
 pub use coverage::{NetDrops, NetworkCoverage};
+// Item 8 E (hook-site integrity).
+pub use coverage::{IntegrityCheck, IntegrityCoverage};
 // W5 (response).
 pub use coverage::{IsolationCoverage, ResponseCoverage};
 pub use ecs::{Destination, EgressMatch, NetConnect, NetCount, NetFlow, Network};
