@@ -231,9 +231,9 @@ impl Executor {
         if peer.uid != 0 {
             return Err(Refusal::NotRoot);
         }
-        let Some(enumerator) = self.enumerator.as_mut() else {
+        if self.enumerator.is_none() {
             return Err(Refusal::Unavailable("no sensor (Tx)".into()));
-        };
+        }
         match self.procs.lineage(peer.pid) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(Refusal::RequesterExited),
             Err(e) => {
@@ -246,42 +246,63 @@ impl Executor {
             }
             Ok(_) => {}
         }
-        let mut listed = None;
         if req.cmd.on_session() {
             let s = target_of(&*self.procs, &self.boot_id, req)?;
             // Zero and the daemon's own session are refused before listing.
             target::check(s, self.daemon_session, usize::MAX)?;
             r.session =
                 Some(EntityId::new(&self.boot_id, s.root_tgid, s.root_start_ns).to_string());
-            let (members, how) = enumerator
-                .members(s)
-                .map_err(|e| Refusal::Unavailable(format!("listing the members: {e}")))?;
-            target::check(s, self.daemon_session, members.len())?;
-            r.enumeration = Some(how);
-            r.members = Some(members.len() as u64);
-            r.member_sample = members
-                .iter()
-                .take(SAMPLE)
-                .map(|m| self.procs.describe(m))
-                .collect();
-            listed = Some(s);
+            if !dry && matches!(req.cmd, Command::KillLineage) && self.kill.is_some() {
+                // The mark goes in before the listing. The listing is the
+                // expensive step (the iterator is loaded for it), and a
+                // session that takes the CPU would hold off, for as long
+                // as it slows the daemon, the one write that stops it.
+                let now = self.doom(s, r)?;
+                let done = self
+                    .list(s, r)
+                    .and_then(|()| self.enforce_kill(s, peer, r, now));
+                if done.is_err() {
+                    if let Some(k) = self.kill.as_mut() {
+                        k.marks.remove(s);
+                    }
+                    self.publish_marks();
+                }
+                return done;
+            }
+            self.list(s, r)?;
         }
         if !dry {
-            return match (req.cmd, listed, self.kill.is_some()) {
-                (Command::KillLineage, Some(s), true) => self.enforce_kill(s, peer, r),
-                _ => Err(Refusal::NotImplemented),
-            };
+            return Err(Refusal::NotImplemented);
         }
         r.phase = Phase::Completed;
         Ok(())
     }
 
-    /// `kill_lineage` with response enabled: refuse a session another kill
-    /// holds; else mark it doomed, say `requested`, and run the rounds.
-    /// `Complete`/`Partial` removes the mark; `Pending` keeps it for
-    /// [`Self::tick`].
-    fn enforce_kill(&mut self, s: SessionRef, peer: Peer, r: &mut Response) -> Result<(), Refusal> {
-        let (Some(k), Some(e)) = (self.kill.as_mut(), self.enumerator.as_mut()) else {
+    /// Lists `s` into `r`: how it was listed, the count and a sample. A
+    /// session with no member is refused.
+    fn list(&mut self, s: SessionRef, r: &mut Response) -> Result<(), Refusal> {
+        let Some(enumerator) = self.enumerator.as_mut() else {
+            return Err(Refusal::Unavailable("no sensor (Tx)".into()));
+        };
+        let (members, how) = enumerator
+            .members(s)
+            .map_err(|e| Refusal::Unavailable(format!("listing the members: {e}")))?;
+        target::check(s, self.daemon_session, members.len())?;
+        r.enumeration = Some(how);
+        r.members = Some(members.len() as u64);
+        r.member_sample = members
+            .iter()
+            .take(SAMPLE)
+            .map(|m| self.procs.describe(m))
+            .collect();
+        Ok(())
+    }
+
+    /// Marks `s` doomed and returns the clock reading the mark's lease
+    /// starts at; refuses a session another kill holds, and leaves that
+    /// kill's mark as it is.
+    fn doom(&mut self, s: SessionRef, r: &mut Response) -> Result<u64, Refusal> {
+        let Some(k) = self.kill.as_mut() else {
             return Err(Refusal::NotImplemented);
         };
         let now = (k.clock)();
@@ -305,6 +326,27 @@ impl Executor {
             r.id.clone_from(&id);
             return Err(Refusal::AlreadyRunning(id));
         }
+        let until = lease::until(now, None, k.lease_s, k.lease_max_s);
+        k.marks
+            .put(s, RESP_MODE_DOOM, until)
+            .map_err(|e| Refusal::Unavailable(format!("marking the session: {e}")))?;
+        Ok(now)
+    }
+
+    /// `kill_lineage` with response enabled, on a session [`Self::doom`]
+    /// marked at `now`: say `requested` and run the rounds.
+    /// `Complete`/`Partial` removes the mark; `Pending` keeps it for
+    /// [`Self::tick`]. On a refusal the caller removes the mark.
+    fn enforce_kill(
+        &mut self,
+        s: SessionRef,
+        peer: Peer,
+        r: &mut Response,
+        now: u64,
+    ) -> Result<(), Refusal> {
+        let (Some(k), Some(e)) = (self.kill.as_mut(), self.enumerator.as_mut()) else {
+            return Err(Refusal::NotImplemented);
+        };
         let mut sig = (k.signaller)(s).map_err(Refusal::Unavailable)?;
         r.phase = Phase::Requested;
         emit(
@@ -313,10 +355,6 @@ impl Executor {
             r,
             Timestamp::now(),
         );
-        let until = lease::until(now, None, k.lease_s, k.lease_max_s);
-        k.marks
-            .put(s, RESP_MODE_DOOM, until)
-            .map_err(|e| Refusal::Unavailable(format!("marking the session: {e}")))?;
         self.actions.upsert(ActionRecord {
             id: r.id.clone(),
             action: ResponseAction::KillLineage.as_str().into(),
@@ -710,11 +748,13 @@ mod tests {
         members: Vec<MemberRec>,
         calls: Arc<AtomicUsize>,
         releases: Arc<AtomicUsize>,
+        log: Arc<Mutex<Vec<String>>>,
     }
 
     impl Enumerator for FakeEnum {
         fn members(&mut self, s: SessionRef) -> Result<(Vec<MemberRec>, Enumeration), String> {
             self.calls.fetch_add(1, Ordering::Relaxed);
+            self.log.lock().unwrap().push("list".into());
             let m = if s == T {
                 self.members.clone()
             } else {
@@ -734,6 +774,8 @@ mod tests {
         status: Arc<Mutex<ResponseStatus>>,
         calls: Arc<AtomicUsize>,
         releases: Arc<AtomicUsize>,
+        /// Every listing, and what a [`KillRig`] logs.
+        log: Arc<Mutex<Vec<String>>>,
     }
 
     fn members(n: u32) -> Vec<MemberRec> {
@@ -751,11 +793,13 @@ mod tests {
         let status = Arc::new(Mutex::new(ResponseStatus::default()));
         let calls = Arc::new(AtomicUsize::new(0));
         let releases = Arc::new(AtomicUsize::new(0));
+        let log: Arc<Mutex<Vec<String>>> = Arc::default();
         let e: Option<Box<dyn Enumerator + Send>> = (!tx).then(|| {
             Box::new(FakeEnum {
                 members: members(n),
                 calls: calls.clone(),
                 releases: releases.clone(),
+                log: log.clone(),
             }) as Box<dyn Enumerator + Send>
         });
         let x = Executor::new(
@@ -773,6 +817,7 @@ mod tests {
             status,
             calls,
             releases,
+            log,
         }
     }
 
@@ -1070,10 +1115,15 @@ mod tests {
     /// As [`kill_rig`]; every reading of the fork program's skips is
     /// `step` more than the one before.
     fn kill_rig_skipping(immortal: bool, step: u64) -> KillRig {
+        kill_rig_of(3, immortal, step)
+    }
+
+    /// As [`kill_rig_skipping`], for a session of `n` members.
+    fn kill_rig_of(n: u32, immortal: bool, step: u64) -> KillRig {
         let s2 = AtomicU64::new(100);
-        let mut r = rig(true);
+        let mut r = rig_with(true, false, n, HashMap::new());
         let marks: SharedMarks = Arc::new(Mutex::new(MarksOver::new(MemMaps::default())));
-        let log: Log = Arc::default();
+        let log: Log = r.log.clone();
         let clock = Arc::new(AtomicU64::new(START));
         let killed = Arc::new(Mutex::new(Vec::new()));
         let mortality = Arc::new(std::sync::atomic::AtomicBool::new(immortal));
@@ -1163,9 +1213,32 @@ mod tests {
             let mut k = kill_rig(false);
             let got = k.r.x.handle(&req(enabled_cmd, true), ROOT);
             assert_eq!(got.mode, Mode::Audit, "{enabled_cmd:?}");
-            assert_eq!(*k.log.lock().unwrap(), Vec::<String>::new());
+            assert_eq!(*k.log.lock().unwrap(), ["list"]);
             assert!(k.marks.lock().unwrap().all().is_empty());
         }
+    }
+
+    /// The mark is what stops the session's forks, and listing is the
+    /// expensive step (the iterator is loaded for it): a session that
+    /// takes the CPU must not be able to hold the mark off by slowing the
+    /// listing.
+    #[test]
+    fn kill_marks_before_it_lists() {
+        let mut k = kill_rig(false);
+        assert_eq!(kill(&mut k).outcome, Some(Outcome::Complete));
+        let log = k.log.lock().unwrap().clone();
+        assert_eq!(log.first().map(String::as_str), Some("put"), "{log:?}");
+        assert!(log.contains(&"list".to_string()), "{log:?}");
+    }
+
+    #[test]
+    fn a_kill_refused_after_the_mark_removes_it() {
+        let mut k = kill_rig_of(0, false, 0);
+        let got = kill(&mut k);
+        assert_eq!(got.phase, Phase::Refused, "{got:?}");
+        assert_eq!(*k.log.lock().unwrap(), ["put", "list", "remove"]);
+        assert!(k.marks.lock().unwrap().all().is_empty());
+        assert!(k.r.status.lock().unwrap().marks.is_empty());
     }
 
     #[test]
@@ -1285,9 +1358,9 @@ mod tests {
         let mut q = req(Command::KillLineage, false);
         q.session = Some(session_id(SessionRef { root_tgid: 99, ..T }));
         assert_eq!(k2.r.x.handle(&q, ROOT).phase, Phase::Refused);
+        assert!(k.log.lock().unwrap().is_empty(), "{:?}", k.log);
         for k in [k, k2] {
             assert!(k.marks.lock().unwrap().all().is_empty());
-            assert!(k.log.lock().unwrap().is_empty(), "{:?}", k.log);
         }
     }
 
