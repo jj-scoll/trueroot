@@ -7,6 +7,9 @@
 //! verifier always rejects, so they never appear in the kernel's program list.
 #![cfg_attr(target_arch = "bpf", no_std)]
 #![cfg_attr(target_arch = "bpf", no_main)]
+// `events::count_x`: the BPF target has no stable atomic add.
+#![cfg_attr(target_arch = "bpf", feature(core_intrinsics))]
+#![cfg_attr(target_arch = "bpf", allow(internal_features))]
 
 #[cfg(target_arch = "bpf")]
 mod ancestry;
@@ -77,9 +80,10 @@ pub static LICENSE: [u8; 13] = *b"Dual MIT/GPL\0";
 #[cfg(target_arch = "bpf")]
 mod programs {
     use aya_ebpf::{
-        macros::{btf_tracepoint, fentry, lsm},
-        programs::{BtfTracePointContext, FEntryContext, LsmContext},
+        macros::{btf_tracepoint, fentry, fexit, lsm},
+        programs::{BtfTracePointContext, FEntryContext, FExitContext, LsmContext},
     };
+    use trueroot_common::xcount;
 
     /// `response`, loaded on demand: lists the tasks that have an agent
     /// session. aya-ebpf-macros has no iterator macro; aya-obj keys on the
@@ -94,9 +98,55 @@ mod programs {
     /// `core` group: lineage at exec, and the `RawExec` record.
     #[btf_tracepoint(function = "sched_process_exec")]
     pub fn trueroot_exec(ctx: BtfTracePointContext) -> i32 {
+        // Item 8 C: counted before anything can return early, so the count
+        // is the times this program ran.
+        crate::events::count_x(xcount::EXEC_TP);
         // SAFETY: this is the sched_process_exec tracepoint.
         unsafe { crate::exec::on_exec(&ctx) };
         0
+    }
+
+    /// Item 8 C, the trampoline side: one per exec that succeeded, which is
+    /// when `sched_process_exec` fired. Optional; the loader attaches the
+    /// first of these three whose function has the prototype it reads.
+    /// `bprm_execve` with one parameter: the return value is context slot 1
+    /// (`bpf_get_func_ret` needs 5.17, so the slot is fixed per program).
+    #[fexit(function = "bprm_execve")]
+    pub fn trueroot_xok(ctx: FExitContext) -> i32 {
+        if ctx.arg::<i32>(1) == 0 {
+            crate::events::count_x(xcount::EXEC_OK);
+        }
+        0
+    }
+
+    /// [`trueroot_xok`] for `bprm_execve` with four parameters (older
+    /// kernels): the return value is slot 4.
+    #[fexit(function = "bprm_execve")]
+    pub fn trueroot_xok4(ctx: FExitContext) -> i32 {
+        if ctx.arg::<i32>(4) == 0 {
+            crate::events::count_x(xcount::EXEC_OK);
+        }
+        0
+    }
+
+    /// [`trueroot_xok`]'s fallback, on `begin_new_exec` (one parameter). A
+    /// binary loader that fails after it counts here and fires no
+    /// tracepoint.
+    #[fexit(function = "begin_new_exec")]
+    pub fn trueroot_xbne(ctx: FExitContext) -> i32 {
+        if ctx.arg::<i32>(1) == 0 {
+            crate::events::count_x(xcount::EXEC_OK);
+        }
+        0
+    }
+
+    /// Loaded in place of the `bprm_execve` exec count only under the
+    /// daemon's `--test-reject-program bprm_execve`: the count attaches to
+    /// `begin_new_exec`.
+    #[fexit(function = "bprm_execve")]
+    pub fn test_reject_fexit(_ctx: FExitContext) -> i32 {
+        #[allow(clippy::empty_loop)]
+        loop {}
     }
 
     /// `core` group: one round per binary handler (`#!` scripts).
