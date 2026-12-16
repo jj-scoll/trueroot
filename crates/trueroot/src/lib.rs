@@ -28,6 +28,7 @@ pub mod net_stats;
 pub mod pipeline;
 pub mod policy_maps;
 pub mod probe;
+pub mod replay;
 pub mod response;
 pub mod ring_seq;
 pub mod secure;

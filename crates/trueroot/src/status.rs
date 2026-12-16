@@ -75,6 +75,11 @@ pub struct PolicyStatus {
     /// hook names). Not written to `status.json`, as `objects`.
     #[serde(skip)]
     pub class_hooks: Vec<(String, Vec<String>)>,
+    /// One signature per file rule of that policy
+    /// (`replay::watch_signatures`), sorted. Not written to `status.json`,
+    /// as `objects`: it reaches the coverage event.
+    #[serde(skip)]
+    pub watched: Vec<String>,
     /// The `[launch_guard]` mode of that policy; `None` without the
     /// table. Not written to `status.json`: it decides `launch_guard`.
     #[serde(skip)]

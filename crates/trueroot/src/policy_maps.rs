@@ -970,6 +970,8 @@ pub struct PolicyRuntime<B: MapBackend> {
     coverage: Vec<ObjectCoverage>,
     /// The hooks each class of the policy in force listens on.
     class_hooks: Vec<(String, Vec<String>)>,
+    /// The rule signatures of the policy in force (`PolicyStatus::watched`).
+    watched: Vec<String>,
     /// The `[launch_guard]` mode of the policy in force.
     launch_mode: Option<u32>,
     /// Whether the policy in force has a deny-class collision.
@@ -998,12 +1000,14 @@ impl<B: MapBackend> PolicyRuntime<B> {
                 last_error: None,
                 objects: Vec::new(),
                 class_hooks: Vec::new(),
+                watched: Vec::new(),
                 launch_mode: None,
                 collision: false,
                 untagged_entries: 0,
             })),
             coverage: Vec::new(),
             class_hooks: Vec::new(),
+            watched: Vec::new(),
             launch_mode: None,
             collision: false,
             untagged_entries: 0,
@@ -1093,6 +1097,12 @@ impl<B: MapBackend> PolicyRuntime<B> {
                 );
                 self.coverage = coverage;
                 self.class_hooks = class_hooks(&c);
+                self.watched = crate::replay::watch_signatures(&p)
+                    .into_iter()
+                    .map(|(_, signature)| signature)
+                    .collect();
+                self.watched.sort();
+                self.watched.dedup();
                 self.launch_mode = c.launch.as_ref().map(|l| l.cfg.mode);
                 self.collision = deny_collision(&p, &c);
                 self.untagged_entries = c.untagged_obj.len() as u64;
@@ -1106,6 +1116,7 @@ impl<B: MapBackend> PolicyRuntime<B> {
                 s.generation = *g;
                 s.objects.clone_from(&self.coverage);
                 s.class_hooks.clone_from(&self.class_hooks);
+                s.watched.clone_from(&self.watched);
                 s.launch_mode = self.launch_mode;
                 s.collision = self.collision;
                 s.untagged_entries = self.untagged_entries;
