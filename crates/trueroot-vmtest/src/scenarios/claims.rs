@@ -158,6 +158,9 @@ pub const RUN_ALL: &[&str] = &[
     // The rest of the daemon: each of these runs in every scenario's daemon
     // (event pipeline, sinks, status, loader, maps, the always-on flow
     // tracker) or is called from `daemon.rs`.
+    // Every daemon start writes `AV_CONFIG` and, where the `av` hook
+    // attached, takes the deny table, with the antivirus on or off.
+    "crates/trueroot/src/av/kernel.rs",
     "crates/trueroot/src/boot_assess.rs",
     "crates/trueroot/src/btf.rs",
     "crates/trueroot/src/canary.rs",

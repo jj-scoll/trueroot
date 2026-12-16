@@ -119,6 +119,13 @@ offsets! {
     OFF_IATTR_UID,
     /// `iattr.ia_gid` (`kgid_t`; in an anonymous union on 6.x).
     OFF_IATTR_GID,
+    /// W2: the seconds of the inode's change time (`i_ctime.tv_sec`,
+    /// `__i_ctime.tv_sec` or `i_ctime_sec`, by kernel).
+    OFF_INODE_CTIME_SEC,
+    /// W2: its nanoseconds (`tv_nsec` or `i_ctime_nsec`); the low 32 bits.
+    OFF_INODE_CTIME_NSEC,
+    /// W2: `inode.i_size`.
+    OFF_INODE_SIZE,
 }
 
 /// The value of an offset global.
