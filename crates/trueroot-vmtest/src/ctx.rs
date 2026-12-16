@@ -322,6 +322,31 @@ impl Ctx {
             .unwrap_or_else(|e| panic!("running {} {args:?}: {e}", self.bin.display()))
     }
 
+    /// As [`Ctx::trueroot_cli`], but gives the command `limit` to end.
+    /// `None` when it did not; it has then been killed.
+    pub fn trueroot_cli_within(&self, args: &[&str], limit: Duration) -> Option<Output> {
+        let child = Command::new(&self.bin)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap_or_else(|e| panic!("running {} {args:?}: {e}", self.bin.display()));
+        let pid = child.id();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(child.wait_with_output());
+        });
+        if let Ok(out) = rx.recv_timeout(limit) {
+            return Some(out.unwrap_or_else(|e| panic!("waiting for {args:?}: {e}")));
+        }
+        // SAFETY: plain kill of the child just spawned, which the thread
+        // above has not reaped (it is still waiting).
+        unsafe { libc::kill(pid.cast_signed(), libc::SIGKILL) };
+        let _ = rx.recv_timeout(Duration::from_secs(5));
+        None
+    }
+
     /// Waits for an exec event whose executable's file name is `name` and
     /// whose lineage carries `tag` (`trueroot-vmtest expect-tag`). On
     /// timeout the error lists every exec of `name` seen, with its tags.
