@@ -578,6 +578,11 @@ pub struct CrossHookStatus {
     /// tamper.
     #[serde(default)]
     pub recursion_misses: u64,
+    /// Runs of the `sched_process_exec` program the kernel skipped for the
+    /// same reason: execs trueroot did not see. A rise of the gap by these
+    /// is not tamper.
+    #[serde(default)]
+    pub tp_recursion_misses: u64,
 }
 
 /// `status.json` `canary`: the last verdict and the counters since start.

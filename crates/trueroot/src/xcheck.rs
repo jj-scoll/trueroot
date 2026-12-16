@@ -36,9 +36,11 @@
 //! loss is reported once and the gap coming back is not the opposite
 //! verdict.
 //!
-//! Two falls are explained and are no verdict, as far as they go: runs the
-//! kernel says it skipped (the program's `recursion_misses`), and execs a
-//! tracer is holding. A traced exec stops (`PTRACE_EVENT_EXEC`) after the
+//! Runs the kernel says it skipped (each program's `recursion_misses`)
+//! are explained and are no verdict, as far as they go: the trampoline
+//! program's explain a fall, the tracepoint program's a rise (those are
+//! execs trueroot did not see, on a kernel that runs tracepoint programs
+//! preemptibly, but nobody hid them). So are execs a tracer is holding. A traced exec stops (`PTRACE_EVENT_EXEC`) after the
 //! tracepoint and before `bprm_execve` returns, for as long as the tracer
 //! likes, so a fall of K is weighed against the tasks in a tracing stop.
 //! A window that may be held execs is never a reference: the first one is
@@ -64,13 +66,25 @@ pub const EPOCH: usize = 60;
 /// References kept: with [`EPOCH`], the hour K is counted over.
 pub const HISTORY: usize = 60;
 
+/// Runs the kernel skipped because the program was already running on
+/// that CPU (`bpf_prog_info.recursion_misses`), for each of the two
+/// counting programs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Misses {
+    /// The fexit program: each is a count `EXEC_OK` may lack.
+    pub trampoline: u64,
+    /// The `sched_process_exec` program: each is an exec `EXEC_TP` lacks,
+    /// and that trueroot did not see.
+    pub tracepoint: u64,
+}
+
 /// Where the gap was at one time: the lowest and highest sample of that
-/// window, and the trampoline program's skipped runs by then.
+/// window, and the two programs' skipped runs by then.
 #[derive(Debug, Clone, Copy)]
 struct Reference {
     low: i64,
     high: i64,
-    misses: u64,
+    misses: Misses,
 }
 
 /// The rise or fall that is tamper, by the function the trampoline count
@@ -107,6 +121,8 @@ pub struct Snapshot {
     pub lost_execs: u64,
     /// Runs of the trampoline program the kernel skipped.
     pub recursion_misses: u64,
+    /// Runs of the `sched_process_exec` program the kernel skipped.
+    pub tp_recursion_misses: u64,
 }
 
 /// The state machine; one [`XCheck::observe`] per tick.
@@ -120,7 +136,7 @@ pub struct XCheck {
     /// Readings since the newest reference.
     since: usize,
     last: (u64, u64),
-    misses: u64,
+    misses: Misses,
 }
 
 impl XCheck {
@@ -132,12 +148,12 @@ impl XCheck {
             history: VecDeque::with_capacity(HISTORY),
             since: 0,
             last: (0, 0),
-            misses: 0,
+            misses: Misses::default(),
         }
     }
 
-    /// One reading of the two counters, with `misses`, the runs of the
-    /// trampoline program the kernel has skipped so far. `held` counts the
+    /// One reading of the two counters, with `misses`, the runs of the two
+    /// programs the kernel has skipped so far. `held` counts the
     /// tasks in a tracing stop; it is called for the first reference and
     /// then only when the gap has fallen.
     /// The tamper this reading completes, if any.
@@ -145,13 +161,16 @@ impl XCheck {
         &mut self,
         exec_ok: u64,
         exec_tp: u64,
-        misses: u64,
+        misses: Misses,
         held: impl FnOnce() -> u64,
     ) -> Option<Tamper> {
         self.last = (exec_ok, exec_tp);
-        // The kernel's count only grows: a reading that failed (0) is the
+        // The kernel's counts only grow: a reading that failed (0) is the
         // last one again.
-        let misses = self.misses.max(misses);
+        let misses = Misses {
+            trampoline: self.misses.trampoline.max(misses.trampoline),
+            tracepoint: self.misses.tracepoint.max(misses.tracepoint),
+        };
         self.misses = misses;
         if self.window.len() == WINDOW {
             self.window.pop_front();
@@ -185,14 +204,19 @@ impl XCheck {
         let from = |f: fn(&Reference) -> i64| self.history.iter().map(f);
         let rise = min.saturating_sub(from(|r| r.high).min().unwrap_or(max));
         let fall = from(|r| r.low).max().unwrap_or(min).saturating_sub(max);
-        let skipped = self.history.iter().map(|r| r.misses).min();
-        let skipped = signed(misses.saturating_sub(skipped.unwrap_or(misses)));
+        let since = |now: u64, f: fn(&Reference) -> u64| {
+            let then = self.history.iter().map(f).min().unwrap_or(now);
+            signed(now.saturating_sub(then))
+        };
+        let skipped = since(misses.trampoline, |r| r.misses.trampoline);
+        let unseen = since(misses.tracepoint, |r| r.misses.tracepoint);
         let mut ask = Some(held);
         let mut count = None;
         let mut held = || *count.get_or_insert_with(|| ask.take().map_or(0, |f| signed(f())));
-        let tamper = if rise >= self.k {
+        let tamper = if rise.saturating_sub(unseen) >= self.k {
             for r in &mut self.history {
                 r.high = r.high.max(min);
+                r.misses.tracepoint = misses.tracepoint;
             }
             Some(Tamper::HookStarved)
         } else if fall.saturating_sub(skipped) >= self.k
@@ -200,7 +224,7 @@ impl XCheck {
         {
             for r in &mut self.history {
                 r.low = r.low.min(max);
-                r.misses = misses;
+                r.misses.trampoline = misses.trampoline;
             }
             Some(Tamper::TrampolineStarved)
         } else {
@@ -239,7 +263,8 @@ impl XCheck {
             window_min_gap: min,
             baseline: self.baseline,
             lost_execs: lost.unsigned_abs(),
-            recursion_misses: self.misses,
+            recursion_misses: self.misses.trampoline,
+            tp_recursion_misses: self.misses.tracepoint,
         }
     }
 }
@@ -275,6 +300,7 @@ pub fn status(variant: &str, snap: &Snapshot) -> crate::status::CrossHookStatus 
         baseline: snap.baseline,
         lost_execs: snap.lost_execs,
         recursion_misses: snap.recursion_misses,
+        tp_recursion_misses: snap.tp_recursion_misses,
     }
 }
 
@@ -299,6 +325,7 @@ mod tests {
                 baseline: Some(0),
                 lost_execs: 4,
                 recursion_misses: 0,
+                tp_recursion_misses: 0,
             }
         );
     }
@@ -310,7 +337,7 @@ mod tests {
         let back: Status = serde_json::from_value(old).unwrap();
         assert_eq!(back.cross_hook, None);
         let mut x = XCheck::new(5);
-        x.observe(7, 9, 0, || 0);
+        x.observe(7, 9, Misses::default(), || 0);
         let s = Status {
             cross_hook: Some(status("begin_new_exec", &x.snapshot())),
             ..Status::default()
@@ -318,7 +345,7 @@ mod tests {
         let json = serde_json::to_string(&s).unwrap();
         assert!(
             json.contains(
-                r#""cross_hook":{"variant":"begin_new_exec","exec_ok":7,"exec_tp":9,"gap":-2,"window_min_gap":-2,"lost_execs":0,"recursion_misses":0}"#
+                r#""cross_hook":{"variant":"begin_new_exec","exec_ok":7,"exec_tp":9,"gap":-2,"window_min_gap":-2,"lost_execs":0,"recursion_misses":0,"tp_recursion_misses":0}"#
             ),
             "{json}"
         );
@@ -328,7 +355,7 @@ mod tests {
     /// Feeds `gaps` as (`100 + gap`, 100) readings; the verdict of each.
     fn feed(x: &mut XCheck, gaps: &[i64]) -> Vec<Option<Tamper>> {
         gaps.iter()
-            .map(|g| x.observe(100u64.wrapping_add_signed(*g), 100, 0, || 0))
+            .map(|g| x.observe(100u64.wrapping_add_signed(*g), 100, Misses::default(), || 0))
             .collect()
     }
 
@@ -460,7 +487,12 @@ mod tests {
         let mut v = Vec::new();
         for i in 0..3 * WINDOW as u64 {
             // Both counters cross u64::MAX together, one exec a tick.
-            v.push(x.observe(start.wrapping_add(i), start.wrapping_add(i), 0, || 0));
+            v.push(x.observe(
+                start.wrapping_add(i),
+                start.wrapping_add(i),
+                Misses::default(),
+                || 0,
+            ));
         }
         assert!(fired(&v).is_empty(), "{v:?}");
         let s = x.snapshot();
@@ -484,7 +516,7 @@ mod tests {
     #[test]
     fn the_snapshot_carries_the_last_reading() {
         let mut x = XCheck::new(3);
-        x.observe(1000, 998, 0, || 0);
+        x.observe(1000, 998, Misses::default(), || 0);
         let s = x.snapshot();
         assert_eq!((s.exec_ok, s.exec_tp, s.gap), (1000, 998, 2));
         assert_eq!(s.window_min_gap, 2);
@@ -499,7 +531,14 @@ mod tests {
     /// `n` readings at `gap`, with `held` tasks stopped under ptrace.
     fn hold(x: &mut XCheck, gap: i64, held: u64, n: usize) -> Vec<Tamper> {
         (0..n)
-            .filter_map(|_| x.observe(100u64.wrapping_add_signed(gap), 100, 0, || held))
+            .filter_map(|_| {
+                x.observe(
+                    100u64.wrapping_add_signed(gap),
+                    100,
+                    Misses::default(),
+                    || held,
+                )
+            })
             .collect()
     }
 
@@ -568,10 +607,15 @@ mod tests {
             .chain([5; 11])
             .enumerate()
         {
-            x.observe(100u64.wrapping_add_signed(gap), 100, 0, || {
-                asked.push(i);
-                0
-            });
+            x.observe(
+                100u64.wrapping_add_signed(gap),
+                100,
+                Misses::default(),
+                || {
+                    asked.push(i);
+                    0
+                },
+            );
         }
         assert_eq!(asked, [WINDOW - 1]);
     }
@@ -618,7 +662,13 @@ mod tests {
     fn skipped_trampoline_runs_are_not_a_fall() {
         let at = |x: &mut XCheck, gap: i64, misses: u64, n: usize| -> Vec<Tamper> {
             (0..n)
-                .filter_map(|_| x.observe(100u64.wrapping_add_signed(gap), 100, misses, || 0))
+                .filter_map(|_| {
+                    let misses = Misses {
+                        trampoline: misses,
+                        tracepoint: 0,
+                    };
+                    x.observe(100u64.wrapping_add_signed(gap), 100, misses, || 0)
+                })
                 .collect()
         };
         let mut x = XCheck::new(3);
@@ -674,7 +724,13 @@ mod tests {
     fn a_failed_reading_of_the_skipped_runs_changes_nothing() {
         let at = |x: &mut XCheck, gap: i64, misses: u64, n: usize| -> Vec<Tamper> {
             (0..n)
-                .filter_map(|_| x.observe(100u64.wrapping_add_signed(gap), 100, misses, || 0))
+                .filter_map(|_| {
+                    let misses = Misses {
+                        trampoline: misses,
+                        tracepoint: 0,
+                    };
+                    x.observe(100u64.wrapping_add_signed(gap), 100, misses, || 0)
+                })
                 .collect()
         };
         let mut x = XCheck::new(3);
@@ -700,5 +756,33 @@ mod tests {
             fired.extend(hold(&mut x, 3, 0, 2 * WINDOW));
             assert_eq!(fired.len(), want, "{before_step}: {fired:?}");
         }
+    }
+
+    /// Seen on the fedora leg under an exec flood: a kernel that runs
+    /// tracepoint programs preemptibly skips the exec program when it is
+    /// already running on the CPU. Those skips explain a rise, and no
+    /// more of it.
+    #[test]
+    fn skipped_tracepoint_runs_are_not_a_rise() {
+        let at = |x: &mut XCheck, gap: i64, tracepoint: u64, n: usize| -> Vec<Tamper> {
+            (0..n)
+                .filter_map(|_| {
+                    let misses = Misses {
+                        trampoline: 0,
+                        tracepoint,
+                    };
+                    x.observe(100u64.wrapping_add_signed(gap), 100, misses, || 0)
+                })
+                .collect()
+        };
+        let mut x = XCheck::new(3);
+        assert!(at(&mut x, 0, 2, WINDOW).is_empty());
+        // Long enough for that window to become a reference.
+        assert!(at(&mut x, 18, 20, 2 * EPOCH).is_empty(), "18 skipped");
+        assert!(at(&mut x, 18, 0, WINDOW).is_empty(), "a failed reading");
+        assert_eq!(at(&mut x, 21, 20, WINDOW), [Tamper::HookStarved]);
+        assert!(at(&mut x, 21, 20, 3 * WINDOW).is_empty(), "fired again");
+        assert_eq!(x.snapshot().tp_recursion_misses, 20);
+        assert_eq!(x.snapshot().lost_execs, 21);
     }
 }
