@@ -1524,6 +1524,8 @@ File integrity (W3) is off unless `fim_enabled = true`.
   the pid and the lineage, so the kill still reaches it.
 - **Below T2, or with the hook rejected, there is no closure.**
   `response.closure` reads `none` and the kill uses stop-the-world rounds.
+  The inherit-only programs below keep a child in its session; they deny
+  nothing.
   A kernel where `task_alloc` does not attach reads the same. Coverage does
   not yet list the missing closure as a permanent gap: that line is held
   back until the freeze probe reports, and the probe is not built. A
@@ -1550,27 +1552,71 @@ File integrity (W3) is off unless `fim_enabled = true`.
   program does not read `LINEAGE_BY_TGID`: a member whose task storage
   could not be allocated is not refused, and a row an earlier process left
   under a reused pid refuses nobody.
-- **Without the hook, a fork can leave the session.** Lineage is inherited
-  by a tracing program on `sched_process_fork`. The kernel does not run a
-  tracing program on a CPU where it is already running, which happens when
-  it was preempted mid-run; it counts the skip (`recursion_misses` in the
-  program's fdinfo) and the child gets nothing. On a preemptible kernel
-  (Fedora, 7.2, `PREEMPT_LAZY`) a 2000-task fork bomb caused thousands of
-  skips in 100 runs; on Ubuntu 24.04, AlmaLinux 9 and Debian 12 the
-  scenarios saw none fail this way. Where `resp_task_alloc` is attached it
-  gives the new task its lineage as well, so the session keeps the child:
-  it is listed, refused and killed
-  (`response_child_inherits_without_fork_program`). Such a child has no
-  `LINEAGE_BY_TGID` row and no fork event. Below T2, or with the hook
-  rejected, the child and everything it forks are outside the session and
-  `kill-lineage` cannot list them. A kill without fork closure therefore
-  reads the skip count before and after: if it rose, or cannot be read,
-  the outcome is `partial`, not `complete`, and `status` adds the number
-  to `response.fork_skipped`. The count is host-wide, so a skipped fork of
-  an unrelated process makes the kill `partial` as well. Skips before the
-  kill began are not counted: a child that left the session earlier is
-  not listed, and the kill of the members that are can still report
-  `complete`.
+- **Where no LSM program is on `task_alloc`, a fork can leave the
+  session.** Lineage is inherited by a tracing program on
+  `sched_process_fork`. The kernel does not run a tracing program on a CPU
+  where it is already running, which happens when it was preempted
+  mid-run; it counts the skip (`recursion_misses` in the program's fdinfo)
+  and the child gets nothing. On a preemptible kernel (Fedora, 7.2,
+  `PREEMPT_LAZY`) a 2000-task fork bomb caused thousands of skips in 100
+  runs; on Ubuntu 24.04, AlmaLinux 9 and Debian 12 the scenarios saw none
+  fail this way. One more program gives the new task its lineage earlier,
+  at `task_alloc`, and `status.json` `response.inheritance` lists which is
+  attached, before `sched_process_fork`:
+  - `resp_task_alloc`, the fork deny, where it attaches
+    (`response_child_inherits_without_fork_program`).
+  - `inherit_task_alloc`, at T2 where the fork deny was rejected or did
+    not attach: an LSM program that only copies the lineage (no deny, no
+    signal, no map but the lineage storage). It is optional as the fork
+    deny is: a kernel that rejects it keeps its tier and lists it in
+    `hooks_failed` (`response_inherit_only_without_fork_deny`,
+    `kill_lineage_fork_bomb_inherit_only`). It is not attempted where the
+    fork deny is attached.
+  - `security_task_alloc`, an fentry program with the same body, where
+    neither LSM program is attached: below T2, or at T2 when both failed
+    (`response_inherit_twin_below_t2`). It is a tracing program and the
+    kernel can skip it as it skips the fork program. The two are skipped
+    independently (the kernel keeps the "already running" mark per
+    program), so a child is lost only when both were skipped for its
+    fork. trueroot reads the fork program's skip count only.
+  A child that got its lineage at `task_alloc` and not from the fork
+  program has no `LINEAGE_BY_TGID` row and no fork event; it is listed,
+  refused (with the fork deny) and killed all the same. Where only the
+  fork program is attached, a child it was skipped for and everything
+  that child forks are outside the session and `kill-lineage` cannot list
+  them. Coverage lists a host with no LSM program on `task_alloc` as a
+  permanent gap that names the programs attached; like the missing
+  closure, that line is held back until the freeze probe reports.
+- **A kill without fork closure is `partial` after any skipped fork.**
+  It reads the fork program's skip count before and after: if it rose, or
+  cannot be read, the outcome is `partial`, not `complete`, and `status`
+  adds the number to `response.fork_skipped`. This holds with
+  `inherit_task_alloc` or `security_task_alloc` attached as well, although
+  the skipped child then most likely has its lineage: the count cannot
+  tell. The count is host-wide, so a skipped fork of an unrelated process
+  makes the kill `partial` as well. Skips before the kill began are not
+  counted: a child that left the session earlier is not listed, and the
+  kill of the members that are can still report `complete`.
+- **No fentry twin on a kernel older than 6.4.** The twin writes task
+  storage for a task whose fork can still fail. Read from the kernel
+  sources: from 6.4 the kernel frees a task's storage in `free_task`,
+  which a failed fork reaches; before, in `__put_task_struct`, which it
+  does not, and only the BPF LSM's `task_free` hook frees it there. Below
+  T2 that hook is absent, so on an older kernel every failed fork of a
+  tagged task would leave its storage allocated. The twin is therefore
+  not attached there (the daemon logs it; it is not in `hooks_failed`),
+  and the fork program alone gives a child its lineage. The version is
+  read from `osrelease`: a distribution kernel with an older number that
+  carries the change (not checked for any) gets no twin either. Also read
+  from the sources, not measured: tracepoint programs run with preemption
+  off through 6.19 and can be preempted from 7.0, so the skip above is
+  not expected on the kernels the twin is withheld from.
+- **A lineage write can fail without a count.** On 6.2 to 6.18 (read
+  from the sources) a tracing program's task storage write returns
+  nothing when the kernel is already inside a task storage operation on
+  that CPU. That is not a skipped run and `recursion_misses` does not
+  count it. It applies to the fork program and to the fentry twin, not to
+  the LSM programs. trueroot does not detect it.
 - **A session that takes the CPU slows its own kill.** The response
   thread and the `kill-lineage` command run at the default scheduling
   priority. A session with thousands of runnable tasks on a host with
@@ -1599,9 +1645,9 @@ File integrity (W3) is off unless `fim_enabled = true`.
   series from 6.1.54 (6.1.53 does not have it), and in
   CentOS Stream 9 (read from the sources; the Debian 12 and AlmaLinux 9
   kernels the scenarios run on have it). On a kernel without the
-  exemption a preempted `resp_task_alloc` is skipped like any tracing
-  program: that fork is allowed, and the child gets its lineage from the
-  fork program or not at all. trueroot does not detect such a kernel and
+  exemption a preempted `resp_task_alloc` (or `inherit_task_alloc`) is
+  skipped like any tracing program: that fork is allowed, and the child
+  gets its lineage from the fork program or not at all. trueroot does not detect such a kernel and
   does not count these skips.
 - **A lineage row can outlive its process.** The lineage programs on fork
   and exec read a task's lineage from its task storage and, when it has

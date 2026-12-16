@@ -101,6 +101,10 @@ enum Cmd {
         /// skipped every run of it.
         #[arg(long, hide = true)]
         test_no_fork_program: bool,
+        /// VM tests only: the inherit-only program and its twin are not
+        /// attached.
+        #[arg(long, hide = true)]
+        test_no_inherit_program: bool,
         /// VM tests only: a few seconds after start, allocate memory until
         /// the cgroup's OOM killer ends the daemon. Never use outside a
         /// memory-limited test unit.
@@ -876,6 +880,7 @@ fn main() -> ExitCode {
             test_pause_consumer_ms,
             test_blind_exec,
             test_no_fork_program,
+            test_no_inherit_program,
             test_alloc_balloon,
             test_av_crash_marker,
             test_unresolve_offset,
@@ -892,6 +897,7 @@ fn main() -> ExitCode {
                 pause_consumer_ms: test_pause_consumer_ms,
                 blind_exec: test_blind_exec,
                 no_fork_program: test_no_fork_program,
+                no_inherit_program: test_no_inherit_program,
                 alloc_balloon: test_alloc_balloon,
                 unresolve_offset: test_unresolve_offset,
                 withhold_page_offset: test_withhold_page_offset,

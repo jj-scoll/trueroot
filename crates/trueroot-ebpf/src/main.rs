@@ -34,6 +34,8 @@ mod guard;
 #[cfg(target_arch = "bpf")]
 mod hooks;
 #[cfg(target_arch = "bpf")]
+mod inherit;
+#[cfg(target_arch = "bpf")]
 mod iter;
 #[cfg(target_arch = "bpf")]
 mod lineage;
@@ -336,6 +338,23 @@ mod programs {
     pub fn trueroot_rfork(ctx: LsmContext) -> i32 {
         // SAFETY: this is an LSM program on `task_alloc`.
         unsafe { crate::response::on_task_alloc(ctx.arg(0), ctx.arg(1)) }
+    }
+
+    /// `inherit.task_alloc` group: lineage for the new task and nothing
+    /// else, where `trueroot_rfork` is not attached. It always returns 0.
+    #[lsm(hook = "task_alloc")]
+    pub fn trueroot_ifork(ctx: LsmContext) -> i32 {
+        // SAFETY: this is an LSM program on `task_alloc`.
+        unsafe { crate::inherit::on_task_alloc(ctx.arg(0), ctx.arg(1)) }
+    }
+
+    /// The twin of `trueroot_ifork` where no LSM program is attached on
+    /// `task_alloc`: `security_task_alloc(task, clone_flags)` has the
+    /// hook's prototype.
+    #[fentry(function = "security_task_alloc")]
+    pub fn trueroot_iforkf(ctx: FEntryContext) -> i32 {
+        // SAFETY: this is an fentry on `security_task_alloc`.
+        unsafe { crate::inherit::on_task_alloc(ctx.arg(0), ctx.arg(1)) }
     }
 
     /// Loaded in place of `trueroot_fopen` only under the daemon's

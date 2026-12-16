@@ -219,6 +219,7 @@ pub const TABLE: &[(&str, Class)] = &[
     ("response.enabled", Class::Ignore),
     ("response.closure", Class::Ignore),
     ("response.freeze", Class::Ignore),
+    ("response.inheritance", Class::Ignore),
     ("response.kill_pending", Class::Ignore),
     ("response.thawed", Class::Ignore),
     ("response.not_frozen", Class::Ignore),

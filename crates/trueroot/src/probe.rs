@@ -231,6 +231,13 @@ pub fn read_facts(env: &ProbeEnv) -> ProbeResult {
     }
 }
 
+/// The running kernel's version triple, from `/proc/sys/kernel/osrelease`;
+/// (0,0,0) when it cannot be read.
+pub fn running_kernel() -> (u32, u32, u32) {
+    let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
+    parse_kernel(&release)
+}
+
 /// `5.14.0-503.el9.x86_64` -> (5,14,0); `6.1` -> (6,1,0); garbage -> (0,0,0).
 fn parse_kernel(release: &str) -> (u32, u32, u32) {
     let numeric: String = release
