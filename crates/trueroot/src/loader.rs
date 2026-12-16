@@ -54,7 +54,8 @@ pub const PIN_ROOT: &str = "/sys/fs/bpf/trueroot";
 /// core hook (Tx), the second the core LSM hook (T1), then the optional LSM
 /// hooks (tier kept), then the net hooks (tier kept, only that hook lost),
 /// then the close observer candidates (the next one attaches) and
-/// [`CLOSE_OBSERVER_REJECT`] (none does).
+/// [`CLOSE_OBSERVER_REJECT`] (none does), then the cross-hook exec count's
+/// first function (the count attaches to the fallback).
 pub const TEST_REJECT_HOOKS: &[&str] = &[
     "sched_process_exec",
     "file_open",
@@ -76,6 +77,7 @@ pub const TEST_REJECT_HOOKS: &[&str] = &[
     "security_file_free",
     "__fput",
     CLOSE_OBSERVER_REJECT,
+    "bprm_execve",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1002,7 +1004,7 @@ const XOK: &[(Hook, usize)] = &[
             name: "bprm_execve",
             program: "trueroot_xok",
             attach: Attach::FExit("bprm_execve"),
-            test_reject: None,
+            test_reject: Some("test_reject_fexit"),
         },
         1,
     ),
@@ -1011,7 +1013,7 @@ const XOK: &[(Hook, usize)] = &[
             name: "bprm_execve",
             program: "trueroot_xok4",
             attach: Attach::FExit("bprm_execve"),
-            test_reject: None,
+            test_reject: Some("test_reject_fexit"),
         },
         4,
     ),
@@ -1034,16 +1036,21 @@ const XOK_FUNCS: [&str; 2] = ["bprm_execve", "begin_new_exec"];
 struct XokOutcome<L> {
     /// The function the count is attached to, and its link.
     attached: Option<(&'static str, L)>,
-    /// `(function, reason)` for every candidate, when none attached.
-    failed: Vec<(String, String)>,
+    /// Why the check is off, when no candidate attached.
+    off: Option<String>,
 }
 
 /// Attaches the first [`XOK`] candidate that fits, through
-/// `attach(hook, program)`. `params(function)` is how many parameters the
-/// kernel's BTF gives the function. A function that is passed over before
-/// one attaches is only logged; when none attaches, each is listed with
-/// its reason and the cross-hook check is off (the tier is unchanged).
+/// `attach(hook, program)`; `program` is the hook's own or, for the
+/// function `test_reject` names, the one the verifier rejects.
+/// `params(function)` is how many parameters the kernel's BTF gives the
+/// function. A function that is passed over before one attaches is only
+/// logged. When none attaches the check is off, for one reason that names
+/// each: the candidates are alternatives for one check and no event class
+/// listens on them, so they are not failed hooks and the status is not
+/// degraded (the tier is unchanged).
 fn attach_xok<L>(
+    test_reject: Option<&str>,
     params: impl Fn(&str) -> Result<usize, String>,
     mut attach: impl FnMut(&Hook, &'static str) -> Result<L, LoadError>,
 ) -> XokOutcome<L> {
@@ -1058,11 +1065,11 @@ fn attach_xok<L>(
                 })
         });
         let reason = match fits {
-            Ok(hook) => match attach(hook, hook.program) {
+            Ok(hook) => match attach(hook, hook.program_for(test_reject)) {
                 Ok(link) => {
                     return XokOutcome {
                         attached: Some((hook.name, link)),
-                        failed: Vec::new(),
+                        off: None,
                     };
                 }
                 Err(e) => e.to_string(),
@@ -1070,19 +1077,55 @@ fn attach_xok<L>(
             Err(why) => format!("{func} {why}"),
         };
         log::info!("exec count candidate {func} not attached: {reason}");
-        misses.push((func, reason));
+        misses.push(reason);
     }
     XokOutcome {
         attached: None,
-        failed: misses
-            .into_iter()
-            .map(|(func, reason)| {
-                let reason = format!(
-                    "{reason}; no trampoline exec count: the cross-hook check is off (tier unchanged)"
-                );
-                (func.to_string(), reason)
-            })
-            .collect(),
+        off: Some(format!(
+            "the cross-hook exec count is off (tier unchanged): {}",
+            misses.join("; ")
+        )),
+    }
+}
+
+/// The trampoline program of the cross-hook count on `func`
+/// ([`Loaded::cross_hook`]).
+pub struct CrossHookProgram(aya::programs::ProgramFd);
+
+impl CrossHookProgram {
+    pub fn of(ebpf: &Ebpf, func: &str) -> Option<Self> {
+        XOK.iter()
+            .filter(|(h, _)| h.name == func)
+            .find_map(|(h, _)| ebpf.program(h.program)?.fd().ok()?.try_clone().ok())
+            .map(Self)
+    }
+
+    /// Runs the kernel skipped because the program was already running on
+    /// that CPU (`bpf_prog_info.recursion_misses`, Linux 5.12); 0 from a
+    /// kernel that does not report it.
+    pub fn recursion_misses(&self) -> io::Result<u64> {
+        // SAFETY: `bpf_prog_info` is plain integers and arrays; all-zero
+        // is a valid value.
+        let mut info: aya_obj::generated::bpf_prog_info = unsafe { std::mem::zeroed() };
+        let mut attr = ObjInfoAttr {
+            bpf_fd: self.0.as_fd().as_raw_fd() as u32,
+            info_len: size_of_val(&info) as u32,
+            info: std::ptr::from_mut(&mut info) as u64,
+        };
+        // SAFETY: `attr` is a live `bpf_attr` prefix for this command and
+        // names `info` with its own size; the kernel writes within both.
+        let r = unsafe {
+            libc::syscall(
+                libc::SYS_bpf,
+                BPF_OBJ_GET_INFO_BY_FD,
+                &raw mut attr,
+                size_of::<ObjInfoAttr>() as u32,
+            )
+        };
+        if r < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(info.recursion_misses)
     }
 }
 
@@ -1270,7 +1313,16 @@ impl Loaded {
 
 const BPF_OBJ_PIN: libc::c_long = 6;
 const BPF_OBJ_GET: libc::c_long = 7;
+const BPF_OBJ_GET_INFO_BY_FD: libc::c_long = 15;
 const BPF_LINK_GET_FD_BY_ID: libc::c_long = 30;
+
+/// `union bpf_attr` as `BPF_OBJ_GET_INFO_BY_FD` reads it.
+#[repr(C)]
+struct ObjInfoAttr {
+    bpf_fd: u32,
+    info_len: u32,
+    info: u64,
+}
 
 /// `union bpf_attr` as `BPF_LINK_GET_FD_BY_ID` reads it.
 #[repr(C)]
@@ -1629,6 +1681,7 @@ pub fn load_and_attach_with(
         }
     }
     let xok = attach_xok(
+        test_reject,
         |func| {
             let i = XOK_FUNCS.iter().position(|f| *f == func);
             i.map_or_else(
@@ -1643,11 +1696,7 @@ pub fn load_and_attach_with(
         loaded.hooks_attached.push(name.to_string());
         loaded.cross_hook = Some(name);
     }
-    for (name, reason) in xok.failed {
-        loaded.reasons.push(reason.clone());
-        loaded.hooks_failed.push(name.clone());
-        loaded.hook_reasons.push((name, reason));
-    }
+    loaded.reasons.extend(xok.off);
     Ok(loaded)
 }
 
@@ -2412,9 +2461,17 @@ mod tests {
             .chain(CLOSE_OBSERVERS)
             .filter(|h| h.test_reject.is_some())
             .map(|h| h.name)
-            .chain([CLOSE_OBSERVER_REJECT])
+            .chain([CLOSE_OBSERVER_REJECT, XOK_FUNCS[0]])
             .collect();
         assert_eq!(hooks, TEST_REJECT_HOOKS);
+        for (h, _) in XOK {
+            assert_eq!(
+                h.test_reject.is_some(),
+                h.name == XOK_FUNCS[0],
+                "{}",
+                h.name
+            );
+        }
         for h in CORE
             .iter()
             .chain(LSM)
@@ -3988,7 +4045,7 @@ mod tests {
         fails: &[&str],
     ) -> (XokOutcome<()>, Vec<&'static str>) {
         let mut tried = Vec::new();
-        let out = attach_xok(params, |hook, program| {
+        let out = attach_xok(None, params, |hook, program| {
             tried.push(program);
             if fails.contains(&program) {
                 Err(rejected(hook))
@@ -4015,7 +4072,6 @@ mod tests {
                 "{}",
                 h.program
             );
-            assert_eq!(h.test_reject, None);
         }
         // A link is pinned under its hook's name: none may be taken.
         let taken = CORE
@@ -4042,12 +4098,12 @@ mod tests {
         let (out, tried) = xok_tried(|_| Ok(1), &[]);
         assert_eq!(out.attached, Some(("bprm_execve", ())));
         assert_eq!(tried, ["trueroot_xok"]);
-        assert!(out.failed.is_empty());
+        assert!(out.off.is_none());
 
         let (out, tried) = xok_tried(|f| Ok(if f == "bprm_execve" { 4 } else { 1 }), &[]);
         assert_eq!(out.attached, Some(("bprm_execve", ())));
         assert_eq!(tried, ["trueroot_xok4"]);
-        assert!(out.failed.is_empty());
+        assert!(out.off.is_none());
     }
 
     #[test]
@@ -4056,7 +4112,7 @@ mod tests {
         let (out, tried) = xok_tried(|f| Ok(if f == "bprm_execve" { 2 } else { 1 }), &[]);
         assert_eq!(out.attached, Some(("begin_new_exec", ())));
         assert_eq!(tried, ["trueroot_xbne"]);
-        assert!(out.failed.is_empty());
+        assert!(out.off.is_none());
 
         // Not in BTF (inlined, or renamed).
         let (out, tried) = xok_tried(
@@ -4073,11 +4129,14 @@ mod tests {
         let (out, tried) = xok_tried(|_| Ok(1), &["trueroot_xok"]);
         assert_eq!(out.attached, Some(("begin_new_exec", ())));
         assert_eq!(tried, ["trueroot_xok", "trueroot_xbne"]);
-        assert!(out.failed.is_empty());
+        assert!(out.off.is_none());
     }
 
+    /// Review finding 3: the candidates are alternatives for one check,
+    /// not hooks an event class listens on. With none attached the check
+    /// is off for one stated reason, and no hook is listed as failed.
     #[test]
-    fn xok_none_lists_each_function_with_its_reason() {
+    fn xok_none_is_one_reason_and_no_failed_hook() {
         let (out, tried) = xok_tried(
             |f| match f {
                 "bprm_execve" => Ok(3),
@@ -4087,16 +4146,34 @@ mod tests {
         );
         assert_eq!(out.attached, None);
         assert_eq!(tried, ["trueroot_xbne"]);
-        let funcs: Vec<&str> = out.failed.iter().map(|(f, _)| f.as_str()).collect();
-        assert_eq!(funcs, XOK_FUNCS);
-        assert!(out.failed[0].1.contains("3 parameters"), "{:?}", out.failed);
-        assert!(
-            out.failed[1].1.contains("verifier rejected begin_new_exec"),
-            "{:?}",
-            out.failed
-        );
-        for (_, r) in &out.failed {
-            assert!(r.contains("the cross-hook check is off"), "{r}");
+        let off = out.off.expect("a reason");
+        assert!(off.starts_with("the cross-hook exec count is off"), "{off}");
+        assert!(off.contains("bprm_execve has 3 parameters"), "{off}");
+        assert!(off.contains("verifier rejected begin_new_exec"), "{off}");
+        assert!(off.contains("tier unchanged"), "{off}");
+    }
+
+    /// `--test-reject-program bprm_execve`: the fallback is what attaches,
+    /// whichever prototype the kernel has, and nothing is reported.
+    #[test]
+    fn xok_test_reject_forces_the_fallback() {
+        for n in [1, 4] {
+            let mut tried = Vec::new();
+            let out = attach_xok(
+                Some("bprm_execve"),
+                |f| Ok(if f == "bprm_execve" { n } else { 1 }),
+                |hook, program| {
+                    tried.push(program);
+                    if program == "test_reject_fexit" {
+                        Err(rejected(hook))
+                    } else {
+                        Ok(())
+                    }
+                },
+            );
+            assert_eq!(tried, ["test_reject_fexit", "trueroot_xbne"]);
+            assert_eq!(out.attached, Some(("begin_new_exec", ())));
+            assert!(out.off.is_none());
         }
     }
 }

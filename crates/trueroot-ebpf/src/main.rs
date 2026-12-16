@@ -140,6 +140,15 @@ mod programs {
         0
     }
 
+    /// Loaded in place of the `bprm_execve` exec count only under the
+    /// daemon's `--test-reject-program bprm_execve`: the count attaches to
+    /// `begin_new_exec`.
+    #[fexit(function = "bprm_execve")]
+    pub fn test_reject_fexit(_ctx: FExitContext) -> i32 {
+        #[allow(clippy::empty_loop)]
+        loop {}
+    }
+
     /// `core` group: one round per binary handler (`#!` scripts).
     #[fentry(function = "security_bprm_check")]
     pub fn trueroot_bprm(ctx: FEntryContext) -> i32 {

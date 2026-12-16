@@ -147,6 +147,9 @@ fn object_has_the_cross_hook_programs() {
         assert!(syms.contains(&prog), "{sec}: {syms:?}");
         assert!(prog.starts_with("trueroot_") && prog.len() <= 15, "{prog}");
     }
+    // `--test-reject-program bprm_execve` loads this in their place.
+    let syms = symbols_in(&file, "fexit/bprm_execve");
+    assert!(syms.contains(&"test_reject_fexit"), "{syms:?}");
 }
 
 /// Every offset the loader writes exists in the object (`override_global`

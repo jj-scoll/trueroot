@@ -54,6 +54,11 @@ pub const SCENARIOS: &[Scenario] = &[
         run: cross_hook_balanced,
     },
     Scenario {
+        name: "cross_hook_fallback_balanced",
+        distros: &[],
+        run: cross_hook_fallback_balanced,
+    },
+    Scenario {
         name: "cross_hook_starved_detected",
         distros: &[],
         run: cross_hook_starved_detected,
@@ -488,20 +493,45 @@ fn xc_armed(ctx: &Ctx) -> Result<serde_json::Value> {
 /// that succeeded, `lost_execs` is 0, and neither `hook_starved` nor
 /// `trampoline_starved` was raised.
 fn cross_hook_balanced(ctx: &Ctx) -> Result<()> {
+    xc_balanced(ctx, &[], &["bprm_execve", "begin_new_exec"])
+}
+
+/// Item 8 C on the fallback: with the `bprm_execve` program rejected
+/// (`--test-reject-program bprm_execve`) the count attaches to
+/// `begin_new_exec`, nothing is reported as failed, and the same load
+/// leaves the two counts level.
+fn cross_hook_fallback_balanced(ctx: &Ctx) -> Result<()> {
+    xc_balanced(
+        ctx,
+        &["--test-reject-program", "bprm_execve"],
+        &["begin_new_exec"],
+    )
+}
+
+/// [`cross_hook_balanced`] with the daemon started with `args`; the count
+/// must be attached to one of `variants`.
+fn xc_balanced(ctx: &Ctx, args: &[&str], variants: &[&str]) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     const THREADS: u64 = 4;
     const EACH: u64 = 300;
     const SCRIPTS: u64 = 100;
 
     fresh()?;
-    let (d, _) = start_ready(ctx, "coverage_interval_s = 3600\n", &[])?;
+    let (d, _) = start_ready(ctx, "coverage_interval_s = 3600\n", args)?;
     let s = ctx.status_json()?;
     let before = xc_armed(ctx)?;
     let variant = before["variant"].as_str().unwrap_or_default().to_owned();
     ensure!(
-        ["bprm_execve", "begin_new_exec"].contains(&variant.as_str()),
-        "cross_hook.variant is {}",
+        variants.contains(&variant.as_str()),
+        "cross_hook.variant is {}, want one of {variants:?}",
         before["variant"]
+    );
+    ensure!(
+        !["bprm_execve", "begin_new_exec"]
+            .iter()
+            .any(|v| s["hooks_failed"].to_string().contains(v)),
+        "hooks_failed {} names an exec count candidate",
+        s["hooks_failed"]
     );
     ensure!(
         s["hooks_attached"].to_string().contains(&variant),
