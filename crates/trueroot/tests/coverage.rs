@@ -1787,7 +1787,7 @@ mod daemon_side {
 mod response {
     use super::*;
     use trueroot::coverage::{
-        Enforce, RESPONSE_GAP_NO_CLOSURE, response_gaps, snapshot_from_status,
+        Enforce, RESPONSE_GAP_NO_CLOSURE, inheritance_gap, response_gaps, snapshot_from_status,
     };
     use trueroot::status::{IsoStatus, MarkStatus, Status};
     use trueroot_events::{IsolationCoverage, ResponseCoverage};
@@ -2000,6 +2000,31 @@ mod response {
         assert!(response_gaps("Tx", "none", "unavailable: no sensor (Tx)").is_empty());
     }
 
+    /// A host where only tracing programs write a new task's lineage says
+    /// so, and names them; an LSM program on `task_alloc` closes the gap.
+    #[test]
+    fn inheritance_gap_without_an_lsm_program_on_task_alloc() {
+        let list = |names: &[&str]| names.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
+        for attached in [
+            &["resp_task_alloc", "sched_process_fork"][..],
+            &["inherit_task_alloc", "sched_process_fork"],
+            &["inherit_task_alloc"],
+        ] {
+            assert_eq!(inheritance_gap("T2", &list(attached)), None, "{attached:?}");
+        }
+        let twin = inheritance_gap("T1", &list(&["security_task_alloc", "sched_process_fork"]))
+            .expect("a gap with the twin");
+        assert!(
+            twin.contains("security_task_alloc, sched_process_fork") && twin.contains("skip"),
+            "{twin}"
+        );
+        let alone = inheritance_gap("T0", &list(&["sched_process_fork"])).expect("a gap");
+        assert!(alone.contains("(attached: sched_process_fork)"), "{alone}");
+        let nothing = inheritance_gap("T2", &[]).expect("a gap with no writer");
+        assert!(nothing.contains("(attached: none)"), "{nothing}");
+        assert_eq!(inheritance_gap("Tx", &[]), None);
+    }
+
     #[test]
     fn coverage_text_shows_response() {
         let (mut t, _) = tracker();
@@ -2036,13 +2061,21 @@ mod response {
             ..Status::default()
         };
         st.response.freeze = "available".into();
+        st.response.inheritance = vec!["sched_process_fork".into()];
         let sn = snapshot_from_status(&st, (0, 0), vec![], Enforce::Off);
-        assert_eq!(sn.response_gaps, vec![RESPONSE_GAP_NO_CLOSURE.to_owned()]);
+        let inherit = inheritance_gap("T1", &st.response.inheritance).unwrap();
+        assert_eq!(
+            sn.response_gaps,
+            vec![RESPONSE_GAP_NO_CLOSURE.to_owned(), inherit.clone()]
+        );
         let (mut t, _) = tracker();
         let e = t.tick(sn).unwrap();
-        assert_eq!(
-            cov(&e).permanent_gaps.last().map(String::as_str),
-            Some(RESPONSE_GAP_NO_CLOSURE)
+        assert_eq!(cov(&e).permanent_gaps.last(), Some(&inherit));
+        assert!(
+            cov(&e)
+                .permanent_gaps
+                .iter()
+                .any(|g| g == RESPONSE_GAP_NO_CLOSURE)
         );
     }
 }
