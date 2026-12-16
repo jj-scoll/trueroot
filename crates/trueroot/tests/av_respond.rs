@@ -373,6 +373,68 @@ fn hard_linked_quarantine_keeps_the_deny_entry() {
     assert_eq!(e.store.list().unwrap()[0].nlink, 2);
 }
 
+/// The cookie of the one entry in the table.
+fn entry_cookie(e: &Env) -> Cookie {
+    let [(key, cookie, _)] = e.deny.entries[..] else {
+        panic!("one entry: {:?}", e.deny.entries);
+    };
+    assert_eq!(key, e.key);
+    cookie
+}
+
+/// Lets the removal land on a later tick of a coarse file-system clock
+/// than the file's creation.
+fn tick() {
+    std::thread::sleep(std::time::Duration::from_millis(50));
+}
+
+/// Taking a name away moves the inode's change time, and the kernel
+/// matches an entry on the change time it holds. The entry kept for the
+/// other name carries the change time the inode has afterwards, not the
+/// one the scan saw, or it would match nothing.
+#[test]
+fn hard_linked_quarantine_refreshes_the_entry_cookie() {
+    let mut e = env();
+    let other = e.dir.join("other-name");
+    fs::hard_link(&e.file, &other).unwrap();
+    let scanned = Cookie::of(&fs::metadata(&other).unwrap());
+    tick();
+    let log = RefCell::new(vec![]);
+    let o = run(&mut e, false, &log, none());
+    assert_eq!(o.action, Action::Quarantined);
+    let now = Cookie::of(&fs::metadata(&other).unwrap());
+    assert_ne!(
+        now, scanned,
+        "removing a name did not move the change time on this file system"
+    );
+    assert_eq!(entry_cookie(&e), now);
+}
+
+/// The same for an entry kept because a holder survived: the name is
+/// gone and the inode lives on in the holder.
+#[test]
+fn surviving_holder_entry_cookie_is_refreshed() {
+    let mut e = env();
+    let held = File::open(&e.file).unwrap();
+    let scanned = Cookie::of(&held.metadata().unwrap());
+    tick();
+    let log = RefCell::new(vec![]);
+    let o = run(
+        &mut e,
+        false,
+        &log,
+        KillOutcome {
+            killed: vec![],
+            remaining: vec![4242],
+        },
+    );
+    assert_eq!((o.action, o.failed), (Action::Quarantined, true));
+    assert!(!e.file.exists());
+    let now = Cookie::of(&held.metadata().unwrap());
+    assert_ne!(now, scanned);
+    assert_eq!(entry_cookie(&e), now);
+}
+
 #[test]
 fn clear_removes_entry_and_known_bad() {
     let mut e = env();
