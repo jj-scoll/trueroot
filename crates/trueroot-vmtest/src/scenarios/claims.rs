@@ -34,9 +34,14 @@ pub const CLAIMS: &[(&str, &[&str])] = &[
         "coverage",
         &["crates/trueroot-vmtest/src/scenarios/coverage.rs"],
     ),
+    // `trueroot plan` runs only in `plan_predicts_enforced_denials`.
     (
         "policy",
-        &["crates/trueroot-vmtest/src/scenarios/policy.rs"],
+        &[
+            "crates/trueroot-vmtest/src/scenarios/policy.rs",
+            "crates/trueroot/src/cli/plan.rs",
+            "crates/trueroot/src/replay.rs",
+        ],
     ),
     // `ecs.rs` imports helpers from `failure.rs`, so ecs claims it too.
     (

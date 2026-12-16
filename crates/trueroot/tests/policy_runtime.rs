@@ -258,6 +258,18 @@ mode = "audit"
     }
     // The event path sees the same objects.
     assert_eq!(st.objects, rt.object_coverage());
+    // And one signature per file rule, sorted: both rules here differ in
+    // their class.
+    let src = fs::read_to_string(policy_dir(t.path()).join(ACTIVE)).unwrap();
+    let mut want: Vec<String> =
+        trueroot::replay::watch_signatures(&trueroot_policy::parse(&src).unwrap())
+            .into_iter()
+            .map(|(_, sig)| sig)
+            .collect();
+    want.sort();
+    assert_eq!(want.len(), 2);
+    assert_ne!(want[0], want[1]);
+    assert_eq!(st.watched, want);
 }
 
 // W4 Task 13a: the egress rules reach the maps through the policy apply.
