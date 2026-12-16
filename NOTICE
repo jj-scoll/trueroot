@@ -8,7 +8,7 @@ Licensing summary
   compiled object carries the licence string "Dual MIT/GPL" in its "license"
   section, which the kernel treats as GPL-compatible
   (include/linux/license.h, license_is_gpl_compatible).
-  The GPL-2.0 text is in LICENSE-GPL-2.0 (SPDX GPL-2.0-only).
+  The GPL-2.0 text is in crates/trueroot-ebpf/LICENSE-GPL-2.0 (SPDX GPL-2.0-only).
 - No AGPL or source-available code is compiled into any shipped binary.
   `cargo deny check licenses` enforces an allow-list of permissive licences.
 - docs/research and docs/spikes are project documentation, not shipped code.
