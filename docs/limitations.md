@@ -1584,15 +1584,17 @@ File integrity (W3) is off unless `fim_enabled = true`.
   nothing.
   A SIGKILL frees a place under the session's task limit, and a member
   that still runs forks into it. So each round SIGSTOPs the members that
-  do not read stopped (`T` in `/proc/<pid>/stat`) and sends no SIGKILL
-  until a listing shows every member stopped and none new; a member born
-  after that is stopped before the next SIGKILL. At most 10 rounds are
-  spent on stopping. After that, or at `kill_deadline_s`, every listed
-  member is killed whether it reads stopped or not, so that a member
-  blocked in the kernel does not keep the others alive; the outcome is
-  then `partial` at best, and against a fork bomb that kill can lose and
+  do not read stopped (`T` or `t` in `/proc/<pid>/stat`) and sends no
+  SIGKILL until a listing shows every member stopped and none new; a
+  member born after that is stopped before the next SIGKILL. At most 10
+  rounds are spent on stopping. After that, or at `kill_deadline_s`, the
+  round SIGSTOPs the members that still do not read stopped and then
+  kills every listed member, stopped or not; the outcome is then
+  `partial` at best, and against a fork bomb that kill can lose and
   answer `pending` (see "A session that takes the CPU slows its own
-  kill" below).
+  kill" below). `kill_lineage_fork_bomb_inherit_only` and
+  `response_inherit_twin_below_t2` fail on a `pending`, so one that
+  happens on a test host is seen.
   A kernel where `task_alloc` does not attach reads the same. Coverage does
   not yet list the missing closure as a permanent gap: that line is held
   back until the freeze probe reports, and the probe is not built. A
@@ -1700,13 +1702,15 @@ File integrity (W3) is off unless `fim_enabled = true`.
   gets the CPU. On a 2-CPU VM a fork bomb of 2000 processes at its task
   limit still had 700 to 1500 members not stopped at the second listing
   after their SIGSTOP (about 300 ms in) in 5 kills of 49; those kills
-  were not held back, lost to the forks and answered `pending`. The kill now waits for the members to read stopped,
-  for at most 10 rounds; it has not been measured how often 10 rounds
-  are too few on such a host. When they are, the kill goes ahead, and
-  `pending` is still a possible answer. A pending kill is retried once a
-  second for about 100 ms: a retry sends no SIGKILL while a member still
-  runs, keeps what it stopped, and after 10 more stop rounds over all
-  retries kills what it lists.
+  were not held back, lost to the forks and answered `pending`. That
+  was measured before the kill waited for the members to read stopped.
+  It now waits, for at most 10 rounds; whether 10 rounds are enough on
+  such a host has not been measured. When they are not, the kill goes
+  ahead, and `pending` is still a possible answer. A pending kill is
+  retried once a second for about 100 ms: a retry sends no SIGKILL while
+  a member still runs, keeps what it stopped, compares its first listing
+  with the last one of the run before, and after 10 more stop rounds
+  over all retries stops and kills what it lists.
 - **A kill refused after its mark has already acted.** Everything that
   decides whether the request is allowed runs before the mark is
   written: the requester is root and not itself in a tagged session, the
