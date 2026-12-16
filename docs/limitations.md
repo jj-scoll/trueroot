@@ -881,6 +881,55 @@ exit is `exit_missing`; two in a row are `missing`. The round state is in
   verdict and the tamper, not a kernel-side blind.
 - **Off at Tx** (no exec program) and when the ring reader did not start.
 
+## Hook-site integrity (EDR item 8 E)
+
+At start and every `integrity_interval_s` (300 s) the daemon reads the
+kernel's own views of its hook sites and reports five checks in
+`status.json` `integrity` and in coverage events, each `clean`, `finding`
+or `unknown` (the view could not be read; never counted as clean):
+`watch_list` (a tracer in `enabled_functions`, `kprobes/list` or the
+livepatch tree on a function of the BPF path), `self_sentinel` (the
+daemon's own trampoline sites must be listed in `enabled_functions`),
+`kallsyms_sentinel` (every BTF function whose name contains `hook`,
+`taint` or `kallsyms_lookup_name` must be in `/proc/kallsyms`), `kprobes`
+(whether `kprobes/list` could be read; what it lists is judged under
+`watch_list`) and `interpreter` (a finding while `bpf_jit_enable` is 0).
+A failed sentinel raises `tamper: trace_view_filtered` or
+`symbol_view_filtered`.
+
+- **It reads views a kernel rootkit controls.** Both sentinels catch a
+  filter that hides too much (Singularity's keyword filters hide the
+  kernel's own `hook` symbols and every `enabled_functions` line). A
+  filter that hides only the rootkit's own entries, or a keyword list
+  edited to miss the sentinel names, reads clean.
+- **Patched code is not checked.** The checks compare lists, not bytes: an
+  inline patch that registers with neither ftrace nor kprobes (a direct
+  text write, a hook below the watch list such as on `bpf_ringbuf_submit`
+  made without ftrace) is not seen here. The in-kernel byte check (E-bpf,
+  `hook_site_patched`) is not built. Records such a hook discards are still
+  caught as `ring_gap`, and a blinded exec path as `canary_missing`.
+- **A watch-list finding is not tamper.** bpftrace, perf, a livepatch and
+  other BPF tools legitimately trace these functions. The finding names
+  the function and its owner and does not degrade coverage; there is no
+  allow list, so a host that always runs such a tool always shows it.
+- **Unreadable views are `unknown`.** Kernel lockdown in confidentiality
+  mode, or a tracefs or debugfs that is not mounted, makes
+  `enabled_functions` or `kprobes/list` unreadable: the checks that need
+  the missing view read `unknown`, and `trace_view_filtered` cannot be
+  raised without `enabled_functions`.
+- **The self-sentinel assumes every attached fentry and LSM site is
+  listed in `enabled_functions`.** That held on the four x86_64 legs
+  measured (alma9, debian12, fedora, ubuntu2404). It is not measured on
+  aarch64 or NixOS; a kernel that attaches a trampoline without listing
+  it would read as `trace_view_filtered`. At Tx (nothing attached) the
+  check has no sites and reads `unknown`.
+- **Up to one interval late.** A tracer or filter that comes and goes
+  between two runs is not seen. Each run reads all of `/proc/kallsyms`.
+- **The VM leg filters in userspace.** No rootkit is loaded:
+  `integrity_filtered_views_tamper` points the daemon at a copy of the
+  views with the lines removed (`--test-integrity-root`), so it proves the
+  verdict and the tamper, not a kernel-side filter.
+
 ## Package installs
 
 - **Proc-macros are never tagged PKG_INSTALL.** They are shared objects
