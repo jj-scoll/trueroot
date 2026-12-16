@@ -232,7 +232,8 @@ pub static FIM_INODE: HashMap<InodeKey, FimWatch, 16384> = HashMap::new();
 #[btf_map]
 pub static FIM_DIR: HashMap<InodeKey, FimWatch, 4096> = HashMap::new();
 
-// W5 (response). Nothing reads or writes these yet.
+// W5 (response). `trueroot_rfork` (`response.rs`) reads `RESP_ACTIVE` and
+// reads and counts in `RESP_SESSIONS`; no program touches the rest yet.
 
 /// `RESP_ACTIVE[0]`: the number of rows in `RESP_SESSIONS`.
 #[btf_map]

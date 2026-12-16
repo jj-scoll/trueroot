@@ -45,6 +45,7 @@ use crate::loader::{self, LoadError, Loaded, PinLayout, TestSwitches};
 use crate::pipeline::{CanaryTap, EventSink, ExecTap, Pipeline, Taps};
 use crate::policy_maps::{self, AyaBackend, PolicyNames, PolicyRuntime};
 use crate::probe::{self, ProbeEnv, Tier, TierDecision};
+use crate::response::skips::ForkSkips;
 use crate::secure;
 use crate::seed::{self, SeedMaps, SeedProc, SeedRecord, SeedStats};
 use crate::sink::{EcsSink, EcsStats};
@@ -414,6 +415,8 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
         &cfg,
         decision.tier,
         &pins,
+        &status.hooks_attached,
+        loaded.as_ref().and_then(|l| ForkSkips::of(&l.ebpf)),
         pipeline.as_ref().map(Pipeline::event_sender),
         response_status.clone(),
     );
@@ -1300,7 +1303,11 @@ fn check_link_pins(
 /// executor refuses everything. A socket that cannot be bound is logged:
 /// the commands then exit "daemon not running".
 /// The marks, signallers, clock and limits an enforced kill uses.
-fn kill_parts(cfg: &Config, pins: &PinLayout) -> std::io::Result<crate::response::exec::KillParts> {
+fn kill_parts(
+    cfg: &Config,
+    pins: &PinLayout,
+    fork_skips: Option<ForkSkips>,
+) -> std::io::Result<crate::response::exec::KillParts> {
     use crate::response::{Signaller, marks::PinnedMarks, pidfd::PidfdSignaller};
     use aya::maps::MapData;
     use trueroot_common::maps;
@@ -1326,6 +1333,7 @@ fn kill_parts(cfg: &Config, pins: &PinLayout) -> std::io::Result<crate::response
         sleep: Box::new(thread::sleep),
         // Unknown counts as lossy: a mirror listing is then never `complete`.
         mirror_lossy: Box::new(move || drops.as_ref().is_none_or(|d| d.read().tgid_map_full > 0)),
+        fork_skips: Box::new(move || fork_skips.as_ref()?.read()),
         lease_s: cfg.kill_lease_s,
         lease_max_s: cfg.kill_lease_max_s,
         deadline_s: cfg.kill_deadline_s,
@@ -1337,6 +1345,8 @@ fn spawn_response(
     cfg: &Config,
     tier: Tier,
     pins: &PinLayout,
+    hooks_attached: &[String],
+    fork_skips: Option<ForkSkips>,
     events: Option<SyncSender<Event>>,
     status: Arc<Mutex<ResponseStatus>>,
 ) {
@@ -1374,24 +1384,18 @@ fn spawn_response(
     let enabled = cfg.response_enabled;
     // Enforcing a kill: only with response enabled and a sensor.
     let kill = (enabled && sensor)
-        .then(|| kill_parts(cfg, pins))
+        .then(|| kill_parts(cfg, pins, fork_skips))
         .and_then(|r| {
             r.inspect_err(|e| log::warn!("response: kill_lineage cannot be enforced: {e}"))
                 .ok()
         });
+    let closure = exec::closure_of(hooks_attached);
     let spawned = thread::Builder::new()
         .name("response".into())
         .spawn(move || {
             let procs = Box::new(exec::HostProcs::new(task, boot_id.clone()));
-            let mut x = exec::Executor::new(
-                enabled,
-                boot_id,
-                trueroot_events::Closure::None,
-                events,
-                status,
-                enumerator,
-                procs,
-            );
+            let mut x =
+                exec::Executor::new(enabled, boot_id, closure, events, status, enumerator, procs);
             if let Some(k) = kill {
                 x = x.with_kill(k);
             }

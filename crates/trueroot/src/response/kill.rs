@@ -21,6 +21,9 @@ pub struct KillResult {
     pub survivors: Vec<(MemberRec, char)>,
     pub rounds: u32,
     pub enumeration: Enumeration,
+    /// Without closure: what `fork_skipped` said after the last round.
+    /// `None` with closure (not asked), or when it could not say.
+    pub fork_skipped: Option<u64>,
 }
 
 /// Kills every member of `target`.
@@ -37,12 +40,18 @@ pub struct KillResult {
 /// In both: a `Reused` member is counted and never retried; `Mirror`
 /// enumeration with `mirror_lossy` (`drops.tgid_map_full > 0`), or any
 /// reused number, caps the outcome at `Partial`.
+///
+/// Without closure, `fork_skipped` is asked once after the last round how
+/// many forks the kernel ran without the fork program since the kill
+/// began (host-wide). Any, or no answer, caps the outcome at `Partial`.
+#[allow(clippy::too_many_arguments)]
 pub fn run(
     e: &mut dyn Enumerator,
     s: &mut dyn Signaller,
     target: SessionRef,
     closure: Closure,
     mirror_lossy: bool,
+    fork_skipped: &dyn Fn() -> Option<u64>,
     deadline: Instant,
     sleep: &dyn Fn(Duration),
 ) -> KillResult {
@@ -65,7 +74,16 @@ pub fn run(
     };
     let survivors = done.unwrap_or_default();
     let lossy = k.enumeration == Enumeration::Mirror && mirror_lossy;
-    if outcome == Outcome::Complete && (!settled || lossy || !k.reused.is_empty() || k.refused_pid)
+    // Without closure nothing but the fork program gives a child its
+    // lineage, so a fork it was skipped for may be a member no round saw.
+    let fork_skipped = if closure == Closure::None {
+        fork_skipped()
+    } else {
+        None
+    };
+    let unseen = closure == Closure::None && fork_skipped != Some(0);
+    if outcome == Outcome::Complete
+        && (!settled || lossy || !k.reused.is_empty() || k.refused_pid || unseen)
     {
         outcome = Outcome::Partial;
     }
@@ -76,6 +94,7 @@ pub fn run(
         survivors,
         rounds: k.rounds,
         enumeration: k.enumeration,
+        fork_skipped,
     }
 }
 
@@ -343,6 +362,7 @@ mod tests {
             target(),
             Closure::Full,
             false,
+            &|| Some(0),
             far(),
             &no_sleep,
         );
@@ -365,6 +385,7 @@ mod tests {
             target(),
             Closure::Full,
             false,
+            &|| Some(0),
             far(),
             &no_sleep,
         );
@@ -388,6 +409,7 @@ mod tests {
             target(),
             Closure::Full,
             false,
+            &|| Some(0),
             far(),
             &no_sleep,
         );
@@ -408,6 +430,7 @@ mod tests {
             target(),
             Closure::Full,
             false,
+            &|| Some(0),
             far(),
             &no_sleep,
         );
@@ -429,6 +452,7 @@ mod tests {
             target(),
             Closure::Full,
             false,
+            &|| Some(0),
             deadline,
             &|d| std::thread::sleep(d),
         );
@@ -436,6 +460,53 @@ mod tests {
         assert_eq!(r.survivors, vec![(m(10), 'D')]);
         assert!(r.rounds >= 2, "rounds {}", r.rounds);
         assert_eq!(r.killed, 1, "one member, however many rounds");
+    }
+
+    /// Two listings that agree, then nothing: a kill that is `Complete`
+    /// without closure when no fork was skipped.
+    fn settled() -> Script {
+        Script::new(vec![vec![10], vec![10], vec![10], vec![]], vec![])
+    }
+
+    #[test]
+    fn no_closure_and_a_skipped_fork_is_partial() {
+        for (skipped, want) in [
+            (Some(0), Outcome::Complete),
+            (Some(3), Outcome::Partial),
+            // Unknown counts as skipped.
+            (None, Outcome::Partial),
+        ] {
+            let r = run(
+                &mut settled(),
+                &mut Fake::default(),
+                target(),
+                Closure::None,
+                false,
+                &|| skipped,
+                far(),
+                &no_sleep,
+            );
+            assert_eq!(r.outcome, want, "{skipped:?}");
+            assert_eq!(r.fork_skipped, skipped);
+        }
+    }
+
+    #[test]
+    fn with_closure_the_skipped_forks_are_not_asked_about() {
+        for closure in [Closure::Full, Closure::ForkOnly] {
+            let r = run(
+                &mut settled(),
+                &mut Fake::default(),
+                target(),
+                closure,
+                false,
+                &|| panic!("asked with {closure:?}"),
+                far(),
+                &no_sleep,
+            );
+            assert_eq!(r.outcome, Outcome::Complete);
+            assert_eq!(r.fork_skipped, None);
+        }
     }
 
     #[test]
@@ -451,6 +522,7 @@ mod tests {
             target(),
             Closure::None,
             false,
+            &|| Some(0),
             far(),
             &no_sleep,
         );
@@ -475,6 +547,7 @@ mod tests {
             target(),
             Closure::None,
             false,
+            &|| Some(0),
             far(),
             &no_sleep,
         );
@@ -499,6 +572,7 @@ mod tests {
                 target(),
                 Closure::Full,
                 lossy,
+                &|| Some(0),
                 far(),
                 &no_sleep,
             );
@@ -525,6 +599,7 @@ mod tests {
             target(),
             Closure::Full,
             false,
+            &|| Some(0),
             deadline,
             &|d| std::thread::sleep(d),
         );
@@ -542,6 +617,7 @@ mod tests {
             target(),
             Closure::None,
             false,
+            &|| Some(0),
             far(),
             &no_sleep,
         );

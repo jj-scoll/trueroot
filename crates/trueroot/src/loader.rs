@@ -71,6 +71,7 @@ pub const TEST_REJECT_HOOKS: &[&str] = &[
     "inode_setxattr",
     "inode_removexattr",
     "bprm_check_security",
+    RESP_TASK_ALLOC,
     "cgroup_connect4",
     "cgroup_skb_ingress",
     "security_file_release",
@@ -79,6 +80,13 @@ pub const TEST_REJECT_HOOKS: &[&str] = &[
     CLOSE_OBSERVER_REJECT,
     "bprm_execve",
 ];
+
+/// The response group's fork deny (W5 Task 10): its hook, so its link pin
+/// and its name in `hooks_attached` and `hooks_failed`.
+pub const RESP_TASK_ALLOC: &str = "resp_task_alloc";
+/// The response group's exec deny (W5 Task 11, not built): no group loads
+/// it, so it is never in `hooks_attached`.
+pub const RESP_BPRM: &str = "resp_bprm";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PinLayout {
@@ -311,6 +319,10 @@ pub struct TestSwitches {
     /// The hook-site integrity checks read the kernel's views under this
     /// directory instead of `/` (item 8 E).
     pub integrity_root: Option<PathBuf>,
+    /// The fork program (`sched_process_fork`) is not attached, standing
+    /// in for a kernel that skips every run of it: a child then gets its
+    /// lineage from `task_alloc` or not at all.
+    pub no_fork_program: bool,
 }
 
 /// `--test-unresolve-offset`: marks `global` unresolved in whichever of
@@ -633,6 +645,21 @@ const OPTIONAL_LSM: &[OptionalLsm] = &[
             attach: Attach::FEntry("security_bprm_check"),
             test_reject: None,
         }],
+        twin_requires: &[],
+    },
+    // W5 Task 10: the fork deny for a session that is being killed or
+    // frozen. No twin: nothing of it runs below T2, where kill-lineage is
+    // stop-the-world. It reads no hook argument and no optional offset.
+    OptionalLsm {
+        name: "resp.task_alloc",
+        requires: &[],
+        hooks: &[Hook {
+            name: RESP_TASK_ALLOC,
+            program: "trueroot_rfork",
+            attach: Attach::Lsm("task_alloc"),
+            test_reject: Some("test_verifier_reject"),
+        }],
+        twins: &[],
         twin_requires: &[],
     },
 ];
@@ -1571,6 +1598,9 @@ pub fn load_and_attach_with(
     let mut unpinned = Vec::new();
     let mut hooks_attached = Vec::new();
     for hook in CORE {
+        if t.no_fork_program && hook.name == "sched_process_fork" {
+            continue;
+        }
         let link = attach(&mut ebpf, &btf, hook, hook.program_for(test_reject))?;
         unpinned.push((hook.name, link));
         hooks_attached.push(hook.name.to_string());
@@ -1579,6 +1609,9 @@ pub fn load_and_attach_with(
     // Beat before writing CONFIG so enforcement never sees a stale beat.
     heartbeat.beat()?;
     write_config(&mut ebpf, cfg)?;
+    // A mark in the pinned maps belonged to a daemon that is gone; the
+    // fork deny would act on it as soon as it is attached below.
+    crate::response::marks::clear_stale(pins);
 
     let mut loaded = Loaded {
         ebpf,
@@ -3372,9 +3405,10 @@ mod tests {
         // (group, hook name, kernel hook, program, requires): the hook name
         // is the link pin's, so the procfs open is named apart from the
         // policy's `file_open`.
-        // Last, the `exec_target` group (issue #86).
-        assert_eq!(OPTIONAL_LSM.len(), want.len() + 1 + 12 + 1);
-        let xt = OPTIONAL_LSM.last().unwrap();
+        // Then the `exec_target` group (issue #86), and last the response
+        // group's fork deny (W5 Task 10), which has a test of its own.
+        assert_eq!(OPTIONAL_LSM.len(), want.len() + 1 + 12 + 1 + 1);
+        let xt = &OPTIONAL_LSM[want.len() + 1 + 12];
         assert_eq!(
             (xt.name, xt.requires, xt.twin_requires),
             ("exec_target", &[][..], &[][..])
@@ -3626,6 +3660,42 @@ mod tests {
             }
         }
         out
+    }
+
+    /// W5 Task 10: the fork deny is a group of its own, with no fentry twin
+    /// (nothing of it runs below T2) and no required global: it reads no
+    /// hook argument and no optional offset, so it fits any kernel that has
+    /// the hook.
+    #[test]
+    fn response_group_is_optional_has_no_twin_and_requires_nothing() {
+        let g = OPTIONAL_LSM
+            .iter()
+            .find(|g| g.name == "resp.task_alloc")
+            .expect("no resp.task_alloc group");
+        assert_eq!((g.requires, g.twin_requires), (&[][..], &[][..]));
+        assert_eq!((g.hooks.len(), g.twins.len()), (1, 0));
+        let h = g.hooks[0];
+        assert_eq!((h.name, h.program), (RESP_TASK_ALLOC, "trueroot_rfork"));
+        assert!(matches!(h.attach, Attach::Lsm("task_alloc")));
+        assert_eq!(h.program_for(Some(RESP_TASK_ALLOC)), "test_verifier_reject");
+        assert_eq!(h.program_for(Some("file_open")), "trueroot_rfork");
+        assert!(TEST_REJECT_HOOKS.contains(&RESP_TASK_ALLOC));
+    }
+
+    /// The fork deny looks the caller up in its task storage and the marks.
+    /// It touches no ring buffer and no policy map.
+    #[test]
+    fn fork_deny_reads_the_marks_and_the_lineage_only() {
+        use trueroot_common::maps;
+        let refs = map_references(EBPF_OBJ);
+        let mut got = refs.get("trueroot_rfork").cloned().unwrap_or_default();
+        got.sort_unstable();
+        got.dedup();
+        // Not `LINEAGE_BY_TGID`: a row there is keyed by a number the
+        // kernel reuses, and a deny must never follow a stale one.
+        let mut want = [maps::RESP_ACTIVE, maps::RESP_SESSIONS, maps::TASK_LINEAGE];
+        want.sort_unstable();
+        assert_eq!(got, want);
     }
 
     /// W3 Task 13: `fim_observe` runs in every W1 file program, so each of

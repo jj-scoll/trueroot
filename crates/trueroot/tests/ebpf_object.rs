@@ -363,3 +363,14 @@ fn object_has_the_response_iterator() {
     assert!(syms.contains(&"trueroot_iter"), "{syms:?}");
     assert!("trueroot_iter".len() <= 15);
 }
+
+/// W5 Task 10: the response group's fork deny.
+#[test]
+fn object_has_the_response_lsm_programs() {
+    let file = object::File::parse(EBPF_OBJ).unwrap();
+    let syms = symbols_in(&file, "lsm/task_alloc");
+    assert!(syms.contains(&"trueroot_rfork"), "{syms:?}");
+    // The kernel keeps 15 bytes of a program name; the scenarios find the
+    // programs by it.
+    assert!(syms.iter().all(|s| s.len() <= 15), "{syms:?}");
+}

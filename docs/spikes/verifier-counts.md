@@ -421,3 +421,27 @@ open that misses costs 47 to 65 ns more per run (+36 % to +50 %): the
 `UNTAGGED_OBJ` hash lookup, all before the miss is known. Which of these
 dominates is not measured. The owner accepted the alma9 `file_open`
 +13,629 on 2026-12-10.
+
+## W5 Task 10: the fork deny (`trueroot_rfork`, lsm/task_alloc)
+
+A new program, alone on its hook: one task storage lookup of the caller,
+then (for a caller with lineage) one `RESP_ACTIVE` array read, while an
+action is in progress one `RESP_SESSIONS` lookup, `bpf_ktime_get_boot_ns`
+and `bpf_send_signal`, and for a creation it lets through one task storage
+write for the new task. It has no loop and reads the hook's two arguments
+(`task`, `clone_flags`). Its section in the object (`lsm/task_alloc`) is
+1280 bytes, 160 instructions before loading (`readelf -S`, local build).
+
+| program | fedora 7.2 |
+|---|---:|
+| `resp_task_alloc` | 203 / 170 |
+
+The Fedora count is from a local VM run. Before the program wrote the new
+task's lineage it was 752 bytes and 94 instructions, and counted 145 / 105
+on ubuntu2404 6.8 (the pull request's CI leg) and 144 / 106 on Fedora.
+
+`response_idle_fork_cost_reported` on the local Fedora VM printed a median
+`fork` + `wait` of the harness of 64,500 ns with no daemon, 62,315 ns with
+the daemon and this program rejected, and 60,640 ns with it attached and
+idle: one run, and the differences are below its noise. The harness has no
+lineage, so this is the cost of the lookup that misses, not of the write.

@@ -42,6 +42,20 @@ impl<M: MarkMaps> MarksOver<M> {
         let n = u32::try_from(self.maps.rows().len()).unwrap_or(u32::MAX);
         self.maps.set_active(n)
     }
+
+    /// Removes every mark: the daemon's first step, before the program
+    /// that reads them is attached. A mark in the maps then belonged to a
+    /// daemon that is gone, and no action of this one renews or removes
+    /// it. The count goes to 0 first, so the program stops looking rows up
+    /// before the rows go. Returns how many rows there were.
+    pub fn clear(&mut self) -> Result<usize, String> {
+        self.maps.set_active(0)?;
+        let rows = self.maps.rows();
+        for (s, _) in &rows {
+            self.maps.delete(*s)?;
+        }
+        Ok(rows.len())
+    }
 }
 
 impl<M: MarkMaps> Marks for MarksOver<M> {
@@ -103,6 +117,20 @@ impl PinnedMarks {
         let active =
             Array::try_from(Map::Array(open(maps::RESP_ACTIVE)?)).map_err(io::Error::other)?;
         Ok(Self::new(PinnedMaps { sessions, active }))
+    }
+}
+
+/// [`MarksOver::clear`] on the pins, logged. Called by the loader once the
+/// maps exist and before it attaches the response programs, whatever
+/// `response_enabled` says.
+pub fn clear_stale(pins: &PinLayout) {
+    match PinnedMarks::open(pins)
+        .map_err(|e| e.to_string())
+        .and_then(|mut m| m.clear())
+    {
+        Ok(0) => {}
+        Ok(n) => log::warn!("response: removed {n} mark(s) a previous daemon left behind"),
+        Err(e) => log::error!("response: clearing the marks of a previous daemon: {e}"),
     }
 }
 
@@ -204,6 +232,45 @@ mod tests {
         assert_eq!(m.maps.active, 1);
         assert!(m.remove(s(2)).is_some());
         assert_eq!(m.maps.active, 0);
+    }
+
+    #[test]
+    fn a_mark_present_at_start_is_cleared() {
+        let mut m = MarksOver::new(MemMaps::default());
+        m.put(s(1), RESP_MODE_DOOM, u64::MAX).unwrap();
+        m.put(s(2), RESP_MODE_DOOM, 100).unwrap();
+        assert_eq!(m.clear(), Ok(2));
+        assert!(m.all().is_empty());
+        assert_eq!(m.maps.active, 0);
+        assert_eq!(m.clear(), Ok(0));
+    }
+
+    /// A row that cannot be deleted is reported, and the count is still 0:
+    /// the program does not look the row up.
+    #[test]
+    fn clear_zeroes_the_count_even_when_a_delete_fails() {
+        struct Stuck(MemMaps);
+        impl MarkMaps for Stuck {
+            fn insert(&mut self, s: SessionRef, m: SessionMark) -> Result<(), String> {
+                self.0.insert(s, m)
+            }
+            fn delete(&mut self, _: SessionRef) -> Result<bool, String> {
+                Err("stuck".into())
+            }
+            fn get(&self, s: SessionRef) -> Option<SessionMark> {
+                self.0.get(s)
+            }
+            fn rows(&self) -> Vec<(SessionRef, SessionMark)> {
+                self.0.rows()
+            }
+            fn set_active(&mut self, n: u32) -> Result<(), String> {
+                self.0.set_active(n)
+            }
+        }
+        let mut m = MarksOver::new(Stuck(MemMaps::default()));
+        m.put(s(1), RESP_MODE_DOOM, u64::MAX).unwrap();
+        assert!(m.clear().is_err());
+        assert_eq!(m.maps.0.active, 0);
     }
 
     #[test]
