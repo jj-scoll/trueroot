@@ -1258,13 +1258,33 @@ File integrity (W3) is off unless `fim_enabled = true`.
   (Fedora, 7.2, `PREEMPT_LAZY`) a 2000-task fork bomb caused thousands of
   skips in 100 runs; on Ubuntu 24.04, AlmaLinux 9 and Debian 12 the
   scenarios saw none fail this way. Where `resp_task_alloc` is attached it
-  gives the new task its lineage as well, and the kernel never skips an LSM
-  program, so the session keeps the child: it is listed, refused and
-  killed. Such a child has no `LINEAGE_BY_TGID` row and no fork event.
-  Below T2, or with the hook rejected, the child and everything it forks
-  are outside the session: `kill-lineage` cannot list them and reports
-  `complete` for the members it can see. trueroot does not report the
-  skip count.
+  gives the new task its lineage as well, so the session keeps the child:
+  it is listed, refused and killed
+  (`response_child_inherits_without_fork_program`). Such a child has no
+  `LINEAGE_BY_TGID` row and no fork event. Below T2, or with the hook
+  rejected, the child and everything it forks are outside the session and
+  `kill-lineage` cannot list them. A kill without fork closure therefore
+  reads the skip count before and after: if it rose, or cannot be read,
+  the outcome is `partial`, not `complete`, and `status` adds the number
+  to `response.fork_skipped`. The count is host-wide, so a skipped fork of
+  an unrelated process makes the kill `partial` as well.
+- **An old 6.1 kernel can skip the hook too.** The kernel exempts LSM
+  programs from that skip in mainline 6.2 and later, in the 6.1 stable
+  series from 6.1.56 at the latest (6.1.52 does not have it), and in
+  CentOS Stream 9 (read from the sources; the Debian 12 and AlmaLinux 9
+  kernels the scenarios run on have it). On a kernel without the
+  exemption a preempted `resp_task_alloc` is skipped like any tracing
+  program: that fork is allowed, and the child gets its lineage from the
+  fork program or not at all. trueroot does not detect such a kernel and
+  does not count these skips.
+- **A lineage row can outlive its process.** The lineage programs on fork
+  and exec read a task's lineage from its task storage and, when it has
+  none, from its `LINEAGE_BY_TGID` row. The row is keyed by pid; when its
+  exit record was lost the row stays, and a later process with the same
+  pid and no task storage is given the earlier process's tags and session
+  at its next fork or exec. The fork deny does not use the row (above);
+  the lineage in events and the member list of a session can still be
+  wrong for such a process.
 - **The counters are a floor.** `denied_forks` and `self_kills` are added
   without a lock, so forks denied at the same instant on two CPUs can count
   once. `self_kills` counts only the signals the kernel accepted. A kill
