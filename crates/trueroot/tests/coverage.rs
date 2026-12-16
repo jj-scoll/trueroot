@@ -389,6 +389,40 @@ fn unarmed_cross_hook_is_read_from_status_with_a_reason() {
     }
 }
 
+/// Item 8 C: with no exec count program attached the check is off for the
+/// daemon's life. That is a coverage loss like the count that is not
+/// armed: `degraded`, never tamper, and the loader's reason stays in
+/// `tier_reasons`. Another reason at T2 does not degrade.
+#[test]
+fn cross_hook_with_no_program_attached_reads_degraded() {
+    use trueroot::coverage::{Enforce, snapshot_from_status};
+    use trueroot::status::{Status, StoreStatus};
+    let off = "the cross-hook exec count is off (tier unchanged): \
+               bprm_execve has 3 parameters: no program reads its return value there; \
+               verifier rejected begin_new_exec";
+    let first = |reason: &str| {
+        let status = Status {
+            tier: "T2".into(),
+            reasons: vec![reason.to_owned()],
+            store: StoreStatus {
+                open: true,
+                ..StoreStatus::default()
+            },
+            ..Status::default()
+        };
+        let (mut t, _clock) = tracker();
+        t.tick(snapshot_from_status(&status, (0, 0), vec![], Enforce::Off))
+            .expect("the first tick emits")
+    };
+    let e = first(off);
+    assert_eq!(cov(&e).status, CoverageStatus::Degraded);
+    assert!(cov(&e).tamper.is_empty());
+    assert_eq!(cov(&e).tier, "T2");
+    assert_eq!(cov(&e).tier_reasons, [off]);
+    let other = first("optional lsm hook inode_create is not attached (tier unchanged)");
+    assert_eq!(cov(&other).status, CoverageStatus::Partial);
+}
+
 /// A tamper that persists (the re-pin keeps failing) is reported once at
 /// once, then by every periodic event, each degraded.
 #[test]

@@ -59,6 +59,11 @@ use std::collections::VecDeque;
 
 use trueroot_events::Tamper;
 
+/// How the loader's reason starts when no exec count program attached
+/// and the check is off. Coverage reads `degraded` by it
+/// (`coverage::snapshot_from_status`).
+pub const OFF_REASON: &str = "the cross-hook exec count is off";
+
 /// Samples (ticks) the verdict looks back over.
 pub const WINDOW: usize = 10;
 

@@ -1153,12 +1153,16 @@ opposite verdict.
   attached. The design's last fallback (the first-round branch of the
   `security_bprm_check` program) is not built: its residual is every `#!`
   round and every failed exec, which cannot be told from a blinded one.
-- **With neither fexit attached the check is off and the status does not
-  say degraded.** The two functions are alternatives for one tamper
+- **With neither fexit attached the check is off and coverage reads
+  `degraded`.** The two functions are alternatives for one tamper
   check and no event class listens on them, so they are not listed in
-  `hooks_failed`: `status.json` has no `cross_hook` block and `reasons`
-  has one line, "the cross-hook exec count is off (tier unchanged): ...",
-  with why each was passed over.
+  `hooks_failed` and the tier is unchanged: `status.json` has no
+  `cross_hook` block and `reasons` has one line, "the cross-hook exec
+  count is off (tier unchanged): ...", with why each was passed over.
+  That line is what makes the coverage event `degraded` (never a tamper
+  verdict), for as long as the daemon runs. A count that attached and
+  whose counters cannot be read is only logged: no `cross_hook` block,
+  no reason, and the status does not say degraded.
 - **Only exec is counted.** The fork and exit pairs (`XCOUNT` slots 2 to
   7) are not built.
 - **BPF run by the interpreter is not checked for.** The `XCOUNT` lookup
