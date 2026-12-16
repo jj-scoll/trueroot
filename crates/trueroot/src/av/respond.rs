@@ -49,6 +49,9 @@ pub struct MatchCtx<'a> {
     pub rules_epoch: u64,
     pub chain: &'a [EntityId],
     pub never: &'a [u32],
+    /// The running trueroot binary (the file behind `/proc/self/exe`), when
+    /// it could be resolved. A match on it is an alert only, always.
+    pub own: Option<InodeKey>,
     /// `trueroot quarantine add`: overrides audit mode and system paths.
     pub operator: bool,
 }
@@ -66,7 +69,7 @@ pub enum Action {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Outcome {
     pub action: Action,
-    /// `"system path"` or `"audit"` for an alert only.
+    /// `"own executable"`, `"system path"` or `"audit"` for an alert only.
     pub reason: Option<&'static str>,
     pub killed_pids: Vec<u32>,
     pub holders_remaining: u32,
@@ -127,6 +130,15 @@ pub fn respond_with(
         }
         known_bad_remove(bad, m.path);
         return Outcome::of(Action::Allowed);
+    }
+    // The running trueroot binary, by inode and under any name: an alert
+    // only, for the operator too. Denying, killing its holders or removing
+    // its name would take the daemon down.
+    if m.own == Some(m.key) {
+        return Outcome {
+            reason: Some("own executable"),
+            ..Outcome::of(Action::AlertOnly)
+        };
     }
     if !m.operator {
         // 2. Audit: an alert only.
