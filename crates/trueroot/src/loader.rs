@@ -1397,6 +1397,9 @@ pub fn load_and_attach_with(
     // Beat before writing CONFIG so enforcement never sees a stale beat.
     heartbeat.beat()?;
     write_config(&mut ebpf, cfg)?;
+    // A mark in the pinned maps belonged to a daemon that is gone; the
+    // fork deny would act on it as soon as it is attached below.
+    crate::response::marks::clear_stale(pins);
 
     let mut loaded = Loaded {
         ebpf,
