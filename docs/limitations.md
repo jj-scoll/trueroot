@@ -598,19 +598,44 @@ policy have denied of what was recorded", which is less than "what would it
 have denied".
 
 - **Only matches are recorded.** An open that no rule of the policy then in
-  force matched left no record. A class, a path, a tag or a hook that the
-  candidate adds has nothing to replay, and a rule that lists nothing may
-  simply never have been watched. `plan` prints, per class of the
-  candidate, in how many of the window's coverage reports a class of that
-  name was guarded by a rule, and exits 1 when that is not all of them.
-- **That check goes by class name.** There is no archive of past policy
-  texts, so a class that kept its name while its paths, its rules' tags or
-  their `except_openers` changed is not detected. The design's exact
-  "watched" test needs that archive and is not built.
+  force matched left no record. A class, a path, a tag, a hook or a decoy
+  that the candidate adds has nothing to replay, and a rule that lists
+  nothing may simply never have been recorded. Each coverage report
+  carries one signature per file rule of the policy then in force
+  (`lineage.coverage.watched`): a digest of the rule's class as written
+  (paths, exclusions, hooks, suffixes, policy version 1 or 2), its tags or
+  decoy paths, `suffix_only` and its `except_openers`, without its id,
+  action or mode.
+  `plan` prints, per deny rule of the candidate (untagged rules included),
+  in how many of the window's reports its signature appears. A rule that
+  is missing from any report is marked "NOT RECORDED", and the exit code
+  is 1.
+- **That check is all or nothing per rule.** A candidate rule whose tags
+  are a subset of a recorded rule's, or whose class lists fewer paths, was
+  in fact recorded and still reads as not recorded: the signatures are
+  compared for equality. There is no archive of past policy texts to
+  compare in more detail.
+- **A store from before the signatures always reads as incomplete.**
+  Coverage reports written by an older daemon list no signatures, so every
+  rule counts as not recorded in them, and `plan` exits 1 until the window
+  holds only newer reports.
+- **A signature is of the policy text, not of the files.** A glob that
+  matched other files then than it does today, and an `except_openers`
+  name that resolved to another program, are not detected by it.
 - **Records from before `lineage.opener` have no opener.** They are
   evaluated as "not one of the rule's exceptions"; where an exception could
   change the answer the row says so, shows what today's file at
   `process.executable` would get, and the exit code is 1.
+- **`except_openers` are today's files, the recorded opener is from then.**
+  A package update gives an excepted program a new inode, so its opens from
+  before the update carry a key the candidate does not except. Where an
+  exception could change the answer, `plan` checks the recorded key
+  against the file `process.executable` names today. If they differ and
+  today's file would get another answer, or the file is gone and had an
+  excepted name (or its key is an exception's today), the record is marked
+  "opener uncertain" and the exit code is 1. Not detected: an excepted
+  program that was also renamed or moved, and one replaced by a file that
+  got the old inode number back.
 - **A file below the top of a tree class is recorded by bare name**, as the
   recording daemon knew no path for it. It is placed by its inode only; if
   the candidate does not key that inode the record is listed as unresolved,
