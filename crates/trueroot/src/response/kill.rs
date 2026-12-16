@@ -20,10 +20,40 @@ pub struct KillResult {
     /// Members alive at the last listing, with their `/proc` state.
     pub survivors: Vec<(MemberRec, char)>,
     pub rounds: u32,
+    /// The rounds of [`Stop::rounds`] this run used.
+    pub stop_rounds: u32,
+    /// Without closure: the live members of the last listing, for the
+    /// next run's [`Stop::previous`]. `None` when that listing failed.
+    pub listed: Option<HashSet<MemberRec>>,
     pub enumeration: Enumeration,
     /// Without closure: what `fork_skipped` said after the last round.
     /// `None` with closure (not asked), or when it could not say.
     pub fork_skipped: Option<u64>,
+}
+
+/// What a run without closure may spend on stopping the members before it
+/// kills them. Not read with closure.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Stop {
+    /// Rounds that may send SIGSTOP and no SIGKILL.
+    pub rounds: u32,
+    /// With a member still running at the deadline: SIGKILL what is listed
+    /// all the same (`true`), or send no SIGKILL and leave the members
+    /// stopped so far to the next run (`false`).
+    pub kill_at_deadline: bool,
+    /// The live members of the last listing of the run before, when this
+    /// run goes on with a kill that one left `Pending`: its first listing
+    /// is compared with them. `None` on a first run.
+    pub previous: Option<HashSet<MemberRec>>,
+}
+
+impl Stop {
+    /// A kill's first run.
+    pub const FIRST: Self = Self {
+        rounds: MAX_STOP_ROUNDS,
+        kill_at_deadline: true,
+        previous: None,
+    };
 }
 
 /// Kills every member of `target`.
@@ -33,9 +63,20 @@ pub struct KillResult {
 /// kill is done after two consecutive rounds with no live member. At
 /// `deadline` the outcome is `Pending`, with the survivors.
 ///
-/// Without closure, stop-the-world: SIGSTOP every member and re-list until
-/// two listings agree on the set (at most 10 rounds; a set that never
-/// settles makes the outcome `Partial`), then the rounds above.
+/// Without closure, stop-the-world. A SIGKILL frees a place under the
+/// session's task limit and a member that still runs forks into it, so
+/// nothing is killed while a listing is not quiet. A listing is quiet when
+/// every live member is stopped (state `T` or `t`) or already has a
+/// SIGKILL from this run, and none is new since the listing before. A
+/// round whose listing is not quiet SIGSTOPs the members that are not
+/// stopped and sends no SIGKILL: before the first SIGKILL, and again when
+/// a later listing shows a member that runs. `stop.rounds` bounds those
+/// rounds; a quiet listing costs none. When they run out, or at the
+/// deadline with `stop.kill_at_deadline`, the round SIGSTOPs the members
+/// that are not stopped and then SIGKILLs every listed member all the
+/// same, and the outcome is `Partial` at best. With
+/// `stop.kill_at_deadline` a run does not end `Pending` on a round that
+/// sent no SIGKILL: it makes one more round, which kills what it lists.
 ///
 /// In both: a `Reused` member is counted and never retried; `Mirror`
 /// enumeration with `mirror_lossy` (`drops.tgid_map_full > 0`), or any
@@ -50,6 +91,7 @@ pub fn run(
     s: &mut dyn Signaller,
     target: SessionRef,
     closure: Closure,
+    stop: Stop,
     mirror_lossy: bool,
     fork_skipped: &dyn Fn() -> Option<u64>,
     deadline: Instant,
@@ -61,13 +103,18 @@ pub fn run(
         rounds: 0,
         enumeration: Enumeration::Iterator,
         refused_pid: false,
+        previous: stop.previous,
+        stop_left: stop.rounds,
+        kill_at_deadline: stop.kill_at_deadline,
+        forced: false,
     };
+    let stw = closure == Closure::None;
     let mut settled = true;
-    if closure == Closure::None {
+    if stw {
         settled = k.stop_the_world(e, s, target, deadline, sleep);
     }
     // `None`: the listings failed up to the deadline, so nothing is known.
-    let done = k.kill_rounds(e, s, target, deadline, sleep);
+    let done = k.kill_rounds(e, s, target, stw, deadline, sleep);
     let mut outcome = match &done {
         Some(alive) if alive.is_empty() => Outcome::Complete,
         _ => Outcome::Pending,
@@ -78,14 +125,10 @@ pub fn run(
     // fork program was skipped for may be a member no round saw. Where an
     // inherit-only program is attached it may have written that child's
     // lineage all the same; the count does not know, and stays the bound.
-    let fork_skipped = if closure == Closure::None {
-        fork_skipped()
-    } else {
-        None
-    };
-    let unseen = closure == Closure::None && fork_skipped != Some(0);
+    let fork_skipped = if stw { fork_skipped() } else { None };
+    let unseen = stw && fork_skipped != Some(0);
     if outcome == Outcome::Complete
-        && (!settled || lossy || !k.reused.is_empty() || k.refused_pid || unseen)
+        && (!settled || k.forced || lossy || !k.reused.is_empty() || k.refused_pid || unseen)
     {
         outcome = Outcome::Partial;
     }
@@ -95,13 +138,15 @@ pub fn run(
         reused: k.reused.len() as u64,
         survivors,
         rounds: k.rounds,
+        stop_rounds: stop.rounds - k.stop_left,
+        listed: k.previous,
         enumeration: k.enumeration,
         fork_skipped,
     }
 }
 
-/// Rounds without closure that stop the set before it is killed.
-const MAX_STOP_ROUNDS: u32 = 10;
+/// Rounds without closure that may stop the set instead of killing it.
+pub const MAX_STOP_ROUNDS: u32 = 10;
 /// Pause between rounds.
 const ROUND_PAUSE: Duration = Duration::from_millis(5);
 
@@ -112,6 +157,15 @@ struct Kill {
     enumeration: Enumeration,
     /// A listing named pid 0 or 1: never signalled, so never `Complete`.
     refused_pid: bool,
+    /// Without closure: the live members of the listing before
+    /// ([`Stop::previous`] at first). `None` before a first run's first
+    /// listing and after a failed one.
+    previous: Option<HashSet<MemberRec>>,
+    /// What is left of [`Stop::rounds`].
+    stop_left: u32,
+    kill_at_deadline: bool,
+    /// A SIGKILL was sent on a listing that was not quiet.
+    forced: bool,
 }
 
 impl Kill {
@@ -170,9 +224,34 @@ impl Kill {
         }
     }
 
-    /// SIGSTOPs every member until two listings agree on the set. False
-    /// when the set did not settle within [`MAX_STOP_ROUNDS`] or the
-    /// deadline.
+    /// True when no member of `live` can fork: each is stopped and was in
+    /// the listing before, or already has a SIGKILL from this run. A
+    /// member that is new is not quiet even when it reads stopped: its
+    /// parent ran after the listing before, and may have forked again.
+    fn quiet(&self, live: &[(MemberRec, char)]) -> bool {
+        live.iter().all(|(m, st)| {
+            self.killed.contains(m)
+                || matches!(st, 'T' | 't') && self.previous.as_ref().is_some_and(|p| p.contains(m))
+        })
+    }
+
+    /// SIGSTOPs every member of `live` that is not stopped by a signal and
+    /// has no SIGKILL from this run.
+    fn stop(&mut self, s: &mut dyn Signaller, live: &[(MemberRec, char)]) {
+        for (m, st) in live {
+            if *st != 'T' && !self.killed.contains(m) {
+                self.send(s, m, libc::SIGSTOP);
+            }
+        }
+    }
+
+    fn remember(&mut self, live: &[(MemberRec, char)]) {
+        self.previous = Some(live.iter().map(|(m, _)| *m).collect());
+    }
+
+    /// Lists and SIGSTOPs the members that are not stopped until a listing
+    /// is quiet ([`Self::quiet`]). False when none was within the stop
+    /// rounds or the deadline.
     fn stop_the_world(
         &mut self,
         e: &mut dyn Enumerator,
@@ -181,23 +260,22 @@ impl Kill {
         deadline: Instant,
         sleep: &dyn Fn(Duration),
     ) -> bool {
-        let mut previous: Option<HashSet<MemberRec>> = None;
-        for _ in 0..MAX_STOP_ROUNDS {
+        while self.stop_left > 0 {
             let Some(live) = self.list(e, s, target) else {
-                previous = None;
+                self.stop_left -= 1;
+                self.previous = None;
                 sleep(ROUND_PAUSE);
                 continue;
             };
-            let mut set = HashSet::new();
-            for (m, _) in &live {
-                if self.send(s, m, libc::SIGSTOP) {
-                    set.insert(*m);
-                }
+            let quiet = self.quiet(&live);
+            if !quiet {
+                self.stop_left -= 1;
+                self.stop(s, &live);
             }
-            if previous.as_ref() == Some(&set) {
+            self.remember(&live);
+            if quiet {
                 return true;
             }
-            previous = Some(set);
             if Instant::now() >= deadline {
                 return false;
             }
@@ -209,29 +287,57 @@ impl Kill {
     /// SIGKILLs every live member each round until two consecutive rounds
     /// find none (`Some(empty)`). At the deadline: the members still alive
     /// at the last listing, or `None` when that listing failed.
+    ///
+    /// With `stw` (no closure) a round whose listing is not quiet
+    /// SIGSTOPs instead, while stop rounds are left; see [`run`]. With
+    /// `kill_at_deadline` such a round is never the last one.
     fn kill_rounds(
         &mut self,
         e: &mut dyn Enumerator,
         s: &mut dyn Signaller,
         target: SessionRef,
+        stw: bool,
         deadline: Instant,
         sleep: &dyn Fn(Duration),
     ) -> Option<Vec<(MemberRec, char)>> {
         let mut empty = 0;
         loop {
+            let held;
             let alive = match self.list(e, s, target) {
                 Some(live) => {
-                    let mut alive = Vec::new();
-                    for (m, st) in live {
-                        if self.send(s, &m, libc::SIGKILL) {
-                            alive.push((m, st));
-                        }
+                    let quiet = !stw || self.quiet(&live);
+                    let hold = !quiet
+                        && self.stop_left > 0
+                        && !(self.kill_at_deadline && Instant::now() >= deadline);
+                    if stw {
+                        self.remember(&live);
                     }
-                    alive
+                    held = hold;
+                    if hold {
+                        self.stop_left -= 1;
+                        self.stop(s, &live);
+                        live
+                    } else {
+                        if !quiet {
+                            // Out of stop rounds or of time: what can
+                            // still be stopped is, before the SIGKILLs
+                            // free its place.
+                            self.forced = true;
+                            self.stop(s, &live);
+                        }
+                        let mut alive = Vec::new();
+                        for (m, st) in live {
+                            if self.send(s, &m, libc::SIGKILL) {
+                                alive.push((m, st));
+                            }
+                        }
+                        alive
+                    }
                 }
                 // A failed listing proves nothing: it is not an empty round.
                 None => {
                     empty = 0;
+                    self.previous = None;
                     if Instant::now() >= deadline {
                         return None;
                     }
@@ -246,7 +352,9 @@ impl Kill {
                 }
             } else {
                 empty = 0;
-                if Instant::now() >= deadline {
+                // A round that held its kill and ran past the deadline is
+                // followed by one that kills.
+                if Instant::now() >= deadline && !(held && self.kill_at_deadline) {
                     return Some(alive);
                 }
             }
@@ -314,12 +422,15 @@ mod tests {
         }
     }
 
-    /// Records every signal; answers from per-tgid overrides.
+    /// Records every signal; a member reads `T` from its first SIGSTOP
+    /// on and `S` before it, unless `states` says otherwise.
     #[derive(Default)]
     struct Fake {
         sent: Vec<(u32, i32)>,
         reused: HashSet<u32>,
         states: HashMap<u32, char>,
+        /// A signal to this member takes this long to send.
+        slow: Option<(u32, Duration)>,
     }
 
     impl Signaller for Fake {
@@ -328,11 +439,16 @@ mod tests {
                 return SignalResult::Reused;
             }
             self.sent.push((m.tgid, sig));
+            if let Some((_, d)) = self.slow.filter(|(t, _)| *t == m.tgid) {
+                std::thread::sleep(d);
+            }
             SignalResult::Sent
         }
 
         fn state(&mut self, m: &MemberRec) -> Option<char> {
-            Some(self.states.get(&m.tgid).copied().unwrap_or('S'))
+            let stopped = self.sent.contains(&(m.tgid, STOP));
+            let st = if stopped { 'T' } else { 'S' };
+            Some(self.states.get(&m.tgid).copied().unwrap_or(st))
         }
     }
 
@@ -363,6 +479,7 @@ mod tests {
             &mut f,
             target(),
             Closure::Full,
+            Stop::FIRST,
             false,
             &|| Some(0),
             far(),
@@ -386,6 +503,7 @@ mod tests {
             &mut f,
             target(),
             Closure::Full,
+            Stop::FIRST,
             false,
             &|| Some(0),
             far(),
@@ -410,6 +528,7 @@ mod tests {
             &mut f,
             target(),
             Closure::Full,
+            Stop::FIRST,
             false,
             &|| Some(0),
             far(),
@@ -431,6 +550,7 @@ mod tests {
             &mut f,
             target(),
             Closure::Full,
+            Stop::FIRST,
             false,
             &|| Some(0),
             far(),
@@ -453,6 +573,7 @@ mod tests {
             &mut f,
             target(),
             Closure::Full,
+            Stop::FIRST,
             false,
             &|| Some(0),
             deadline,
@@ -483,6 +604,7 @@ mod tests {
                 &mut Fake::default(),
                 target(),
                 Closure::None,
+                Stop::FIRST,
                 false,
                 &|| skipped,
                 far(),
@@ -501,6 +623,7 @@ mod tests {
                 &mut Fake::default(),
                 target(),
                 closure,
+                Stop::FIRST,
                 false,
                 &|| panic!("asked with {closure:?}"),
                 far(),
@@ -523,6 +646,7 @@ mod tests {
             &mut f,
             target(),
             Closure::None,
+            Stop::FIRST,
             false,
             &|| Some(0),
             far(),
@@ -548,6 +672,7 @@ mod tests {
             &mut f,
             target(),
             Closure::None,
+            Stop::FIRST,
             false,
             &|| Some(0),
             far(),
@@ -573,6 +698,7 @@ mod tests {
                 &mut f,
                 target(),
                 Closure::Full,
+                Stop::FIRST,
                 lossy,
                 &|| Some(0),
                 far(),
@@ -600,6 +726,7 @@ mod tests {
             &mut f,
             target(),
             Closure::Full,
+            Stop::FIRST,
             false,
             &|| Some(0),
             deadline,
@@ -618,6 +745,7 @@ mod tests {
             &mut f,
             target(),
             Closure::None,
+            Stop::FIRST,
             false,
             &|| Some(0),
             far(),
@@ -625,5 +753,344 @@ mod tests {
         );
         assert!(f.sent.iter().all(|(t, _)| *t != 1), "{:?}", f.sent);
         assert_eq!(r.outcome, Outcome::Partial);
+    }
+
+    /// A session that is slow to stop and forks into every freed slot, as
+    /// a fork bomb at its task limit does: a member reads `T` only at the
+    /// `lag`-th listing after its first SIGSTOP, and each SIGKILL that
+    /// lands while a member still runs lets that member fork once.
+    struct World {
+        /// tgid to the listings since its first SIGSTOP (`None`: none yet).
+        live: std::collections::BTreeMap<u32, Option<u32>>,
+        lag: u32,
+        /// Members that never stop and never fork: state `D`.
+        stuck: HashSet<u32>,
+        next: u32,
+        /// Forks left; a bound, so a kill that never wins still ends.
+        forks_left: u32,
+        listings: u32,
+        /// The listing each SIGKILL followed.
+        kills: Vec<u32>,
+        /// SIGKILLs sent while a member that could fork was running.
+        kills_with_a_runner: u32,
+        stops: Vec<u32>,
+    }
+
+    impl World {
+        fn new(members: u32, lag: u32) -> std::rc::Rc<std::cell::RefCell<Self>> {
+            std::rc::Rc::new(std::cell::RefCell::new(Self {
+                live: (0..members).map(|i| (100 + i, None)).collect(),
+                lag,
+                stuck: HashSet::new(),
+                next: 1000,
+                forks_left: 500,
+                listings: 0,
+                kills: Vec::new(),
+                kills_with_a_runner: 0,
+                stops: Vec::new(),
+            }))
+        }
+
+        fn state(&self, tgid: u32) -> Option<char> {
+            let since = self.live.get(&tgid)?;
+            Some(if self.stuck.contains(&tgid) {
+                'D'
+            } else if since.is_some_and(|n| n >= self.lag) {
+                'T'
+            } else {
+                'R'
+            })
+        }
+
+        fn has_runner(&self) -> bool {
+            self.live.keys().any(|t| self.state(*t) == Some('R'))
+        }
+    }
+
+    type Shared = std::rc::Rc<std::cell::RefCell<World>>;
+
+    struct WorldList(Shared);
+
+    impl Enumerator for WorldList {
+        fn members(&mut self, _s: SessionRef) -> Result<(Vec<MemberRec>, Enumeration), String> {
+            let mut w = self.0.borrow_mut();
+            w.listings += 1;
+            for n in w.live.values_mut().flatten() {
+                *n += 1;
+            }
+            Ok((
+                w.live.keys().copied().map(m).collect(),
+                Enumeration::Iterator,
+            ))
+        }
+    }
+
+    struct WorldSig(Shared);
+
+    impl Signaller for WorldSig {
+        fn signal(&mut self, m: &MemberRec, sig: i32) -> SignalResult {
+            let mut w = self.0.borrow_mut();
+            if !w.live.contains_key(&m.tgid) {
+                return SignalResult::Gone;
+            }
+            if sig == STOP {
+                w.stops.push(m.tgid);
+                w.live.entry(m.tgid).and_modify(|n| {
+                    n.get_or_insert(0);
+                });
+            } else if sig == KILL {
+                let at = w.listings;
+                w.kills.push(at);
+                w.live.remove(&m.tgid);
+                if w.has_runner() {
+                    w.kills_with_a_runner += 1;
+                    if w.forks_left > 0 {
+                        w.forks_left -= 1;
+                        let child = w.next;
+                        w.next += 1;
+                        w.live.insert(child, None);
+                    }
+                }
+            }
+            SignalResult::Sent
+        }
+
+        fn state(&mut self, m: &MemberRec) -> Option<char> {
+            self.0.borrow().state(m.tgid)
+        }
+    }
+
+    /// One run without closure on `w`. `rounds` and `kill_at_deadline` are
+    /// the run's [`Stop`]; no listing from a run before.
+    fn run_world(w: &Shared, deadline: Instant, rounds: u32, kill_at_deadline: bool) -> KillResult {
+        run_world_after(w, deadline, rounds, kill_at_deadline, None)
+    }
+
+    /// As [`run_world`], going on from a run whose last listing was
+    /// `previous`.
+    fn run_world_after(
+        w: &Shared,
+        deadline: Instant,
+        rounds: u32,
+        kill_at_deadline: bool,
+        previous: Option<HashSet<MemberRec>>,
+    ) -> KillResult {
+        run(
+            &mut WorldList(w.clone()),
+            &mut WorldSig(w.clone()),
+            target(),
+            Closure::None,
+            Stop {
+                rounds,
+                kill_at_deadline,
+                previous,
+            },
+            false,
+            &|| Some(0),
+            deadline,
+            &no_sleep,
+        )
+    }
+
+    #[test]
+    fn nothing_is_killed_while_a_member_still_runs() {
+        // Stopped at the third listing after the SIGSTOP: two listings
+        // that agree on the set come first.
+        let w = World::new(8, 3);
+        let r = run_world(&w, far(), MAX_STOP_ROUNDS, true);
+        let w = w.borrow();
+        assert_eq!(
+            w.kills_with_a_runner,
+            0,
+            "first SIGKILL after listing {:?}, {} SIGKILLs, {} forks",
+            w.kills.first(),
+            w.kills.len(),
+            500 - w.forks_left
+        );
+        assert!(w.live.is_empty(), "alive: {:?}", w.live);
+        assert_eq!(r.outcome, Outcome::Complete);
+        assert_eq!(r.killed, 8);
+        assert!(r.survivors.is_empty());
+    }
+
+    #[test]
+    fn a_member_that_never_stops_is_killed_when_the_stop_rounds_run_out() {
+        let w = World::new(3, 1);
+        w.borrow_mut().stuck.insert(101);
+        let r = run_world(&w, far(), MAX_STOP_ROUNDS, true);
+        let w = w.borrow();
+        // Ten listings may stop; the eleventh kills what it lists.
+        assert_eq!(
+            w.kills.first().copied(),
+            Some(MAX_STOP_ROUNDS + 1),
+            "SIGKILLs after listings {:?}",
+            w.kills
+        );
+        assert!(w.live.is_empty(), "alive: {:?}", w.live);
+        assert_eq!(r.outcome, Outcome::Partial, "the set never stopped");
+        assert_eq!(r.killed, 3);
+    }
+
+    #[test]
+    fn a_member_born_in_the_kill_rounds_is_stopped_before_more_kills() {
+        // 11 is born running after the set stopped (a fork that got
+        // through), and is listed by the first kill round.
+        let mut e = Script::new(
+            vec![vec![10], vec![10], vec![10, 11], vec![10, 11], vec![]],
+            vec![],
+        );
+        let mut f = Fake::default();
+        let r = run(
+            &mut e,
+            &mut f,
+            target(),
+            Closure::None,
+            Stop::FIRST,
+            false,
+            &|| Some(0),
+            far(),
+            &no_sleep,
+        );
+        let first_kill = f.sent.iter().position(|(_, s)| *s == KILL).unwrap();
+        let stop_11 = f.sent.iter().position(|x| *x == (11, STOP));
+        assert!(
+            stop_11.is_some_and(|i| i < first_kill),
+            "11 was not stopped before the first SIGKILL: {:?}",
+            f.sent
+        );
+        assert_eq!(signalled(&f, KILL), vec![10, 11]);
+        assert_eq!(r.outcome, Outcome::Complete);
+    }
+
+    /// The pending retry: runs whose deadline has already passed, each
+    /// with the stop rounds the ones before left and the last listing of
+    /// the one before, until one is not `Pending`. The outcome and the
+    /// number of runs.
+    fn retries(w: &Shared) -> (Outcome, u32) {
+        let mut left = MAX_STOP_ROUNDS;
+        let mut previous = None;
+        for n in 1..=50 {
+            let r = run_world_after(w, Instant::now(), left, false, previous);
+            left -= r.stop_rounds;
+            previous = r.listed;
+            if r.outcome != Outcome::Pending {
+                return (r.outcome, n);
+            }
+        }
+        panic!("still pending after 50 runs");
+    }
+
+    #[test]
+    fn a_retry_holds_its_kill_until_every_member_is_stopped() {
+        let w = World::new(8, 5);
+        let (outcome, runs) = retries(&w);
+        let w = w.borrow();
+        assert_eq!(
+            w.kills_with_a_runner,
+            0,
+            "first SIGKILL after listing {:?}, {} SIGKILLs, {} forks",
+            w.kills.first(),
+            w.kills.len(),
+            500 - w.forks_left
+        );
+        assert!(w.live.is_empty(), "alive: {:?}", w.live);
+        assert_eq!(outcome, Outcome::Complete);
+        assert!(runs <= 5, "{runs} runs");
+    }
+
+    #[test]
+    fn a_retry_kills_a_member_that_never_stops_when_its_stop_rounds_run_out() {
+        let w = World::new(3, 1);
+        w.borrow_mut().stuck.insert(101);
+        let (outcome, runs) = retries(&w);
+        let w = w.borrow();
+        assert_eq!(
+            w.kills.first().copied(),
+            Some(MAX_STOP_ROUNDS + 1),
+            "SIGKILLs after listings {:?}",
+            w.kills
+        );
+        assert!(w.live.is_empty(), "alive: {:?}", w.live);
+        assert_eq!(outcome, Outcome::Partial);
+        assert!(runs <= 8, "{runs} runs");
+    }
+
+    #[test]
+    fn a_forced_round_stops_the_running_members_before_it_kills() {
+        // No stop rounds left: the listing is killed as it is.
+        let mut e = Script::new(vec![vec![10, 11]], vec![]);
+        let mut f = Fake::default();
+        run(
+            &mut e,
+            &mut f,
+            target(),
+            Closure::None,
+            Stop {
+                rounds: 0,
+                kill_at_deadline: false,
+                previous: None,
+            },
+            false,
+            &|| Some(0),
+            far(),
+            &no_sleep,
+        );
+        assert_eq!(
+            f.sent,
+            [(10, STOP), (11, STOP), (10, KILL), (11, KILL)],
+            "every SIGSTOP goes out before the first SIGKILL"
+        );
+    }
+
+    #[test]
+    fn a_first_run_is_never_pending_without_a_kill_of_what_it_listed() {
+        // 11 is born in the kill rounds, and the round that stops it ends
+        // after the deadline.
+        let mut e = Script::new(vec![vec![10], vec![10], vec![10, 11]], vec![10, 11]);
+        let mut f = Fake::default();
+        f.states.insert(11, 'R');
+        f.slow = Some((11, Duration::from_millis(60)));
+        let r = run(
+            &mut e,
+            &mut f,
+            target(),
+            Closure::None,
+            Stop::FIRST,
+            false,
+            &|| Some(0),
+            Instant::now() + Duration::from_millis(30),
+            &no_sleep,
+        );
+        assert_eq!(r.outcome, Outcome::Pending);
+        assert_eq!(
+            signalled(&f, KILL),
+            vec![10, 11],
+            "pending, and the last listing was not killed: {:?}",
+            f.sent
+        );
+    }
+
+    #[test]
+    fn a_retry_compares_its_first_listing_with_the_last_of_the_run_before() {
+        // Stopped at the second listing after the SIGSTOP. The first run,
+        // out of time, makes those two listings and sends no SIGKILL.
+        let w = World::new(4, 2);
+        let first = run_world(&w, Instant::now(), MAX_STOP_ROUNDS, false);
+        assert_eq!(first.outcome, Outcome::Pending);
+        assert!(w.borrow().kills.is_empty());
+        assert_eq!(first.stop_rounds, 2);
+        // Listing 3 finds the members of listing 2, all stopped: the stop
+        // phase is over, and listing 4 is killed.
+        let second = run_world_after(
+            &w,
+            Instant::now(),
+            MAX_STOP_ROUNDS - first.stop_rounds,
+            false,
+            first.listed,
+        );
+        let w = w.borrow();
+        assert_eq!(w.kills.first().copied(), Some(4), "{:?}", w.kills);
+        assert_eq!(w.kills_with_a_runner, 0);
+        assert_eq!(second.stop_rounds, 0, "a quiet listing costs no stop round");
     }
 }

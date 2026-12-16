@@ -1451,6 +1451,120 @@ A Wazuh agent can ship the forward feed with this `ossec.conf` block
 - **`forward_dir` must not be `ecs_dir`.** The daemon refuses to start
   when they name the same directory, by path or through a symlink.
 
+## Antivirus
+
+The scanner runs in the daemon (`av_enabled`, off by default; `av_mode`
+is `audit` by default). One kernel hook reads its verdicts: `mmap_file`,
+on executable mappings of a file.
+
+- **The default refuses nothing.** In audit mode a match is an alert and
+  no deny entry is written, so the hook finds nothing and reports nothing.
+  A mapping is refused only with `av_mode = "enforce"`, `enforce_enabled`
+  and a fresh daemon heartbeat; with a stale heartbeat the hit is reported
+  (`audit_stale_heartbeat`) and the mapping proceeds.
+- **Only executable file mappings are checked.** `mmap` with `PROT_EXEC`
+  of a file in the deny table is refused, which covers a shared object
+  loaded by the dynamic linker or `dlopen`. Not covered: a file mapped
+  without `PROT_EXEC` and made executable later (`mprotect`), a file read
+  into anonymous executable memory, and a script given to an interpreter.
+- **`execve` and `open` of a denied file are not refused.** The `av`
+  hooks on `bprm_check_security` and `file_open` are not built. An exec of
+  a denied file is expected to fail when the kernel maps its text, after
+  the point where `execve` can return an error, so the process dies
+  instead of seeing `EACCES` (**not measured**; no VM scenario runs it).
+- **A deny entry rarely outlives the response.** In enforce mode the
+  entry is written first, then the holders are killed and the file is
+  quarantined, and the entry is removed with the file's last name. It
+  remains only while the file does: holders that would not die, a failed
+  quarantine, or other hard links (the link count read from the file
+  after the removal, not the one a stored copy recorded). Removing the quarantined name changes
+  the inode's change time, which the entry is matched on, so an entry
+  that stays is written again with the change time the inode has after
+  the removal; the file's other names pass the hook in between. If that
+  second write fails, the outcome is a failure with a `deny entry:` error.
+- **The deny table holds 4096 entries, and a full table costs the entry,
+  not the response.** When there is no room for a match's entry the
+  holders are still killed and the file is still quarantined; the
+  `av_quarantine` event then has outcome `failure` and a
+  `quarantine_error` that starts with `deny entry:`, and
+  `scanner.quarantine.failed` counts it. What is lost is the refusal at
+  map time: a holder that restarts before the name is gone is not refused,
+  and neither are the file's other hard links. A user who can make 4096
+  matching files that each keep a second hard link outside a watched
+  directory can bring the table to that state for as long as those files
+  exist.
+- **Entries of files that are gone are collected, where the file system
+  allows it.** With each entry the daemon saves the file's kernel file
+  handle (`state_dir/av/deny-handles`). When an insert finds the table
+  full, and at daemon start (the table is pinned and outlives the daemon),
+  every entry's handle is opened: an entry goes when the handle is stale
+  (the inode was freed, even if its number was given to a new file) or
+  when the file no longer has the change time and size the entry holds
+  (such an entry can never match). It is not run on a timer: a dead entry
+  costs nothing until the table is full. After a collection that removed
+  nothing the next one waits 60 seconds. An entry is kept, and can hold
+  its slot for ever, when nothing can be said of its file: a file system
+  other than ext2/3/4, XFS, btrfs and tmpfs (on NFS, overlayfs and FUSE a
+  stale handle can also mean a server did not answer, so there is no
+  sound test and none is guessed), a file system that is not mounted in
+  the daemon's mount namespace at that moment, a daemon without
+  `CAP_DAC_READ_SEARCH`, or an entry written before its handle could be
+  saved. On the listed file systems an I/O error while the kernel reads
+  the inode also reads as stale, and the entry of a file on a failing
+  disk can go. Whether a deleted file
+  that a process still holds open reads as stale differs by file system
+  (**not measured**); where it does, the entry kept for a holder that
+  survived the kill can be collected while that holder lives.
+- **A second response to a file whose name is already gone is not a
+  failure.** The start sweep and the retry of a known-bad path can scan
+  one file twice. The second response finds no name and no link left,
+  reports the stored copy, and leaves no entry.
+- **Any other change of a denied file's change time lapses its entry.**
+  Removing or adding a hard link by hand, a rename, `chmod`, `chown` or
+  `touch` each move the change time, and the entry then matches nothing
+  until the scanner sees the file again (an exec of it, or a sweep of a
+  watched directory). Nothing rescans a file that is only mapped.
+- **No deny entry is ever written for the daemon's own key.** The daemon
+  starts its scan workers from its own executable, so an entry for that
+  file's key (device and inode) would stop the workers and the daemon's
+  next start. A match on the running binary itself never asks for one: it
+  is an alert only (see "A match on the running trueroot binary" below).
+  The table also refuses the key on its own, and that refusal covers the
+  entry only. A file that has the
+  key but is not the running binary by the identity test (other content,
+  a change around its scan, or an identity the daemon could not read)
+  gets the rest of the normal response without the entry: the outcome is
+  `failure` with a `quarantine_error` that starts with `deny entry:`, and
+  the file's other hard links are not refused.
+- **A changed file is a different file.** The entry matches on the
+  change time and size the scan saw. A file changed after its scan passes
+  the hook until it is scanned again.
+- **Strict mode is not built.** `av_strict` is parsed and has no kernel
+  effect: nothing unscanned is refused or reported by the hook.
+- **The kernel hit names the file by inode and device.** `av_hit` carries
+  `file.inode` and `file.device` and an empty `file.path`; the scanner's
+  `av_match` for the same file carries the path. `rule` is absent, and
+  the per-entry hit count is kept in the kernel but shown nowhere.
+- **At most one `av_hit` per file per second**, however many mappings are
+  refused; the rest are counted on the entry only. A hit the ring buffer
+  had no room for is counted in `scanner.unscanned.kernel_record_drops`.
+- **The hook is attached only while the antivirus is enabled.** With
+  `av_enabled = false` (the default) the `av` group is not attached: no
+  mapping pays for it, the hook is in neither `hooks_attached` nor
+  `hooks_failed`, and `trueroot status` and `trueroot coverage` say the
+  antivirus is disabled. Entries a previous run left in the pinned table
+  are then read by nothing: they are neither reported nor refused until a
+  daemon with the antivirus enabled starts. Turning the antivirus on or
+  off takes a daemon restart. With it enabled, each executable file
+  mapping costs the inode-key reads and one map lookup; other mappings
+  return after two argument reads (**not measured**).
+- **Where the hook is not attached with the antivirus enabled** (below
+  T2, a kernel without the offsets or the `mmap_file` prototype it reads,
+  a verifier rejection), the scanner still alerts and quarantines; nothing
+  is refused at map time, and at T2 the hook is listed in `hooks_failed`.
+- **`trueroot quarantine add` writes no deny entry.** The CLI does not
+  open the kernel table.
+
 ## File integrity
 
 File integrity (W3) is off unless `fim_enabled = true`.
@@ -1531,8 +1645,10 @@ File integrity (W3) is off unless `fim_enabled = true`.
   Agent identity). A match on such a file is not excepted unless its
   content is byte-identical to the running binary (then it is a copy of
   trueroot) and its change time and size are those from before its scan:
-  it gets the deny entry, the quarantine copy and the name removal. It
-  does not get the kill. The processes that are never killed are found by the key
+  it gets the quarantine copy and the name removal. Where the kernel deny
+  table is in use it gets no deny entry, because the table refuses the
+  daemon's key, and the response is reported as a failure for that reason.
+  It does not get the kill. The processes that are never killed are found by the key
   of their executable alone, so a process running a forged-key file is
   spared, for a match on that file and for a match on any other file it
   maps. Telling such a process from the daemon, its workers and a running
@@ -1555,8 +1671,10 @@ File integrity (W3) is off unless `fim_enabled = true`.
 - **A change of the running binary's inode around a scan of it loses the
   exception.** If the binary's file changes (content, mode, owner, link
   count) between 50 ms before a scan of it starts and the end of that
-  scan, the match gets the normal response, as for any file: a deny entry
-  for the daemon's own key and an attempt to quarantine it.
+  scan, the match gets the normal response, as for any file: an attempt
+  to quarantine it and to remove its name. The deny entry is asked for and
+  refused where the kernel table is in use (reported as a failure), and
+  the daemon and its workers are on the list of processes never killed.
 - **Only the running binary is excepted.** A copy at another inode, or the
   new file an upgrade leaves at the install path while the old daemon still
   runs, gets the normal response, unless it lies under
@@ -1582,6 +1700,19 @@ File integrity (W3) is off unless `fim_enabled = true`.
   `response.closure` reads `none` and the kill uses stop-the-world rounds.
   The inherit-only programs below keep a child in its session; they deny
   nothing.
+  A SIGKILL frees a place under the session's task limit, and a member
+  that still runs forks into it. So each round SIGSTOPs the members that
+  do not read stopped (`T` or `t` in `/proc/<pid>/stat`) and sends no
+  SIGKILL until a listing shows every member stopped and none new; a
+  member born after that is stopped before the next SIGKILL. At most 10
+  rounds are spent on stopping. After that, or at `kill_deadline_s`, the
+  round SIGSTOPs the members that still do not read stopped and then
+  kills every listed member, stopped or not; the outcome is then
+  `partial` at best, and against a fork bomb that kill can lose and
+  answer `pending` (see "A session that takes the CPU slows its own
+  kill" below). `kill_lineage_fork_bomb_inherit_only` and
+  `response_inherit_twin_below_t2` fail on a `pending`, so one that
+  happens on a test host is seen.
   A kernel where `task_alloc` does not attach reads the same. Coverage does
   not yet list the missing closure as a permanent gap: that line is held
   back until the freeze probe reports, and the probe is not built. A
@@ -1721,6 +1852,20 @@ File integrity (W3) is off unless `fim_enabled = true`.
   daemon, and the rounds that kill the members still wait their turn. A
   kill that has not finished by `kill_deadline_s` answers `pending` and
   goes on.
+  Without closure there is no mark that stops the growth: the session is
+  stopped first, and a SIGSTOP only takes effect when the member next
+  gets the CPU. On a 2-CPU VM a fork bomb of 2000 processes at its task
+  limit still had 700 to 1500 members not stopped at the second listing
+  after their SIGSTOP (about 300 ms in) in 5 kills of 49; those kills
+  were not held back, lost to the forks and answered `pending`. That
+  was measured before the kill waited for the members to read stopped.
+  It now waits, for at most 10 rounds; whether 10 rounds are enough on
+  such a host has not been measured. When they are not, the kill goes
+  ahead, and `pending` is still a possible answer. A pending kill is
+  retried once a second for about 100 ms: a retry sends no SIGKILL while
+  a member still runs, keeps what it stopped, compares its first listing
+  with the last one of the run before, and after 10 more stop rounds
+  over all retries stops and kills what it lists.
 - **A kill refused after its mark has already acted.** Everything that
   decides whether the request is allowed runs before the mark is
   written: the requester is root and not itself in a tagged session, the

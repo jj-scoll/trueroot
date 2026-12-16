@@ -8,6 +8,7 @@ use std::os::fd::{FromRawFd, OwnedFd};
 
 pub mod cache;
 pub mod dedup;
+pub mod deny_gc;
 pub mod engine;
 pub mod holders;
 pub mod kernel;
