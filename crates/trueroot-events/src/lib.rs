@@ -20,7 +20,7 @@ pub use coverage::{
 pub use ecs::FileHash;
 pub use ecs::{
     ArgvSource, BurstTrigger, Ecs, Effective, EffectiveUser, Event, EventMeta, File, GuardInfo,
-    Lineage, Mode, Parent, Process, Rule, SelfProtInfo, User, WebBurst,
+    Lineage, Mode, Opener, Parent, Process, Rule, SelfProtInfo, User, WebBurst,
 };
 pub use ecs::{AvAction, Scan};
 pub use fim::{

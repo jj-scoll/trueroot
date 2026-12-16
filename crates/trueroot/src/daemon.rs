@@ -40,7 +40,7 @@ use crate::fim;
 use crate::forward;
 use crate::heartbeat;
 use crate::integrity;
-use crate::kernel_maps::{BpfCatalogueMaps, DropCounters, RingCounters, RingReader};
+use crate::kernel_maps::{BpfCatalogueMaps, DropCounters, RingCounters, RingReader, XCounters};
 use crate::loader::{self, LoadError, Loaded, PinLayout, TestSwitches};
 use crate::pipeline::{CanaryTap, EventSink, ExecTap, Pipeline, Taps};
 use crate::policy_maps::{self, AyaBackend, PolicyNames, PolicyRuntime};
@@ -56,6 +56,7 @@ use crate::status::{
 use crate::store::{Store, StoreHandle};
 use crate::task_storage::TaskStorageMap;
 use crate::watchdog;
+use crate::xcheck::{self, XCheck};
 // W4 (network).
 use crate::net_flows;
 use crate::net_names::{NameTable, NetUserStats};
@@ -269,6 +270,19 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
             .inspect_err(|e| log::warn!("drop counters unavailable: {e}"))
             .ok();
     }
+    // Item 8 C: off when no trampoline program attached (the loader said
+    // why in its reasons).
+    let mut cross_hook = loaded.as_mut().and_then(|l| {
+        let variant = l.cross_hook?;
+        let program = (
+            loader::CrossHookProgram::of(&l.ebpf, variant),
+            loader::CrossHookProgram::tracepoint(&l.ebpf),
+        );
+        XCounters::take(&mut l.ebpf)
+            .inspect_err(|e| log::warn!("cross-hook counters unavailable: {e}"))
+            .ok()
+            .map(|c| (variant, c, program, XCheck::new(xcheck::threshold(variant))))
+    });
     let fim_maps = loaded.as_mut().filter(|_| cfg.fim_enabled).and_then(|l| {
         fim::maps::FimMaps::take(&mut l.ebpf, &pins)
             .inspect_err(|e| log::error!("file-integrity watch maps unavailable: {e}"))
@@ -616,6 +630,51 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
             canary_missing,
             &integrity_tamper,
         );
+        if let Some((variant, counters, program, check)) = cross_hook.as_mut() {
+            match counters.read() {
+                Ok((exec_ok, exec_tp)) => {
+                    let read = |p: &Option<loader::CrossHookProgram>| {
+                        p.as_ref()
+                            .and_then(|p| p.recursion_misses().ok())
+                            .unwrap_or(0)
+                    };
+                    let misses = xcheck::Misses {
+                        trampoline: read(&program.0),
+                        tracepoint: read(&program.1),
+                    };
+                    let verdict = check.observe(exec_ok, exec_tp, misses, || {
+                        xcheck::traced_stops(Path::new("/proc"))
+                    });
+                    let block = xcheck::status(variant, &check.snapshot());
+                    let was = status.cross_hook.as_ref().map_or(0, |b| b.arming_deferred);
+                    if block.arming_deferred > 0 && block.arming_deferred != was {
+                        log::warn!(
+                            "cross-hook exec count not armed: {} tasks in a tracing stop",
+                            block.arming_deferred
+                        );
+                    } else if block.arming_deferred == 0 && was > 0 {
+                        log::info!("cross-hook exec count armed: no task in a tracing stop");
+                    }
+                    if let Some(t) = verdict {
+                        log::error!(
+                            "cross-hook exec count: {}: {variant} counted {} execs, \
+                             sched_process_exec ran {} times (gap {}, lost {}, \
+                             skipped runs {}, skipped tracepoint runs {})",
+                            t.as_str(),
+                            block.exec_ok,
+                            block.exec_tp,
+                            block.gap,
+                            block.lost_execs,
+                            block.recursion_misses,
+                            block.tp_recursion_misses
+                        );
+                        status.tamper.push(t);
+                    }
+                    status.cross_hook = Some(block);
+                }
+                Err(e) => log::warn!("cross-hook counters: {e}"),
+            }
+        }
         if !status.tamper.is_empty() {
             status.last_tamper = Some(TamperRecord {
                 kinds: status.tamper.clone(),
