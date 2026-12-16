@@ -2,14 +2,16 @@
 //! about the functions a rootkit hooks to blind a BPF sensor.
 //!
 //! The parsers here are pure: each takes the text of one kernel view
-//! (`enabled_functions`, `kprobes/list`, `/proc/kallsyms`) or the names
-//! under the livepatch tree, and never reads a file itself. [`assess`]
+//! (`enabled_functions`, `kprobes/list`), a reader over one too large to
+//! hold (`/proc/kallsyms`) or the names under the livepatch tree, and
+//! never opens a file itself. [`assess`]
 //! turns one set of views into checks, each `clean`, `finding` or
 //! `unknown` (its view was unreadable: never read as clean), and into
 //! tamper when a view is filtered.
 
 use std::collections::{BTreeSet, HashSet};
-use std::fs;
+use std::fs::{self, File};
+use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -151,22 +153,47 @@ pub fn livepatched(entries: &[String]) -> BTreeSet<String> {
         .collect()
 }
 
-/// The kernel's own symbol names in a `/proc/kallsyms` text: the third
-/// field, cut at the first `.` (so `add_taint.cold` and `f.isra.0` count
-/// as `add_taint` and `f`), module lines left out. Addresses are not
-/// read, so a view with every address zeroed (`kptr_restrict`) gives the
-/// same set.
-pub fn kallsyms_names(text: &str) -> HashSet<&str> {
-    text.lines()
-        .filter_map(|line| {
-            let mut f = line.split_ascii_whitespace();
-            let (_addr, _kind, sym) = (f.next()?, f.next()?, f.next()?);
-            if f.next().is_some() {
-                return None;
-            }
-            Some(sym.split_once('.').map_or(sym, |(name, _)| name))
-        })
-        .collect()
+/// The longest kallsyms line that is read as one: the kernel's symbol
+/// names end at `KSYM_NAME_LEN` (512). A longer line names no symbol.
+const KALLSYMS_LINE_MAX: usize = 4096;
+
+/// Of `wanted`, the names a `/proc/kallsyms` view lists as the kernel's
+/// own: a line's third field, cut at the first `.` (so `add_taint.cold`
+/// and `f.isra.0` count as `add_taint` and `f`), module lines left out.
+/// Addresses are not read, so a view with every address zeroed
+/// (`kptr_restrict`) gives the same set.
+///
+/// The view is read a line at a time and never held: a RHEL 9 kernel's is
+/// 12 MB and 279,000 lines, and holding it and a set of its names cost the
+/// daemon over 20 MB at every run, the first of them at start.
+pub fn kallsyms_listed(
+    mut view: impl BufRead,
+    wanted: &BTreeSet<String>,
+) -> io::Result<BTreeSet<String>> {
+    let mut listed = BTreeSet::new();
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let limit = KALLSYMS_LINE_MAX as u64;
+        if view.by_ref().take(limit).read_until(b'\n', &mut line)? == 0 {
+            return Ok(listed);
+        }
+        if line.len() == KALLSYMS_LINE_MAX && line.last() != Some(&b'\n') {
+            view.skip_until(b'\n')?;
+            continue;
+        }
+        let mut f = line
+            .split(u8::is_ascii_whitespace)
+            .filter(|field| !field.is_empty());
+        let (Some(_addr), Some(_kind), Some(sym), None) = (f.next(), f.next(), f.next(), f.next())
+        else {
+            continue;
+        };
+        let name = sym.split(|&b| b == b'.').next().unwrap_or(sym);
+        if let Some(name) = str::from_utf8(name).ok().and_then(|n| wanted.get(n)) {
+            listed.insert(name.clone());
+        }
+    }
 }
 
 /// The kallsyms sentinel: of the kernel BTF's function names, those a
@@ -192,8 +219,8 @@ pub struct Inputs {
     /// The `<func>,<sympos>` names under `/sys/kernel/livepatch/*/*/`;
     /// `None` on a kernel without livepatch.
     pub livepatch: Option<Vec<String>>,
-    /// `/proc/kallsyms`.
-    pub kallsyms: Option<String>,
+    /// The sentinel names `/proc/kallsyms` lists ([`kallsyms_listed`]).
+    pub kallsyms: Option<BTreeSet<String>>,
     /// `/proc/sys/net/core/bpf_jit_enable`.
     pub jit_enable: Option<String>,
 }
@@ -311,12 +338,11 @@ pub fn assess(inp: &Inputs, sites: &[String], sentinel: &BTreeSet<String>) -> In
             "unknown",
             "no sentinel function names (kernel BTF unreadable)",
         ),
-        Some(text) => {
-            let names = kallsyms_names(text);
+        Some(listed) => {
             let missing: Vec<&str> = sentinel
                 .iter()
+                .filter(|name| !listed.contains(*name))
                 .map(String::as_str)
-                .filter(|name| !names.contains(name))
                 .collect();
             if missing.is_empty() {
                 check("kallsyms_sentinel", "clean", "")
@@ -363,8 +389,8 @@ pub fn assess(inp: &Inputs, sites: &[String], sentinel: &BTreeSet<String>) -> In
 /// Reads the views under `root` (`/` in production). tracefs is read at
 /// `sys/kernel/tracing`, else where debugfs shows it. The livepatch list
 /// is empty on a kernel with livepatch and no patch, `None` without
-/// livepatch.
-pub fn read_inputs(root: &Path) -> Inputs {
+/// livepatch. Of kallsyms, only which `sentinel` names it lists is kept.
+pub fn read_inputs(root: &Path, sentinel: &BTreeSet<String>) -> Inputs {
     let read = |rel: &str| fs::read_to_string(root.join(rel)).ok();
     let dirs = |dir: &Path| -> Vec<PathBuf> {
         fs::read_dir(dir)
@@ -388,7 +414,9 @@ pub fn read_inputs(root: &Path) -> Inputs {
                 .filter_map(|func| Some(func.file_name()?.to_str()?.to_owned()))
                 .collect()
         }),
-        kallsyms: read("proc/kallsyms"),
+        kallsyms: File::open(root.join("proc/kallsyms"))
+            .and_then(|f| kallsyms_listed(BufReader::new(f), sentinel))
+            .ok(),
         jit_enable: read("proc/sys/net/core/bpf_jit_enable"),
     }
 }
@@ -411,12 +439,15 @@ pub fn latest(l: &Latest) -> (Option<IntegrityCoverage>, Vec<Tamper>) {
 }
 
 /// Starts the integrity thread: one run at once and one every `interval`
-/// until `stop`, off the heartbeat thread (a run reads all of kallsyms).
-/// The sentinel is read once, from the kernel's real BTF whatever `root`
-/// is; without BTF it is empty and `kallsyms_sentinel` is `unknown`.
+/// until `stop`, off the heartbeat thread (a run reads all of kallsyms,
+/// a line at a time).
+/// `sentinel` is the loader's, from the kernel BTF it read; without a load
+/// it is read here, once, from the kernel's real BTF whatever `root` is.
+/// Without BTF it is empty and `kallsyms_sentinel` is `unknown`.
 pub fn spawn(
     root: PathBuf,
     sites: Vec<String>,
+    sentinel: Option<BTreeSet<String>>,
     interval: Duration,
     clock: Arc<dyn Clock>,
     stop: &'static AtomicBool,
@@ -424,12 +455,14 @@ pub fn spawn(
     let latest = Latest::default();
     let out = latest.clone();
     let handle = thread::spawn(move || {
-        let sentinel = btf::kernel_btf()
-            .map(|b| sentinel_names(b.func_names()))
-            .unwrap_or_default();
+        let sentinel = sentinel.unwrap_or_else(|| {
+            btf::kernel_btf()
+                .map(|b| sentinel_names(b.func_names()))
+                .unwrap_or_default()
+        });
         let mut shown = IntegrityReport::default();
         while !stop.load(Ordering::Relaxed) {
-            let report = assess(&read_inputs(&root), &sites, &sentinel);
+            let report = assess(&read_inputs(&root, &sentinel), &sites, &sentinel);
             if report != shown {
                 for c in report.checks.iter().filter(|c| c.state == "finding") {
                     log::warn!("hook-site integrity: {}: {}", c.name, c.detail);
