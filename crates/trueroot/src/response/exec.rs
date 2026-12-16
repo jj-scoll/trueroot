@@ -1,5 +1,6 @@
 //! The executor: one request in, its events and one final reply out.
 
+use std::collections::HashSet;
 use std::io;
 use std::os::fd::AsRawFd;
 use std::path::PathBuf;
@@ -91,6 +92,9 @@ struct PendingKill {
     /// members instead of killing them (`kill::Stop::rounds`). At 0 a
     /// retry kills what it lists, stopped or not.
     stop_rounds: u32,
+    /// The last run's `KillResult::listed`: the next run compares its
+    /// first listing with it.
+    previous: Option<HashSet<MemberRec>>,
 }
 
 /// Adds a finished kill's skipped forks to the status.
@@ -406,6 +410,7 @@ impl Executor {
                 skips_at_start,
                 fork_skipped: None,
                 stop_rounds: kill::MAX_STOP_ROUNDS,
+                previous: res.listed,
             });
         } else {
             count_skips(&self.status, res.fork_skipped);
@@ -496,6 +501,7 @@ impl Executor {
                 kill::Stop {
                     rounds: p.stop_rounds,
                     kill_at_deadline: false,
+                    previous: p.previous.take(),
                 },
                 (k.mirror_lossy)(),
                 &|| skipped_since(p.skips_at_start, (k.fork_skips)()),
@@ -503,6 +509,7 @@ impl Executor {
                 &*k.sleep,
             );
             p.stop_rounds -= res.stop_rounds;
+            p.previous = res.listed;
             // Summed over rounds: a member that outlives one SIGKILL is
             // counted again by the next.
             p.killed += res.killed;

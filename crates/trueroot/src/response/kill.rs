@@ -22,6 +22,9 @@ pub struct KillResult {
     pub rounds: u32,
     /// The rounds of [`Stop::rounds`] this run used.
     pub stop_rounds: u32,
+    /// Without closure: the live members of the last listing, for the
+    /// next run's [`Stop::previous`]. `None` when that listing failed.
+    pub listed: Option<HashSet<MemberRec>>,
     pub enumeration: Enumeration,
     /// Without closure: what `fork_skipped` said after the last round.
     /// `None` with closure (not asked), or when it could not say.
@@ -30,7 +33,7 @@ pub struct KillResult {
 
 /// What a run without closure may spend on stopping the members before it
 /// kills them. Not read with closure.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Stop {
     /// Rounds that may send SIGSTOP and no SIGKILL.
     pub rounds: u32,
@@ -38,6 +41,10 @@ pub struct Stop {
     /// all the same (`true`), or send no SIGKILL and leave the members
     /// stopped so far to the next run (`false`).
     pub kill_at_deadline: bool,
+    /// The live members of the last listing of the run before, when this
+    /// run goes on with a kill that one left `Pending`: its first listing
+    /// is compared with them. `None` on a first run.
+    pub previous: Option<HashSet<MemberRec>>,
 }
 
 impl Stop {
@@ -45,6 +52,7 @@ impl Stop {
     pub const FIRST: Self = Self {
         rounds: MAX_STOP_ROUNDS,
         kill_at_deadline: true,
+        previous: None,
     };
 }
 
@@ -63,10 +71,12 @@ impl Stop {
 /// round whose listing is not quiet SIGSTOPs the members that are not
 /// stopped and sends no SIGKILL: before the first SIGKILL, and again when
 /// a later listing shows a member that runs. `stop.rounds` bounds those
-/// rounds. When they run out, or at the deadline with
-/// `stop.kill_at_deadline`, the round SIGKILLs every listed member all the
-/// same, and the outcome is `Partial` at best: a member that never reads
-/// stopped (one blocked in the kernel) must not keep the others alive.
+/// rounds; a quiet listing costs none. When they run out, or at the
+/// deadline with `stop.kill_at_deadline`, the round SIGSTOPs the members
+/// that are not stopped and then SIGKILLs every listed member all the
+/// same, and the outcome is `Partial` at best. With
+/// `stop.kill_at_deadline` a run does not end `Pending` on a round that
+/// sent no SIGKILL: it makes one more round, which kills what it lists.
 ///
 /// In both: a `Reused` member is counted and never retried; `Mirror`
 /// enumeration with `mirror_lossy` (`drops.tgid_map_full > 0`), or any
@@ -93,7 +103,7 @@ pub fn run(
         rounds: 0,
         enumeration: Enumeration::Iterator,
         refused_pid: false,
-        previous: None,
+        previous: stop.previous,
         stop_left: stop.rounds,
         kill_at_deadline: stop.kill_at_deadline,
         forced: false,
@@ -129,6 +139,7 @@ pub fn run(
         survivors,
         rounds: k.rounds,
         stop_rounds: stop.rounds - k.stop_left,
+        listed: k.previous,
         enumeration: k.enumeration,
         fork_skipped,
     }
@@ -146,8 +157,9 @@ struct Kill {
     enumeration: Enumeration,
     /// A listing named pid 0 or 1: never signalled, so never `Complete`.
     refused_pid: bool,
-    /// Without closure: the live members of the listing before. `None`
-    /// before the first listing and after a failed one.
+    /// Without closure: the live members of the listing before
+    /// ([`Stop::previous`] at first). `None` before a first run's first
+    /// listing and after a failed one.
     previous: Option<HashSet<MemberRec>>,
     /// What is left of [`Stop::rounds`].
     stop_left: u32,
@@ -249,14 +261,15 @@ impl Kill {
         sleep: &dyn Fn(Duration),
     ) -> bool {
         while self.stop_left > 0 {
-            self.stop_left -= 1;
             let Some(live) = self.list(e, s, target) else {
+                self.stop_left -= 1;
                 self.previous = None;
                 sleep(ROUND_PAUSE);
                 continue;
             };
             let quiet = self.quiet(&live);
             if !quiet {
+                self.stop_left -= 1;
                 self.stop(s, &live);
             }
             self.remember(&live);
@@ -276,7 +289,8 @@ impl Kill {
     /// at the last listing, or `None` when that listing failed.
     ///
     /// With `stw` (no closure) a round whose listing is not quiet
-    /// SIGSTOPs instead, while stop rounds are left; see [`run`].
+    /// SIGSTOPs instead, while stop rounds are left; see [`run`]. With
+    /// `kill_at_deadline` such a round is never the last one.
     fn kill_rounds(
         &mut self,
         e: &mut dyn Enumerator,
@@ -288,6 +302,7 @@ impl Kill {
     ) -> Option<Vec<(MemberRec, char)>> {
         let mut empty = 0;
         loop {
+            let held;
             let alive = match self.list(e, s, target) {
                 Some(live) => {
                     let quiet = !stw || self.quiet(&live);
@@ -297,12 +312,19 @@ impl Kill {
                     if stw {
                         self.remember(&live);
                     }
+                    held = hold;
                     if hold {
                         self.stop_left -= 1;
                         self.stop(s, &live);
                         live
                     } else {
-                        self.forced |= !quiet;
+                        if !quiet {
+                            // Out of stop rounds or of time: what can
+                            // still be stopped is, before the SIGKILLs
+                            // free its place.
+                            self.forced = true;
+                            self.stop(s, &live);
+                        }
                         let mut alive = Vec::new();
                         for (m, st) in live {
                             if self.send(s, &m, libc::SIGKILL) {
@@ -330,7 +352,9 @@ impl Kill {
                 }
             } else {
                 empty = 0;
-                if Instant::now() >= deadline {
+                // A round that held its kill and ran past the deadline is
+                // followed by one that kills.
+                if Instant::now() >= deadline && !(held && self.kill_at_deadline) {
                     return Some(alive);
                 }
             }
@@ -405,6 +429,8 @@ mod tests {
         sent: Vec<(u32, i32)>,
         reused: HashSet<u32>,
         states: HashMap<u32, char>,
+        /// A signal to this member takes this long to send.
+        slow: Option<(u32, Duration)>,
     }
 
     impl Signaller for Fake {
@@ -413,6 +439,9 @@ mod tests {
                 return SignalResult::Reused;
             }
             self.sent.push((m.tgid, sig));
+            if let Some((_, d)) = self.slow.filter(|(t, _)| *t == m.tgid) {
+                std::thread::sleep(d);
+            }
             SignalResult::Sent
         }
 
@@ -832,8 +861,20 @@ mod tests {
     }
 
     /// One run without closure on `w`. `rounds` and `kill_at_deadline` are
-    /// the run's [`Stop`].
+    /// the run's [`Stop`]; no listing from a run before.
     fn run_world(w: &Shared, deadline: Instant, rounds: u32, kill_at_deadline: bool) -> KillResult {
+        run_world_after(w, deadline, rounds, kill_at_deadline, None)
+    }
+
+    /// As [`run_world`], going on from a run whose last listing was
+    /// `previous`.
+    fn run_world_after(
+        w: &Shared,
+        deadline: Instant,
+        rounds: u32,
+        kill_at_deadline: bool,
+        previous: Option<HashSet<MemberRec>>,
+    ) -> KillResult {
         run(
             &mut WorldList(w.clone()),
             &mut WorldSig(w.clone()),
@@ -842,6 +883,7 @@ mod tests {
             Stop {
                 rounds,
                 kill_at_deadline,
+                previous,
             },
             false,
             &|| Some(0),
@@ -921,13 +963,16 @@ mod tests {
     }
 
     /// The pending retry: runs whose deadline has already passed, each
-    /// with the stop rounds the ones before left, until one is not
-    /// `Pending`. The outcome and the number of runs.
+    /// with the stop rounds the ones before left and the last listing of
+    /// the one before, until one is not `Pending`. The outcome and the
+    /// number of runs.
     fn retries(w: &Shared) -> (Outcome, u32) {
         let mut left = MAX_STOP_ROUNDS;
+        let mut previous = None;
         for n in 1..=50 {
-            let r = run_world(w, Instant::now(), left, false);
+            let r = run_world_after(w, Instant::now(), left, false, previous);
             left -= r.stop_rounds;
+            previous = r.listed;
             if r.outcome != Outcome::Pending {
                 return (r.outcome, n);
             }
@@ -968,5 +1013,84 @@ mod tests {
         assert!(w.live.is_empty(), "alive: {:?}", w.live);
         assert_eq!(outcome, Outcome::Partial);
         assert!(runs <= 8, "{runs} runs");
+    }
+
+    #[test]
+    fn a_forced_round_stops_the_running_members_before_it_kills() {
+        // No stop rounds left: the listing is killed as it is.
+        let mut e = Script::new(vec![vec![10, 11]], vec![]);
+        let mut f = Fake::default();
+        run(
+            &mut e,
+            &mut f,
+            target(),
+            Closure::None,
+            Stop {
+                rounds: 0,
+                kill_at_deadline: false,
+                previous: None,
+            },
+            false,
+            &|| Some(0),
+            far(),
+            &no_sleep,
+        );
+        assert_eq!(
+            f.sent,
+            [(10, STOP), (11, STOP), (10, KILL), (11, KILL)],
+            "every SIGSTOP goes out before the first SIGKILL"
+        );
+    }
+
+    #[test]
+    fn a_first_run_is_never_pending_without_a_kill_of_what_it_listed() {
+        // 11 is born in the kill rounds, and the round that stops it ends
+        // after the deadline.
+        let mut e = Script::new(vec![vec![10], vec![10], vec![10, 11]], vec![10, 11]);
+        let mut f = Fake::default();
+        f.states.insert(11, 'R');
+        f.slow = Some((11, Duration::from_millis(60)));
+        let r = run(
+            &mut e,
+            &mut f,
+            target(),
+            Closure::None,
+            Stop::FIRST,
+            false,
+            &|| Some(0),
+            Instant::now() + Duration::from_millis(30),
+            &no_sleep,
+        );
+        assert_eq!(r.outcome, Outcome::Pending);
+        assert_eq!(
+            signalled(&f, KILL),
+            vec![10, 11],
+            "pending, and the last listing was not killed: {:?}",
+            f.sent
+        );
+    }
+
+    #[test]
+    fn a_retry_compares_its_first_listing_with_the_last_of_the_run_before() {
+        // Stopped at the second listing after the SIGSTOP. The first run,
+        // out of time, makes those two listings and sends no SIGKILL.
+        let w = World::new(4, 2);
+        let first = run_world(&w, Instant::now(), MAX_STOP_ROUNDS, false);
+        assert_eq!(first.outcome, Outcome::Pending);
+        assert!(w.borrow().kills.is_empty());
+        assert_eq!(first.stop_rounds, 2);
+        // Listing 3 finds the members of listing 2, all stopped: the stop
+        // phase is over, and listing 4 is killed.
+        let second = run_world_after(
+            &w,
+            Instant::now(),
+            MAX_STOP_ROUNDS - first.stop_rounds,
+            false,
+            first.listed,
+        );
+        let w = w.borrow();
+        assert_eq!(w.kills.first().copied(), Some(4), "{:?}", w.kills);
+        assert_eq!(w.kills_with_a_runner, 0);
+        assert_eq!(second.stop_rounds, 0, "a quiet listing costs no stop round");
     }
 }
