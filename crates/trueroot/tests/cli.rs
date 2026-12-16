@@ -796,6 +796,11 @@ fn status_exits_1_when_scanner_not_running() {
     let (c, s) = status_code_with(|_| {});
     assert_eq!(c, 0, "{s}");
     assert!(!s.contains("scanner:"), "{s}");
+    // O-4: off is said, and is not a failure.
+    assert!(
+        s.contains("antivirus: disabled (av_enabled = false); its kernel hook is not attached\n"),
+        "{s}"
+    );
 
     let (c, s) = status_code_with(|st| st.scanner = Some(scanner("running")));
     assert_eq!(c, 0, "{s}");
@@ -803,6 +808,7 @@ fn status_exits_1_when_scanner_not_running() {
         s.contains("scanner: running, mode audit, strict off, backlog 0, unscanned 0\n"),
         "{s}"
     );
+    assert!(!s.contains("antivirus: disabled"), "{s}");
 
     for state in ["down", "starting", "off", "x\x1b[31m"] {
         let (c, s) = status_code_with(|st| st.scanner = Some(scanner(state)));
