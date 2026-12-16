@@ -209,7 +209,7 @@ mod tests {
         assert_eq!(check(TABLE, &registry()), Ok(()));
         assert_eq!(
             summary(TABLE),
-            "failure table: 46 rows, 44 tested, 2 pending (W2, W5)"
+            "failure table: 47 rows, 45 tested, 2 pending (W2, W5)"
         );
     }
 

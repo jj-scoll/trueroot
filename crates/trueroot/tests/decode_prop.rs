@@ -199,34 +199,43 @@ proptest! {
     }
 }
 
-/// Phase 2 reserved kinds (rulings 2026-12-01, ruling 2) have no struct
-/// yet: a record of one is an unknown kind, counted, never an event and
-/// never a panic, whatever its length. W1 gave `KIND_LAUNCH_GUARD` and
-/// `KIND_SELF_PROTECTION` their structs, W3 `KIND_FILE_CHANGE` its own
-/// and W4 `KIND_NET_CONN` and `KIND_DNS_LEARN` theirs
-/// (`tests/net_decode.rs`), so they are no longer in the list.
+/// Every Phase 2 reserved kind has its struct now; `KIND_AV_HIT` (W2) was
+/// the last. A record of it decodes whole and is `Truncated`, counted,
+/// when it is short, whatever bytes it holds.
 #[test]
-fn reserved_phase2_kinds_are_counted_as_unknown() {
-    use trueroot_common::KIND_AV_HIT;
-    let reserved = [KIND_AV_HIT];
+fn av_hit_decodes_and_truncation_is_counted() {
+    use trueroot_common::{KIND_AV_HIT, RawAvHit};
+    let whole = size_of::<RawAvHit>();
+    let record = |len: usize| {
+        let mut b = vec![0xa5u8; len];
+        b[..2].copy_from_slice(&KIND_AV_HIT.to_ne_bytes());
+        b[2..4].copy_from_slice(&RAW_VERSION.to_ne_bytes());
+        b[4..8].copy_from_slice(&u32::try_from(len).unwrap().to_ne_bytes());
+        b
+    };
+    let b = record(whole);
+    let Ok(RawEvent::AvHit(hit)) = decode(&b) else {
+        panic!("{:?}", decode(&b));
+    };
+    assert_eq!(hit.kind, 0xa5a5_a5a5);
+    assert_eq!(hit.path, [0xa5; 256]);
+    assert!(matches!(
+        decode_record(&b),
+        Ok(Record::Event(RawEvent::AvHit(_)))
+    ));
+
     let c = DecodeCounters::default();
     let mut n = 0;
-    for kind in reserved {
-        for len in [8usize, size_of::<RawFork>(), size_of::<RawExec>(), 4096] {
-            let mut b = vec![0xa5u8; len];
-            b[..2].copy_from_slice(&kind.to_ne_bytes());
-            b[2..4].copy_from_slice(&RAW_VERSION.to_ne_bytes());
-            b[4..8].copy_from_slice(&u32::try_from(len).unwrap().to_ne_bytes());
-            assert_eq!(decode(&b), Err(DecodeError::UnknownKind(kind)));
-            assert_eq!(decode_record(&b), Err(DecodeError::UnknownKind(kind)));
-            assert_eq!(decode_record_counted(&b, &c), None);
-            n += 1;
-        }
+    for len in [8usize, size_of::<RawFork>(), whole - 1] {
+        let b = record(len);
+        assert_eq!(decode(&b), Err(DecodeError::Truncated));
+        assert_eq!(decode_record_counted(&b, &c), None);
+        n += 1;
     }
     let s = c.snapshot();
     assert_eq!(
         (s.unknown_kind, s.truncated, s.version, s.zero_start),
-        (n, 0, 0, 0)
+        (0, n, 0, 0)
     );
 }
 
