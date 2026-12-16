@@ -1268,6 +1268,10 @@ fn kill_parts(cfg: &Config, pins: &PinLayout) -> std::io::Result<crate::response
         sleep: Box::new(thread::sleep),
         // Unknown counts as lossy: a mirror listing is then never `complete`.
         mirror_lossy: Box::new(move || drops.as_ref().is_none_or(|d| d.read().tgid_map_full > 0)),
+        fork_skips: {
+            let skips = crate::response::skips::ForkSkips::open();
+            Box::new(move || skips.as_ref()?.read())
+        },
         lease_s: cfg.kill_lease_s,
         lease_max_s: cfg.kill_lease_max_s,
         deadline_s: cfg.kill_deadline_s,
