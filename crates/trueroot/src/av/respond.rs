@@ -2,6 +2,7 @@
 //! `trueroot quarantine add`): deny entry, then holder kill, then
 //! quarantine, in that order, or an alert only.
 
+use std::fs::File;
 use std::os::fd::BorrowedFd;
 use std::path::Path;
 
@@ -182,18 +183,51 @@ pub fn respond_with(
     out.quarantine_id = Some(id.clone());
     // 7. The name.
     if let Err(e) = remove_name(m.path, m.key) {
+        // It may have moved the name before it failed.
+        refresh_entry(m, deny);
         return failed_with(out, bad, format!("name removal: {e}"));
     }
     // 8. Done.
     known_bad_remove(bad, m.path);
     if out.holders_remaining > 0 {
         out.failed = true;
-    } else if q.get(&id).is_some_and(|sc| sc.nlink == 1)
-        && let Err(e) = deny.remove(m.key)
-    {
-        log::warn!("av: removing the deny entry of {}: {e}", m.path.display());
+        refresh_entry(m, deny);
+    } else if q.get(&id).is_some_and(|sc| sc.nlink == 1) {
+        if let Err(e) = deny.remove(m.key) {
+            log::warn!("av: removing the deny entry of {}: {e}", m.path.display());
+        }
+    } else {
+        refresh_entry(m, deny);
     }
     out
+}
+
+/// Writes `m`'s deny entry again with the change time its inode has now.
+///
+/// The kernel matches an entry on the change time and size it holds, and
+/// taking a name away ([`remove_name`] renames, then unlinks) moves the
+/// inode's change time. An entry that stays after that (other hard links,
+/// a holder that would not die, a removal that failed part-way) would be
+/// in the table and match nothing, so it is written again. Between the
+/// removal and this write the file's other names pass the hook.
+///
+/// The size stays the scan's: a file whose size changed since is another
+/// file, for its next scan.
+fn refresh_entry(m: &MatchCtx, deny: &mut dyn DenyMap) {
+    let refreshed = m
+        .scan_fd
+        .try_clone_to_owned()
+        .and_then(|fd| File::from(fd).metadata())
+        .and_then(|md| {
+            let cookie = Cookie {
+                size: m.cookie.size,
+                ..Cookie::of(&md)
+            };
+            deny.insert(m.key, cookie, m.rule_ref)
+        });
+    if let Err(e) = refreshed {
+        log::warn!("av: refreshing the deny entry of {}: {e}", m.path.display());
+    }
 }
 
 /// The sidecar `put` completes from the descriptor.

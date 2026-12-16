@@ -1472,11 +1472,15 @@ on executable mappings of a file.
   entry is written first, then the holders are killed and the file is
   quarantined, and the entry is removed with the file's last name. It
   remains only while the file does: holders that would not die, a failed
-  quarantine, or other hard links. For a hard link the entry stops
-  matching anyway, because removing the quarantined name changes the
-  inode's change time and the entry holds the change time the scan saw
-  (**not measured**; from the kernel's unlink path).
-  The other name is reported the next time the scanner sees it.
+  quarantine, or other hard links. Removing the quarantined name changes
+  the inode's change time, which the entry is matched on, so an entry
+  that stays is written again with the change time the inode has after
+  the removal; the file's other names pass the hook in between.
+- **Any other change of a denied file's change time lapses its entry.**
+  Removing or adding a hard link by hand, a rename, `chmod`, `chown` or
+  `touch` each move the change time, and the entry then matches nothing
+  until the scanner sees the file again (an exec of it, or a sweep of a
+  watched directory). Nothing rescans a file that is only mapped.
 - **The daemon's own executable is never denied.** The daemon starts
   its scan workers from that file, so an entry for it would stop the
   workers and the daemon's next start. A rule that matches it is reported
