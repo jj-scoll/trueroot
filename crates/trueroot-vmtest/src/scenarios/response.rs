@@ -894,8 +894,11 @@ fn bomb_session(args: &[&str]) -> Result<(Child, String)> {
     Ok((child, cg))
 }
 
-/// Ends whatever is left in the scope `cg` and reaps `root`.
-fn end_bomb(mut root: Child, cg: &str, args: &[&str]) {
+/// Ends whatever is left in the scope `cg` and reaps `root`. An error,
+/// with [`bomb_report`], when the root is not gone 10 s after its SIGKILL:
+/// the wait for it is bounded, so a task that cannot be killed fails the
+/// scenario and does not hang the run.
+fn end_bomb(mut root: Child, cg: &str, args: &[&str]) -> Result<()> {
     let _ = fs::write(format!("{cg}/cgroup.kill"), "1");
     for _ in 0..50 {
         if helpers(args).is_empty() {
@@ -911,8 +914,121 @@ fn end_bomb(mut root: Child, cg: &str, args: &[&str]) {
         sleep(Duration::from_millis(100));
     }
     let _ = root.kill();
-    let _ = root.wait();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if matches!(root.try_wait(), Ok(Some(_)) | Err(_)) {
+            return Ok(());
+        }
+        sleep(Duration::from_millis(50));
+    }
+    bail!(
+        "the session root {} is not gone 10 s after SIGKILL and cgroup.kill\n{}",
+        root.id(),
+        bomb_report(cg, root.id())
+    )
 }
+
+/// The first `n` lines of a `/proc` file, joined; empty when unreadable.
+fn head(path: &str, n: usize) -> String {
+    fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .take(n)
+        .map(str::trim)
+        .collect::<Vec<_>>()
+        .join(" | ")
+}
+
+/// One task for a report: state, what it sleeps in, its signal masks and
+/// its kernel stack.
+fn task_report(pid: u32, tid: u32) -> String {
+    let dir = format!("/proc/{pid}/task/{tid}");
+    let stat = fs::read_to_string(format!("{dir}/stat")).unwrap_or_default();
+    let state = stat
+        .rfind(')')
+        .and_then(|i| stat[i + 1..].split_ascii_whitespace().next())
+        .unwrap_or("?")
+        .to_owned();
+    let status = fs::read_to_string(format!("{dir}/status")).unwrap_or_default();
+    let sig: Vec<&str> = status
+        .lines()
+        .filter(|l| {
+            ["PPid", "SigPnd", "ShdPnd", "SigBlk"]
+                .iter()
+                .any(|k| l.starts_with(k))
+        })
+        .collect();
+    format!(
+        "    {pid}/{tid} {state} wchan {:?} {} stack: {}",
+        head(&format!("{dir}/wchan"), 1),
+        sig.join(" ").replace('\t', " "),
+        head(&format!("{dir}/stack"), 14)
+    )
+}
+
+/// What is left of a bomb session and what the daemon is doing, for the
+/// message of a kill that did not end: the scope's counters, its members
+/// by state with a few of each in detail, and every daemon thread.
+fn bomb_report(cg: &str, root: u32) -> String {
+    let mut out = format!(
+        "scope {cg}: pids.current {:?}, cgroup.events {:?}, cgroup.freeze {:?}\n  root: {:?}",
+        head(&format!("{cg}/pids.current"), 1),
+        head(&format!("{cg}/cgroup.events"), 4),
+        head(&format!("{cg}/cgroup.freeze"), 1),
+        ps_entry(root)
+    );
+    let members: Vec<u32> = fs::read_to_string(format!("{cg}/cgroup.procs"))
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| l.parse().ok())
+        .collect();
+    let mut by_state = std::collections::BTreeMap::<String, Vec<u32>>::new();
+    for &pid in &members {
+        by_state.entry(ps_entry(pid).1).or_default().push(pid);
+    }
+    out += &format!("\n  {} members in cgroup.procs", members.len());
+    for (state, pids) in &by_state {
+        out += &format!("\n  {} in state {state}:", pids.len());
+        for &pid in pids.iter().take(4) {
+            out += &format!("\n{}", task_report(pid, pid));
+        }
+    }
+    for e in fs::read_dir("/proc").into_iter().flatten().flatten() {
+        let Some(pid) = e.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        let cmd = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+        if !cmd.starts_with(TRUEROOT_BIN.as_bytes()) || !cmd.windows(7).any(|w| w == b"\0daemon") {
+            continue;
+        }
+        out += &format!("\n  daemon {pid} threads:");
+        for t in fs::read_dir(format!("/proc/{pid}/task"))
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            if let Some(tid) = t.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) {
+                out += &format!(
+                    "\n{} comm {:?}",
+                    task_report(pid, tid),
+                    head(&format!("/proc/{pid}/task/{tid}/comm"), 1)
+                );
+            }
+        }
+    }
+    out += &format!(
+        "\n  status.response: {}",
+        fs::read_to_string(crate::ctx::STATUS_PATH)
+            .ok()
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+            .map_or_else(|| "unreadable".to_owned(), |v| v["response"].to_string())
+    );
+    out
+}
+
+/// How long a `kill-lineage` on a bomb may take to answer: the kill
+/// deadline (5 s), after which the reply is `pending`, and slack.
+const KILL_REPLY: Duration = Duration::from_secs(30);
 
 /// One kill of a session running `helper <args>`: the reply, the wall time
 /// of the command, and the members alive in `/proc` when it returned.
@@ -922,10 +1038,20 @@ fn kill_bomb(ctx: &Ctx, args: &[&str]) -> Result<(Response, Duration, Vec<u32>)>
     let before = helpers(args).len();
     let pid = root.id().to_string();
     let start = Instant::now();
-    let out = ctx.trueroot_cli(&["kill-lineage", "--pid", pid.as_str(), "--json"]);
+    let Some(out) = ctx.trueroot_cli_within(
+        &["kill-lineage", "--pid", pid.as_str(), "--json"],
+        KILL_REPLY,
+    ) else {
+        let report = bomb_report(cg.as_str(), root.id());
+        let ended = end_bomb(root, cg.as_str(), args);
+        bail!(
+            "{before} members before; kill-lineage did not answer in {KILL_REPLY:?}\n{report}\n\
+             ending the session afterwards: {ended:?}"
+        );
+    };
     let wall = start.elapsed();
     let live = helpers(args);
-    end_bomb(root, cg.as_str(), args);
+    end_bomb(root, cg.as_str(), args)?;
     ensure!(
         out.status.code() == Some(0),
         "{before} members before; kill-lineage: {}",
