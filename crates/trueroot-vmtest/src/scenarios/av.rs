@@ -72,6 +72,11 @@ pub const SCENARIOS: &[Scenario] = &[
         distros: T2_LEGS,
         run: av_mmap_hook_unresolved_fails_open,
     },
+    Scenario {
+        name: "av_off_hook_not_attached",
+        distros: T2_LEGS,
+        run: av_off_hook_not_attached,
+    },
 ];
 
 /// Every file these scenarios create is under here.
@@ -780,6 +785,42 @@ fn av_mmap_hook_unresolved_fails_open(ctx: &Ctx) -> Result<()> {
     ensure!(entries == 0, "{entries} deny entries with no hook");
     map_file(&bait, libc::PROT_READ | libc::PROT_EXEC)
         .context("an executable mapping was refused with the hook unattached")?;
+    drop(d);
+    fresh()
+}
+
+/// W2 O-4: with the antivirus off (the default) the `av` group is not
+/// attached. That is a setting, not a failure: the hook is in neither
+/// list, no reason names it, there is no scanner section, and `trueroot
+/// status` says the antivirus is disabled.
+fn av_off_hook_not_attached(ctx: &Ctx) -> Result<()> {
+    fresh()?;
+    let d = ctx.start_daemon("");
+    let status = ctx.wait_status(d.pid(), READY)?;
+    ensure!(status["tier"] == "T2", "tier {} (want T2)", status["tier"]);
+    for list in ["hooks_attached", "hooks_failed"] {
+        let names = hooks(&status, list);
+        ensure!(
+            !names.iter().any(|h| h == MMAP_HOOK),
+            "{MMAP_HOOK} in {list} with the antivirus off: {names:?}"
+        );
+    }
+    let reasons = hooks(&status, "reasons");
+    ensure!(
+        !reasons.iter().any(|r| r.contains(MMAP_HOOK)),
+        "a reason names {MMAP_HOOK}: {reasons:?}"
+    );
+    ensure!(
+        status["scanner"].is_null(),
+        "a scanner section with the antivirus off: {}",
+        status["scanner"]
+    );
+    let out = ctx.trueroot_cli(&["status"]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    ensure!(
+        text.contains("antivirus: disabled (av_enabled = false)"),
+        "status does not say the antivirus is off:\n{text}"
+    );
     drop(d);
     fresh()
 }

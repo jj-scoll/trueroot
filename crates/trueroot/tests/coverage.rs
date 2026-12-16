@@ -1624,10 +1624,18 @@ mod daemon_side {
             (None, 0)
         );
         let mut t = CoverageTracker::new(INTERVAL, clock());
-        let v = serde_json::to_value(t.tick(sn).unwrap()).unwrap();
+        let e = t.tick(sn).unwrap();
+        let v = serde_json::to_value(&e).unwrap();
         let c = &v["lineage"]["coverage"];
         assert!(c.get("scan_backlog").is_none(), "{c}");
         assert!(c.get("skipped_by_size").is_none(), "{c}");
+        // O-4: the text says the antivirus is off; nothing failed.
+        let text = trueroot::cli::coverage::render(&e);
+        assert!(
+            text.contains("  antivirus:            disabled (kernel hook not attached)\n"),
+            "{text}"
+        );
+        assert!(text.contains("  failed hooks:         (none)\n"), "{text}");
     }
 
     #[test]
@@ -1642,6 +1650,8 @@ mod daemon_side {
         let c = &v["lineage"]["coverage"];
         assert_eq!(c["scan_backlog"], 0, "{c}");
         assert_eq!(c["skipped_by_size"], 0, "{c}");
+        let text = trueroot::cli::coverage::render(&e);
+        assert!(!text.contains("antivirus:"), "{text}");
     }
 
     #[test]
