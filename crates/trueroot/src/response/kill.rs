@@ -74,8 +74,10 @@ pub fn run(
     };
     let survivors = done.unwrap_or_default();
     let lossy = k.enumeration == Enumeration::Mirror && mirror_lossy;
-    // Without closure nothing but the fork program gives a child its
-    // lineage, so a fork it was skipped for may be a member no round saw.
+    // Without closure a member can fork during the kill, and a fork the
+    // fork program was skipped for may be a member no round saw. Where an
+    // inherit-only program is attached it may have written that child's
+    // lineage all the same; the count does not know, and stays the bound.
     let fork_skipped = if closure == Closure::None {
         fork_skipped()
     } else {

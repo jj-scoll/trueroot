@@ -143,6 +143,27 @@ pub fn response_gaps(tier: &str, closure: &str, freeze: &str) -> Vec<String> {
     gaps
 }
 
+/// The response gap of a host where no LSM program writes a new task's
+/// lineage at `task_alloc` (`status.json` `response.inheritance`): what is
+/// attached is tracing programs, which the kernel can skip. `None` at Tx
+/// and where the fork deny or the inherit-only program is attached.
+pub fn inheritance_gap(tier: &str, inheritance: &[String]) -> Option<String> {
+    use crate::loader::{INHERIT_TASK_ALLOC, RESP_TASK_ALLOC};
+    let lsm = |h: &String| h == RESP_TASK_ALLOC || h == INHERIT_TASK_ALLOC;
+    if tier == "Tx" || inheritance.iter().any(lsm) {
+        return None;
+    }
+    let attached = if inheritance.is_empty() {
+        "none".to_owned()
+    } else {
+        inheritance.join(", ")
+    };
+    Some(format!(
+        "a fork the kernel skips the lineage programs for leaves its session: \
+         none of them is an LSM program (attached: {attached})"
+    ))
+}
+
 /// `ResponseStatus::default()`'s freeze: no response thread has reported,
 /// so nothing runs and there is no gap to state yet.
 const FREEZE_NOT_PROBED: &str = "unavailable: not probed";
@@ -828,11 +849,13 @@ pub fn snapshot_from_status(
         response_gaps: if status.response.freeze == FREEZE_NOT_PROBED {
             Vec::new()
         } else {
-            response_gaps(
+            let mut gaps = response_gaps(
                 &status.tier,
                 &status.response.closure,
                 &status.response.freeze,
-            )
+            );
+            gaps.extend(inheritance_gap(&status.tier, &status.response.inheritance));
+            gaps
         },
         integrity: status.integrity.clone(),
     }

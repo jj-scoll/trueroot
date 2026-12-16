@@ -90,6 +90,33 @@ pub const RESP_TASK_ALLOC: &str = "resp_task_alloc";
 /// it, so it is never in `hooks_attached`.
 pub const RESP_BPRM: &str = "resp_bprm";
 
+/// The inherit-only program on `task_alloc`: lineage for a new task where
+/// the fork deny, which writes it too, is not attached. Its hook name, as
+/// [`RESP_TASK_ALLOC`] is the fork deny's.
+pub const INHERIT_TASK_ALLOC: &str = "inherit_task_alloc";
+/// Its fentry twin on `security_task_alloc`, where no LSM program is
+/// attached on the hook.
+pub const INHERIT_TWIN: &str = "security_task_alloc";
+/// The group of the two.
+const INHERIT_GROUP: &str = "inherit.task_alloc";
+
+/// The hook whose program already does all that `group`'s programs do.
+/// Where it is attached the group is not attempted and none of its twins
+/// attaches: nothing is missing, so nothing is listed as failed.
+fn stands_in_for(group: &OptionalLsm) -> Option<&'static str> {
+    (group.name == INHERIT_GROUP).then_some(RESP_TASK_ALLOC)
+}
+
+/// Whether [`INHERIT_TWIN`] may attach on a kernel of this version: from
+/// Linux 6.4 on. The twin writes task storage for a task that
+/// `copy_process` can still fail to create. Without the BPF LSM, whose
+/// `task_free` hook frees it, only `free_task` does, and it does so from
+/// 6.4 on; on an older kernel each such fork would leave the storage
+/// allocated. A version that could not be read is `(0, 0, 0)`.
+fn inherit_twin_fits(kernel: (u32, u32, u32)) -> bool {
+    kernel >= (6, 4, 0)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PinLayout {
     pub root: PathBuf,
@@ -235,6 +262,8 @@ struct Twins<'a> {
     /// `(twin name, reason)` for each twin of a group that requires an
     /// unresolved global.
     skipped: Vec<(&'static str, String)>,
+    /// Twins held back for the kernel's version ([`twins_for`]).
+    withheld: Vec<&'static str>,
 }
 
 /// The fentry twins of `groups` that `tier` needs, given the hooks whose
@@ -251,11 +280,15 @@ fn twins_of<'a>(
     let mut out = Twins {
         attach: Vec::new(),
         skipped: Vec::new(),
+        withheld: Vec::new(),
     };
     if tier == Tier::Tx {
         return out;
     }
     for group in groups {
+        if stands_in_for(group).is_some_and(|hook| attached.contains(&hook)) {
+            continue;
+        }
         let missing = unresolved
             .iter()
             .find(|(global, _)| group.twin_requires.contains(global));
@@ -285,6 +318,38 @@ fn twins_needed(
     unresolved: &[(&'static str, String)],
 ) -> Twins<'static> {
     twins_of(OPTIONAL_LSM, tier, attached, unresolved)
+}
+
+/// [`twins_needed`] for the running daemon: without [`INHERIT_TWIN`] under
+/// `--test-no-inherit-program`, and on a `kernel` it does not fit
+/// ([`inherit_twin_fits`]), where it is named in `withheld` and is neither
+/// attached nor failed.
+fn twins_for(
+    tier: Tier,
+    attached: &[&str],
+    unresolved: &[(&'static str, String)],
+    kernel: (u32, u32, u32),
+    t: &TestSwitches,
+) -> Twins<'static> {
+    let mut twins = twins_needed(tier, attached, unresolved);
+    if t.no_inherit_program || !inherit_twin_fits(kernel) {
+        let before = twins.attach.len();
+        twins.attach.retain(|h| h.name != INHERIT_TWIN);
+        if twins.attach.len() != before && !t.no_inherit_program {
+            twins.withheld.push(INHERIT_TWIN);
+        }
+    }
+    twins
+}
+
+/// [`OPTIONAL_LSM`] for the running daemon: without the inherit-only group
+/// under `--test-no-inherit-program`.
+fn optional_groups(t: &TestSwitches) -> Vec<OptionalLsm> {
+    OPTIONAL_LSM
+        .iter()
+        .filter(|g| !(t.no_inherit_program && g.name == INHERIT_GROUP))
+        .copied()
+        .collect()
 }
 
 /// The switches of the hidden `--test-*` daemon flags (VM tests only). The
@@ -325,6 +390,9 @@ pub struct TestSwitches {
     /// in for a kernel that skips every run of it: a child then gets its
     /// lineage from `task_alloc` or not at all.
     pub no_fork_program: bool,
+    /// The inherit-only program and its twin ([`INHERIT_GROUP`]) are not
+    /// attached, as before they existed.
+    pub no_inherit_program: bool,
 }
 
 /// `--test-unresolve-offset`: marks `global` unresolved in whichever of
@@ -664,6 +732,27 @@ const OPTIONAL_LSM: &[OptionalLsm] = &[
         twins: &[],
         twin_requires: &[],
     },
+    // Lineage for a new task at `task_alloc`, where the fork deny above,
+    // which writes it too, is not attached ([`stands_in_for`]): as an LSM
+    // program at T2, else as the fentry twin ([`inherit_twin_fits`]). It
+    // reads no hook argument beyond the two every kernel has.
+    OptionalLsm {
+        name: INHERIT_GROUP,
+        requires: &[],
+        hooks: &[Hook {
+            name: INHERIT_TASK_ALLOC,
+            program: "trueroot_ifork",
+            attach: Attach::Lsm("task_alloc"),
+            test_reject: None,
+        }],
+        twins: &[Hook {
+            name: INHERIT_TWIN,
+            program: "trueroot_iforkf",
+            attach: Attach::FEntry("security_task_alloc"),
+            test_reject: None,
+        }],
+        twin_requires: &[],
+    },
 ];
 
 /// Every hook of every table, attached on this host or not.
@@ -800,6 +889,10 @@ fn attach_lsm<L>(
         return out;
     }
     for group in optional {
+        let done = stands_in_for(group);
+        if done.is_some_and(|hook| out.attached.iter().any(|(name, _)| *name == hook)) {
+            continue;
+        }
         let missing = unresolved
             .iter()
             .find(|(global, _)| group.requires.contains(global));
@@ -1641,7 +1734,8 @@ pub fn load_and_attach_with(
     };
 
     let mut test_links = Vec::new();
-    let lsm = attach_lsm(tier, OPTIONAL_LSM, &offsets.unresolved, |hook| {
+    let optional = optional_groups(t);
+    let lsm = attach_lsm(tier, &optional, &offsets.unresolved, |hook| {
         let program = program_of(hook, test_reject, &args.values)?;
         let extra = (hook.name == "bprm_check_security")
             .then_some(t.extra_bprm.as_deref())
@@ -1668,7 +1762,16 @@ pub fn load_and_attach_with(
     loaded.hooks_failed.extend(lsm.failed);
     loaded.hook_reasons.extend(lsm.hook_reasons);
     let lsm_attached: Vec<&str> = lsm.attached.iter().map(|(name, _)| *name).collect();
-    let twins = twins_needed(loaded.tier, &lsm_attached, &offsets.unresolved);
+    let kernel = crate::probe::running_kernel();
+    let twins = twins_for(loaded.tier, &lsm_attached, &offsets.unresolved, kernel, t);
+    for twin in &twins.withheld {
+        log::info!(
+            "{twin} not attached: Linux {}.{} frees a failed fork's task storage \
+             only through the BPF LSM (6.4 and later do without it)",
+            kernel.0,
+            kernel.1
+        );
+    }
     for (name, link) in lsm.attached {
         loaded.unpinned.push((name, link));
         loaded.hooks_attached.push(name.to_string());
@@ -1687,7 +1790,11 @@ pub fn load_and_attach_with(
                 loaded.hooks_attached.push(hook.name.to_string());
             }
             Err(e) => {
-                let reason = format!("{e}; policy matches are not reported");
+                let reason = if hook.name == INHERIT_TWIN {
+                    format!("{e}; only the fork program gives a new task its lineage")
+                } else {
+                    format!("{e}; policy matches are not reported")
+                };
                 loaded.reasons.push(reason.clone());
                 loaded.hooks_failed.push(hook.name.to_string());
                 loaded.hook_reasons.push((hook.name.to_string(), reason));
@@ -3416,7 +3523,8 @@ mod tests {
         // policy's `file_open`.
         // Then the `exec_target` group (issue #86), and last the response
         // group's fork deny (W5 Task 10), which has a test of its own.
-        assert_eq!(OPTIONAL_LSM.len(), want.len() + 1 + 12 + 1 + 1);
+        // After it, the inherit-only group, also with a test of its own.
+        assert_eq!(OPTIONAL_LSM.len(), want.len() + 1 + 12 + 1 + 1 + 1);
         let xt = &OPTIONAL_LSM[want.len() + 1 + 12];
         assert_eq!(
             (xt.name, xt.requires, xt.twin_requires),
@@ -3705,6 +3813,194 @@ mod tests {
         let mut want = [maps::RESP_ACTIVE, maps::RESP_SESSIONS, maps::TASK_LINEAGE];
         want.sort_unstable();
         assert_eq!(got, want);
+    }
+
+    /// The inherit-only group: an LSM program on `task_alloc` under a hook
+    /// name of its own, with an fentry twin on `security_task_alloc`. It
+    /// requires nothing and has no test stand-in: it is only attempted
+    /// where the fork deny is not attached, which one
+    /// `--test-reject-program` cannot arrange for both.
+    #[test]
+    fn inherit_group_is_optional_with_a_twin_and_follows_the_fork_deny() {
+        let at = |name: &str| OPTIONAL_LSM.iter().position(|g| g.name == name);
+        let (deny, inherit) = (at("resp.task_alloc"), at(INHERIT_GROUP));
+        assert!(inherit.is_some(), "no {INHERIT_GROUP} group");
+        // `attach_lsm` goes through the groups in order, and this one's
+        // attach depends on the fork deny's.
+        assert!(deny < inherit, "{deny:?} {inherit:?}");
+        let g = &OPTIONAL_LSM[inherit.unwrap()];
+        assert_eq!((g.requires, g.twin_requires), (&[][..], &[][..]));
+        assert_eq!((g.hooks.len(), g.twins.len()), (1, 1));
+        let (h, t) = (g.hooks[0], g.twins[0]);
+        assert_eq!((h.name, h.program), (INHERIT_TASK_ALLOC, "trueroot_ifork"));
+        assert!(matches!(h.attach, Attach::Lsm("task_alloc")));
+        assert_eq!((t.name, t.program), (INHERIT_TWIN, "trueroot_iforkf"));
+        assert!(matches!(t.attach, Attach::FEntry("security_task_alloc")));
+        assert!(h.test_reject.is_none() && t.test_reject.is_none());
+        assert_eq!(stands_in_for(g), Some(RESP_TASK_ALLOC));
+        for other in OPTIONAL_LSM.iter().filter(|o| o.name != INHERIT_GROUP) {
+            assert_eq!(stands_in_for(other), None, "{}", other.name);
+        }
+    }
+
+    /// One program writes a new task's lineage at `task_alloc`: the fork
+    /// deny where it attaches, and the inherit-only program only where it
+    /// does not. Neither failing lowers the tier, and the inherit-only
+    /// program is not listed as failed where it was not needed.
+    #[test]
+    fn inherit_only_is_attempted_only_where_the_fork_deny_is_not_attached() {
+        let (out, tried) = fake_lsm(OPTIONAL_LSM, &[]);
+        assert!(tried.contains(&RESP_TASK_ALLOC));
+        assert!(!tried.contains(&INHERIT_TASK_ALLOC), "{tried:?}");
+        assert!(out.failed.is_empty() && out.reasons.is_empty());
+        assert!(!names(&out.attached).contains(&INHERIT_TASK_ALLOC));
+
+        let (out, tried) = fake_lsm(OPTIONAL_LSM, &[RESP_TASK_ALLOC]);
+        assert!(tried.contains(&INHERIT_TASK_ALLOC), "{tried:?}");
+        assert_eq!(out.tier, Tier::T2);
+        assert_eq!(out.failed, [RESP_TASK_ALLOC]);
+        assert!(names(&out.attached).contains(&INHERIT_TASK_ALLOC));
+
+        let (out, _) = fake_lsm(OPTIONAL_LSM, &[RESP_TASK_ALLOC, INHERIT_TASK_ALLOC]);
+        assert_eq!(
+            out.tier,
+            Tier::T2,
+            "an optional group never lowers the tier"
+        );
+        assert_eq!(out.failed, [RESP_TASK_ALLOC, INHERIT_TASK_ALLOC]);
+        let r = out.reasons.last().unwrap();
+        assert!(r.contains(INHERIT_GROUP) && !r.contains("T1"), "{r}");
+        assert!(names(&out.attached).contains(&"file_open"));
+    }
+
+    /// The fentry twin attaches where neither LSM program on `task_alloc`
+    /// is attached: below T2, and at T2 when both failed.
+    #[test]
+    fn inherit_twin_attaches_only_without_an_lsm_program_on_task_alloc() {
+        let wanted = |tier, attached: &[&str]| {
+            twins_needed(tier, attached, &[])
+                .attach
+                .iter()
+                .any(|h| h.name == INHERIT_TWIN)
+        };
+        assert!(!wanted(Tier::T2, &["file_open", RESP_TASK_ALLOC]));
+        assert!(!wanted(Tier::T2, &["file_open", INHERIT_TASK_ALLOC]));
+        assert!(wanted(Tier::T2, &["file_open"]));
+        assert!(wanted(Tier::T1, &[]));
+        assert!(wanted(Tier::T0, &[]));
+        assert!(!wanted(Tier::Tx, &[]));
+    }
+
+    /// Without the BPF LSM, a fork that fails after `security_task_alloc`
+    /// frees the task storage the twin wrote only from Linux 6.4 on
+    /// (`free_task` calls `bpf_task_storage_free`); before, it would stay
+    /// allocated. An unreadable version is treated as old.
+    #[test]
+    fn inherit_twin_fits_linux_6_4_and_later() {
+        for (kernel, want) in [
+            ((7, 2, 0), true),
+            ((6, 8, 0), true),
+            ((6, 4, 0), true),
+            ((6, 3, 13), false),
+            ((6, 1, 54), false),
+            ((5, 14, 0), false),
+            ((0, 0, 0), false),
+        ] {
+            assert_eq!(inherit_twin_fits(kernel), want, "{kernel:?}");
+        }
+    }
+
+    /// What a start whose every attach succeeds reports for the twin on a
+    /// host of `tier` and `kernel`: whether it is in `hooks_attached`, in
+    /// `hooks_failed`, and in `response.inheritance`.
+    fn twin_reported(tier: Tier, kernel: (u32, u32, u32), t: &TestSwitches) -> (bool, bool, bool) {
+        let twins = twins_for(tier, &[], &[], kernel, t);
+        let hooks_attached: Vec<String> = CORE
+            .iter()
+            .chain(twins.attach.iter().copied())
+            .map(|h| h.name.to_string())
+            .collect();
+        (
+            hooks_attached.iter().any(|h| h == INHERIT_TWIN),
+            twins.skipped.iter().any(|(name, _)| *name == INHERIT_TWIN),
+            crate::response::exec::inheritance_of(&hooks_attached)
+                .iter()
+                .any(|h| h == INHERIT_TWIN),
+        )
+    }
+
+    /// On a host without the BPF LSM and a kernel older than 6.4 the twin
+    /// is held back: not attached, not failed, not in the inheritance
+    /// list, and named as withheld. From 6.4 it is attached.
+    #[test]
+    fn inherit_twin_is_withheld_from_a_start_below_linux_6_4() {
+        let t = TestSwitches::default();
+        for tier in [Tier::T1, Tier::T0] {
+            for kernel in [(5, 14, 0), (6, 1, 54), (6, 3, 13)] {
+                assert_eq!(
+                    twin_reported(tier, kernel, &t),
+                    (false, false, false),
+                    "{tier:?} {kernel:?}: (attached, failed, inheritance)"
+                );
+                let twins = twins_for(tier, &[], &[], kernel, &t);
+                assert_eq!(twins.withheld, [INHERIT_TWIN], "{tier:?} {kernel:?}");
+                // The other twins are not touched.
+                assert_eq!(
+                    twins.attach.len() + 1,
+                    twins_needed(tier, &[], &[]).attach.len(),
+                    "{tier:?} {kernel:?}"
+                );
+            }
+            for kernel in [(6, 4, 0), (6, 8, 0), (7, 2, 0)] {
+                assert_eq!(
+                    twin_reported(tier, kernel, &t),
+                    (true, false, true),
+                    "{tier:?} {kernel:?}: (attached, failed, inheritance)"
+                );
+                assert!(twins_for(tier, &[], &[], kernel, &t).withheld.is_empty());
+            }
+        }
+        // At T2 with an LSM program on task_alloc there is no twin to hold back.
+        let twins = twins_for(Tier::T2, &[RESP_TASK_ALLOC], &[], (5, 14, 0), &t);
+        assert!(twins.withheld.is_empty());
+    }
+
+    /// `--test-no-inherit-program` leaves out the inherit-only group and
+    /// its twin on any kernel, and nothing is named as withheld.
+    #[test]
+    fn no_inherit_program_holds_back_the_group_and_its_twin() {
+        let t = TestSwitches {
+            no_inherit_program: true,
+            ..TestSwitches::default()
+        };
+        assert!(optional_groups(&t).iter().all(|g| g.name != INHERIT_GROUP));
+        assert_eq!(optional_groups(&t).len() + 1, OPTIONAL_LSM.len());
+        assert_eq!(
+            optional_groups(&TestSwitches::default()).len(),
+            OPTIONAL_LSM.len()
+        );
+        assert_eq!(
+            twin_reported(Tier::T1, (7, 2, 0), &t),
+            (false, false, false)
+        );
+        assert!(
+            twins_for(Tier::T1, &[], &[], (7, 2, 0), &t)
+                .withheld
+                .is_empty()
+        );
+    }
+
+    /// The inherit-only programs touch the lineage task storage and no
+    /// other map: no marks, no ring buffer, no counter.
+    #[test]
+    fn inherit_only_programs_reference_the_lineage_storage_only() {
+        use trueroot_common::maps;
+        let refs = map_references(EBPF_OBJ);
+        for program in ["trueroot_ifork", "trueroot_iforkf"] {
+            let mut got = refs.get(program).cloned().unwrap_or_default();
+            got.dedup();
+            assert_eq!(got, [maps::TASK_LINEAGE], "{program}");
+        }
     }
 
     /// W3 Task 13: `fim_observe` runs in every W1 file program, so each of
