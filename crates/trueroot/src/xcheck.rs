@@ -40,8 +40,11 @@
 //! kernel says it skipped (the program's `recursion_misses`), and execs a
 //! tracer is holding. A traced exec stops (`PTRACE_EVENT_EXEC`) after the
 //! tracepoint and before `bprm_execve` returns, for as long as the tracer
-//! likes, so a fall of K is weighed against the tasks in a tracing stop,
-//! and a window that may be held execs is never kept as a reference.
+//! likes, so a fall of K is weighed against the tasks in a tracing stop.
+//! A window that may be held execs is never a reference: the first one is
+//! taken as if they had resumed, and later, while the gap is below the
+//! newest reference and a task is in a tracing stop, none is taken or
+//! dropped (the hour stops running).
 //!
 //! What it does not catch: a hook on both paths, a rootkit that rewrites
 //! `XCOUNT`, BPF run by the interpreter, anything in place before the
@@ -135,7 +138,8 @@ impl XCheck {
 
     /// One reading of the two counters, with `misses`, the runs of the
     /// trampoline program the kernel has skipped so far. `held` counts the
-    /// tasks in a tracing stop; it is called only when the gap has fallen.
+    /// tasks in a tracing stop; it is called for the first reference and
+    /// then only when the gap has fallen.
     /// The tamper this reading completes, if any.
     pub fn observe(
         &mut self,
@@ -145,6 +149,9 @@ impl XCheck {
         held: impl FnOnce() -> u64,
     ) -> Option<Tamper> {
         self.last = (exec_ok, exec_tp);
+        // The kernel's count only grows: a reading that failed (0) is the
+        // last one again.
+        let misses = self.misses.max(misses);
         self.misses = misses;
         if self.window.len() == WINDOW {
             self.window.pop_front();
@@ -160,8 +167,18 @@ impl XCheck {
             misses,
         };
         let Some(newest) = self.history.back().copied() else {
-            self.baseline = Some(max);
-            self.history.push_back(now);
+            // Tasks in a tracing stop now may be execs parked since before
+            // the daemon started, each holding the gap one down: the first
+            // reference is where the gap is once they are let go. If they
+            // are other stops it is that much high, and stays the newest
+            // reference until they resume.
+            let parked = signed(held());
+            self.baseline = Some(max.saturating_add(parked));
+            self.history.push_back(Reference {
+                low: min.saturating_add(parked),
+                high: max.saturating_add(parked),
+                misses,
+            });
             return None;
         };
         self.since += 1;
@@ -539,17 +556,24 @@ mod tests {
         assert!(hold(&mut x, -6, 0, 3 * WINDOW).is_empty(), "fired again");
     }
 
-    /// The stopped tasks are counted only when a fall is otherwise due.
+    /// The stopped tasks are counted for the first reference, and after
+    /// that only when a fall is otherwise due.
     #[test]
-    fn held_is_not_asked_without_a_fall() {
+    fn held_is_asked_once_to_arm_and_not_without_a_fall() {
         let mut x = XCheck::new(3);
-        for gap in [
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -2, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5,
-        ] {
+        let mut asked = Vec::new();
+        for (i, gap) in [0; WINDOW]
+            .into_iter()
+            .chain([-2])
+            .chain([5; 11])
+            .enumerate()
+        {
             x.observe(100u64.wrapping_add_signed(gap), 100, 0, || {
-                panic!("asked at gap {gap}")
+                asked.push(i);
+                0
             });
         }
+        assert_eq!(asked, [WINDOW - 1]);
     }
 
     /// A verdict in one direction does not arm the other: the gap coming
@@ -603,5 +627,78 @@ mod tests {
         assert_eq!(at(&mut x, -7, 9, WINDOW), [Tamper::TrampolineStarved]);
         assert!(at(&mut x, -7, 9, 3 * WINDOW).is_empty(), "fired again");
         assert_eq!(x.snapshot().recursion_misses, 9);
+    }
+
+    /// Review round 2, item 2: execs parked in a ptrace exec-stop when the
+    /// daemon starts are not the baseline; their release is no rise.
+    #[test]
+    fn execs_held_at_start_then_released_are_no_verdict() {
+        for held_for in [WINDOW, 3 * WINDOW, 3 * EPOCH, 2 * HISTORY * EPOCH] {
+            let mut x = XCheck::new(3);
+            let mut fired = hold(&mut x, -4, 4, held_for);
+            let baseline = x.snapshot().baseline;
+            fired.extend(hold(&mut x, 0, 0, 2 * HISTORY * EPOCH));
+            assert!(fired.is_empty(), "held for {held_for}: {fired:?}");
+            assert_eq!(baseline, Some(0), "held for {held_for}");
+            assert_eq!(x.snapshot().lost_execs, 0);
+        }
+    }
+
+    /// Round 2, item 1: while the gap is below the newest reference and a
+    /// task is in a tracing stop, no reference is taken or dropped. The
+    /// one from before the hold is still measured from two hours on.
+    #[test]
+    fn references_freeze_while_a_low_gap_may_be_held_execs() {
+        let mut x = XCheck::new(3);
+        feed(&mut x, &[0; WINDOW]);
+        assert!(hold(&mut x, -1, 1, 2 * HISTORY * EPOCH).is_empty());
+        // From -1 this would be a rise of 3; from the kept 0 it is 2.
+        assert!(hold(&mut x, 2, 0, 2 * WINDOW).is_empty());
+        assert_eq!(hold(&mut x, 3, 0, 2 * WINDOW), [Tamper::HookStarved]);
+    }
+
+    /// The same low gap with no task stopped is kept and ages the old
+    /// reference out: the frozen state needs the tracing stop.
+    #[test]
+    fn a_low_gap_with_nothing_held_becomes_the_reference() {
+        let mut x = XCheck::new(3);
+        feed(&mut x, &[0; WINDOW]);
+        assert!(hold(&mut x, -1, 0, 2 * HISTORY * EPOCH).is_empty());
+        assert_eq!(hold(&mut x, 2, 0, 2 * WINDOW), [Tamper::HookStarved]);
+    }
+
+    /// A reading of the skipped runs that failed (0) neither takes the
+    /// allowance away nor is kept as a reference to measure later ones
+    /// from.
+    #[test]
+    fn a_failed_reading_of_the_skipped_runs_changes_nothing() {
+        let at = |x: &mut XCheck, gap: i64, misses: u64, n: usize| -> Vec<Tamper> {
+            (0..n)
+                .filter_map(|_| x.observe(100u64.wrapping_add_signed(gap), 100, misses, || 0))
+                .collect()
+        };
+        let mut x = XCheck::new(3);
+        assert!(at(&mut x, 0, 5, WINDOW).is_empty());
+        assert!(at(&mut x, -4, 9, 2 * WINDOW).is_empty());
+        assert!(at(&mut x, -4, 0, 2 * HISTORY * EPOCH).is_empty(), "0 read");
+        assert_eq!(x.snapshot().recursion_misses, 9);
+        // Every reference is now from the failed readings: 9 is still 9
+        // skipped, not 9 more.
+        assert!(at(&mut x, -4, 9, WINDOW).is_empty());
+        assert_eq!(at(&mut x, -7, 9, WINDOW), [Tamper::TrampolineStarved]);
+    }
+
+    /// The hour, to the reading: a reference is dropped 3,600 readings
+    /// after it was taken, and the reading that drops it still measures
+    /// from it.
+    #[test]
+    fn the_hour_ends_at_3600_readings() {
+        for (before_step, want) in [(3590, 1), (3591, 0)] {
+            let mut x = XCheck::new(3);
+            feed(&mut x, &[0; WINDOW]);
+            let mut fired = hold(&mut x, 2, 0, before_step);
+            fired.extend(hold(&mut x, 3, 0, 2 * WINDOW));
+            assert_eq!(fired.len(), want, "{before_step}: {fired:?}");
+        }
     }
 }
