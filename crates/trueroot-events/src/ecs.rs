@@ -376,6 +376,15 @@ impl AvAction {
     }
 }
 
+/// `lineage.opener`: an executable's inode key, as two strings (as
+/// `file.device` and `file.inode`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Opener {
+    /// Kernel `s_dev`.
+    pub device: String,
+    pub inode: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Lineage {
     pub schema_version: u32,
@@ -414,6 +423,12 @@ pub struct Lineage {
     /// kernel match; absent from older events.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hook: Option<String>,
+    /// Additive (`plan` replay): on a kernel `policy_match`, the key of the
+    /// acting process's executable (`mm->exe_file`), which a rule's
+    /// `except_openers` is matched against. Absent from older events and
+    /// when the kernel could not read it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opener: Option<Opener>,
     /// Additive (W1): on `launch_guard` events only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launch_guard: Option<GuardInfo>,
@@ -467,6 +482,7 @@ impl Lineage {
             effective: None,
             policy_generation: None,
             hook: None,
+            opener: None,
             launch_guard: None,
             self_protection: None,
             fim: None,

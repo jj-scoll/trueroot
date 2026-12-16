@@ -135,6 +135,7 @@ options and exit codes.
 | `status` | Show the running daemon's tier and counters |
 | `coverage` | Show the latest coverage report from the event store |
 | `explain` | Explain one event: its rule, lineage chain and tags |
+| `plan` | Replay recorded policy matches against a policy and list what it would have denied |
 | `policy` | Validate (`check`) or load (`apply`) a policy file |
 | `enforce` | Boot assessment of enforcement; `rearm` clears the observe-only latch |
 | `enable-bpf-lsm` | Add `bpf` to the kernel's LSM list (Ubuntu GRUB only; dry run unless `--apply`) |
@@ -210,6 +211,27 @@ To change policy, edit a copy, then check and load it:
 trueroot policy check my-policy.toml        # parse, check and compile; loads nothing
 sudo trueroot policy apply my-policy.toml   # the running daemon swaps it in atomically
 ```
+
+Before a rule goes from audit to enforce, replay the record against it:
+
+```sh
+sudo trueroot plan --since 7d                         # the policy in force, every deny rule as enforce
+sudo trueroot plan --since 7d --policy my-policy.toml # a candidate, as written
+```
+
+`plan` reads the event store and changes nothing. It lists, per rule, the
+recorded operations the policy would have denied, grouped by executable,
+file, tags and hook, with one event id each for `trueroot explain`. It
+exits 1 and says where when the record cannot speak for the whole window
+(the daemon was not running, records were dropped or a loss counter rose,
+a coverage report carries tamper or a failed hook, a rule of the policy
+was not being recorded then, an excepted program was replaced or removed
+since). Only matches are recorded, so a rule with tags or exceptions the
+recording policy did not have is reported as not recorded. So is every rule
+once any class or `[web] roots` differs from the recording policy, because
+any class can take a file from another one: `plan` confirms a change of
+mode, not a change of what is guarded. A store written before this command
+existed reads as incomplete: see `docs/limitations.md`, "Plan (replay)".
 
 A rule denies only when all of these hold:
 
