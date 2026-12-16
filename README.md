@@ -1,125 +1,126 @@
 # trueroot
 
+**Know when the process reading your SSH keys was started by an AI agent or
+an install script.**
+
 [![ci](https://github.com/jj-scoll/trueroot/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/jj-scoll/trueroot/actions/workflows/ci.yml)
 
-trueroot is a security agent for Linux that remembers where every process
-came from. When something reads your SSH keys or writes to your shell startup
-files, trueroot knows whether that process descends from an AI coding agent
-or a package install script, however many forks and execs lie in between. It
-records the access, or blocks it, on that basis.
+trueroot is a security agent for Linux. It marks a process when it starts as
+an AI coding agent (`claude`, `codex`, `gemini`, `cursor-agent`) or as a
+package install script (npm, pip, cargo and others). Everything that process
+starts carries the mark too. When a marked process touches your credentials
+or your startup files, trueroot records it, and can block it.
 
-Status: pre-release (version `0.0.0`). Every shipped rule only records.
-Blocking must be switched on deliberately.
+```mermaid
+flowchart LR
+  A["npm install"] --> B["postinstall script<br/>marked PKG_INSTALL"]
+  B --> C["sh"]
+  C --> D["cat ~/.aws/credentials<br/>still PKG_INSTALL"]
+  D -.-> E["rule matches the mark:<br/>recorded, or blocked"]
+```
+
+*An illustration of the idea, not captured output.*
+
+> [!NOTE]
+> Pre-release (`0.0.0`). Every shipped rule only records, and nothing is
+> blocked until you turn blocking on. Nothing leaves the host by default.
+> [What it misses](docs/limitations.md).
 
 ## What it looks like
 
-A rule matched when `cat` opened a watched file. `trueroot explain` shows
-why:
+An install script ran `cat ~/.aws/credentials`. trueroot refused the read and
+wrote this event. `cat` is not suspicious by name: the rule matched because
+an install script started it.
 
-```console
-$ sudo trueroot explain 01a27d36-8e03-7309-b23a-2c5acc3a9518
-Event
-  id:       01a27d36-8e03-7309-b23a-2c5acc3a9518
-  time:     2026-12-16T04:57:37.027725384Z
-  action:   policy_match
-  outcome:  success
-
-Rule
-  id:       audit.canary
-  name:     audit.canary
-  class:    trueroot-canary
-  mode:     audit (effective: audit)
-  reason:   audit by rule audit.canary on class trueroot-canary; mode audit
-  hook:     file_open
-  file:     /var/lib/trueroot/canary
-  directory: /var/lib/trueroot
-
-Lineage chain (root to self)
-  ...
-  7. 79349b71-1480-57904947384  /usr/local/bin/lt-agent  /usr/local/bin/lt-agent -c cat /var/lib/trueroot/canary >/dev/null; exit $?
-       +AGENT: exe match, catalogue lt-agent
-  8. 79349b71-1481-57906120598  /usr/bin/cat  cat /var/lib/trueroot/canary
-
-Tags
-  AGENT
+```text
+{
+  "@timestamp": "2026-12-16T04:58:20.925251009Z",
+  "event": { "type": ["denied"], "action": "policy_match", "outcome": "failure", … },
+  "process": { "executable": "/usr/bin/cat", … },
+  "file": { "path": "/root/.aws/credentials", … },
+  "rule": { "id": "cred.aws-sso.install", … },
+  "lineage": {
+    "tags": ["PKG_INSTALL"],
+    "tag_origin": [{ "tag": "PKG_INSTALL", …, "match_kind": "child_tags", "catalogue_id": "lt-npm" }],
+    "effective": "denied",
+    "reason": "deny by rule cred.aws-sso.install on class cred.aws-sso; mode enforce",
+    …
+  }
+}
 ```
 
-Nothing about `cat` is suspicious by name. The rule matched because of step
-7: the process that started it was tagged `AGENT` when it was executed, and
-`cat` inherited the tag.
-
-This output comes from the Ubuntu 24.04 VM test in CI. `lt-agent` is the
-test's stand-in for an agent binary and the file is the test's canary. The
-six ancestor lines above the agent are cut.
+These fields are from one event line of the Ubuntu 24.04 VM test in CI; `…`
+marks what is cut. `lt-npm` is the test's stand-in for npm, and the test
+switches this rule to enforce. As shipped, the rule records the read and
+lets it through. [docs/usage.md](docs/usage.md#explain-an-event) shows
+`trueroot explain` walking the chain of processes behind an event.
 
 ## What it catches
 
-- **AI agent sessions.** The process tree of an agent CLI (`claude`, `codex`,
-  `cursor`, `gemini`, …) is tagged `AGENT`. trueroot can also flag an agent
-  launched with permission-skip flags by a parent that has no person at a
-  terminal.
+- **AI agent sessions.** Everything an agent CLI starts is tagged `AGENT`.
+  trueroot can also flag an agent launched with permission-skip flags by a
+  parent that has no person at a terminal.
 - **Install scripts.** npm, pnpm, yarn, pip, uv, cargo build scripts and gem
-  lifecycle hooks run as `PKG_INSTALL`. A tagged process that detaches from
-  its tree also gets `ORPHAN_OF`, so a backgrounded payload keeps its
-  history.
-- **Credentials and persistence.** Reads of `~/.ssh`, `~/.aws`, `~/.npmrc` and
-  similar files, and writes to shell rc files, systemd units, `.git/hooks`,
-  PAM and `ld.so.preload`, are judged by the lineage of the process doing
-  them, not by its name.
+  hooks run as `PKG_INSTALL`. A process that detaches from its tree keeps
+  its history, so a payload left running in the background is still known.
+- **Credentials and startup files.** Reads of `~/.ssh`, `~/.npmrc`, cloud
+  credentials and similar files, and writes to shell rc files, systemd
+  units, PAM and `ld.so.preload`, are judged by who started the process,
+  not only by its name.
 
-[docs/limitations.md](docs/limitations.md) lists what it does not catch. For
-example, a renamed agent binary runs untagged and containers are out of
-scope. Read it before you rely on any rule.
+It misses things. A renamed agent binary runs untagged, work handed to
+another service (`systemd-run`, D-Bus, the Docker socket) loses its tags,
+and containers are out of scope. Some rules cover install scripts only: an
+agent's read of `~/.aws/credentials` is not recorded, so that the aws CLI
+keeps working under an agent. Read
+[docs/limitations.md](docs/limitations.md) before you rely on a rule.
+
+## Will it break my machine?
+
+- **Nothing is blocked unless you turn it on.** All shipped rules record
+  only. Blocking takes four separate switches
+  ([docs/policy.md](docs/policy.md)).
+- **If trueroot dies, it lets go.** A watchdog runs every 10 seconds and
+  detaches trueroot from the kernel when the daemon is dead.
+- **The response commands are dry runs** (`kill-lineage`, `freeze`,
+  `isolate`) until the config sets `response_enabled = true`.
+- **Nothing phones home.** It works with no network or backend. Events go
+  to local files.
+- **Its cost is not measured yet.** The benchmark runs so far are within
+  noise and support no claim either way
+  ([docs/benchmarks.md](docs/benchmarks.md)).
+
+[docs/failure-table.md](docs/failure-table.md) lists what happens when each
+part fails, with the VM test that proves each row.
 
 ## How it differs
 
-Open eBPF collection and BPF-LSM blocking already exist (Falco, Tetragon,
-Tracee, owLSM, Bombini). The research behind trueroot found no tool that keys
-policy on inherited process lineage. Existing rule engines see the process
-itself, its parent and at most the grandparent's PID
+Falco, Tetragon and Tracee already collect events with eBPF, and Tetragon,
+owLSM and Bombini already block with BPF-LSM. Tetragon can already say
+"descendants of binary X can't open Y". What the research behind trueroot
+did not find in any of them is a tag decided when a process starts, from
+the script it runs, its arguments or whether a person is at a terminal,
+then inherited by every descendant and used as the subject of policy
 ([docs/spec.md](docs/spec.md) §1,
-[docs/research/SYNTHESIS.md](docs/research/SYNTHESIS.md) §2).
+[prior art](docs/research/07-prior-art-reuse.md)).
 
-## How it works
-
-trueroot is written in Rust, with eBPF programs built on
-[aya](https://aya-rs.dev). It tags process trees in the kernel at exec time.
-The tags are `AGENT`, `PKG_INSTALL`, `AGENT_UNSAFE_LAUNCH`, `ORPHAN_OF`,
-`PKG_MANAGER`, `WEB_RUNTIME` and `WEB_SPAWN`, and they follow every fork and
-exec, including setuid exec. Policy is keyed on those tags and enforced
-through BPF-LSM. Events are written as ECS JSON lines. One static binary,
-`trueroot`, holds the daemon, the watchdog and the CLI.
-
-## Safe by default
-
-- Every rule in the shipped policy is in audit mode: it records and never
-  denies. A rule denies only when the kernel supports it, the config sets
-  `enforce_enabled = true`, the rule itself says `mode = "enforce"` and the
-  boot assessment has not fallen back to observe-only
-  ([docs/policy.md](docs/policy.md)).
-- The host fails open. Every 10 seconds a watchdog unpins trueroot's BPF
-  links if the daemon is dead and its heartbeat stale.
-- The response commands (`kill-lineage`, `freeze`, `isolate`) are dry runs
-  until the config sets `response_enabled = true`.
-- [docs/failure-table.md](docs/failure-table.md) says what happens when each
-  part of trueroot fails, with the VM test that proves each row.
+It is written in Rust, with eBPF programs built on
+[aya](https://aya-rs.dev). Tags are set in the kernel at exec time and
+rules are enforced through BPF-LSM. One static binary holds the daemon, the
+watchdog and the CLI.
 
 ## Try it
 
-You need Linux on x86_64 or aarch64, a kernel of 5.8 or later with BTF, and
-[Nix](https://nixos.org) for the build. Blocking also needs BPF-LSM active
-and kernel 5.14 or later; without it trueroot still records
-([docs/requirements.md](docs/requirements.md)).
-
-Build a static binary:
+There are no prebuilt binaries yet, so you build from source, and the build
+needs [Nix](https://nixos.org). You need a Linux kernel of 5.8 or later
+with BTF. Blocking also needs BPF-LSM active and kernel 5.14 or later;
+without it trueroot still records
+([docs/requirements.md](docs/requirements.md)). CI tests x86_64; aarch64
+builds but is not tested.
 
 ```sh
 nix develop -c cargo xtask dist --target x86_64-unknown-linux-musl
-```
 
-Install it with its systemd units and start it:
-
-```sh
 sudo install -m 0755 target/x86_64-unknown-linux-musl/release/trueroot /usr/local/bin/trueroot
 sudo install -m 0644 packaging/systemd/trueroot.service \
   packaging/systemd/trueroot-watchdog.service \
@@ -128,7 +129,7 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now trueroot.service trueroot-watchdog.timer
 ```
 
-Check that it runs, then look at what matched a rule:
+Check that it runs, then list what matched a rule:
 
 ```sh
 sudo trueroot status
@@ -145,27 +146,18 @@ needed. On NixOS, use the flake's module instead
 - [docs/usage.md](docs/usage.md): installing, every command, where events
   land and the config file.
 - [docs/policy.md](docs/policy.md): the shipped policy, how to change it and
-  how to replay recorded events against a rule before you enforce it.
-- [docs/requirements.md](docs/requirements.md): kernel requirements, coverage
-  tiers and the distributions CI tests.
+  how to test a rule against recorded events before you enforce it.
 - [docs/limitations.md](docs/limitations.md): what trueroot does not catch,
   and why.
-- [docs/development.md](docs/development.md): the CI gates and how to run
-  the VM tests.
-- [docs/spec.md](docs/spec.md): the design. Goals, threat model, the
-  "can't hang or brick the host" properties, architecture and tiers.
-- [docs/config.md](docs/config.md): the timing keys of
-  `/etc/trueroot/config.toml`, with units, defaults and clamps.
-- [docs/failure-table.md](docs/failure-table.md): what happens when each part
-  of trueroot fails (crash, OOM, ring-buffer overflow, verifier rejection and
-  more).
-- [docs/benchmarks.md](docs/benchmarks.md): measured overhead. Any
-  performance claim must point at a row there.
+- [docs/spec.md](docs/spec.md): the design, the threat model and the
+  "can't hang or brick the host" properties.
+
+More in [docs/](docs/): kernel requirements, timing config, the failure
+table, benchmarks and the development guide.
 
 ## Licence
 
 Userspace crates are MIT ([LICENSE-MIT](LICENSE-MIT)). The eBPF programs in
 `crates/trueroot-ebpf` are dual MIT or GPL-2.0-only
-([LICENSE-GPL-2.0](LICENSE-GPL-2.0)), and the compiled object carries the
-licence string `Dual MIT/GPL`. [NOTICE](NOTICE) lists third-party code
-compiled into the binary.
+([LICENSE-GPL-2.0](LICENSE-GPL-2.0)). [NOTICE](NOTICE) lists third-party
+code compiled into the binary.

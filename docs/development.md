@@ -1,5 +1,8 @@
 # Development
 
+For contributors: the checks CI runs on every pull request and how to run
+them locally.
+
 Run everything inside the dev shell. CI's `check` job runs these five gates
 on every PR, next to `cargo deny check licenses sources` and shellcheck:
 

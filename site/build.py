@@ -41,7 +41,7 @@ CHAPTERS = {
     "docs/research/SYNTHESIS.md": "Research synthesis",
 }
 PAGES = ["README.md", *CHAPTERS]
-DESCRIPTION = "Lineage-aware Linux EDR (Rust + aya eBPF), audit-first."
+DESCRIPTION = "Linux EDR that knows when a file access comes from an AI agent or a package install script."
 
 INLINE = re.compile(r"(\]\()(<?)([^)\s>]+)(>?)")
 REFDEF = re.compile(r"^( {0,3}\[[^\]]+\]:[ \t]+)(<?)(\S+?)(>?)(?=\s|$)")

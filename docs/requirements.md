@@ -1,5 +1,8 @@
 # Kernel requirements and coverage tiers
 
+What trueroot needs from the kernel, and what it can do on kernels that
+lack some of it.
+
 At start the daemon probes the kernel and picks a tier. It reports the tier
 in `trueroot status` and in periodic `coverage` events. The rules are applied
 in this order (`crates/trueroot/src/probe.rs`):
