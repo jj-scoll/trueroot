@@ -998,14 +998,14 @@ fn task_report(pid: u32, tid: u32) -> String {
 fn bomb_report(cg: &str, root: u32) -> String {
     let mut out = format!(
         "scope {cg}: pids.current {:?}, cgroup.events {:?}, cgroup.freeze {:?}\n  \
-         loadavg {:?}, cpu pressure {:?}\n  root: {:?}",
+         loadavg {:?}, cpu pressure {:?}",
         head(&format!("{cg}/pids.current"), 1),
         head(&format!("{cg}/cgroup.events"), 4),
         head(&format!("{cg}/cgroup.freeze"), 1),
         head("/proc/loadavg", 1),
-        head("/proc/pressure/cpu", 1),
-        ps_entry(root)
+        head("/proc/pressure/cpu", 1)
     );
+    out += &format!("\n  root:\n{}", task_report(root, root));
     let members: Vec<u32> = fs::read_to_string(format!("{cg}/cgroup.procs"))
         .unwrap_or_default()
         .lines()
@@ -1055,7 +1055,13 @@ const KILL_REPLY: Duration = Duration::from_secs(30);
 fn kill_bomb(ctx: &Ctx, args: &[&str]) -> Result<(Response, Duration, Vec<u32>)> {
     let (root, cg) = bomb_session(args)?;
     sleep(Duration::from_millis(300));
-    let before = helpers(args).len();
+    // Counted from the scope, not from every command line in /proc: a read
+    // of a member's command line waits for its address space, which a
+    // session creating threads keeps locked.
+    let before = fs::read_to_string(format!("{cg}/cgroup.procs"))
+        .unwrap_or_default()
+        .lines()
+        .count();
     let pid = root.id().to_string();
     let start = Instant::now();
     let Some(out) = ctx.trueroot_cli_within(
