@@ -923,10 +923,22 @@ opposite verdict.
   the skip in the program's `recursion_misses` (Linux 5.12;
   `cross_hook.recursion_misses`). A fall of the gap is weighed against
   the skips of the last hour, so they never raise `trampoline_starved`;
-  on an older kernel they are only covered by the rate. The other side is
-  not compensated: a skipped run of the `sched_process_exec` program is
-  an exec trueroot did not see, and three in an hour raise
-  `hook_starved`.
+  on an older kernel they are only covered by the rate.
+- **A skipped run of the exec program is forgiven too, and hides that
+  exec.** A kernel that runs tracepoint programs preemptibly skips the
+  `sched_process_exec` program the same way (seen under an exec flood on
+  a 7.2 kernel) and counts it in that program's `recursion_misses`
+  (`cross_hook.tp_recursion_misses`). Each is an exec trueroot did not
+  see: no event, no lineage. A rise of the gap is weighed against the
+  skips of the last hour, so load is not `hook_starved`, and so an
+  attacker who can provoke skips (heavy exec load on such a kernel, by
+  any user) hides that many execs from `hook_starved` as well as from
+  the event stream. The count is the only sign: a
+  `tp_recursion_misses` that grows is lost visibility. A window explained
+  by skips may become a reference, and carries its skip count with it;
+  the rise and the skips are each measured from their lowest reference
+  of the hour, which need not be the same one, so the allowance can run
+  a little over what the skips explain.
 - **Execs held by a tracer are forgiven, by a count that is only an upper
   bound.** A traced exec stops (`PTRACE_EVENT_EXEC`) after the tracepoint
   and before `bprm_execve` returns, for as long as the tracer leaves it

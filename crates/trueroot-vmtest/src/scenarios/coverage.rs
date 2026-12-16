@@ -401,7 +401,8 @@ fn canary_late_under_consumer_pause(ctx: &Ctx) -> Result<()> {
 const FLOODERS: usize = 8;
 
 /// Item 8 D: an exec flood into a 16 KiB ring (`drops.exec` may move) never
-/// reads as `canary_missing`; a round it delays is late. One flooder into
+/// reads as `canary_missing`; a round it delays is late. Nor (item 8 C) as
+/// `hook_starved` or `trampoline_starved`. One flooder into
 /// 64 KiB never overflowed (20,000 execs, `drops.exec` 0 on fedora and
 /// ubuntu2404).
 fn canary_quiet_under_ring_flood(ctx: &Ctx) -> Result<()> {
@@ -425,6 +426,20 @@ fn canary_quiet_under_ring_flood(ctx: &Ctx) -> Result<()> {
     let drops = ctx.status_json()?["drops"]["exec"].clone();
     println!("ran {ran} execs; drops.exec {drops}; canary {c}");
     ensure!(field(&c, "missed") == 0, "a missed round under load: {c}");
+    // Item 8 C: load is not tamper. A verdict needs a full window of
+    // readings, so one the flood's last second caused is in by now.
+    std::thread::sleep(Duration::from_secs(12));
+    let s = ctx.status_json()?;
+    let last = s["last_tamper"].to_string();
+    println!(
+        "cross_hook after the flood: {}; last_tamper {last}",
+        s["cross_hook"]
+    );
+    ensure!(
+        !last.contains("starved"),
+        "an exec flood read as tamper: last_tamper {last}, cross_hook {}",
+        s["cross_hook"]
+    );
     drop(d);
     fresh()
 }

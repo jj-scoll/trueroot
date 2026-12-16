@@ -273,7 +273,10 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
     // why in its reasons).
     let mut cross_hook = loaded.as_mut().and_then(|l| {
         let variant = l.cross_hook?;
-        let program = loader::CrossHookProgram::of(&l.ebpf, variant);
+        let program = (
+            loader::CrossHookProgram::of(&l.ebpf, variant),
+            loader::CrossHookProgram::tracepoint(&l.ebpf),
+        );
         XCounters::take(&mut l.ebpf)
             .inspect_err(|e| log::warn!("cross-hook counters unavailable: {e}"))
             .ok()
@@ -627,10 +630,15 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
         if let Some((variant, counters, program, check)) = cross_hook.as_mut() {
             match counters.read() {
                 Ok((exec_ok, exec_tp)) => {
-                    let misses = program
-                        .as_ref()
-                        .and_then(|p| p.recursion_misses().ok())
-                        .unwrap_or(0);
+                    let read = |p: &Option<loader::CrossHookProgram>| {
+                        p.as_ref()
+                            .and_then(|p| p.recursion_misses().ok())
+                            .unwrap_or(0)
+                    };
+                    let misses = xcheck::Misses {
+                        trampoline: read(&program.0),
+                        tracepoint: read(&program.1),
+                    };
                     let verdict = check.observe(exec_ok, exec_tp, misses, || {
                         xcheck::traced_stops(Path::new("/proc"))
                     });
@@ -639,13 +647,14 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
                         log::error!(
                             "cross-hook exec count: {}: {variant} counted {} execs, \
                              sched_process_exec ran {} times (gap {}, lost {}, \
-                             skipped runs {})",
+                             skipped runs {}, skipped tracepoint runs {})",
                             t.as_str(),
                             block.exec_ok,
                             block.exec_tp,
                             block.gap,
                             block.lost_execs,
-                            block.recursion_misses
+                            block.recursion_misses,
+                            block.tp_recursion_misses
                         );
                         status.tamper.push(t);
                     }

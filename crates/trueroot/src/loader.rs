@@ -1135,6 +1135,12 @@ impl CrossHookProgram {
             .map(Self)
     }
 
+    /// The `sched_process_exec` program, the other side of the count.
+    pub fn tracepoint(ebpf: &Ebpf) -> Option<Self> {
+        let fd = ebpf.program("trueroot_exec")?.fd().ok()?;
+        fd.try_clone().ok().map(Self)
+    }
+
     /// Runs the kernel skipped because the program was already running on
     /// that CPU (`bpf_prog_info.recursion_misses`, Linux 5.12); 0 from a
     /// kernel that does not report it.
