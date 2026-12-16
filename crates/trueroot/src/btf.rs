@@ -203,6 +203,28 @@ pub const OFFSETS: &[(&str, Need, &[MemberPath])] = &[
     ("OFF_IATTR_MODE", Need::Optional, &[&[("iattr", "ia_mode")]]),
     ("OFF_IATTR_UID", Need::Optional, &[&[("iattr", "ia_uid")]]),
     ("OFF_IATTR_GID", Need::Optional, &[&[("iattr", "ia_gid")]]),
+    // W2: the antivirus cookie (change time and size). Read only by the
+    // `av` group. The change time was a `timespec64` named `i_ctime` to
+    // 6.5 and `__i_ctime` from 6.6, and is two plain members from 6.11.
+    (
+        "OFF_INODE_CTIME_SEC",
+        Need::Optional,
+        &[
+            &[("inode", "i_ctime")],
+            &[("inode", "__i_ctime")],
+            &[("inode", "i_ctime_sec")],
+        ],
+    ),
+    (
+        "OFF_INODE_CTIME_NSEC",
+        Need::Optional,
+        &[
+            &[("inode", "i_ctime"), ("timespec64", "tv_nsec")],
+            &[("inode", "__i_ctime"), ("timespec64", "tv_nsec")],
+            &[("inode", "i_ctime_nsec")],
+        ],
+    ),
+    ("OFF_INODE_SIZE", Need::Optional, &[&[("inode", "i_size")]]),
 ];
 
 /// How an LSM hook argument is picked out of the hook's prototype.
@@ -305,6 +327,20 @@ pub const LSM_ARGS: &[LsmArg] = &[
         "security_inode_removexattr",
         FIRST_DENTRY,
         &[0, 1],
+    ),
+    // W2: `mmap_file(file, reqprot, prot, flags)`. One program, so one
+    // position each; any other prototype leaves the `av` hook unattached.
+    (
+        "ARG_MMAP_FILE_PROT",
+        "bpf_lsm_mmap_file",
+        ArgSel::Named("prot"),
+        &[2],
+    ),
+    (
+        "ARG_MMAP_FILE_RET",
+        "bpf_lsm_mmap_file",
+        ArgSel::Count,
+        &[4],
     ),
 ];
 
@@ -953,6 +989,103 @@ mod tests {
         }
     }
 
+    /// W2 Task 17: the antivirus cookie's globals. The change time is a
+    /// `timespec64` (`i_ctime`, then `__i_ctime`) or two plain members
+    /// (`i_ctime_sec`, `i_ctime_nsec`); every layout gives the seconds and
+    /// the nanoseconds, and only an optional group may read them.
+    #[test]
+    fn ctime_seconds_and_nanoseconds_resolve_on_each_layout() {
+        let alternates = |global: &str| {
+            let (_, need, alts) = OFFSETS
+                .iter()
+                .find(|(g, _, _)| *g == global)
+                .unwrap_or_else(|| panic!("{global} is not in OFFSETS"));
+            assert_eq!(*need, Need::Optional, "{global}");
+            *alts
+        };
+        let sec = alternates("OFF_INODE_CTIME_SEC");
+        let nsec = alternates("OFF_INODE_CTIME_NSEC");
+        let size = alternates("OFF_INODE_SIZE");
+        for member in ["i_ctime", "__i_ctime"] {
+            // 1 long; 2 timespec64 {tv_sec, tv_nsec @8}; 3 inode.
+            let mut b = Builder::new();
+            b.int("long");
+            b.composite(
+                KIND_STRUCT,
+                "timespec64",
+                &[("tv_sec", 1, 0), ("tv_nsec", 1, 64)],
+            );
+            b.composite(KIND_STRUCT, "inode", &[("i_size", 1, 0), (member, 2, 64)]);
+            let btf = RawBtf::parse(b.build()).unwrap();
+            assert_eq!(resolve_alternates(&btf, sec), Ok(8), "{member}");
+            assert_eq!(resolve_alternates(&btf, nsec), Ok(16), "{member}");
+            assert_eq!(resolve_alternates(&btf, size), Ok(0), "{member}");
+        }
+        let mut b = Builder::new();
+        b.int("long");
+        b.composite(
+            KIND_STRUCT,
+            "inode",
+            &[
+                ("i_size", 1, 0),
+                ("i_ctime_sec", 1, 192),
+                ("i_ctime_nsec", 1, 288),
+            ],
+        );
+        let btf = RawBtf::parse(b.build()).unwrap();
+        assert_eq!(resolve_alternates(&btf, sec), Ok(24));
+        assert_eq!(resolve_alternates(&btf, nsec), Ok(36));
+    }
+
+    /// W2 Task 18: the `mmap_file` positions the `av` program reads are
+    /// checked against the hook's prototype, and it reads only these.
+    #[test]
+    fn mmap_file_argument_positions_are_checked() {
+        let row = |global: &str| {
+            *LSM_ARGS
+                .iter()
+                .find(|(g, _, _, _)| *g == global)
+                .unwrap_or_else(|| panic!("{global} is not in LSM_ARGS"))
+        };
+        assert_eq!(
+            row("ARG_MMAP_FILE_PROT"),
+            (
+                "ARG_MMAP_FILE_PROT",
+                "bpf_lsm_mmap_file",
+                ArgSel::Named("prot"),
+                &[2][..]
+            )
+        );
+        assert_eq!(
+            row("ARG_MMAP_FILE_RET"),
+            (
+                "ARG_MMAP_FILE_RET",
+                "bpf_lsm_mmap_file",
+                ArgSel::Count,
+                &[4][..]
+            )
+        );
+        // 1 long; 2 the prototype; 3 the function.
+        let proto = |params: &[(&str, u32)]| {
+            let mut b = Builder::new();
+            b.int("long");
+            b.func_proto(params);
+            b.func("bpf_lsm_mmap_file", 2);
+            RawBtf::parse(b.build()).unwrap()
+        };
+        let table = [row("ARG_MMAP_FILE_PROT"), row("ARG_MMAP_FILE_RET")];
+        let known = proto(&[("file", 1), ("reqprot", 1), ("prot", 1), ("flags", 1)]);
+        let args = resolve_args(&known, &table);
+        assert_eq!(
+            args.values,
+            [("ARG_MMAP_FILE_PROT", 2), ("ARG_MMAP_FILE_RET", 4)]
+        );
+        // A prototype with `prot` elsewhere: neither position is read.
+        let moved = proto(&[("file", 1), ("prot", 1), ("flags", 1)]);
+        let args = resolve_args(&moved, &table);
+        assert_eq!(args.unresolved.len(), 2, "{:?}", args.unresolved);
+    }
+
     #[test]
     fn phase2_shared_offsets_are_listed() {
         for (global, path) in [
@@ -1319,8 +1452,8 @@ mod tests {
             // An LSM program's global is resolved from the hook, its
             // twin's from the function the twin attaches to.
             let prefix = match g.starts_with("ARG_SEC_") {
-                true => "security_inode_",
-                false => "bpf_lsm_inode_",
+                true => "security_",
+                false => "bpf_lsm_",
             };
             assert!(func.starts_with(prefix), "{g}: {func}");
             assert!(!readable.is_empty(), "{g}");

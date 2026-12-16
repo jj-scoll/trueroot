@@ -25,6 +25,7 @@ use log::Level;
 use serde::{Deserialize, Serialize};
 use trueroot_events::{Event, Tamper, TamperRecord};
 
+use crate::av::kernel::{self, AvDrops, BpfDenyMap, DenyMap, NoDenyMap};
 use crate::av::manager::{JobSender, Manager, spawn_worker};
 use crate::av::queue::exec_jobs;
 use crate::av::rules::RuleStore;
@@ -270,6 +271,25 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
             .inspect_err(|e| log::warn!("drop counters unavailable: {e}"))
             .ok();
     }
+    // Antivirus: the kernel's mode is written at every start (the map is
+    // pinned and reused, so an earlier run's enforce mode would otherwise
+    // remain). The deny table goes to the scanner only where the hook
+    // that reads it attached.
+    let mut av_deny = None;
+    let mut av_drops = None;
+    if let Some(l) = loaded.as_mut() {
+        if let Err(e) = kernel::write_av_config(&mut l.ebpf, &cfg) {
+            log::error!("antivirus: writing AV_CONFIG: {e}");
+        }
+        if l.hooks_attached.iter().any(|h| h == kernel::AV_MMAP_HOOK) {
+            av_deny = BpfDenyMap::take(&mut l.ebpf, &cfg.av_dir().join("deny-handles"))
+                .inspect_err(|e| log::error!("antivirus: deny table unavailable: {e}"))
+                .ok();
+            av_drops = AvDrops::take(&mut l.ebpf)
+                .inspect_err(|e| log::warn!("antivirus: drop counters unavailable: {e}"))
+                .ok();
+        }
+    }
     // Item 8 C: off when no trampoline program attached (the loader said
     // why in its reasons).
     let mut cross_hook = loaded.as_mut().and_then(|l| {
@@ -423,11 +443,15 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
     // A scanner that cannot start is reported `down`, never fatal. Without
     // a pipeline it has nowhere to report to, so it is not started.
     let scanner = match &pipeline {
-        Some(p) if cfg.av_enabled => {
-            start_scanner(&cfg, p.event_sender(), clock.clone(), t.av_crash_marker)
-                .inspect_err(|e| log::error!("scanner not started; nothing is scanned: {e:#}"))
-                .ok()
-        }
+        Some(p) if cfg.av_enabled => start_scanner(
+            &cfg,
+            p.event_sender(),
+            clock.clone(),
+            t.av_crash_marker,
+            av_deny.take(),
+        )
+        .inspect_err(|e| log::error!("scanner not started; nothing is scanned: {e:#}"))
+        .ok(),
         _ => None,
     };
     if let Some(m) = &scanner {
@@ -572,6 +596,11 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
             status.pipeline.sigma = sigma_stats.as_deref().map(SigmaStatus::from_stats);
         }
         let prev_gap = status.drops.seq_gap;
+        if let (Some(m), Some(d)) = (&scanner, &av_drops) {
+            m.counters()
+                .kernel_record_drops
+                .store(d.hit(), Ordering::Relaxed);
+        }
         if let Some(d) = &drops {
             status.drops = d.read();
         }
@@ -1197,6 +1226,7 @@ fn start_scanner(
     events: SyncSender<Event>,
     clock: Arc<dyn Clock>,
     test_crash_marker: bool,
+    deny: Option<BpfDenyMap>,
 ) -> Result<Manager> {
     for dir in [cfg.sigs_dir(), cfg.quarantine_dir(), cfg.av_dir()] {
         secure::ensure_dir(&dir, secure::ROOT_UID)
@@ -1205,16 +1235,27 @@ fn start_scanner(
     let sigs = cfg.sigs_dir();
     let store = RuleStore::open(&sigs).with_context(|| format!("opening {}", sigs.display()))?;
     let (uid, gid) = (cfg.av_worker_uid, cfg.av_worker_gid);
-    Ok(Manager::start(cfg, store, events, clock, move || {
-        // The running binary, even after its file was replaced on disk.
-        spawn_worker(
-            Path::new("/proc/self/exe"),
-            uid,
-            gid,
-            &sigs,
-            test_crash_marker,
-        )
-    }))
+    let deny: Box<dyn DenyMap + Send> = match deny {
+        Some(d) => Box::new(d),
+        None => Box::new(NoDenyMap),
+    };
+    Ok(Manager::start_with_deny(
+        cfg,
+        store,
+        events,
+        clock,
+        deny,
+        move || {
+            // The running binary, even after its file was replaced on disk.
+            spawn_worker(
+                Path::new("/proc/self/exe"),
+                uid,
+                gid,
+                &sigs,
+                test_crash_marker,
+            )
+        },
+    ))
 }
 
 /// Root tamper: a pin under `links/` removed, or replaced by something

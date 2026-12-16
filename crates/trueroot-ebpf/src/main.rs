@@ -16,6 +16,8 @@ mod ancestry;
 #[cfg(target_arch = "bpf")]
 mod argv;
 #[cfg(target_arch = "bpf")]
+mod av;
+#[cfg(target_arch = "bpf")]
 mod dns;
 #[cfg(target_arch = "bpf")]
 mod egress;
@@ -190,6 +192,29 @@ mod programs {
         let file: u64 = ctx.arg(0);
         // SAFETY: argument 0 of the file_open hook is the `struct file *`.
         unsafe { crate::policy::policy_file_open(file, true) }
+    }
+
+    /// `av` group (W2): `mmap_file(file, reqprot, prot, flags)`. Runs on
+    /// every mmap on the host, so a mapping that is not executable or has
+    /// no file returns before any map lookup. The previous verdict is the
+    /// slot after the hook's four arguments.
+    #[lsm(hook = "mmap_file")]
+    pub fn trueroot_avmmap(ctx: LsmContext) -> i32 {
+        let prev: i32 = ctx.arg(4);
+        if prev != 0 {
+            return prev;
+        }
+        let prot: u64 = ctx.arg(2);
+        if prot & crate::av::PROT_EXEC == 0 {
+            return 0;
+        }
+        let file: u64 = ctx.arg(0);
+        if file == 0 {
+            return 0;
+        }
+        // SAFETY: argument 0 of mmap_file is the `struct file *`, non-null
+        // here.
+        unsafe { crate::av::known_bad(file, trueroot_common::av_hit_kind::KNOWN_BAD_MMAP) }
     }
 
     /// `audit` group (T1/T0, or T2 when the LSM attach failed): the same
