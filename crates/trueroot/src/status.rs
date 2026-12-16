@@ -583,6 +583,11 @@ pub struct CrossHookStatus {
     /// is not tamper.
     #[serde(default)]
     pub tp_recursion_misses: u64,
+    /// Not armed: this many tasks were in a tracing stop when the check
+    /// last tried to take its first reference (it tries once a minute).
+    /// Until it is 0 the check raises nothing.
+    #[serde(default)]
+    pub arming_deferred: u64,
 }
 
 /// `status.json` `canary`: the last verdict and the counters since start.
