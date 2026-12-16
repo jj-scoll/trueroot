@@ -29,6 +29,8 @@ pub use fim::{
 };
 // W4 (network).
 pub use coverage::{NetDrops, NetworkCoverage};
+// Item 8 E (hook-site integrity).
+pub use coverage::{IntegrityCheck, IntegrityCoverage};
 // W5 (response).
 pub use coverage::{IsolationCoverage, ResponseCoverage};
 pub use ecs::{Destination, EgressMatch, NetConnect, NetCount, NetFlow, Network};

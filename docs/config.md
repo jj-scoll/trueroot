@@ -26,6 +26,7 @@ Every timing field is an ordinary key with a production default. A value below i
 | `net_flow_window_s` | s | 60 | 1 | - | How often `NET_FLOWS` is drained into `net_flow` events. |
 | `canary_interval_s` | s | 30 | - | - | How often the daemon execs its canary (`/proc/self/exe canary <nonce>`) to prove exec and exit telemetry arrive end to end. 0 turns it off. |
 | `canary_deadline_ms` | ms | 5000 | 100 | - | How long a canary's exec and exit records have to come back before the round is judged `late` (a loss or pause in the window) or `missing` (`tamper: canary_missing`). |
+| `integrity_interval_s` | s | 300 | - | - | How often the daemon checks the kernel's own views of its hook sites (`enabled_functions`, `kprobes/list`, `/proc/kallsyms`, `bpf_jit_enable`) for tracing of the BPF path and for filtered views (`tamper: trace_view_filtered`, `symbol_view_filtered`); also once at start. Each run reads all of `/proc/kallsyms`. 0 turns it off. |
 
 Retention keys are counted in days and have no minimum: `retention_days` (30), `ecs_retention_days` (3) and `quarantine_retention_days` (30).
 

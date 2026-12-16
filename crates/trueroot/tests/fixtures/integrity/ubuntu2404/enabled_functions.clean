@@ -1,0 +1,2 @@
+__hid_bpf_tail_call (1) R   D   M 	tramp: ftrace_regs_caller+0x0/0x78 (call_direct_funcs+0x0/0x20)
+	direct-->bpf_trampoline_6442527766+0x0/0xee
