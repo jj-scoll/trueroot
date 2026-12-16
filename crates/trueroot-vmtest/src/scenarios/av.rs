@@ -645,6 +645,12 @@ fn av_mmap_exec_denied_enforce(ctx: &Ctx) -> Result<()> {
         "a quarantine with no room: {}",
         show(&e)
     );
+    // Every scanner event so far, for the log: the daemon's own binary
+    // holds the marker and is scanned when it starts a worker.
+    for e in ctx.events_matching(|e| e.event.action.starts_with("av_")) {
+        println!("{}", show(&e));
+    }
+    // The file's entry and no other: none for the daemon's own binary.
     wait_scanner(ctx, "a deny entry", |s| s["deny_entries"] == 1)?;
 
     let denied = map_file(&bait, libc::PROT_READ | libc::PROT_EXEC);
