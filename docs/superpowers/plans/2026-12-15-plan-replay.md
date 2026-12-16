@@ -99,6 +99,12 @@ Differences from the decisions above, found while building:
 - **Recorded opener against today's exceptions.** A recorded key is checked against the file `process.executable` names today wherever an exception could change the answer; a mismatch that changes the answer, or a vanished program with an excepted name, is `Uncertain`, counted, shown, and clears `complete`.
 - **Window.** The store keeps `retention_days + 1` days (today's file included), so the window is clamped to that; the arithmetic saturates.
 
+### After the second review
+
+- **A signature covers every class.** The signature took the rule's own class as written, so it missed `[web] roots` (which `@web/` paths expand with) and every way another class changes what a class holds: the compiler gives a file or directory two classes reach to neither, the nearest directory entry of any class takes a file, an exclusion yields to another class's file, and classes claim in id order. A signature now holds the id, the `@web/`-expanded paths and the exclusions of every class, next to the rule's own class's hooks and suffixes and the rule's tags or decoys, `suffix_only` and `except_openers`. The field and its width are unchanged; signatures written by the earlier code do not match and count as not recorded. The price: any change to any class makes every rule of the candidate read as not recorded, so `plan` confirms a change of mode, action or rule id and nothing about what is guarded.
+- **A removed program is uncertain whatever its name.** The name test (`excepting`) is gone: `except_openers = ["python3"]` excepted the removed `python3.11`. Where an exception could change the answer and the recorded executable no longer exists, the record is `Uncertain`.
+- **VM scenario.** Its candidate is the shipped policy with the canary rule in enforce mode (it was the canary class alone, which no longer shares a signature with the shipped policy).
+
 ## Remaining after this plan
 - The policy archive and the design's exact "watched" test (O7).
 - Kill-test 2 and K-STORE-2 (they need a 30-day store).

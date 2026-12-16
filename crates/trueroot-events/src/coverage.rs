@@ -283,10 +283,10 @@ pub struct Coverage {
     pub last_tamper: Option<TamperRecord>,
     /// Additive (`trueroot plan`): one opaque signature per file rule of
     /// the policy in force, sorted. A signature covers what decides whether
-    /// an operation leaves a `policy_match` record (the rule's class as
-    /// written, its tags or decoys, and its `except_openers`), and not the
-    /// rule's id, action or mode. Absent from older events and while no
-    /// policy is applied.
+    /// an operation leaves a `policy_match` record (every class's id, paths
+    /// and exclusions, the rule's class's hooks and suffixes, its tags or
+    /// decoys, and its `except_openers`), and not the rule's id, action or
+    /// mode. Absent from older events and while no policy is applied.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub watched: Vec<String>,
     /// Additive (W6): Sigma detection's rule and evaluation counts. Absent

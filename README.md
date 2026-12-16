@@ -224,11 +224,13 @@ recorded operations the policy would have denied, grouped by executable,
 file, tags and hook, with one event id each for `trueroot explain`. It
 exits 1 and says where when the record cannot speak for the whole window
 (the daemon was not running, records were dropped, a rule of the policy was
-not being recorded then, an excepted program was replaced since). Only
-matches are recorded, so a rule with a class, tags or exceptions the
-recording policy did not have is reported as not recorded, and a store
-written before this command existed reads as incomplete: see
-`docs/limitations.md`, "Plan (replay)".
+not being recorded then, an excepted program was replaced or removed
+since). Only matches are recorded, so a rule with tags or exceptions the
+recording policy did not have is reported as not recorded. So is every rule
+once any class or `[web] roots` differs from the recording policy, because
+any class can take a file from another one: `plan` confirms a change of
+mode, not a change of what is guarded. A store written before this command
+existed reads as incomplete: see `docs/limitations.md`, "Plan (replay)".
 
 A rule denies only when all of these hold:
 

@@ -602,10 +602,11 @@ have denied".
   that the candidate adds has nothing to replay, and a rule that lists
   nothing may simply never have been recorded. Each coverage report
   carries one signature per file rule of the policy then in force
-  (`lineage.coverage.watched`): a digest of the rule's class as written
-  (paths, exclusions, hooks, suffixes, policy version 1 or 2), its tags or
-  decoy paths, `suffix_only` and its `except_openers`, without its id,
-  action or mode.
+  (`lineage.coverage.watched`): a digest of the rule's tags or decoy
+  paths, `suffix_only` and `except_openers`, of its class's hooks and
+  suffixes, and of the id, paths and exclusions of every class of the
+  policy (with `@web/` expanded by `[web] roots`, read as policy version 1
+  or 2), without the rule's id, action or mode.
   `plan` prints, per deny rule of the candidate (untagged rules included),
   in how many of the window's reports its signature appears. A rule that
   is missing from any report is marked "NOT RECORDED", and the exit code
@@ -615,6 +616,26 @@ have denied".
   in fact recorded and still reads as not recorded: the signatures are
   compared for equality. There is no archive of past policy texts to
   compare in more detail.
+- **Any change to any class makes every rule read as not recorded.** Which
+  files a class holds depends on the other classes: a file or directory
+  that two classes reach is in neither, the nearest directory entry of any
+  class takes a file, an exclusion yields to another class's file, and
+  classes claim in id order. A policy that had such an overlap recorded
+  nothing for those files, and a candidate without it would watch them.
+  The signatures cannot tell which classes overlapped, so every rule's
+  signature covers every class: a candidate that adds, drops or renames a
+  class, changes a path or an exclusion of one, or changes `[web] roots`
+  that a class is expanded with, exits 1 with all its rules "NOT
+  RECORDED", including a change that in fact took nothing from anyone.
+  What `plan` can confirm is a change of mode, action or rule id, and of
+  another class's hooks or suffixes.
+- **The daemon's own files are not in a signature.** No class can take a
+  file of the built-in `trueroot.self` class, and every untagged rule
+  excepts the daemon's executable. Both come from the daemon's
+  configuration, not the policy, and `plan` compiles the candidate
+  without them. A file that was the daemon's own during the window and is
+  not any more (after a change of `state_dir`) was not recorded for the
+  class that names it today, and `plan` does not notice.
 - **A store from before the signatures always reads as incomplete.**
   Coverage reports written by an older daemon list no signatures, so every
   rule counts as not recorded in them, and `plan` exits 1 until the window
@@ -631,10 +652,18 @@ have denied".
   before the update carry a key the candidate does not except. Where an
   exception could change the answer, `plan` checks the recorded key
   against the file `process.executable` names today. If they differ and
-  today's file would get another answer, or the file is gone and had an
-  excepted name (or its key is an exception's today), the record is marked
-  "opener uncertain" and the exit code is 1. Not detected: an excepted
-  program that was also renamed or moved, and one replaced by a file that
+  today's file would get another answer, or the file is gone, the record
+  is marked "opener uncertain" and the exit code is 1. A gone program's
+  name does not clear it: `except_openers = ["python3"]` excepts the file
+  `python3` resolves to, so a removed `/usr/bin/python3.11` may have been
+  the exception. The price is that every record of a since-removed
+  program under a rule with exceptions (a deleted build output, a path
+  inside a container the host cannot see) is uncertain too. Not detected:
+  a program that still exists unchanged and is no longer what an
+  `except_openers` name resolves to (`python3` now links to
+  `python3.12`, `python3.11` is still installed): its old opens were
+  excepted then and are replayed as today's policy would decide them,
+  which is a deny. Also not detected: a program replaced by a file that
   got the old inode number back.
 - **A file below the top of a tree class is recorded by bare name**, as the
   recording daemon knew no path for it. It is placed by its inode only; if
