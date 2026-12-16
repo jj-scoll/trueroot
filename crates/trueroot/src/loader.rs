@@ -354,9 +354,10 @@ fn withheld_reasons(twins: &Twins, kernel: (u32, u32, u32)) -> Vec<String> {
         .iter()
         .map(|twin| {
             format!(
-                "{twin} is not attached (tier unchanged): Linux {}.{} frees a failed \
-                 fork's task storage only through the BPF LSM (6.4 and later do without \
-                 it); only the fork program gives a new task its lineage",
+                "{twin} is not attached (tier unchanged): trueroot attaches it from Linux \
+                 6.4 only (this is {}.{}; an older kernel may free a failed fork's task \
+                 storage only through the BPF LSM); only the fork program gives a new task \
+                 its lineage",
                 kernel.0, kernel.1
             )
         })
@@ -4031,9 +4032,10 @@ mod tests {
             for kernel in [(5, 14, 0), (6, 1, 54), (6, 3, 13)] {
                 let got = reasons(tier, &[], kernel, &t);
                 let want = format!(
-                    "security_task_alloc is not attached (tier unchanged): Linux {}.{} frees \
-                     a failed fork's task storage only through the BPF LSM (6.4 and later do \
-                     without it); only the fork program gives a new task its lineage",
+                    "security_task_alloc is not attached (tier unchanged): trueroot attaches \
+                     it from Linux 6.4 only (this is {}.{}; an older kernel may free a failed \
+                     fork's task storage only through the BPF LSM); only the fork program \
+                     gives a new task its lineage",
                     kernel.0, kernel.1
                 );
                 assert_eq!(got, [want.clone()], "{tier:?} {kernel:?}");

@@ -481,9 +481,11 @@ fn verifier_reject_degrades_tier(ctx: &Ctx) -> Result<()> {
     const TWIN: &str = "security_task_alloc";
     let kernel = trueroot::probe::running_kernel();
     let old = kernel < (6, 4, 0);
-    let said = r
-        .iter()
-        .any(|r| r.starts_with(&format!("{TWIN} is not attached (tier unchanged)")));
+    let said = r.iter().any(|r| {
+        r.starts_with(&format!(
+            "{TWIN} is not attached (tier unchanged): trueroot attaches it from Linux 6.4 only"
+        ))
+    });
     ensure!(
         said == old,
         "kernel {kernel:?}: {TWIN} said to be held back: {said} (want {old}); reasons {r:?}"
