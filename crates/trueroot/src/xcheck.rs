@@ -40,13 +40,15 @@
 //! are explained and are no verdict, as far as they go: the trampoline
 //! program's explain a fall, the tracepoint program's a rise (those are
 //! execs trueroot did not see, on a kernel that runs tracepoint programs
-//! preemptibly, but nobody hid them). So are execs a tracer is holding. A traced exec stops (`PTRACE_EVENT_EXEC`) after the
-//! tracepoint and before `bprm_execve` returns, for as long as the tracer
-//! likes, so a fall of K is weighed against the tasks in a tracing stop.
+//! preemptibly, but nobody hid them). So are execs a tracer is holding. A
+//! traced exec stops (`PTRACE_EVENT_EXEC`) after the tracepoint and
+//! before `bprm_execve` returns, for as long as the tracer likes, so a
+//! fall of K is weighed against the tasks in a tracing stop.
 //! A window that may be held execs is never a reference: the first one is
-//! taken as if they had resumed, and later, while the gap is below the
-//! newest reference and a task is in a tracing stop, none is taken or
-//! dropped (the hour stops running).
+//! not taken while any task is in a tracing stop (the check is not armed,
+//! and says so: [`Snapshot::arming_deferred`]), and later, while the gap
+//! is below the newest reference and a task is in a tracing stop, none is
+//! taken or dropped (the hour stops running).
 //!
 //! What it does not catch: a hook on both paths, a rootkit that rewrites
 //! `XCOUNT`, BPF run by the interpreter, anything in place before the
@@ -123,6 +125,9 @@ pub struct Snapshot {
     pub recursion_misses: u64,
     /// Runs of the `sched_process_exec` program the kernel skipped.
     pub tp_recursion_misses: u64,
+    /// Tasks in a tracing stop that keep the check from taking its first
+    /// reference; 0 once it has one.
+    pub arming_deferred: u64,
 }
 
 /// The state machine; one [`XCheck::observe`] per tick.
@@ -133,8 +138,11 @@ pub struct XCheck {
     baseline: Option<i64>,
     /// What a rise or fall is measured from, oldest first.
     history: VecDeque<Reference>,
-    /// Readings since the newest reference.
+    /// Readings since the newest reference; before the first one,
+    /// readings until it is tried again.
     since: usize,
+    /// Tasks in a tracing stop when the first reference was last tried.
+    deferred: u64,
     last: (u64, u64),
     misses: Misses,
 }
@@ -147,6 +155,7 @@ impl XCheck {
             baseline: None,
             history: VecDeque::with_capacity(HISTORY),
             since: 0,
+            deferred: 0,
             last: (0, 0),
             misses: Misses::default(),
         }
@@ -154,8 +163,9 @@ impl XCheck {
 
     /// One reading of the two counters, with `misses`, the runs of the two
     /// programs the kernel has skipped so far. `held` counts the
-    /// tasks in a tracing stop; it is called for the first reference and
-    /// then only when the gap has fallen.
+    /// tasks in a tracing stop; it is called for the first reference
+    /// (again every [`EPOCH`] readings until it counts none) and then only
+    /// when the gap has fallen.
     /// The tamper this reading completes, if any.
     pub fn observe(
         &mut self,
@@ -187,17 +197,21 @@ impl XCheck {
         };
         let Some(newest) = self.history.back().copied() else {
             // Tasks in a tracing stop now may be execs parked since before
-            // the daemon started, each holding the gap one down: the first
-            // reference is where the gap is once they are let go. If they
-            // are other stops it is that much high, and stays the newest
-            // reference until they resume.
-            let parked = signed(held());
-            self.baseline = Some(max.saturating_add(parked));
-            self.history.push_back(Reference {
-                low: min.saturating_add(parked),
-                high: max.saturating_add(parked),
-                misses,
-            });
+            // the daemon started, each holding the gap one down, or other
+            // stops that hold it nowhere: with any there, where the gap
+            // belongs is not known, so no reference is taken. Asked again
+            // an epoch on.
+            if self.since > 0 {
+                self.since -= 1;
+                return None;
+            }
+            self.deferred = held();
+            if self.deferred > 0 {
+                self.since = EPOCH - 1;
+                return None;
+            }
+            self.baseline = Some(max);
+            self.history.push_back(now);
             return None;
         };
         self.since += 1;
@@ -265,6 +279,7 @@ impl XCheck {
             lost_execs: lost.unsigned_abs(),
             recursion_misses: self.misses.trampoline,
             tp_recursion_misses: self.misses.tracepoint,
+            arming_deferred: self.deferred,
         }
     }
 }
@@ -301,6 +316,7 @@ pub fn status(variant: &str, snap: &Snapshot) -> crate::status::CrossHookStatus 
         lost_execs: snap.lost_execs,
         recursion_misses: snap.recursion_misses,
         tp_recursion_misses: snap.tp_recursion_misses,
+        arming_deferred: snap.arming_deferred,
     }
 }
 
@@ -326,6 +342,7 @@ mod tests {
                 lost_execs: 4,
                 recursion_misses: 0,
                 tp_recursion_misses: 0,
+                arming_deferred: 0,
             }
         );
     }
@@ -345,7 +362,7 @@ mod tests {
         let json = serde_json::to_string(&s).unwrap();
         assert!(
             json.contains(
-                r#""cross_hook":{"variant":"begin_new_exec","exec_ok":7,"exec_tp":9,"gap":-2,"window_min_gap":-2,"lost_execs":0,"recursion_misses":0,"tp_recursion_misses":0}"#
+                r#""cross_hook":{"variant":"begin_new_exec","exec_ok":7,"exec_tp":9,"gap":-2,"window_min_gap":-2,"lost_execs":0,"recursion_misses":0,"tp_recursion_misses":0,"arming_deferred":0}"#
             ),
             "{json}"
         );
@@ -686,12 +703,54 @@ mod tests {
         for held_for in [WINDOW, 3 * WINDOW, 3 * EPOCH, 2 * HISTORY * EPOCH] {
             let mut x = XCheck::new(3);
             let mut fired = hold(&mut x, -4, 4, held_for);
-            let baseline = x.snapshot().baseline;
+            assert_eq!(x.snapshot().baseline, None, "held for {held_for}");
+            assert_eq!(x.snapshot().arming_deferred, 4);
             fired.extend(hold(&mut x, 0, 0, 2 * HISTORY * EPOCH));
             assert!(fired.is_empty(), "held for {held_for}: {fired:?}");
-            assert_eq!(baseline, Some(0), "held for {held_for}");
+            assert_eq!(x.snapshot().baseline, Some(0), "held for {held_for}");
+            assert_eq!(x.snapshot().arming_deferred, 0);
             assert_eq!(x.snapshot().lost_execs, 0);
         }
+    }
+
+    /// Review round 4: tasks in a tracing stop at start that are not exec
+    /// stops (a debugger's, `strace` in a syscall stop) hold the gap
+    /// nowhere. Them resuming is no verdict, and no reference is taken
+    /// while they are there.
+    #[test]
+    fn other_stops_at_start_then_resumed_are_no_verdict() {
+        for held_for in [WINDOW, 3 * WINDOW, 3 * EPOCH, 2 * HISTORY * EPOCH] {
+            let mut x = XCheck::new(3);
+            let mut fired = hold(&mut x, 0, 3, held_for);
+            let deferred = x.snapshot();
+            fired.extend(hold(&mut x, 0, 0, 2 * EPOCH));
+            assert!(fired.is_empty(), "held for {held_for}: {fired:?}");
+            assert_eq!(deferred.baseline, None, "held for {held_for}");
+            assert_eq!(deferred.arming_deferred, 3);
+            assert_eq!(x.snapshot().baseline, Some(0));
+            assert_eq!(x.snapshot().arming_deferred, 0);
+            // Armed on the gap as it is: the full threshold, no more.
+            assert!(hold(&mut x, 2, 0, 2 * WINDOW).is_empty());
+            assert_eq!(hold(&mut x, 3, 0, 2 * WINDOW), [Tamper::HookStarved]);
+        }
+    }
+
+    /// While the first reference is put off, `/proc` is read once an
+    /// epoch, not every tick.
+    #[test]
+    fn a_deferred_arming_asks_once_an_epoch() {
+        let mut x = XCheck::new(3);
+        let mut asked = Vec::new();
+        for i in 0..WINDOW + 2 * EPOCH {
+            x.observe(100, 100, Misses::default(), || {
+                asked.push(i);
+                1
+            });
+        }
+        assert_eq!(
+            asked,
+            [WINDOW - 1, WINDOW - 1 + EPOCH, WINDOW - 1 + 2 * EPOCH]
+        );
     }
 
     /// Round 2, item 1: while the gap is below the newest reference and a

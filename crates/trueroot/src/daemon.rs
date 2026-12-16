@@ -643,6 +643,13 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
                         xcheck::traced_stops(Path::new("/proc"))
                     });
                     let block = xcheck::status(variant, &check.snapshot());
+                    let was = status.cross_hook.as_ref().map_or(0, |b| b.arming_deferred);
+                    if block.arming_deferred != was {
+                        log::warn!(
+                            "cross-hook exec count not armed: {} tasks in a tracing stop",
+                            block.arming_deferred
+                        );
+                    }
                     if let Some(t) = verdict {
                         log::error!(
                             "cross-hook exec count: {}: {variant} counted {} execs, \

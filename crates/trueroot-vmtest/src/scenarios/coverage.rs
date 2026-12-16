@@ -17,7 +17,7 @@ use trueroot_common::{maps, xcount};
 use trueroot_events::{Coverage, CoverageStatus, Event, Tamper};
 
 use super::Scenario;
-use super::loader::{fresh, start_ready};
+use super::loader::{READY, fresh, print_log, start_ready};
 use crate::ctx::{Ctx, PIN_ROOT};
 
 pub const SCENARIOS: &[Scenario] = &[
@@ -408,7 +408,9 @@ const FLOODERS: usize = 8;
 fn canary_quiet_under_ring_flood(ctx: &Ctx) -> Result<()> {
     fresh()?;
     let cfg = format!("ringbuf_bytes = 16384\n{CANARY_CFG}");
-    let (d, _) = start_ready(ctx, &cfg, &[])?;
+    let log = std::path::Path::new("/tmp/trueroot-vmtest-flood.log");
+    let d = ctx.start_daemon_logged(&cfg, &[], log);
+    ctx.wait_status(d.pid(), READY)?;
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let flooders: Vec<_> = (0..FLOODERS)
         .map(|_| {
@@ -435,9 +437,15 @@ fn canary_quiet_under_ring_flood(ctx: &Ctx) -> Result<()> {
         "cross_hook after the flood: {}; last_tamper {last}",
         s["cross_hook"]
     );
+    // `last_tamper` is the newest tamper only; the log has every verdict.
+    let verdicts: Vec<_> = print_log(log)
+        .lines()
+        .filter(|l| l.contains("cross-hook exec count:"))
+        .map(str::to_owned)
+        .collect();
     ensure!(
-        !last.contains("starved"),
-        "an exec flood read as tamper: last_tamper {last}, cross_hook {}",
+        !last.contains("starved") && verdicts.is_empty(),
+        "an exec flood read as tamper: last_tamper {last}, cross_hook {}, log {verdicts:?}",
         s["cross_hook"]
     );
     drop(d);

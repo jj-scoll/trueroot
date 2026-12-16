@@ -913,7 +913,8 @@ opposite verdict.
   flight between the two count points moves one reading.
 - **Each verdict and each daemon restart re-arms the full threshold.** A
   verdict moves the references to the gap it was raised at, and a
-  restarted daemon takes the gap it finds as its baseline, so 2 more
+  restarted daemon takes the gap it finds (with no task in a tracing
+  stop) as its baseline, so 2 more
   execs (4 on `begin_new_exec`) can be hidden right after either without
   a second verdict. The first one stays in `last_tamper` until the
   restart.
@@ -935,10 +936,13 @@ opposite verdict.
   any user) hides that many execs from `hook_starved` as well as from
   the event stream. The count is the only sign: a
   `tp_recursion_misses` that grows is lost visibility. A window explained
-  by skips may become a reference, and carries its skip count with it;
-  the rise and the skips are each measured from their lowest reference
-  of the hour, which need not be the same one, so the allowance can run
-  a little over what the skips explain.
+  by skips may become a reference, and carries its skip count with it.
+  The allowance is larger than what the skips explain: the rise is net
+  (from the lowest point the gap reached in the hour) and the skips are
+  gross (all of the hour's), so whatever pulled the gap down in that
+  hour, by skipped trampoline runs or execs lost on the other side,
+  leaves that much of the allowance unused, up to the hour's tracepoint
+  skips, for execs hidden on top.
 - **Execs held by a tracer are forgiven, by a count that is only an upper
   bound.** A traced exec stops (`PTRACE_EVENT_EXEC`) after the tracepoint
   and before `bprm_execve` returns, for as long as the tracer leaves it
@@ -947,23 +951,36 @@ opposite verdict.
   daemon counts the tasks in a tracing stop (`/proc/<pid>/stat` state
   `t`) and raises `trampoline_starved` only for what they do not explain.
   A window that may be held execs is never a reference, so the resume is
-  not `hook_starved`: the first reference is taken as if every task
-  stopped at that moment had resumed (execs parked across a daemon
-  restart are not the baseline), and after that, while the gap is below
+  not `hook_starved`: the first reference is not taken while any task
+  is in a tracing stop (below), and after that, while the gap is below
   the newest reference and any task is in a tracing stop, no reference
   is taken and none is dropped. The hour does not run in that state: the
   references stop ageing, so for as long as it lasts the threshold is a
   budget again, in both directions, and a stopped tracee that is not in
   an exec keeps it so for as long as the gap stays below that
   reference. Any tracing stop counts, not only an exec stop, so each
-  stopped tracee on the host hides one starved trampoline run, and one
-  that is stopped when the daemon starts sets the first reference one
-  too high, which costs `hook_starved` that much sensitivity until it
-  resumes. The count is taken a moment after the reading, so a tracer
-  that releases its tracees in between can still raise a false
-  `trampoline_starved`. `/proc` is read once when the first reference is
-  taken, once a second while the gap is down by the threshold, and once
-  a minute while it is below the newest reference at all.
+  stopped tracee on the host hides one starved trampoline run. The count
+  is taken a moment after the reading, so a tracer that releases its
+  tracees in between can still raise a false `trampoline_starved`.
+  `/proc` is read once a minute until the first reference is taken, once
+  a second while the gap is down by the threshold, and once a minute
+  while it is below the newest reference at all.
+- **The count is not armed while any task is in a tracing stop at
+  start.** Execs parked in an exec stop across a daemon start hold the
+  gap down, other stops (a debugger's, `strace` in a syscall stop) do
+  not, and the daemon cannot tell which, so it takes no first reference
+  and raises neither verdict until a look at `/proc`, once a minute,
+  finds none. Until then `cross_hook.baseline` is null,
+  `cross_hook.arming_deferred` is the number of stopped tasks, and the
+  log says `cross-hook exec count not armed`. Any user can keep it so
+  across a restart with one self-traced task, for as long as the task
+  lives: the cost is the whole check, not a part of it, and it shows in
+  status rather than in a quietly looser threshold. A host that always
+  has a stopped tracee (a debugger left attached) never arms. Once
+  armed, a later tracing stop does not disarm it. Stops that begin and
+  end inside the ten readings before the look are not seen: 3 or more
+  execs parked for just that window and released at once are still a
+  false `hook_starved`.
 - **Noise in the first ten readings costs sensitivity in one direction**
   for the first hour. The reference keeps that window's highest and
   lowest gap, so execs in flight then make `trampoline_starved` (on
