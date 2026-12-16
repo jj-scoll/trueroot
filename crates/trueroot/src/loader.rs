@@ -1101,6 +1101,7 @@ fn attach_xok<L>(
         let reason = match fits {
             Ok(hook) => match attach(hook, hook.program_for(test_reject)) {
                 Ok(link) => {
+                    log::info!("exec count on {func}: program {}", hook.program);
                     return XokOutcome {
                         attached: Some((hook.name, link)),
                         off: None,

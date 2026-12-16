@@ -511,7 +511,17 @@ fn xc_armed(ctx: &Ctx) -> Result<serde_json::Value> {
 /// that succeeded, `lost_execs` is 0, and neither `hook_starved` nor
 /// `trampoline_starved` was raised.
 fn cross_hook_balanced(ctx: &Ctx) -> Result<()> {
-    xc_balanced(ctx, &[], &["bprm_execve", "begin_new_exec"])
+    // The loader's rule, from this kernel's BTF: a program reads
+    // `bprm_execve`'s return value after one parameter or after four.
+    let params = trueroot::btf::kernel_btf()
+        .and_then(|btf| btf.func_proto("bprm_execve"))
+        .map(|proto| proto.params.len());
+    println!("bprm_execve parameters in kernel BTF: {params:?}");
+    let want = match params {
+        Ok(1 | 4) => "bprm_execve",
+        _ => "begin_new_exec",
+    };
+    xc_balanced(ctx, &[], want)
 }
 
 /// Item 8 C on the fallback: with the `bprm_execve` program rejected
@@ -522,13 +532,13 @@ fn cross_hook_fallback_balanced(ctx: &Ctx) -> Result<()> {
     xc_balanced(
         ctx,
         &["--test-reject-program", "bprm_execve"],
-        &["begin_new_exec"],
+        "begin_new_exec",
     )
 }
 
 /// [`cross_hook_balanced`] with the daemon started with `args`; the count
-/// must be attached to one of `variants`.
-fn xc_balanced(ctx: &Ctx, args: &[&str], variants: &[&str]) -> Result<()> {
+/// must be attached to `want_variant`.
+fn xc_balanced(ctx: &Ctx, args: &[&str], want_variant: &str) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     const THREADS: u64 = 4;
     const EACH: u64 = 300;
@@ -540,8 +550,8 @@ fn xc_balanced(ctx: &Ctx, args: &[&str], variants: &[&str]) -> Result<()> {
     let before = xc_armed(ctx)?;
     let variant = before["variant"].as_str().unwrap_or_default().to_owned();
     ensure!(
-        variants.contains(&variant.as_str()),
-        "cross_hook.variant is {}, want one of {variants:?}",
+        variant == want_variant,
+        "cross_hook.variant is {}, want {want_variant}",
         before["variant"]
     );
     ensure!(
