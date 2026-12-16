@@ -43,8 +43,9 @@ pub trait Procs: Send {
 
 const NS: u64 = 1_000_000_000;
 
-/// A pending kill's run on a tick: long enough for two listings to agree
-/// (stop-the-world settles) and two empty kill rounds, at 5 ms a round.
+/// A pending kill's run on a tick: long enough for a second listing to
+/// find the first one's members stopped (stop-the-world settles) and two
+/// empty kill rounds, at 5 ms a round.
 /// With `Instant::now()` alone a kill that finished on a tick would say
 /// `partial`, its set never shown settled.
 const TICK_RUN: Duration = Duration::from_millis(100);
@@ -86,6 +87,10 @@ struct PendingKill {
     skips_at_start: Option<u64>,
     /// The last run's `KillResult::fork_skipped`.
     fork_skipped: Option<u64>,
+    /// Without closure: the rounds the retries may still spend stopping
+    /// members instead of killing them (`kill::Stop::rounds`). At 0 a
+    /// retry kills what it lists, stopped or not.
+    stop_rounds: u32,
 }
 
 /// Adds a finished kill's skipped forks to the status.
@@ -372,6 +377,7 @@ impl Executor {
             &mut *sig,
             s,
             self.closure,
+            kill::Stop::FIRST,
             (k.mirror_lossy)(),
             &|| skipped_since(skips_at_start, (k.fork_skips)()),
             deadline,
@@ -399,6 +405,7 @@ impl Executor {
                 survivors,
                 skips_at_start,
                 fork_skipped: None,
+                stop_rounds: kill::MAX_STOP_ROUNDS,
             });
         } else {
             count_skips(&self.status, res.fork_skipped);
@@ -481,11 +488,21 @@ impl Executor {
                 &mut *sig,
                 p.target,
                 self.closure,
+                // A tick is too short to stop a large session and kill
+                // it. A SIGKILL sent while members still run only frees
+                // places for them to fork into, so a tick that ends with
+                // one running sends none: the stopped members stay
+                // stopped, and the next tick goes on from there.
+                kill::Stop {
+                    rounds: p.stop_rounds,
+                    kill_at_deadline: false,
+                },
                 (k.mirror_lossy)(),
                 &|| skipped_since(p.skips_at_start, (k.fork_skips)()),
                 Instant::now() + TICK_RUN,
                 &*k.sleep,
             );
+            p.stop_rounds -= res.stop_rounds;
             // Summed over rounds: a member that outlives one SIGKILL is
             // counted again by the next.
             p.killed += res.killed;
@@ -1119,11 +1136,14 @@ mod tests {
         }
     }
 
-    /// Members die at SIGKILL unless `immortal`.
+    /// Members die at SIGKILL unless `immortal`, and read `T` from their
+    /// first SIGSTOP on unless `deaf`.
     struct FakeSig {
         log: Log,
         killed: Arc<Mutex<Vec<u32>>>,
         immortal: Arc<std::sync::atomic::AtomicBool>,
+        stopped: Arc<Mutex<Vec<u32>>>,
+        deaf: Arc<std::sync::atomic::AtomicBool>,
     }
 
     impl Signaller for FakeSig {
@@ -1135,10 +1155,18 @@ mod tests {
             if sig == libc::SIGKILL && !self.immortal.load(Ordering::Relaxed) {
                 self.killed.lock().unwrap().push(m.tgid);
             }
+            if sig == libc::SIGSTOP && !self.deaf.load(Ordering::Relaxed) {
+                self.stopped.lock().unwrap().push(m.tgid);
+            }
             SignalResult::Sent
         }
         fn state(&mut self, m: &MemberRec) -> Option<char> {
-            (!self.killed.lock().unwrap().contains(&m.tgid)).then_some('S')
+            let stopped = self.stopped.lock().unwrap().contains(&m.tgid);
+            (!self.killed.lock().unwrap().contains(&m.tgid)).then_some(if stopped {
+                'T'
+            } else {
+                'S'
+            })
         }
     }
 
@@ -1148,6 +1176,10 @@ mod tests {
         log: Log,
         clock: Arc<AtomicU64>,
         immortal: Arc<std::sync::atomic::AtomicBool>,
+        /// Members ignore SIGSTOP while set.
+        deaf: Arc<std::sync::atomic::AtomicBool>,
+        /// What the pause between rounds really sleeps, in ms.
+        pause_ms: Arc<AtomicU64>,
     }
 
     const LEASE: u64 = 60;
@@ -1173,7 +1205,11 @@ mod tests {
         let clock = Arc::new(AtomicU64::new(START));
         let killed = Arc::new(Mutex::new(Vec::new()));
         let mortality = Arc::new(std::sync::atomic::AtomicBool::new(immortal));
+        let stopped = Arc::new(Mutex::new(Vec::new()));
+        let deaf = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let pause_ms = Arc::new(AtomicU64::new(0));
         let (l2, c2, i2) = (log.clone(), clock.clone(), mortality.clone());
+        let (d2, p2) = (deaf.clone(), pause_ms.clone());
         let parts = KillParts {
             marks: Box::new(LoggedMarks(marks.clone(), log.clone())),
             signaller: Box::new(move |_| {
@@ -1181,10 +1217,14 @@ mod tests {
                     log: l2.clone(),
                     killed: killed.clone(),
                     immortal: i2.clone(),
+                    stopped: stopped.clone(),
+                    deaf: d2.clone(),
                 }) as Box<dyn Signaller>)
             }),
             clock: Box::new(move || c2.load(Ordering::Relaxed)),
-            sleep: Box::new(|_| {}),
+            sleep: Box::new(move |_| {
+                std::thread::sleep(Duration::from_millis(p2.load(Ordering::Relaxed)));
+            }),
             mirror_lossy: Box::new(|| false),
             fork_skips: Box::new(move || Some(s2.fetch_add(step, Ordering::Relaxed))),
             lease_s: LEASE,
@@ -1201,6 +1241,8 @@ mod tests {
             log,
             clock,
             immortal: mortality,
+            deaf,
+            pause_ms,
         }
     }
 
@@ -1247,6 +1289,66 @@ mod tests {
         assert_eq!(st.kill_pending, 0);
         // Read at the start (100), then once per run that got to its end.
         assert!(st.fork_skipped >= 2, "{}", st.fork_skipped);
+        assert_eq!(
+            st.last.as_ref().and_then(|l| l.outcome.as_deref()),
+            Some("partial")
+        );
+    }
+
+    fn sigkills(k: &KillRig) -> usize {
+        let log = k.log.lock().unwrap();
+        log.iter().filter(|l| l.starts_with("signal 9 ")).count()
+    }
+
+    /// Without closure a tick sends no SIGKILL while a member still runs
+    /// (it would only free a place for that member to fork into), and the
+    /// kill stays `pending`. Once the members read stopped a tick kills.
+    #[test]
+    fn a_tick_holds_its_kill_while_a_member_still_runs() {
+        let mut k = kill_rig(true);
+        k.deaf.store(true, Ordering::Relaxed);
+        // The request kills at its deadline all the same.
+        assert_eq!(kill(&mut k).outcome, Some(Outcome::Pending));
+        assert_eq!(sigkills(&k), 3);
+        k.immortal.store(false, Ordering::Relaxed);
+        // 60 ms a round: the tick's 100 ms end before its stop rounds do.
+        k.pause_ms.store(60, Ordering::Relaxed);
+        k.r.x.tick();
+        assert_eq!(sigkills(&k), 3, "{:?}", k.log.lock().unwrap());
+        assert_eq!(k.r.status.lock().unwrap().kill_pending, 1);
+        k.deaf.store(false, Ordering::Relaxed);
+        k.r.x.tick();
+        assert_eq!(sigkills(&k), 6, "{:?}", k.log.lock().unwrap());
+        k.r.x.tick();
+        let st = k.r.status.lock().unwrap();
+        assert_eq!(st.kill_pending, 0);
+        assert_eq!(
+            st.last.as_ref().and_then(|l| l.outcome.as_deref()),
+            Some("complete")
+        );
+    }
+
+    /// Members that never read stopped do not hold a pending kill off for
+    /// good: when the retries' stop rounds are spent a tick kills what it
+    /// lists, and the outcome says the set never stopped.
+    #[test]
+    fn ticks_kill_members_that_never_stop_when_the_stop_rounds_run_out() {
+        let mut k = kill_rig(true);
+        k.deaf.store(true, Ordering::Relaxed);
+        assert_eq!(kill(&mut k).outcome, Some(Outcome::Pending));
+        k.immortal.store(false, Ordering::Relaxed);
+        k.pause_ms.store(60, Ordering::Relaxed);
+        let mut ticks = 0;
+        while k.r.status.lock().unwrap().kill_pending > 0 {
+            ticks += 1;
+            // At least two stop rounds a tick, then one tick to kill and
+            // one to find nothing left.
+            assert!(ticks <= 8, "still pending after {ticks} ticks");
+            k.r.x.tick();
+        }
+        assert!(ticks >= 2, "killed on tick {ticks} with stop rounds left");
+        assert_eq!(sigkills(&k), 6);
+        let st = k.r.status.lock().unwrap();
         assert_eq!(
             st.last.as_ref().and_then(|l| l.outcome.as_deref()),
             Some("partial")
