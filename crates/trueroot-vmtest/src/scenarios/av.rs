@@ -78,6 +78,11 @@ pub const SCENARIOS: &[Scenario] = &[
         run: av_mmap_hard_link_stays_denied,
     },
     Scenario {
+        name: "av_deny_dead_entry_collected_at_start",
+        distros: T2_LEGS,
+        run: av_deny_dead_entry_collected_at_start,
+    },
+    Scenario {
         name: "av_off_hook_not_attached",
         distros: T2_LEGS,
         run: av_off_hook_not_attached,
@@ -86,7 +91,8 @@ pub const SCENARIOS: &[Scenario] = &[
 
 /// Every file these scenarios create is under here.
 pub(super) const DIR: &str = "/var/lib/trueroot-avtest";
-/// The daemon's default `state_dir`; its `sigs` and `av` are reset per run.
+/// The daemon's default `state_dir`; its `sigs`, `av` and `quarantine` are
+/// reset per run.
 const STATE_DIR: &str = "/var/lib/trueroot";
 /// What `fixtures/av/marker.yar` matches.
 const MARKER: &[u8] = b"TRUEROOT-AV-TEST-MARKER";
@@ -115,7 +121,10 @@ pub(super) fn av_begin(ctx: &Ctx, extra_cfg: &str, extra_args: &[&str]) -> Resul
 fn av_prepare(ctx: &Ctx, extra_cfg: &str) -> Result<String> {
     fresh()?;
     remove_tree(Path::new(DIR))?;
-    for sub in ["sigs", "av"] {
+    // The quarantine store too: an item an earlier scenario stored for the
+    // same path and content is found again and used instead of a new copy,
+    // whatever this scenario's `quarantine_max_bytes` says.
+    for sub in ["sigs", "av", "quarantine"] {
         remove_tree(&Path::new(STATE_DIR).join(sub))?;
     }
     fs::create_dir_all(Path::new(DIR).join("watch")).with_context(|| format!("creating {DIR}"))?;
@@ -840,8 +849,6 @@ fn av_off_hook_not_attached(ctx: &Ctx) -> Result<()> {
 /// the scan wrote it is in the table and matches nothing.
 fn av_mmap_hard_link_stays_denied(ctx: &Ctx) -> Result<()> {
     let cfg = av_prepare(ctx, "av_mode = \"enforce\"\nenforce_enabled = true\n")?;
-    // Its own name and content: the quarantine store outlives a scenario
-    // and an item is found again by content and path.
     let scanned = Path::new(DIR).join("watch/libtwin.so");
     let mut body = MARKER.to_vec();
     body.extend_from_slice(b" with two names");
@@ -895,6 +902,62 @@ fn av_mmap_hard_link_stays_denied(ctx: &Ctx) -> Result<()> {
         e.lineage.as_ref().and_then(|l| l.effective) == Some(Effective::Denied),
         "effective: {}",
         show(&e)
+    );
+    drop(d);
+    fresh()
+}
+
+/// A marked file named `name` in the watch directory with a second name
+/// in `DIR/kept`, which nothing scans. Returns (scanned name, kept name).
+fn twin(name: &str) -> Result<(PathBuf, PathBuf)> {
+    let scanned = Path::new(DIR).join("watch").join(name);
+    let mut body = MARKER.to_vec();
+    body.extend_from_slice(name.as_bytes());
+    fs::write(&scanned, body).with_context(|| format!("writing {}", scanned.display()))?;
+    let kept = Path::new(DIR).join("kept").join(name);
+    fs::create_dir_all(Path::new(DIR).join("kept"))?;
+    fs::hard_link(&scanned, &kept)
+        .with_context(|| format!("linking {} to {}", kept.display(), scanned.display()))?;
+    Ok((scanned, kept))
+}
+
+/// The deny table is pinned and its entries are kept for a file's other
+/// names, so an entry outlives the daemon and can outlive its file. At
+/// start the daemon removes the entries whose file is gone and keeps the
+/// ones whose file is still there: of two quarantined files with a second
+/// name each, one loses that name while no daemon runs. Its entry goes;
+/// the other file's entry stays and still refuses.
+fn av_deny_dead_entry_collected_at_start(ctx: &Ctx) -> Result<()> {
+    let cfg = av_prepare(ctx, "av_mode = \"enforce\"\nenforce_enabled = true\n")?;
+    let (gone_scanned, gone_kept) = twin("libgone.so")?;
+    let (live_scanned, live_kept) = twin("liblive.so")?;
+    let d = av_start(ctx, &cfg, &[])?;
+    for scanned in [&gone_scanned, &live_scanned] {
+        let e = ctx
+            .wait_event(|e| is_av(e, "av_quarantine", scanned), SOON)
+            .with_context(|| format!("av_quarantine for {}", scanned.display()))?;
+        ensure!(
+            scan_of(&e).is_some_and(|s| s.quarantine_id.is_some() && s.quarantine_error.is_none()),
+            "the quarantine of {}: {}",
+            scanned.display(),
+            show(&e)
+        );
+    }
+    wait_scanner(ctx, "an entry for each file's other name", |s| {
+        s["deny_entries"] == 2
+    })?;
+    drop(d);
+
+    // No daemon runs: the last name of one file goes, and its inode with it.
+    fs::remove_file(&gone_kept).with_context(|| format!("removing {}", gone_kept.display()))?;
+    let d = av_start(ctx, &cfg, &[])?;
+    wait_scanner(ctx, "the entry of the removed file collected", |s| {
+        s["deny_entries"] == 1
+    })?;
+    let denied = map_file(&live_kept, libc::PROT_READ | libc::PROT_EXEC);
+    ensure!(
+        denied.as_ref().err().and_then(io::Error::raw_os_error) == Some(libc::EACCES),
+        "an executable mapping of the file that is still there: {denied:?} (want EACCES)"
     );
     drop(d);
     fresh()
