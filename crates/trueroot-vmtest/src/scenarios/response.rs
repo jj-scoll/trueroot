@@ -912,8 +912,12 @@ fn kill_bomb(ctx: &Ctx, args: &[&str]) -> Result<(Response, Duration, Vec<u32>)>
     let r: Response = serde_json::from_slice(&out.stdout)
         .with_context(|| format!("parsing the reply: {}", show_out(&out)))?;
     println!(
-        "{args:?}: {before} members, {wall:?}, outcome {:?}, closure {:?}, killed {:?}, counters {:?}",
-        r.outcome, r.closure, r.killed, r.counters
+        "{args:?}: {before} members, {wall:?}, outcome {:?}, closure {:?}, killed {:?}, counters {:?}, fork program skips so far {:?}",
+        r.outcome,
+        r.closure,
+        r.killed,
+        r.counters,
+        fork_skips()
     );
     Ok((r, wall, live))
 }
@@ -1111,4 +1115,22 @@ fn response_idle_fork_cost_reported(ctx: &Ctx) -> Result<()> {
         attached?
     );
     Ok(())
+}
+
+/// How often the kernel has skipped `trueroot_fork` since it was loaded: a
+/// tracing program does not run on a CPU where it is already running, which
+/// happens when it was preempted mid-run. Each skip is a fork whose child
+/// got no lineage from that program.
+fn fork_skips() -> Option<u64> {
+    use std::os::fd::{AsFd, AsRawFd};
+    let info = aya::programs::loaded_programs()
+        .flatten()
+        .find(|i| i.name_as_str() == Some("trueroot_fork"))?;
+    let fd = info.fd().ok()?;
+    let text = fs::read_to_string(format!("/proc/self/fdinfo/{}", fd.as_fd().as_raw_fd())).ok()?;
+    text.lines()
+        .find_map(|l| l.strip_prefix("recursion_misses:"))?
+        .trim()
+        .parse()
+        .ok()
 }

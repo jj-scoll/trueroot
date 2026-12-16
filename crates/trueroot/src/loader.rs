@@ -3395,9 +3395,8 @@ mod tests {
         assert!(TEST_REJECT_HOOKS.contains(&RESP_TASK_ALLOC));
     }
 
-    /// The fork deny looks the caller up in the lineage and the marks, and
-    /// reads `RESP_ACTIVE` so that it costs one array read while no mark
-    /// exists. It touches no ring buffer and no policy map.
+    /// The fork deny looks the caller up in its task storage and the marks.
+    /// It touches no ring buffer and no policy map.
     #[test]
     fn fork_deny_reads_the_marks_and_the_lineage_only() {
         use trueroot_common::maps;
@@ -3405,12 +3404,9 @@ mod tests {
         let mut got = refs.get("trueroot_rfork").cloned().unwrap_or_default();
         got.sort_unstable();
         got.dedup();
-        let mut want = [
-            maps::LINEAGE_BY_TGID,
-            maps::RESP_ACTIVE,
-            maps::RESP_SESSIONS,
-            maps::TASK_LINEAGE,
-        ];
+        // Not `LINEAGE_BY_TGID`: a row there is keyed by a number the
+        // kernel reuses, and a deny must never follow a stale one.
+        let mut want = [maps::RESP_ACTIVE, maps::RESP_SESSIONS, maps::TASK_LINEAGE];
         want.sort_unstable();
         assert_eq!(got, want);
     }
