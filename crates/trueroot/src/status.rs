@@ -569,6 +569,11 @@ pub struct CrossHookStatus {
     /// since start.
     #[serde(default)]
     pub lost_execs: u64,
+    /// Runs of the trampoline program the kernel skipped because it was
+    /// already running on that CPU; a fall of the gap by these is not
+    /// tamper.
+    #[serde(default)]
+    pub recursion_misses: u64,
 }
 
 /// `status.json` `canary`: the last verdict and the counters since start.
