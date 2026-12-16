@@ -199,9 +199,9 @@ fn own_executable_guard_is_by_inode_and_holds_for_the_operator() {
 }
 
 /// On btrfs and bcachefs a user can make a file whose key is the running
-/// binary's. It is not the binary, and gets the normal response.
+/// binary's. It is not the binary: it is denied and quarantined.
 #[test]
-fn a_file_that_only_shares_the_own_key_gets_the_normal_response() {
+fn a_file_that_only_shares_the_own_key_is_denied_and_quarantined() {
     let mut e = env();
     e.own = Some(OwnExe {
         key: e.key,
@@ -212,7 +212,9 @@ fn a_file_that_only_shares_the_own_key_gets_the_normal_response() {
     assert_eq!((o.action, o.reason), (Action::Quarantined, None));
     assert!(!e.file.exists(), "the name is removed");
     assert_eq!(e.store.list().unwrap().len(), 1);
-    assert_eq!(log.borrow().len(), 1, "holders are killed");
+    // The fake kill ignores the never-list: this shows the step ran, not
+    // who a real kill would spare.
+    assert_eq!(log.borrow().len(), 1, "the kill step ran");
 }
 
 #[test]
