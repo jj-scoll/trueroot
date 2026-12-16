@@ -81,6 +81,17 @@ fn rules() -> Vec<Rule> {
 /// `kill` calls.
 fn run(e: &mut Env, operator: bool, log: &RefCell<Vec<String>>, kill: KillOutcome) -> Outcome {
     let f = File::open(&e.file).unwrap();
+    run_fd(e, &f, operator, log, kill)
+}
+
+/// [`run`] for a file the scan already has open.
+fn run_fd(
+    e: &mut Env,
+    f: &File,
+    operator: bool,
+    log: &RefCell<Vec<String>>,
+    kill: KillOutcome,
+) -> Outcome {
     let rules = rules();
     let m = MatchCtx {
         scan_fd: f.as_fd(),
@@ -294,13 +305,16 @@ fn entry_exists_when_holders_are_killed() {
     assert_eq!(o.action, Action::Quarantined);
 }
 
+/// A full deny table does not stop the response: the holders are killed
+/// and the file is quarantined all the same, and the outcome is failed
+/// with the entry's error, so the event says the kernel deny is missing.
 #[test]
-fn deny_insert_failure_stops_before_kill_and_counts_failed() {
+fn deny_insert_failure_still_kills_and_quarantines_and_counts_failed() {
     let mut e = env();
     e.deny.fail_insert = true;
     let log = RefCell::new(vec![]);
     let o = run(&mut e, false, &log, none());
-    assert_eq!(o.action, Action::Denied);
+    assert_eq!(o.action, Action::Quarantined, "{o:?}");
     assert!(o.failed);
     assert!(
         o.quarantine_error
@@ -308,9 +322,82 @@ fn deny_insert_failure_stops_before_kill_and_counts_failed() {
             .is_some_and(|s| s.starts_with("deny entry: ")),
         "{o:?}"
     );
+    assert_eq!(log.borrow().len(), 1, "the holders were killed");
+    assert!(!e.file.exists(), "the name was removed");
+    let items = e.store.list().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(o.quarantine_id.as_deref(), Some(items[0].id.as_str()));
+    assert!(e.deny.is_empty());
+    assert!(e.bad.all().is_empty(), "nothing left to retry");
+}
+
+/// Both failed: the event names both, the entry's error first.
+#[test]
+fn deny_insert_and_quarantine_failure_reports_both() {
+    let mut e = env_with_cap(1);
+    e.deny.fail_insert = true;
+    let log = RefCell::new(vec![]);
+    let o = run(&mut e, false, &log, none());
+    assert_eq!(o.action, Action::QuarantineFailed);
+    assert!(o.failed);
+    let err = o.quarantine_error.as_deref().unwrap_or_default();
+    assert!(err.starts_with("deny entry: "), "{err}");
+    assert!(err.contains("; quarantine: "), "{err}");
+    assert_eq!(log.borrow().len(), 1, "the holders were killed");
     assert_eq!(e.bad.all().len(), 1);
-    assert_eq!(e.bad.all()[0].path, e.file);
-    untouched(&e, &log);
+    assert!(e.file.exists());
+}
+
+fn fake_key(ino: u64) -> InodeKey {
+    InodeKey { dev: 1, ino }
+}
+
+fn fake_cookie() -> Cookie {
+    Cookie {
+        ctime_sec: 1,
+        ctime_nsec: 2,
+        size: 3,
+    }
+}
+
+/// A full table is first cleared of entries whose file is gone, and the
+/// insert tried again; then nothing is missing and nothing failed.
+#[test]
+fn full_table_collects_dead_entries_and_inserts_again() {
+    let mut e = env();
+    fs::hard_link(&e.file, e.dir.join("other-name")).unwrap();
+    e.deny.insert(fake_key(1), fake_cookie(), 1).unwrap();
+    e.deny.insert(fake_key(2), fake_cookie(), 1).unwrap();
+    e.deny.cap = Some(2);
+    e.deny.dead = vec![fake_key(1)];
+    let log = RefCell::new(vec![]);
+    let o = run(&mut e, false, &log, none());
+    assert_eq!((o.action, o.failed), (Action::Quarantined, false), "{o:?}");
+    assert_eq!(o.quarantine_error, None);
+    assert!(e.deny.contains(e.key), "the entry for the other name");
+    assert!(!e.deny.contains(fake_key(1)), "the dead entry went");
+    assert!(e.deny.contains(fake_key(2)), "the live entry stays");
+}
+
+/// Nothing in the full table is dead: the response goes on without the
+/// entry and says so.
+#[test]
+fn full_table_with_nothing_dead_goes_on_without_the_entry() {
+    let mut e = env();
+    e.deny.insert(fake_key(2), fake_cookie(), 1).unwrap();
+    e.deny.cap = Some(1);
+    let log = RefCell::new(vec![]);
+    let o = run(&mut e, false, &log, none());
+    assert_eq!((o.action, o.failed), (Action::Quarantined, true), "{o:?}");
+    assert!(
+        o.quarantine_error
+            .as_deref()
+            .is_some_and(|s| s.starts_with("deny entry: ")),
+        "{o:?}"
+    );
+    assert!(!e.file.exists());
+    assert!(e.deny.contains(fake_key(2)));
+    assert!(!e.deny.contains(e.key));
 }
 
 #[test]
@@ -433,6 +520,127 @@ fn surviving_holder_entry_cookie_is_refreshed() {
     let now = Cookie::of(&held.metadata().unwrap());
     assert_ne!(now, scanned);
     assert_eq!(entry_cookie(&e), now);
+}
+
+/// An entry that stays is one the table can find the file of again.
+#[test]
+fn kept_entry_is_remembered_for_collection() {
+    let mut e = env();
+    fs::hard_link(&e.file, e.dir.join("other-name")).unwrap();
+    let log = RefCell::new(vec![]);
+    run(&mut e, false, &log, none());
+    assert!(e.deny.contains(e.key));
+    // Once for the entry, once more when it is written again.
+    assert_eq!(e.deny.remembered, [e.key, e.key]);
+}
+
+/// The entry that stays could not be written again after the name went:
+/// it holds the old change time and matches nothing, so the outcome is
+/// failed and says why.
+#[test]
+fn refresh_failure_counts_failed() {
+    let mut e = env();
+    fs::hard_link(&e.file, e.dir.join("other-name")).unwrap();
+    e.deny.ok_inserts = Some(1);
+    let log = RefCell::new(vec![]);
+    let o = run(&mut e, false, &log, none());
+    assert_eq!(o.action, Action::Quarantined);
+    assert!(o.quarantine_id.is_some());
+    assert!(o.failed, "{o:?}");
+    assert!(
+        o.quarantine_error
+            .as_deref()
+            .is_some_and(|s| s.starts_with("deny entry: ")),
+        "{o:?}"
+    );
+}
+
+/// Writes the file again at the same path with the same content: another
+/// inode, which becomes the environment's key.
+fn recreate(e: &mut Env) {
+    fs::write(&e.file, b"EVIL-MARKER payload").unwrap();
+    e.key = Mounts::read().unwrap().inode_key_for(&e.file).unwrap();
+}
+
+/// The link count that decides is the file's own now, not the one a
+/// stored item of the same path and content recorded. Here the stored
+/// item had one link and the file that came back has two: the entry must
+/// stay for the other name.
+#[test]
+fn stored_single_link_item_does_not_drop_the_entry_of_a_linked_file() {
+    let mut e = env();
+    let log = RefCell::new(vec![]);
+    run(&mut e, false, &log, none());
+    assert_eq!(e.store.list().unwrap()[0].nlink, 1);
+    recreate(&mut e);
+    let other = e.dir.join("other-name");
+    fs::hard_link(&e.file, &other).unwrap();
+    let o = run(&mut e, false, &log, none());
+    assert_eq!((o.action, o.failed), (Action::Quarantined, false));
+    assert_eq!(
+        e.store.list().unwrap().len(),
+        1,
+        "the stored item is reused"
+    );
+    assert!(other.exists());
+    assert!(e.deny.contains(e.key), "the entry covers the other name");
+}
+
+/// The reverse: the stored item had two links, the file that came back
+/// has one. Its entry goes with its only name instead of staying for ever.
+#[test]
+fn stored_linked_item_does_not_keep_the_entry_of_a_single_link_file() {
+    let mut e = env();
+    let other = e.dir.join("other-name");
+    fs::hard_link(&e.file, &other).unwrap();
+    let log = RefCell::new(vec![]);
+    run(&mut e, false, &log, none());
+    assert_eq!(e.store.list().unwrap()[0].nlink, 2);
+    fs::remove_file(&other).unwrap();
+    recreate(&mut e);
+    let o = run(&mut e, false, &log, none());
+    assert_eq!((o.action, o.failed), (Action::Quarantined, false));
+    assert_eq!(
+        e.store.list().unwrap().len(),
+        1,
+        "the stored item is reused"
+    );
+    assert!(!e.file.exists());
+    assert!(!e.deny.contains(e.key), "no name is left to cover");
+}
+
+/// Two scans of one file can both match (the start sweep and the known-bad
+/// retry queue it twice). The second response finds the name gone and the
+/// file without a link: that is the first response's work, not a failure,
+/// and it leaves no entry for a file that no longer exists.
+#[test]
+fn second_response_after_the_name_is_gone_leaves_no_entry() {
+    let mut e = env();
+    let second = File::open(&e.file).unwrap();
+    let log = RefCell::new(vec![]);
+    let first = run(&mut e, false, &log, none());
+    assert_eq!((first.action, first.failed), (Action::Quarantined, false));
+    assert!(!e.file.exists());
+    let o = run_fd(&mut e, &second, false, &log, none());
+    assert_eq!((o.action, o.failed), (Action::Quarantined, false), "{o:?}");
+    assert_eq!(o.quarantine_id, first.quarantine_id);
+    assert_eq!(o.quarantine_error, None);
+    assert!(e.deny.is_empty(), "{:?}", e.deny.entries);
+    assert!(e.bad.all().is_empty());
+}
+
+/// The name is gone but the file lives on under another: that is a
+/// failure (the file was renamed away), and the entry stays.
+#[test]
+fn name_gone_with_a_link_left_is_a_failure_and_keeps_the_entry() {
+    let mut e = env();
+    let f = File::open(&e.file).unwrap();
+    fs::rename(&e.file, e.dir.join("moved")).unwrap();
+    let log = RefCell::new(vec![]);
+    let o = run_fd(&mut e, &f, false, &log, none());
+    assert_eq!((o.action, o.failed), (Action::QuarantineFailed, true));
+    assert!(e.deny.contains(e.key));
+    assert_eq!(e.bad.all().len(), 1);
 }
 
 #[test]

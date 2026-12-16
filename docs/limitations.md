@@ -1472,10 +1472,49 @@ on executable mappings of a file.
   entry is written first, then the holders are killed and the file is
   quarantined, and the entry is removed with the file's last name. It
   remains only while the file does: holders that would not die, a failed
-  quarantine, or other hard links. Removing the quarantined name changes
+  quarantine, or other hard links (the link count read from the file
+  after the removal, not the one a stored copy recorded). Removing the quarantined name changes
   the inode's change time, which the entry is matched on, so an entry
   that stays is written again with the change time the inode has after
-  the removal; the file's other names pass the hook in between.
+  the removal; the file's other names pass the hook in between. If that
+  second write fails, the outcome is a failure with a `deny entry:` error.
+- **The deny table holds 4096 entries, and a full table costs the entry,
+  not the response.** When there is no room for a match's entry the
+  holders are still killed and the file is still quarantined; the
+  `av_quarantine` event then has outcome `failure` and a
+  `quarantine_error` that starts with `deny entry:`, and
+  `scanner.quarantine.failed` counts it. What is lost is the refusal at
+  map time: a holder that restarts before the name is gone is not refused,
+  and neither are the file's other hard links. A user who can make 4096
+  matching files that each keep a second hard link outside a watched
+  directory can bring the table to that state for as long as those files
+  exist.
+- **Entries of files that are gone are collected, where the file system
+  allows it.** With each entry the daemon saves the file's kernel file
+  handle (`state_dir/av/deny-handles`). When an insert finds the table
+  full, and at daemon start (the table is pinned and outlives the daemon),
+  every entry's handle is opened: an entry goes when the handle is stale
+  (the inode was freed, even if its number was given to a new file) or
+  when the file no longer has the change time and size the entry holds
+  (such an entry can never match). It is not run on a timer: a dead entry
+  costs nothing until the table is full. After a collection that removed
+  nothing the next one waits 60 seconds. An entry is kept, and can hold
+  its slot for ever, when nothing can be said of its file: a file system
+  other than ext2/3/4, XFS, btrfs and tmpfs (on NFS, overlayfs and FUSE a
+  stale handle can also mean a server did not answer, so there is no
+  sound test and none is guessed), a file system that is not mounted in
+  the daemon's mount namespace at that moment, a daemon without
+  `CAP_DAC_READ_SEARCH`, or an entry written before its handle could be
+  saved. On the listed file systems an I/O error while the kernel reads
+  the inode also reads as stale, and the entry of a file on a failing
+  disk can go. Whether a deleted file
+  that a process still holds open reads as stale differs by file system
+  (**not measured**); where it does, the entry kept for a holder that
+  survived the kill can be collected while that holder lives.
+- **A second response to a file whose name is already gone is not a
+  failure.** The start sweep and the retry of a known-bad path can scan
+  one file twice. The second response finds no name and no link left,
+  reports the stored copy, and leaves no entry.
 - **Any other change of a denied file's change time lapses its entry.**
   Removing or adding a hard link by hand, a rename, `chmod`, `chown` or
   `touch` each move the change time, and the entry then matches nothing
