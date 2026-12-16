@@ -644,11 +644,13 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
                     });
                     let block = xcheck::status(variant, &check.snapshot());
                     let was = status.cross_hook.as_ref().map_or(0, |b| b.arming_deferred);
-                    if block.arming_deferred != was {
+                    if block.arming_deferred > 0 && block.arming_deferred != was {
                         log::warn!(
                             "cross-hook exec count not armed: {} tasks in a tracing stop",
                             block.arming_deferred
                         );
+                    } else if block.arming_deferred == 0 && was > 0 {
+                        log::info!("cross-hook exec count armed: no task in a tracing stop");
                     }
                     if let Some(t) = verdict {
                         log::error!(

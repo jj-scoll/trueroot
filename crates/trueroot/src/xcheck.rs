@@ -115,8 +115,9 @@ pub struct Snapshot {
     pub gap: i64,
     /// The lowest sample in the window.
     pub window_min_gap: i64,
-    /// The highest gap of the first full window; `None` until then, and no
-    /// verdict before that.
+    /// The highest gap of the window the first reference was taken from;
+    /// `None` until then (the first full window with no task in a tracing
+    /// stop), and no verdict before that.
     pub baseline: Option<i64>,
     /// How far the window's lowest sample is above the baseline: execs
     /// that succeeded and that the tracepoint program never counted.

@@ -971,16 +971,20 @@ opposite verdict.
   not, and the daemon cannot tell which, so it takes no first reference
   and raises neither verdict until a look at `/proc`, once a minute,
   finds none. Until then `cross_hook.baseline` is null,
-  `cross_hook.arming_deferred` is the number of stopped tasks, and the
-  log says `cross-hook exec count not armed`. Any user can keep it so
+  `cross_hook.arming_deferred` is the number of stopped tasks, the log
+  says `cross-hook exec count not armed`, and coverage reads `degraded`
+  with that count in `tier_reasons` (never a tamper verdict); the look
+  that arms clears it. Any user can keep it so
   across a restart with one self-traced task, for as long as the task
-  lives: the cost is the whole check, not a part of it, and it shows in
-  status rather than in a quietly looser threshold. A host that always
+  lives: the cost is the whole check, not a part of it, and it shows as
+  degraded coverage rather than in a quietly looser threshold. A host that always
   has a stopped tracee (a debugger left attached) never arms. Once
-  armed, a later tracing stop does not disarm it. Stops that begin and
-  end inside the ten readings before the look are not seen: 3 or more
-  execs parked for just that window and released at once are still a
-  false `hook_starved`.
+  armed, a later tracing stop does not disarm it. One race is
+  left: 3 or more execs parked through all ten readings of the window
+  and released after the tenth, before the look at `/proc` has seen
+  them (milliseconds), arm the check low, and their release is a false
+  `hook_starved` ten readings on. A stop that begins inside the window
+  is harmless: one high sample keeps the reference up.
 - **Noise in the first ten readings costs sensitivity in one direction**
   for the first hour. The reference keeps that window's highest and
   lowest gap, so execs in flight then make `trampoline_starved` (on

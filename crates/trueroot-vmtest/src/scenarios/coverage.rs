@@ -17,7 +17,7 @@ use trueroot_common::{maps, xcount};
 use trueroot_events::{Coverage, CoverageStatus, Event, Tamper};
 
 use super::Scenario;
-use super::loader::{READY, fresh, print_log, start_ready};
+use super::loader::{READY, fresh, start_ready};
 use crate::ctx::{Ctx, PIN_ROOT};
 
 pub const SCENARIOS: &[Scenario] = &[
@@ -431,6 +431,8 @@ fn canary_quiet_under_ring_flood(ctx: &Ctx) -> Result<()> {
     // Item 8 C: load is not tamper. A verdict needs a full window of
     // readings, so one the flood's last second caused is in by now.
     std::thread::sleep(Duration::from_secs(12));
+    // Not armed, the check raises nothing and this would pass for nothing.
+    xc_armed(ctx)?;
     let s = ctx.status_json()?;
     let last = s["last_tamper"].to_string();
     println!(
@@ -438,10 +440,17 @@ fn canary_quiet_under_ring_flood(ctx: &Ctx) -> Result<()> {
         s["cross_hook"]
     );
     // `last_tamper` is the newest tamper only; the log has every verdict.
-    let verdicts: Vec<_> = print_log(log)
+    let text = std::fs::read_to_string(log)
+        .with_context(|| format!("reading the daemon log {}", log.display()))?;
+    ensure!(
+        !text.is_empty(),
+        "the daemon log {} is empty",
+        log.display()
+    );
+    let verdicts: Vec<_> = text
         .lines()
+        .inspect(|l| println!("daemon log: {l}"))
         .filter(|l| l.contains("cross-hook exec count:"))
-        .map(str::to_owned)
         .collect();
     ensure!(
         !last.contains("starved") && verdicts.is_empty(),

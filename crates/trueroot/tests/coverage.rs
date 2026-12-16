@@ -328,6 +328,57 @@ fn tamper_emits_immediately_and_reads_degraded() {
     assert_eq!(cov(&periodic).status, CoverageStatus::Partial);
 }
 
+/// Item 8 C: while the cross-hook exec count has no first reference
+/// (tasks in a tracing stop at start) it checks nothing. That is a
+/// coverage loss, reported at once as `degraded`, never as tamper, and
+/// cleared by the reading that arms.
+#[test]
+fn unarmed_cross_hook_reads_degraded_until_it_arms() {
+    let (mut t, clock) = tracker();
+    assert_eq!(cov(&t.tick(t2()).unwrap()).status, CoverageStatus::Partial);
+    advance(&clock, 1);
+    let unarmed = || Snapshot {
+        cross_hook_unarmed: 3,
+        ..t2()
+    };
+    let e = t.tick(unarmed()).expect("not armed emits at once");
+    assert_eq!(cov(&e).status, CoverageStatus::Degraded);
+    assert!(cov(&e).tamper.is_empty());
+    advance(&clock, 1);
+    assert!(t.tick(unarmed()).is_none(), "still not armed is quiet");
+    advance(&clock, 1);
+    let e = t.tick(t2()).expect("arming emits at once");
+    assert_eq!(cov(&e).status, CoverageStatus::Partial);
+}
+
+/// The snapshot takes the count from `status.json` `cross_hook` and says
+/// why in `tier_reasons`; an armed or absent count adds nothing.
+#[test]
+fn unarmed_cross_hook_is_read_from_status_with_a_reason() {
+    use trueroot::coverage::{Enforce, snapshot_from_status};
+    use trueroot::status::{CrossHookStatus, Status};
+    let reason = "cross-hook exec count not armed: 3 tasks in a tracing stop";
+    let with = |deferred: Option<u64>| {
+        let status = Status {
+            tier: "T2".into(),
+            cross_hook: deferred.map(|arming_deferred| CrossHookStatus {
+                arming_deferred,
+                ..CrossHookStatus::default()
+            }),
+            ..Status::default()
+        };
+        snapshot_from_status(&status, (0, 0), vec![], Enforce::Off)
+    };
+    let s = with(Some(3));
+    assert_eq!(s.cross_hook_unarmed, 3);
+    assert_eq!(s.tier_reasons, [reason]);
+    assert!(s.tamper.is_empty());
+    for armed in [with(Some(0)), with(None)] {
+        assert_eq!(armed.cross_hook_unarmed, 0);
+        assert!(armed.tier_reasons.is_empty(), "{:?}", armed.tier_reasons);
+    }
+}
+
 /// A tamper that persists (the re-pin keeps failing) is reported once at
 /// once, then by every periodic event, each degraded.
 #[test]
