@@ -1643,8 +1643,11 @@ fn response_inherit_only_without_fork_deny(ctx: &Ctx) -> Result<()> {
 /// `runs` kills of a fork bomb by a daemon started with `extra`, which has
 /// no fork closure: each ends the session with no member left in `/proc`.
 /// The outcome is `partial` when the daemon cannot say that no fork went
-/// without the fork program (always, when that program is not attached),
-/// and never `pending`.
+/// without the fork program (always, when that program is not attached).
+/// A `pending` fails the scenario. The kill can answer `pending` when the
+/// members do not all read stopped within its stop rounds
+/// (`docs/limitations.md`); whether that happens on a test host has not
+/// been measured, and this is where it would show.
 fn bombs_without_closure(ctx: &Ctx, extra: &[&str], writer: &str, runs: usize) -> Result<()> {
     const ARGS: &[&str] = &["fork-bomb"];
     fresh()?;
