@@ -1110,8 +1110,9 @@ struct XokOutcome<L> {
 /// function. A function that is passed over before one attaches is only
 /// logged. When none attaches the check is off, for one reason that names
 /// each: the candidates are alternatives for one check and no event class
-/// listens on them, so they are not failed hooks and the status is not
-/// degraded (the tier is unchanged).
+/// listens on them, so they are not failed hooks and the tier is
+/// unchanged; coverage reads `degraded` by that reason
+/// ([`crate::xcheck::OFF_REASON`]).
 fn attach_xok<L>(
     test_reject: Option<&str>,
     params: impl Fn(&str) -> Result<usize, String>,
@@ -1146,7 +1147,8 @@ fn attach_xok<L>(
     XokOutcome {
         attached: None,
         off: Some(format!(
-            "the cross-hook exec count is off (tier unchanged): {}",
+            "{} (tier unchanged): {}",
+            crate::xcheck::OFF_REASON,
             misses.join("; ")
         )),
     }
