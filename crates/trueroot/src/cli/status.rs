@@ -262,6 +262,13 @@ pub fn render(st: &Status, d: &TierDecision, age_ns: Option<u64>, timeout_s: u64
             s.backlog,
             s.unscanned.total()
         );
+    } else {
+        // Off is a setting, not a fault: the `av` group is attached only
+        // while the antivirus is enabled.
+        let _ = writeln!(
+            out,
+            "antivirus: disabled (av_enabled = false); its kernel hook is not attached"
+        );
     }
     match &st.fim {
         None => {

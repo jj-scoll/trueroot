@@ -25,9 +25,9 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use trueroot_common::{
-    EventHeader, KIND_EXEC, KIND_EXIT, KIND_FILE_CHANGE, KIND_FORK, KIND_LAUNCH_GUARD,
-    KIND_POLICY_MATCH, KIND_SELF_PROTECTION, RAW_VERSION, RawExec, RawExit, RawFileChange, RawFork,
-    RawLaunchGuard, RawPolicyMatch, RawSelfProtection, fim_op,
+    EventHeader, KIND_AV_HIT, KIND_EXEC, KIND_EXIT, KIND_FILE_CHANGE, KIND_FORK, KIND_LAUNCH_GUARD,
+    KIND_POLICY_MATCH, KIND_SELF_PROTECTION, RAW_VERSION, RawAvHit, RawExec, RawExit,
+    RawFileChange, RawFork, RawLaunchGuard, RawPolicyMatch, RawSelfProtection, fim_op,
 };
 use trueroot_common::{
     KIND_DNS_LEARN, KIND_NET_CONN,
@@ -45,6 +45,8 @@ pub enum RawEvent {
     PolicyMatch(RawPolicyMatch),
     LaunchGuard(RawLaunchGuard),
     SelfProtection(RawSelfProtection),
+    /// W2: an access to a file in the antivirus deny table.
+    AvHit(RawAvHit),
     /// W3: not an event by itself; the file-integrity worker settles and
     /// judges it.
     FileChange(RawFileChange),
@@ -108,6 +110,7 @@ pub fn decode(buf: &[u8]) -> Result<RawEvent, DecodeError> {
             | KIND_POLICY_MATCH
             | KIND_LAUNCH_GUARD
             | KIND_SELF_PROTECTION
+            | KIND_AV_HIT
             | KIND_FILE_CHANGE
             | KIND_NET_CONN
     ) {
@@ -121,6 +124,7 @@ pub fn decode(buf: &[u8]) -> Result<RawEvent, DecodeError> {
         KIND_EXIT => RawEvent::Exit(read(buf, len)?),
         KIND_LAUNCH_GUARD => RawEvent::LaunchGuard(read(buf, len)?),
         KIND_SELF_PROTECTION => RawEvent::SelfProtection(read(buf, len)?),
+        KIND_AV_HIT => RawEvent::AvHit(read(buf, len)?),
         // One layout only: a record of another length is not this struct.
         KIND_FILE_CHANGE if len as usize != size_of::<RawFileChange>() => {
             return Err(DecodeError::Truncated);
@@ -135,6 +139,7 @@ pub fn decode(buf: &[u8]) -> Result<RawEvent, DecodeError> {
         RawEvent::PolicyMatch(e) => e.hdr.start_ns,
         RawEvent::LaunchGuard(e) => e.hdr.start_ns,
         RawEvent::SelfProtection(e) => e.hdr.start_ns,
+        RawEvent::AvHit(e) => e.hdr.start_ns,
         // A close or a mount can run in a task with no identity; the
         // worker does not take a writer from it.
         RawEvent::FileChange(e) if matches!(e.op, fim_op::CLOSE_WRITE | fim_op::MOUNT) => 1,

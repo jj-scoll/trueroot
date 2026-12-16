@@ -26,8 +26,9 @@ fn object_declares_every_contract_map() {
     }
     // 49 + LAUNCH_UNITS_A/B (K2 6(b)) + WEB_UNITS (web-runtime slice 4)
     // + SUFFIX_KEY (slice 5) + SEQ (EDR item 4) + SELF_SEEN (self-protection
-    // relief iii-b) + UNTAGGED_OBJ_A/B (issue #83) + XCOUNT (item 8 C).
-    assert_eq!(maps::ALL.len(), 58);
+    // relief iii-b) + UNTAGGED_OBJ_A/B (issue #83) + XCOUNT (item 8 C)
+    // + AV_DENY, AV_CONFIG and AV_DROPS (W2).
+    assert_eq!(maps::ALL.len(), 61);
     assert!(maps::ALL.contains(&maps::XCOUNT));
     assert!(maps::ALL.contains(&maps::SELF_SEEN));
     assert!(maps::ALL.contains(&maps::WEB_UNITS));
@@ -362,6 +363,26 @@ fn object_has_the_response_iterator() {
     let syms = symbols_in(&file, "iter/task");
     assert!(syms.contains(&"trueroot_iter"), "{syms:?}");
     assert!("trueroot_iter".len() <= 15);
+}
+
+/// W2: the `av` group's program, and the deny table at the size and
+/// layout userspace writes.
+#[test]
+fn object_has_the_av_mmap_program_and_maps() {
+    use trueroot_common::{AvDenyEntry, InodeKey, av_config_idx, av_drop_idx};
+    let file = object::File::parse(EBPF_OBJ).unwrap();
+    let lsm = symbols_in(&file, "lsm/mmap_file");
+    assert_eq!(lsm, ["trueroot_avmmap"]);
+    assert!("trueroot_avmmap".len() <= 15);
+    let obj = aya_obj::Object::parse(EBPF_OBJ).unwrap();
+    let deny = obj.maps.get(maps::AV_DENY).expect("AV_DENY missing");
+    assert_eq!(deny.max_entries(), 4096);
+    assert_eq!(deny.key_size() as usize, size_of::<InodeKey>());
+    assert_eq!(deny.value_size() as usize, size_of::<AvDenyEntry>());
+    let config = obj.maps.get(maps::AV_CONFIG).expect("AV_CONFIG missing");
+    assert_eq!(config.max_entries(), av_config_idx::LEN);
+    let drops = obj.maps.get(maps::AV_DROPS).expect("AV_DROPS missing");
+    assert_eq!(drops.max_entries(), av_drop_idx::LEN);
 }
 
 /// W5 Task 10: the response group's fork deny.
