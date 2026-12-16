@@ -350,5 +350,7 @@ fn object_has_the_response_lsm_programs() {
     let file = object::File::parse(EBPF_OBJ).unwrap();
     let syms = symbols_in(&file, "lsm/task_alloc");
     assert!(syms.contains(&"trueroot_rfork"), "{syms:?}");
-    assert!("trueroot_rfork".len() <= 15);
+    // The kernel keeps 15 bytes of a program name; the scenarios find the
+    // programs by it.
+    assert!(syms.iter().all(|s| s.len() <= 15), "{syms:?}");
 }
