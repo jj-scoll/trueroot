@@ -217,6 +217,7 @@ pub fn add(cfg: &Config, path: &Path) -> u8 {
         rules_epoch: 0,
         chain: &[],
         never: &never,
+        own,
         operator: true,
     };
     // Task 18 gives the CLI the pinned deny map.

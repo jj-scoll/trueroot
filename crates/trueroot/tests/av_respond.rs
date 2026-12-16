@@ -28,6 +28,8 @@ struct Env {
     bad: KnownBad,
     deny: VecDenyMap,
     cfg: Config,
+    /// What the response is told the running trueroot binary is.
+    own: Option<InodeKey>,
 }
 
 fn env_with_cap(max_bytes: u64) -> Env {
@@ -55,6 +57,7 @@ fn env_with_cap(max_bytes: u64) -> Env {
         bad: KnownBad::open(&dir.join("known-bad.json")).unwrap(),
         deny: VecDenyMap::default(),
         cfg,
+        own: None,
         _t: t,
         dir,
         file,
@@ -94,6 +97,7 @@ fn run(e: &mut Env, operator: bool, log: &RefCell<Vec<String>>, kill: KillOutcom
         rules_epoch: 4,
         chain: &[],
         never: &[999],
+        own: e.own,
         operator,
     };
     let store = &e.store;
@@ -135,6 +139,50 @@ fn audit_mode_only_alerts() {
     let log = RefCell::new(vec![]);
     let o = run(&mut e, false, &log, none());
     assert_eq!((o.action, o.reason), (Action::AlertOnly, Some("audit")));
+    assert!(e.deny.is_empty());
+    untouched(&e, &log);
+}
+
+/// The daemon scans its own binary when it starts a worker from
+/// `/proc/self/exe`, a path outside every alert-only prefix.
+#[test]
+fn own_executable_is_alert_only_in_enforce() {
+    let mut e = env();
+    e.own = Some(e.key);
+    let log = RefCell::new(vec![]);
+    let o = run(&mut e, false, &log, none());
+    assert_eq!(
+        (o.action, o.reason),
+        (Action::AlertOnly, Some("own executable"))
+    );
+    assert!(!o.failed);
+    assert!(e.deny.is_empty(), "no deny entry for the running binary");
+    assert!(e.bad.all().is_empty(), "not listed as known bad");
+    untouched(&e, &log);
+}
+
+/// Identity is the inode, not the name: another file is responded to
+/// as usual, and the operator's override does not reach the binary.
+#[test]
+fn own_executable_guard_is_by_inode_and_holds_for_the_operator() {
+    let mut e = env();
+    e.own = Some(InodeKey {
+        dev: e.key.dev,
+        ino: e.key.ino + 1,
+    });
+    let log = RefCell::new(vec![]);
+    let o = run(&mut e, false, &log, none());
+    assert_eq!(o.action, Action::Quarantined);
+    assert!(!e.file.exists());
+
+    let mut e = env();
+    e.own = Some(e.key);
+    let log = RefCell::new(vec![]);
+    let o = run(&mut e, true, &log, none());
+    assert_eq!(
+        (o.action, o.reason),
+        (Action::AlertOnly, Some("own executable"))
+    );
     assert!(e.deny.is_empty());
     untouched(&e, &log);
 }
@@ -253,6 +301,7 @@ fn entry_exists_when_holders_are_killed() {
         rules_epoch: 1,
         chain: &[],
         never: &[],
+        own: None,
         operator: false,
     };
     let deny = RefCell::new(VecDenyMap::default());

@@ -692,6 +692,12 @@ impl Shared {
             .and_then(|c| c.lineage.as_ref())
             .map(|l| l.chain.clone())
             .unwrap_or_default();
+        // The inode behind `/proc/self/exe`: the running binary, also after
+        // its file was replaced or unlinked. The daemon, its workers and a
+        // running CLI are this file.
+        let own = fsid::inode_key_for(Path::new("/proc/self/exe"))
+            .inspect_err(|e| log::warn!("av: resolving the running binary: {e}"))
+            .ok();
         let m = MatchCtx {
             scan_fd: p.fd.as_fd(),
             key: p.job.key,
@@ -705,6 +711,7 @@ impl Shared {
             chain: &chain,
             // Read when holders are about to be killed, not on every match.
             never: &[],
+            own,
             operator: false,
         };
         let mut g = self.resp();
@@ -718,7 +725,7 @@ impl Shared {
             bad,
             &mut |key, _| {
                 // The daemon, its workers and a running CLI: never killed.
-                let never = fsid::inode_key_for(Path::new("/proc/self/exe"))
+                let never = own
                     .map(|own| holders::never_list(own, &[]))
                     .unwrap_or_default();
                 holders::kill_holders(key, &never, 5)
