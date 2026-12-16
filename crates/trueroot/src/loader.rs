@@ -345,7 +345,7 @@ fn twins_needed(
 /// [`twins_needed`] for the running daemon: without [`INHERIT_TWIN`] under
 /// `--test-no-inherit-program`, and on a `kernel` it does not fit
 /// ([`inherit_twin_fits`]), where it is named in `withheld` and is neither
-/// attached nor failed.
+/// attached nor failed ([`withheld_reasons`] says so).
 fn twins_for(
     tier: Tier,
     attached: &[&str],
@@ -362,6 +362,28 @@ fn twins_for(
         }
     }
     twins
+}
+
+/// One reason for each twin in `twins.withheld` on `kernel`: the start's
+/// only record of it outside the log, since such a twin is in neither hook
+/// list. As a reason it is in `status.json` `reasons` and in a coverage
+/// event's `tier_reasons`. It does not degrade by itself: a host that needs
+/// the twin is below T2, or at T2 with both LSM programs on `task_alloc` in
+/// `hooks_failed`, and reads `degraded` for that.
+fn withheld_reasons(twins: &Twins, kernel: (u32, u32, u32)) -> Vec<String> {
+    twins
+        .withheld
+        .iter()
+        .map(|twin| {
+            format!(
+                "{twin} is not attached (tier unchanged): trueroot attaches it from Linux \
+                 6.4 only (this is {}.{}; an older kernel may free a failed fork's task \
+                 storage only through the BPF LSM); only the fork program gives a new task \
+                 its lineage",
+                kernel.0, kernel.1
+            )
+        })
+        .collect()
 }
 
 /// [`OPTIONAL_LSM`] for the running daemon: without the inherit-only group
@@ -1822,13 +1844,9 @@ pub fn load_and_attach_with(
     let lsm_attached: Vec<&str> = lsm.attached.iter().map(|(name, _)| *name).collect();
     let kernel = crate::probe::running_kernel();
     let twins = twins_for(loaded.tier, &lsm_attached, &offsets.unresolved, kernel, t);
-    for twin in &twins.withheld {
-        log::info!(
-            "{twin} not attached: Linux {}.{} frees a failed fork's task storage \
-             only through the BPF LSM (6.4 and later do without it)",
-            kernel.0,
-            kernel.1
-        );
+    for reason in withheld_reasons(&twins, kernel) {
+        log::info!("{reason}");
+        loaded.reasons.push(reason);
     }
     for (name, link) in lsm.attached {
         loaded.unpinned.push((name, link));
@@ -4127,6 +4145,102 @@ mod tests {
         // At T2 with an LSM program on task_alloc there is no twin to hold back.
         let twins = twins_for(Tier::T2, &[RESP_TASK_ALLOC], &[], (5, 14, 0), &t);
         assert!(twins.withheld.is_empty());
+    }
+
+    /// A twin held back for the kernel's version is one reason of the
+    /// start, which names the twin and the kernel. `status.json` `reasons`
+    /// carries it, so `trueroot status` prints it and the coverage event has
+    /// it in `tier_reasons`. The line itself does not degrade: such a host
+    /// reads `degraded` already, for its tier or its failed hooks.
+    #[test]
+    fn withheld_inherit_twin_is_a_reason_in_status_and_coverage() {
+        use crate::clock::FakeClock;
+        use crate::coverage::{CoverageTracker, Enforce, snapshot_from_status};
+        use crate::probe::TierDecision;
+        use crate::status::{Status, StoreStatus};
+        use trueroot_events::CoverageStatus;
+
+        let t = TestSwitches::default();
+        let reasons = |tier, attached: &[&str], kernel, t: &TestSwitches| {
+            withheld_reasons(&twins_for(tier, attached, &[], kernel, t), kernel)
+        };
+        // What the first coverage event of a start with `reasons` carries.
+        let coverage = |tier: Tier, reasons: &[String]| {
+            let status = Status {
+                tier: tier.to_string(),
+                reasons: reasons.to_vec(),
+                store: StoreStatus {
+                    open: true,
+                    ..StoreStatus::default()
+                },
+                ..Status::default()
+            };
+            let clock = std::sync::Arc::new(FakeClock::new(jiff::Timestamp::UNIX_EPOCH));
+            let mut tracker = CoverageTracker::new(std::time::Duration::from_secs(60), clock);
+            let event = tracker
+                .tick(snapshot_from_status(&status, (0, 0), vec![], Enforce::Off))
+                .expect("the first tick emits");
+            let shown = crate::cli::status::render(
+                &status,
+                &TierDecision {
+                    tier,
+                    reasons: status.reasons.clone(),
+                },
+                None,
+                30,
+            );
+            (event.lineage.unwrap().coverage.unwrap(), shown)
+        };
+
+        for tier in [Tier::T1, Tier::T0] {
+            for kernel in [(5, 14, 0), (6, 1, 54), (6, 3, 13)] {
+                let got = reasons(tier, &[], kernel, &t);
+                let want = format!(
+                    "security_task_alloc is not attached (tier unchanged): trueroot attaches \
+                     it from Linux 6.4 only (this is {}.{}; an older kernel may free a failed \
+                     fork's task storage only through the BPF LSM); only the fork program \
+                     gives a new task its lineage",
+                    kernel.0, kernel.1
+                );
+                assert_eq!(got, [want.clone()], "{tier:?} {kernel:?}");
+                let (cov, shown) = coverage(tier, &got);
+                assert_eq!(cov.tier_reasons, got, "{tier:?} {kernel:?}");
+                assert_eq!(cov.status, CoverageStatus::Degraded, "{tier:?} {kernel:?}");
+                assert!(shown.contains(&format!("reason: {want}\n")), "{shown}");
+            }
+            // The twin is attached: nothing to say.
+            for kernel in [(6, 4, 0), (6, 8, 0), (7, 2, 0)] {
+                let got = reasons(tier, &[], kernel, &t);
+                assert!(got.is_empty(), "{tier:?} {kernel:?}: {got:?}");
+                let (cov, shown) = coverage(tier, &got);
+                assert!(cov.tier_reasons.is_empty(), "{:?}", cov.tier_reasons);
+                assert!(!shown.contains("security_task_alloc"), "{shown}");
+            }
+        }
+        // At T2 an LSM program on task_alloc writes the lineage: no twin is
+        // needed on any kernel, so none is held back.
+        for lsm in [RESP_TASK_ALLOC, INHERIT_TASK_ALLOC] {
+            for kernel in [(5, 14, 0), (6, 8, 0)] {
+                let got = reasons(Tier::T2, &["file_open", lsm], kernel, &t);
+                assert!(got.is_empty(), "{lsm} {kernel:?}: {got:?}");
+            }
+        }
+        // At T2 where neither attached the twin is needed and held back. The
+        // reason alone leaves the status as it was: what degrades that host
+        // is the two failed hooks.
+        let both_failed = reasons(Tier::T2, &["file_open"], (5, 14, 0), &t);
+        assert_eq!(both_failed.len(), 1, "{both_failed:?}");
+        assert_eq!(
+            coverage(Tier::T2, &both_failed).0.status,
+            CoverageStatus::Partial
+        );
+        // No sensor, no twin; and the test switch is not a kernel limit.
+        assert!(reasons(Tier::Tx, &[], (5, 14, 0), &t).is_empty());
+        let off = TestSwitches {
+            no_inherit_program: true,
+            ..TestSwitches::default()
+        };
+        assert!(reasons(Tier::T1, &[], (5, 14, 0), &off).is_empty());
     }
 
     /// `--test-no-inherit-program` leaves out the inherit-only group and
