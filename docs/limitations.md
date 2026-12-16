@@ -1657,26 +1657,31 @@ File integrity (W3) is off unless `fim_enabled = true`.
   storage for a task whose fork can still fail. Read from the kernel
   sources: from 6.4 the kernel frees a task's storage in `free_task`,
   which a failed fork reaches; before, in `__put_task_struct`, which it
-  does not, and only the BPF LSM's `task_free` hook frees it there. Below
-  T2 that hook is absent, so on an older kernel every failed fork of a
-  tagged task would leave its storage allocated. The twin is therefore
-  not attached there, and the fork program alone gives a child its
-  lineage. The twin is in neither `hooks_attached` nor `hooks_failed`;
-  what says so is one line of `status.json` `reasons`,
-  "security_task_alloc is not attached (tier unchanged): Linux 6.1 frees
-  a failed fork's task storage only through the BPF LSM (6.4 and later do
-  without it); only the fork program gives a new task its lineage" (with
-  the running kernel's version). `trueroot status` prints it as a
-  `reason:` line and every coverage event carries it in `tier_reasons`
-  (`trueroot coverage`: `tier reasons:`). The line does not change the
-  coverage status: a host that needs the twin already reads `degraded`,
-  below T2 for its tier and at T2 for the two failed hooks on
-  `task_alloc`. It is written once, at start, like the other reasons, and
+  does not, and only the BPF LSM's `task_free` hook frees it there.
+  Without the BPF LSM that hook is absent, so on an older kernel every
+  failed fork of a tagged task would leave its storage allocated. The
+  twin is therefore attached from Linux 6.4 only, by version number, and
+  below that the fork program alone gives a child its lineage. The twin
+  is in neither `hooks_attached` nor `hooks_failed`; what says so is one
+  line of `status.json` `reasons`, "security_task_alloc is not attached
+  (tier unchanged): trueroot attaches it from Linux 6.4 only (this is
+  6.1; an older kernel may free a failed fork's task storage only
+  through the BPF LSM); only the fork program gives a new task its
+  lineage" (with the running kernel's version). The line states
+  trueroot's rule, not a finding about the running kernel: it says "may"
+  because the rule goes by the number alone. `trueroot status` prints it
+  as a `reason:` line and every coverage event carries it in
+  `tier_reasons` (`trueroot coverage`: `tier reasons:`). It does not
+  change the coverage status: a host that needs the twin already reads
+  `degraded`, below T2 for its tier and at T2 for the two failed hooks
+  on `task_alloc`. It is written once, at start, like the other reasons, and
   does not depend on the freeze probe as the permanent gap above does. A
   start under `--test-no-inherit-program` has no such line. The version is
-  read from `osrelease`: a distribution kernel with an older number that
-  carries the change (not checked for any) gets no twin either. Also read
-  from the sources, not measured: tracepoint programs run with preemption
+  read from `osrelease`: a kernel with an older number that carries the
+  change gets no twin either. Read from the stable sources, the 5.15
+  series from 5.15.117, 6.1 from 6.1.34 and 6.3 from 6.3.8 carry it;
+  distribution kernels were not checked. Also read from the sources, not
+  measured: tracepoint programs run with preemption
   off through 6.19 and can be preempted from 7.0, so the skip above is
   not expected on the kernels the twin is withheld from.
 - **A lineage write can fail without a count.** On 6.2 to 6.18 (read
