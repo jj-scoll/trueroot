@@ -7,6 +7,14 @@ use trueroot::config::{self, Config};
 use trueroot::response::sock::Command;
 use trueroot::{cli, daemon, watchdog};
 
+// Not musl's mallocng: under the daemon's churn it fragments. In a 42-minute
+// soak (300 execs/s plus an apt reinstall every 5 min) musl's RssAnon grew
+// 4 -> 497 MB while the live bytes stayed at 54-76 MB; jemalloc held
+// 155-184 MB.
+#[cfg(target_os = "linux")]
+#[global_allocator]
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 const STATUS_EXIT: &str = "\
 Exit codes:
   0   daemon alive at tier T2 with a fresh heartbeat
