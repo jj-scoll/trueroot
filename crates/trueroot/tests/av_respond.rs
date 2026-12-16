@@ -228,6 +228,68 @@ fn a_file_that_only_shares_the_own_key_is_denied_and_quarantined() {
     assert_eq!(log.borrow().len(), 1, "the kill step ran");
 }
 
+/// The kernel table refuses an entry for the daemon's own executable, and
+/// a refused entry does not stop a response. A match on the running binary
+/// must end before the table is asked, or that refusal would carry it on
+/// to the kill and the quarantine.
+#[test]
+fn own_executable_never_reaches_a_table_that_refuses_its_entry() {
+    for operator in [false, true] {
+        let mut e = env();
+        e.own = Some(OwnExe {
+            key: e.key,
+            sha256: e.sha.clone(),
+        });
+        e.deny.own = Some(e.key);
+        let log = RefCell::new(vec![]);
+        let o = run(&mut e, operator, &log, none());
+        assert_eq!(
+            (o.action, o.reason),
+            (Action::AlertOnly, Some("own executable")),
+            "{o:?}"
+        );
+        assert_eq!(e.deny.inserts, 0, "the table was asked for an entry");
+        assert!(!o.failed, "{o:?}");
+        assert_eq!((&o.quarantine_id, &o.quarantine_error), (&None, &None));
+        assert!(o.killed_pids.is_empty());
+        assert!(e.deny.is_empty());
+        assert!(e.bad.all().is_empty(), "not listed as known bad");
+        untouched(&e, &log);
+    }
+}
+
+/// The table refuses the key and the file is not the running binary by
+/// the identity test (no identity read, or other content under a forged
+/// key): the normal response, without the entry, and the outcome says the
+/// entry is missing. A refusal is not a full table: nothing is collected.
+#[test]
+fn a_refused_own_key_without_the_identity_gets_the_normal_response() {
+    for forged in [false, true] {
+        let mut e = env();
+        e.own = forged.then(|| OwnExe {
+            key: e.key,
+            sha256: "0".repeat(64),
+        });
+        e.deny.own = Some(e.key);
+        let other = fake_key(1);
+        e.deny.entries.push((other, fake_cookie(), 1));
+        e.deny.dead.push(other);
+        let log = RefCell::new(vec![]);
+        let o = run(&mut e, false, &log, none());
+        assert_eq!((o.action, o.reason), (Action::Quarantined, None), "{o:?}");
+        assert!(o.failed);
+        assert_eq!(
+            o.quarantine_error.as_deref(),
+            Some("deny entry: the daemon's own executable is never denied")
+        );
+        assert_eq!(log.borrow().len(), 1, "the kill step ran");
+        assert!(!e.file.exists(), "the name is removed");
+        assert_eq!(e.store.list().unwrap().len(), 1);
+        assert!(!e.deny.contains(e.key), "no entry for the refused key");
+        assert!(e.deny.contains(other), "a refusal collects nothing");
+    }
+}
+
 #[test]
 fn enforce_without_enforce_enabled_only_alerts() {
     let mut e = env();

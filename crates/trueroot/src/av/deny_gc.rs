@@ -28,6 +28,7 @@ use trueroot_common::InodeKey;
 use trueroot_common::fsid::{BTRFS_SUPER_MAGIC, Mounts, encode_kernel_dev, fs_magic};
 
 use crate::av::cache::Cookie;
+use crate::secure;
 
 /// The kernel's `MAX_HANDLE_SZ`.
 const MAX_HANDLE: usize = 128;
@@ -110,16 +111,22 @@ pub struct Handles {
 }
 
 impl Handles {
-    /// `dir` is made if missing, for the owner only; directories above it
-    /// with the mode the daemon gives its state directories.
-    pub fn open(dir: &Path) -> io::Result<Self> {
+    /// `dir` is made if missing, for `owner` only; the directory above it
+    /// as the daemon makes its state directories ([`secure::ensure_dir`]).
+    /// Both must be real directories that `owner` owns and no one else can
+    /// write: a handle planted here would decide which entries are dropped.
+    pub fn open(dir: &Path, owner: u32) -> io::Result<Self> {
         if let Some(parent) = dir.parent() {
-            DirBuilder::new()
-                .recursive(true)
-                .mode(0o755)
-                .create(parent)?;
+            secure::ensure_dir(parent, owner)?;
         }
-        DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+        DirBuilder::new().mode(0o700).create(dir).or_else(|e| {
+            if e.kind() == io::ErrorKind::AlreadyExists {
+                Ok(())
+            } else {
+                Err(e)
+            }
+        })?;
+        secure::check_owned(dir, secure::Kind::Dir, owner)?;
         Ok(Self {
             dir: dir.to_path_buf(),
         })
