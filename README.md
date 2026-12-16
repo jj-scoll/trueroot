@@ -223,9 +223,12 @@ sudo trueroot plan --since 7d --policy my-policy.toml # a candidate, as written
 recorded operations the policy would have denied, grouped by executable,
 file, tags and hook, with one event id each for `trueroot explain`. It
 exits 1 and says where when the record cannot speak for the whole window
-(the daemon was not running, records were dropped, a class was not guarded
-then). Only matches are recorded, so a class or tag the candidate adds has
-nothing to replay: see `docs/limitations.md`, "Plan (replay)".
+(the daemon was not running, records were dropped, a rule of the policy was
+not being recorded then, an excepted program was replaced since). Only
+matches are recorded, so a rule with a class, tags or exceptions the
+recording policy did not have is reported as not recorded, and a store
+written before this command existed reads as incomplete: see
+`docs/limitations.md`, "Plan (replay)".
 
 A rule denies only when all of these hold:
 

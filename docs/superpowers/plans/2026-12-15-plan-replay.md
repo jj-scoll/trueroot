@@ -92,6 +92,13 @@ Differences from the decisions above, found while building:
 - **Read-only** (Decision 5) holds at the level of the SQLite open flags, as for `explain` and `coverage`. SQLite itself creates an empty `-wal` and a `-shm` index next to a WAL-mode day file that no other process has open, for a read-only connection too. The test asserts that nothing else appears and that no existing file changes. Opening closed day files with `immutable=1` would avoid the two files, at the price of a torn read if the daemon writes a late event into that file during the scan; that trade is left to the owner.
 - `DayScan` carries the day file's size; the per-day wall time of the design's scan statistics is one total.
 
+
+### After review
+
+- **Watched, per rule.** The check by class name let a candidate rule with new tags, new hooks or only an untagged rule read as "would deny 0, evidence complete". Coverage events did not carry enough to decide, so they gain an additive `lineage.coverage.watched`: one digest per file rule of the policy in force, over the class as written, the tags or decoy paths, `suffix_only` and `except_openers` (not the id, action or mode). `plan` counts, per deny rule of the candidate, the reports that list its signature; any report without it clears `complete`. This replaces the per-class count. It is a second additive event field next to `lineage.opener`; no SQL schema change. Reports written before it count as not recorded.
+- **Recorded opener against today's exceptions.** A recorded key is checked against the file `process.executable` names today wherever an exception could change the answer; a mismatch that changes the answer, or a vanished program with an excepted name, is `Uncertain`, counted, shown, and clears `complete`.
+- **Window.** The store keeps `retention_days + 1` days (today's file included), so the window is clamped to that; the arithmetic saturates.
+
 ## Remaining after this plan
 - The policy archive and the design's exact "watched" test (O7).
 - Kill-test 2 and K-STORE-2 (they need a 30-day store).
