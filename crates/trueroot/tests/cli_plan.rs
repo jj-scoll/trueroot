@@ -17,7 +17,8 @@ use trueroot::{
 };
 use trueroot_common::{InodeKey, fsid};
 use trueroot_events::{
-    Coverage, EntityId, Event, EventId, Lineage, ObjectCoverage, ObjectState, Opener, Process, Tag,
+    Coverage, EntityId, Event, EventId, HookFailure, Lineage, ObjectCoverage, ObjectState, Opener,
+    Process, Tag, Tamper, TamperRecord,
     ecs::{Effective, File, Rule},
 };
 
@@ -582,6 +583,195 @@ fn a_class_the_candidate_drops_is_not_replayable() {
         "{s}"
     );
     assert!(s.contains("Evidence is INCOMPLETE"), "{s}");
+}
+
+/// `plan --since 1h` of the usual candidate after an hour of coverage
+/// reports, each changed by `change`, which gets the report's age in
+/// minutes (0 is the newest).
+fn plan_with(change: impl Fn(u64, &mut Coverage)) -> (i32, String) {
+    let env = Env::new();
+    let mut events = env.coverage(61);
+    for (age, e) in events.iter_mut().enumerate() {
+        change(
+            age as u64,
+            e.lineage.as_mut().unwrap().coverage.as_mut().unwrap(),
+        );
+    }
+    env.fill(events);
+    let candidate = env.candidate();
+    let out = env.plan(&["--since", "1h", "--policy", candidate.to_str().unwrap()]);
+    let s = stdout(&out);
+    (code(&out), format!("{s}\nstderr: {}", stderr(&out)))
+}
+
+#[test]
+fn an_unchanged_hour_of_reports_is_complete() {
+    let (code, s) = plan_with(|_, _| {});
+    assert_eq!(code, 0, "{s}");
+}
+
+#[test]
+fn a_report_with_tamper_is_incomplete_and_named() {
+    // A hard link had one inode in two classes while the record was made,
+    // so neither class held it: a candidate with the same text has the same
+    // signatures and would watch the file once the link is gone.
+    for kind in [
+        Tamper::ObjectInTwoClasses,
+        Tamper::RingGap,
+        Tamper::LinksRemoved,
+        Tamper::LinksReplaced,
+        Tamper::CanaryMissing,
+        Tamper::TraceViewFiltered,
+        Tamper::SymbolViewFiltered,
+    ] {
+        let (code, s) = plan_with(|age, c| {
+            if (10..13).contains(&age) {
+                c.tamper = vec![kind];
+            }
+        });
+        assert_eq!(code, 1, "{kind:?}: {s}");
+        assert!(s.contains("Evidence is INCOMPLETE"), "{kind:?}: {s}");
+        assert!(
+            s.contains(&format!(
+                "3 coverage report(s) with tamper {}",
+                kind.as_str()
+            )),
+            "{kind:?}: {s}"
+        );
+    }
+}
+
+#[test]
+fn a_tamper_the_daemon_latched_in_the_window_is_incomplete() {
+    // No report carries the tamper itself; the newer ones remember it.
+    let at = Timestamp::now() - Duration::from_secs(20 * 60);
+    let (code, s) = plan_with(|age, c| {
+        if age < 20 {
+            c.last_tamper = Some(TamperRecord {
+                kinds: vec![Tamper::LinksRemoved],
+                at,
+            });
+        }
+    });
+    assert_eq!(code, 1, "{s}");
+    assert!(
+        s.contains("20 coverage report(s) with tamper links_removed"),
+        "{s}"
+    );
+
+    // One from before the window says nothing about it.
+    let at = Timestamp::now() - Duration::from_secs(3 * 3600);
+    let (code, s) = plan_with(|_, c| {
+        c.last_tamper = Some(TamperRecord {
+            kinds: vec![Tamper::LinksRemoved],
+            at,
+        });
+    });
+    assert_eq!(code, 0, "{s}");
+}
+
+#[test]
+fn a_kernel_or_daemon_counter_of_lost_records_that_rises_is_incomplete() {
+    type Field = fn(&mut Coverage) -> &mut u64;
+    let counters: [(&str, Field); 6] = [
+        ("kernel_drops.seq_gap", |c| &mut c.kernel_drops.seq_gap),
+        ("kernel_drops.scratch_miss", |c| {
+            &mut c.kernel_drops.scratch_miss
+        }),
+        ("kernel_drops.tgid_map_full", |c| {
+            &mut c.kernel_drops.tgid_map_full
+        }),
+        ("kernel_drops.argv_truncated", |c| {
+            &mut c.kernel_drops.argv_truncated
+        }),
+        ("kernel_drops.ancestor_walk_truncated", |c| {
+            &mut c.kernel_drops.ancestor_walk_truncated
+        }),
+        ("userspace_drops.telemetry", |c| {
+            &mut c.userspace_drops.telemetry
+        }),
+    ];
+    for (name, field) in counters {
+        // 7 before the report 30 minutes old, 10 from it on.
+        let (code, s) = plan_with(|age, c| *field(c) = if age > 30 { 7 } else { 10 });
+        assert_eq!(code, 1, "{name}: {s}");
+        assert!(s.contains(&format!("3 {name}")), "{name}: {s}");
+
+        // A counter that stands still lost nothing in the window.
+        let (code, s) = plan_with(|_, c| *field(c) = 7);
+        assert_eq!(code, 0, "{name}: {s}");
+    }
+}
+
+#[test]
+fn counters_that_bind_enforcement_as_well_do_not_make_it_incomplete() {
+    // A walk the kernel bounds by design ends the same way when it denies.
+    let (code, s) = plan_with(|age, c| {
+        c.kernel_drops.dir_walk_truncated = 1_000 - age;
+        c.kernel_drops.exec = 1_000 - age;
+        c.kernel_drops.exit = 1_000 - age;
+        c.kernel_drops.fork = 1_000 - age;
+        c.kernel_drops.guard_scan_incomplete = 1_000 - age;
+        c.kernel_drops.guard_argv_unreadable = 1_000 - age;
+        c.kernel_drops.file_change = 1_000 - age;
+    });
+    assert_eq!(code, 0, "{s}");
+}
+
+#[test]
+fn a_failed_hook_of_a_deny_rules_class_is_incomplete() {
+    let failed = |hook: &str| {
+        let hook = hook.to_owned();
+        plan_with(move |age, c| {
+            if age < 5 {
+                c.hooks_failed = vec![HookFailure {
+                    hook: hook.clone(),
+                    reason: "did not attach".into(),
+                }];
+            }
+        })
+    };
+    let (code, s) = failed("file_open");
+    assert_eq!(code, 1, "{s}");
+    assert!(
+        s.contains("5 coverage report(s) in which hook file_open"),
+        "{s}"
+    );
+    // A hook no deny rule's class listens on.
+    let (code, s) = failed("inode_unlink");
+    assert_eq!(code, 0, "{s}");
+}
+
+#[test]
+fn an_except_openers_name_that_resolves_to_nothing_is_incomplete() {
+    let env = Env::new();
+    // The tool was the exception while the record was made and is gone
+    // today: the candidate's exception is empty, and the tool's own opens
+    // read as denials decided on a recorded opener.
+    let secret = env.path("guarded/secret");
+    let tool = env.path("bin/tool");
+    let mut events = vec![env.event(&Match {
+        ago_s: 600,
+        exe: &env.path("bin/cat"),
+        path: &secret,
+        object: Some(env.key("guarded/secret")),
+        tags: vec![Tag::Agent],
+        opener: Some(env.key("bin/cat")),
+    })];
+    events.extend(env.coverage(61));
+    env.fill(events);
+    fs::remove_file(&tool).unwrap();
+    let candidate = env.candidate();
+    let out = env.plan(&["--since", "1h", "--policy", candidate.to_str().unwrap()]);
+    let s = stdout(&out);
+    assert_eq!(code(&out), 1, "stdout: {s}\nstderr: {}", stderr(&out));
+    assert!(s.contains("Evidence is INCOMPLETE"), "{s}");
+    assert!(
+        s.contains(&format!(
+            "except_openers entry {tool:?} of rule secrets.agent names no file today"
+        )),
+        "{s}"
+    );
 }
 
 #[test]

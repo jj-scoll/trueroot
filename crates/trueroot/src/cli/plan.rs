@@ -18,7 +18,9 @@ use jiff::Timestamp;
 use serde::Serialize;
 use trueroot_common::{InodeKey, fsid::Mounts};
 use trueroot_events::{Event, Mode};
-use trueroot_policy::{ACTION_DENY, CompiledPolicy, MODE_ENFORCE, Policy, PolicyError, SelfPaths};
+use trueroot_policy::{
+    ACTION_DENY, CompiledPolicy, MODE_ENFORCE, Policy, PolicyError, SelfPaths, Warning,
+};
 
 use super::{EXIT_ERROR, EXIT_PERMISSION, label, report_read_error, sanitize};
 use crate::config::Config;
@@ -36,7 +38,7 @@ pub const EXIT_INCOMPLETE: u8 = 1;
 pub const EXIT_INVALID: u8 = 2;
 
 /// What a replay cannot reproduce, printed with every report.
-const LIMITS: [&str; 7] = [
+const LIMITS: [&str; 9] = [
     "Only matches are recorded: an open that no rule of the policy then in force matched \
      left no record, so a class, path or tag the candidate adds has nothing to replay.",
     "A rule counts as recorded in a coverage report only when the policy then in force had \
@@ -51,7 +53,17 @@ const LIMITS: [&str; 7] = [
      record whose opener key does not fit today's file at its executable's path, or whose \
      executable is gone, is marked uncertain. A program that still exists and is no longer \
      what an except_openers name resolves to (python3 now pointing at another version), \
-     or was replaced and its old inode number reused, is not detected.",
+     or was replaced and its old inode number reused, is not detected, also when the \
+     program was replaced in place as well.",
+    "Not checked: a catalogue change during the window changes who is tagged, so earlier \
+     opens left no record; a file below the kernel's directory walk bound is in no class \
+     (dir_walk_truncated is not counted); an inode that was in two classes is flagged only \
+     when one of them had a deny rule then.",
+    "Counted as loss: a rise in kernel_drops policy_match, seq_gap, scratch_miss, \
+     tgid_map_full, argv_truncated or ancestor_walk_truncated, or in userspace_drops alerts \
+     or telemetry (which also counts events that are no policy match); any tamper in a \
+     report; a failed hook of a deny rule's class. What was lost before the window's first \
+     report is not known.",
     "A record names one hook: a write or exec open recorded as file_open, and the second \
      name of a link or rename, are not replayed.",
     "A record with a bare file name (a file below a tree class's top directory) is placed \
@@ -115,7 +127,7 @@ struct Report {
     /// Nothing below says a record is missing or an answer assumed.
     complete: bool,
     incomplete: Vec<String>,
-    limits: [&'static str; 7],
+    limits: [&'static str; 9],
 }
 
 /// `90`, `90s`, `15m`, `4h` or `7d`, in seconds.
@@ -274,6 +286,48 @@ fn incomplete(r: &Replayed, e: &Evidence, days: &[DayScan], unparsed: u64) -> Ve
         days.iter().filter(|d| d.error.is_some()).count() as u64,
         "day file(s) could not be read",
     );
+    for c in &e.other_lost {
+        why.push(format!(
+            "{} {}: {}",
+            c.count,
+            c.name,
+            match c.name.as_str() {
+                "kernel_drops.seq_gap" => "record(s) the ring buffer reserved and never delivered",
+                "userspace_drops.telemetry" =>
+                    "event(s) the daemon dropped before the store, of any kind, a policy match \
+                     among them or not",
+                "kernel_drops.tgid_map_full" =>
+                    "process(es) with no lineage row, whose threads may have run untagged",
+                _ =>
+                    "exec(s) decided without all of their inputs, which may have left a \
+                      process untagged",
+            }
+        ));
+    }
+    for c in &e.tamper {
+        why.push(format!(
+            "{} coverage report(s) with tamper {}: {}",
+            c.count,
+            c.name,
+            match c.name.as_str() {
+                "object_in_two_classes" =>
+                    "an inode was in two classes, one with a deny rule, so neither class held \
+                     it and its opens left no record",
+                "ring_gap" => "ring records were reserved and never delivered",
+                "links_removed" | "links_replaced" =>
+                    "a hook's link was gone or replaced, so the hook may not have run",
+                "canary_missing" => "the daemon's own canary exec left no record",
+                _ => "the kernel's view of the hooks was filtered, so they may not have run",
+            }
+        ));
+    }
+    for c in &e.hooks_failed {
+        why.push(format!(
+            "{} coverage report(s) in which hook {}, which a deny rule's class listens on, \
+             was not attached",
+            c.count, c.name
+        ));
+    }
     for w in e.rules.iter().filter(|w| w.recorded_reports < e.reports) {
         why.push(format!(
             "rule {} was being recorded in {} of {} coverage reports; what only it would \
@@ -535,14 +589,38 @@ pub fn run(cfg: &Config, since: &str, policy: Option<&Path>, json: bool) -> u8 {
     let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
 
     let replayed = tally.finish(&compiled);
+    let rules = deny_rules(&model);
+    let hooks: Vec<String> = policy_maps::class_hooks(&compiled)
+        .into_iter()
+        .filter(|(class, _)| rules.iter().any(|r| r.class == *class))
+        .flat_map(|(_, hooks)| hooks)
+        .collect();
     let evidence = evidence(
         &points,
         since,
         until,
         cfg.coverage_interval_s,
-        &deny_rules(&model),
+        &rules,
+        &hooks,
     );
-    let incomplete = incomplete(&replayed, &evidence, &scanned.days, unparsed);
+    let mut incomplete = incomplete(&replayed, &evidence, &scanned.days, unparsed);
+    // An exception that names no file today is empty here, whatever it was
+    // while the record was made: no recorded opener can be checked against
+    // it, and that program's own opens read as denials.
+    for w in &compiled.warnings {
+        if let Warning::OpenersNotFound { names, rules } = w {
+            incomplete.push(format!(
+                "except_openers entry {} of rule {} names no file today: the exception is \
+                 empty in this replay, so what that program opened is counted as denied",
+                names
+                    .iter()
+                    .map(|n| format!("{n:?}"))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                rules.join(", ")
+            ));
+        }
+    }
     let report = Report {
         candidate,
         window: Window {

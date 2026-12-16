@@ -105,6 +105,11 @@ Differences from the decisions above, found while building:
 - **A removed program is uncertain whatever its name.** The name test (`excepting`) is gone: `except_openers = ["python3"]` excepted the removed `python3.11`. Where an exception could change the answer and the recorded executable no longer exists, the record is `Uncertain`.
 - **VM scenario.** Its candidate is the shipped policy with the canary rule in enforce mode (it was the canary class alone, which no longer shares a signature with the shipped policy).
 
+### After the third review
+
+- **Loss and tamper the daemon already reports clear "complete".** `plan` read only `kernel_drops.policy_match`, `userspace_drops.alerts`, `store_degraded` and the tier. It now also reads, from the same coverage event: a rise in `kernel_drops.seq_gap`, `scratch_miss`, `tgid_map_full`, `argv_truncated`, `ancestor_walk_truncated` or `userspace_drops.telemetry`; any `tamper` value in a report, or a `last_tamper` from a tick in the window; and `hooks_failed` naming a hook a deny rule's class listens on. `object_in_two_classes` is the hard-link case a signature cannot see: the text is the same and the link is gone. `dir_walk_truncated` is left out on purpose: the bound holds for the kernel that denies too, and the counter rises on every deep open.
+- **An `except_openers` entry that names no file today** makes the exit code 1: the exception is empty in the replay, so the check of recorded openers against it passed for want of anything to compare.
+
 ## Remaining after this plan
 - The policy archive and the design's exact "watched" test (O7).
 - Kill-test 2 and K-STORE-2 (they need a 30-day store).

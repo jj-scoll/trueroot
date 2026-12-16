@@ -223,8 +223,9 @@ sudo trueroot plan --since 7d --policy my-policy.toml # a candidate, as written
 recorded operations the policy would have denied, grouped by executable,
 file, tags and hook, with one event id each for `trueroot explain`. It
 exits 1 and says where when the record cannot speak for the whole window
-(the daemon was not running, records were dropped, a rule of the policy was
-not being recorded then, an excepted program was replaced or removed
+(the daemon was not running, records were dropped or a loss counter rose,
+a coverage report carries tamper or a failed hook, a rule of the policy
+was not being recorded then, an excepted program was replaced or removed
 since). Only matches are recorded, so a rule with tags or exceptions the
 recording policy did not have is reported as not recorded. So is every rule
 once any class or `[web] roots` differs from the recording policy, because
