@@ -12,19 +12,19 @@ use std::fmt::Write as _;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use jiff::Timestamp;
 use serde::Serialize;
 use trueroot_common::{InodeKey, fsid::Mounts};
 use trueroot_events::{Event, Mode};
-use trueroot_policy::{ACTION_DENY, CompiledPolicy, MODE_ENFORCE, PolicyError, SelfPaths};
+use trueroot_policy::{ACTION_DENY, CompiledPolicy, MODE_ENFORCE, Policy, PolicyError, SelfPaths};
 
 use super::{EXIT_ERROR, EXIT_PERMISSION, label, report_read_error, sanitize};
 use crate::config::Config;
 use crate::policy_maps::{self, ACTIVE, SHIPPED, SourceError};
 use crate::replay::{
-    CoveragePoint, Evidence, Replay, Replayed, Tally, Unresolved, deny_classes, evidence,
+    CoveragePoint, Evidence, Replay, Replayed, Tally, Unresolved, deny_rules, evidence,
 };
 use crate::status;
 use crate::store::{DayScan, StoreReader};
@@ -36,11 +36,17 @@ pub const EXIT_INCOMPLETE: u8 = 1;
 pub const EXIT_INVALID: u8 = 2;
 
 /// What a replay cannot reproduce, printed with every report.
-const LIMITS: [&str; 6] = [
+const LIMITS: [&str; 7] = [
     "Only matches are recorded: an open that no rule of the policy then in force matched \
      left no record, so a class, path or tag the candidate adds has nothing to replay.",
-    "\"Guarded\" compares class names with the stored coverage reports; a class that kept \
-     its name while its paths, tags or exceptions changed is not detected.",
+    "A rule counts as recorded in a coverage report only when the policy then in force had \
+     a rule on the same class as written (paths, exclusions, hooks, suffixes) with the same \
+     tags or decoy paths and the same except_openers. Reports from a daemon that did not \
+     yet write these signatures count as not recorded. Files a glob matches may have \
+     changed all the same.",
+    "except_openers are today's files: a record whose opener key does not fit today's file \
+     at its executable's path is marked uncertain; one whose program was renamed, or \
+     replaced and its old inode number reused, is not detected.",
     "A record names one hook: a write or exec open recorded as file_open, and the second \
      name of a link or rename, are not replayed.",
     "A record with a bare file name (a file below a tree class's top directory) is placed \
@@ -104,7 +110,7 @@ struct Report {
     /// Nothing below says a record is missing or an answer assumed.
     complete: bool,
     incomplete: Vec<String>,
-    limits: [&'static str; 6],
+    limits: [&'static str; 7],
 }
 
 /// `90`, `90s`, `15m`, `4h` or `7d`, in seconds.
@@ -135,13 +141,13 @@ fn read(path: &Path) -> Result<String, u8> {
 
 /// Compiles the candidate against this host, as `policy check` does and
 /// with its messages.
-fn compile(shown: &str, src: &str) -> Result<CompiledPolicy, u8> {
+fn compile(shown: &str, src: &str) -> Result<(Policy, CompiledPolicy), u8> {
     match policy_maps::compile_source(src, &SelfPaths::default()) {
-        Ok((_, c)) => {
+        Ok((p, c)) => {
             for w in &c.warnings {
                 eprintln!("{shown}: warning: {}", sanitize(&w.to_string()));
             }
-            Ok(c)
+            Ok((p, c))
         }
         Err(SourceError::Policy(PolicyError::Parse { line, col, message })) => {
             eprintln!("{shown}:{line}:{col}: {}", sanitize(message.trim_end()));
@@ -167,15 +173,16 @@ fn compile(shown: &str, src: &str) -> Result<CompiledPolicy, u8> {
 /// The candidate: `--policy` as written, else the policy in force (the
 /// shipped one when none was ever applied) with every deny rule promoted to
 /// enforce.
-fn candidate(cfg: &Config, file: Option<&Path>) -> Result<(Candidate, CompiledPolicy), u8> {
+fn candidate(cfg: &Config, file: Option<&Path>) -> Result<(Candidate, Policy, CompiledPolicy), u8> {
     if let Some(file) = file {
         let shown = file.display().to_string();
-        let c = compile(&shown, &read(file)?)?;
+        let (p, c) = compile(&shown, &read(file)?)?;
         return Ok((
             Candidate {
                 source: shown,
                 promoted: false,
             },
+            p,
             c,
         ));
     }
@@ -185,7 +192,7 @@ fn candidate(cfg: &Config, file: Option<&Path>) -> Result<(Candidate, CompiledPo
     } else {
         ("shipped policy".to_owned(), SHIPPED.to_owned())
     };
-    let mut c = compile(&shown, &src)?;
+    let (p, mut c) = compile(&shown, &src)?;
     // Promoted after the compile: the question is what these rules would
     // deny, and `policy check` on the edited file is where a rule that
     // cannot be enforced on this host is refused.
@@ -199,6 +206,7 @@ fn candidate(cfg: &Config, file: Option<&Path>) -> Result<(Candidate, CompiledPo
             source: shown,
             promoted: true,
         },
+        p,
         c,
     ))
 }
@@ -225,6 +233,11 @@ fn incomplete(r: &Replayed, e: &Evidence, days: &[DayScan], unparsed: u64) -> Ve
     add(
         r.opener_assumed,
         "record(s) decided without the opener, which was not recorded and matters",
+    );
+    add(
+        r.opener_uncertain,
+        "record(s) whose recorded opener does not fit today's file at the executable's path, \
+         where a rule's except_openers could change the answer",
     );
     add(
         r.skipped.decode_problem + r.skipped.unreadable + unparsed,
@@ -256,11 +269,11 @@ fn incomplete(r: &Replayed, e: &Evidence, days: &[DayScan], unparsed: u64) -> Ve
         days.iter().filter(|d| d.error.is_some()).count() as u64,
         "day file(s) could not be read",
     );
-    for c in e.classes.iter().filter(|c| c.guarded_reports < e.reports) {
+    for w in e.rules.iter().filter(|w| w.recorded_reports < e.reports) {
         why.push(format!(
-            "class {} was guarded by a rule in {} of {} coverage reports; its opens were \
-             not recorded for the rest",
-            c.class, c.guarded_reports, e.reports
+            "rule {} was being recorded in {} of {} coverage reports; what only it would \
+             match was not recorded for the rest and cannot be replayed",
+            w.rule, w.recorded_reports, e.reports
         ));
     }
     why
@@ -306,6 +319,20 @@ fn render(r: &Report) -> String {
             },
             rule.records
         );
+        if let Some(w) = r
+            .evidence
+            .rules
+            .iter()
+            .find(|w| w.rule == rule.rule && w.recorded_reports < r.evidence.reports)
+        {
+            let _ = writeln!(
+                out,
+                "  NOT RECORDED in {} of {} coverage reports: what only this rule would match \
+                 is not in the record and cannot be replayed",
+                r.evidence.reports - w.recorded_reports,
+                r.evidence.reports
+            );
+        }
         for g in &rule.groups {
             let tags: Vec<String> = g.tags.iter().map(label).collect();
             let _ = writeln!(
@@ -330,6 +357,17 @@ fn render(r: &Report) -> String {
                     out,
                     "          opener not recorded: assumes it was not one of the rule's \
                      exceptions{}",
+                    g.if_opener_is_todays_executable.as_deref().map_or_else(
+                        String::new,
+                        |o| format!("; with today's file at that path: {}", sanitize(o))
+                    )
+                );
+            }
+            if g.opener_uncertain {
+                let _ = writeln!(
+                    out,
+                    "          opener uncertain: the recorded key is not today's file at that \
+                     path, and the rule's exceptions are today's files{}",
                     g.if_opener_is_todays_executable.as_deref().map_or_else(
                         String::new,
                         |o| format!("; with today's file at that path: {}", sanitize(o))
@@ -380,12 +418,12 @@ fn render(r: &Report) -> String {
         "  records lost: {} in the kernel, {} in the daemon",
         e.kernel_lost, e.userspace_lost
     );
-    for c in &e.classes {
+    for w in &e.rules {
         let _ = writeln!(
             out,
-            "  class {}: guarded in {} of {} reports",
-            sanitize(&c.class),
-            c.guarded_reports,
+            "  rule {}: recorded in {} of {} reports",
+            sanitize(&w.rule),
+            w.recorded_reports,
             e.reports
         );
     }
@@ -428,7 +466,7 @@ pub fn run(cfg: &Config, since: &str, policy: Option<&Path>, json: bool) -> u8 {
             return EXIT_INVALID;
         }
     };
-    let (candidate, compiled) = match candidate(cfg, policy) {
+    let (candidate, model, compiled) = match candidate(cfg, policy) {
         Ok(c) => c,
         Err(code) => return code,
     };
@@ -436,7 +474,8 @@ pub fn run(cfg: &Config, since: &str, policy: Option<&Path>, json: bool) -> u8 {
         Ok(r) => r,
         Err(e) => return report_read_error(&e),
     };
-    let retention = cfg.retention_days.saturating_mul(86_400);
+    // The store keeps today's file and `retention_days` days before it.
+    let retention = cfg.retention_days.saturating_add(1).saturating_mul(86_400);
     let clamped = wanted > retention;
     if clamped {
         eprintln!(
@@ -446,7 +485,10 @@ pub fn run(cfg: &Config, since: &str, policy: Option<&Path>, json: bool) -> u8 {
         );
     }
     let until = Timestamp::now();
-    let since = until - Duration::from_secs(wanted.min(retention));
+    let span = i64::try_from(wanted.min(retention)).unwrap_or(i64::MAX);
+    let since = until
+        .checked_sub(jiff::SignedDuration::from_secs(span))
+        .unwrap_or(Timestamp::UNIX_EPOCH);
 
     // The file an executable's path names today, for records without an
     // opener; asked once per path.
@@ -466,7 +508,7 @@ pub fn run(cfg: &Config, since: &str, policy: Option<&Path>, json: bool) -> u8 {
     };
 
     let started = Instant::now();
-    let mut replay = Replay::new(&compiled);
+    let mut replay = Replay::new(&compiled).excepting(&model);
     let mut tally = Tally::default();
     let mut points = Vec::new();
     let mut unparsed = 0u64;
@@ -493,7 +535,7 @@ pub fn run(cfg: &Config, since: &str, policy: Option<&Path>, json: bool) -> u8 {
         since,
         until,
         cfg.coverage_interval_s,
-        &deny_classes(&compiled),
+        &deny_rules(&model),
     );
     let incomplete = incomplete(&replayed, &evidence, &scanned.days, unparsed);
     let report = Report {

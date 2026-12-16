@@ -758,8 +758,10 @@ fn plan_predicts_enforced_denials(ctx: &Ctx) -> Result<()> {
         "the shipped rule audits: {}",
         show(&e)
     );
+    // The shipped policy's canary class and rule, in enforce mode.
     let candidate = format!("{WORK}/candidate.toml");
-    write(&candidate, &format!("{CANARY_CLASS}{ENFORCE_POLICY}"))?;
+    let class = CANARY_CLASS.replacen("version = 1", "version = 2", 1);
+    write(&candidate, &format!("{class}{ENFORCE_POLICY}"))?;
 
     // The store is written by the daemon, so the read is retried briefly.
     let args = [
@@ -773,11 +775,16 @@ fn plan_predicts_enforced_denials(ctx: &Ctx) -> Result<()> {
         CONFIG_PATH,
     ];
     let records = |v: &serde_json::Value| v["rules"][0]["records"].as_u64().unwrap_or(0);
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let recorded = |v: &serde_json::Value| {
+        v["evidence"]["rules"][0]["recorded_reports"]
+            .as_u64()
+            .unwrap_or(0)
+    };
+    let deadline = Instant::now() + Duration::from_secs(15);
     let (out, report) = loop {
         let out = ctx.trueroot_cli(&args);
         let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
-        if records(&report) > 0 || Instant::now() >= deadline {
+        if (records(&report) > 0 && recorded(&report) > 0) || Instant::now() >= deadline {
             break (out, report);
         }
         sleep(Duration::from_millis(100));
@@ -810,6 +817,15 @@ fn plan_predicts_enforced_denials(ctx: &Ctx) -> Result<()> {
     ensure!(
         group["opener_assumed"] == false && report["opener_assumed"] == 0,
         "the opener was not recorded: {group}"
+    );
+    // The shipped canary rule has the candidate rule's class, tags and
+    // exceptions and differs in its mode only: the daemon's coverage
+    // reports list its signature, so `plan` reads the rule as recorded.
+    let watch = &report["evidence"]["rules"][0];
+    ensure!(
+        watch["rule"] == "enforce.canary" && recorded(&report) > 0,
+        "no coverage report lists the rule as recorded: {}",
+        report["evidence"]
     );
     // `plan` reads: nothing was handed to the daemon.
     for name in ["active.toml", "pending.toml"] {

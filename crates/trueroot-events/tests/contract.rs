@@ -161,6 +161,7 @@ fn coverage_event() -> Event {
             seed_fixups: 2,
             catalogue_unmatchable: vec!["lt-agent: no such file".into()],
             policy_generation: 7,
+            watched: vec![],
             scan_backlog: Some(12),
             skipped_by_size: None,
             tamper: vec![],
@@ -769,6 +770,25 @@ fn policy_match_opener_is_additive() {
     let v = serde_json::to_value(&e).unwrap();
     assert_eq!(v["lineage"]["opener"]["device"], "259");
     assert_eq!(v["lineage"]["opener"]["inode"], "18446744073709551615");
+    let back: Event = serde_json::from_value(v).unwrap();
+    assert_eq!(back, e);
+}
+
+/// `trueroot plan`: the rule signatures of a coverage event are additive.
+#[test]
+fn coverage_watched_is_additive() {
+    let golden = include_str!("golden/coverage.json");
+    let old: Event = serde_json::from_str(golden).unwrap();
+    let c = old.lineage.as_ref().unwrap().coverage.as_ref().unwrap();
+    assert!(c.watched.is_empty());
+    assert_eq!(pretty(&old), golden);
+    assert!(!golden.contains("\"watched\""));
+
+    let mut e = coverage_event();
+    let c = e.lineage.as_mut().unwrap().coverage.as_mut().unwrap();
+    c.watched = vec!["00ff00ff00ff00ff".into()];
+    let v = serde_json::to_value(&e).unwrap();
+    assert_eq!(v["lineage"]["coverage"]["watched"][0], "00ff00ff00ff00ff");
     let back: Event = serde_json::from_value(v).unwrap();
     assert_eq!(back, e);
 }

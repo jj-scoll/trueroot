@@ -17,17 +17,18 @@
 //!   matched left nothing to replay ([`evidence`] reports what the stored
 //!   coverage events say about that).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use jiff::Timestamp;
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use trueroot_common::{
     CLASS_EXCLUDED, DIR_WALK_DEPTH, DirClass, InodeKey, MAX_RULES_PER_CLASS, NameKey,
     UntaggedEntry, hook_bit,
 };
-use trueroot_events::{Effective, Event, EventId, Mode, ObjectState, Tag};
+use trueroot_events::{Effective, Event, EventId, Mode, Tag};
 use trueroot_policy::{
-    ACTION_DENY, CompiledPolicy, Decision, MODE_ENFORCE, SELF_CLASS, evaluate_name,
+    ACTION_DENY, Action, CompiledPolicy, Decision, MODE_ENFORCE, Policy, SELF_CLASS, evaluate_name,
     evaluate_untagged,
 };
 
@@ -147,6 +148,14 @@ pub enum OpenerBasis {
     /// the outcome assumes the opener was not one of them. `today` is the
     /// outcome for the file `process.executable` names now, when it differs.
     Assumed { today: Option<Outcome> },
+    /// The record holds the opener's key, a rule that could match has
+    /// `except_openers`, and the key does not fit the file that
+    /// `process.executable` names now: the program was replaced since (a
+    /// package update gives it a new inode), or the key now belongs to
+    /// another file. The candidate's exceptions are today's keys, so the
+    /// outcome may be wrong. `today` is the outcome for today's file, when
+    /// there is one and it differs.
+    Uncertain { today: Option<Outcome> },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -178,6 +187,12 @@ pub struct Replay<'a> {
     /// The rules that apply on a set of hook bits: the candidate with every
     /// other rule's tag mask cleared, so slots keep their index.
     views: HashMap<u32, CompiledPolicy>,
+    /// File names of the candidate's `except_openers` entries.
+    excepted: HashSet<String>,
+}
+
+fn file_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
 }
 
 fn by_path(v: &[(InodeKey, std::path::PathBuf)]) -> HashMap<String, InodeKey> {
@@ -198,7 +213,21 @@ impl<'a> Replay<'a> {
             untagged: c.untagged_obj.iter().copied().collect(),
             untagged_by_path: by_path(&c.untagged_paths),
             views: HashMap::new(),
+            excepted: HashSet::new(),
         }
+    }
+
+    /// Gives the replay the names `p`'s rules except, which decide whether a
+    /// recorded executable that no longer exists could have been one.
+    #[must_use]
+    pub fn excepting(mut self, p: &Policy) -> Self {
+        self.excepted = p
+            .rule
+            .iter()
+            .flat_map(|r| &r.except_openers)
+            .map(|name| file_name(name).to_owned())
+            .collect();
+        self
     }
 
     /// The candidate's class of the recorded object, as the kernel's
@@ -300,6 +329,7 @@ impl<'a> Replay<'a> {
         };
         let on = on_bits(r.hook);
         let c = self.c;
+        let excepted_name = self.excepted.contains(file_name(&r.executable));
         // What the candidate decides when the opener's key is `opener`.
         let eval: Box<dyn Fn(InodeKey) -> Outcome + '_> = if r.tags.is_empty() {
             // The kernel's untagged branch: decoys, on `file_open` only.
@@ -333,13 +363,39 @@ impl<'a> Replay<'a> {
             let view = self.view(on);
             Box::new(move |opener| outcome(evaluate_name(view, class, tags, opener, Some(name))))
         };
-        if let Some(opener) = r.opener {
-            return Decided {
-                outcome: eval(opener),
-                opener: OpenerBasis::Recorded,
-            };
-        }
         let assumed = eval(NO_OPENER);
+        if let Some(opener) = r.opener {
+            let got = eval(opener);
+            let basis = |opener| Decided {
+                outcome: got,
+                opener,
+            };
+            // The candidate's exceptions are the keys its `except_openers`
+            // have today, and the record's key is from then. Where an
+            // exception could change the answer, the two must be the same
+            // file: the one `process.executable` names.
+            if got == assumed && c.openers.iter().all(|o| eval(o.exe) == got) {
+                return basis(OpenerBasis::Recorded);
+            }
+            let now = today(&r.executable);
+            if now.contains(&opener) {
+                return basis(OpenerBasis::Recorded);
+            }
+            if now.is_empty() {
+                // The program is gone. Its key cannot be checked when it
+                // has an excepted name, or when the key is an exception's
+                // today.
+                return basis(if excepted_name || got != assumed {
+                    OpenerBasis::Uncertain { today: None }
+                } else {
+                    OpenerBasis::Recorded
+                });
+            }
+            return basis(match now.into_iter().map(&eval).find(|o| *o != got) {
+                Some(o) => OpenerBasis::Uncertain { today: Some(o) },
+                None => OpenerBasis::Recorded,
+            });
+        }
         // The opener matters when one of the candidate's excepted
         // executables would get another answer.
         if c.openers.iter().all(|o| eval(o.exe) == assumed) {
@@ -392,8 +448,13 @@ pub struct Group {
     /// The opener was not recorded and a rule here has `except_openers`:
     /// the rows assume the opener was not an exception.
     pub opener_assumed: bool,
-    /// With `opener_assumed`: what the candidate decides when the opener is
-    /// the file the executable's path names today, when that differs.
+    /// The recorded opener key does not fit today's file at the
+    /// executable's path and a rule here has `except_openers`: the rows may
+    /// be wrong either way.
+    pub opener_uncertain: bool,
+    /// With `opener_assumed` or `opener_uncertain`: what the candidate
+    /// decides when the opener is the file the executable's path names
+    /// today, when that differs.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub if_opener_is_todays_executable: Option<String>,
 }
@@ -441,6 +502,10 @@ pub struct Replayed {
     pub skipped: Skipped,
     /// Rows whose outcome assumes an opener (`Group::opener_assumed`).
     pub opener_assumed: u64,
+    /// Records, whatever their outcome, whose recorded opener key does not
+    /// fit today's file where that could change the outcome
+    /// ([`OpenerBasis::Uncertain`]).
+    pub opener_uncertain: u64,
 }
 
 /// Rule, executable, path, tag mask, hook, opener basis.
@@ -456,6 +521,7 @@ pub struct Tally {
     unresolved: BTreeMap<(Unresolved, String), UnresolvedGroup>,
     skipped: Skipped,
     opener_assumed: u64,
+    opener_uncertain: u64,
 }
 
 /// `deny by rule x`, `no match`, ...: an outcome in words.
@@ -486,6 +552,8 @@ impl Tally {
             Err(Skip::Unreadable) => return self.skipped.unreadable += 1,
         };
         let d = replay.decide(&r, today);
+        let uncertain = matches!(d.opener, OpenerBasis::Uncertain { .. });
+        self.opener_uncertain += u64::from(uncertain);
         let rule = match d.outcome {
             Outcome::WouldDeny { rule } | Outcome::WouldAudit { rule } => rule,
             Outcome::Allow { .. } => return self.allowed += 1,
@@ -524,8 +592,10 @@ impl Tally {
             recorded: BTreeMap::new(),
             example: r.id,
             opener_assumed: assumed,
+            opener_uncertain: uncertain,
             if_opener_is_todays_executable: match d.opener {
-                OpenerBasis::Assumed { today: Some(o) } => Some(words(replay.c, o)),
+                OpenerBasis::Assumed { today: Some(o) }
+                | OpenerBasis::Uncertain { today: Some(o) } => Some(words(replay.c, o)),
                 _ => None,
             },
         });
@@ -578,6 +648,7 @@ impl Tally {
             unresolved: self.unresolved.into_values().collect(),
             skipped: self.skipped,
             opener_assumed: self.opener_assumed,
+            opener_uncertain: self.opener_uncertain,
         }
     }
 }
@@ -585,12 +656,58 @@ impl Tally {
 // ---------------------------------------------------------------------------
 // Evidence
 
+/// One signature per file rule of `p`, as `(rule id, signature)` in rule id
+/// order.
+///
+/// A signature is a digest of what decides whether an operation leaves a
+/// `policy_match` record under the rule: its class as written (paths,
+/// exclusions, hooks, suffixes, read as policy version 1 or 2), its tags or
+/// decoy paths, `suffix_only` and its `except_openers`. The rule's id, action and mode are not in it: an
+/// allow match is recorded too, and audit records what enforce denies. Two
+/// policies whose rules have the same signature record the same operations
+/// for it, as far as the policy text decides (the files a glob matches may
+/// differ).
+pub fn watch_signatures(p: &Policy) -> Vec<(String, String)> {
+    fn sorted<T: std::fmt::Debug>(v: &[T]) -> Vec<String> {
+        let mut v: Vec<String> = v.iter().map(|x| format!("{x:?}")).collect();
+        v.sort();
+        v.dedup();
+        v
+    }
+    let mut out: Vec<(String, String)> = p
+        .rule
+        .iter()
+        .filter_map(|r| {
+            let class = p.object_class.iter().find(|c| c.id == r.object_class)?;
+            let text = format!(
+                "watch 1\nv2 {}\npaths {:?}\nexclude {:?}\nhooks {:?}\nsuffixes {:?}\ntags {:?}\n\
+                 untagged {:?}\nsuffix_only {}\nexcept {:?}\n",
+                p.version >= 2,
+                sorted(&class.paths),
+                sorted(&class.exclude),
+                class.hook_set(),
+                sorted(&class.suffixes),
+                sorted(&r.tags),
+                sorted(&r.untagged_paths),
+                r.suffix_only,
+                sorted(&r.except_openers),
+            );
+            let digest = Sha256::digest(text.as_bytes());
+            let hex: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
+            Some((r.id.clone(), hex))
+        })
+        .collect();
+    out.sort();
+    out
+}
+
 /// What one stored coverage event says about the record.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CoveragePoint {
     pub at: Timestamp,
-    /// Classes of the policy then in force that a deny rule guarded.
-    pub guarded: Vec<String>,
+    /// The signatures of the file rules then in force (`coverage.watched`);
+    /// empty in a report from a daemon that did not write them.
+    pub watched: Vec<String>,
     /// `kernel_drops.policy_match`: match records the ring buffer refused.
     pub kernel_lost: u64,
     /// `userspace_drops.alerts`: alerts the store's queue refused.
@@ -605,12 +722,7 @@ impl CoveragePoint {
         let c = e.lineage.as_ref()?.coverage.as_ref()?;
         Some(Self {
             at: e.timestamp,
-            guarded: c
-                .objects
-                .iter()
-                .filter(|o| o.state != ObjectState::Uncovered)
-                .map(|o| o.class.clone())
-                .collect(),
+            watched: c.watched.clone(),
             kernel_lost: c.kernel_drops.policy_match,
             userspace_lost: c.userspace_drops.alerts,
             store_degraded: c.store_degraded,
@@ -626,11 +738,23 @@ pub struct Gap {
     pub to: Timestamp,
 }
 
-/// How many coverage reports listed a class as guarded by a deny rule.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct ClassWatch {
+/// A deny rule of the candidate and the signature of what it records.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WatchedRule {
+    pub rule: String,
     pub class: String,
-    pub guarded_reports: u64,
+    pub signature: String,
+}
+
+/// In how many coverage reports a rule of the candidate was being recorded:
+/// the policy then in force had a rule on the same class (as written), with
+/// the same tags or decoys and the same `except_openers`. In any other
+/// report the operations only this rule would match left no record.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct RuleWatch {
+    pub rule: String,
+    pub class: String,
+    pub recorded_reports: u64,
 }
 
 /// How much of the window the record can speak for.
@@ -649,13 +773,13 @@ pub struct Evidence {
     pub store_degraded_reports: u64,
     /// Reports from a host below tier T2, where no file hook runs.
     pub below_t2_reports: u64,
-    /// One entry per class of the candidate that has a deny rule.
-    pub classes: Vec<ClassWatch>,
+    /// One entry per deny rule of the candidate, untagged rules included.
+    pub rules: Vec<RuleWatch>,
 }
 
 impl Evidence {
     /// Nothing here says a record is missing: no gap, no counted loss, and
-    /// every class guarded in every report.
+    /// every deny rule of the candidate recorded in every report.
     pub fn complete(&self) -> bool {
         self.reports > 0
             && self.gaps.is_empty()
@@ -664,20 +788,20 @@ impl Evidence {
             && self.store_degraded_reports == 0
             && self.below_t2_reports == 0
             && self
-                .classes
+                .rules
                 .iter()
-                .all(|c| c.guarded_reports == self.reports)
+                .all(|r| r.recorded_reports == self.reports)
     }
 }
 
 /// Reads `points` (in time order) as evidence for `since..=until`.
-/// `classes` are the candidate's classes that have a deny rule.
+/// `rules` are the candidate's deny rules ([`deny_rules`]).
 pub fn evidence(
     points: &[CoveragePoint],
     since: Timestamp,
     until: Timestamp,
     interval_s: u64,
-    classes: &[String],
+    rules: &[WatchedRule],
 ) -> Evidence {
     let mut points: Vec<&CoveragePoint> = points.iter().collect();
     points.sort_by_key(|p| p.at);
@@ -685,11 +809,15 @@ pub fn evidence(
         .saturating_mul(2);
     let mut e = Evidence {
         reports: points.len() as u64,
-        classes: classes
+        rules: rules
             .iter()
-            .map(|class| ClassWatch {
-                class: class.clone(),
-                guarded_reports: 0,
+            .map(|r| RuleWatch {
+                rule: r.rule.clone(),
+                class: r.class.clone(),
+                recorded_reports: points
+                    .iter()
+                    .filter(|p| p.watched.contains(&r.signature))
+                    .count() as u64,
             })
             .collect(),
         ..Evidence::default()
@@ -715,27 +843,23 @@ pub fn evidence(
     for p in &points {
         e.store_degraded_reports += u64::from(p.store_degraded);
         e.below_t2_reports += u64::from(!p.t2);
-        for c in &mut e.classes {
-            c.guarded_reports += u64::from(p.guarded.contains(&c.class));
-        }
     }
     e
 }
 
-/// The classes of `c` a deny rule guards, in class id order.
-pub fn deny_classes(c: &CompiledPolicy) -> Vec<String> {
-    let mut ids: Vec<u32> = c
-        .rules
-        .iter()
-        .filter(|(_, set)| {
-            let n = (set.n as usize).min(MAX_RULES_PER_CLASS);
-            set.rules[..n].iter().any(|e| e.action == ACTION_DENY)
+/// The deny rules of `p`, tagged and untagged, in rule id order, each with
+/// its [`watch_signatures`] entry.
+pub fn deny_rules(p: &Policy) -> Vec<WatchedRule> {
+    watch_signatures(p)
+        .into_iter()
+        .filter_map(|(id, signature)| {
+            let r = p.rule.iter().find(|r| r.id == id)?;
+            (r.action == Action::Deny).then(|| WatchedRule {
+                rule: id,
+                class: r.object_class.clone(),
+                signature,
+            })
         })
-        .map(|(id, _)| *id)
-        .collect();
-    ids.sort_unstable();
-    ids.iter()
-        .filter_map(|id| c.class_name(*id).map(str::to_owned))
         .collect()
 }
 
@@ -744,9 +868,7 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::time::Duration;
 
-    use trueroot_events::{
-        Coverage, EntityId, File, Lineage, ObjectCoverage, Opener, Process, Rule,
-    };
+    use trueroot_events::{Coverage, EntityId, File, Lineage, Opener, Process, Rule};
     use trueroot_policy::{Matches, Resolver, compile, parse};
 
     use super::*;
@@ -1068,17 +1190,77 @@ action = "deny"
         let d = decide(&c, &rec());
         assert_eq!(d.opener, OpenerBasis::Recorded);
         // `ssh` is the rule's exception: nothing else matches AGENT.
-        let d = decide(
-            &c,
-            &Recorded {
-                opener: Some(SSH),
-                ..rec()
-            },
-        );
+        let ssh = Recorded {
+            executable: "/usr/bin/ssh".into(),
+            opener: Some(SSH),
+            ..rec()
+        };
+        let d = Replay::new(&c).decide(&ssh, &|_| vec![SSH]);
         assert_eq!(
             (d.outcome, d.opener),
             (Outcome::NoMatch, OpenerBasis::Recorded)
         );
+    }
+
+    #[test]
+    fn a_recorded_opener_that_todays_file_contradicts_is_uncertain() {
+        let c = compiled();
+        let p = parse(POLICY).unwrap();
+        let deny = Outcome::WouldDeny {
+            rule: rule(&c, "keys.agent"),
+        };
+        let ask = |r: &Recorded, today: Vec<InodeKey>| {
+            let d = Replay::new(&c).excepting(&p).decide(r, &|_| today.clone());
+            (d.outcome, d.opener)
+        };
+        // `ssh` was updated in the window: the record has its old inode,
+        // which is no exception of the candidate compiled today.
+        let old_ssh = Recorded {
+            executable: "/usr/bin/ssh".into(),
+            opener: Some(key(900)),
+            ..rec()
+        };
+        assert_eq!(
+            ask(&old_ssh, vec![SSH]),
+            (
+                deny,
+                OpenerBasis::Uncertain {
+                    today: Some(Outcome::NoMatch)
+                }
+            )
+        );
+        // The excepted program is gone: its key cannot be checked.
+        assert_eq!(
+            ask(&old_ssh, vec![]),
+            (deny, OpenerBasis::Uncertain { today: None })
+        );
+        // Another program, replaced or removed since: no exception either
+        // way, so the answer stands.
+        assert_eq!(ask(&rec(), vec![key(901)]), (deny, OpenerBasis::Recorded));
+        assert_eq!(ask(&rec(), vec![]), (deny, OpenerBasis::Recorded));
+        // The recorded key is an exception today, and the program that had
+        // it is another one: the inode number was reused.
+        let reused = Recorded {
+            opener: Some(SSH),
+            ..rec()
+        };
+        assert_eq!(
+            ask(&reused, vec![CAT]),
+            (
+                Outcome::NoMatch,
+                OpenerBasis::Uncertain { today: Some(deny) }
+            )
+        );
+        assert_eq!(
+            ask(&reused, vec![]),
+            (Outcome::NoMatch, OpenerBasis::Uncertain { today: None })
+        );
+        // A rule without exceptions does not read the opener.
+        let install = Recorded {
+            tags: vec![Tag::PkgInstall],
+            ..old_ssh
+        };
+        assert_eq!(ask(&install, vec![SSH]).1, OpenerBasis::Recorded);
     }
 
     #[test]
@@ -1344,10 +1526,130 @@ action = "deny"
         );
     }
 
+    #[test]
+    fn an_uncertain_opener_is_counted_whatever_the_outcome() {
+        let c = compiled();
+        let p = parse(POLICY).unwrap();
+        let mut replay = Replay::new(&c).excepting(&p);
+        let mut t = Tally::default();
+        let mut by = |exe: &str, opener: InodeKey, today: InodeKey| {
+            let mut e = event(
+                Timestamp::now(),
+                exe,
+                "/home/u/.ssh/id_ed25519",
+                ID,
+                vec![Tag::Agent],
+            );
+            e.lineage.as_mut().unwrap().opener = Some(Opener {
+                device: opener.dev.to_string(),
+                inode: opener.ino.to_string(),
+            });
+            t.add(&mut replay, &e, &|_| vec![today]);
+        };
+        // Listed as a deny that today's `ssh` would not get.
+        by("/usr/bin/ssh", key(900), SSH);
+        // Not listed (no match), and as uncertain.
+        by("/usr/bin/cat", SSH, CAT);
+        let r = t.finish(&c);
+        assert_eq!(r.opener_uncertain, 2);
+        assert_eq!(r.opener_assumed, 0);
+        let g = &r.rules[1].groups[0];
+        assert!(g.opener_uncertain && !g.opener_assumed);
+        assert_eq!(
+            g.if_opener_is_todays_executable.as_deref(),
+            Some("no match")
+        );
+    }
+
+    fn sig(policy: &str, rule: &str) -> String {
+        watch_signatures(&parse(policy).unwrap())
+            .into_iter()
+            .find(|(id, _)| id == rule)
+            .unwrap_or_else(|| panic!("no signature for {rule}"))
+            .1
+    }
+
+    #[test]
+    fn a_signature_covers_what_decides_whether_a_record_is_written() {
+        let all = watch_signatures(&parse(POLICY).unwrap());
+        let ids: Vec<&str> = all.iter().map(|(id, _)| id.as_str()).collect();
+        // Every file rule, allow and untagged rules included, by id.
+        assert_eq!(
+            ids,
+            [
+                "decoy.read",
+                "keys.agent",
+                "keys.install",
+                "keys.pm",
+                "units.agent"
+            ]
+        );
+        let base = sig(POLICY, "keys.agent");
+        assert!(!base.is_empty() && base.len() <= 32, "{base}");
+        // Not the mode, the action or the id.
+        let same = POLICY
+            .replacen("mode = \"enforce\"", "mode = \"audit\"", 1)
+            .replace("id = \"keys.agent\"", "id = \"renamed\"");
+        assert_eq!(sig(&same, "renamed"), base);
+        // The tags, the exceptions, the class's hooks and its paths.
+        for (from, to) in [
+            ("tags = [\"AGENT\"]", "tags = [\"AGENT\", \"ORPHAN_OF\"]"),
+            ("except_openers = [\"/usr/bin/ssh\"]", "except_openers = []"),
+            (
+                "id = \"keys\"\nhook = \"file_open\"",
+                "id = \"keys\"\nhooks = [\"file_open\", \"write\"]",
+            ),
+            (
+                "\"/home/u/.ssh/new_key\"]",
+                "\"/home/u/.ssh/new_key\", \"/home/u/.ssh/more\"]",
+            ),
+        ] {
+            assert!(POLICY.contains(from), "{from}");
+            let changed = POLICY.replacen(from, to, 1);
+            assert_ne!(sig(&changed, "keys.agent"), base, "{from} -> {to}");
+        }
+        // Two rules that differ only in their tags differ.
+        assert_ne!(sig(POLICY, "keys.install"), base);
+        // A path means another thing in policy version 1.
+        let v2 = "version = 2\n[[object_class]]\nid = \"c\"\nhook = \"file_open\"\n\
+                  paths = [\"/srv/decoy\"]\n[[rule]]\nid = \"r\"\nobject_class = \"c\"\n\
+                  tags = [\"AGENT\"]\naction = \"deny\"\n";
+        let v1 = v2.replacen("version = 2", "version = 1", 1);
+        assert_ne!(sig(&v1, "r"), sig(v2, "r"));
+    }
+
+    #[test]
+    fn deny_rules_lists_tagged_and_untagged_deny_rules_with_their_signatures() {
+        let p = parse(POLICY).unwrap();
+        let got: Vec<(String, String)> = deny_rules(&p)
+            .into_iter()
+            .map(|r| {
+                assert_eq!(r.signature, sig(POLICY, &r.rule));
+                (r.rule, r.class)
+            })
+            .collect();
+        let want = [
+            ("decoy.read", "decoys"),
+            ("keys.agent", "keys"),
+            ("keys.install", "keys"),
+            ("units.agent", "units"),
+        ]
+        .map(|(r, c)| (r.to_owned(), c.to_owned()));
+        assert_eq!(got, want);
+    }
+
+    fn watched(rule: &str, signature: &str) -> WatchedRule {
+        WatchedRule {
+            rule: rule.into(),
+            class: "keys".into(),
+            signature: signature.into(),
+        }
+    }
+
     fn point(at: Timestamp, guarded: &[&str], kernel_lost: u64) -> CoveragePoint {
         CoveragePoint {
             at,
-            guarded: guarded.iter().map(|s| (*s).to_owned()).collect(),
+            watched: guarded.iter().map(|s| (*s).to_owned()).collect(),
             kernel_lost,
             userspace_lost: 0,
             store_degraded: false,
@@ -1356,26 +1658,46 @@ action = "deny"
     }
 
     #[test]
-    fn evidence_is_complete_only_without_gaps_losses_and_unwatched_classes() {
+    fn evidence_is_complete_only_without_gaps_losses_and_unrecorded_rules() {
         let until = Timestamp::now();
         let min = |m: u64| until - Duration::from_secs(60 * (10 - m));
         let since = min(0);
-        let classes = ["keys".to_owned()];
+        let classes = [watched("keys.agent", "aa")];
         let every_minute: Vec<CoveragePoint> =
-            (0..=10).map(|m| point(min(m), &["keys"], 5)).collect();
+            (0..=10).map(|m| point(min(m), &["aa", "zz"], 5)).collect();
         let e = evidence(&every_minute, since, until, 60, &classes);
         assert_eq!(e.reports, 11);
         assert_eq!(e.gaps, []);
         // A counter that does not move lost nothing in the window.
         assert_eq!((e.kernel_lost, e.userspace_lost), (0, 0));
         assert_eq!(
-            e.classes,
-            [ClassWatch {
+            e.rules,
+            [RuleWatch {
+                rule: "keys.agent".into(),
                 class: "keys".into(),
-                guarded_reports: 11
+                recorded_reports: 11
             }]
         );
         assert!(e.complete());
+
+        // A rule whose signature no report lists (new tags, new hooks, an
+        // untagged rule the record did not have, or reports from a daemon
+        // that wrote no signatures) was not being recorded.
+        let new = [watched("keys.agent", "aa"), watched("keys.new", "bb")];
+        let e = evidence(&every_minute, since, until, 60, &new);
+        assert_eq!(e.gaps, []);
+        assert_eq!(
+            e.rules
+                .iter()
+                .map(|r| (r.rule.as_str(), r.recorded_reports))
+                .collect::<Vec<_>>(),
+            [("keys.agent", 11), ("keys.new", 0)]
+        );
+        assert!(!e.complete());
+        let unsigned: Vec<CoveragePoint> = (0..=10).map(|m| point(min(m), &[], 5)).collect();
+        let e = evidence(&unsigned, since, until, 60, &classes);
+        assert_eq!(e.rules[0].recorded_reports, 0);
+        assert!(!e.complete());
 
         // Minutes 3 to 6 are missing: one gap, from report 2 to report 7.
         let holed: Vec<CoveragePoint> = every_minute
@@ -1419,13 +1741,13 @@ action = "deny"
     fn evidence_counts_losses_between_reports_and_across_a_restart() {
         let until = Timestamp::now();
         let min = |m: u64| until - Duration::from_secs(60 * (3 - m));
-        let classes = ["keys".to_owned(), "units".to_owned()];
+        let classes = [watched("keys.agent", "aa"), watched("units.agent", "bb")];
         let mut points = vec![
-            point(min(0), &["keys", "units"], 5),
-            point(min(1), &["keys", "units"], 8),
+            point(min(0), &["aa", "bb"], 5),
+            point(min(1), &["aa", "bb"], 8),
             // The daemon restarted: the counter starts again, and 2 is new.
-            point(min(2), &["keys"], 2),
-            point(min(3), &["keys"], 2),
+            point(min(2), &["aa"], 2),
+            point(min(3), &["aa"], 2),
         ];
         points[3].userspace_lost = 4;
         points[3].store_degraded = true;
@@ -1435,53 +1757,36 @@ action = "deny"
         assert_eq!(e.userspace_lost, 4);
         assert_eq!((e.store_degraded_reports, e.below_t2_reports), (1, 1));
         assert_eq!(
-            e.classes
+            e.rules
                 .iter()
-                .map(|c| (c.class.as_str(), c.guarded_reports))
+                .map(|r| (r.rule.as_str(), r.recorded_reports))
                 .collect::<Vec<_>>(),
-            [("keys", 4), ("units", 2)]
+            [("keys.agent", 4), ("units.agent", 2)]
         );
         assert!(!e.complete());
     }
 
     #[test]
-    fn a_coverage_event_gives_its_guarded_classes_and_counters() {
+    fn a_coverage_event_gives_its_rule_signatures_and_counters() {
         let at = Timestamp::now();
         let mut cov = Coverage {
             tier: "T2".into(),
+            watched: vec!["aa".into(), "bb".into()],
             ..Coverage::default()
         };
         cov.kernel_drops.policy_match = 9;
         cov.userspace_drops.alerts = 2;
-        cov.objects = vec![
-            ObjectCoverage {
-                class: "keys".into(),
-                state: ObjectState::Audit,
-                reason: String::new(),
-            },
-            ObjectCoverage {
-                class: "idle".into(),
-                state: ObjectState::Uncovered,
-                reason: String::new(),
-            },
-        ];
         let p = CoveragePoint::from_event(&Event::coverage(at, EventId::new_at(at), cov)).unwrap();
         assert_eq!(
             p,
             CoveragePoint {
                 at,
-                guarded: vec!["keys".into()],
+                watched: vec!["aa".into(), "bb".into()],
                 kernel_lost: 9,
                 userspace_lost: 2,
                 store_degraded: false,
                 t2: true,
             }
         );
-    }
-
-    #[test]
-    fn deny_classes_lists_classes_a_deny_rule_guards() {
-        // `decoys` has only an untagged rule, which takes no rule slot.
-        assert_eq!(deny_classes(&compiled()), ["keys", "units"]);
     }
 }

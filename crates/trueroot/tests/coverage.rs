@@ -253,6 +253,16 @@ fn status_none_at_tx() {
 }
 
 #[test]
+fn rule_signatures_reach_the_event() {
+    let (mut t, _) = tracker();
+    let mut s = t2();
+    assert!(cov(&t.tick(s.clone()).unwrap()).watched.is_empty());
+    let (mut t, _) = tracker();
+    s.watched = vec!["0a".into(), "0b".into()];
+    assert_eq!(cov(&t.tick(s).unwrap()).watched, ["0a", "0b"]);
+}
+
+#[test]
 fn objects_passed_through_verbatim() {
     let (mut t, _) = tracker();
     let objects = vec![
@@ -1368,6 +1378,14 @@ mod daemon_side {
             state: ObjectState::Enforce,
             reason: "enforce-mode deny rule".into(),
         }
+    }
+
+    #[test]
+    fn the_applied_policys_rule_signatures_are_in_the_snapshot() {
+        let mut s = open_status();
+        s.policy.watched = vec!["0a".into()];
+        let snap = snapshot_from_status(&s, (0, 0), vec![], Enforce::Armed);
+        assert_eq!(snap.watched, ["0a"]);
     }
 
     /// A class reads `audit` when a hook it listens on is not attached

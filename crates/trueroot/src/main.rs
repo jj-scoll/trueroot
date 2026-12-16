@@ -40,8 +40,14 @@ Exit codes:
 
 const PLAN_EXIT: &str = "\
 Exit codes:
-  0   replayed; the record covers the whole window for every rule
-  1   replayed, but the evidence is incomplete (the output says where)
+  0   replayed, and nothing found says a record is missing or an answer
+      uncertain: coverage reports span the window with no counted loss,
+      every deny rule of the policy was being recorded in each of them
+      (same class definition, tags or decoys, and except_openers), every
+      record was placed, and every opener that matters fits today's file
+  1   replayed, but one of those does not hold (the output says which);
+      also the result on a store written before coverage reports carried
+      rule signatures
   2   the candidate policy is invalid, or --since is not a duration
   4   no data: the store does not exist
   70  other error (corrupt store)
