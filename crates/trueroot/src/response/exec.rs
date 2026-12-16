@@ -18,7 +18,7 @@ use super::sock::{Command, Handler, Peer, Request, refused_unread};
 use super::state::{ActionRecord, Actions};
 use super::target::{self, Refusal};
 use super::{Enumerator, Marks, MemberRec, Signaller, kill, lease, pidfd};
-use crate::loader::{RESP_BPRM, RESP_TASK_ALLOC};
+use crate::loader::{INHERIT_TASK_ALLOC, INHERIT_TWIN, RESP_BPRM, RESP_TASK_ALLOC};
 use crate::status::{LastAction, MarkStatus, ResponseStatus};
 use crate::task_storage::TaskStorageMap;
 
@@ -678,6 +678,21 @@ pub fn closure_of(hooks_attached: &[String]) -> Closure {
     }
 }
 
+/// The hook of the fork program, which gives a new task its lineage on
+/// `sched_process_fork`.
+pub const FORK_HOOK: &str = "sched_process_fork";
+
+/// The attached hooks that give a new task its lineage, in the order they
+/// run for one fork: the program on `task_alloc` (the fork deny, the
+/// inherit-only program, or its fentry twin), then the fork program.
+pub fn inheritance_of(hooks_attached: &[String]) -> Vec<String> {
+    [RESP_TASK_ALLOC, INHERIT_TASK_ALLOC, INHERIT_TWIN, FORK_HOOK]
+        .into_iter()
+        .filter(|hook| hooks_attached.iter().any(|h| h == hook))
+        .map(str::to_owned)
+        .collect()
+}
+
 fn closure_str(c: Closure) -> &'static str {
     match c {
         Closure::Full => "full",
@@ -1011,6 +1026,37 @@ mod tests {
         );
         // The exec deny alone closes nothing: members still fork.
         assert_eq!(closure_of(&hooks(&["resp_bprm"])), Closure::None);
+    }
+
+    #[test]
+    fn inheritance_lists_the_attached_lineage_writers_in_run_order() {
+        let hooks = |names: &[&str]| names.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
+        let of = |names: &[&str]| inheritance_of(&hooks(names));
+        // T2: the fork deny writes the lineage before the fork program.
+        assert_eq!(
+            of(&["sched_process_fork", "file_open", "resp_task_alloc"]),
+            ["resp_task_alloc", "sched_process_fork"]
+        );
+        // T2, the fork deny rejected.
+        assert_eq!(
+            of(&["sched_process_fork", "file_open", "inherit_task_alloc"]),
+            ["inherit_task_alloc", "sched_process_fork"]
+        );
+        // Below T2.
+        assert_eq!(
+            of(&[
+                "sched_process_fork",
+                "security_file_open",
+                "security_task_alloc"
+            ]),
+            ["security_task_alloc", "sched_process_fork"]
+        );
+        // An old kernel below T2: the fork program alone.
+        assert_eq!(
+            of(&["sched_process_fork", "security_file_open"]),
+            ["sched_process_fork"]
+        );
+        assert!(of(&["file_open", "security_bprm_check"]).is_empty());
     }
 
     #[test]

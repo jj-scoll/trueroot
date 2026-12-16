@@ -541,7 +541,8 @@ fn xc_armed(ctx: &Ctx) -> Result<serde_json::Value> {
 /// script execs (two binfmt rounds each) and 50 execs of a file that is no
 /// binary (`ENOEXEC`) leave the two counts level: both grew by at least the 1,300
 /// that succeeded, `lost_execs` is 0, and neither `hook_starved` nor
-/// `trampoline_starved` was raised.
+/// `trampoline_starved` was raised. Runs of the exec program that the
+/// kernel counts as skipped are allowed for ([`xc_level`]).
 fn cross_hook_balanced(ctx: &Ctx) -> Result<()> {
     // The loader's rule, from this kernel's BTF: a program reads
     // `bprm_execve`'s return value after one parameter or after four.
@@ -652,21 +653,47 @@ fn xc_balanced(ctx: &Ctx, args: &[&str], want_variant: &str) -> Result<()> {
     let after = &s["cross_hook"];
     println!("cross_hook after the load: {after}");
     let want = THREADS * EACH + SCRIPTS;
-    for count in ["exec_ok", "exec_tp"] {
-        let grew = field(after, count).saturating_sub(field(&before, count));
-        ensure!(grew >= want, "{count} grew by {grew}, want at least {want}");
-    }
-    ensure!(
-        field(after, "lost_execs") == 0,
-        "lost_execs {} on a healthy host",
-        after["lost_execs"]
-    );
+    let grew = |count| field(after, count).saturating_sub(field(&before, count));
+    let ok = grew("exec_ok");
+    ensure!(ok >= want, "exec_ok grew by {ok}, want at least {want}");
+    xc_level(
+        want,
+        grew("exec_tp"),
+        grew("tp_recursion_misses"),
+        field(after, "lost_execs"),
+    )?;
     let last = s["last_tamper"].to_string();
     ensure!(!last.contains("starved"), "last_tamper {last}");
 
     drop(d);
     let _ = std::fs::remove_dir_all(XC_WORK);
     fresh()
+}
+
+/// The most runs of the exec program the kernel may skip, by its own count,
+/// under [`xc_balanced`]'s load.
+const XC_SKIPS: u64 = 3;
+
+/// The balanced load's rule for the tracepoint side: `exec_tp` grew by
+/// `want` and `lost_execs` is 0, but for the runs the kernel counts as
+/// skipped (`misses`, the growth of `tp_recursion_misses`), which the
+/// daemon forgives too (`xcheck`). More than [`XC_SKIPS`] of them fail.
+fn xc_level(want: u64, grew: u64, misses: u64, lost: u64) -> Result<()> {
+    let seen =
+        format!("exec_tp grew by {grew}, tp_recursion_misses by {misses}, lost_execs {lost}");
+    ensure!(
+        misses <= XC_SKIPS,
+        "the kernel skipped the exec program more than {XC_SKIPS} times: {seen}"
+    );
+    ensure!(
+        grew + misses >= want,
+        "{seen}: want exec_tp and the skips to reach {want}"
+    );
+    ensure!(
+        lost <= misses,
+        "{seen}: want no lost exec beyond the skips on a healthy host"
+    );
+    Ok(())
 }
 
 /// Adds [`XC_BURST`] to the pinned `XCOUNT[idx]`.
@@ -951,4 +978,35 @@ fn integrity_filtered_views_tamper(ctx: &Ctx) -> Result<()> {
     drop(d);
     std::fs::remove_dir_all(&root).with_context(|| format!("removing {}", root.display()))?;
     fresh()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::xc_level;
+
+    /// The fedora failures (kernel 7.2): one kernel-counted skip of the exec
+    /// program in 1,300 execs is the kernel's doing, as the daemon has it;
+    /// a loss the kernel did not count, or many skips, still fails.
+    #[test]
+    fn xc_level_allows_only_kernel_counted_skips() {
+        // (grew, misses, lost) for a load of 1,300.
+        for (grew, misses, lost, pass) in [
+            (1300, 0, 0, true),
+            (1299, 1, 1, true),
+            (1297, 3, 3, true),
+            (1299, 0, 1, false),
+            (1299, 0, 0, false),
+            (1299, 1, 2, false),
+            (1298, 1, 1, false),
+            (1296, 4, 4, false),
+            (1300, 4, 0, false),
+        ] {
+            let got = xc_level(1300, grew, misses, lost);
+            assert_eq!(
+                got.is_ok(),
+                pass,
+                "grew {grew}, misses {misses}, lost {lost}: {got:?}"
+            );
+        }
+    }
 }

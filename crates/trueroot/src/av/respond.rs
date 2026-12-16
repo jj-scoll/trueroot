@@ -42,6 +42,16 @@ pub struct FileMeta {
     pub nlink: u64,
 }
 
+/// The running trueroot binary: the file behind `/proc/self/exe`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnExe {
+    pub key: InodeKey,
+    /// Of its content. On btrfs and bcachefs a user can give another file
+    /// the same key (`trueroot_common::fsid::inode_key_is_unique`), so the
+    /// key alone does not identify the binary.
+    pub sha256: String,
+}
+
 /// One match to respond to.
 pub struct MatchCtx<'a> {
     pub scan_fd: BorrowedFd<'a>,
@@ -55,6 +65,9 @@ pub struct MatchCtx<'a> {
     pub rules_epoch: u64,
     pub chain: &'a [EntityId],
     pub never: &'a [u32],
+    /// The running trueroot binary, when it could be resolved. A match on
+    /// it is an alert only, always.
+    pub own: Option<&'a OwnExe>,
     /// `trueroot quarantine add`: overrides audit mode and system paths.
     pub operator: bool,
 }
@@ -70,7 +83,7 @@ pub enum Action {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Outcome {
     pub action: Action,
-    /// `"system path"` or `"audit"` for an alert only.
+    /// `"own executable"`, `"system path"` or `"audit"` for an alert only.
     pub reason: Option<&'static str>,
     pub killed_pids: Vec<u32>,
     pub holders_remaining: u32,
@@ -131,6 +144,24 @@ pub fn respond_with(
         }
         known_bad_remove(bad, m.path);
         return Outcome::of(Action::Allowed);
+    }
+    // The running trueroot binary, under any name: an alert only. Denying,
+    // killing its holders or removing its name would take the daemon down.
+    // The key can be forged where it is not unique, so the content must be
+    // the binary's too; anything else gets the normal response.
+    if m.own
+        .is_some_and(|own| own.key == m.key && own.sha256 == m.sha256)
+    {
+        log::warn!(
+            "av: {} (sha256 {}) is the running trueroot binary and matched a rule: \
+             alert only, no deny entry, kill or quarantine",
+            m.path.display(),
+            m.sha256
+        );
+        return Outcome {
+            reason: Some("own executable"),
+            ..Outcome::of(Action::AlertOnly)
+        };
     }
     if !m.operator {
         // 2. Audit: an alert only.

@@ -118,6 +118,10 @@ pub struct Snapshot {
     /// Above 0 makes the status `degraded`; the count is in
     /// `tier_reasons`.
     pub cross_hook_unarmed: u64,
+    /// Item 8 C: no exec count program attached, so the check is off
+    /// (the loader's [`crate::xcheck::OFF_REASON`] line, which stays in
+    /// `tier_reasons`). Makes the status `degraded`.
+    pub cross_hook_off: bool,
 }
 
 /// W5 gap A: no fork closure for kill-lineage and freeze.
@@ -137,6 +141,27 @@ pub fn response_gaps(tier: &str, closure: &str, freeze: &str) -> Vec<String> {
         gaps.push(format!("freeze unavailable: {reason}"));
     }
     gaps
+}
+
+/// The response gap of a host where no LSM program writes a new task's
+/// lineage at `task_alloc` (`status.json` `response.inheritance`): what is
+/// attached is tracing programs, which the kernel can skip. `None` at Tx
+/// and where the fork deny or the inherit-only program is attached.
+pub fn inheritance_gap(tier: &str, inheritance: &[String]) -> Option<String> {
+    use crate::loader::{INHERIT_TASK_ALLOC, RESP_TASK_ALLOC};
+    let lsm = |h: &String| h == RESP_TASK_ALLOC || h == INHERIT_TASK_ALLOC;
+    if tier == "Tx" || inheritance.iter().any(lsm) {
+        return None;
+    }
+    let attached = if inheritance.is_empty() {
+        "none".to_owned()
+    } else {
+        inheritance.join(", ")
+    };
+    Some(format!(
+        "a fork the kernel skips the lineage programs for leaves its session: \
+         none of them is an LSM program (attached: {attached})"
+    ))
 }
 
 /// `ResponseStatus::default()`'s freeze: no response thread has reported,
@@ -396,6 +421,7 @@ impl CoverageTracker {
                     .is_some_and(|e| e.configured && !e.armed)
                 || fim_bad
                 || snapshot.cross_hook_unarmed > 0
+                || snapshot.cross_hook_off
                 || new_thaw
                 || snapshot.response.as_ref().is_some_and(resp_degraded),
             !permanent_gaps.is_empty() || snapshot.network.as_ref().is_some_and(net_gap),
@@ -463,8 +489,8 @@ impl CoverageTracker {
 /// `None` at Tx; `Degraded` below T2 or when `degraded` (a new drop or hook
 /// failure, a failed hook, a degraded store, a scanner that is down or that
 /// newly left a file unscanned, a tamper, file integrity that is
-/// [`fim_degraded`], a cross-hook exec count that is not armed); `Partial` while permanent gaps
-/// exist (always, in v1); otherwise `Full`.
+/// [`fim_degraded`], a cross-hook exec count that is off or not armed); `Partial` while
+/// permanent gaps exist (always, in v1); otherwise `Full`.
 pub fn derive_status(tier: &str, degraded: bool, has_gaps: bool) -> CoverageStatus {
     match tier {
         "Tx" => CoverageStatus::None,
@@ -669,6 +695,10 @@ pub fn snapshot_from_status(
     }
     Snapshot {
         cross_hook_unarmed,
+        cross_hook_off: status
+            .reasons
+            .iter()
+            .any(|r| r.starts_with(crate::xcheck::OFF_REASON)),
         tier: status.tier.clone(),
         tier_reasons,
         hooks_attached: status.hooks_attached.clone(),
@@ -819,11 +849,13 @@ pub fn snapshot_from_status(
         response_gaps: if status.response.freeze == FREEZE_NOT_PROBED {
             Vec::new()
         } else {
-            response_gaps(
+            let mut gaps = response_gaps(
                 &status.tier,
                 &status.response.closure,
                 &status.response.freeze,
-            )
+            );
+            gaps.extend(inheritance_gap(&status.tier, &status.response.inheritance));
+            gaps
         },
         integrity: status.integrity.clone(),
     }
