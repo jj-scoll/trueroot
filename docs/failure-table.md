@@ -37,6 +37,7 @@ outlive its test. Only the rows for later work packages (W2, W5) may say
 | Quarantine of a killed holder | (W2) | `pending:W2` |
 | Isolation-lease expiry | (W5) | `pending:W5` |
 | `response` hook (`resp_task_alloc`) rejected by the verifier | Tier unchanged; hook in `hooks_failed`; `response.closure = none`, so kill-lineage falls back to stop-the-world and says `closure: none`; coverage `degraded` and names the hook | `response_hooks_rejected_degrade` |
+| Daemon dies while a response mark is live | The fork deny keeps refusing that session (and only it) until the mark's lease ends or the watchdog removes the links; an expired mark refuses nothing; the next daemon start removes every mark and zeroes `RESP_ACTIVE` before it attaches the program, with `response_enabled = false` as well | `response_mark_scope` |
 | A net program fails to load or attach | File and exec tier unchanged; network state `partial` or `unavailable`; program in `hooks_failed`; coverage `degraded` | `net_attach_failure_is_coverage` |
 | Daemon dead and heartbeat stale (network) | The pinned net links keep counting until the watchdog removes them; after that no net program runs and every connect and DNS exchange proceeds (fail open) | `net_fail_open_on_watchdog` |
 | Flow map full | The connect or send proceeds; that destination is missing from the flow rows until the next drain empties the map; `net.kernel.flow_full` rises and a coverage event carries `network.drops.flow_full` | `net_flow_map_full_counted` |

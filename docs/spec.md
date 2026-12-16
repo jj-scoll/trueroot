@@ -193,7 +193,7 @@ Enforcement uses a **small typed policy** (object class × lineage tag × action
    inode_* / file_release ─ persistence firewall + FIM change events (W1: inode_* only, no path_*)
    cgroup connect/sendmsg/skb ─ net telemetry, DNS learn, egress, isolation lease
    iterator ─ kill-lineage member listing
-   task_alloc ─ fork deny for a session being killed (exec deny, freeze: planned, not built)
+   task_alloc ─ fork deny for a session being killed, lineage for the new task (exec deny, freeze: planned, not built)
    bpf / task_kill / ptrace / kernel_read_file / kernel_load_data /
    kernel_module_request / proc_file_open (file_open) / sb_umount /
    move_mount / sb_mount ─ self-protection
