@@ -1396,6 +1396,10 @@ fn spawn_response(
     use aya::maps::MapData;
     use trueroot_common::maps;
 
+    status
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .inheritance = exec::inheritance_of(hooks_attached);
     let path = cfg.run_dir.join(sock::SOCKET);
     let listener = match sock::bind(&path) {
         Ok(l) => l,
