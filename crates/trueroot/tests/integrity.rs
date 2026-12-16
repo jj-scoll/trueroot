@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 
 use trueroot::btf::{RawBtf, VMLINUX};
 use trueroot::integrity::{
-    FtraceEntry, Inputs, IntegrityReport, assess, kallsyms_names, livepatched,
+    FtraceEntry, Inputs, IntegrityReport, assess, kallsyms_listed, livepatched,
     parse_enabled_functions, parse_kprobes, read_inputs, sentinel_names, watched,
 };
 use trueroot_events::Tamper;
@@ -121,19 +121,67 @@ fn kprobe_line() {
     assert_eq!(e, [want("bpf_map_update_elem"), want("__x64_sys_bpf")]);
 }
 
+fn set<const N: usize>(names: [&str; N]) -> BTreeSet<String> {
+    names.into_iter().map(str::to_owned).collect()
+}
+
 /// Review Focus 1 and 2: a compiler-suffixed symbol counts as its
-/// function, and zeroed addresses (`kptr_restrict`) do not matter.
+/// function, and zeroed addresses (`kptr_restrict`) do not matter. A
+/// module's line is not the kernel's own symbol.
 #[test]
 fn kallsyms_suffix_and_zeroed() {
-    let names = kallsyms_names(
-        "0000000000000000 T add_taint.cold\n\
-         0000000000000000 t nf_hook_slow\n\
-         0000000000000000 t nf_hook_entries_grow\t[nf_tables]\n",
+    let wanted = set([
+        "add_taint",
+        "add_taint.cold",
+        "nf_hook_slow",
+        "nf_hook_entries_grow",
+        "absent",
+    ]);
+    let view = "0000000000000000 T add_taint.cold\n\
+                0000000000000000 t nf_hook_slow\n\
+                0000000000000000 t nf_hook_entries_grow\t[nf_tables]\n";
+    assert_eq!(
+        kallsyms_listed(view.as_bytes(), &wanted).unwrap(),
+        set(["add_taint", "nf_hook_slow"])
     );
-    assert!(names.contains("add_taint"));
-    assert!(names.contains("nf_hook_slow"));
-    assert!(!names.contains("add_taint.cold"));
-    assert!(!names.contains("nf_hook_entries_grow"));
+}
+
+/// The view is read by line, so the lines a text parser never met: one
+/// with no newline at the end, one that is not UTF-8, and one longer than
+/// any symbol's (skipped whole, and the line after it still read).
+#[test]
+fn kallsyms_odd_lines() {
+    let wanted = set(["add_taint", "nf_hook_slow", "last_hook"]);
+    let mut view = b"0000000000000000 T add_taint\n".to_vec();
+    view.extend_from_slice(b"0000000000000000 T \xff\xfe_hook\n");
+    // Read in pieces, its tail would be a line of its own naming a symbol.
+    view.extend(std::iter::repeat_n(b'x', 10_000));
+    view.extend_from_slice(b" T nf_hook_slow\n");
+    view.extend_from_slice(b"0000000000000000 T last_hook");
+    assert_eq!(
+        kallsyms_listed(view.as_slice(), &wanted).unwrap(),
+        set(["add_taint", "last_hook"])
+    );
+    assert_eq!(kallsyms_listed(&b""[..], &wanted).unwrap(), set([]));
+}
+
+/// A view that fails while it is read is unreadable, not a view with the
+/// rest of its names missing.
+#[test]
+fn kallsyms_read_error_is_an_error() {
+    struct Broken(bool);
+    impl std::io::Read for Broken {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if std::mem::replace(&mut self.0, true) {
+                return Err(std::io::Error::other("gone"));
+            }
+            let line = b"0000000000000000 T add_taint\n";
+            buf[..line.len()].copy_from_slice(line);
+            Ok(line.len())
+        }
+    }
+    let view = std::io::BufReader::new(Broken(false));
+    assert!(kallsyms_listed(view, &set(["add_taint"])).is_err());
 }
 
 #[test]
@@ -173,13 +221,9 @@ fn leg(daemon: &str, keywords: &str) -> (Inputs, Vec<String>, BTreeSet<String>) 
         .filter(|f| f == "security_bprm_check" || f.starts_with("bpf_lsm_"))
         .collect();
     let sentinel = sentinel_names(keywords.lines());
-    let kallsyms = sentinel
-        .iter()
-        .map(|name| format!("ffffffff81000000 T {name}\n"))
-        .collect();
     let inp = Inputs {
         enabled_functions: Some(daemon.to_string()),
-        kallsyms: Some(kallsyms),
+        kallsyms: Some(sentinel.clone()),
         ..Inputs::default()
     };
     (inp, sites, sentinel)
@@ -262,15 +306,13 @@ fn assess_no_sites_is_unknown() {
 fn assess_hook_lines_removed_is_symbol_filtered() {
     for (name, daemon, _, keywords) in LEGS {
         let (mut inp, sites, sentinel) = leg(daemon, keywords);
-        let filtered: String = inp
-            .kallsyms
-            .take()
-            .unwrap()
-            .lines()
-            .filter(|l| !l.contains("hook"))
-            .map(|l| format!("{l}\n"))
+        // What a view with every `hook` line gone lists.
+        let view: String = sentinel
+            .iter()
+            .filter(|name| !name.contains("hook"))
+            .map(|name| format!("ffffffff81000000 T {name}\n"))
             .collect();
-        inp.kallsyms = Some(filtered);
+        inp.kallsyms = Some(kallsyms_listed(view.as_bytes(), &sentinel).unwrap());
         let r = assess(&inp, &sites, &sentinel);
         let (st, detail) = state(&r, "kallsyms_sentinel");
         assert_eq!(st, "finding", "{name}");
@@ -369,7 +411,8 @@ fn read_inputs_tree() {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, text).unwrap();
     };
-    let none = read_inputs(t.path());
+    let sentinel = set(["add_taint", "nf_hook_slow"]);
+    let none = read_inputs(t.path(), &sentinel);
     assert_eq!(none.enabled_functions, None);
     assert_eq!(none.kprobes, None);
     assert_eq!(none.livepatch, None);
@@ -388,14 +431,11 @@ fn read_inputs_tree() {
     write("proc/kallsyms", "0000000000000000 T add_taint\n");
     write("proc/sys/net/core/bpf_jit_enable", "1\n");
     std::fs::create_dir_all(t.path().join("sys/kernel/livepatch")).unwrap();
-    let inp = read_inputs(t.path());
+    let inp = read_inputs(t.path(), &sentinel);
     assert_eq!(inp.enabled_functions.as_deref(), Some("debugfs\n"));
     assert_eq!(inp.kprobes.as_deref(), Some(""));
     assert_eq!(inp.livepatch, Some(vec![]));
-    assert_eq!(
-        inp.kallsyms.as_deref(),
-        Some("0000000000000000 T add_taint\n")
-    );
+    assert_eq!(inp.kallsyms, Some(set(["add_taint"])));
     assert_eq!(inp.jit_enable.as_deref(), Some("1\n"));
 
     write("sys/kernel/tracing/enabled_functions", "tracefs\n");
@@ -405,7 +445,7 @@ fn read_inputs_tree() {
     )
     .unwrap();
     write("sys/kernel/livepatch/patch1/enabled", "1\n");
-    let inp = read_inputs(t.path());
+    let inp = read_inputs(t.path(), &sentinel);
     assert_eq!(inp.enabled_functions.as_deref(), Some("tracefs\n"));
     assert_eq!(
         inp.livepatch,

@@ -512,6 +512,7 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
                     .as_ref()
                     .map(|l| loader::trampoline_sites(&l.hooks_attached))
                     .unwrap_or_default(),
+                loaded.as_ref().map(|l| l.integrity_sentinel.clone()),
                 Duration::from_secs(cfg.integrity_interval_s),
                 clock.clone(),
                 &STOP,

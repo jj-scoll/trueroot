@@ -22,6 +22,7 @@
 //! - `lsm` (T2 only): `file_open`. If it fails the daemon runs as T1 with the
 //!   reason `verifier rejected file_open: <log tail>` (or the attach error).
 
+use std::collections::BTreeSet;
 use std::ffi::CString;
 use std::fs;
 use std::io;
@@ -43,6 +44,7 @@ use crate::btf;
 use crate::config::Config;
 use crate::ebpf_obj::EBPF_OBJ;
 use crate::heartbeat::Heartbeat;
+use crate::integrity;
 use crate::probe::Tier;
 use crate::seed;
 use crate::status::{GuardStatus, SelfProtStatus};
@@ -1279,6 +1281,9 @@ pub struct Loaded {
     pub guard_readiness: Result<u64, String>,
     /// The load-time self-test: passed, failed, or not run (`None`).
     pub guard_selftest: Option<bool>,
+    /// [`integrity::sentinel_names`] of the kernel BTF this load read, so
+    /// the integrity thread need not read and parse the BTF again.
+    pub integrity_sentinel: BTreeSet<String>,
     unpinned: Vec<(&'static str, FdLink)>,
     /// Pinned links by hook. Holding their fds keeps the programs attached
     /// even when the pins are removed.
@@ -1545,6 +1550,7 @@ pub fn load_and_attach_with(
             .map(|proto| proto.params.len())
             .map_err(|e| e.to_string())
     });
+    let integrity_sentinel = integrity::sentinel_names(raw_btf.func_names());
     drop(raw_btf);
     if let Some(global) = &t.unresolve_offset {
         unresolve(global, &mut offsets, &mut args)?;
@@ -1626,6 +1632,7 @@ pub fn load_and_attach_with(
         heartbeat,
         guard_readiness,
         guard_selftest: None,
+        integrity_sentinel,
         unpinned,
         pinned: Vec::new(),
         test_links: Vec::new(),
