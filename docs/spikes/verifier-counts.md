@@ -429,6 +429,14 @@ while an action is in progress) the caller's lineage, one `RESP_SESSIONS`
 lookup, `bpf_ktime_get_boot_ns` and `bpf_send_signal`. It has no loop and
 reads no hook argument. Its section in the object (`lsm/task_alloc`) is
 752 bytes, 94 instructions before loading (`readelf -S`, local build).
-The verified count per leg is the daemon's `verifier resp_task_alloc: N
-insns` line; no VM leg was run locally for this change, so the per-leg
-numbers are not recorded here.
+No VM leg was run locally for this change; the one count is from the
+pull request's CI run, the only leg it runs:
+
+| program | ubuntu2404 6.8 |
+|---|---:|
+| `resp_task_alloc` | 145 / 105 |
+
+The same run's `response_idle_fork_cost_reported` printed a median
+`fork` + `wait` of the harness of 1,256,792 ns with no daemon, 1,239,635 ns
+with the daemon and this program rejected, and 1,230,702 ns with it
+attached and idle: one run, and the differences are below its noise.
