@@ -475,6 +475,30 @@ fn verifier_reject_degrades_tier(ctx: &Ctx) -> Result<()> {
         "hooks_failed {}",
         status["hooks_failed"]
     );
+    // At T1 no LSM program is on `task_alloc`, so the fentry twin is what
+    // gives a new task its lineage there. Before Linux 6.4 it is held back:
+    // in neither hook list, and one reason says so. From 6.4 no reason does.
+    const TWIN: &str = "security_task_alloc";
+    let kernel = trueroot::probe::running_kernel();
+    let old = kernel < (6, 4, 0);
+    let said = r
+        .iter()
+        .any(|r| r.starts_with(&format!("{TWIN} is not attached (tier unchanged)")));
+    ensure!(
+        said == old,
+        "kernel {kernel:?}: {TWIN} said to be held back: {said} (want {old}); reasons {r:?}"
+    );
+    if old {
+        for list in ["hooks_attached", "hooks_failed"] {
+            ensure!(
+                !status[list]
+                    .as_array()
+                    .is_some_and(|a| a.iter().any(|h| h == TWIN)),
+                "kernel {kernel:?}: {TWIN} in {list} {}",
+                status[list]
+            );
+        }
+    }
     drop(d);
     fresh()
 }
