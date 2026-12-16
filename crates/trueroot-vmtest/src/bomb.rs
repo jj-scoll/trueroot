@@ -1,7 +1,8 @@
 //! `helper fork-bomb` and `helper clone-loop <vfork|clone3|thread>`: a
 //! process that creates tasks without limit, for the response scenarios
-//! (K-RESP-1); and `helper fork-probe <file>`, which forks slowly and
-//! writes down how each attempt went. Every task it creates does the same, except under `vfork`,
+//! (K-RESP-1); `helper fork-probe <file>`, which forks slowly and writes
+//! down how each attempt went; and `helper fork-fail <n> <file>`, whose
+//! forks all fail. Every task it creates does the same, except under `vfork`,
 //! where the child cannot.
 //!
 //! It refuses to start unless its own cgroup has a numeric `pids.max`: the
@@ -171,5 +172,47 @@ pub fn probe(file: &str) -> ExitCode {
             return ExitCode::from(1);
         }
         std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// `helper fork-fail <n> <file>`: makes `n` forks, writes to `file` how
+/// many failed with `EAGAIN`, and then sleeps until it is killed. Run it
+/// in a scope with `TasksMax=1`: every fork then fails at the cgroup's
+/// task limit, which the kernel checks after it has run `task_alloc` for
+/// the child. Refuses to start without a numeric `pids.max`, as the bomb
+/// does.
+pub fn fail(n: &str, file: &str) -> ExitCode {
+    let Ok(n) = n.parse::<u64>() else {
+        eprintln!("trueroot-vmtest: fork-fail: {n:?} is not a count");
+        return ExitCode::from(2);
+    };
+    if let Err(why) = pids_max() {
+        eprintln!("trueroot-vmtest: refusing to fork without a limit: {why}");
+        return ExitCode::from(3);
+    }
+    let mut failed = 0u64;
+    for _ in 0..n {
+        // SAFETY: the child makes one system call and is gone.
+        let pid = unsafe { libc::fork() };
+        match pid {
+            // SAFETY: `_exit` takes a status and does not return.
+            0 => unsafe { libc::_exit(0) },
+            -1 => {
+                if std::io::Error::last_os_error().raw_os_error() == Some(libc::EAGAIN) {
+                    failed += 1;
+                }
+            }
+            _ => {
+                // SAFETY: reaps the child just made; a null status is allowed.
+                unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
+            }
+        }
+    }
+    if let Err(e) = std::fs::write(file, format!("{failed}\n")) {
+        eprintln!("trueroot-vmtest: fork-fail: {file}: {e}");
+        return ExitCode::from(1);
+    }
+    loop {
+        std::thread::sleep(Duration::from_secs(3600));
     }
 }

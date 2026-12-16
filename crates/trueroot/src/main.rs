@@ -62,6 +62,10 @@ enum Cmd {
         /// no loss counted, standing in for kernel-side blinding (item 8 D).
         #[arg(long, hide = true)]
         test_blind_exec: bool,
+        /// VM tests only: the fork program is not attached, as if the kernel
+        /// skipped every run of it.
+        #[arg(long, hide = true)]
+        test_no_fork_program: bool,
         /// VM tests only: a few seconds after start, allocate memory until
         /// the cgroup's OOM killer ends the daemon. Never use outside a
         /// memory-limited test unit.
@@ -810,6 +814,7 @@ fn main() -> ExitCode {
             test_reject_program,
             test_pause_consumer_ms,
             test_blind_exec,
+            test_no_fork_program,
             test_alloc_balloon,
             test_av_crash_marker,
             test_unresolve_offset,
@@ -825,6 +830,7 @@ fn main() -> ExitCode {
                 reject_program: test_reject_program,
                 pause_consumer_ms: test_pause_consumer_ms,
                 blind_exec: test_blind_exec,
+                no_fork_program: test_no_fork_program,
                 alloc_balloon: test_alloc_balloon,
                 unresolve_offset: test_unresolve_offset,
                 withhold_page_offset: test_withhold_page_offset,
