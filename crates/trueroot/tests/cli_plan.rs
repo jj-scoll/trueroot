@@ -147,7 +147,12 @@ except_openers = [{tool:?}]
     /// A coverage report every minute of the last `minutes`, at tier T2,
     /// from a daemon whose policy was the usual one in audit mode.
     fn coverage(&self, minutes: u64) -> Vec<Event> {
-        let recorded = trueroot_policy::parse(&self.policy("audit")).unwrap();
+        self.coverage_of(&self.policy("audit"), minutes)
+    }
+
+    /// As [`Self::coverage`], from a daemon whose policy was `recorded`.
+    fn coverage_of(&self, recorded: &str, minutes: u64) -> Vec<Event> {
+        let recorded = trueroot_policy::parse(recorded).unwrap();
         let watched: Vec<String> = trueroot::replay::watch_signatures(&recorded)
             .into_iter()
             .map(|(_, signature)| signature)
@@ -500,6 +505,83 @@ fn reports_without_rule_signatures_do_not_count_as_recorded() {
         s.contains("rule secrets.agent: recorded in 0 of 60 reports"),
         "{s}"
     );
+}
+
+/// `plan` of `candidate` over an hour recorded under `recorded`, with no
+/// match in it: the exit code and the output.
+fn plan_after(env: &Env, recorded: &str, candidate: &str) -> (i32, String) {
+    env.fill(env.coverage_of(recorded, 61));
+    let file = env.dir.path().join("after.toml");
+    fs::write(&file, candidate).unwrap();
+    let out = env.plan(&["--since", "1h", "--policy", file.to_str().unwrap()]);
+    let s = stdout(&out);
+    (code(&out), format!("{s}\nstderr: {}", stderr(&out)))
+}
+
+#[test]
+fn a_web_root_the_record_did_not_have_is_not_replayable() {
+    let env = Env::new();
+    fs::create_dir(env.dir.path().join("more")).unwrap();
+    fs::write(env.dir.path().join("more/secret"), "s").unwrap();
+    // The class is written relative to the web roots, and the candidate
+    // differs from the recording policy in one more root only.
+    let policy = |roots: &[&str]| {
+        let roots: Vec<String> = roots.iter().map(|r| env.path(r)).collect();
+        format!("{}\n[web]\nroots = {roots:?}\n", env.policy("enforce")).replace(
+            &format!("{:?}", env.path("guarded/secret")),
+            "\"@web/secret\"",
+        )
+    };
+    let recorded = policy(&["guarded"]);
+    assert!(recorded.contains("paths = [\"@web/secret\"]"), "{recorded}");
+    let (code, s) = plan_after(&env, &recorded, &policy(&["guarded", "more"]));
+    assert_eq!(code, 1, "{s}");
+    assert!(
+        s.contains("rule secrets.agent: recorded in 0 of 60 reports"),
+        "{s}"
+    );
+    assert!(s.contains("Evidence is INCOMPLETE"), "{s}");
+}
+
+#[test]
+fn the_same_web_roots_are_replayable() {
+    let env = Env::new();
+    let recorded = format!(
+        "{}\n[web]\nroots = [{:?}]\n",
+        env.policy("audit"),
+        env.path("guarded")
+    )
+    .replace(
+        &format!("{:?}", env.path("guarded/secret")),
+        "\"@web/secret\"",
+    );
+    let candidate = recorded.replace("mode = \"audit\"", "mode = \"enforce\"");
+    assert_ne!(candidate, recorded);
+    let (code, s) = plan_after(&env, &recorded, &candidate);
+    assert_eq!(code, 0, "{s}");
+    assert!(
+        s.contains("rule secrets.agent: recorded in 60 of 60 reports"),
+        "{s}"
+    );
+}
+
+#[test]
+fn a_class_the_candidate_drops_is_not_replayable() {
+    let env = Env::new();
+    // The recording policy had a second class on the secret, so the file
+    // was in neither class and nothing on it was recorded.
+    let recorded = format!(
+        "{}\n[[object_class]]\nid = \"shared\"\nhook = \"file_open\"\npaths = [{:?}]\n",
+        env.policy("audit"),
+        env.path("guarded/secret"),
+    );
+    let (code, s) = plan_after(&env, &recorded, &env.policy("enforce"));
+    assert_eq!(code, 1, "{s}");
+    assert!(
+        s.contains("rule secrets.agent: recorded in 0 of 60 reports"),
+        "{s}"
+    );
+    assert!(s.contains("Evidence is INCOMPLETE"), "{s}");
 }
 
 #[test]

@@ -40,13 +40,18 @@ const LIMITS: [&str; 7] = [
     "Only matches are recorded: an open that no rule of the policy then in force matched \
      left no record, so a class, path or tag the candidate adds has nothing to replay.",
     "A rule counts as recorded in a coverage report only when the policy then in force had \
-     a rule on the same class as written (paths, exclusions, hooks, suffixes) with the same \
-     tags or decoy paths and the same except_openers. Reports from a daemon that did not \
-     yet write these signatures count as not recorded. Files a glob matches may have \
-     changed all the same.",
-    "except_openers are today's files: a record whose opener key does not fit today's file \
-     at its executable's path is marked uncertain; one whose program was renamed, or \
-     replaced and its old inode number reused, is not detected.",
+     a rule with the same tags or decoy paths and the same except_openers, on a class with \
+     the same hooks and suffixes, and the same id, paths and exclusions (with the same \
+     [web] roots) for every class: any class can take a file from another one, so a \
+     candidate that adds, drops, renames or moves any class has no recorded rule. Reports \
+     from a daemon that did not yet write these signatures count as not recorded. Files a \
+     glob matches, what an except_openers name resolved to, and the daemon's own files may \
+     have changed all the same.",
+    "except_openers are today's files: where an exception could change the answer, a \
+     record whose opener key does not fit today's file at its executable's path, or whose \
+     executable is gone, is marked uncertain. A program that still exists and is no longer \
+     what an except_openers name resolves to (python3 now pointing at another version), \
+     or was replaced and its old inode number reused, is not detected.",
     "A record names one hook: a write or exec open recorded as file_open, and the second \
      name of a link or rename, are not replayed.",
     "A record with a bare file name (a file below a tree class's top directory) is placed \
@@ -508,7 +513,7 @@ pub fn run(cfg: &Config, since: &str, policy: Option<&Path>, json: bool) -> u8 {
     };
 
     let started = Instant::now();
-    let mut replay = Replay::new(&compiled).excepting(&model);
+    let mut replay = Replay::new(&compiled);
     let mut tally = Tally::default();
     let mut points = Vec::new();
     let mut unparsed = 0u64;

@@ -17,7 +17,7 @@
 //!   matched left nothing to replay ([`evidence`] reports what the stored
 //!   coverage events say about that).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 
 use jiff::Timestamp;
 use serde::Serialize;
@@ -29,7 +29,7 @@ use trueroot_common::{
 use trueroot_events::{Effective, Event, EventId, Mode, Tag};
 use trueroot_policy::{
     ACTION_DENY, Action, CompiledPolicy, Decision, MODE_ENFORCE, Policy, SELF_CLASS, evaluate_name,
-    evaluate_untagged,
+    evaluate_untagged, expand_web,
 };
 
 /// The key the replay evaluates with when the opener was not recorded: it is
@@ -187,12 +187,6 @@ pub struct Replay<'a> {
     /// The rules that apply on a set of hook bits: the candidate with every
     /// other rule's tag mask cleared, so slots keep their index.
     views: HashMap<u32, CompiledPolicy>,
-    /// File names of the candidate's `except_openers` entries.
-    excepted: HashSet<String>,
-}
-
-fn file_name(path: &str) -> &str {
-    path.rsplit('/').next().unwrap_or(path)
 }
 
 fn by_path(v: &[(InodeKey, std::path::PathBuf)]) -> HashMap<String, InodeKey> {
@@ -213,21 +207,7 @@ impl<'a> Replay<'a> {
             untagged: c.untagged_obj.iter().copied().collect(),
             untagged_by_path: by_path(&c.untagged_paths),
             views: HashMap::new(),
-            excepted: HashSet::new(),
         }
-    }
-
-    /// Gives the replay the names `p`'s rules except, which decide whether a
-    /// recorded executable that no longer exists could have been one.
-    #[must_use]
-    pub fn excepting(mut self, p: &Policy) -> Self {
-        self.excepted = p
-            .rule
-            .iter()
-            .flat_map(|r| &r.except_openers)
-            .map(|name| file_name(name).to_owned())
-            .collect();
-        self
     }
 
     /// The candidate's class of the recorded object, as the kernel's
@@ -329,7 +309,6 @@ impl<'a> Replay<'a> {
         };
         let on = on_bits(r.hook);
         let c = self.c;
-        let excepted_name = self.excepted.contains(file_name(&r.executable));
         // What the candidate decides when the opener's key is `opener`.
         let eval: Box<dyn Fn(InodeKey) -> Outcome + '_> = if r.tags.is_empty() {
             // The kernel's untagged branch: decoys, on `file_open` only.
@@ -382,14 +361,11 @@ impl<'a> Replay<'a> {
                 return basis(OpenerBasis::Recorded);
             }
             if now.is_empty() {
-                // The program is gone. Its key cannot be checked when it
-                // has an excepted name, or when the key is an exception's
-                // today.
-                return basis(if excepted_name || got != assumed {
-                    OpenerBasis::Uncertain { today: None }
-                } else {
-                    OpenerBasis::Recorded
-                });
+                // The program is gone, so its key cannot be checked. Its
+                // name does not say whether it was an exception: an
+                // `except_openers` entry names what it resolves to, and
+                // `python3` may have been this `python3.11`.
+                return basis(OpenerBasis::Uncertain { today: None });
             }
             return basis(match now.into_iter().map(&eval).find(|o| *o != got) {
                 Some(o) => OpenerBasis::Uncertain { today: Some(o) },
@@ -660,13 +636,21 @@ impl Tally {
 /// order.
 ///
 /// A signature is a digest of what decides whether an operation leaves a
-/// `policy_match` record under the rule: its class as written (paths,
-/// exclusions, hooks, suffixes, read as policy version 1 or 2), its tags or
-/// decoy paths, `suffix_only` and its `except_openers`. The rule's id, action and mode are not in it: an
-/// allow match is recorded too, and audit records what enforce denies. Two
-/// policies whose rules have the same signature record the same operations
-/// for it, as far as the policy text decides (the files a glob matches may
-/// differ).
+/// `policy_match` record under the rule:
+/// - which files its class holds: the id, paths and exclusions of every
+///   class of the policy, with `@web/` expanded by `[web] roots` and read
+///   as policy version 1 or 2. Every class counts because a file or
+///   directory two classes reach is in neither, the nearest directory entry
+///   of any class takes a file, an exclusion yields to another class, and
+///   classes claim in id order;
+/// - its class's hooks and suffixes;
+/// - its tags or decoy paths, `suffix_only` and its `except_openers`.
+///
+/// The rule's id, action and mode are not in it: an allow match is recorded
+/// too, and audit records what enforce denies. Two policies whose rules
+/// have the same signature record the same operations for it, as far as the
+/// policy text decides (the files a glob matches may differ, and so may the
+/// daemon's own files, which no class can take).
 pub fn watch_signatures(p: &Policy) -> Vec<(String, String)> {
     fn sorted<T: std::fmt::Debug>(v: &[T]) -> Vec<String> {
         let mut v: Vec<String> = v.iter().map(|x| format!("{x:?}")).collect();
@@ -674,17 +658,31 @@ pub fn watch_signatures(p: &Policy) -> Vec<(String, String)> {
         v.dedup();
         v
     }
+    // The patterns the compiler resolves for a `paths` or `exclude` list.
+    let web = |v: &[String]| -> Vec<String> {
+        let v: Vec<String> = v
+            .iter()
+            .flat_map(|e| expand_web(e, p.web_roots()))
+            .collect();
+        sorted(&v)
+    };
+    let mut classes: Vec<String> = p
+        .object_class
+        .iter()
+        .map(|c| format!("{:?} {:?} {:?}", c.id, web(&c.paths), web(&c.exclude)))
+        .collect();
+    classes.sort();
     let mut out: Vec<(String, String)> = p
         .rule
         .iter()
         .filter_map(|r| {
             let class = p.object_class.iter().find(|c| c.id == r.object_class)?;
             let text = format!(
-                "watch 1\nv2 {}\npaths {:?}\nexclude {:?}\nhooks {:?}\nsuffixes {:?}\ntags {:?}\n\
+                "watch 2\nv2 {}\nclasses {:?}\nclass {:?}\nhooks {:?}\nsuffixes {:?}\ntags {:?}\n\
                  untagged {:?}\nsuffix_only {}\nexcept {:?}\n",
                 p.version >= 2,
-                sorted(&class.paths),
-                sorted(&class.exclude),
+                classes,
+                class.id,
                 class.hook_set(),
                 sorted(&class.suffixes),
                 sorted(&r.tags),
@@ -884,6 +882,7 @@ mod tests {
     const UNITS: InodeKey = key(21);
     const SSH: InodeKey = key(30);
     const CAT: InodeKey = key(31);
+    const PY: InodeKey = key(32);
 
     /// A filesystem of literal paths.
     struct Fake;
@@ -937,6 +936,8 @@ mod tests {
         fn exe(&self, name: &str) -> Vec<InodeKey> {
             match name {
                 "/usr/bin/ssh" => vec![SSH],
+                // A name that today links to another version's file.
+                "python3" => vec![PY],
                 _ => vec![],
             }
         }
@@ -1187,7 +1188,7 @@ action = "deny"
     #[test]
     fn a_recorded_opener_is_exact() {
         let c = compiled();
-        let d = decide(&c, &rec());
+        let d = Replay::new(&c).decide(&rec(), &|_| vec![CAT]);
         assert_eq!(d.opener, OpenerBasis::Recorded);
         // `ssh` is the rule's exception: nothing else matches AGENT.
         let ssh = Recorded {
@@ -1205,12 +1206,11 @@ action = "deny"
     #[test]
     fn a_recorded_opener_that_todays_file_contradicts_is_uncertain() {
         let c = compiled();
-        let p = parse(POLICY).unwrap();
         let deny = Outcome::WouldDeny {
             rule: rule(&c, "keys.agent"),
         };
         let ask = |r: &Recorded, today: Vec<InodeKey>| {
-            let d = Replay::new(&c).excepting(&p).decide(r, &|_| today.clone());
+            let d = Replay::new(&c).decide(r, &|_| today.clone());
             (d.outcome, d.opener)
         };
         // `ssh` was updated in the window: the record has its old inode,
@@ -1234,10 +1234,13 @@ action = "deny"
             ask(&old_ssh, vec![]),
             (deny, OpenerBasis::Uncertain { today: None })
         );
-        // Another program, replaced or removed since: no exception either
-        // way, so the answer stands.
+        // Another program, replaced since: no exception either way, so the
+        // answer stands. Removed since, nothing says what it was.
         assert_eq!(ask(&rec(), vec![key(901)]), (deny, OpenerBasis::Recorded));
-        assert_eq!(ask(&rec(), vec![]), (deny, OpenerBasis::Recorded));
+        assert_eq!(
+            ask(&rec(), vec![]),
+            (deny, OpenerBasis::Uncertain { today: None })
+        );
         // The recorded key is an exception today, and the program that had
         // it is another one: the inode number was reused.
         let reused = Recorded {
@@ -1261,6 +1264,31 @@ action = "deny"
             ..old_ssh
         };
         assert_eq!(ask(&install, vec![SSH]).1, OpenerBasis::Recorded);
+    }
+
+    #[test]
+    fn a_recorded_opener_whose_program_is_gone_is_uncertain_whatever_its_name() {
+        // `python3` was a link to `python3.11` when the record was written
+        // and names `python3.12` today; `python3.11` is gone. Its name is
+        // not the exception's, and it may well have been the exception.
+        let src = POLICY.replacen("[\"/usr/bin/ssh\"]", "[\"python3\"]", 1);
+        assert_ne!(src, POLICY);
+        let c = compile(&parse(&src).unwrap(), &Fake).unwrap();
+        let old = Recorded {
+            executable: "/usr/bin/python3.11".into(),
+            opener: Some(key(900)),
+            ..rec()
+        };
+        let d = Replay::new(&c).decide(&old, &none);
+        assert_eq!(
+            (d.outcome, d.opener),
+            (
+                Outcome::WouldDeny {
+                    rule: rule(&c, "keys.agent")
+                },
+                OpenerBasis::Uncertain { today: None }
+            )
+        );
     }
 
     #[test]
@@ -1529,8 +1557,7 @@ action = "deny"
     #[test]
     fn an_uncertain_opener_is_counted_whatever_the_outcome() {
         let c = compiled();
-        let p = parse(POLICY).unwrap();
-        let mut replay = Replay::new(&c).excepting(&p);
+        let mut replay = Replay::new(&c);
         let mut t = Tally::default();
         let mut by = |exe: &str, opener: InodeKey, today: InodeKey| {
             let mut e = event(
@@ -1616,6 +1643,90 @@ action = "deny"
                   tags = [\"AGENT\"]\naction = \"deny\"\n";
         let v1 = v2.replacen("version = 2", "version = 1", 1);
         assert_ne!(sig(&v1, "r"), sig(v2, "r"));
+    }
+
+    const WEB_POLICY: &str = r#"
+version = 2
+
+[web]
+roots = ["/srv/a"]
+
+[[object_class]]
+id = "config"
+hook = "file_open"
+paths = ["@web/wp-config.php"]
+exclude = ["@web/cache/*"]
+
+[[rule]]
+id = "config.agent"
+object_class = "config"
+tags = ["AGENT"]
+action = "deny"
+"#;
+
+    #[test]
+    fn a_signature_covers_the_web_roots_its_class_is_expanded_with() {
+        let base = sig(WEB_POLICY, "config.agent");
+        // One more root is one more path the class reaches.
+        let more = WEB_POLICY.replacen("[\"/srv/a\"]", "[\"/srv/a\", \"/srv/b\"]", 1);
+        assert_ne!(more, WEB_POLICY);
+        assert_ne!(sig(&more, "config.agent"), base);
+        let other = WEB_POLICY.replacen("[\"/srv/a\"]", "[\"/srv/b\"]", 1);
+        assert_ne!(sig(&other, "config.agent"), base);
+        // The same paths, written out or with a root spelt another way.
+        let slash = WEB_POLICY.replacen("[\"/srv/a\"]", "[\"/srv/a/\"]", 1);
+        assert_eq!(sig(&slash, "config.agent"), base);
+        let literal = WEB_POLICY
+            .replacen("\"@web/wp-config.php\"", "\"/srv/a/wp-config.php\"", 1)
+            .replacen("\"@web/cache/*\"", "\"/srv/a/cache/*\"", 1);
+        assert_ne!(literal, WEB_POLICY);
+        assert_eq!(sig(&literal, "config.agent"), base);
+        // A root no class is expanded with changes nothing.
+        let unused = POLICY.to_owned() + "\n[web]\nroots = [\"/srv/a\"]\n";
+        assert_eq!(sig(&unused, "keys.agent"), sig(POLICY, "keys.agent"));
+    }
+
+    #[test]
+    fn a_signature_covers_every_class_that_can_take_a_file_from_its_class() {
+        // A second class on the key: the compiler gives the inode to
+        // neither, so the policy records nothing for it.
+        let shared = "\n[[object_class]]\nid = \"shared\"\nhook = \"file_open\"\n\
+                      paths = [\"/home/u/.ssh/id_ed25519\"]\n";
+        let overlap = POLICY.to_owned() + shared;
+        let c = compile(&parse(&overlap).unwrap(), &Fake).unwrap();
+        assert!(
+            c.obj_class.iter().all(|(k, _)| *k != ID),
+            "{:?}",
+            c.obj_class
+        );
+        assert!(compiled().obj_class.iter().any(|(k, _)| *k == ID));
+        // A candidate without the second class watches the key, which the
+        // policy with it did not record: not the same signature.
+        let base = sig(POLICY, "keys.agent");
+        assert_ne!(sig(&overlap, "keys.agent"), base);
+        // Any class can take a file from another one: its paths, its
+        // exclusions and its id (classes claim in id order) all count.
+        for (from, to) in [
+            (
+                "paths = [\"/etc/systemd/system/**\"]",
+                "paths = [\"/etc/systemd/**\"]",
+            ),
+            ("exclude = [\"keep.conf\"]", "exclude = [\"*.conf\"]"),
+            // The id, in the class and in its rule.
+            ("\"units\"", "\"a-units\""),
+        ] {
+            assert!(POLICY.contains(from), "{from}");
+            let changed = POLICY.replace(from, to);
+            assert_ne!(sig(&changed, "keys.agent"), base, "{from} -> {to}");
+        }
+        // What decides no membership does not: another class's hooks.
+        let hooks = POLICY.replacen(
+            "hooks = [\"namespace\", \"write\"]",
+            "hooks = [\"namespace\"]",
+            1,
+        );
+        assert_ne!(hooks, POLICY);
+        assert_eq!(sig(&hooks, "keys.agent"), base);
     }
 
     #[test]
