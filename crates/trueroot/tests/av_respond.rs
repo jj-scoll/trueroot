@@ -11,7 +11,9 @@ use trueroot::av::cache::Cookie;
 use trueroot::av::holders::KillOutcome;
 use trueroot::av::kernel::{DenyMap, VecDenyMap};
 use trueroot::av::quarantine::{AllowList, KnownBad, QuarantineStore};
-use trueroot::av::respond::{Action, FileMeta, MatchCtx, Outcome, clear, respond_with, rule_ref};
+use trueroot::av::respond::{
+    Action, FileMeta, MatchCtx, Outcome, OwnExe, clear, respond_with, rule_ref,
+};
 use trueroot::config::{AvMode, Config};
 use trueroot_common::InodeKey;
 use trueroot_common::fsid::Mounts;
@@ -29,7 +31,7 @@ struct Env {
     deny: VecDenyMap,
     cfg: Config,
     /// What the response is told the running trueroot binary is.
-    own: Option<InodeKey>,
+    own: Option<OwnExe>,
 }
 
 fn env_with_cap(max_bytes: u64) -> Env {
@@ -97,7 +99,7 @@ fn run(e: &mut Env, operator: bool, log: &RefCell<Vec<String>>, kill: KillOutcom
         rules_epoch: 4,
         chain: &[],
         never: &[999],
-        own: e.own,
+        own: e.own.as_ref(),
         operator,
     };
     let store = &e.store;
@@ -148,7 +150,10 @@ fn audit_mode_only_alerts() {
 #[test]
 fn own_executable_is_alert_only_in_enforce() {
     let mut e = env();
-    e.own = Some(e.key);
+    e.own = Some(OwnExe {
+        key: e.key,
+        sha256: e.sha.clone(),
+    });
     let log = RefCell::new(vec![]);
     let o = run(&mut e, false, &log, none());
     assert_eq!(
@@ -166,9 +171,12 @@ fn own_executable_is_alert_only_in_enforce() {
 #[test]
 fn own_executable_guard_is_by_inode_and_holds_for_the_operator() {
     let mut e = env();
-    e.own = Some(InodeKey {
-        dev: e.key.dev,
-        ino: e.key.ino + 1,
+    e.own = Some(OwnExe {
+        key: InodeKey {
+            dev: e.key.dev,
+            ino: e.key.ino + 1,
+        },
+        sha256: e.sha.clone(),
     });
     let log = RefCell::new(vec![]);
     let o = run(&mut e, false, &log, none());
@@ -176,7 +184,10 @@ fn own_executable_guard_is_by_inode_and_holds_for_the_operator() {
     assert!(!e.file.exists());
 
     let mut e = env();
-    e.own = Some(e.key);
+    e.own = Some(OwnExe {
+        key: e.key,
+        sha256: e.sha.clone(),
+    });
     let log = RefCell::new(vec![]);
     let o = run(&mut e, true, &log, none());
     assert_eq!(
@@ -185,6 +196,23 @@ fn own_executable_guard_is_by_inode_and_holds_for_the_operator() {
     );
     assert!(e.deny.is_empty());
     untouched(&e, &log);
+}
+
+/// On btrfs and bcachefs a user can make a file whose key is the running
+/// binary's. It is not the binary, and gets the normal response.
+#[test]
+fn a_file_that_only_shares_the_own_key_gets_the_normal_response() {
+    let mut e = env();
+    e.own = Some(OwnExe {
+        key: e.key,
+        sha256: "0".repeat(64),
+    });
+    let log = RefCell::new(vec![]);
+    let o = run(&mut e, false, &log, none());
+    assert_eq!((o.action, o.reason), (Action::Quarantined, None));
+    assert!(!e.file.exists(), "the name is removed");
+    assert_eq!(e.store.list().unwrap().len(), 1);
+    assert_eq!(log.borrow().len(), 1, "holders are killed");
 }
 
 #[test]

@@ -1512,22 +1512,31 @@ File integrity (W3) is off unless `fim_enabled = true`.
 ## Antivirus
 
 - **A match on the running trueroot binary is reported and never acted
-  on.** The file is identified by device and inode, read through
-  `/proc/self/exe`, so the path it was reached by (`/proc/self/exe`, a hard
-  link, a symlink) does not matter, and it stays identified after the file
-  was replaced or unlinked on disk. In every `av_mode` such a match writes
-  no deny entry, kills no holder and stores no copy; the daemon emits the
-  match alert only. `trueroot quarantine add` refuses the binary it runs
-  from, which after an upgrade on disk is no longer the daemon's. Treat
-  that alert as serious: either a rule matches trueroot (a false positive
-  to allow-list) or the binary was tampered with.
-- **Only the running inode is excepted.** A copy of the binary, or the new
-  file an upgrade leaves at the install path while the old daemon still
-  runs, is a different inode and gets the normal response, unless it lies
-  under `av_alert_only_paths`.
+  on.** The scanned file counts as the running binary when it has both the
+  kernel key (device and inode) and the SHA-256 of the file behind
+  `/proc/self/exe`. The path it was reached by (`/proc/self/exe`, a hard
+  link, a symlink) does not matter, and the binary stays identified after
+  its file was replaced or unlinked on disk. In enforce mode such a match
+  writes no deny entry, kills no holder and stores no copy; the daemon
+  emits the match alert and logs a warning that names the file as its own
+  binary. The alert itself does not say so: it reads like any other match.
+  Treat it as serious: either a rule matches trueroot (a false positive to
+  allow-list) or the binary was tampered with.
+- **The key alone is not trusted.** On btrfs and bcachefs a user can create
+  a file with the binary's key (see Agent identity). Such a file gets the
+  normal response unless its content is also byte-identical to the running
+  binary, in which case it is a copy of trueroot and is excepted like it.
+- **Only the running binary is excepted.** A copy at another inode, or the
+  new file an upgrade leaves at the install path while the old daemon still
+  runs, gets the normal response, unless it lies under
+  `av_alert_only_paths`.
+- **`trueroot quarantine add` has its own check**, by key only, against the
+  binary the CLI runs from: it refuses that file. After an upgrade on disk
+  that is no longer the running daemon's file, and on btrfs or bcachefs a
+  file with a forged key is refused too.
 - **If the daemon cannot read its own identity** (`/proc/self/exe` or
-  `/proc/self/mountinfo` unreadable) it logs a warning and responds without
-  the exception.
+  `/proc/self/mountinfo` unreadable, or hashing fails) it logs a warning
+  and responds without the exception.
 
 ## Response (kill-lineage)
 

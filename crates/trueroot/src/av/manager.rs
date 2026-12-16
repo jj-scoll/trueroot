@@ -37,7 +37,7 @@ use super::proto::{self, FromWorker, ToWorker, WireResult};
 use super::quarantine::{AllowList, KnownBad, QuarantineStore};
 use super::queue::{Job, Priority, ScanQueue, Trigger};
 use super::report::PurgeTrigger;
-use super::respond::{self, Action, FileMeta, MatchCtx, Outcome};
+use super::respond::{self, Action, FileMeta, MatchCtx, Outcome, OwnExe};
 use super::rules::{RuleStore, Source, excluded_roots, path_is_excluded};
 use super::worker::{self, Hello};
 use super::{holders, outbox, report, sweep};
@@ -695,9 +695,20 @@ impl Shared {
         // The inode behind `/proc/self/exe`: the running binary, also after
         // its file was replaced or unlinked. The daemon, its workers and a
         // running CLI are this file.
-        let own = fsid::inode_key_for(Path::new("/proc/self/exe"))
+        let own_key = fsid::inode_key_for(Path::new("/proc/self/exe"))
             .inspect_err(|e| log::warn!("av: resolving the running binary: {e}"))
             .ok();
+        // Hashed only when the key is the match's: that is the daemon's own
+        // exec, or a forged key on btrfs or bcachefs.
+        let own = own_key.filter(|k| *k == p.job.key).and_then(|key| {
+            let exe = File::open("/proc/self/exe").ok()?;
+            let size = exe.metadata().ok()?.len();
+            let sha256 = sha256_of(exe.as_fd(), size)?;
+            Some(OwnExe { key, sha256 })
+        });
+        if own.is_none() && own_key == Some(p.job.key) {
+            log::warn!("av: hashing the running binary failed: responding as to any file");
+        }
         let m = MatchCtx {
             scan_fd: p.fd.as_fd(),
             key: p.job.key,
@@ -711,7 +722,7 @@ impl Shared {
             chain: &chain,
             // Read when holders are about to be killed, not on every match.
             never: &[],
-            own,
+            own: own.as_ref(),
             operator: false,
         };
         let mut g = self.resp();
@@ -725,7 +736,7 @@ impl Shared {
             bad,
             &mut |key, _| {
                 // The daemon, its workers and a running CLI: never killed.
-                let never = own
+                let never = own_key
                     .map(|own| holders::never_list(own, &[]))
                     .unwrap_or_default();
                 holders::kill_holders(key, &never, 5)
