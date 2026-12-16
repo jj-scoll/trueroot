@@ -17,8 +17,8 @@ use trueroot::{
 };
 use trueroot_common::{InodeKey, fsid};
 use trueroot_events::{
-    Coverage, EntityId, Event, EventId, HookFailure, Lineage, ObjectCoverage, ObjectState, Opener,
-    Process, Tag, Tamper, TamperRecord,
+    Coverage, Detection, EntityId, Event, EventId, HookFailure, Lineage, ObjectCoverage,
+    ObjectState, Opener, Process, Tag, Tamper, TamperRecord,
     ecs::{Effective, File, Rule},
 };
 
@@ -673,7 +673,7 @@ fn a_tamper_the_daemon_latched_in_the_window_is_incomplete() {
 #[test]
 fn a_kernel_or_daemon_counter_of_lost_records_that_rises_is_incomplete() {
     type Field = fn(&mut Coverage) -> &mut u64;
-    let counters: [(&str, Field); 6] = [
+    let counters: [(&str, Field); 5] = [
         ("kernel_drops.seq_gap", |c| &mut c.kernel_drops.seq_gap),
         ("kernel_drops.scratch_miss", |c| {
             &mut c.kernel_drops.scratch_miss
@@ -683,9 +683,6 @@ fn a_kernel_or_daemon_counter_of_lost_records_that_rises_is_incomplete() {
         }),
         ("kernel_drops.argv_truncated", |c| {
             &mut c.kernel_drops.argv_truncated
-        }),
-        ("kernel_drops.ancestor_walk_truncated", |c| {
-            &mut c.kernel_drops.ancestor_walk_truncated
         }),
         ("userspace_drops.telemetry", |c| {
             &mut c.userspace_drops.telemetry
@@ -701,6 +698,53 @@ fn a_kernel_or_daemon_counter_of_lost_records_that_rises_is_incomplete() {
         let (code, s) = plan_with(|_, c| *field(c) = 7);
         assert_eq!(code, 0, "{name}: {s}");
     }
+}
+
+#[test]
+fn exec_events_detection_did_not_evaluate_are_no_lost_match() {
+    // They are in `telemetry` and never on the way to the store.
+    let sigma = |age: u64, c: &mut Coverage, more: u64| {
+        let unevaluated = 800 + (61 - age);
+        c.detection = Some(Detection {
+            unevaluated,
+            ..Detection::default()
+        });
+        c.userspace_drops.telemetry = unevaluated + if age > 30 { 0 } else { more };
+    };
+    let (code, s) = plan_with(|age, c| sigma(age, c, 0));
+    assert_eq!(code, 0, "{s}");
+    // What rose beside them still counts.
+    let (code, s) = plan_with(|age, c| sigma(age, c, 3));
+    assert_eq!(code, 1, "{s}");
+    assert!(s.contains("3 userspace_drops.telemetry"), "{s}");
+}
+
+#[test]
+fn a_truncated_ancestor_walk_is_noted_and_not_a_loss() {
+    // It leaves "no terminal", which adds a tag: more is recorded, not less.
+    let (code, s) = plan_with(|age, c| {
+        c.kernel_drops.ancestor_walk_truncated = if age > 30 { 7 } else { 10 };
+    });
+    assert_eq!(code, 0, "{s}");
+    assert!(
+        s.contains("3 exec(s) whose ancestor walk stopped at its bound"),
+        "{s}"
+    );
+}
+
+#[test]
+fn a_window_with_one_coverage_report_is_incomplete() {
+    // One report spans a 90 s window without a gap, and no counter's rise
+    // can be read from it.
+    let env = Env::new();
+    env.fill(env.coverage(0));
+    let candidate = env.candidate();
+    let out = env.plan(&["--since", "90s", "--policy", candidate.to_str().unwrap()]);
+    let s = stdout(&out);
+    assert!(s.contains("coverage reports: 1\n"), "{s}");
+    assert!(!s.contains("no coverage report from"), "{s}");
+    assert_eq!(code(&out), 1, "{s}");
+    assert!(s.contains("1 coverage report in the window only"), "{s}");
 }
 
 #[test]

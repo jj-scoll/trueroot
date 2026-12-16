@@ -41,12 +41,12 @@ Exit codes:
 const PLAN_EXIT: &str = "\
 Exit codes:
   0   replayed, and all of these hold (whatever the replay would deny):
-      - coverage reports span the window, all at tier T2, with no gap and
-        no degraded store, none with tamper or with a failed hook of a
-        deny rule's class, and no rise in a counter that can stand for a
-        lost match (kernel_drops policy_match, seq_gap, scratch_miss,
-        tgid_map_full, argv_truncated, ancestor_walk_truncated;
-        userspace_drops alerts, telemetry);
+      - at least two coverage reports span the window, all at tier T2,
+        with no gap and no degraded store, none with tamper or with a
+        failed hook of a deny rule's class, and no rise in a counter that
+        can stand for a lost match (kernel_drops policy_match, seq_gap,
+        scratch_miss, tgid_map_full, argv_truncated; userspace_drops
+        alerts, and telemetry less detection.unevaluated);
       - each report lists the signature of every deny rule of the policy:
         the policy then in force had a rule with the same tags or decoy
         paths, suffix_only and except_openers, on a class with the same

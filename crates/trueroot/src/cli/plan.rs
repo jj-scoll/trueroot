@@ -60,10 +60,13 @@ const LIMITS: [&str; 9] = [
      (dir_walk_truncated is not counted); an inode that was in two classes is flagged only \
      when one of them had a deny rule then.",
     "Counted as loss: a rise in kernel_drops policy_match, seq_gap, scratch_miss, \
-     tgid_map_full, argv_truncated or ancestor_walk_truncated, or in userspace_drops alerts \
-     or telemetry (which also counts events that are no policy match); any tamper in a \
-     report; a failed hook of a deny rule's class. What was lost before the window's first \
-     report is not known.",
+     tgid_map_full or argv_truncated, or in userspace_drops alerts or telemetry (less the \
+     exec events detection did not evaluate; it still counts lines the ECS file refused and \
+     telemetry the store refused, which are no policy match and cannot be told apart); any \
+     tamper in a report; a failed hook of a deny rule's class; fewer than two reports. Not \
+     seen: what was lost before the window's first report or after a daemon's last one, a \
+     restart that no counter shows (none went down), and alerts still queued when a daemon \
+     crashed.",
     "A record names one hook: a write or exec open recorded as file_open, and the second \
      name of a link or rename, are not replayed.",
     "A record with a bare file name (a file below a tree class's top directory) is placed \
@@ -265,6 +268,11 @@ fn incomplete(r: &Replayed, e: &Evidence, days: &[DayScan], unparsed: u64) -> Ve
         "window without a single coverage report (no coverage report at all)",
     );
     add(
+        u64::from(e.reports == 1),
+        "coverage report in the window only: a loss shows as a counter's rise between two \
+         reports, so none can be read",
+    );
+    add(
         e.gaps.len() as u64,
         "stretch(es) with no coverage report: the daemon was not running, or the store \
          does not reach back that far",
@@ -294,8 +302,10 @@ fn incomplete(r: &Replayed, e: &Evidence, days: &[DayScan], unparsed: u64) -> Ve
             match c.name.as_str() {
                 "kernel_drops.seq_gap" => "record(s) the ring buffer reserved and never delivered",
                 "userspace_drops.telemetry" =>
-                    "event(s) the daemon dropped before the store, of any kind, a policy match \
-                     among them or not",
+                    "event(s) the daemon dropped, of any kind (ring records a full queue or the \
+                     decoder dropped, lines the ECS file refused, telemetry the store refused), \
+                     a policy match among them or not; exec events detection did not evaluate \
+                     are left out",
                 "kernel_drops.tgid_map_full" =>
                     "process(es) with no lineage row, whose threads may have run untagged",
                 _ =>
@@ -477,6 +487,15 @@ fn render(r: &Report) -> String {
         "  records lost: {} in the kernel, {} in the daemon",
         e.kernel_lost, e.userspace_lost
     );
+    if e.walks_cut > 0 {
+        let _ = writeln!(
+            out,
+            "  note: {} exec(s) whose ancestor walk stopped at its bound were taken as having \
+             no terminal (AGENT_UNSAFE_LAUNCH): a rule on that tag may list more than it \
+             should, nothing is missing",
+            e.walks_cut
+        );
+    }
     for w in &e.rules {
         let _ = writeln!(
             out,

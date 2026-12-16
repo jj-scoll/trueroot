@@ -716,6 +716,9 @@ pub struct CoveragePoint {
     /// The other counters that can stand for a lost match record, in
     /// [`LOSS_COUNTERS`] order.
     pub other_lost: [u64; LOSS_COUNTERS.len()],
+    /// `kernel_drops.ancestor_walk_truncated`: not a loss, see
+    /// [`Evidence::walks_cut`].
+    pub walks_cut: u64,
     /// `tamper`: what the daemon found wrong with itself on that tick.
     pub tamper: Vec<Tamper>,
     /// `last_tamper`: the latest tick with tamper, which may have had no
@@ -730,23 +733,28 @@ pub struct CoveragePoint {
 /// record though the hooks ran:
 ///
 /// - `seq_gap`: ring records reserved and never delivered, of any kind;
-/// - `scratch_miss`, `argv_truncated`, `ancestor_walk_truncated`: an exec
-///   decided without all of its inputs, so a process may have gone untagged;
+/// - `scratch_miss`, `argv_truncated`: an exec decided without all of its
+///   inputs, so a process may have gone untagged;
 /// - `tgid_map_full`: a process whose lineage has no mirror row, so a thread
 ///   without storage of its own has no tags;
-/// - `telemetry`: events the daemon dropped before the store; a full queue
-///   drops a ring record of any kind (`kernel_maps.rs`), a match among them.
+/// - `telemetry`, less `detection.unevaluated` (exec events detection did
+///   not evaluate, which are in it and never on the way to the store):
+///   events the daemon dropped; a full queue drops a ring record of any
+///   kind (`kernel_maps.rs`), a match among them. What is left still holds
+///   lines the ECS file refused and process telemetry the store refused,
+///   neither a match, which no field of the event tells apart.
 ///
 /// Not here: `dir_walk_truncated` (a file below the walk's bound is in no
 /// class when the kernel denies as well, and the counter rises on every
-/// such open), and the counters of records the replay does not read (`exec`,
-/// `exit`, `fork`, `file_change`) or of the launch guard (`guard_*`).
-pub const LOSS_COUNTERS: [&str; 6] = [
+/// such open), `ancestor_walk_truncated` (it reads as "no terminal", which
+/// adds `AGENT_UNSAFE_LAUNCH`: more is recorded, not less), and the
+/// counters of records the replay does not read (`exec`, `exit`, `fork`,
+/// `file_change`) or of the launch guard (`guard_*`).
+pub const LOSS_COUNTERS: [&str; 5] = [
     "kernel_drops.seq_gap",
     "kernel_drops.scratch_miss",
     "kernel_drops.tgid_map_full",
     "kernel_drops.argv_truncated",
-    "kernel_drops.ancestor_walk_truncated",
     "userspace_drops.telemetry",
 ];
 
@@ -765,9 +773,11 @@ impl CoveragePoint {
                 c.kernel_drops.scratch_miss,
                 c.kernel_drops.tgid_map_full,
                 c.kernel_drops.argv_truncated,
-                c.kernel_drops.ancestor_walk_truncated,
-                c.userspace_drops.telemetry,
+                c.userspace_drops
+                    .telemetry
+                    .saturating_sub(c.detection.as_ref().map_or(0, |d| d.unevaluated)),
             ],
+            walks_cut: c.kernel_drops.ancestor_walk_truncated,
             tamper: c.tamper.clone(),
             last_tamper: c.last_tamper.clone(),
             hooks_failed: c.hooks_failed.iter().map(|h| h.hook.clone()).collect(),
@@ -826,6 +836,11 @@ pub struct Evidence {
     pub below_t2_reports: u64,
     /// The [`LOSS_COUNTERS`] that rose between reports, and by how much.
     pub other_lost: Vec<Count>,
+    /// Rise of `kernel_drops.ancestor_walk_truncated`: execs that got
+    /// `AGENT_UNSAFE_LAUNCH` because the walk for a terminal stopped at its
+    /// bound. A rule on that tag may have matched more than it should;
+    /// nothing is missing, so this does not make the evidence incomplete.
+    pub walks_cut: u64,
     /// Reports that carry each tamper kind, or remember one from a tick in
     /// the window. Each kind means records may be missing: hooks detached
     /// or replaced, an inode two classes cancelled out, ring records never
@@ -841,9 +856,10 @@ pub struct Evidence {
 
 impl Evidence {
     /// Nothing here says a record is missing: no gap, no counted loss, and
-    /// every deny rule of the candidate recorded in every report.
+    /// every deny rule of the candidate recorded in every report. A loss is
+    /// a counter's rise between two reports, so one report shows none.
     pub fn complete(&self) -> bool {
-        self.reports > 0
+        self.reports > 1
             && self.gaps.is_empty()
             && self.kernel_lost == 0
             && self.userspace_lost == 0
@@ -906,6 +922,7 @@ pub fn evidence(
     for pair in points.windows(2) {
         e.kernel_lost += grew(pair[0].kernel_lost, pair[1].kernel_lost);
         e.userspace_lost += grew(pair[0].userspace_lost, pair[1].userspace_lost);
+        e.walks_cut += grew(pair[0].walks_cut, pair[1].walks_cut);
     }
     for (i, name) in LOSS_COUNTERS.iter().enumerate() {
         let count = points
@@ -1870,6 +1887,7 @@ action = "deny"
             store_degraded: false,
             t2: true,
             other_lost: [0; LOSS_COUNTERS.len()],
+            walks_cut: 0,
             tamper: vec![],
             last_tamper: None,
             hooks_failed: vec![],
@@ -1894,10 +1912,22 @@ action = "deny"
         // seq_gap: 5, 8, then a restart and 2. telemetry stands still.
         for (p, gap) in points.iter_mut().zip([5, 8, 2, 2, 2]) {
             p.other_lost[0] = gap;
-            p.other_lost[5] = 9;
+            p.other_lost[4] = 9;
         }
         let e = evidence(&points, since, until, 60, &rules, &hooks);
         assert_eq!(counts(&e.other_lost), [("kernel_drops.seq_gap", 5)]);
+        assert!(!e.complete());
+
+        // A cut ancestor walk is counted and is no loss.
+        let mut points = clean.clone();
+        points[4].walks_cut = 3;
+        let e = evidence(&points, since, until, 60, &rules, &hooks);
+        assert_eq!(e.walks_cut, 3);
+        assert!(e.complete());
+
+        // One report shows no counter's rise.
+        let e = evidence(&clean[4..], until, until, 60, &rules, &hooks);
+        assert_eq!((e.reports, e.gaps.len()), (1, 0));
         assert!(!e.complete());
 
         let mut points = clean.clone();
@@ -2057,7 +2087,12 @@ action = "deny"
         cov.kernel_drops.tgid_map_full = 5;
         cov.kernel_drops.argv_truncated = 6;
         cov.kernel_drops.ancestor_walk_truncated = 7;
-        cov.userspace_drops.telemetry = 8;
+        // 2 of the 10 are exec events detection did not evaluate.
+        cov.userspace_drops.telemetry = 10;
+        cov.detection = Some(trueroot_events::Detection {
+            unevaluated: 2,
+            ..Default::default()
+        });
         cov.kernel_drops.dir_walk_truncated = 99;
         cov.tamper = vec![Tamper::RingGap];
         let last = TamperRecord {
@@ -2079,7 +2114,8 @@ action = "deny"
                 userspace_lost: 2,
                 store_degraded: false,
                 t2: true,
-                other_lost: [3, 4, 5, 6, 7, 8],
+                other_lost: [3, 4, 5, 6, 8],
+                walks_cut: 7,
                 tamper: vec![Tamper::RingGap],
                 last_tamper: Some(last),
                 hooks_failed: vec!["file_open".into()],
