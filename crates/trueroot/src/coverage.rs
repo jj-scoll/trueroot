@@ -70,6 +70,8 @@ pub struct Snapshot {
     /// Passed through verbatim: the daemon fills it from the applied
     /// policy, clamped (`snapshot_from_status`).
     pub objects: Vec<ObjectCoverage>,
+    /// The applied policy's rule signatures (`PolicyStatus::watched`).
+    pub watched: Vec<String>,
     pub seeded: u64,
     pub seed_fixups: u64,
     pub catalogue_unmatchable: Vec<String>,
@@ -111,6 +113,11 @@ pub struct Snapshot {
     /// Item 8 E: the latest hook-site integrity run; `None` while it is
     /// off and until the first run finishes.
     pub integrity: Option<IntegrityCoverage>,
+    /// Item 8 C: tasks in a tracing stop that keep the cross-hook exec
+    /// count from arming (`status.json` `cross_hook.arming_deferred`).
+    /// Above 0 makes the status `degraded`; the count is in
+    /// `tier_reasons`.
+    pub cross_hook_unarmed: u64,
 }
 
 /// W5 gap A: no fork closure for kill-lineage and freeze.
@@ -221,6 +228,7 @@ struct Last {
     /// The hook-site integrity checks that are a `finding`: a change is
     /// reported at once.
     integrity_findings: Vec<String>,
+    cross_hook_unarmed: u64,
 }
 
 /// Decides when a coverage event is due and what status it carries.
@@ -344,7 +352,8 @@ impl CoverageTracker {
                     // non-zero waits for the interval.
                     || snapshot.scan_backlog.map(|n| n == 0) != l.scan_backlog.map(|n| n == 0)
                     || fim != l.fim
-                    || integrity_findings != l.integrity_findings;
+                    || integrity_findings != l.integrity_findings
+                    || snapshot.cross_hook_unarmed != l.cross_hook_unarmed;
                 let elapsed = now.duration_since(l.at);
                 // A wall clock stepped backwards must not silence the report.
                 let periodic = elapsed.is_negative() || elapsed >= self.interval_signed();
@@ -386,6 +395,7 @@ impl CoverageTracker {
                     .as_ref()
                     .is_some_and(|e| e.configured && !e.armed)
                 || fim_bad
+                || snapshot.cross_hook_unarmed > 0
                 || new_thaw
                 || snapshot.response.as_ref().is_some_and(resp_degraded),
             !permanent_gaps.is_empty() || snapshot.network.as_ref().is_some_and(net_gap),
@@ -408,6 +418,7 @@ impl CoverageTracker {
             scanner_degraded: snapshot.scanner_degraded,
             fim,
             integrity_findings,
+            cross_hook_unarmed: snapshot.cross_hook_unarmed,
         });
         Some(Event::coverage(
             now,
@@ -422,6 +433,7 @@ impl CoverageTracker {
                 userspace_drops: snapshot.userspace_drops,
                 store_degraded: snapshot.store_degraded,
                 objects: snapshot.objects,
+                watched: snapshot.watched,
                 permanent_gaps,
                 seeded: snapshot.seeded,
                 seed_fixups: snapshot.seed_fixups,
@@ -451,7 +463,7 @@ impl CoverageTracker {
 /// `None` at Tx; `Degraded` below T2 or when `degraded` (a new drop or hook
 /// failure, a failed hook, a degraded store, a scanner that is down or that
 /// newly left a file unscanned, a tamper, file integrity that is
-/// [`fim_degraded`]); `Partial` while permanent gaps
+/// [`fim_degraded`], a cross-hook exec count that is not armed); `Partial` while permanent gaps
 /// exist (always, in v1); otherwise `Full`.
 pub fn derive_status(tier: &str, degraded: bool, has_gaps: bool) -> CoverageStatus {
     match tier {
@@ -648,9 +660,17 @@ pub fn snapshot_from_status(
     let d = &status.drops;
     let decode = &status.pipeline.decode_drops;
     let sc = status.scanner.as_ref();
+    let cross_hook_unarmed = status.cross_hook.as_ref().map_or(0, |c| c.arming_deferred);
+    let mut tier_reasons = status.reasons.clone();
+    if cross_hook_unarmed > 0 {
+        tier_reasons.push(format!(
+            "cross-hook exec count not armed: {cross_hook_unarmed} tasks in a tracing stop"
+        ));
+    }
     Snapshot {
+        cross_hook_unarmed,
         tier: status.tier.clone(),
-        tier_reasons: status.reasons.clone(),
+        tier_reasons,
         hooks_attached: status.hooks_attached.clone(),
         hooks_failed,
         kernel_drops: KernelDrops {
@@ -715,6 +735,7 @@ pub fn snapshot_from_status(
             &status.hooks_failed,
             &status.policy.class_hooks,
         ),
+        watched: status.policy.watched.clone(),
         seeded,
         seed_fixups,
         catalogue_unmatchable,

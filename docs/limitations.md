@@ -590,6 +590,159 @@ lines (`lineage.burst`). It never denies.
 - **No hook is listed as failed on any leg at this build**
   (`docs/spikes/w1-hooks.md`): no leg-specific hook gaps to state.
 
+## Plan (replay)
+
+`trueroot plan` re-evaluates stored `policy_match` events against a
+candidate policy with the reference evaluator. It answers "what would this
+policy have denied of what was recorded", which is less than "what would it
+have denied".
+
+- **Only matches are recorded.** An open that no rule of the policy then in
+  force matched left no record. A class, a path, a tag, a hook or a decoy
+  that the candidate adds has nothing to replay, and a rule that lists
+  nothing may simply never have been recorded. Each coverage report
+  carries one signature per file rule of the policy then in force
+  (`lineage.coverage.watched`): a digest of the rule's tags or decoy
+  paths, `suffix_only` and `except_openers`, of its class's hooks and
+  suffixes, and of the id, paths and exclusions of every class of the
+  policy (with `@web/` expanded by `[web] roots`, read as policy version 1
+  or 2), without the rule's id, action or mode.
+  `plan` prints, per deny rule of the candidate (untagged rules included),
+  in how many of the window's reports its signature appears. A rule that
+  is missing from any report is marked "NOT RECORDED", and the exit code
+  is 1.
+- **That check is all or nothing per rule.** A candidate rule whose tags
+  are a subset of a recorded rule's, or whose class lists fewer paths, was
+  in fact recorded and still reads as not recorded: the signatures are
+  compared for equality. There is no archive of past policy texts to
+  compare in more detail.
+- **Any change to any class makes every rule read as not recorded.** Which
+  files a class holds depends on the other classes: a file or directory
+  that two classes reach is in neither, the nearest directory entry of any
+  class takes a file, an exclusion yields to another class's file, and
+  classes claim in id order. A policy that had such an overlap recorded
+  nothing for those files, and a candidate without it would watch them.
+  The signatures cannot tell which classes overlapped, so every rule's
+  signature covers every class: a candidate that adds, drops or renames a
+  class, changes a path or an exclusion of one, or changes `[web] roots`
+  that a class is expanded with, exits 1 with all its rules "NOT
+  RECORDED", including a change that in fact took nothing from anyone.
+  What `plan` can confirm is a change of mode, action or rule id, and of
+  another class's hooks or suffixes.
+- **The daemon's own files are not in a signature.** No class can take a
+  file of the built-in `trueroot.self` class, and every untagged rule
+  excepts the daemon's executable. Both come from the daemon's
+  configuration, not the policy, and `plan` compiles the candidate
+  without them. A file that was the daemon's own during the window and is
+  not any more (after a change of `state_dir`) was not recorded for the
+  class that names it today, and `plan` does not notice.
+- **A store from before the signatures always reads as incomplete.**
+  Coverage reports written by an older daemon list no signatures, so every
+  rule counts as not recorded in them, and `plan` exits 1 until the window
+  holds only newer reports.
+- **A signature is of the policy text, not of the files.** A glob that
+  matched other files then than it does today, and an `except_openers`
+  name that resolved to another program, are not detected by it.
+- **Records from before `lineage.opener` have no opener.** They are
+  evaluated as "not one of the rule's exceptions"; where an exception could
+  change the answer the row says so, shows what today's file at
+  `process.executable` would get, and the exit code is 1.
+- **`except_openers` are today's files, the recorded opener is from then.**
+  A package update gives an excepted program a new inode, so its opens from
+  before the update carry a key the candidate does not except. Where an
+  exception could change the answer, `plan` checks the recorded key
+  against the file `process.executable` names today. If they differ and
+  today's file would get another answer, or the file is gone, the record
+  is marked "opener uncertain" and the exit code is 1. A gone program's
+  name does not clear it: `except_openers = ["python3"]` excepts the file
+  `python3` resolves to, so a removed `/usr/bin/python3.11` may have been
+  the exception. The price is that every record of a since-removed
+  program under a rule with exceptions (a deleted build output, a path
+  inside a container the host cannot see) is uncertain too. Not detected:
+  a program that still exists unchanged and is no longer what an
+  `except_openers` name resolves to (`python3` now links to
+  `python3.12`, `python3.11` is still installed): its old opens were
+  excepted then and are replayed as today's policy would decide them,
+  which is a deny. The same holds when the program was replaced in place
+  as well: the old `python3.11` inode is gone, a new file is at the same
+  path, and `python3` now names `python3.12`. The recorded key does not
+  fit today's file, today's file gets the same answer (not excepted), and
+  the record reads as decided on its recorded opener. Also not detected:
+  a program replaced by a file that got the old inode number back. An
+  `except_openers` entry that names no file at all today makes the exit
+  code 1, as that exception is empty in the replay.
+- **A file below the top of a tree class is recorded by bare name**, as the
+  recording daemon knew no path for it. It is placed by its inode only; if
+  the candidate does not key that inode the record is listed as unresolved,
+  never as "no match".
+- **Inodes and paths are today's.** The candidate is compiled against the
+  filesystem as it is when `plan` runs. A file replaced since is found by
+  its recorded path; a file removed since, or an inode number reused by
+  another file, is not told apart from the original.
+- **One hook per record.** A write or exec open that was recorded as
+  `file_open` is replayed as a plain open, so a rule on a class that hooks
+  only `write` does not see it. The second name of a link or rename is not
+  in the record.
+- **File rules only.** Egress rules, the launch guard and the response
+  actions (kill, freeze, isolate) are not replayed.
+- **Promotion skips the host check.** Without `--policy`, deny rules are
+  promoted to enforce after the compile, so a rule that `policy check`
+  refuses in enforce mode on this host (an opener on btrfs) is still
+  replayed.
+- **Counted losses are lower bounds.** Dropped match records and refused
+  alerts are read from the counters in consecutive coverage reports; what
+  was lost before the first report of the window is not known, and the
+  daemon's alert counter also counts alerts the forward feed missed.
+- **What clears "complete" besides those.** A rise between reports in
+  `kernel_drops.seq_gap` (ring records never delivered), `scratch_miss`
+  or `argv_truncated` (an exec decided without all its inputs, so a
+  process may have gone untagged), `tgid_map_full`, or
+  `userspace_drops.telemetry`; a report with any `tamper` value, or
+  whose `last_tamper` is from a tick in the window; a report whose
+  `hooks_failed` names a hook that a deny rule's class listens on; and a
+  window with fewer than two reports, as a loss is a counter's rise
+  between two. Some of these are coarse. `telemetry` is read less
+  `detection.unevaluated` (exec events detection did not evaluate, which
+  never were on the way to the store). What is left still counts lines
+  the ECS file refused and process telemetry the store refused, next to
+  the ring records a full queue or the decoder dropped. Only the last can
+  be a policy match, the event has no field that tells them apart, and
+  so a host that drops ECS lines reads as incomplete although no match
+  was lost. A failed LSM hook whose fentry twin attached still recorded,
+  and reads as incomplete too.
+- **`ancestor_walk_truncated` is a note, not a loss.** A walk for a
+  terminal that stops at its bound reads as "no terminal", which adds
+  `AGENT_UNSAFE_LAUNCH`. A rule on that tag may list more than it should;
+  no record is missing. `plan` prints the rise and the exit code is
+  unchanged.
+- **A restart the counters do not show.** The counters start at 0 with a
+  new daemon, and `plan` reads a counter that went down as a restart. A
+  restart with every counter at 0 before and after looks like no restart
+  if the reports leave no gap. What the old daemon lost after its last
+  report is not in any report, and events still in its queues when it
+  crashed (up to 10 000 alerts) are lost without a count.
+- **`dir_walk_truncated` is not counted.** A file more than
+  `DIR_WALK_DEPTH` directories below a class's directory is in no class,
+  for the kernel that denies as much as for the one that records, and the
+  counter rises on every open that deep on the host. Such a file is never
+  in the record and never denied.
+- **The two-class flag covers deny classes only.** `tamper` has
+  `object_in_two_classes` only while one of the two classes has a deny
+  rule (in any mode) in the recording policy. An inode that two classes
+  with only allow rules cancelled out left no record and no flag. A
+  candidate that adds a deny rule on either class has a signature no
+  report lists and exits 1. One that turns the existing allow rule into a
+  deny keeps its signature (the action is not in it): if the hard link
+  was removed since, `plan` exits 0 and the candidate would watch a file
+  the record never held.
+- **A catalogue change in the window is not checked.** The catalogue
+  decides which programs are tagged. Opens by a program that was untagged
+  before the change left no record, and the reports do not say when the
+  catalogue changed.
+- **Reading leaves SQLite's side files.** The store is opened read-only,
+  and SQLite still creates an empty `-wal` and a `-shm` file next to a day
+  file no other process has open, as `explain` and `coverage` do.
+
 ## Self-protection
 
 - **The twelve self-protection hooks report nothing below T2.** They are LSM
@@ -880,6 +1033,149 @@ exit is `exit_missing`; two in a row are `missing`. The round state is in
   records in the decoder instead (`--test-blind-exec`), so it proves the
   verdict and the tamper, not a kernel-side blind.
 - **Off at Tx** (no exec program) and when the ring reader did not start.
+
+## Cross-hook exec count (EDR item 8 C)
+
+The kernel counts every exec twice in the shared `XCOUNT` map: an fexit
+program on `bprm_execve` counts each one that returned 0 (`EXEC_OK`, run
+by a BPF trampoline), and the `sched_process_exec` program counts each
+time it runs (`EXEC_TP`, run by `bpf_trace_run3`). The daemon reads both
+once a second and keeps the last ten gaps (`EXEC_OK - EXEC_TP`), and
+every minute it keeps where the gap was, for an hour. When all ten gaps are
+at least 3 above the lowest of those references it raises
+`tamper: hook_starved` (execs succeeded that the tracepoint program never
+ran for) and counts them in `status.json` `cross_hook.lost_execs`; when
+all ten are at least 3 below the highest, `tamper: trampoline_starved`. A
+verdict moves the references of its own direction, so one loss is raised
+once (it stays in `last_tamper`) and the gap coming back is not the
+opposite verdict.
+
+- **A hook on both paths is not seen.** A rootkit that also suppresses
+  the fexit, clears trueroot's whole `bpf_prog_array` and trampoline
+  together, or rewrites `XCOUNT` (it is a pinned map, writable by root)
+  keeps the counts level. So does one in place before the daemon's first
+  ten readings: the gap it found is the baseline.
+- **A loss slower than 3 execs an hour is not raised.** The threshold is a
+  rate: a healthy kernel loses a count now and then (below), and a budget
+  for the daemon's whole life would end in a false alert on every
+  long-lived host. So a rootkit that hides at most 2 execs in any hour (4
+  on `begin_new_exec`) stays under it for good. `cross_hook.lost_execs`
+  still shows the total since start, forgiven or not. A loss of 3 or more
+  inside an hour is raised about ten seconds after the third, not at
+  once: every reading in the window has to agree, because an exec in
+  flight between the two count points moves one reading.
+- **Each verdict and each daemon restart re-arms the full threshold.** A
+  verdict moves the references to the gap it was raised at, and a
+  restarted daemon takes the gap it finds (with no task in a tracing
+  stop) as its baseline, so 2 more
+  execs (4 on `begin_new_exec`) can be hidden right after either without
+  a second verdict. The first one stays in `last_tamper` until the
+  restart.
+- **A skipped trampoline run is forgiven, and is slack for an attacker.**
+  The kernel does not run a trampoline program that is already running on
+  that CPU (a task preempted inside it while another execs), and counts
+  the skip in the program's `recursion_misses` (Linux 5.12;
+  `cross_hook.recursion_misses`). A fall of the gap is weighed against
+  the skips of the last hour, so they never raise `trampoline_starved`;
+  on an older kernel they are only covered by the rate.
+- **A skipped run of the exec program is forgiven too, and hides that
+  exec.** A kernel that runs tracepoint programs preemptibly skips the
+  `sched_process_exec` program the same way (seen under an exec flood on
+  a 7.2 kernel) and counts it in that program's `recursion_misses`
+  (`cross_hook.tp_recursion_misses`). Each is an exec trueroot did not
+  see: no event, no lineage. A rise of the gap is weighed against the
+  skips of the last hour, so load is not `hook_starved`, and so an
+  attacker who can provoke skips (heavy exec load on such a kernel, by
+  any user) hides that many execs from `hook_starved` as well as from
+  the event stream. The count is the only sign: a
+  `tp_recursion_misses` that grows is lost visibility. A window explained
+  by skips may become a reference, and carries its skip count with it.
+  The allowance is larger than what the skips explain: the rise is net
+  (from the lowest point the gap reached in the hour) and the skips are
+  gross (all of the hour's), so whatever pulled the gap down in that
+  hour, by skipped trampoline runs or execs lost on the other side,
+  leaves that much of the allowance unused, up to the hour's tracepoint
+  skips, for execs hidden on top.
+- **Execs held by a tracer are forgiven, by a count that is only an upper
+  bound.** A traced exec stops (`PTRACE_EVENT_EXEC`) after the tracepoint
+  and before `bprm_execve` returns, for as long as the tracer leaves it
+  (`strace -f` behind on a parallel build, `gdb` with `catch exec`), so
+  the gap is low by one for each. When a fall reaches the threshold the
+  daemon counts the tasks in a tracing stop (`/proc/<pid>/stat` state
+  `t`) and raises `trampoline_starved` only for what they do not explain.
+  A window that may be held execs is never a reference, so the resume is
+  not `hook_starved`: the first reference is not taken while any task
+  is in a tracing stop (below), and after that, while the gap is below
+  the newest reference and any task is in a tracing stop, no reference
+  is taken and none is dropped. The hour does not run in that state: the
+  references stop ageing, so for as long as it lasts the threshold is a
+  budget again, in both directions, and a stopped tracee that is not in
+  an exec keeps it so for as long as the gap stays below that
+  reference. Any tracing stop counts, not only an exec stop, so each
+  stopped tracee on the host hides one starved trampoline run. The count
+  is taken a moment after the reading, so a tracer that releases its
+  tracees in between can still raise a false `trampoline_starved`.
+  `/proc` is read once a minute until the first reference is taken, once
+  a second while the gap is down by the threshold, and once a minute
+  while it is below the newest reference at all.
+- **The count is not armed while any task is in a tracing stop at
+  start.** Execs parked in an exec stop across a daemon start hold the
+  gap down, other stops (a debugger's, `strace` in a syscall stop) do
+  not, and the daemon cannot tell which, so it takes no first reference
+  and raises neither verdict until a look at `/proc`, once a minute,
+  finds none. Until then `cross_hook.baseline` is null,
+  `cross_hook.arming_deferred` is the number of stopped tasks, the log
+  says `cross-hook exec count not armed`, and coverage reads `degraded`
+  with that count in `tier_reasons` (never a tamper verdict); the look
+  that arms clears it. Any user can keep it so
+  across a restart with one self-traced task, for as long as the task
+  lives: the cost is the whole check, not a part of it, and it shows as
+  degraded coverage rather than in a quietly looser threshold. A host that always
+  has a stopped tracee (a debugger left attached) never arms. Once
+  armed, a later tracing stop does not disarm it. One race is
+  left: 3 or more execs parked through all ten readings of the window
+  and released after the tenth, before the look at `/proc` has seen
+  them (milliseconds), arm the check low, and their release is a false
+  `hook_starved` ten readings on. A stop that begins inside the window
+  is harmless: one high sample keeps the reference up.
+- **Noise in the first ten readings costs sensitivity in one direction**
+  for the first hour. The reference keeps that window's highest and
+  lowest gap, so execs in flight then make `trampoline_starved` (on
+  `bprm_execve`) or `hook_starved` (on `begin_new_exec`) need that many
+  more.
+- **On `begin_new_exec` the count is looser.** Where `bprm_execve` cannot
+  be attached, or its prototype has a parameter count no program reads
+  the return value after, the fexit goes on `begin_new_exec` and the
+  threshold is 5. An exec whose binary loader fails after that point is
+  counted with no tracepoint, so five such failures inside an hour raise
+  a false `hook_starved`; fewer are forgiven. `cross_hook.variant` names
+  the function in use, and nothing is reported as failed while either is
+  attached. The design's last fallback (the first-round branch of the
+  `security_bprm_check` program) is not built: its residual is every `#!`
+  round and every failed exec, which cannot be told from a blinded one.
+- **With neither fexit attached the check is off and the status does not
+  say degraded.** The two functions are alternatives for one tamper
+  check and no event class listens on them, so they are not listed in
+  `hooks_failed`: `status.json` has no `cross_hook` block and `reasons`
+  has one line, "the cross-hook exec count is off (tier unchanged): ...",
+  with why each was passed over.
+- **Only exec is counted.** The fork and exit pairs (`XCOUNT` slots 2 to
+  7) are not built.
+- **BPF run by the interpreter is not checked for.** The `XCOUNT` lookup
+  is inlined only in JITed programs; with `bpf_jit_enable = 0` both
+  increments call a helper a rootkit can filter. Nothing reads that
+  setting yet.
+- **`EXEC_TP` is not compared with the records received.** A program that
+  runs and whose records are then discarded is the ring sequence's to find
+  (`ring_gap`), not this check's.
+- **The VM legs move the counter, not the kernel.** No rootkit is loaded
+  in CI and a `tp_btf` link cannot be detached (see the canary above), so
+  `cross_hook_starved_detected` and
+  `cross_hook_trampoline_starved_detected` add 20 to one pinned `XCOUNT`
+  slot. They prove the verdict, the tamper and the count, not a
+  kernel-side blind. `cross_hook_balanced` proves the two counts stay
+  level under real execs.
+- **Off at Tx** (nothing is loaded).
 
 ## Hook-site integrity (EDR item 8 E)
 

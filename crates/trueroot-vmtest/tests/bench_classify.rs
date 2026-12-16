@@ -134,6 +134,7 @@ fn status_structs_are_destructured_exhaustively() {
         net: _,
         response: _,
         canary: _,
+        cross_hook: _,
         integrity: _,
     } = Status::default();
     let ResponseStatus {
@@ -325,6 +326,7 @@ fn status_structs_are_destructured_exhaustively() {
         untagged_entries: _,
         objects: _,
         class_hooks: _,
+        watched: _,
         launch_mode: _,
         collision: _,
     } = PolicyStatus::default();

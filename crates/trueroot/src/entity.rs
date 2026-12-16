@@ -28,7 +28,7 @@ use trueroot_common::{
 };
 use trueroot_events::{
     ArgvSource, Effective, EntityId, Event, EventId, File, GuardInfo, Lineage, MatchKind, Mode,
-    Parent, Process, Rule, SelfProtInfo, Tag, TagOrigin, User,
+    Opener, Parent, Process, Rule, SelfProtInfo, Tag, TagOrigin, User,
 };
 use trueroot_policy::{SELF_CLASS, SELF_RULE};
 // W4 (network).
@@ -987,6 +987,12 @@ impl EntityCache {
         // distinguishable from the normal reason set below.
         // 0 is what a program from before the hook field wrote: `file_open`.
         lineage.hook = hook_bit::name(m.hook).map(str::to_owned);
+        // What `except_openers` was matched against; `trueroot plan` needs it
+        // to replay the record. Zero is a task with no `mm->exe_file`.
+        lineage.opener = (m.opener != InodeKey { dev: 0, ino: 0 }).then(|| Opener {
+            device: m.opener.dev.to_string(),
+            inode: m.opener.ino.to_string(),
+        });
         let problem = if effective.is_none() {
             Some(format!("unknown effective value {}", m.effective))
         } else if lineage.mode.is_none() {

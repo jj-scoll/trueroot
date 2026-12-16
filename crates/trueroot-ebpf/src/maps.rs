@@ -28,7 +28,7 @@ use trueroot_common::{
     InodeKey, IsoAllowKey, IsolationState, LAUNCH_PARENTS_MAX, LAUNCH_UNITS_MAX, LaunchCfg,
     NAMED_MAX, NameKey, OpenerKey, RuleSet, SelfId, SelfSeen, SelfSeenKey, SessionMark, SessionRef,
     TaskLineage, UNTAGGED_OBJ_MAX, UnitKey, UntaggedEntry, WEB_UNITS_MAX, WebUnitKey, config_idx,
-    drop_idx, iso_stat,
+    drop_idx, iso_stat, xcount,
 };
 
 /// Lineage per task (BPF task storage). aya-ebpf 0.3 has no `TaskStorage`
@@ -111,6 +111,15 @@ pub static DROPS: PerCpuArray<u64, { drop_idx::LEN as usize }> = PerCpuArray::ne
 /// userspace receives is a record reserved and never delivered.
 #[btf_map]
 pub static SEQ: PerCpuArray<u64, 1> = PerCpuArray::new();
+
+/// The cross-hook counts, indexed by `xcount` (item 8 C): execs counted on
+/// a BPF trampoline and by the tracepoint program, which userspace
+/// compares. A shared `Array`, bumped atomically: the verifier inlines its
+/// lookup in a JITed program, so the increment calls no helper that a hook
+/// on `bpf_map_lookup_elem` could filter (a per-CPU array's lookup is a
+/// call on 6.1 and 6.8).
+#[btf_map]
+pub static XCOUNT: Array<u64, { xcount::LEN as usize }> = Array::new();
 
 /// `HEARTBEAT[0]`: `CLOCK_BOOTTIME` ns of the daemon's last beat.
 #[btf_map]
