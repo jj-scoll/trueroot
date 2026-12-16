@@ -687,6 +687,18 @@ const OPTIONAL_LSM: &[OptionalLsm] = &[
     },
 ];
 
+/// The optional LSM groups `cfg` attaches: every group, and the `av`
+/// group only while the antivirus is enabled (W2 O-4). Off, no mapping
+/// pays for its program and its hook is not a failed hook; an entry an
+/// earlier run left in the pinned `AV_DENY` is then read by nothing.
+fn optional_lsm_for(cfg: &Config) -> Vec<OptionalLsm> {
+    OPTIONAL_LSM
+        .iter()
+        .filter(|g| g.name != "av" || cfg.av_enabled)
+        .copied()
+        .collect()
+}
+
 /// Every hook of every table, attached on this host or not.
 fn all_hooks() -> impl Iterator<Item = &'static Hook> {
     let optional = OPTIONAL_LSM
@@ -1660,7 +1672,10 @@ pub fn load_and_attach_with(
     };
 
     let mut test_links = Vec::new();
-    let lsm = attach_lsm(tier, OPTIONAL_LSM, &offsets.unresolved, |hook| {
+    if !cfg.av_enabled {
+        log::info!("antivirus disabled (av_enabled = false): the av group is not attached");
+    }
+    let lsm = attach_lsm(tier, &optional_lsm_for(cfg), &offsets.unresolved, |hook| {
         let program = program_of(hook, test_reject, &args.values)?;
         let extra = (hook.name == "bprm_check_security")
             .then_some(t.extra_bprm.as_deref())
@@ -2924,6 +2939,38 @@ mod tests {
         let (out, tried) = fake_lsm_at(Tier::T1, OPTIONAL_LSM, &[], &[]);
         assert!(!tried.contains(&"av_mmap_file"));
         assert!(!out.failed.iter().any(|h| h == "av_mmap_file"));
+    }
+
+    /// W2 O-4: the `av` group is attached only while the antivirus is
+    /// enabled. Off (the default), its program is not tried, and the hook
+    /// is neither a failed hook nor a reason: a host that does not scan
+    /// has lost nothing. Every other group is as before.
+    #[test]
+    fn av_group_attaches_only_while_antivirus_is_enabled() {
+        let off = optional_lsm_for(&Config::default());
+        assert!(!off.iter().any(|g| g.name == "av"));
+        assert_eq!(off.len(), OPTIONAL_LSM.len() - 1);
+        let (out, tried) = fake_lsm_at(Tier::T2, &off, &[], &[]);
+        assert!(!tried.contains(&"av_mmap_file"), "{tried:?}");
+        assert!(out.failed.is_empty() && out.reasons.is_empty(), "{out:?}");
+        // What the `av` group requires being unresolved costs nothing
+        // either, where nothing reads it.
+        let unresolved = [("OFF_INODE_SIZE", "OFF_INODE_SIZE: not in kernel BTF".into())];
+        let (out, _) = fake_lsm_at(Tier::T2, &off, &unresolved, &[]);
+        assert!(out.failed.is_empty() && out.reasons.is_empty(), "{out:?}");
+        // Below T2 the reason names the groups not attempted; not this one.
+        let (out, _) = fake_lsm_at(Tier::T1, &off, &[], &[]);
+        assert!(!out.reasons.iter().any(|r| r.contains("av")), "{out:?}");
+
+        let on = optional_lsm_for(&Config {
+            av_enabled: true,
+            ..Config::default()
+        });
+        let names = |g: &[OptionalLsm]| g.iter().map(|g| g.name).collect::<Vec<_>>();
+        assert_eq!(names(&on), names(OPTIONAL_LSM));
+        let (out, tried) = fake_lsm_at(Tier::T2, &on, &[], &[]);
+        assert!(tried.contains(&"av_mmap_file"), "{tried:?}");
+        assert!(out.failed.is_empty(), "{out:?}");
     }
 
     /// What a group requires must be an optional offset or an LSM argument

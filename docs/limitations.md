@@ -1493,15 +1493,20 @@ on executable mappings of a file.
 - **At most one `av_hit` per file per second**, however many mappings are
   refused; the rest are counted on the entry only. A hit the ring buffer
   had no room for is counted in `scanner.unscanned.kernel_record_drops`.
-- **The hook runs with the antivirus off.** At T2 it is attached whenever
-  the daemon runs. Each executable file mapping then costs the inode-key
-  reads and one failed map lookup; other mappings return after two
-  argument reads. **Not measured.** Entries a previous run left in the
-  pinned table are reported in audit mode and never refused.
-- **Where the hook is not attached** (below T2, a kernel without the
-  offsets or the `mmap_file` prototype it reads, a verifier rejection),
-  the scanner still alerts and quarantines; nothing is refused at map
-  time, and the hook is listed in `hooks_failed`.
+- **The hook is attached only while the antivirus is enabled.** With
+  `av_enabled = false` (the default) the `av` group is not attached: no
+  mapping pays for it, the hook is in neither `hooks_attached` nor
+  `hooks_failed`, and `trueroot status` and `trueroot coverage` say the
+  antivirus is disabled. Entries a previous run left in the pinned table
+  are then read by nothing: they are neither reported nor refused until a
+  daemon with the antivirus enabled starts. Turning the antivirus on or
+  off takes a daemon restart. With it enabled, each executable file
+  mapping costs the inode-key reads and one map lookup; other mappings
+  return after two argument reads (**not measured**).
+- **Where the hook is not attached with the antivirus enabled** (below
+  T2, a kernel without the offsets or the `mmap_file` prototype it reads,
+  a verifier rejection), the scanner still alerts and quarantines; nothing
+  is refused at map time, and at T2 the hook is listed in `hooks_failed`.
 - **`trueroot quarantine add` writes no deny entry.** The CLI does not
   open the kernel table.
 

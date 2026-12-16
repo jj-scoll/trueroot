@@ -117,6 +117,13 @@ pub fn render(e: &Event) -> String {
         list(&c.catalogue_unmatchable)
     );
     let _ = writeln!(out, "  policy generation:    {}", c.policy_generation);
+    // The scan counts are reported exactly while a scanner exists.
+    if c.scan_backlog.is_none() {
+        let _ = writeln!(
+            out,
+            "  antivirus:            disabled (kernel hook not attached)"
+        );
+    }
     let _ = writeln!(
         out,
         "  scan backlog:         {}",
