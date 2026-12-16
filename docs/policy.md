@@ -1,5 +1,8 @@
 # Policy
 
+How trueroot decides what to record or block: the policy file and the
+rules it ships with.
+
 The shipped policy is `crates/trueroot/assets/policy.toml`. It is compiled
 into the binary and loaded when `/var/lib/trueroot/policy/active.toml` does
 not exist. It defines object classes (credential files, persistence paths,

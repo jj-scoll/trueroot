@@ -1,5 +1,9 @@
 # Install and use
 
+How to build trueroot from source, install it on a host and run its
+commands. Check [requirements.md](requirements.md) first for what your
+kernel supports.
+
 ## Build
 
 The dev shell from `flake.nix` provides the Rust toolchains, `bpf-linker`,
@@ -71,6 +75,48 @@ The response commands (`kill-lineage`, `freeze`, `isolate`) are dry runs
 until the config sets `response_enabled = true`. `sudo trueroot status` exits
 0 when the daemon is alive at T2, 1 below T2 or with a stale heartbeat, and 3
 when it is not running.
+
+## Explain an event
+
+`trueroot explain <event-id>` prints the rule an event matched and the chain
+of processes behind it, from the root down to the process itself. This is
+the unedited output for one event in the Ubuntu 24.04 VM test in CI.
+`lt-agent` is the test's stand-in for an agent binary and the file is the
+test's canary. Step 7 is where the `AGENT` tag was set; `cat` in step 8
+inherited it.
+
+```console
+$ sudo trueroot explain 01a27d36-8e03-7309-b23a-2c5acc3a9518
+Event
+  id:       01a27d36-8e03-7309-b23a-2c5acc3a9518
+  time:     2026-12-16T04:57:37.027725384Z
+  action:   policy_match
+  outcome:  success
+
+Rule
+  id:       audit.canary
+  name:     audit.canary
+  class:    trueroot-canary
+  mode:     audit (effective: audit)
+  reason:   audit by rule audit.canary on class trueroot-canary; mode audit
+  hook:     file_open
+  file:     /var/lib/trueroot/canary
+  directory: /var/lib/trueroot
+
+Lineage chain (root to self)
+  1. 79349b71-1-130000000  (process not in store)
+  2. 79349b71-1110-16660000000  (process not in store)
+  3. 79349b71-1111-16670000000  (process not in store)
+  4. 79349b71-1203-16910000000  (process not in store)
+  5. 79349b71-1208-17000000000  (process not in store)
+  6. 79349b71-1212-17020000000  (process not in store)
+  7. 79349b71-1480-57904947384  /usr/local/bin/lt-agent  /usr/local/bin/lt-agent -c cat /var/lib/trueroot/canary >/dev/null; exit $?
+       +AGENT: exe match, catalogue lt-agent
+  8. 79349b71-1481-57906120598  /usr/bin/cat  cat /var/lib/trueroot/canary
+
+Tags
+  AGENT
+```
 
 ## Where events land
 
