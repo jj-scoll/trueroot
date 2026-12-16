@@ -11,13 +11,14 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, sync_channel};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
-use trueroot::av::cache::{SkipReason, Verdict};
+use trueroot::av::cache::{Cookie, SkipReason, Verdict};
 use trueroot::av::engine::RuleMeta;
 use trueroot::av::kernel::{DenyMap, NoDenyMap, VecDenyMap};
 use trueroot::av::manager::{
-    LinkResult, Manager, ScannerState, SocketLink, TEST_CRASH_MARKER, WorkerLink, spawn_worker,
+    LinkResult, Manager, ScannerState, SocketLink, TEST_CRASH_MARKER, WorkerLink, own_exe,
+    spawn_worker,
 };
 use trueroot::av::opener::HangFs;
 use trueroot::av::outbox;
@@ -1196,4 +1197,60 @@ fn audit_match_is_an_alert_only() {
     assert!(rig.events("av_quarantine").is_empty());
     assert!(p.exists());
     assert_eq!(rig.mgr().snapshot().quarantine_items, 0);
+}
+
+// ---- The running binary: excepted only when it is provably that file ----
+
+/// One small file standing in for both the running binary and the scanned
+/// file, opened as the scan had it, with the scan starting an hour from now
+/// so that the file's age is not in question.
+fn own_exe_case() -> (tempfile::TempDir, PathBuf, File, Cookie, SystemTime) {
+    let dir = tmp();
+    let exe = dir.path().join("exe");
+    fs::write(&exe, b"the running binary").unwrap();
+    let fd = File::open(&exe).unwrap();
+    let cookie = Cookie::of(&fd.metadata().unwrap());
+    let started = SystemTime::now() + Duration::from_secs(3600);
+    (dir, exe, fd, cookie, started)
+}
+
+#[test]
+fn own_exe_is_the_scanned_file_with_the_same_key() {
+    let (_dir, exe, fd, cookie, started) = own_exe_case();
+    let key = key_of(&exe);
+    let own = own_exe(&exe, key, fd.as_fd(), &cookie, started).expect("the running binary");
+    assert_eq!(own.key, key);
+    assert_eq!(own.sha256, sha256_hex(b"the running binary"));
+    let other = trueroot_common::InodeKey {
+        ino: key.ino + 1,
+        ..key
+    };
+    assert_eq!(own_exe(&exe, other, fd.as_fd(), &cookie, started), None);
+}
+
+/// A file that changed after the scan opened it may have matched as other
+/// bytes; what it hashes to now says nothing about what was scanned.
+#[test]
+fn own_exe_is_not_granted_for_a_file_changed_since_the_scan() {
+    let (_dir, exe, fd, cookie, started) = own_exe_case();
+    // The bytes are the same again, as after a rewrite of the differing
+    // ones; the inode's change time, a clock tick later, is not.
+    std::thread::sleep(Duration::from_millis(50));
+    fs::write(&exe, b"the running binary").unwrap();
+    assert_eq!(
+        own_exe(&exe, key_of(&exe), fd.as_fd(), &cookie, started),
+        None
+    );
+}
+
+/// A change within the timestamp tick of the scan's start would not show
+/// in the change time, so such a file is not vouched for either.
+#[test]
+fn own_exe_is_not_granted_for_a_file_changed_just_before_the_scan() {
+    let (_dir, exe, fd, cookie, _) = own_exe_case();
+    let started = SystemTime::UNIX_EPOCH + Duration::new(cookie.ctime_sec, cookie.ctime_nsec);
+    assert_eq!(
+        own_exe(&exe, key_of(&exe), fd.as_fd(), &cookie, started),
+        None
+    );
 }

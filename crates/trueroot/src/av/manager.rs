@@ -618,7 +618,7 @@ impl Shared {
                 let named: Vec<Rule> = rules.iter().map(|(_, r)| r.clone()).collect();
                 let outcome = sha256
                     .as_deref()
-                    .and_then(|sha| self.respond(&p, sha, &named, epoch));
+                    .and_then(|sha| self.respond(&p, sha, &named, epoch, started));
                 let now = self.clock.now_utc();
                 let mut g = self.lock();
                 match outcome {
@@ -674,7 +674,14 @@ impl Shared {
     /// The response to a match of `p` (deny, kill, quarantine, or an alert
     /// only). `None` when there is nothing to respond with: no store, or
     /// the file's hash or metadata could not be read.
-    fn respond(&self, p: &Prepared, sha256: &str, rules: &[Rule], epoch: u64) -> Option<Outcome> {
+    fn respond(
+        &self,
+        p: &Prepared,
+        sha256: &str,
+        rules: &[Rule],
+        epoch: u64,
+        started: SystemTime,
+    ) -> Option<Outcome> {
         let store = self.store.as_ref()?;
         let md = File::from(p.fd.try_clone().ok()?).metadata().ok()?;
         let meta = FileMeta {
@@ -692,23 +699,13 @@ impl Shared {
             .and_then(|c| c.lineage.as_ref())
             .map(|l| l.chain.clone())
             .unwrap_or_default();
-        // The inode behind `/proc/self/exe`: the running binary, also after
-        // its file was replaced or unlinked. The daemon, its workers and a
-        // running CLI are this file.
-        let own_key = fsid::inode_key_for(Path::new("/proc/self/exe"))
-            .inspect_err(|e| log::warn!("av: resolving the running binary: {e}"))
-            .ok();
-        // Hashed only when the key is the match's: that is the daemon's own
-        // exec, or a forged key on btrfs or bcachefs.
-        let own = own_key.filter(|k| *k == p.job.key).and_then(|key| {
-            let exe = File::open("/proc/self/exe").ok()?;
-            let size = exe.metadata().ok()?.len();
-            let sha256 = sha256_of(exe.as_fd(), size)?;
-            Some(OwnExe { key, sha256 })
-        });
-        if own.is_none() && own_key == Some(p.job.key) {
-            log::warn!("av: hashing the running binary failed: responding as to any file");
-        }
+        let own = own_exe(
+            Path::new("/proc/self/exe"),
+            p.job.key,
+            p.fd.as_fd(),
+            &p.cookie,
+            started,
+        );
         let m = MatchCtx {
             scan_fd: p.fd.as_fd(),
             key: p.job.key,
@@ -736,7 +733,7 @@ impl Shared {
             bad,
             &mut |key, _| {
                 // The daemon, its workers and a running CLI: never killed.
-                let never = own_key
+                let never = fsid::inode_key_for(Path::new("/proc/self/exe"))
                     .map(|own| holders::never_list(own, &[]))
                     .unwrap_or_default();
                 holders::kill_holders(key, &never, 5)
@@ -834,6 +831,46 @@ impl Shared {
 
 /// SHA-256 of the first `size` bytes of `fd`, read without moving its
 /// offset. `None` when it cannot be read.
+/// The running binary `exe` (`/proc/self/exe`: the inode this process runs,
+/// also after its file was replaced or unlinked), when the scanned file
+/// `key` has its key and has provably not changed since before its scan:
+/// `fd` is that file, `cookie` its state before the scan and `started` when
+/// the scan began. Call it after hashing `fd`; the caller compares the
+/// hashes. `None`, and so the normal response, in every other case.
+pub fn own_exe(
+    exe: &Path,
+    key: InodeKey,
+    fd: BorrowedFd,
+    cookie: &Cookie,
+    started: SystemTime,
+) -> Option<OwnExe> {
+    let own = fsid::inode_key_for(exe)
+        .inspect_err(|e| log::warn!("av: resolving the running binary: {e}"))
+        .ok()?;
+    if own != key {
+        return None;
+    }
+    // The worker matched the bytes it read, and the manager hashed the file
+    // after that. Unless the file is provably unchanged since before the
+    // scan, the two may be different bytes: a forged-key file can be given
+    // the binary's content in between.
+    if !opener::unchanged(fd, cookie) || racy_clean(cookie, started) {
+        log::warn!("av: a file with the running binary's key changed around its scan");
+        return None;
+    }
+    let sha256 = File::open(exe)
+        .and_then(|f| Ok((f.metadata()?.len(), f)))
+        .ok()
+        .and_then(|(size, f)| sha256_of(f.as_fd(), size));
+    if sha256.is_none() {
+        log::warn!("av: hashing the running binary failed: responding as to any file");
+    }
+    Some(OwnExe {
+        key,
+        sha256: sha256?,
+    })
+}
+
 fn sha256_of(fd: BorrowedFd, size: u64) -> Option<String> {
     let file = File::from(fd.try_clone_to_owned().ok()?);
     let mut hasher = Sha256::new();

@@ -1522,10 +1522,22 @@ File integrity (W3) is off unless `fim_enabled = true`.
   binary. The alert itself does not say so: it reads like any other match.
   Treat it as serious: either a rule matches trueroot (a false positive to
   allow-list) or the binary was tampered with.
-- **The key alone is not trusted.** On btrfs and bcachefs a user can create
-  a file with the binary's key (see Agent identity). Such a file gets the
-  normal response unless its content is also byte-identical to the running
-  binary, in which case it is a copy of trueroot and is excepted like it.
+- **The key alone is not trusted, but the holder kill still trusts it.** On
+  btrfs and bcachefs a user can create a file with the binary's key (see
+  Agent identity). A match on such a file is not excepted unless its
+  content is byte-identical to the running binary (then it is a copy of
+  trueroot) and it has provably not changed since before its scan: it gets
+  the deny entry, the quarantine copy and the name removal. It does not
+  get the kill. The processes that are never killed are found by the key
+  of their executable alone, so a process running a forged-key file is
+  spared, for a match on that file and for a match on any other file it
+  maps. Telling such a process from the daemon, its workers and a running
+  CLI needs an identity the key does not give; that is not built.
+- **A change of the running binary's inode around a scan of it loses the
+  exception.** If the binary's file changes (content, mode, owner, link
+  count) between 50 ms before a scan of it starts and the end of that
+  scan, the match gets the normal response, as for any file: a deny entry
+  for the daemon's own key and an attempt to quarantine it.
 - **Only the running binary is excepted.** A copy at another inode, or the
   new file an upgrade leaves at the install path while the old daemon still
   runs, gets the normal response, unless it lies under
