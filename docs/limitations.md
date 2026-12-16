@@ -1676,41 +1676,39 @@ File integrity (W3) is off unless `fim_enabled = true`.
 - **A kernel bug can discard a task's lineage storage: run a kernel with
   the fix.** trueroot keeps each task's lineage in task storage. On an
   affected kernel a fork that fails early can discard the forking task's
-  task storage (that thread's; the process's other threads keep theirs).
-  The programs that read task storage only then treat the task as having
-  no lineage: the fork deny does not refuse it during a kill, and the
-  `task_alloc` programs give its children nothing, so they depend on the
-  fork program alone. The file policy, self-protection, file integrity,
-  exec, exit and fork programs and the member list fall back to the
-  process's `LINEAGE_BY_TGID` row, and the network programs read only
-  the row, so these keep working where the row exists; the process's
-  next exec writes the storage again. A process with no row (its lineage
-  came at `task_alloc` only, or the row could not be inserted) loses its
-  lineage everywhere: policy does not apply to it and `kill-lineage`
-  does not list it. The upstream fix is
+  task storage. Wherever trueroot reads task storage alone it then no
+  longer treats that task as part of its session; the response path
+  (`kill-lineage` and its fork deny) reads it that way. The parts that
+  can use the process's `LINEAGE_BY_TGID` row keep working where the row
+  exists, and the process's next exec restores the storage from it;
+  without a row the lineage is not recovered. Do not rely on
+  `kill-lineage` or on lineage-based policy on an affected kernel. The
+  upstream fix is
   "bpf,fork: wipe ->bpf_storage before bailouts that access it"
-  (9b51a6155d14). Affected: mainline 6.4 up to the fix. First fixed
-  releases: 7.2, 7.1.5, 6.18.40, 6.12.97, 6.6.145, 6.1.184 (6.1.34 to
-  6.1.183 are affected) and 5.15.217 (5.15.117 to 5.15.216 are
-  affected). The fix is per series: a higher number in another series
-  does not have it. The end-of-life series did not get it as far as read
-  (7.0.14, 6.19.14 and 6.17.13 are affected; 6.5 to 6.16 outside the
-  long-term series were not all read), and stable 6.3.8 to 6.3.13 are
-  affected. Not affected: mainline 6.3 and older, 6.1.33 and older,
-  5.15.116 and older, and the RHEL 9 family kernel as read (CentOS
-  Stream 9). Distribution changelogs list the fix in Debian 12 from
-  6.1.187-1 (bookworm-security; the kernel in the main archive is older
-  and affected) and in Ubuntu 24.04 from 6.8.0-147 (the generic `linux`
-  package; other flavours were not read). All of this is read from the
-  kernel sources and changelogs; it has not been measured on a trueroot
-  host. The daemon does not detect an affected kernel and does not warn
-  about one.
+  (9b51a6155d14). The upstream commit message also reports kernel hangs
+  and use-after-free from the same defect; that is upstream's statement,
+  not something measured here. Affected: mainline 6.4 up to the fix.
+  First fixed releases: 7.2, 7.1.5, 6.18.40, 6.12.97, 6.6.145, 6.1.184
+  (6.1.34 to 6.1.183 are affected) and 5.15.217 (5.15.117 to 5.15.216
+  are affected). The fix is per series: a higher number in another
+  series does not mean it has it. The end-of-life series did not get it
+  as far as read (7.0.14, 6.19.14 and 6.17.13 are affected; 6.5 to 6.16
+  outside the long-term series were not all read), and stable 6.3.8 to
+  6.3.13 are affected. Not affected: mainline 6.3 and older, 6.1.33 and
+  older, 5.15.116 and older, and the RHEL 9 family kernel as read
+  (CentOS Stream 9). Distribution changelogs list the fix in Debian 12
+  from 6.1.187-1 (bookworm-security; the kernel in the main archive is
+  older and affected) and in Ubuntu 24.04 from 6.8.0-147 (the generic
+  `linux` package; other flavours were not read). All of this is read
+  from the kernel sources and changelogs; it has not been measured on a
+  trueroot host. The daemon does not detect an affected kernel and does
+  not warn about one.
 - **Before 6.4 a failed fork would leave the twin's storage with a
-  freed owner.** This corrects "leave its storage allocated" in the fentry
-  twin entry above: on a kernel without "bpf: Fix UAF in task local
-  storage" (b0fd1852bcc2, first in 6.4; also in stable 5.15.117, 6.1.34
-  and 6.3.8) the storage is not only left allocated, its owner is a
-  task the kernel has freed. That is why the twin is withheld below
+  freed owner.** This corrects "leave its storage allocated" in the
+  fentry twin entry above: on a kernel without "bpf: Fix UAF in task
+  local storage" (b0fd1852bcc2, first in 6.4; also in stable 5.15.117,
+  6.1.34 and 6.3.8) the storage is not only left allocated, its owner is
+  a task the kernel has freed. That is why the twin is withheld below
   6.4. Read from the kernel sources, not measured.
 - **A session that takes the CPU slows its own kill.** The response
   thread and the `kill-lineage` command run at the default scheduling
