@@ -39,6 +39,7 @@ use crate::entity::{self, EntityCache};
 use crate::fim;
 use crate::forward;
 use crate::heartbeat;
+use crate::integrity;
 use crate::kernel_maps::{BpfCatalogueMaps, DropCounters, RingCounters, RingReader};
 use crate::loader::{self, LoadError, Loaded, PinLayout, TestSwitches};
 use crate::pipeline::{CanaryTap, EventSink, ExecTap, Pipeline, Taps};
@@ -485,6 +486,22 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
             )
         });
 
+    // Item 8 E: hook-site integrity, on a thread of its own.
+    let (integrity, integrity_thread) = (cfg.integrity_interval_s > 0)
+        .then(|| {
+            integrity::spawn(
+                t.integrity_root.clone().unwrap_or_else(|| "/".into()),
+                loaded
+                    .as_ref()
+                    .map(|l| loader::trampoline_sites(&l.hooks_attached))
+                    .unwrap_or_default(),
+                Duration::from_secs(cfg.integrity_interval_s),
+                clock.clone(),
+                &STOP,
+            )
+        })
+        .unzip();
+
     let mut coverage = CoverageEmitter::new(
         CoverageTracker::new(Duration::from_secs(cfg.coverage_interval_s), clock.clone()),
         pipeline.as_ref().map(Pipeline::event_sender),
@@ -581,11 +598,20 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
             }
             None => false,
         };
+        let integrity_tamper = match &integrity {
+            Some(l) => {
+                let (latest, tamper) = integrity::latest(l);
+                status.integrity = latest;
+                tamper
+            }
+            None => Vec::new(),
+        };
         status.tamper = coverage::tamper_of(
             link_tamper,
             &status.policy,
             status.drops.seq_gap > prev_gap,
             canary_missing,
+            &integrity_tamper,
         );
         if !status.tamper.is_empty() {
             status.last_tamper = Some(TamperRecord {
@@ -697,6 +723,11 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
         && t.join().is_err()
     {
         log::error!("catalogue refresh thread panicked");
+    }
+    if let Some(t) = integrity_thread
+        && t.join().is_err()
+    {
+        log::error!("hook-site integrity thread panicked");
     }
     // So does the file-integrity worker.
     if let Some(f) = &fim {

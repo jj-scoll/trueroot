@@ -1,0 +1,2 @@
+bpf_lsm_file_open (1) R   D   M 	tramp: ftrace_regs_caller+0x0/0x61 (call_direct_funcs+0x0/0x20)
+	direct(jmp)-->bpf_trampoline_6442538186+0x0/0xea
