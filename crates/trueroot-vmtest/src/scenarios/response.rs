@@ -1547,7 +1547,8 @@ fn attached(status: &serde_json::Value, hook: &str) -> bool {
 /// lineage (and all `response.inheritance` lists), and the child of a
 /// tagged process has its parent's session. With no `writer`, nothing is
 /// attached that could, and the child has no lineage: the control that
-/// shows the other runs test the writer.
+/// shows the other runs test the writer. The daemon is ended before this
+/// returns, so everything read from its status is checked in here.
 fn child_lineage(ctx: &Ctx, extra: &[&str], writer: Option<&str>) -> Result<()> {
     fresh()?;
     install_fixtures()?;
@@ -1555,6 +1556,10 @@ fn child_lineage(ctx: &Ctx, extra: &[&str], writer: Option<&str>) -> Result<()> 
     let (d, status) = start_ready(ctx, ENABLED, extra)?;
     let mut session = None;
     let result = (|| {
+        // A rejected program keeps the tier (these runs are on T2 legs).
+        if extra.contains(&"--test-reject-program") {
+            ensure!(status["tier"] == "T2", "tier {} (want T2)", status["tier"]);
+        }
         for hook in ["sched_process_fork", FORK_HOOK, INHERIT_HOOK, INHERIT_TWIN] {
             ensure!(
                 attached(&status, hook) == (writer == Some(hook)),
@@ -1630,8 +1635,6 @@ fn child_lineage(ctx: &Ctx, extra: &[&str], writer: Option<&str>) -> Result<()> 
 /// (`--test-no-inherit-program`), the child has none.
 fn response_inherit_only_without_fork_deny(ctx: &Ctx) -> Result<()> {
     child_lineage(ctx, INHERIT_ONLY, Some(INHERIT_HOOK))?;
-    let status = ctx.status_json()?;
-    ensure!(status["tier"] == "T2", "tier {} (want T2)", status["tier"]);
     let mut none = INHERIT_ONLY.to_vec();
     none.push("--test-no-inherit-program");
     child_lineage(ctx, &none, None)
