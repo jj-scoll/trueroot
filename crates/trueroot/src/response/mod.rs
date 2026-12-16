@@ -13,6 +13,7 @@ pub mod kill;
 pub mod lease;
 pub mod marks;
 pub mod pidfd;
+pub mod skips;
 pub mod sock;
 pub mod state;
 pub mod target;

@@ -1509,6 +1509,95 @@ File integrity (W3) is off unless `fim_enabled = true`.
   packages, and the scan's I/O cost on a real desktop. The rpm header
   layout is checked against the databases of the VM legs only.
 
+## Response (kill-lineage)
+
+- **Fork closure only.** At T2 the `task_alloc` program
+  (`resp_task_alloc`) denies every fork, `vfork`, `clone3` and thread
+  creation by a member of a session that has a live mark, and SIGKILLs the
+  member that tried. `response.closure` then reads `fork_only`. There is no
+  exec deny (`resp_bprm` is not built), so `closure` never reads `full`: a
+  member can still `exec` between the mark and its SIGKILL. The exec keeps
+  the pid and the lineage, so the kill still reaches it.
+- **Below T2, or with the hook rejected, there is no closure.**
+  `response.closure` reads `none` and the kill uses stop-the-world rounds.
+  A kernel where `task_alloc` does not attach reads the same. Coverage does
+  not yet list the missing closure as a permanent gap: that line is held
+  back until the freeze probe reports, and the probe is not built. A
+  rejected hook still shows in `hooks_failed` with coverage `degraded`.
+- **Freeze is not enforced.** With `response_enabled = true`,
+  `trueroot freeze` is refused ("not implemented in this build"); in audit
+  it lists the members and changes nothing. The kernel program already
+  denies forks for a hold mark (without the SIGKILL), but nothing writes a
+  hold mark yet.
+- **A mark outlives the daemon until its lease, the watchdog, or the next
+  start.** The fork deny does not check the heartbeat or the enforce
+  switch: a daemon that dies in the middle of a kill leaves the session
+  unable to fork until the mark's `until_boot_ns` passes (`kill_lease_s`),
+  the watchdog removes the pinned links (it removes all of them, this
+  program's included, once it finds the daemon dead), or a daemon starts.
+  A starting daemon removes every mark and zeroes `RESP_ACTIVE` before it
+  attaches the program, with `response_enabled = false` as well; it does
+  not take over an action a previous daemon began. Only that session is
+  affected.
+- **The deny fails open.** A task with no lineage in its task storage, no
+  session, no mark for its session, an expired mark, a mark whose mode the
+  program does not know, or a tag filter that matches none of its tags is
+  allowed to fork. The tag filter is always 0 (every member) today. The
+  program does not read `LINEAGE_BY_TGID`: a member whose task storage
+  could not be allocated is not refused, and a row an earlier process left
+  under a reused pid refuses nobody.
+- **Without the hook, a fork can leave the session.** Lineage is inherited
+  by a tracing program on `sched_process_fork`. The kernel does not run a
+  tracing program on a CPU where it is already running, which happens when
+  it was preempted mid-run; it counts the skip (`recursion_misses` in the
+  program's fdinfo) and the child gets nothing. On a preemptible kernel
+  (Fedora, 7.2, `PREEMPT_LAZY`) a 2000-task fork bomb caused thousands of
+  skips in 100 runs; on Ubuntu 24.04, AlmaLinux 9 and Debian 12 the
+  scenarios saw none fail this way. Where `resp_task_alloc` is attached it
+  gives the new task its lineage as well, so the session keeps the child:
+  it is listed, refused and killed
+  (`response_child_inherits_without_fork_program`). Such a child has no
+  `LINEAGE_BY_TGID` row and no fork event. Below T2, or with the hook
+  rejected, the child and everything it forks are outside the session and
+  `kill-lineage` cannot list them. A kill without fork closure therefore
+  reads the skip count before and after: if it rose, or cannot be read,
+  the outcome is `partial`, not `complete`, and `status` adds the number
+  to `response.fork_skipped`. The count is host-wide, so a skipped fork of
+  an unrelated process makes the kill `partial` as well. Skips before the
+  kill began are not counted: a child that left the session earlier is
+  not listed, and the kill of the members that are can still report
+  `complete`.
+- **An old 6.1 kernel can skip the hook too.** The kernel exempts LSM
+  programs from that skip in mainline 6.2 and later, in the 6.1 stable
+  series from 6.1.54 (6.1.53 does not have it), and in
+  CentOS Stream 9 (read from the sources; the Debian 12 and AlmaLinux 9
+  kernels the scenarios run on have it). On a kernel without the
+  exemption a preempted `resp_task_alloc` is skipped like any tracing
+  program: that fork is allowed, and the child gets its lineage from the
+  fork program or not at all. trueroot does not detect such a kernel and
+  does not count these skips.
+- **A lineage row can outlive its process.** The lineage programs on fork
+  and exec read a task's lineage from its task storage and, when it has
+  none, from its `LINEAGE_BY_TGID` row. The row is keyed by pid; when its
+  exit record was lost the row stays, and a later process with the same
+  pid and no task storage is given the earlier process's tags and session
+  at its next fork or exec. The fork deny does not use the row (above);
+  the lineage in events and the member list of a session can still be
+  wrong for such a process.
+- **The counters are a floor.** `denied_forks` and `self_kills` are added
+  without a lock, so forks denied at the same instant on two CPUs can count
+  once. `self_kills` counts only the signals the kernel accepted. A kill
+  that ends before any member tries to fork reports 0 for both.
+- **Every fork on the host runs the program.** For a task without lineage
+  it is one task storage lookup. For a task with lineage it also reads
+  `RESP_ACTIVE` and writes the new task's storage.
+  `response_idle_fork_cost_reported` prints the cost; no bound is asserted.
+- **Not tested.** A kill whose member will not die (`pending`) has no VM
+  scenario: the plan's hidden `--test-resp-spare-comm` switch is not built.
+  The 2 s bound of `kill_lineage_fork_bomb_no_survivors` is for a session
+  held to 2000 tasks by its unit's `TasksMax`; a larger tree is not
+  measured.
+
 ## Benchmarks
 
 The numbers and how they are taken are in [`benchmarks.md`](benchmarks.md).

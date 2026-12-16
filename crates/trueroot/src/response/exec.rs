@@ -18,6 +18,7 @@ use super::sock::{Command, Handler, Peer, Request, refused_unread};
 use super::state::{ActionRecord, Actions};
 use super::target::{self, Refusal};
 use super::{Enumerator, Marks, MemberRec, Signaller, kill, lease, pidfd};
+use crate::loader::{RESP_BPRM, RESP_TASK_ALLOC};
 use crate::status::{LastAction, MarkStatus, ResponseStatus};
 use crate::task_storage::TaskStorageMap;
 
@@ -61,6 +62,9 @@ pub struct KillParts {
     pub sleep: Box<dyn Fn(Duration) + Send>,
     /// True when the mirror has lost rows (`drops.tgid_map_full > 0`).
     pub mirror_lossy: Box<dyn Fn() -> bool + Send>,
+    /// How often the kernel has skipped the fork program, host-wide, since
+    /// it was loaded; `None` when that cannot be read.
+    pub fork_skips: Box<dyn Fn() -> Option<u64> + Send>,
     pub lease_s: u64,
     pub lease_max_s: u64,
     pub deadline_s: u64,
@@ -78,6 +82,21 @@ struct PendingKill {
     killed: u64,
     reused: u64,
     survivors: Vec<Member>,
+    /// `KillParts::fork_skips` when the kill began.
+    skips_at_start: Option<u64>,
+    /// The last run's `KillResult::fork_skipped`.
+    fork_skipped: Option<u64>,
+}
+
+/// Adds a finished kill's skipped forks to the status.
+fn count_skips(status: &Mutex<ResponseStatus>, skipped: Option<u64>) {
+    let mut st = status.lock().unwrap_or_else(|e| e.into_inner());
+    st.fork_skipped += skipped.unwrap_or(0);
+}
+
+/// The forks skipped since `start`; `None` when either reading failed.
+fn skipped_since(start: Option<u64>, now: Option<u64>) -> Option<u64> {
+    Some(now?.saturating_sub(start?))
 }
 
 /// The response thread's executor.
@@ -309,12 +328,14 @@ impl Executor {
         });
         save(k, &self.actions);
         let deadline = Instant::now() + Duration::from_secs(k.deadline_s);
+        let skips_at_start = (k.fork_skips)();
         let res = kill::run(
             &mut **e,
             &mut *sig,
             s,
             self.closure,
             (k.mirror_lossy)(),
+            &|| skipped_since(skips_at_start, (k.fork_skips)()),
             deadline,
             &*k.sleep,
         );
@@ -338,8 +359,11 @@ impl Executor {
                 killed: res.killed,
                 reused: res.reused,
                 survivors,
+                skips_at_start,
+                fork_skipped: None,
             });
         } else {
+            count_skips(&self.status, res.fork_skipped);
             r.counters = k.marks.remove(s).map(counters);
             self.actions.remove(&r.id);
             save(k, &self.actions);
@@ -420,6 +444,7 @@ impl Executor {
                 p.target,
                 self.closure,
                 (k.mirror_lossy)(),
+                &|| skipped_since(p.skips_at_start, (k.fork_skips)()),
                 Instant::now() + TICK_RUN,
                 &*k.sleep,
             );
@@ -427,6 +452,7 @@ impl Executor {
             // counted again by the next.
             p.killed += res.killed;
             p.reused += res.reused;
+            p.fork_skipped = res.fork_skipped;
             p.survivors = res
                 .survivors
                 .iter()
@@ -439,6 +465,7 @@ impl Executor {
         for (i, outcome, mark) in done.into_iter().rev() {
             let p = self.pending.remove(i);
             self.actions.remove(&p.id);
+            count_skips(&self.status, p.fork_skipped);
             let mut r = refused_unread(
                 Peer {
                     pid: p.requester.pid,
@@ -597,6 +624,19 @@ impl Handler for Executor {
 
     fn tick(&mut self) {
         Executor::tick(self);
+    }
+}
+
+/// The fork closure the attached hooks give (W5 plan Decision 4).
+///
+/// The fork deny is what closes the member set; the exec deny adds to it
+/// and is nothing alone.
+pub fn closure_of(hooks_attached: &[String]) -> Closure {
+    let has = |hook: &str| hooks_attached.iter().any(|h| h == hook);
+    match (has(RESP_TASK_ALLOC), has(RESP_BPRM)) {
+        (true, true) => Closure::Full,
+        (true, false) => Closure::ForkOnly,
+        (false, _) => Closure::None,
     }
 }
 
@@ -909,6 +949,26 @@ mod tests {
     }
 
     #[test]
+    fn closure_follows_the_attached_hooks() {
+        let hooks = |names: &[&str]| names.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
+        assert_eq!(closure_of(&hooks(&[])), Closure::None);
+        assert_eq!(
+            closure_of(&hooks(&["file_open", "bprm_check_security"])),
+            Closure::None
+        );
+        assert_eq!(
+            closure_of(&hooks(&["file_open", "resp_task_alloc"])),
+            Closure::ForkOnly
+        );
+        assert_eq!(
+            closure_of(&hooks(&["resp_bprm", "resp_task_alloc"])),
+            Closure::Full
+        );
+        // The exec deny alone closes nothing: members still fork.
+        assert_eq!(closure_of(&hooks(&["resp_bprm"])), Closure::None);
+    }
+
+    #[test]
     fn enforce_is_not_implemented_yet() {
         let mut r = rig(true);
         let got = r.x.handle(&req(Command::KillLineage, false), ROOT);
@@ -1004,6 +1064,13 @@ mod tests {
     const START: u64 = 1_000 * NS;
 
     fn kill_rig(immortal: bool) -> KillRig {
+        kill_rig_skipping(immortal, 0)
+    }
+
+    /// As [`kill_rig`]; every reading of the fork program's skips is
+    /// `step` more than the one before.
+    fn kill_rig_skipping(immortal: bool, step: u64) -> KillRig {
+        let s2 = AtomicU64::new(100);
         let mut r = rig(true);
         let marks: SharedMarks = Arc::new(Mutex::new(MarksOver::new(MemMaps::default())));
         let log: Log = Arc::default();
@@ -1023,6 +1090,7 @@ mod tests {
             clock: Box::new(move || c2.load(Ordering::Relaxed)),
             sleep: Box::new(|_| {}),
             mirror_lossy: Box::new(|| false),
+            fork_skips: Box::new(move || Some(s2.fetch_add(step, Ordering::Relaxed))),
             lease_s: LEASE,
             lease_max_s: MAX,
             // Immortal members: 0, so the first run ends `pending` at once.
@@ -1055,6 +1123,49 @@ mod tests {
         let got = kill(&mut k);
         assert_eq!(got.outcome, Some(Outcome::Complete));
         assert_eq!(k.r.releases.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn a_kill_without_closure_is_partial_when_forks_were_skipped() {
+        let mut k = kill_rig(false);
+        assert_eq!(kill(&mut k).outcome, Some(Outcome::Complete));
+        assert_eq!(k.r.status.lock().unwrap().fork_skipped, 0);
+        // The rig has no closure. Two forks skipped between the start of
+        // the kill and its last round.
+        let mut k = kill_rig_skipping(false, 2);
+        assert_eq!(kill(&mut k).outcome, Some(Outcome::Partial));
+        assert_eq!(k.r.status.lock().unwrap().fork_skipped, 2);
+        assert!(k.marks.lock().unwrap().all().is_empty());
+    }
+
+    #[test]
+    fn a_pending_kill_counts_the_skips_since_it_began() {
+        let mut k = kill_rig_skipping(true, 1);
+        assert_eq!(kill(&mut k).outcome, Some(Outcome::Pending));
+        k.r.x.tick();
+        assert_eq!(k.r.status.lock().unwrap().fork_skipped, 0, "not over yet");
+        k.immortal.store(false, Ordering::Relaxed);
+        k.r.x.tick();
+        k.r.x.tick();
+        let st = k.r.status.lock().unwrap();
+        assert_eq!(st.kill_pending, 0);
+        // Read at the start (100), then once per run that got to its end.
+        assert!(st.fork_skipped >= 2, "{}", st.fork_skipped);
+        assert_eq!(
+            st.last.as_ref().and_then(|l| l.outcome.as_deref()),
+            Some("partial")
+        );
+    }
+
+    #[test]
+    fn a_dry_run_never_writes_a_mark() {
+        for enabled_cmd in [Command::KillLineage, Command::FreezeLineage] {
+            let mut k = kill_rig(false);
+            let got = k.r.x.handle(&req(enabled_cmd, true), ROOT);
+            assert_eq!(got.mode, Mode::Audit, "{enabled_cmd:?}");
+            assert_eq!(*k.log.lock().unwrap(), Vec::<String>::new());
+            assert!(k.marks.lock().unwrap().all().is_empty());
+        }
     }
 
     #[test]
