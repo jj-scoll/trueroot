@@ -24,6 +24,11 @@ fn tmp() -> tempfile::TempDir {
         .unwrap()
 }
 
+fn euid() -> u32 {
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    unsafe { libc::geteuid() }
+}
+
 fn key(ino: u64) -> InodeKey {
     InodeKey { dev: 7, ino }
 }
@@ -49,14 +54,14 @@ fn a_saved_handle_is_read_back_and_forgotten() {
     let t = tmp();
     let (_, f) = file_in(&t, "a");
     let h = handle_of(f.as_fd()).unwrap();
-    let handles = Handles::open(&t.path().join("handles")).unwrap();
+    let handles = Handles::open(&t.path().join("handles"), euid()).unwrap();
     assert_eq!(handles.get(key(1)), None);
     handles.set(key(1), Some(&h)).unwrap();
     assert_eq!(handles.get(key(1)), Some(h.clone()));
     assert_eq!(handles.keys(), [key(1)]);
     // Read by another instance: it is on disk, as the pinned table's
     // entries outlive the daemon.
-    let again = Handles::open(&t.path().join("handles")).unwrap();
+    let again = Handles::open(&t.path().join("handles"), euid()).unwrap();
     assert_eq!(again.get(key(1)), Some(h));
     handles.forget(key(1));
     assert_eq!(handles.get(key(1)), None);
@@ -83,7 +88,7 @@ fn handles_differ_between_files_and_agree_between_names() {
 fn setting_no_handle_forgets_the_old_one() {
     let t = tmp();
     let (_, f) = file_in(&t, "a");
-    let handles = Handles::open(&t.path().join("handles")).unwrap();
+    let handles = Handles::open(&t.path().join("handles"), euid()).unwrap();
     handles
         .set(key(1), Some(&handle_of(f.as_fd()).unwrap()))
         .unwrap();
@@ -91,12 +96,32 @@ fn setting_no_handle_forgets_the_old_one() {
     assert_eq!(handles.get(key(1)), None);
 }
 
+/// The directory is the daemon's alone. A symlink in its place, or a
+/// directory another user owns, is refused: the handles in it decide
+/// which deny entries are dropped.
+#[test]
+fn a_handles_dir_that_is_not_the_owners_is_refused() {
+    let t = tmp();
+    let real = t.path().join("elsewhere");
+    fs::create_dir(&real).unwrap();
+    let link = t.path().join("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    assert!(Handles::open(&link, euid()).is_err(), "a symlink");
+    let dir = t.path().join("handles");
+    fs::create_dir(&dir).unwrap();
+    assert!(Handles::open(&dir, euid() + 1).is_err(), "another owner");
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o777)).unwrap();
+    assert!(Handles::open(&dir, euid()).is_err(), "writable by others");
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(Handles::open(&dir, euid()).is_ok());
+}
+
 #[test]
 fn a_torn_handle_file_is_no_handle() {
     let t = tmp();
     let (_, f) = file_in(&t, "a");
     let dir = t.path().join("handles");
-    let handles = Handles::open(&dir).unwrap();
+    let handles = Handles::open(&dir, euid()).unwrap();
     handles
         .set(key(1), Some(&handle_of(f.as_fd()).unwrap()))
         .unwrap();
@@ -115,7 +140,7 @@ fn only_dead_entries_are_returned() {
     let t = tmp();
     let (_, f) = file_in(&t, "a");
     let h = handle_of(f.as_fd()).unwrap();
-    let handles = Handles::open(&t.path().join("handles")).unwrap();
+    let handles = Handles::open(&t.path().join("handles"), euid()).unwrap();
     for ino in [1, 2, 3] {
         handles.set(key(ino), Some(&h)).unwrap();
     }
@@ -154,7 +179,7 @@ fn handles_without_an_entry_are_forgotten() {
     let t = tmp();
     let (_, f) = file_in(&t, "a");
     let h = handle_of(f.as_fd()).unwrap();
-    let handles = Handles::open(&t.path().join("handles")).unwrap();
+    let handles = Handles::open(&t.path().join("handles"), euid()).unwrap();
     handles.set(key(1), Some(&h)).unwrap();
     handles.set(key(2), Some(&h)).unwrap();
     let gone = dead(&[(key(2), cookie(2))], &handles, &mut |_, _, _| Fate::Live);

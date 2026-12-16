@@ -1524,10 +1524,18 @@ on executable mappings of a file.
   `touch` each move the change time, and the entry then matches nothing
   until the scanner sees the file again (an exec of it, or a sweep of a
   watched directory). Nothing rescans a file that is only mapped.
-- **The daemon's own executable is never denied.** The daemon starts
-  its scan workers from that file, so an entry for it would stop the
-  workers and the daemon's next start. A rule that matches it is reported
-  with a failed response and nothing else is done to the file.
+- **No deny entry is ever written for the daemon's own key.** The daemon
+  starts its scan workers from its own executable, so an entry for that
+  file's key (device and inode) would stop the workers and the daemon's
+  next start. A match on the running binary itself never asks for one: it
+  is an alert only (see "A match on the running trueroot binary" below).
+  The table also refuses the key on its own, and that refusal covers the
+  entry only. A file that has the
+  key but is not the running binary by the identity test (other content,
+  a change around its scan, or an identity the daemon could not read)
+  gets the rest of the normal response without the entry: the outcome is
+  `failure` with a `quarantine_error` that starts with `deny entry:`, and
+  the file's other hard links are not refused.
 - **A changed file is a different file.** The entry matches on the
   change time and size the scan saw. A file changed after its scan passes
   the hook until it is scanned again.
@@ -1637,8 +1645,10 @@ File integrity (W3) is off unless `fim_enabled = true`.
   Agent identity). A match on such a file is not excepted unless its
   content is byte-identical to the running binary (then it is a copy of
   trueroot) and its change time and size are those from before its scan:
-  it gets the deny entry, the quarantine copy and the name removal. It
-  does not get the kill. The processes that are never killed are found by the key
+  it gets the quarantine copy and the name removal. Where the kernel deny
+  table is in use it gets no deny entry, because the table refuses the
+  daemon's key, and the response is reported as a failure for that reason.
+  It does not get the kill. The processes that are never killed are found by the key
   of their executable alone, so a process running a forged-key file is
   spared, for a match on that file and for a match on any other file it
   maps. Telling such a process from the daemon, its workers and a running
@@ -1661,8 +1671,10 @@ File integrity (W3) is off unless `fim_enabled = true`.
 - **A change of the running binary's inode around a scan of it loses the
   exception.** If the binary's file changes (content, mode, owner, link
   count) between 50 ms before a scan of it starts and the end of that
-  scan, the match gets the normal response, as for any file: a deny entry
-  for the daemon's own key and an attempt to quarantine it.
+  scan, the match gets the normal response, as for any file: an attempt
+  to quarantine it and to remove its name. The deny entry is asked for and
+  refused where the kernel table is in use (reported as a failure), and
+  the daemon and its workers are on the list of processes never killed.
 - **Only the running binary is excepted.** A copy at another inode, or the
   new file an upgrade leaves at the install path while the old daemon still
   runs, gets the normal response, unless it lies under

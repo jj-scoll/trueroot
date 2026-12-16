@@ -124,6 +124,10 @@ pub fn write_av_config(ebpf: &mut Ebpf, cfg: &Config) -> io::Result<()> {
 /// Refuses a deny entry for the daemon's own executable, `own`. The
 /// daemon starts its scan workers from that file, so an entry for it would
 /// refuse the workers and the daemon's next start.
+///
+/// By key alone, and only about the entry: the response does not stop on
+/// it. A match on the running binary never asks for an entry
+/// (`respond_with` ends it as an alert first, by key and content hash).
 fn refuse_own(own: Option<InodeKey>, key: InodeKey) -> io::Result<()> {
     if own == Some(key) {
         return Err(io::Error::other(
@@ -168,7 +172,7 @@ impl BpfDenyMap {
         if let Some(own) = own {
             let _ = deny.remove(&own);
         }
-        let handles = Handles::open(handles_dir)
+        let handles = Handles::open(handles_dir, crate::secure::ROOT_UID)
             .inspect_err(|e| {
                 log::warn!(
                     "antivirus: {}: {e}; deny entries of removed files are not collected",
@@ -311,10 +315,16 @@ pub struct VecDenyMap {
     pub cap: Option<usize>,
     pub dead: Vec<InodeKey>,
     pub remembered: Vec<InodeKey>,
+    /// Refused as [`BpfDenyMap`] refuses the daemon's own executable.
+    pub own: Option<InodeKey>,
+    /// Every `insert` call, refused or not.
+    pub inserts: u32,
 }
 
 impl DenyMap for VecDenyMap {
     fn insert(&mut self, key: InodeKey, c: Cookie, rule_ref: u32) -> io::Result<()> {
+        self.inserts += 1;
+        refuse_own(self.own, key)?;
         let full = self
             .cap
             .is_some_and(|cap| !self.contains(key) && self.entries.len() >= cap);

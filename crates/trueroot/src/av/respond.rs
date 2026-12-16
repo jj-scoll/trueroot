@@ -186,7 +186,10 @@ pub fn respond_with(
     // 4. The deny entry first: without it a killed holder can start again.
     //    A table with no room for it does not stop the response: the
     //    holders are still killed and the file is still quarantined, and
-    //    the outcome says the entry is missing.
+    //    the outcome says the entry is missing. The same holds for a key
+    //    the table refuses as the daemon's own: the running binary itself
+    //    ended above, so this is a file that has its key and failed the
+    //    identity test, and it gets the rest of the normal response.
     let mut deny_error = write_entry(m, deny, m.cookie).err();
     // 5. The holders.
     let killed = kill(m.key, m.never);
