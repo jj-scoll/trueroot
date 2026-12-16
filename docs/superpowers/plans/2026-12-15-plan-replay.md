@@ -110,6 +110,11 @@ Differences from the decisions above, found while building:
 - **Loss and tamper the daemon already reports clear "complete".** `plan` read only `kernel_drops.policy_match`, `userspace_drops.alerts`, `store_degraded` and the tier. It now also reads, from the same coverage event: a rise in `kernel_drops.seq_gap`, `scratch_miss`, `tgid_map_full`, `argv_truncated`, `ancestor_walk_truncated` or `userspace_drops.telemetry`; any `tamper` value in a report, or a `last_tamper` from a tick in the window; and `hooks_failed` naming a hook a deny rule's class listens on. `object_in_two_classes` is the hard-link case a signature cannot see: the text is the same and the link is gone. `dir_walk_truncated` is left out on purpose: the bound holds for the kernel that denies too, and the counter rises on every deep open.
 - **An `except_openers` entry that names no file today** makes the exit code 1: the exception is empty in the replay, so the check of recorded openers against it passed for want of anything to compare.
 
+### After the fourth review
+
+- **Less reading "incomplete" on a healthy host.** `telemetry` is read less `detection.unevaluated`; `ancestor_walk_truncated` adds a tag and loses nothing, so it is a printed note (this replaces its mention in the third review above).
+- **Fewer than two coverage reports is incomplete**: a loss is a counter's rise between two reports.
+
 ## Remaining after this plan
 - The policy archive and the design's exact "watched" test (O7).
 - Kill-test 2 and K-STORE-2 (they need a 30-day store).

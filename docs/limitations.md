@@ -694,17 +694,33 @@ have denied".
   was lost before the first report of the window is not known, and the
   daemon's alert counter also counts alerts the forward feed missed.
 - **What clears "complete" besides those.** A rise between reports in
-  `kernel_drops.seq_gap` (ring records never delivered), `scratch_miss`,
-  `argv_truncated` or `ancestor_walk_truncated` (an exec decided without
-  all its inputs, so a process may have gone untagged), `tgid_map_full`,
-  or `userspace_drops.telemetry`; a report with any `tamper` value, or
-  whose `last_tamper` is from a tick in the window; and a report whose
-  `hooks_failed` names a hook that a deny rule's class listens on. Some of
-  these are coarse. `telemetry` also counts exec events detection did not
-  evaluate and lines the ECS file refused, so a host that drops those
-  reads as incomplete although no match was lost; the event has no finer
-  counter. A failed LSM hook whose fentry twin attached still recorded,
+  `kernel_drops.seq_gap` (ring records never delivered), `scratch_miss`
+  or `argv_truncated` (an exec decided without all its inputs, so a
+  process may have gone untagged), `tgid_map_full`, or
+  `userspace_drops.telemetry`; a report with any `tamper` value, or
+  whose `last_tamper` is from a tick in the window; a report whose
+  `hooks_failed` names a hook that a deny rule's class listens on; and a
+  window with fewer than two reports, as a loss is a counter's rise
+  between two. Some of these are coarse. `telemetry` is read less
+  `detection.unevaluated` (exec events detection did not evaluate, which
+  never were on the way to the store). What is left still counts lines
+  the ECS file refused and process telemetry the store refused, next to
+  the ring records a full queue or the decoder dropped. Only the last can
+  be a policy match, the event has no field that tells them apart, and
+  so a host that drops ECS lines reads as incomplete although no match
+  was lost. A failed LSM hook whose fentry twin attached still recorded,
   and reads as incomplete too.
+- **`ancestor_walk_truncated` is a note, not a loss.** A walk for a
+  terminal that stops at its bound reads as "no terminal", which adds
+  `AGENT_UNSAFE_LAUNCH`. A rule on that tag may list more than it should;
+  no record is missing. `plan` prints the rise and the exit code is
+  unchanged.
+- **A restart the counters do not show.** The counters start at 0 with a
+  new daemon, and `plan` reads a counter that went down as a restart. A
+  restart with every counter at 0 before and after looks like no restart
+  if the reports leave no gap. What the old daemon lost after its last
+  report is not in any report, and events still in its queues when it
+  crashed (up to 10 000 alerts) are lost without a count.
 - **`dir_walk_truncated` is not counted.** A file more than
   `DIR_WALK_DEPTH` directories below a class's directory is in no class,
   for the kernel that denies as much as for the one that records, and the
