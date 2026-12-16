@@ -104,3 +104,10 @@ In `crates/trueroot-vmtest/src/scenarios/coverage.rs`, every leg:
 ## 9. Gates and PR
 - `cargo fmt --check`, `cargo clippy --workspace -- -D warnings`, `cargo test --workspace`, `cargo xtask failure-table-check`, `cargo xtask sigma-boundary-check`, all in the dev shell.
 - Draft PR against `main`; wait for CI, confirm `launch` succeeded and the VM legs ran.
+
+## 10. Review fixes (supersede Task 4's verdict rule and Task 5's check-off report)
+- **K is a rate.** Task 4's single reference made K a budget for the daemon's life, as design §2.3 has it (`settled − settled_at_start ≥ K`). Recorded deviation: `XCheck` keeps a reference (lowest and highest sample of the window, and the trampoline program's `recursion_misses`) every 60 readings, 60 of them, and measures a rise from the lowest `high` and a fall from the highest `low`. A verdict moves the references of its own direction only.
+- **Explained falls.** A fall is weighed against the `recursion_misses` delta over the references and, when it still reaches K, against the tasks in a tracing stop (`xcheck::traced_stops`, asked lazily). A window below the newest reference with a task in a tracing stop is not kept as a reference.
+- **Check off.** With no candidate attached the loader adds one line to `reasons` and nothing to `hooks_failed`; the status is not degraded for it.
+- **Fallback under test.** `--test-reject-program bprm_execve` loads `test_reject_fexit` in place of the `bprm_execve` program; `cross_hook_fallback_balanced` asserts the count attaches to `begin_new_exec` and stays level.
+- verify: `cargo test -p trueroot --lib -- xcheck:: loader::`; in CI: the four `cross_hook_*` scenarios.
