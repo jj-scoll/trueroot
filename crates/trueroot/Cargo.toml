@@ -36,6 +36,11 @@ seccompiler = { workspace = true }
 sha2 = { workspace = true }
 yara-x = { workspace = true }
 
+# musl's mallocng fragments under the daemon's allocation churn: RssAnon
+# grew without bound while the live bytes stayed flat. jemalloc does not.
+[target.'cfg(target_os = "linux")'.dependencies]
+tikv-jemallocator = "0.6"
+
 [features]
 # Store hooks that stall the writer; never enabled in a dist build.
 test-hooks = []
