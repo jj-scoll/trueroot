@@ -1660,8 +1660,20 @@ File integrity (W3) is off unless `fim_enabled = true`.
   does not, and only the BPF LSM's `task_free` hook frees it there. Below
   T2 that hook is absent, so on an older kernel every failed fork of a
   tagged task would leave its storage allocated. The twin is therefore
-  not attached there (the daemon logs it; it is not in `hooks_failed`),
-  and the fork program alone gives a child its lineage. The version is
+  not attached there, and the fork program alone gives a child its
+  lineage. The twin is in neither `hooks_attached` nor `hooks_failed`;
+  what says so is one line of `status.json` `reasons`,
+  "security_task_alloc is not attached (tier unchanged): Linux 6.1 frees
+  a failed fork's task storage only through the BPF LSM (6.4 and later do
+  without it); only the fork program gives a new task its lineage" (with
+  the running kernel's version). `trueroot status` prints it as a
+  `reason:` line and every coverage event carries it in `tier_reasons`
+  (`trueroot coverage`: `tier reasons:`). The line does not change the
+  coverage status: a host that needs the twin already reads `degraded`,
+  below T2 for its tier and at T2 for the two failed hooks on
+  `task_alloc`. It is written once, at start, like the other reasons, and
+  does not depend on the freeze probe as the permanent gap above does. A
+  start under `--test-no-inherit-program` has no such line. The version is
   read from `osrelease`: a distribution kernel with an older number that
   carries the change (not checked for any) gets no twin either. Also read
   from the sources, not measured: tracepoint programs run with preemption
