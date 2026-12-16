@@ -829,14 +829,18 @@ impl Shared {
     }
 }
 
-/// SHA-256 of the first `size` bytes of `fd`, read without moving its
-/// offset. `None` when it cannot be read.
 /// The running binary `exe` (`/proc/self/exe`: the inode this process runs,
 /// also after its file was replaced or unlinked), when the scanned file
-/// `key` has its key and has provably not changed since before its scan:
-/// `fd` is that file, `cookie` its state before the scan and `started` when
-/// the scan began. Call it after hashing `fd`; the caller compares the
-/// hashes. `None`, and so the normal response, in every other case.
+/// `key` has its key and its change time and size are those from before
+/// its scan: `fd` is that file, `cookie` its state before the scan and
+/// `started` when the scan began. Call it after hashing `fd`; the caller
+/// compares the hashes. `None`, and so the normal response, in every other
+/// case.
+///
+/// The change check sees a `write(2)`, a truncate and a replacement. It
+/// does not see a write through a shared writable mapping whose page was
+/// already dirty before the scan: that moves neither value until
+/// writeback. The check on a clean verdict has the same gap.
 pub fn own_exe(
     exe: &Path,
     key: InodeKey,
@@ -851,9 +855,10 @@ pub fn own_exe(
         return None;
     }
     // The worker matched the bytes it read, and the manager hashed the file
-    // after that. Unless the file is provably unchanged since before the
+    // after that. If the file's change time or size moved since before the
     // scan, the two may be different bytes: a forged-key file can be given
-    // the binary's content in between.
+    // the binary's content in between. A rewrite through an already dirty
+    // shared mapping moves neither and is not caught here.
     if !opener::unchanged(fd, cookie) || racy_clean(cookie, started) {
         log::warn!("av: a file with the running binary's key changed around its scan");
         return None;
@@ -871,6 +876,8 @@ pub fn own_exe(
     })
 }
 
+/// SHA-256 of the first `size` bytes of `fd`, read without moving its
+/// offset. `None` when it cannot be read.
 fn sha256_of(fd: BorrowedFd, size: u64) -> Option<String> {
     let file = File::from(fd.try_clone_to_owned().ok()?);
     let mut hasher = Sha256::new();

@@ -1526,13 +1526,28 @@ File integrity (W3) is off unless `fim_enabled = true`.
   btrfs and bcachefs a user can create a file with the binary's key (see
   Agent identity). A match on such a file is not excepted unless its
   content is byte-identical to the running binary (then it is a copy of
-  trueroot) and it has provably not changed since before its scan: it gets
-  the deny entry, the quarantine copy and the name removal. It does not
-  get the kill. The processes that are never killed are found by the key
+  trueroot) and its change time and size are those from before its scan:
+  it gets the deny entry, the quarantine copy and the name removal. It
+  does not get the kill. The processes that are never killed are found by the key
   of their executable alone, so a process running a forged-key file is
   spared, for a match on that file and for a match on any other file it
   maps. Telling such a process from the daemon, its workers and a running
   CLI needs an identity the key does not give; that is not built.
+- **The change check does not see every rewrite.** The scan worker reads
+  the file, and the daemon hashes it afterwards; the exception is refused
+  when the file's change time or size moved in between. That catches a
+  `write(2)`, a truncate and a replacement of the file. It does not catch
+  a write through a shared writable mapping whose page was already dirtied
+  more than 50 ms before the scan: such a write changes the bytes a reader
+  sees without moving the change time or the size, until writeback
+  (measured on ext4; btrfs and bcachefs are untested). So on btrfs or
+  bcachefs a forged-key file that differs from the running binary in such
+  a page can match as its own content and then be restored to the binary's
+  bytes before the hash, and take the exception. The check that lets a
+  clean verdict stand uses the same change time and size and has the same
+  gap, on every filesystem and without a forged key: a file can be changed
+  through such a mapping while it is scanned and its clean verdict still
+  stands. Both are known gaps.
 - **A change of the running binary's inode around a scan of it loses the
   exception.** If the binary's file changes (content, mode, owner, link
   count) between 50 ms before a scan of it starts and the end of that

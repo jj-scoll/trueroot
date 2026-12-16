@@ -1199,7 +1199,7 @@ fn audit_match_is_an_alert_only() {
     assert_eq!(rig.mgr().snapshot().quarantine_items, 0);
 }
 
-// ---- The running binary: excepted only when it is provably that file ----
+// ---- The running binary: not excepted when its file changed around the scan ----
 
 /// One small file standing in for both the running binary and the scanned
 /// file, opened as the scan had it, with the scan starting an hour from now
