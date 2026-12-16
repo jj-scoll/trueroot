@@ -41,20 +41,29 @@ Exit codes:
 const PLAN_EXIT: &str = "\
 Exit codes:
   0   replayed, and all of these hold (whatever the replay would deny):
-      - coverage reports span the window, all at tier T2, with no gap, no
-        counted loss and no degraded store;
+      - coverage reports span the window, all at tier T2, with no gap and
+        no degraded store, none with tamper or with a failed hook of a
+        deny rule's class, and no rise in a counter that can stand for a
+        lost match (kernel_drops policy_match, seq_gap, scratch_miss,
+        tgid_map_full, argv_truncated, ancestor_walk_truncated;
+        userspace_drops alerts, telemetry);
       - each report lists the signature of every deny rule of the policy:
         the policy then in force had a rule with the same tags or decoy
         paths, suffix_only and except_openers, on a class with the same
         hooks and suffixes, and the same id, paths and exclusions for
         every class (with the same [web] roots and policy version);
       - every stored record was read and placed in the policy;
-      - wherever an except_openers entry could change an answer, the
-        recorded opener is the file its executable's path names today.
+      - every except_openers entry names a file today, and wherever one
+        could change an answer, the recorded opener is the file its
+        executable's path names today.
       Not checked, so exit 0 does not cover them: the files the paths
       matched then, what an except_openers name resolved to then, the
-      daemon's own files, and the second hook or second name (link,
-      rename) of an operation, of which a record holds one
+      daemon's own files, the second hook or second name (link, rename)
+      of an operation, of which a record holds one, a catalogue change
+      in the window (it changes who is tagged, so earlier opens left no
+      record), files below the kernel's directory walk bound
+      (dir_walk_truncated, not counted), and an inode in two classes
+      neither of which had a deny rule then
   1   replayed, but one of those does not hold (the output says which);
       also the result of any change to any class or to [web] roots a
       class uses, and on a store written before coverage reports carried

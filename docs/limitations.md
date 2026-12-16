@@ -663,8 +663,14 @@ have denied".
   `except_openers` name resolves to (`python3` now links to
   `python3.12`, `python3.11` is still installed): its old opens were
   excepted then and are replayed as today's policy would decide them,
-  which is a deny. Also not detected: a program replaced by a file that
-  got the old inode number back.
+  which is a deny. The same holds when the program was replaced in place
+  as well: the old `python3.11` inode is gone, a new file is at the same
+  path, and `python3` now names `python3.12`. The recorded key does not
+  fit today's file, today's file gets the same answer (not excepted), and
+  the record reads as decided on its recorded opener. Also not detected:
+  a program replaced by a file that got the old inode number back. An
+  `except_openers` entry that names no file at all today makes the exit
+  code 1, as that exception is empty in the replay.
 - **A file below the top of a tree class is recorded by bare name**, as the
   recording daemon knew no path for it. It is placed by its inode only; if
   the candidate does not key that inode the record is listed as unresolved,
@@ -687,6 +693,36 @@ have denied".
   alerts are read from the counters in consecutive coverage reports; what
   was lost before the first report of the window is not known, and the
   daemon's alert counter also counts alerts the forward feed missed.
+- **What clears "complete" besides those.** A rise between reports in
+  `kernel_drops.seq_gap` (ring records never delivered), `scratch_miss`,
+  `argv_truncated` or `ancestor_walk_truncated` (an exec decided without
+  all its inputs, so a process may have gone untagged), `tgid_map_full`,
+  or `userspace_drops.telemetry`; a report with any `tamper` value, or
+  whose `last_tamper` is from a tick in the window; and a report whose
+  `hooks_failed` names a hook that a deny rule's class listens on. Some of
+  these are coarse. `telemetry` also counts exec events detection did not
+  evaluate and lines the ECS file refused, so a host that drops those
+  reads as incomplete although no match was lost; the event has no finer
+  counter. A failed LSM hook whose fentry twin attached still recorded,
+  and reads as incomplete too.
+- **`dir_walk_truncated` is not counted.** A file more than
+  `DIR_WALK_DEPTH` directories below a class's directory is in no class,
+  for the kernel that denies as much as for the one that records, and the
+  counter rises on every open that deep on the host. Such a file is never
+  in the record and never denied.
+- **The two-class flag covers deny classes only.** `tamper` has
+  `object_in_two_classes` only while one of the two classes has a deny
+  rule (in any mode) in the recording policy. An inode that two classes
+  with only allow rules cancelled out left no record and no flag. A
+  candidate that adds a deny rule on either class has a signature no
+  report lists and exits 1. One that turns the existing allow rule into a
+  deny keeps its signature (the action is not in it): if the hard link
+  was removed since, `plan` exits 0 and the candidate would watch a file
+  the record never held.
+- **A catalogue change in the window is not checked.** The catalogue
+  decides which programs are tagged. Opens by a program that was untagged
+  before the change left no record, and the reports do not say when the
+  catalogue changed.
 - **Reading leaves SQLite's side files.** The store is opened read-only,
   and SQLite still creates an empty `-wal` and a `-shm` file next to a day
   file no other process has open, as `explain` and `coverage` do.

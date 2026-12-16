@@ -26,7 +26,7 @@ use trueroot_common::{
     CLASS_EXCLUDED, DIR_WALK_DEPTH, DirClass, InodeKey, MAX_RULES_PER_CLASS, NameKey,
     UntaggedEntry, hook_bit,
 };
-use trueroot_events::{Effective, Event, EventId, Mode, Tag};
+use trueroot_events::{Effective, Event, EventId, Mode, Tag, Tamper, TamperRecord};
 use trueroot_policy::{
     ACTION_DENY, Action, CompiledPolicy, Decision, MODE_ENFORCE, Policy, SELF_CLASS, evaluate_name,
     evaluate_untagged, expand_web,
@@ -713,7 +713,42 @@ pub struct CoveragePoint {
     pub store_degraded: bool,
     /// The tier was T2: below it no file hook runs and nothing is recorded.
     pub t2: bool,
+    /// The other counters that can stand for a lost match record, in
+    /// [`LOSS_COUNTERS`] order.
+    pub other_lost: [u64; LOSS_COUNTERS.len()],
+    /// `tamper`: what the daemon found wrong with itself on that tick.
+    pub tamper: Vec<Tamper>,
+    /// `last_tamper`: the latest tick with tamper, which may have had no
+    /// report of its own.
+    pub last_tamper: Option<TamperRecord>,
+    /// `hooks_failed`, by hook name.
+    pub hooks_failed: Vec<String>,
 }
+
+/// Counters, besides `kernel_drops.policy_match` and
+/// `userspace_drops.alerts`, whose rise can stand for a match that left no
+/// record though the hooks ran:
+///
+/// - `seq_gap`: ring records reserved and never delivered, of any kind;
+/// - `scratch_miss`, `argv_truncated`, `ancestor_walk_truncated`: an exec
+///   decided without all of its inputs, so a process may have gone untagged;
+/// - `tgid_map_full`: a process whose lineage has no mirror row, so a thread
+///   without storage of its own has no tags;
+/// - `telemetry`: events the daemon dropped before the store; a full queue
+///   drops a ring record of any kind (`kernel_maps.rs`), a match among them.
+///
+/// Not here: `dir_walk_truncated` (a file below the walk's bound is in no
+/// class when the kernel denies as well, and the counter rises on every
+/// such open), and the counters of records the replay does not read (`exec`,
+/// `exit`, `fork`, `file_change`) or of the launch guard (`guard_*`).
+pub const LOSS_COUNTERS: [&str; 6] = [
+    "kernel_drops.seq_gap",
+    "kernel_drops.scratch_miss",
+    "kernel_drops.tgid_map_full",
+    "kernel_drops.argv_truncated",
+    "kernel_drops.ancestor_walk_truncated",
+    "userspace_drops.telemetry",
+];
 
 impl CoveragePoint {
     pub fn from_event(e: &Event) -> Option<Self> {
@@ -725,6 +760,17 @@ impl CoveragePoint {
             userspace_lost: c.userspace_drops.alerts,
             store_degraded: c.store_degraded,
             t2: c.tier == "T2",
+            other_lost: [
+                c.kernel_drops.seq_gap,
+                c.kernel_drops.scratch_miss,
+                c.kernel_drops.tgid_map_full,
+                c.kernel_drops.argv_truncated,
+                c.kernel_drops.ancestor_walk_truncated,
+                c.userspace_drops.telemetry,
+            ],
+            tamper: c.tamper.clone(),
+            last_tamper: c.last_tamper.clone(),
+            hooks_failed: c.hooks_failed.iter().map(|h| h.hook.clone()).collect(),
         })
     }
 }
@@ -755,6 +801,13 @@ pub struct RuleWatch {
     pub recorded_reports: u64,
 }
 
+/// A count under a name: a counter's rise, or the reports that say a thing.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Count {
+    pub name: String,
+    pub count: u64,
+}
+
 /// How much of the window the record can speak for.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Evidence {
@@ -771,6 +824,17 @@ pub struct Evidence {
     pub store_degraded_reports: u64,
     /// Reports from a host below tier T2, where no file hook runs.
     pub below_t2_reports: u64,
+    /// The [`LOSS_COUNTERS`] that rose between reports, and by how much.
+    pub other_lost: Vec<Count>,
+    /// Reports that carry each tamper kind, or remember one from a tick in
+    /// the window. Each kind means records may be missing: hooks detached
+    /// or replaced, an inode two classes cancelled out, ring records never
+    /// delivered, a canary exec that did not come back, a filtered view of
+    /// the kernel.
+    pub tamper: Vec<Count>,
+    /// Reports in which a hook that a deny rule's class listens on was not
+    /// attached, by hook.
+    pub hooks_failed: Vec<Count>,
     /// One entry per deny rule of the candidate, untagged rules included.
     pub rules: Vec<RuleWatch>,
 }
@@ -785,6 +849,9 @@ impl Evidence {
             && self.userspace_lost == 0
             && self.store_degraded_reports == 0
             && self.below_t2_reports == 0
+            && self.other_lost.is_empty()
+            && self.tamper.is_empty()
+            && self.hooks_failed.is_empty()
             && self
                 .rules
                 .iter()
@@ -793,13 +860,15 @@ impl Evidence {
 }
 
 /// Reads `points` (in time order) as evidence for `since..=until`.
-/// `rules` are the candidate's deny rules ([`deny_rules`]).
+/// `rules` are the candidate's deny rules ([`deny_rules`]) and `hooks` the
+/// hooks their classes listen on.
 pub fn evidence(
     points: &[CoveragePoint],
     since: Timestamp,
     until: Timestamp,
     interval_s: u64,
     rules: &[WatchedRule],
+    hooks: &[String],
 ) -> Evidence {
     let mut points: Vec<&CoveragePoint> = points.iter().collect();
     points.sort_by_key(|p| p.at);
@@ -838,10 +907,45 @@ pub fn evidence(
         e.kernel_lost += grew(pair[0].kernel_lost, pair[1].kernel_lost);
         e.userspace_lost += grew(pair[0].userspace_lost, pair[1].userspace_lost);
     }
+    for (i, name) in LOSS_COUNTERS.iter().enumerate() {
+        let count = points
+            .windows(2)
+            .map(|pair| grew(pair[0].other_lost[i], pair[1].other_lost[i]))
+            .sum();
+        if count > 0 {
+            e.other_lost.push(Count {
+                name: (*name).to_owned(),
+                count,
+            });
+        }
+    }
+    let mut tamper: BTreeMap<&str, u64> = BTreeMap::new();
+    let mut failed: BTreeMap<&str, u64> = BTreeMap::new();
     for p in &points {
         e.store_degraded_reports += u64::from(p.store_degraded);
         e.below_t2_reports += u64::from(!p.t2);
+        let latched = p.last_tamper.as_ref().filter(|t| t.at >= since);
+        let mut kinds: Vec<Tamper> = p.tamper.clone();
+        kinds.extend(latched.iter().flat_map(|t| &t.kinds));
+        kinds.sort_by_key(|k| k.as_str());
+        kinds.dedup();
+        for k in kinds {
+            *tamper.entry(k.as_str()).or_default() += 1;
+        }
+        for h in hooks.iter().filter(|h| p.hooks_failed.contains(h)) {
+            *failed.entry(h).or_default() += 1;
+        }
     }
+    let counts = |m: BTreeMap<&str, u64>| {
+        m.into_iter()
+            .map(|(name, count)| Count {
+                name: name.to_owned(),
+                count,
+            })
+            .collect()
+    };
+    e.tamper = counts(tamper);
+    e.hooks_failed = counts(failed);
     e
 }
 
@@ -1765,7 +1869,68 @@ action = "deny"
             userspace_lost: 0,
             store_degraded: false,
             t2: true,
+            other_lost: [0; LOSS_COUNTERS.len()],
+            tamper: vec![],
+            last_tamper: None,
+            hooks_failed: vec![],
         }
+    }
+
+    fn counts(of: &[Count]) -> Vec<(&str, u64)> {
+        of.iter().map(|c| (c.name.as_str(), c.count)).collect()
+    }
+
+    #[test]
+    fn evidence_counts_tamper_failed_hooks_and_the_other_loss_counters() {
+        let until = Timestamp::now();
+        let min = |m: u64| until - Duration::from_secs(60 * (4 - m));
+        let since = min(0);
+        let rules = [watched("keys.agent", "aa")];
+        let hooks = ["file_open".to_owned(), "inode_unlink".to_owned()];
+        let clean: Vec<CoveragePoint> = (0..=4).map(|m| point(min(m), &["aa"], 0)).collect();
+        assert!(evidence(&clean, since, until, 60, &rules, &hooks).complete());
+
+        let mut points = clean.clone();
+        // seq_gap: 5, 8, then a restart and 2. telemetry stands still.
+        for (p, gap) in points.iter_mut().zip([5, 8, 2, 2, 2]) {
+            p.other_lost[0] = gap;
+            p.other_lost[5] = 9;
+        }
+        let e = evidence(&points, since, until, 60, &rules, &hooks);
+        assert_eq!(counts(&e.other_lost), [("kernel_drops.seq_gap", 5)]);
+        assert!(!e.complete());
+
+        let mut points = clean.clone();
+        points[1].tamper = vec![Tamper::RingGap, Tamper::ObjectInTwoClasses];
+        points[2].tamper = vec![Tamper::ObjectInTwoClasses];
+        // Remembered from a tick in the window, and from one before it.
+        points[3].last_tamper = Some(TamperRecord {
+            kinds: vec![Tamper::LinksRemoved],
+            at: min(2),
+        });
+        points[4].last_tamper = Some(TamperRecord {
+            kinds: vec![Tamper::CanaryMissing],
+            at: since - Duration::from_secs(1),
+        });
+        let e = evidence(&points, since, until, 60, &rules, &hooks);
+        assert_eq!(
+            counts(&e.tamper),
+            [
+                ("links_removed", 1),
+                ("object_in_two_classes", 2),
+                ("ring_gap", 1)
+            ]
+        );
+        assert!(!e.complete());
+
+        // Only a hook a deny rule's class listens on counts.
+        let mut points = clean.clone();
+        points[0].hooks_failed = vec!["socket_connect".into()];
+        assert!(evidence(&points, since, until, 60, &rules, &hooks).complete());
+        points[1].hooks_failed = vec!["inode_unlink".into(), "socket_connect".into()];
+        let e = evidence(&points, since, until, 60, &rules, &hooks);
+        assert_eq!(counts(&e.hooks_failed), [("inode_unlink", 1)]);
+        assert!(!e.complete());
     }
 
     #[test]
@@ -1776,7 +1941,7 @@ action = "deny"
         let classes = [watched("keys.agent", "aa")];
         let every_minute: Vec<CoveragePoint> =
             (0..=10).map(|m| point(min(m), &["aa", "zz"], 5)).collect();
-        let e = evidence(&every_minute, since, until, 60, &classes);
+        let e = evidence(&every_minute, since, until, 60, &classes, &[]);
         assert_eq!(e.reports, 11);
         assert_eq!(e.gaps, []);
         // A counter that does not move lost nothing in the window.
@@ -1795,7 +1960,7 @@ action = "deny"
         // untagged rule the record did not have, or reports from a daemon
         // that wrote no signatures) was not being recorded.
         let new = [watched("keys.agent", "aa"), watched("keys.new", "bb")];
-        let e = evidence(&every_minute, since, until, 60, &new);
+        let e = evidence(&every_minute, since, until, 60, &new, &[]);
         assert_eq!(e.gaps, []);
         assert_eq!(
             e.rules
@@ -1806,7 +1971,7 @@ action = "deny"
         );
         assert!(!e.complete());
         let unsigned: Vec<CoveragePoint> = (0..=10).map(|m| point(min(m), &[], 5)).collect();
-        let e = evidence(&unsigned, since, until, 60, &classes);
+        let e = evidence(&unsigned, since, until, 60, &classes, &[]);
         assert_eq!(e.rules[0].recorded_reports, 0);
         assert!(!e.complete());
 
@@ -1816,7 +1981,7 @@ action = "deny"
             .filter(|p| p.at <= min(2) || p.at >= min(7))
             .cloned()
             .collect();
-        let e = evidence(&holed, since, until, 60, &classes);
+        let e = evidence(&holed, since, until, 60, &classes, &[]);
         assert_eq!(
             e.gaps,
             [Gap {
@@ -1827,7 +1992,7 @@ action = "deny"
         assert!(!e.complete());
 
         // The record starts late and ends early.
-        let e = evidence(&every_minute[4..7], since, until, 60, &classes);
+        let e = evidence(&every_minute[4..7], since, until, 60, &classes, &[]);
         assert_eq!(
             e.gaps,
             [
@@ -1843,7 +2008,7 @@ action = "deny"
         );
 
         // No report at all: the whole window is a gap.
-        let e = evidence(&[], since, until, 60, &classes);
+        let e = evidence(&[], since, until, 60, &classes, &[]);
         assert_eq!((e.reports, e.gaps.len()), (0, 1));
         assert!(!e.complete());
     }
@@ -1863,7 +2028,7 @@ action = "deny"
         points[3].userspace_lost = 4;
         points[3].store_degraded = true;
         points[0].t2 = false;
-        let e = evidence(&points, min(0), until, 60, &classes);
+        let e = evidence(&points, min(0), until, 60, &classes, &[]);
         assert_eq!(e.kernel_lost, 3 + 2);
         assert_eq!(e.userspace_lost, 4);
         assert_eq!((e.store_degraded_reports, e.below_t2_reports), (1, 1));
@@ -1887,6 +2052,23 @@ action = "deny"
         };
         cov.kernel_drops.policy_match = 9;
         cov.userspace_drops.alerts = 2;
+        cov.kernel_drops.seq_gap = 3;
+        cov.kernel_drops.scratch_miss = 4;
+        cov.kernel_drops.tgid_map_full = 5;
+        cov.kernel_drops.argv_truncated = 6;
+        cov.kernel_drops.ancestor_walk_truncated = 7;
+        cov.userspace_drops.telemetry = 8;
+        cov.kernel_drops.dir_walk_truncated = 99;
+        cov.tamper = vec![Tamper::RingGap];
+        let last = TamperRecord {
+            kinds: vec![Tamper::LinksRemoved],
+            at,
+        };
+        cov.last_tamper = Some(last.clone());
+        cov.hooks_failed = vec![trueroot_events::HookFailure {
+            hook: "file_open".into(),
+            reason: "did not attach".into(),
+        }];
         let p = CoveragePoint::from_event(&Event::coverage(at, EventId::new_at(at), cov)).unwrap();
         assert_eq!(
             p,
@@ -1897,6 +2079,10 @@ action = "deny"
                 userspace_lost: 2,
                 store_degraded: false,
                 t2: true,
+                other_lost: [3, 4, 5, 6, 7, 8],
+                tamper: vec![Tamper::RingGap],
+                last_tamper: Some(last),
+                hooks_failed: vec!["file_open".into()],
             }
         );
     }
