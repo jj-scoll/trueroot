@@ -4,13 +4,16 @@
 //! [`NoDenyMap`].
 
 use std::io;
+use std::os::fd::BorrowedFd;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use aya::Ebpf;
 use aya::maps::{Array, HashMap as BpfHashMap, MapData, MapError, PerCpuArray};
 use trueroot_common::{AvDenyEntry, InodeKey, av_config_idx, av_drop_idx, fsid, maps};
 
 use crate::av::cache::Cookie;
+use crate::av::deny_gc::{self, Handles, Probe};
 use crate::config::{AvMode, Config};
 
 /// The loader's name for the hook that reads the deny table
@@ -27,6 +30,15 @@ pub trait DenyMap {
     fn len(&self) -> u64;
     fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+    /// Notes how to find the file of `key`'s entry again, from an open
+    /// descriptor of it, so [`Self::collect`] can tell when it is gone.
+    fn remember(&mut self, _key: InodeKey, _file: BorrowedFd) {}
+    /// Removes the entries whose file is provably gone or can no longer
+    /// match; how many went. Called when an insert fails, before the
+    /// response gives the entry up.
+    fn collect(&mut self) -> u64 {
+        0
     }
 }
 
@@ -63,6 +75,15 @@ pub fn entry_of(c: Cookie, rule_ref: u32) -> AvDenyEntry {
         rule_ref,
         flags: 0,
         hits: 0,
+    }
+}
+
+/// The cookie an `AV_DENY` value holds.
+pub fn cookie_of(e: &AvDenyEntry) -> Cookie {
+    Cookie {
+        ctime_sec: e.ctime_sec,
+        ctime_nsec: e.ctime_nsec,
+        size: e.size,
     }
 }
 
@@ -112,15 +133,28 @@ fn refuse_own(own: Option<InodeKey>, key: InodeKey) -> io::Result<()> {
     Ok(())
 }
 
+/// How long after a collection that removed nothing the next one waits: a
+/// table full of live entries is not walked for every match.
+const COLLECT_EVERY: Duration = Duration::from_secs(60);
+
 /// The kernel's `AV_DENY`.
 pub struct BpfDenyMap {
     deny: BpfHashMap<MapData, InodeKey, AvDenyEntry>,
     /// The daemon's own executable; `None` when it could not be read.
     own: Option<InodeKey>,
+    /// Where each entry's file handle is saved; `None` when the directory
+    /// could not be made, and then nothing is ever collected.
+    handles: Option<Handles>,
+    /// When a collection last removed nothing.
+    fruitless: Option<Instant>,
 }
 
 impl BpfDenyMap {
-    pub fn take(ebpf: &mut Ebpf) -> io::Result<Self> {
+    /// Takes the table from the loaded object. The table is pinned and
+    /// outlives the daemon, so the entries whose file went away while no
+    /// daemon ran are collected here; `handles_dir` is where the file
+    /// handles that decide it are kept.
+    pub fn take(ebpf: &mut Ebpf, handles_dir: &Path) -> io::Result<Self> {
         let deny = ebpf.take_map(maps::AV_DENY).ok_or_else(|| {
             io::Error::other(format!(
                 "map {} missing from the loaded object",
@@ -134,7 +168,56 @@ impl BpfDenyMap {
         if let Some(own) = own {
             let _ = deny.remove(&own);
         }
-        Ok(Self { deny, own })
+        let handles = Handles::open(handles_dir)
+            .inspect_err(|e| {
+                log::warn!(
+                    "antivirus: {}: {e}; deny entries of removed files are not collected",
+                    handles_dir.display()
+                );
+            })
+            .ok();
+        let mut map = Self {
+            deny,
+            own,
+            handles,
+            fruitless: None,
+        };
+        let gone = map.collect_now();
+        if gone > 0 {
+            log::info!("antivirus: {gone} deny entries of files that are gone were removed");
+        }
+        Ok(map)
+    }
+
+    /// Removes every entry [`deny_gc`] finds dead; how many went.
+    fn collect_now(&mut self) -> u64 {
+        let Some(handles) = &self.handles else {
+            return 0;
+        };
+        let mut probe = match Probe::read() {
+            Ok(probe) => probe,
+            Err(e) => {
+                log::warn!("antivirus: deny entries not collected, reading the mount table: {e}");
+                return 0;
+            }
+        };
+        let entries: Vec<(InodeKey, Cookie)> = self
+            .deny
+            .iter()
+            .filter_map(Result::ok)
+            .map(|(key, e)| (key, cookie_of(&e)))
+            .collect();
+        let dead = deny_gc::dead(&entries, handles, &mut |key, cookie, handle| {
+            probe.fate(key, cookie, handle)
+        });
+        let mut gone = 0;
+        for key in dead {
+            if matches!(self.deny.remove(&key), Ok(()) | Err(MapError::KeyNotFound)) {
+                handles.forget(key);
+                gone += 1;
+            }
+        }
+        gone
     }
 }
 
@@ -147,12 +230,14 @@ impl DenyMap for BpfDenyMap {
     }
     fn remove(&mut self, key: InodeKey) -> io::Result<()> {
         match self.deny.remove(&key) {
-            Ok(()) | Err(MapError::KeyNotFound) => Ok(()),
-            Err(MapError::SyscallError(s)) if s.io_error.raw_os_error() == Some(libc::ENOENT) => {
-                Ok(())
-            }
-            Err(e) => Err(map_err(maps::AV_DENY)(e)),
+            Ok(()) | Err(MapError::KeyNotFound) => {}
+            Err(MapError::SyscallError(s)) if s.io_error.raw_os_error() == Some(libc::ENOENT) => {}
+            Err(e) => return Err(map_err(maps::AV_DENY)(e)),
         }
+        if let Some(handles) = &self.handles {
+            handles.forget(key);
+        }
+        Ok(())
     }
     fn hits(&self, key: InodeKey) -> io::Result<Option<u32>> {
         match self.deny.get(&key, 0) {
@@ -169,6 +254,23 @@ impl DenyMap for BpfDenyMap {
     }
     fn len(&self) -> u64 {
         self.deny.keys().filter(Result::is_ok).count() as u64
+    }
+    fn remember(&mut self, key: InodeKey, file: BorrowedFd) {
+        let Some(handles) = &self.handles else { return };
+        // No handle (the file system gives none): the entry is kept until
+        // a clean rescan or an allow removes it.
+        let handle = deny_gc::handle_of(file).ok();
+        if let Err(e) = handles.set(key, handle.as_ref()) {
+            log::debug!("antivirus: saving a deny entry's file handle: {e}");
+        }
+    }
+    fn collect(&mut self) -> u64 {
+        if self.fruitless.is_some_and(|t| t.elapsed() < COLLECT_EVERY) {
+            return 0;
+        }
+        let gone = self.collect_now();
+        self.fruitless = (gone == 0).then(Instant::now);
+        gone
     }
 }
 
@@ -198,17 +300,29 @@ impl AvDrops {
 }
 
 /// A `Vec`-backed deny table for tests. `fail_insert` makes every insert
-/// fail as a full map does.
+/// fail as a full map does; `ok_inserts` lets that many through first;
+/// `cap` is the table's size (a new key past it fails); `dead` are the
+/// keys [`DenyMap::collect`] finds gone.
 #[derive(Debug, Default, Clone)]
 pub struct VecDenyMap {
     pub entries: Vec<(InodeKey, Cookie, u32)>,
     pub fail_insert: bool,
+    pub ok_inserts: Option<u32>,
+    pub cap: Option<usize>,
+    pub dead: Vec<InodeKey>,
+    pub remembered: Vec<InodeKey>,
 }
 
 impl DenyMap for VecDenyMap {
     fn insert(&mut self, key: InodeKey, c: Cookie, rule_ref: u32) -> io::Result<()> {
-        if self.fail_insert {
+        let full = self
+            .cap
+            .is_some_and(|cap| !self.contains(key) && self.entries.len() >= cap);
+        if self.fail_insert || self.ok_inserts == Some(0) || full {
             return Err(io::Error::from_raw_os_error(libc::E2BIG));
+        }
+        if let Some(n) = &mut self.ok_inserts {
+            *n -= 1;
         }
         self.entries.retain(|(k, _, _)| *k != key);
         self.entries.push((key, c, rule_ref));
@@ -226,6 +340,14 @@ impl DenyMap for VecDenyMap {
     }
     fn len(&self) -> u64 {
         self.entries.len() as u64
+    }
+    fn remember(&mut self, key: InodeKey, _: BorrowedFd) {
+        self.remembered.push(key);
+    }
+    fn collect(&mut self) -> u64 {
+        let before = self.entries.len();
+        self.entries.retain(|(k, _, _)| !self.dead.contains(k));
+        (before - self.entries.len()) as u64
     }
 }
 
@@ -259,6 +381,7 @@ mod tests {
             (1_700_000_000, 999_999_999, 4096, 7)
         );
         assert_eq!((e.last_report_ns, e.hits, e.flags), (0, 0, 0));
+        assert_eq!(cookie_of(&e), c);
     }
 
     /// The kernel refuses only for `av_enabled` with `av_mode = "enforce"`;

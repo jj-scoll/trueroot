@@ -282,7 +282,7 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
             log::error!("antivirus: writing AV_CONFIG: {e}");
         }
         if l.hooks_attached.iter().any(|h| h == kernel::AV_MMAP_HOOK) {
-            av_deny = BpfDenyMap::take(&mut l.ebpf)
+            av_deny = BpfDenyMap::take(&mut l.ebpf, &cfg.av_dir().join("deny-handles"))
                 .inspect_err(|e| log::error!("antivirus: deny table unavailable: {e}"))
                 .ok();
             av_drops = AvDrops::take(&mut l.ebpf)
