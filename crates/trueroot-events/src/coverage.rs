@@ -109,6 +109,14 @@ pub enum Tamper {
     /// the trampoline's, so something keeps trampoline programs from
     /// running.
     TrampolineStarved,
+    /// The kernel's ftrace listing (`enabled_functions`) lacks the daemon's
+    /// own attached trampoline sites (item 8 E): something filters the
+    /// view, as a rootkit that hides its own ftrace hooks does.
+    TraceViewFiltered,
+    /// `/proc/kallsyms` lacks functions the kernel's BTF names (item 8 E):
+    /// something filters the symbol view by keyword, as a rootkit that
+    /// hides its hook and taint symbols does.
+    SymbolViewFiltered,
 }
 
 impl Tamper {
@@ -121,6 +129,8 @@ impl Tamper {
             Self::CanaryMissing => "canary_missing",
             Self::HookStarved => "hook_starved",
             Self::TrampolineStarved => "trampoline_starved",
+            Self::TraceViewFiltered => "trace_view_filtered",
+            Self::SymbolViewFiltered => "symbol_view_filtered",
         }
     }
 }
@@ -163,6 +173,27 @@ pub struct EnforcementCoverage {
 pub struct TamperRecord {
     pub kinds: Vec<Tamper>,
     pub at: Timestamp,
+}
+
+/// One hook-site integrity check (item 8 E).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IntegrityCheck {
+    /// `watch_list`, `self_sentinel`, `kallsyms_sentinel`, `kprobes` or
+    /// `interpreter`.
+    pub name: String,
+    /// `clean`, `finding` or `unknown`. `unknown` means the check's source
+    /// was unreadable or absent: never read it as `clean`.
+    pub state: String,
+    pub detail: String,
+}
+
+/// The latest hook-site integrity run (`coverage.integrity`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IntegrityCoverage {
+    pub checked_at: Timestamp,
+    pub checks: Vec<IntegrityCheck>,
 }
 
 /// Sigma detection (W6), while `sigma_rules_dir` is set.
@@ -285,6 +316,11 @@ pub struct Coverage {
     /// no mark, no isolation and no pending kill exists.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub response: Option<ResponseCoverage>,
+    /// Additive (item 8 E): the latest hook-site integrity run. Absent from
+    /// older events, while `integrity_interval_s` is 0 and until the first
+    /// run finishes.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub integrity: Option<IntegrityCoverage>,
 }
 
 /// What response actions are live (`coverage.response`).

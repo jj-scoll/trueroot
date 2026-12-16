@@ -308,6 +308,9 @@ pub struct TestSwitches {
     /// The scanner crashes its worker on a file that starts with the test
     /// crash marker (W2).
     pub av_crash_marker: bool,
+    /// The hook-site integrity checks read the kernel's views under this
+    /// directory instead of `/` (item 8 E).
+    pub integrity_root: Option<PathBuf>,
 }
 
 /// `--test-unresolve-offset`: marks `global` unresolved in whichever of
@@ -633,6 +636,37 @@ const OPTIONAL_LSM: &[OptionalLsm] = &[
         twin_requires: &[],
     },
 ];
+
+/// Every hook of every table, attached on this host or not.
+fn all_hooks() -> impl Iterator<Item = &'static Hook> {
+    let optional = OPTIONAL_LSM
+        .iter()
+        .flat_map(|g| g.hooks.iter().chain(g.twins));
+    [CORE, LSM, AUDIT, NET, FIM, CLOSE_OBSERVERS]
+        .into_iter()
+        .flatten()
+        .chain(optional)
+}
+
+/// The kernel functions that carry a BPF trampoline while the hooks
+/// `attached` (by hook name) are attached, each once, in `attached` order:
+/// `bpf_lsm_<hook>` for an LSM program and the function itself for an
+/// fentry. The kernel lists them in tracefs `enabled_functions` (item 8
+/// E). A tracepoint or cgroup program has no such site.
+pub fn trampoline_sites(attached: &[String]) -> Vec<String> {
+    let mut sites = Vec::new();
+    for name in attached {
+        let site = match all_hooks().find(|h| h.name == name).map(|h| h.attach) {
+            Some(Attach::Lsm(hook)) => format!("bpf_lsm_{hook}"),
+            Some(Attach::FEntry(func)) => func.to_string(),
+            _ => continue,
+        };
+        if !sites.contains(&site) {
+            sites.push(site);
+        }
+    }
+    sites
+}
 
 /// The kernel hooks of the self-protection groups (W1 Task 11), in
 /// [`trueroot_common::self_hook::NAMES`] order.
@@ -2301,6 +2335,46 @@ fn selftest_word(s: Option<bool>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Item 8 E: the functions the kernel lists in `enabled_functions` for
+    /// the attached hooks. An LSM hook sits on `bpf_lsm_<hook>` whatever
+    /// its own name, an fentry on its function; a tracepoint or cgroup
+    /// program has no trampoline site.
+    #[test]
+    fn trampoline_sites_of_attached_hooks() {
+        let attached: Vec<String> = [
+            "security_bprm_check",
+            "sched_process_exec",
+            "file_open",
+            "exec_target",
+            "bprm_check_security",
+            "cgroup_skb_ingress",
+            "no_such_hook",
+        ]
+        .map(String::from)
+        .into();
+        assert_eq!(
+            trampoline_sites(&attached),
+            [
+                "security_bprm_check",
+                "bpf_lsm_file_open",
+                "bpf_lsm_bprm_check_security"
+            ]
+        );
+        assert!(trampoline_sites(&[]).is_empty());
+    }
+
+    /// A hook's name is its pin name, so it names one hook: the lookup by
+    /// name in [`trampoline_sites`] cannot pick another table's entry.
+    #[test]
+    fn hook_names_are_unique_across_tables() {
+        let mut seen = std::collections::BTreeMap::new();
+        for h in all_hooks() {
+            let attach = format!("{:?}", h.attach);
+            let first = seen.entry(h.name).or_insert_with(|| attach.clone());
+            assert_eq!(*first, attach, "{}", h.name);
+        }
+    }
 
     const HELD: &[(&str, u32)] = &[("file_open", 7), ("sched_process_exec", 8)];
 

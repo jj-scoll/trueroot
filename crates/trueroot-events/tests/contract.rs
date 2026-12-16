@@ -5,10 +5,10 @@ use jiff::Timestamp;
 use trueroot_events::{
     ArgvSource, Closure, Coverage, CoverageStatus, ECS_VERSION, Effective, EnforcementCoverage,
     EntityId, Enumeration, Event, EventId, File, FreezerReport, GuardCoverage, GuardInfo,
-    HookFailure, IsolationReport, KernelDrops, Lineage, MarkCounters, MatchKind, Member, Mode,
-    ObjectCoverage, ObjectState, Outcome, Parent, Phase, Process, Requester, Response,
-    ResponseAction, Rule, SCHEMA_VERSION, SelfProtCoverage, SelfProtInfo, Tag, TagOrigin, Tamper,
-    TamperRecord, User, UserspaceDrops,
+    HookFailure, IntegrityCheck, IntegrityCoverage, IsolationReport, KernelDrops, Lineage,
+    MarkCounters, MatchKind, Member, Mode, ObjectCoverage, ObjectState, Outcome, Parent, Phase,
+    Process, Requester, Response, ResponseAction, Rule, SCHEMA_VERSION, SelfProtCoverage,
+    SelfProtInfo, Tag, TagOrigin, Tamper, TamperRecord, User, UserspaceDrops,
 };
 use trueroot_events::{AvAction, FileHash, Scan};
 
@@ -172,6 +172,7 @@ fn coverage_event() -> Event {
             fim: None,
             network: None,
             response: None,
+            integrity: None,
         },
     )
 }
@@ -841,6 +842,52 @@ fn tamper_trampoline_starved_serialises() {
     let json = serde_json::to_string(&t).unwrap();
     assert_eq!(json, "\"trampoline_starved\"");
     assert_eq!(serde_json::from_str::<Tamper>(&json).unwrap(), t);
+}
+
+#[test]
+fn tamper_integrity_names() {
+    for (t, name) in [
+        (Tamper::TraceViewFiltered, "trace_view_filtered"),
+        (Tamper::SymbolViewFiltered, "symbol_view_filtered"),
+    ] {
+        assert_eq!(t.as_str(), name);
+        let json = serde_json::to_string(&t).unwrap();
+        assert_eq!(json, format!("\"{name}\""));
+        assert_eq!(serde_json::from_str::<Tamper>(&json).unwrap(), t);
+    }
+}
+
+/// `coverage.integrity` is additive: omitted while absent (so the golden,
+/// which predates it, is still written byte for byte), written and read
+/// back when set.
+#[test]
+fn coverage_integrity_is_additive() {
+    let json = serde_json::to_string(&Coverage::default()).unwrap();
+    assert!(!json.contains("integrity"), "{json}");
+    let golden: Event = serde_json::from_str(include_str!("golden/coverage.json")).unwrap();
+    let c = golden.lineage.as_ref().unwrap().coverage.as_ref().unwrap();
+    assert_eq!(c.integrity, None);
+    assert!(!pretty(&golden).contains("integrity"));
+    let set = Coverage {
+        integrity: Some(IntegrityCoverage {
+            checked_at: ts(),
+            checks: vec![IntegrityCheck {
+                name: "watch_list".into(),
+                state: "clean".into(),
+                detail: String::new(),
+            }],
+        }),
+        ..Coverage::default()
+    };
+    let v = serde_json::to_value(&set).unwrap();
+    assert_eq!(
+        v["integrity"],
+        serde_json::json!({
+            "checked_at": "2026-11-24T12:00:00.123Z",
+            "checks": [{"name": "watch_list", "state": "clean", "detail": ""}],
+        })
+    );
+    assert_eq!(serde_json::from_value::<Coverage>(v).unwrap(), set);
 }
 
 /// `kernel_drops.seq_gap` is additive: omitted at 0 (so the golden, which

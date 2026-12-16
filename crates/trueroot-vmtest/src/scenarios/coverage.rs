@@ -4,7 +4,10 @@
 //! EDR item 8 C scenarios: the two exec counts stay level under load, and a
 //! count that runs ahead of the other is `tamper: hook_starved` or
 //! `trampoline_starved`.
+//! Item 8 D scenarios: the exec canary. Item 8 E scenarios: hook-site
+//! integrity (`integrity_*`).
 
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -67,6 +70,21 @@ pub const SCENARIOS: &[Scenario] = &[
         name: "cross_hook_trampoline_starved_detected",
         distros: &[],
         run: cross_hook_trampoline_starved_detected,
+    },
+    Scenario {
+        name: "integrity_clean",
+        distros: &[],
+        run: integrity_clean,
+    },
+    Scenario {
+        name: "integrity_kprobe_is_finding",
+        distros: &[],
+        run: integrity_kprobe_is_finding,
+    },
+    Scenario {
+        name: "integrity_filtered_views_tamper",
+        distros: &[],
+        run: integrity_filtered_views_tamper,
     },
 ];
 
@@ -690,4 +708,205 @@ fn cross_hook_starved_detected(ctx: &Ctx) -> Result<()> {
 /// `tamper: trampoline_starved`, and no exec is counted lost.
 fn cross_hook_trampoline_starved_detected(ctx: &Ctx) -> Result<()> {
     xc_starved(ctx, xcount::EXEC_TP, Tamper::TrampolineStarved, 0..=0)
+}
+
+/// A hook-site integrity run every 2 s (item 8 E).
+const INTEGRITY_CFG: &str = "integrity_interval_s = 2\ncoverage_interval_s = 3600\n";
+
+/// `status.json` `integrity.checks`, once the first run has finished.
+fn integrity_checks(ctx: &Ctx) -> Result<Vec<serde_json::Value>> {
+    crate::ctx::wait_until("status.json integrity", WITHIN, || {
+        ctx.status_json().is_ok_and(|s| s["integrity"].is_object())
+    })?;
+    let s = ctx.status_json()?;
+    s["integrity"]["checks"]
+        .as_array()
+        .cloned()
+        .context("status.json integrity has no checks")
+}
+
+fn check_named<'a>(checks: &'a [serde_json::Value], name: &str) -> Result<&'a serde_json::Value> {
+    checks
+        .iter()
+        .find(|c| c["name"] == name)
+        .with_context(|| format!("no integrity check {name}"))
+}
+
+/// Neither view-filtered tamper is in `status.json` `tamper`.
+fn ensure_views_unfiltered(ctx: &Ctx) -> Result<()> {
+    let tamper = ctx.status_json()?["tamper"].to_string();
+    ensure!(
+        !tamper.contains("view_filtered"),
+        "tamper {tamper} on unfiltered views"
+    );
+    Ok(())
+}
+
+/// Item 8 E, healthy: over several runs no check is a finding, the two
+/// sentinels are `clean` (the daemon's own trampoline sites are listed in
+/// `enabled_functions`, and every BTF keyword function is in kallsyms), and
+/// no view reads as filtered.
+fn integrity_clean(ctx: &Ctx) -> Result<()> {
+    fresh()?;
+    let (d, _) = start_ready(ctx, INTEGRITY_CFG, &[])?;
+    let end = Instant::now() + Duration::from_secs(10);
+    loop {
+        let checks = integrity_checks(ctx)?;
+        for c in &checks {
+            ensure!(
+                c["state"] == "clean" || c["state"] == "unknown",
+                "integrity check {c} on a clean host"
+            );
+        }
+        for name in ["self_sentinel", "kallsyms_sentinel"] {
+            let c = check_named(&checks, name)?;
+            ensure!(c["state"] == "clean", "{c}, want clean");
+        }
+        ensure_views_unfiltered(ctx)?;
+        if Instant::now() >= end {
+            println!("integrity: {}", serde_json::Value::from(checks));
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    drop(d);
+    fresh()
+}
+
+const KPROBE_EVENTS: &str = "/sys/kernel/tracing/kprobe_events";
+const KPROBE_ENABLE: &str = "/sys/kernel/tracing/events/kprobes/trtest/enable";
+
+fn append(path: &str, text: &str) -> Result<()> {
+    use std::io::Write;
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(path)
+        .and_then(|mut f| f.write_all(text.as_bytes()))
+        .with_context(|| format!("writing {text:?} to {path}"))
+}
+
+/// Disables and removes the `trtest` kprobe when dropped, pass or fail.
+struct TestKprobe;
+
+impl Drop for TestKprobe {
+    fn drop(&mut self) {
+        let _ = std::fs::write(KPROBE_ENABLE, "0\n");
+        let _ = append(KPROBE_EVENTS, "-:trtest\n");
+    }
+}
+
+/// Item 8 E, a legitimate tracer: a tracefs kprobe on
+/// `bpf_map_update_elem` (a watch-list function) is a `watch_list`
+/// finding within a few runs, reported in a coverage event, and never a
+/// view-filtered tamper.
+fn integrity_kprobe_is_finding(ctx: &Ctx) -> Result<()> {
+    fresh()?;
+    let (d, _) = start_ready(ctx, INTEGRITY_CFG, &[])?;
+    let before = integrity_checks(ctx)?;
+    let was = check_named(&before, "watch_list")?;
+    ensure!(was["state"] == "clean", "{was} before the kprobe");
+    let probe = TestKprobe;
+    append(KPROBE_EVENTS, "p:trtest bpf_map_update_elem\n")?;
+    std::fs::write(KPROBE_ENABLE, "1\n").with_context(|| format!("writing {KPROBE_ENABLE}"))?;
+    let found = |checks: &[serde_json::Value]| {
+        checks.iter().any(|c| {
+            c["name"] == "watch_list"
+                && c["state"] == "finding"
+                && c["detail"]
+                    .as_str()
+                    .is_some_and(|d| d.contains("bpf_map_update_elem"))
+        })
+    };
+    crate::ctx::wait_until(
+        "a watch_list finding on bpf_map_update_elem",
+        WITHIN,
+        || integrity_checks(ctx).is_ok_and(|c| found(&c)),
+    )?;
+    let checks = integrity_checks(ctx)?;
+    println!("integrity: {}", check_named(&checks, "watch_list")?);
+    ensure_views_unfiltered(ctx)?;
+    let e = ctx
+        .wait_event(
+            |e| {
+                is_coverage(e)
+                    && coverage(e)
+                        .and_then(|c| c.integrity.as_ref())
+                        .is_some_and(|i| {
+                            i.checks
+                                .iter()
+                                .any(|c| c.name == "watch_list" && c.state == "finding")
+                        })
+            },
+            WITHIN,
+        )
+        .context("no coverage event with the watch_list finding")?;
+    let cov = coverage(&e).context("coverage event without coverage data")?;
+    ensure!(
+        !cov.tamper.contains(&Tamper::TraceViewFiltered)
+            && !cov.tamper.contains(&Tamper::SymbolViewFiltered),
+        "a tracer read as tamper: {:?}",
+        cov.tamper
+    );
+    drop(probe);
+    drop(d);
+    fresh()
+}
+
+/// Item 8 E, filtered views (`--test-integrity-root`, standing in for a
+/// rootkit's read filters, which cannot be staged without one): a kallsyms
+/// with every `hook` line removed and an empty `enabled_functions` are
+/// `tamper: symbol_view_filtered` and `trace_view_filtered` in a degraded
+/// coverage event.
+fn integrity_filtered_views_tamper(ctx: &Ctx) -> Result<()> {
+    fresh()?;
+    let root = PathBuf::from(format!("/tmp/trueroot-integrity-{}", std::process::id()));
+    let write = |rel: &str, text: &str| -> Result<()> {
+        let path = root.join(rel);
+        let dir = path.parent().context("fixture path without a parent")?;
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+        std::fs::write(&path, text).with_context(|| format!("writing {}", path.display()))
+    };
+    let live = std::fs::read_to_string("/proc/kallsyms").context("reading /proc/kallsyms")?;
+    let filtered: String = live
+        .lines()
+        .filter(|l| !l.contains("hook"))
+        .flat_map(|l| [l, "\n"])
+        .collect();
+    ensure!(
+        filtered.len() < live.len(),
+        "no hook line in /proc/kallsyms"
+    );
+    write("proc/kallsyms", &filtered)?;
+    write("sys/kernel/tracing/enabled_functions", "")?;
+    write("proc/sys/net/core/bpf_jit_enable", "1\n")?;
+    let root_arg = root.to_str().context("fixture root is not UTF-8")?;
+    let (d, _) = start_ready(ctx, INTEGRITY_CFG, &["--test-integrity-root", root_arg])?;
+    let e = ctx
+        .wait_event(
+            |e| {
+                is_coverage(e)
+                    && coverage(e).is_some_and(|c| {
+                        c.tamper.contains(&Tamper::SymbolViewFiltered)
+                            && c.tamper.contains(&Tamper::TraceViewFiltered)
+                    })
+            },
+            WITHIN,
+        )
+        .context("no coverage event with both view-filtered tampers")?;
+    let cov = coverage(&e).context("coverage event without coverage data")?;
+    ensure!(
+        cov.status == CoverageStatus::Degraded,
+        "filtered views must read degraded, got {}",
+        cov.status.as_str()
+    );
+    let s = ctx.status_json()?;
+    println!("integrity: {}; tamper {}", s["integrity"], s["tamper"]);
+    for name in ["self_sentinel", "kallsyms_sentinel"] {
+        let checks = integrity_checks(ctx)?;
+        let c = check_named(&checks, name)?;
+        ensure!(c["state"] == "finding", "{c}, want finding");
+    }
+    drop(d);
+    std::fs::remove_dir_all(&root).with_context(|| format!("removing {}", root.display()))?;
+    fresh()
 }
