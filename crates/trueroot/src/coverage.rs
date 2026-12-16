@@ -68,6 +68,8 @@ pub struct Snapshot {
     /// Passed through verbatim: the daemon fills it from the applied
     /// policy, clamped (`snapshot_from_status`).
     pub objects: Vec<ObjectCoverage>,
+    /// The applied policy's rule signatures (`PolicyStatus::watched`).
+    pub watched: Vec<String>,
     pub seeded: u64,
     pub seed_fixups: u64,
     pub catalogue_unmatchable: Vec<String>,
@@ -402,6 +404,7 @@ impl CoverageTracker {
                 userspace_drops: snapshot.userspace_drops,
                 store_degraded: snapshot.store_degraded,
                 objects: snapshot.objects,
+                watched: snapshot.watched,
                 permanent_gaps,
                 seeded: snapshot.seeded,
                 seed_fixups: snapshot.seed_fixups,
@@ -694,6 +697,7 @@ pub fn snapshot_from_status(
             &status.hooks_failed,
             &status.policy.class_hooks,
         ),
+        watched: status.policy.watched.clone(),
         seeded,
         seed_fixups,
         catalogue_unmatchable,

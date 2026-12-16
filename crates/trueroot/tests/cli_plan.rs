@@ -45,20 +45,26 @@ impl Env {
         for d in ["state", "run", "guarded", "bin"] {
             fs::create_dir(root.join(d)).unwrap();
         }
-        fs::write(root.join("guarded/secret"), "s").unwrap();
-        fs::write(root.join("bin/tool"), "t").unwrap();
-        let cfg = format!(
-            "state_dir = {:?}\nrun_dir = {:?}\nretention_days = 30\n",
-            root.join("state"),
-            root.join("run"),
-        );
-        fs::write(root.join("config.toml"), cfg).unwrap();
+        for (file, text) in [("guarded/secret", "s"), ("bin/tool", "t"), ("bin/cat", "c")] {
+            fs::write(root.join(file), text).unwrap();
+        }
         let env = Self {
             dir,
             now: Timestamp::now(),
         };
+        env.configure("30");
         fs::write(env.candidate(), env.policy("enforce")).unwrap();
         env
+    }
+
+    fn configure(&self, retention_days: &str) {
+        let root = self.dir.path();
+        let cfg = format!(
+            "state_dir = {:?}\nrun_dir = {:?}\nretention_days = {retention_days}\n",
+            root.join("state"),
+            root.join("run"),
+        );
+        fs::write(root.join("config.toml"), cfg).unwrap();
     }
 
     fn path(&self, rel: &str) -> String {
@@ -138,9 +144,14 @@ except_openers = [{tool:?}]
         )
     }
 
-    /// A coverage report every minute of the last `minutes`, each listing
-    /// `secrets` as guarded, at tier T2.
+    /// A coverage report every minute of the last `minutes`, at tier T2,
+    /// from a daemon whose policy was the usual one in audit mode.
     fn coverage(&self, minutes: u64) -> Vec<Event> {
+        let recorded = trueroot_policy::parse(&self.policy("audit")).unwrap();
+        let watched: Vec<String> = trueroot::replay::watch_signatures(&recorded)
+            .into_iter()
+            .map(|(_, signature)| signature)
+            .collect();
         (0..=minutes)
             .map(|m| {
                 let at = self.at(60 * m);
@@ -149,6 +160,7 @@ except_openers = [{tool:?}]
                     EventId::new_at(at),
                     Coverage {
                         tier: "T2".into(),
+                        watched: watched.clone(),
                         objects: vec![ObjectCoverage {
                             class: "secrets".into(),
                             state: ObjectState::Audit,
@@ -182,13 +194,14 @@ except_openers = [{tool:?}]
     /// recorded, one open by a tag no rule names, and an hour of coverage.
     fn fill_usual(&self) -> EventId {
         let secret = self.path("guarded/secret");
+        let cat = self.path("bin/cat");
         let agent = |ago_s| Match {
             ago_s,
-            exe: "/usr/bin/cat",
+            exe: &cat,
             path: &secret,
             object: Some(self.key("guarded/secret")),
             tags: vec![Tag::Agent],
-            opener: Some(InodeKey { dev: 1, ino: 1 }),
+            opener: Some(self.key("bin/cat")),
         };
         let first = self.event(&agent(1800));
         let id = first.event.id;
@@ -241,7 +254,7 @@ fn plan_lists_what_the_candidate_would_deny_by_rule() {
         s.contains("rule secrets.agent (class secrets, enforce): would deny 3"),
         "{s}"
     );
-    assert!(s.contains("/usr/bin/cat"), "{s}");
+    assert!(s.contains(&env.path("bin/cat")), "{s}");
     assert!(s.contains(&env.path("guarded/secret")), "{s}");
     assert!(s.contains("[AGENT] file_open"), "{s}");
     assert!(s.contains("recorded then: audit 3"), "{s}");
@@ -276,12 +289,14 @@ fn plan_json_carries_the_same_data() {
     assert_eq!(rule["records"], 3);
     let g = &rule["groups"][0];
     assert_eq!(g["count"], 3);
-    assert_eq!(g["executable"], "/usr/bin/cat");
+    assert_eq!(g["executable"], env.path("bin/cat"));
     assert_eq!(g["example"], first.to_string());
     assert_eq!(g["recorded"]["audit"], 3);
     // One report a minute; the one exactly an hour old is just outside.
     assert_eq!(v["evidence"]["reports"], 60);
-    assert_eq!(v["evidence"]["classes"][0]["guarded_reports"], 60);
+    assert_eq!(v["evidence"]["rules"][0]["rule"], "secrets.agent");
+    assert_eq!(v["evidence"]["rules"][0]["recorded_reports"], 60);
+    assert_eq!(v["opener_uncertain"], 0);
 }
 
 #[test]
@@ -351,6 +366,204 @@ fn plan_exits_1_and_says_where_the_evidence_is_incomplete() {
     assert!(s.contains("ghost"), "{s}");
     assert!(s.contains("Evidence is INCOMPLETE"), "{s}");
     assert!(s.contains("no coverage report"), "{s}");
+}
+
+/// The usual candidate plus `more` (rules and classes), as a file.
+fn candidate_with(env: &Env, more: &str) -> PathBuf {
+    let file = env.dir.path().join("more.toml");
+    fs::write(&file, env.policy("enforce") + more).unwrap();
+    file
+}
+
+#[test]
+fn a_rule_the_record_did_not_watch_is_not_replayable() {
+    let env = Env::new();
+    env.fill_usual();
+    // The class existed all along; this rule's tags were never recorded.
+    let file = candidate_with(
+        &env,
+        r#"
+[[rule]]
+id = "secrets.web"
+object_class = "secrets"
+tags = ["WEB_RUNTIME"]
+action = "deny"
+mode = "enforce"
+"#,
+    );
+    let out = env.plan(&["--since", "1h", "--policy", file.to_str().unwrap()]);
+    let s = stdout(&out);
+    assert_eq!(code(&out), 1, "stdout: {s}\nstderr: {}", stderr(&out));
+    assert!(
+        s.contains("rule secrets.web (class secrets, enforce): would deny 0"),
+        "{s}"
+    );
+    assert!(
+        s.contains("NOT RECORDED in 60 of 60 coverage reports"),
+        "{s}"
+    );
+    assert!(
+        s.contains("rule secrets.web: recorded in 0 of 60 reports"),
+        "{s}"
+    );
+    // The rule that was recorded is still replayed, and says so.
+    assert!(s.contains("would deny 3"), "{s}");
+    assert!(
+        s.contains("rule secrets.agent: recorded in 60 of 60 reports"),
+        "{s}"
+    );
+    assert!(s.contains("Evidence is INCOMPLETE"), "{s}");
+    assert!(
+        s.contains("rule secrets.web was being recorded in 0 of 60 coverage reports"),
+        "{s}"
+    );
+
+    let out = env.plan(&[
+        "--since",
+        "1h",
+        "--json",
+        "--policy",
+        file.to_str().unwrap(),
+    ]);
+    assert_eq!(code(&out), 1);
+    let v: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(v["complete"], false);
+
+    // Other hooks on the class change what the usual rule records too.
+    let hooks = env.dir.path().join("hooks.toml");
+    let src = env
+        .policy("enforce")
+        .replace("hook = \"file_open\"", "hooks = [\"file_open\", \"write\"]");
+    assert_ne!(src, env.policy("enforce"));
+    fs::write(&hooks, src).unwrap();
+    let out = env.plan(&["--since", "1h", "--policy", hooks.to_str().unwrap()]);
+    let s = stdout(&out);
+    assert_eq!(code(&out), 1, "stdout: {s}\nstderr: {}", stderr(&out));
+    assert!(
+        s.contains("rule secrets.agent: recorded in 0 of 60 reports"),
+        "{s}"
+    );
+}
+
+#[test]
+fn an_untagged_rule_the_record_did_not_watch_is_not_replayable() {
+    let env = Env::new();
+    env.fill_usual();
+    fs::write(env.dir.path().join("guarded/decoy"), "d").unwrap();
+    let file = candidate_with(
+        &env,
+        &format!(
+            r#"
+[[object_class]]
+id = "decoys"
+hook = "file_open"
+paths = [{decoy:?}]
+
+[[rule]]
+id = "decoy.read"
+object_class = "decoys"
+untagged_paths = [{decoy:?}]
+action = "deny"
+"#,
+            decoy = env.path("guarded/decoy")
+        ),
+    );
+    let out = env.plan(&["--since", "1h", "--policy", file.to_str().unwrap()]);
+    let s = stdout(&out);
+    assert_eq!(code(&out), 1, "stdout: {s}\nstderr: {}", stderr(&out));
+    assert!(
+        s.contains("rule decoy.read (class decoys, audit): would audit 0"),
+        "{s}"
+    );
+    assert!(
+        s.contains("rule decoy.read: recorded in 0 of 60 reports"),
+        "{s}"
+    );
+    assert!(s.contains("Evidence is INCOMPLETE"), "{s}");
+}
+
+#[test]
+fn reports_without_rule_signatures_do_not_count_as_recorded() {
+    let env = Env::new();
+    // What a daemon from before the signatures wrote.
+    let mut events = env.coverage(61);
+    for e in &mut events {
+        let c = e.lineage.as_mut().unwrap().coverage.as_mut().unwrap();
+        c.watched.clear();
+    }
+    env.fill(events);
+    let candidate = env.candidate();
+    let out = env.plan(&["--since", "1h", "--policy", candidate.to_str().unwrap()]);
+    let s = stdout(&out);
+    assert_eq!(code(&out), 1, "stdout: {s}\nstderr: {}", stderr(&out));
+    assert!(
+        s.contains("rule secrets.agent: recorded in 0 of 60 reports"),
+        "{s}"
+    );
+}
+
+#[test]
+fn a_replaced_excepted_opener_is_uncertain_and_incomplete() {
+    let env = Env::new();
+    let secret = env.path("guarded/secret");
+    let tool = env.path("bin/tool");
+    // The excepted tool opened the secret before an update gave it a new
+    // inode: the record has the old key.
+    let now = env.key("bin/tool");
+    let mut events = vec![env.event(&Match {
+        ago_s: 600,
+        exe: &tool,
+        path: &secret,
+        object: Some(env.key("guarded/secret")),
+        tags: vec![Tag::Agent],
+        opener: Some(InodeKey {
+            dev: now.dev,
+            ino: now.ino.wrapping_add(1_000_000_007),
+        }),
+    })];
+    events.extend(env.coverage(61));
+    env.fill(events);
+    let candidate = env.candidate();
+    let out = env.plan(&["--since", "1h", "--policy", candidate.to_str().unwrap()]);
+    let s = stdout(&out);
+    assert_eq!(code(&out), 1, "stdout: {s}\nstderr: {}", stderr(&out));
+    assert!(s.contains("would deny 1"), "{s}");
+    assert!(s.contains("opener uncertain"), "{s}");
+    assert!(
+        s.contains("with today's file at that path: no match"),
+        "{s}"
+    );
+    assert!(s.contains("Evidence is INCOMPLETE"), "{s}");
+    assert!(
+        s.contains("1 record(s) whose recorded opener does not fit today's file"),
+        "{s}"
+    );
+}
+
+#[test]
+fn the_window_reaches_today_whatever_the_retention() {
+    let env = Env::new();
+    env.fill_usual();
+    let candidate = env.candidate();
+    // The store keeps today's file with `retention_days = 0`.
+    env.configure("0");
+    let out = env.plan(&["--since", "1h", "--policy", candidate.to_str().unwrap()]);
+    let s = stdout(&out);
+    assert_eq!(code(&out), 0, "stdout: {s}\nstderr: {}", stderr(&out));
+    assert!(s.contains("would deny 3"), "{s}");
+    assert!(!stderr(&out).contains("longer than the store keeps"));
+
+    // Numbers no clock reaches are clamped, not a crash.
+    env.configure("18446744073709551615");
+    let out = env.plan(&[
+        "--since",
+        "213503982334601d",
+        "--policy",
+        candidate.to_str().unwrap(),
+    ]);
+    let s = stdout(&out);
+    assert_eq!(code(&out), 1, "stdout: {s}\nstderr: {}", stderr(&out));
+    assert!(s.contains("would deny 3"), "{s}");
 }
 
 #[test]
