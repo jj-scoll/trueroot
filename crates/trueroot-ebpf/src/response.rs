@@ -14,7 +14,7 @@
 //! storm on a preemptible kernel some children got no lineage from it and
 //! left the session: nothing could list, refuse or kill them. The kernel
 //! does not skip an LSM program that way from mainline 6.2 on, in the 6.1
-//! stable series from 6.1.56 at the latest, and in CentOS Stream 9; an
+//! stable series from 6.1.54, and in CentOS Stream 9; an
 //! older 6.1 can, and then the creation is allowed and only
 //! `trueroot_fork` is left to write the lineage.
 //!

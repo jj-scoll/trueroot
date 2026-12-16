@@ -1267,10 +1267,13 @@ File integrity (W3) is off unless `fim_enabled = true`.
   reads the skip count before and after: if it rose, or cannot be read,
   the outcome is `partial`, not `complete`, and `status` adds the number
   to `response.fork_skipped`. The count is host-wide, so a skipped fork of
-  an unrelated process makes the kill `partial` as well.
+  an unrelated process makes the kill `partial` as well. Skips before the
+  kill began are not counted: a child that left the session earlier is
+  not listed, and the kill of the members that are can still report
+  `complete`.
 - **An old 6.1 kernel can skip the hook too.** The kernel exempts LSM
   programs from that skip in mainline 6.2 and later, in the 6.1 stable
-  series from 6.1.56 at the latest (6.1.52 does not have it), and in
+  series from 6.1.54 (6.1.53 does not have it), and in
   CentOS Stream 9 (read from the sources; the Debian 12 and AlmaLinux 9
   kernels the scenarios run on have it). On a kernel without the
   exemption a preempted `resp_task_alloc` is skipped like any tracing
