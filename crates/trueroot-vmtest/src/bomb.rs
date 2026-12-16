@@ -12,8 +12,14 @@
 use std::process::ExitCode;
 use std::time::Duration;
 
-/// The pause after a creation that failed.
-const PAUSE: Duration = Duration::from_millis(100);
+/// The pause after a creation that failed: 50 to 149 ms, by task id, so
+/// that a tree at its limit retries all the time and not in one burst
+/// every pause.
+fn pause() {
+    // SAFETY: gettid takes no argument and cannot fail.
+    let tid = unsafe { libc::gettid() };
+    std::thread::sleep(Duration::from_millis(50 + tid.unsigned_abs() as u64 % 100));
+}
 
 /// `how` is `fork`, `vfork`, `clone3` or `thread`.
 pub fn cli(how: &str) -> ExitCode {
@@ -83,7 +89,7 @@ fn clone3() -> i64 {
 fn forks(create: fn() -> i64) -> ! {
     loop {
         if create() < 0 {
-            std::thread::sleep(PAUSE);
+            pause();
         }
     }
 }
@@ -116,7 +122,7 @@ fn vforks() -> ! {
             // SAFETY: plain wait for the child just made.
             unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
         } else {
-            std::thread::sleep(PAUSE);
+            pause();
         }
     }
 }
@@ -128,7 +134,7 @@ fn threads() -> ! {
             threads();
         });
         if made.is_err() {
-            std::thread::sleep(PAUSE);
+            pause();
         }
     }
 }

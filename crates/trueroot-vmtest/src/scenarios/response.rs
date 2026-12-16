@@ -997,7 +997,7 @@ fn kill_lineage_clone_kinds(ctx: &Ctx) -> Result<()> {
 
 /// The fork deny rejected by the verifier: the tier stays T2, the hook is
 /// in `hooks_failed`, `response.closure` reads `none`, coverage is degraded
-/// and names the missing closure, and a kill still ends the session (by
+/// and names the hook, and a kill still ends the session (by
 /// stop-the-world) and says `closure: none`.
 fn response_hooks_rejected_degrade(ctx: &Ctx) -> Result<()> {
     fresh()?;
@@ -1023,19 +1023,18 @@ fn response_hooks_rejected_degrade(ctx: &Ctx) -> Result<()> {
                 ctx.status_json().map(|s| s["response"].clone())
             )
         })?;
-        let gap = trueroot::coverage::RESPONSE_GAP_NO_CLOSURE;
+        // Coverage's "no fork closure" gap is not asserted: it is held
+        // back until the freeze probe reports, and no build has one yet.
         let e = ctx
             .wait_event(
                 |e| {
                     is_coverage(e)
-                        && coverage(e).is_some_and(|c| {
-                            c.hooks_failed.iter().any(|h| h.hook == FORK_HOOK)
-                                && c.permanent_gaps.iter().any(|g| g == gap)
-                        })
+                        && coverage(e)
+                            .is_some_and(|c| c.hooks_failed.iter().any(|h| h.hook == FORK_HOOK))
                 },
                 READY,
             )
-            .with_context(|| format!("no coverage event with {FORK_HOOK} failed and {gap:?}"))?;
+            .with_context(|| format!("no coverage event listing {FORK_HOOK} in hooks_failed"))?;
         let c = coverage(&e).context("coverage event without coverage")?;
         println!("coverage: tier {} status {}", c.tier, c.status.as_str());
         ensure!(c.tier == "T2", "coverage tier {} (want T2)", c.tier);

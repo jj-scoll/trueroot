@@ -1174,9 +1174,11 @@ File integrity (W3) is off unless `fim_enabled = true`.
   member can still `exec` between the mark and its SIGKILL. The exec keeps
   the pid and the lineage, so the kill still reaches it.
 - **Below T2, or with the hook rejected, there is no closure.**
-  `response.closure` reads `none`, the kill uses stop-the-world rounds, and
-  coverage lists "kill-lineage and freeze run without fork closure" as a
-  permanent gap. A kernel where `task_alloc` does not attach reads the same.
+  `response.closure` reads `none` and the kill uses stop-the-world rounds.
+  A kernel where `task_alloc` does not attach reads the same. Coverage does
+  not yet list the missing closure as a permanent gap: that line is held
+  back until the freeze probe reports, and the probe is not built. A
+  rejected hook still shows in `hooks_failed` with coverage `degraded`.
 - **Freeze is not enforced.** With `response_enabled = true`,
   `trueroot freeze` is refused ("not implemented in this build"); in audit
   it lists the members and changes nothing. The kernel program already
