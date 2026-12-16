@@ -661,6 +661,21 @@ action = "deny"
 mode = "enforce"
 "#;
 
+/// The shipped default policy, `crates/trueroot/assets/policy.toml`, and
+/// its canary rule: [`ENFORCE_POLICY`] but for the id and the mode.
+const SHIPPED_POLICY: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../trueroot/assets/policy.toml"
+));
+const SHIPPED_CANARY_RULE: &str = r#"
+[[rule]]
+id = "audit.canary"
+object_class = "trueroot-canary"
+tags = ["AGENT", "PKG_INSTALL", "ORPHAN_OF"]
+action = "deny"
+mode = "audit"
+"#;
+
 /// K1: denial needs no live daemon until the heartbeat goes stale, then
 /// fails open; the watchdog then removes the programs.
 fn k1_denials_continue_after_sigkill(ctx: &Ctx) -> Result<()> {
@@ -758,10 +773,17 @@ fn plan_predicts_enforced_denials(ctx: &Ctx) -> Result<()> {
         "the shipped rule audits: {}",
         show(&e)
     );
-    // The shipped policy's canary class and rule, in enforce mode.
+    // The shipped policy with its canary rule in enforce mode. Every class
+    // stays as it is: a rule's signature covers all of them.
     let candidate = format!("{WORK}/candidate.toml");
-    let class = CANARY_CLASS.replacen("version = 1", "version = 2", 1);
-    write(&candidate, &format!("{class}{ENFORCE_POLICY}"))?;
+    ensure!(
+        SHIPPED_POLICY.contains(SHIPPED_CANARY_RULE),
+        "the shipped policy's canary rule changed"
+    );
+    write(
+        &candidate,
+        &SHIPPED_POLICY.replacen(SHIPPED_CANARY_RULE, ENFORCE_POLICY, 1),
+    )?;
 
     // The store is written by the daemon, so the read is retried briefly.
     let args = [
@@ -774,9 +796,16 @@ fn plan_predicts_enforced_denials(ctx: &Ctx) -> Result<()> {
         "--config",
         CONFIG_PATH,
     ];
-    let records = |v: &serde_json::Value| v["rules"][0]["records"].as_u64().unwrap_or(0);
+    // The candidate's canary rule in a list of the report.
+    let canary = |list: &serde_json::Value| {
+        list.as_array()
+            .and_then(|rules| rules.iter().find(|r| r["rule"] == "enforce.canary"))
+            .cloned()
+            .unwrap_or_default()
+    };
+    let records = |v: &serde_json::Value| canary(&v["rules"])["records"].as_u64().unwrap_or(0);
     let recorded = |v: &serde_json::Value| {
-        v["evidence"]["rules"][0]["recorded_reports"]
+        canary(&v["evidence"]["rules"])["recorded_reports"]
             .as_u64()
             .unwrap_or(0)
     };
@@ -798,7 +827,7 @@ fn plan_predicts_enforced_denials(ctx: &Ctx) -> Result<()> {
         out.status,
         String::from_utf8_lossy(&out.stderr)
     );
-    let rule = &report["rules"][0];
+    let rule = &canary(&report["rules"]);
     ensure!(
         rule["rule"] == "enforce.canary" && rule["mode"] == "enforce" && records(&report) > 0,
         "plan does not list the open under the candidate's rule: {rule}"
@@ -818,10 +847,10 @@ fn plan_predicts_enforced_denials(ctx: &Ctx) -> Result<()> {
         group["opener_assumed"] == false && report["opener_assumed"] == 0,
         "the opener was not recorded: {group}"
     );
-    // The shipped canary rule has the candidate rule's class, tags and
-    // exceptions and differs in its mode only: the daemon's coverage
-    // reports list its signature, so `plan` reads the rule as recorded.
-    let watch = &report["evidence"]["rules"][0];
+    // The candidate differs from the shipped policy in the canary rule's
+    // id and mode only, which no signature covers: the daemon's coverage
+    // reports list the rule's signature, so `plan` reads it as recorded.
+    let watch = &canary(&report["evidence"]["rules"]);
     ensure!(
         watch["rule"] == "enforce.canary" && recorded(&report) > 0,
         "no coverage report lists the rule as recorded: {}",
