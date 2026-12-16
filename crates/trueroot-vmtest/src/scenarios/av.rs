@@ -73,6 +73,11 @@ pub const SCENARIOS: &[Scenario] = &[
         run: av_mmap_hook_unresolved_fails_open,
     },
     Scenario {
+        name: "av_mmap_hard_link_stays_denied",
+        distros: T2_LEGS,
+        run: av_mmap_hard_link_stays_denied,
+    },
+    Scenario {
         name: "av_off_hook_not_attached",
         distros: T2_LEGS,
         run: av_off_hook_not_attached,
@@ -820,6 +825,76 @@ fn av_off_hook_not_attached(ctx: &Ctx) -> Result<()> {
     ensure!(
         text.contains("antivirus: disabled (av_enabled = false)"),
         "status does not say the antivirus is off:\n{text}"
+    );
+    drop(d);
+    fresh()
+}
+
+/// Hard-link cover: a known-bad file with two names. The scanner
+/// quarantines the name it scanned (the one in the watch directory) and
+/// keeps the deny entry, because the inode lives on under its other name.
+/// That name must still be refused an executable mapping.
+///
+/// Taking the scanned name away changes the inode's change time, and the
+/// kernel matches an entry on the change time it holds: an entry left as
+/// the scan wrote it is in the table and matches nothing.
+fn av_mmap_hard_link_stays_denied(ctx: &Ctx) -> Result<()> {
+    let cfg = av_prepare(ctx, "av_mode = \"enforce\"\nenforce_enabled = true\n")?;
+    // Its own name and content: the quarantine store outlives a scenario
+    // and an item is found again by content and path.
+    let scanned = Path::new(DIR).join("watch/libtwin.so");
+    let mut body = MARKER.to_vec();
+    body.extend_from_slice(b" with two names");
+    fs::write(&scanned, body).with_context(|| format!("writing {}", scanned.display()))?;
+    // The other name is outside the watch directory: nothing scans it.
+    let kept = Path::new(DIR).join("kept/libtwin.so");
+    fs::create_dir_all(Path::new(DIR).join("kept"))?;
+    fs::hard_link(&scanned, &kept)
+        .with_context(|| format!("linking {} to {}", kept.display(), scanned.display()))?;
+    let md = fs::metadata(&kept)?;
+    ensure!(md.nlink() == 2, "{} links (want 2)", md.nlink());
+    let ino = md.ino();
+
+    let d = av_start(ctx, &cfg, &[])?;
+    let attached = hooks(&ctx.status_json()?, "hooks_attached");
+    ensure!(
+        attached.iter().any(|h| h == MMAP_HOOK),
+        "{MMAP_HOOK} not attached: {attached:?}"
+    );
+    let e = ctx
+        .wait_event(|e| is_av(e, "av_quarantine", &scanned), SOON)
+        .context("av_quarantine for the name in the watch directory")?;
+    ensure!(
+        scan_of(&e).is_some_and(|s| s.quarantine_id.is_some() && s.quarantine_error.is_none()),
+        "the quarantine of the scanned name: {}",
+        show(&e)
+    );
+    ensure!(!scanned.exists(), "{} is still there", scanned.display());
+    let md = fs::metadata(&kept).with_context(|| format!("{} is gone", kept.display()))?;
+    ensure!(
+        (md.ino(), md.nlink()) == (ino, 1),
+        "the other name: inode {} with {} links (want {ino} with 1)",
+        md.ino(),
+        md.nlink()
+    );
+    // The entry stays for the name that is left.
+    wait_scanner(ctx, "the deny entry kept for the other name", |s| {
+        s["deny_entries"] == 1
+    })?;
+
+    let denied = map_file(&kept, libc::PROT_READ | libc::PROT_EXEC);
+    ensure!(
+        denied.as_ref().err().and_then(io::Error::raw_os_error) == Some(libc::EACCES),
+        "an executable mapping of the other name of a quarantined file: {denied:?} (want EACCES)"
+    );
+    map_file(&kept, libc::PROT_READ).context("a readable mapping is not the hook's business")?;
+    let e = ctx
+        .wait_event(|e| is_mmap_hit(e, ino), EV)
+        .context("av_hit for the refused mapping of the other name")?;
+    ensure!(
+        e.lineage.as_ref().and_then(|l| l.effective) == Some(Effective::Denied),
+        "effective: {}",
+        show(&e)
     );
     drop(d);
     fresh()
