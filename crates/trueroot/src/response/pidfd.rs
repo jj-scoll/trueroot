@@ -54,6 +54,9 @@ pub fn open_checked(
     };
     match lineage(fd.as_raw_fd()) {
         Ok(Some(l)) if l.agent_session == target => {}
+        // A process that died after the pidfd was opened has no lineage
+        // left. It is the one that was listed, not a reused number.
+        Ok(None) if exited(&fd) => return Checked::Gone,
         Ok(_) => return Checked::Reused,
         Err(e) => return Checked::Failed(format!("lineage of {tgid}: {e}")),
     }
@@ -70,6 +73,19 @@ pub fn open_checked(
         }
     }
     Checked::Member(fd)
+}
+
+/// True when the process `fd` refers to has exited: a pidfd polls
+/// readable from then on, reaped or not.
+fn exited(fd: &OwnedFd) -> bool {
+    let mut p = libc::pollfd {
+        fd: fd.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: one valid pollfd, no wait.
+    let n = unsafe { libc::poll(&raw mut p, 1, 0) };
+    n == 1 && p.revents & libc::POLLIN != 0
 }
 
 /// The lineage source a [`PidfdSignaller`] checks members with.
@@ -229,6 +245,26 @@ mod tests {
     fn no_lineage_is_reused() {
         let got = open_checked(me(), 0, T, &|_| Ok(None));
         assert!(matches!(got, Checked::Reused), "{got:?}");
+    }
+
+    /// A member that dies between the pidfd and the lineage read (the fork
+    /// deny kills members on its own) has no lineage left: gone, not a
+    /// reused number.
+    #[test]
+    fn no_lineage_of_a_process_that_died_is_gone() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let child = std::cell::RefCell::new(&mut child);
+        let got = open_checked(pid, 0, T, &|_| {
+            let mut c = child.borrow_mut();
+            c.kill().unwrap();
+            c.wait().unwrap();
+            Ok(None)
+        });
+        assert!(matches!(got, Checked::Gone), "{got:?}");
     }
 
     #[test]

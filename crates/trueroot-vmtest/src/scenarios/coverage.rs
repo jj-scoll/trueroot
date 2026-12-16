@@ -1,17 +1,23 @@
 //! Task 11 scenario: a ring-buffer overflow is reported, at once, in a
 //! coverage event that agrees with `status.json`. EDR item 4 scenario: ring
 //! records that never arrive are `drops.seq_gap` and `tamper: ring_gap`.
+//! EDR item 8 C scenarios: the two exec counts stay level under load, and a
+//! count that runs ahead of the other is `tamper: hook_starved` or
+//! `trampoline_starved`.
+//! Item 8 D scenarios: the exec canary. Item 8 E scenarios: hook-site
+//! integrity (`integrity_*`).
 
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
-use aya::maps::{Map, MapData, PerCpuArray, PerCpuValues};
-use trueroot_common::maps;
+use aya::maps::{Array, Map, MapData, PerCpuArray, PerCpuValues};
+use trueroot_common::{maps, xcount};
 use trueroot_events::{Coverage, CoverageStatus, Event, Tamper};
 
 use super::Scenario;
-use super::loader::{fresh, start_ready};
+use super::loader::{READY, fresh, start_ready};
 use crate::ctx::{Ctx, PIN_ROOT};
 
 pub const SCENARIOS: &[Scenario] = &[
@@ -44,6 +50,41 @@ pub const SCENARIOS: &[Scenario] = &[
         name: "canary_quiet_under_ring_flood",
         distros: &[],
         run: canary_quiet_under_ring_flood,
+    },
+    Scenario {
+        name: "cross_hook_balanced",
+        distros: &[],
+        run: cross_hook_balanced,
+    },
+    Scenario {
+        name: "cross_hook_fallback_balanced",
+        distros: &[],
+        run: cross_hook_fallback_balanced,
+    },
+    Scenario {
+        name: "cross_hook_starved_detected",
+        distros: &[],
+        run: cross_hook_starved_detected,
+    },
+    Scenario {
+        name: "cross_hook_trampoline_starved_detected",
+        distros: &[],
+        run: cross_hook_trampoline_starved_detected,
+    },
+    Scenario {
+        name: "integrity_clean",
+        distros: &[],
+        run: integrity_clean,
+    },
+    Scenario {
+        name: "integrity_kprobe_is_finding",
+        distros: &[],
+        run: integrity_kprobe_is_finding,
+    },
+    Scenario {
+        name: "integrity_filtered_views_tamper",
+        distros: &[],
+        run: integrity_filtered_views_tamper,
     },
 ];
 
@@ -360,13 +401,16 @@ fn canary_late_under_consumer_pause(ctx: &Ctx) -> Result<()> {
 const FLOODERS: usize = 8;
 
 /// Item 8 D: an exec flood into a 16 KiB ring (`drops.exec` may move) never
-/// reads as `canary_missing`; a round it delays is late. One flooder into
+/// reads as `canary_missing`; a round it delays is late. Nor (item 8 C) as
+/// `hook_starved` or `trampoline_starved`. One flooder into
 /// 64 KiB never overflowed (20,000 execs, `drops.exec` 0 on fedora and
 /// ubuntu2404).
 fn canary_quiet_under_ring_flood(ctx: &Ctx) -> Result<()> {
     fresh()?;
     let cfg = format!("ringbuf_bytes = 16384\n{CANARY_CFG}");
-    let (d, _) = start_ready(ctx, &cfg, &[])?;
+    let log = std::path::Path::new("/tmp/trueroot-vmtest-flood.log");
+    let d = ctx.start_daemon_logged(&cfg, &[], log);
+    ctx.wait_status(d.pid(), READY)?;
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let flooders: Vec<_> = (0..FLOODERS)
         .map(|_| {
@@ -384,6 +428,35 @@ fn canary_quiet_under_ring_flood(ctx: &Ctx) -> Result<()> {
     let drops = ctx.status_json()?["drops"]["exec"].clone();
     println!("ran {ran} execs; drops.exec {drops}; canary {c}");
     ensure!(field(&c, "missed") == 0, "a missed round under load: {c}");
+    // Item 8 C: load is not tamper. A verdict needs a full window of
+    // readings, so one the flood's last second caused is in by now.
+    std::thread::sleep(Duration::from_secs(12));
+    // Not armed, the check raises nothing and this would pass for nothing.
+    xc_armed(ctx)?;
+    let s = ctx.status_json()?;
+    let last = s["last_tamper"].to_string();
+    println!(
+        "cross_hook after the flood: {}; last_tamper {last}",
+        s["cross_hook"]
+    );
+    // `last_tamper` is the newest tamper only; the log has every verdict.
+    let text = std::fs::read_to_string(log)
+        .with_context(|| format!("reading the daemon log {}", log.display()))?;
+    ensure!(
+        !text.is_empty(),
+        "the daemon log {} is empty",
+        log.display()
+    );
+    let verdicts: Vec<_> = text
+        .lines()
+        .inspect(|l| println!("daemon log: {l}"))
+        .filter(|l| l.contains("cross-hook exec count:"))
+        .collect();
+    ensure!(
+        !last.contains("starved") && verdicts.is_empty(),
+        "an exec flood read as tamper: last_tamper {last}, cross_hook {}, log {verdicts:?}",
+        s["cross_hook"]
+    );
     drop(d);
     fresh()
 }
@@ -428,5 +501,454 @@ fn canary_missing_when_exec_blinded(ctx: &Ctx) -> Result<()> {
         );
     }
     drop(d);
+    fresh()
+}
+
+/// How long a cross-hook scenario waits for the check's first window (ten
+/// one-second readings) or for a verdict (ten more, for the window to hold
+/// nothing from before the change).
+const XC_WITHIN: Duration = Duration::from_secs(30);
+/// How far the staged scenarios move one count.
+const XC_BURST: u64 = 20;
+/// Where [`cross_hook_balanced`] keeps its script and its non-binary.
+const XC_WORK: &str = "/var/tmp/trueroot-xc";
+
+/// `status.json` `cross_hook` once it has a baseline: before that the
+/// check gives no verdict, and a change would be taken as the start state.
+fn xc_armed(ctx: &Ctx) -> Result<serde_json::Value> {
+    let deadline = Instant::now() + XC_WITHIN;
+    loop {
+        let s = ctx.status_json()?;
+        let x = &s["cross_hook"];
+        ensure!(
+            x.is_object(),
+            "status.json has no cross_hook block; hooks_failed {}",
+            s["hooks_failed"]
+        );
+        if x["baseline"].is_i64() {
+            println!("cross_hook armed: {x}");
+            return Ok(x.clone());
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "cross_hook has no baseline after {XC_WITHIN:?}: {x}"
+        );
+        std::thread::sleep(Duration::from_millis(250));
+    }
+}
+
+/// Item 8 C, healthy: 1,200 `/bin/true` execs from four threads, 100 `#!`
+/// script execs (two binfmt rounds each) and 50 execs of a file that is no
+/// binary (`ENOEXEC`) leave the two counts level: both grew by at least the 1,300
+/// that succeeded, `lost_execs` is 0, and neither `hook_starved` nor
+/// `trampoline_starved` was raised.
+fn cross_hook_balanced(ctx: &Ctx) -> Result<()> {
+    // The loader's rule, from this kernel's BTF: a program reads
+    // `bprm_execve`'s return value after one parameter or after four.
+    let params = trueroot::btf::kernel_btf()
+        .and_then(|btf| btf.func_proto("bprm_execve"))
+        .map(|proto| proto.params.len());
+    println!("bprm_execve parameters in kernel BTF: {params:?}");
+    let want = match params {
+        Ok(1 | 4) => "bprm_execve",
+        _ => "begin_new_exec",
+    };
+    xc_balanced(ctx, &[], want)
+}
+
+/// Item 8 C on the fallback: with the `bprm_execve` program rejected
+/// (`--test-reject-program bprm_execve`) the count attaches to
+/// `begin_new_exec`, nothing is reported as failed, and the same load
+/// leaves the two counts level.
+fn cross_hook_fallback_balanced(ctx: &Ctx) -> Result<()> {
+    xc_balanced(
+        ctx,
+        &["--test-reject-program", "bprm_execve"],
+        "begin_new_exec",
+    )
+}
+
+/// [`cross_hook_balanced`] with the daemon started with `args`; the count
+/// must be attached to `want_variant`.
+fn xc_balanced(ctx: &Ctx, args: &[&str], want_variant: &str) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    const THREADS: u64 = 4;
+    const EACH: u64 = 300;
+    const SCRIPTS: u64 = 100;
+
+    fresh()?;
+    let (d, _) = start_ready(ctx, "coverage_interval_s = 3600\n", args)?;
+    let s = ctx.status_json()?;
+    let before = xc_armed(ctx)?;
+    let variant = before["variant"].as_str().unwrap_or_default().to_owned();
+    ensure!(
+        variant == want_variant,
+        "cross_hook.variant is {}, want {want_variant}",
+        before["variant"]
+    );
+    ensure!(
+        !["bprm_execve", "begin_new_exec"]
+            .iter()
+            .any(|v| s["hooks_failed"].to_string().contains(v)),
+        "hooks_failed {} names an exec count candidate",
+        s["hooks_failed"]
+    );
+    ensure!(
+        s["hooks_attached"].to_string().contains(&variant),
+        "{variant} is not in hooks_attached {}",
+        s["hooks_attached"]
+    );
+
+    let _ = std::fs::remove_dir_all(XC_WORK);
+    std::fs::create_dir_all(XC_WORK)?;
+    let script = format!("{XC_WORK}/ok.sh");
+    let bad = format!("{XC_WORK}/not-a-binary");
+    for (path, text) in [(&script, "#!/bin/sh\nexit 0\n"), (&bad, "not a binary\n")] {
+        std::fs::write(path, text)?;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))?;
+    }
+    let run = |path: &str| {
+        Command::new(path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+    };
+    std::thread::scope(|scope| -> Result<()> {
+        let floods: Vec<_> = (0..THREADS)
+            .map(|_| {
+                scope.spawn(|| -> Result<()> {
+                    for _ in 0..EACH {
+                        let status = run("/bin/true").context("running /bin/true")?;
+                        ensure!(status.success(), "/bin/true exited {status}");
+                    }
+                    Ok(())
+                })
+            })
+            .collect();
+        for _ in 0..SCRIPTS {
+            let status = run(&script).with_context(|| format!("running {script}"))?;
+            ensure!(status.success(), "{script} exited {status}");
+        }
+        // Counted by neither side whichever way it goes: the kernel refuses
+        // it (`ENOEXEC`), unless the libc falls back to a shell, which is
+        // one more exec that succeeds.
+        let refused = (0..50).filter(|_| run(&bad).is_err()).count();
+        println!("{refused} of 50 execs of {bad} were refused");
+        for f in floods {
+            f.join().expect("a flood thread panicked")?;
+        }
+        Ok(())
+    })?;
+
+    // Twelve more readings: a verdict on the load would have come by now.
+    let end = Instant::now() + Duration::from_secs(12);
+    while Instant::now() < end {
+        let tamper = ctx.status_json()?["tamper"].to_string();
+        ensure!(!tamper.contains("starved"), "tamper {tamper}");
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    let s = ctx.status_json()?;
+    let after = &s["cross_hook"];
+    println!("cross_hook after the load: {after}");
+    let want = THREADS * EACH + SCRIPTS;
+    for count in ["exec_ok", "exec_tp"] {
+        let grew = field(after, count).saturating_sub(field(&before, count));
+        ensure!(grew >= want, "{count} grew by {grew}, want at least {want}");
+    }
+    ensure!(
+        field(after, "lost_execs") == 0,
+        "lost_execs {} on a healthy host",
+        after["lost_execs"]
+    );
+    let last = s["last_tamper"].to_string();
+    ensure!(!last.contains("starved"), "last_tamper {last}");
+
+    drop(d);
+    let _ = std::fs::remove_dir_all(XC_WORK);
+    fresh()
+}
+
+/// Adds [`XC_BURST`] to the pinned `XCOUNT[idx]`.
+fn xc_bump(idx: u32) -> Result<()> {
+    let pin = std::path::Path::new(PIN_ROOT)
+        .join("maps")
+        .join(maps::XCOUNT);
+    let data = MapData::from_pin(&pin).with_context(|| format!("opening {}", pin.display()))?;
+    let mut x: Array<MapData, u64> =
+        Array::try_from(Map::Array(data)).context("XCOUNT as Array<u64>")?;
+    let now = x.get(&idx, 0).context("reading XCOUNT")?;
+    x.set(idx, &(now + XC_BURST), 0).context("writing XCOUNT")?;
+    println!("moved XCOUNT[{idx}] from {now} by {XC_BURST}");
+    Ok(())
+}
+
+/// Moves one count [`XC_BURST`] ahead of the other once the check has its
+/// baseline, and expects an immediate degraded coverage event with `want`
+/// and `lost_execs` within `lost`. An exec racing the read and the write
+/// in [`xc_bump`] shrinks the move by one.
+fn xc_starved(
+    ctx: &Ctx,
+    idx: u32,
+    want: Tamper,
+    lost: std::ops::RangeInclusive<u64>,
+) -> Result<()> {
+    fresh()?;
+    let (d, _) = start_ready(ctx, "coverage_interval_s = 3600\n", &[])?;
+    xc_armed(ctx)?;
+    xc_bump(idx)?;
+
+    let e = ctx
+        .wait_event(
+            |e| is_coverage(e) && coverage(e).is_some_and(|c| c.tamper.contains(&want)),
+            XC_WITHIN,
+        )
+        .with_context(|| format!("no coverage event with tamper {}", want.as_str()))?;
+    let c = coverage(&e).context("coverage event without coverage data")?;
+    ensure!(
+        c.status == CoverageStatus::Degraded,
+        "{} must read degraded, got {}",
+        want.as_str(),
+        c.status.as_str()
+    );
+    let s = ctx.status_json()?;
+    let x = &s["cross_hook"];
+    println!(
+        "coverage event {} reports tamper {}; cross_hook {x}",
+        e.event.id,
+        want.as_str()
+    );
+    ensure!(
+        lost.contains(&field(x, "lost_execs")),
+        "lost_execs {}, want {lost:?}",
+        x["lost_execs"]
+    );
+    let last = s["last_tamper"]["kinds"].to_string();
+    ensure!(last.contains(want.as_str()), "last_tamper.kinds {last}");
+
+    drop(d);
+    fresh()
+}
+
+/// Item 8 C: stands in for a hook that keeps the `sched_process_exec`
+/// program from running for some execs (a filter in `bpf_trace_run3`, or
+/// the program detached while its pin remains) by moving the pinned
+/// trampoline count [`XC_BURST`] ahead, which is what those execs leave
+/// behind: `tamper: hook_starved`, with the execs counted in
+/// `cross_hook.lost_execs`.
+fn cross_hook_starved_detected(ctx: &Ctx) -> Result<()> {
+    xc_starved(
+        ctx,
+        xcount::EXEC_OK,
+        Tamper::HookStarved,
+        XC_BURST - 5..=XC_BURST,
+    )
+}
+
+/// Item 8 C, the reverse: the tracepoint program's count moved ahead, as
+/// when trampoline programs are kept from running:
+/// `tamper: trampoline_starved`, and no exec is counted lost.
+fn cross_hook_trampoline_starved_detected(ctx: &Ctx) -> Result<()> {
+    xc_starved(ctx, xcount::EXEC_TP, Tamper::TrampolineStarved, 0..=0)
+}
+
+/// A hook-site integrity run every 2 s (item 8 E).
+const INTEGRITY_CFG: &str = "integrity_interval_s = 2\ncoverage_interval_s = 3600\n";
+
+/// `status.json` `integrity.checks`, once the first run has finished.
+fn integrity_checks(ctx: &Ctx) -> Result<Vec<serde_json::Value>> {
+    crate::ctx::wait_until("status.json integrity", WITHIN, || {
+        ctx.status_json().is_ok_and(|s| s["integrity"].is_object())
+    })?;
+    let s = ctx.status_json()?;
+    s["integrity"]["checks"]
+        .as_array()
+        .cloned()
+        .context("status.json integrity has no checks")
+}
+
+fn check_named<'a>(checks: &'a [serde_json::Value], name: &str) -> Result<&'a serde_json::Value> {
+    checks
+        .iter()
+        .find(|c| c["name"] == name)
+        .with_context(|| format!("no integrity check {name}"))
+}
+
+/// Neither view-filtered tamper is in `status.json` `tamper`.
+fn ensure_views_unfiltered(ctx: &Ctx) -> Result<()> {
+    let tamper = ctx.status_json()?["tamper"].to_string();
+    ensure!(
+        !tamper.contains("view_filtered"),
+        "tamper {tamper} on unfiltered views"
+    );
+    Ok(())
+}
+
+/// Item 8 E, healthy: over several runs no check is a finding, the two
+/// sentinels are `clean` (the daemon's own trampoline sites are listed in
+/// `enabled_functions`, and every BTF keyword function is in kallsyms), and
+/// no view reads as filtered.
+fn integrity_clean(ctx: &Ctx) -> Result<()> {
+    fresh()?;
+    let (d, _) = start_ready(ctx, INTEGRITY_CFG, &[])?;
+    let end = Instant::now() + Duration::from_secs(10);
+    loop {
+        let checks = integrity_checks(ctx)?;
+        for c in &checks {
+            ensure!(
+                c["state"] == "clean" || c["state"] == "unknown",
+                "integrity check {c} on a clean host"
+            );
+        }
+        for name in ["self_sentinel", "kallsyms_sentinel"] {
+            let c = check_named(&checks, name)?;
+            ensure!(c["state"] == "clean", "{c}, want clean");
+        }
+        ensure_views_unfiltered(ctx)?;
+        if Instant::now() >= end {
+            println!("integrity: {}", serde_json::Value::from(checks));
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    drop(d);
+    fresh()
+}
+
+const KPROBE_EVENTS: &str = "/sys/kernel/tracing/kprobe_events";
+const KPROBE_ENABLE: &str = "/sys/kernel/tracing/events/kprobes/trtest/enable";
+
+fn append(path: &str, text: &str) -> Result<()> {
+    use std::io::Write;
+    std::fs::OpenOptions::new()
+        .append(true)
+        .open(path)
+        .and_then(|mut f| f.write_all(text.as_bytes()))
+        .with_context(|| format!("writing {text:?} to {path}"))
+}
+
+/// Disables and removes the `trtest` kprobe when dropped, pass or fail.
+struct TestKprobe;
+
+impl Drop for TestKprobe {
+    fn drop(&mut self) {
+        let _ = std::fs::write(KPROBE_ENABLE, "0\n");
+        let _ = append(KPROBE_EVENTS, "-:trtest\n");
+    }
+}
+
+/// Item 8 E, a legitimate tracer: a tracefs kprobe on
+/// `bpf_map_update_elem` (a watch-list function) is a `watch_list`
+/// finding within a few runs, reported in a coverage event, and never a
+/// view-filtered tamper.
+fn integrity_kprobe_is_finding(ctx: &Ctx) -> Result<()> {
+    fresh()?;
+    let (d, _) = start_ready(ctx, INTEGRITY_CFG, &[])?;
+    let before = integrity_checks(ctx)?;
+    let was = check_named(&before, "watch_list")?;
+    ensure!(was["state"] == "clean", "{was} before the kprobe");
+    let probe = TestKprobe;
+    append(KPROBE_EVENTS, "p:trtest bpf_map_update_elem\n")?;
+    std::fs::write(KPROBE_ENABLE, "1\n").with_context(|| format!("writing {KPROBE_ENABLE}"))?;
+    let found = |checks: &[serde_json::Value]| {
+        checks.iter().any(|c| {
+            c["name"] == "watch_list"
+                && c["state"] == "finding"
+                && c["detail"]
+                    .as_str()
+                    .is_some_and(|d| d.contains("bpf_map_update_elem"))
+        })
+    };
+    crate::ctx::wait_until(
+        "a watch_list finding on bpf_map_update_elem",
+        WITHIN,
+        || integrity_checks(ctx).is_ok_and(|c| found(&c)),
+    )?;
+    let checks = integrity_checks(ctx)?;
+    println!("integrity: {}", check_named(&checks, "watch_list")?);
+    ensure_views_unfiltered(ctx)?;
+    let e = ctx
+        .wait_event(
+            |e| {
+                is_coverage(e)
+                    && coverage(e)
+                        .and_then(|c| c.integrity.as_ref())
+                        .is_some_and(|i| {
+                            i.checks
+                                .iter()
+                                .any(|c| c.name == "watch_list" && c.state == "finding")
+                        })
+            },
+            WITHIN,
+        )
+        .context("no coverage event with the watch_list finding")?;
+    let cov = coverage(&e).context("coverage event without coverage data")?;
+    ensure!(
+        !cov.tamper.contains(&Tamper::TraceViewFiltered)
+            && !cov.tamper.contains(&Tamper::SymbolViewFiltered),
+        "a tracer read as tamper: {:?}",
+        cov.tamper
+    );
+    drop(probe);
+    drop(d);
+    fresh()
+}
+
+/// Item 8 E, filtered views (`--test-integrity-root`, standing in for a
+/// rootkit's read filters, which cannot be staged without one): a kallsyms
+/// with every `hook` line removed and an empty `enabled_functions` are
+/// `tamper: symbol_view_filtered` and `trace_view_filtered` in a degraded
+/// coverage event.
+fn integrity_filtered_views_tamper(ctx: &Ctx) -> Result<()> {
+    fresh()?;
+    let root = PathBuf::from(format!("/tmp/trueroot-integrity-{}", std::process::id()));
+    let write = |rel: &str, text: &str| -> Result<()> {
+        let path = root.join(rel);
+        let dir = path.parent().context("fixture path without a parent")?;
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+        std::fs::write(&path, text).with_context(|| format!("writing {}", path.display()))
+    };
+    let live = std::fs::read_to_string("/proc/kallsyms").context("reading /proc/kallsyms")?;
+    let filtered: String = live
+        .lines()
+        .filter(|l| !l.contains("hook"))
+        .flat_map(|l| [l, "\n"])
+        .collect();
+    ensure!(
+        filtered.len() < live.len(),
+        "no hook line in /proc/kallsyms"
+    );
+    write("proc/kallsyms", &filtered)?;
+    write("sys/kernel/tracing/enabled_functions", "")?;
+    write("proc/sys/net/core/bpf_jit_enable", "1\n")?;
+    let root_arg = root.to_str().context("fixture root is not UTF-8")?;
+    let (d, _) = start_ready(ctx, INTEGRITY_CFG, &["--test-integrity-root", root_arg])?;
+    let e = ctx
+        .wait_event(
+            |e| {
+                is_coverage(e)
+                    && coverage(e).is_some_and(|c| {
+                        c.tamper.contains(&Tamper::SymbolViewFiltered)
+                            && c.tamper.contains(&Tamper::TraceViewFiltered)
+                    })
+            },
+            WITHIN,
+        )
+        .context("no coverage event with both view-filtered tampers")?;
+    let cov = coverage(&e).context("coverage event without coverage data")?;
+    ensure!(
+        cov.status == CoverageStatus::Degraded,
+        "filtered views must read degraded, got {}",
+        cov.status.as_str()
+    );
+    let s = ctx.status_json()?;
+    println!("integrity: {}; tamper {}", s["integrity"], s["tamper"]);
+    for name in ["self_sentinel", "kallsyms_sentinel"] {
+        let checks = integrity_checks(ctx)?;
+        let c = check_named(&checks, name)?;
+        ensure!(c["state"] == "finding", "{c}, want finding");
+    }
+    drop(d);
+    std::fs::remove_dir_all(&root).with_context(|| format!("removing {}", root.display()))?;
     fresh()
 }

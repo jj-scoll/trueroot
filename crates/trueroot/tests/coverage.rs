@@ -253,6 +253,16 @@ fn status_none_at_tx() {
 }
 
 #[test]
+fn rule_signatures_reach_the_event() {
+    let (mut t, _) = tracker();
+    let mut s = t2();
+    assert!(cov(&t.tick(s.clone()).unwrap()).watched.is_empty());
+    let (mut t, _) = tracker();
+    s.watched = vec!["0a".into(), "0b".into()];
+    assert_eq!(cov(&t.tick(s).unwrap()).watched, ["0a", "0b"]);
+}
+
+#[test]
 fn objects_passed_through_verbatim() {
     let (mut t, _) = tracker();
     let objects = vec![
@@ -326,6 +336,57 @@ fn tamper_emits_immediately_and_reads_degraded() {
     let periodic = t.tick(t2()).unwrap();
     assert!(cov(&periodic).tamper.is_empty());
     assert_eq!(cov(&periodic).status, CoverageStatus::Partial);
+}
+
+/// Item 8 C: while the cross-hook exec count has no first reference
+/// (tasks in a tracing stop at start) it checks nothing. That is a
+/// coverage loss, reported at once as `degraded`, never as tamper, and
+/// cleared by the reading that arms.
+#[test]
+fn unarmed_cross_hook_reads_degraded_until_it_arms() {
+    let (mut t, clock) = tracker();
+    assert_eq!(cov(&t.tick(t2()).unwrap()).status, CoverageStatus::Partial);
+    advance(&clock, 1);
+    let unarmed = || Snapshot {
+        cross_hook_unarmed: 3,
+        ..t2()
+    };
+    let e = t.tick(unarmed()).expect("not armed emits at once");
+    assert_eq!(cov(&e).status, CoverageStatus::Degraded);
+    assert!(cov(&e).tamper.is_empty());
+    advance(&clock, 1);
+    assert!(t.tick(unarmed()).is_none(), "still not armed is quiet");
+    advance(&clock, 1);
+    let e = t.tick(t2()).expect("arming emits at once");
+    assert_eq!(cov(&e).status, CoverageStatus::Partial);
+}
+
+/// The snapshot takes the count from `status.json` `cross_hook` and says
+/// why in `tier_reasons`; an armed or absent count adds nothing.
+#[test]
+fn unarmed_cross_hook_is_read_from_status_with_a_reason() {
+    use trueroot::coverage::{Enforce, snapshot_from_status};
+    use trueroot::status::{CrossHookStatus, Status};
+    let reason = "cross-hook exec count not armed: 3 tasks in a tracing stop";
+    let with = |deferred: Option<u64>| {
+        let status = Status {
+            tier: "T2".into(),
+            cross_hook: deferred.map(|arming_deferred| CrossHookStatus {
+                arming_deferred,
+                ..CrossHookStatus::default()
+            }),
+            ..Status::default()
+        };
+        snapshot_from_status(&status, (0, 0), vec![], Enforce::Off)
+    };
+    let s = with(Some(3));
+    assert_eq!(s.cross_hook_unarmed, 3);
+    assert_eq!(s.tier_reasons, [reason]);
+    assert!(s.tamper.is_empty());
+    for armed in [with(Some(0)), with(None)] {
+        assert_eq!(armed.cross_hook_unarmed, 0);
+        assert!(armed.tier_reasons.is_empty(), "{:?}", armed.tier_reasons);
+    }
 }
 
 /// A tamper that persists (the re-pin keeps failing) is reported once at
@@ -828,17 +889,17 @@ mod daemon_side {
         };
         let deny = policy("deny");
         assert_eq!(
-            tamper_of(vec![Tamper::LinksRemoved], &deny, false, false),
+            tamper_of(vec![Tamper::LinksRemoved], &deny, false, false, &[]),
             [Tamper::LinksRemoved, Tamper::ObjectInTwoClasses]
         );
         let mut s = open_status();
-        s.tamper = tamper_of(vec![], &deny, false, false);
+        s.tamper = tamper_of(vec![], &deny, false, false, &[]);
         let e = CoverageTracker::new(INTERVAL, clock())
             .tick(snapshot_from_status(&s, (0, 0), vec![], Enforce::Off))
             .unwrap();
         assert_eq!(cov(&e).status, CoverageStatus::Degraded);
         assert_eq!(cov(&e).tamper, [Tamper::ObjectInTwoClasses]);
-        assert!(tamper_of(vec![], &policy("allow"), false, false).is_empty());
+        assert!(tamper_of(vec![], &policy("allow"), false, false, &[]).is_empty());
     }
 
     /// EDR item 4: ring records that were reserved and never delivered
@@ -852,15 +913,15 @@ mod daemon_side {
         use trueroot::status::PolicyStatus;
         let none = PolicyStatus::default();
         assert_eq!(
-            tamper_of(vec![], &none, false, true),
+            tamper_of(vec![], &none, false, true, &[]),
             [Tamper::CanaryMissing]
         );
         assert_eq!(
-            tamper_of(vec![], &none, true, true),
+            tamper_of(vec![], &none, true, true, &[]),
             [Tamper::RingGap, Tamper::CanaryMissing]
         );
         let mut s = open_status();
-        s.tamper = tamper_of(vec![], &none, false, true);
+        s.tamper = tamper_of(vec![], &none, false, true, &[]);
         let e = CoverageTracker::new(INTERVAL, clock())
             .tick(snapshot_from_status(&s, (0, 0), vec![], Enforce::Off))
             .unwrap();
@@ -868,20 +929,108 @@ mod daemon_side {
         assert_eq!(cov(&e).tamper, [Tamper::CanaryMissing]);
     }
 
+    /// Item 8 C: the cross-hook exec count's verdict is appended to the
+    /// tick's tamper by the daemon; the coverage event carries it.
+    #[test]
+    fn a_starved_hook_is_tamper() {
+        for kind in [Tamper::HookStarved, Tamper::TrampolineStarved] {
+            let mut s = open_status();
+            s.tamper = vec![Tamper::RingGap, kind];
+            let e = CoverageTracker::new(INTERVAL, clock())
+                .tick(snapshot_from_status(&s, (0, 0), vec![], Enforce::Off))
+                .unwrap();
+            assert_eq!(cov(&e).status, CoverageStatus::Degraded);
+            assert_eq!(cov(&e).tamper, [Tamper::RingGap, kind]);
+        }
+    }
+
+    /// Item 8 E: the hook-site integrity run's tamper comes last and is
+    /// not repeated; its checks ride on the coverage event. A watch-list
+    /// finding (a legitimate tracer makes one) is reported at once and
+    /// does not degrade.
+    #[test]
+    fn integrity_tamper_and_checks_are_reported() {
+        use trueroot::coverage::tamper_of;
+        use trueroot::status::PolicyStatus;
+        use trueroot_events::{IntegrityCheck, IntegrityCoverage};
+        let none = PolicyStatus::default();
+        assert_eq!(
+            tamper_of(vec![], &none, false, false, &[Tamper::SymbolViewFiltered]),
+            [Tamper::SymbolViewFiltered]
+        );
+        assert_eq!(
+            tamper_of(
+                vec![Tamper::LinksRemoved],
+                &none,
+                true,
+                true,
+                &[
+                    Tamper::TraceViewFiltered,
+                    Tamper::SymbolViewFiltered,
+                    Tamper::TraceViewFiltered
+                ]
+            ),
+            [
+                Tamper::LinksRemoved,
+                Tamper::RingGap,
+                Tamper::CanaryMissing,
+                Tamper::TraceViewFiltered,
+                Tamper::SymbolViewFiltered
+            ]
+        );
+        let integrity = |state: &str| {
+            Some(IntegrityCoverage {
+                checked_at: clock().now_utc(),
+                checks: vec![IntegrityCheck {
+                    name: "watch_list".into(),
+                    state: state.into(),
+                    detail: String::new(),
+                }],
+            })
+        };
+        let mut tracker = CoverageTracker::new(INTERVAL, clock());
+        let mut s = open_status();
+        let first = tracker
+            .tick(snapshot_from_status(&s, (0, 0), vec![], Enforce::Off))
+            .unwrap();
+        assert_eq!(cov(&first).integrity, None);
+        // The first run arriving clean is not news.
+        s.integrity = integrity("clean");
+        assert!(
+            tracker
+                .tick(snapshot_from_status(&s, (0, 0), vec![], Enforce::Off))
+                .is_none()
+        );
+        s.integrity = integrity("finding");
+        let e = tracker
+            .tick(snapshot_from_status(&s, (0, 0), vec![], Enforce::Off))
+            .unwrap();
+        assert_eq!(cov(&e).integrity, s.integrity);
+        assert_eq!(cov(&e).status, cov(&first).status);
+        assert!(
+            tracker
+                .tick(snapshot_from_status(&s, (0, 0), vec![], Enforce::Off))
+                .is_none()
+        );
+    }
+
     #[test]
     fn a_ring_gap_is_tamper() {
         use trueroot::coverage::tamper_of;
         use trueroot::status::PolicyStatus;
         let none = PolicyStatus::default();
-        assert_eq!(tamper_of(vec![], &none, true, false), [Tamper::RingGap]);
         assert_eq!(
-            tamper_of(vec![Tamper::LinksRemoved], &none, true, false),
+            tamper_of(vec![], &none, true, false, &[]),
+            [Tamper::RingGap]
+        );
+        assert_eq!(
+            tamper_of(vec![Tamper::LinksRemoved], &none, true, false, &[]),
             [Tamper::LinksRemoved, Tamper::RingGap]
         );
-        assert!(tamper_of(vec![], &none, false, false).is_empty());
+        assert!(tamper_of(vec![], &none, false, false, &[]).is_empty());
         let mut s = open_status();
         s.drops.seq_gap = 2;
-        s.tamper = tamper_of(vec![], &none, true, false);
+        s.tamper = tamper_of(vec![], &none, true, false, &[]);
         let e = CoverageTracker::new(INTERVAL, clock())
             .tick(snapshot_from_status(&s, (0, 0), vec![], Enforce::Off))
             .unwrap();
@@ -1368,6 +1517,14 @@ mod daemon_side {
             state: ObjectState::Enforce,
             reason: "enforce-mode deny rule".into(),
         }
+    }
+
+    #[test]
+    fn the_applied_policys_rule_signatures_are_in_the_snapshot() {
+        let mut s = open_status();
+        s.policy.watched = vec!["0a".into()];
+        let snap = snapshot_from_status(&s, (0, 0), vec![], Enforce::Armed);
+        assert_eq!(snap.watched, ["0a"]);
     }
 
     /// A class reads `audit` when a hook it listens on is not attached

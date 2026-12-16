@@ -533,6 +533,16 @@ impl RawBtf {
         Some(self.name(self.u32_at(*self.types.get(target)?)?).to_owned())
     }
 
+    /// The name of every function (`BTF_KIND_FUNC`), in type order.
+    pub fn func_names(&self) -> impl Iterator<Item = &str> {
+        (1..self.types.len()).filter_map(|id| {
+            if self.kind(id)? != KIND_FUNC {
+                return None;
+            }
+            Some(self.name(self.u32_at(self.types[id])?))
+        })
+    }
+
     /// The parameters of function `func` (a `BTF_KIND_FUNC` and its
     /// `BTF_KIND_FUNC_PROTO`), in order.
     pub fn func_proto(&self, func: &str) -> Result<FuncProto, BtfError> {
@@ -1349,6 +1359,17 @@ mod tests {
         // `const struct dentry *` is a pointer to a struct too.
         let two = protos().func_proto("bpf_lsm_two").unwrap();
         assert_eq!(two.params, [s("dentry", Some("dentry")), s("attr", None)]);
+    }
+
+    /// Functions only: a struct or a parameter is not listed.
+    #[test]
+    fn func_names_lists_every_func() {
+        let btf = protos();
+        let names: Vec<&str> = btf.func_names().collect();
+        assert_eq!(
+            names,
+            ["bpf_lsm_inode_create", "bpf_lsm_two", "bpf_lsm_three"]
+        );
     }
 
     #[test]

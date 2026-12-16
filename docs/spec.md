@@ -125,7 +125,7 @@ Jeff already owns two assets that feed this:
 | P2 | Declared failure semantics | A published table covering agent crash, OOM, ring-buffer overflow, verifier rejection after a kernel update, corrupt policy, scanner-worker crash, quarantine of a killed holder, isolation-lease expiry and root tamper. For each: the resulting state and a test that proves it |
 | P3 | Honest coverage | Periodic `coverage` events: attached hooks, tier, scan backlog, skipped-by-size files, uncovered credential stores. Never "degraded but green" |
 | P4 | Explainable | Every deny, alert, kill or quarantine carries the rule id, object class, full lineage chain, reason and (for signatures) the rule source and licence. `trueroot explain <event-id>` |
-| P5 | Plan before enforce | Every rule ships in `audit` first. `trueroot plan --since 7d` replays recorded events against a policy and lists exactly what *would* have been denied, killed or isolated (planned, not built: there is no `plan` command) |
+| P5 | Plan before enforce | Every rule ships in `audit` first. `trueroot plan --since 7d` replays recorded policy matches against a policy and lists what *would* have been denied, per rule, and says where the record is incomplete. Not replayed: kill, isolate, egress and the launch guard, and opens that no rule matched at the time (`docs/limitations.md`, "Plan (replay)") |
 | P6 | Local-first | Works with no network or backend. Sinks: an ECS JSON-lines file, the SQLite store, optional forwarding via Wazuh agent or Fluent Bit. No telemetry leaves the host by default |
 | P7 | Overhead is measured | A reproducible benchmark harness (kernel build, `cargo build`, `npm ci`, pgbench, `nixos-rebuild switch`, cold Firefox start) runs in CI. No "lightweight" claim without its number |
 
@@ -193,7 +193,8 @@ Enforcement uses a **small typed policy** (object class × lineage tag × action
    mmap_file ─ AV deny table on executable file mappings (strict mode: planned, not built)
    inode_* / file_release ─ persistence firewall + FIM change events (W1: inode_* only, no path_*)
    cgroup connect/sendmsg/skb ─ net telemetry, DNS learn, egress, isolation lease
-   iterator ─ kill-lineage (task_alloc deny: planned, not built)
+   iterator ─ kill-lineage member listing
+   task_alloc ─ fork deny for a session being killed, lineage for the new task (exec deny, freeze: planned, not built)
    bpf / task_kill / ptrace / kernel_read_file / kernel_load_data /
    kernel_module_request / proc_file_open (file_open) / sb_umount /
    move_mount / sb_mount ─ self-protection
@@ -203,8 +204,8 @@ Enforcement uses a **small typed policy** (object class × lineage tag × action
    event decode → lineage graph → Sigma → SQLite store + ECS sink → Wazuh
    FIM hasher + truth sources · response executor · quarantine
    ├── scanner worker (unprivileged, landlock+seccomp, YARA-X; optional clamd socket)
-   CLI: status | coverage | explain | policy | enforce | fim | sigma | sigs | quarantine
-        | kill-lineage | freeze | thaw | isolate | enable-bpf-lsm   (plan: planned, not built)
+   CLI: status | coverage | explain | plan | policy | enforce | fim | sigma | sigs | quarantine
+        | kill-lineage | freeze | thaw | isolate | enable-bpf-lsm
    optional: broodhall bridge (UNIX socket, SO_PEERCRED), phase 4
 ```
 

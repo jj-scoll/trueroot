@@ -75,6 +75,11 @@ pub struct PolicyStatus {
     /// hook names). Not written to `status.json`, as `objects`.
     #[serde(skip)]
     pub class_hooks: Vec<(String, Vec<String>)>,
+    /// One signature per file rule of that policy
+    /// (`replay::watch_signatures`), sorted. Not written to `status.json`,
+    /// as `objects`: it reaches the coverage event.
+    #[serde(skip)]
+    pub watched: Vec<String>,
     /// The `[launch_guard]` mode of that policy; `None` without the
     /// table. Not written to `status.json`: it decides `launch_guard`.
     #[serde(skip)]
@@ -540,6 +545,54 @@ pub struct Status {
     /// The exec canary (item 8 D); absent when it is off or not started.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub canary: Option<CanaryStatus>,
+    /// The cross-hook exec count (item 8 C); absent when its trampoline
+    /// program is not attached.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cross_hook: Option<CrossHookStatus>,
+    /// The latest hook-site integrity run (item 8 E); absent while
+    /// `integrity_interval_s` is 0 and until the first run finishes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integrity: Option<trueroot_events::IntegrityCoverage>,
+}
+
+/// `status.json` `cross_hook`: execs counted on two dispatch paths
+/// ([`crate::xcheck`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CrossHookStatus {
+    /// The function the trampoline count is attached to: `bprm_execve` or
+    /// `begin_new_exec`.
+    pub variant: String,
+    /// Execs that succeeded, counted on the trampoline.
+    pub exec_ok: u64,
+    /// Times the `sched_process_exec` program ran.
+    pub exec_tp: u64,
+    /// `exec_ok - exec_tp` at the last reading.
+    pub gap: i64,
+    /// The lowest gap of the last ten readings.
+    pub window_min_gap: i64,
+    /// The gap the check measures from; absent for the first ten seconds,
+    /// while there is no verdict.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline: Option<i64>,
+    /// Execs that succeeded and the tracepoint program never counted,
+    /// since start.
+    #[serde(default)]
+    pub lost_execs: u64,
+    /// Runs of the trampoline program the kernel skipped because it was
+    /// already running on that CPU; a fall of the gap by these is not
+    /// tamper.
+    #[serde(default)]
+    pub recursion_misses: u64,
+    /// Runs of the `sched_process_exec` program the kernel skipped for the
+    /// same reason: execs trueroot did not see. A rise of the gap by these
+    /// is not tamper.
+    #[serde(default)]
+    pub tp_recursion_misses: u64,
+    /// Not armed: this many tasks were in a tracing stop when the check
+    /// last tried to take its first reference (it tries once a minute).
+    /// Until it is 0 the check raises nothing.
+    #[serde(default)]
+    pub arming_deferred: u64,
 }
 
 /// `status.json` `canary`: the last verdict and the counters since start.
@@ -585,6 +638,10 @@ pub struct ResponseStatus {
     pub not_frozen: u64,
     /// Requests refused, since start.
     pub refused: u64,
+    /// Forks the kernel ran without the fork program while a kill had no
+    /// fork closure, summed over the kills that ended since start. Each
+    /// may be a child the kill did not see.
+    pub fork_skipped: u64,
     /// The host isolation; `None` while none is attached.
     pub isolation: Option<IsoStatus>,
     /// The last action's result.
@@ -602,6 +659,7 @@ impl Default for ResponseStatus {
             thawed: 0,
             not_frozen: 0,
             refused: 0,
+            fork_skipped: 0,
             isolation: None,
             last: None,
         }

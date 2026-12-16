@@ -5,10 +5,10 @@ use jiff::Timestamp;
 use trueroot_events::{
     ArgvSource, Closure, Coverage, CoverageStatus, ECS_VERSION, Effective, EnforcementCoverage,
     EntityId, Enumeration, Event, EventId, File, FreezerReport, GuardCoverage, GuardInfo,
-    HookFailure, IsolationReport, KernelDrops, Lineage, MarkCounters, MatchKind, Member, Mode,
-    ObjectCoverage, ObjectState, Outcome, Parent, Phase, Process, Requester, Response,
-    ResponseAction, Rule, SCHEMA_VERSION, SelfProtCoverage, SelfProtInfo, Tag, TagOrigin, Tamper,
-    TamperRecord, User, UserspaceDrops,
+    HookFailure, IntegrityCheck, IntegrityCoverage, IsolationReport, KernelDrops, Lineage,
+    MarkCounters, MatchKind, Member, Mode, ObjectCoverage, ObjectState, Outcome, Parent, Phase,
+    Process, Requester, Response, ResponseAction, Rule, SCHEMA_VERSION, SelfProtCoverage,
+    SelfProtInfo, Tag, TagOrigin, Tamper, TamperRecord, User, UserspaceDrops,
 };
 use trueroot_events::{AvAction, FileHash, Scan};
 
@@ -161,6 +161,7 @@ fn coverage_event() -> Event {
             seed_fixups: 2,
             catalogue_unmatchable: vec!["lt-agent: no such file".into()],
             policy_generation: 7,
+            watched: vec![],
             scan_backlog: Some(12),
             skipped_by_size: None,
             tamper: vec![],
@@ -172,6 +173,7 @@ fn coverage_event() -> Event {
             fim: None,
             network: None,
             response: None,
+            integrity: None,
         },
     )
 }
@@ -750,6 +752,48 @@ fn policy_match_hook_and_directory_are_additive() {
     assert_eq!(back, e);
 }
 
+/// `plan` replay: `lineage.opener` is additive. The golden, which predates
+/// it, is still written byte for byte; an event that sets it writes the key
+/// as two strings and reads back.
+#[test]
+fn policy_match_opener_is_additive() {
+    let golden = include_str!("golden/policy_match.json");
+    let old: Event = serde_json::from_str(golden).unwrap();
+    assert_eq!(old.lineage.as_ref().unwrap().opener, None);
+    assert_eq!(pretty(&old), golden);
+    assert!(!golden.contains("\"opener\""));
+
+    let mut e = policy_event();
+    e.lineage.as_mut().unwrap().opener = Some(trueroot_events::Opener {
+        device: "259".into(),
+        inode: "18446744073709551615".into(),
+    });
+    let v = serde_json::to_value(&e).unwrap();
+    assert_eq!(v["lineage"]["opener"]["device"], "259");
+    assert_eq!(v["lineage"]["opener"]["inode"], "18446744073709551615");
+    let back: Event = serde_json::from_value(v).unwrap();
+    assert_eq!(back, e);
+}
+
+/// `trueroot plan`: the rule signatures of a coverage event are additive.
+#[test]
+fn coverage_watched_is_additive() {
+    let golden = include_str!("golden/coverage.json");
+    let old: Event = serde_json::from_str(golden).unwrap();
+    let c = old.lineage.as_ref().unwrap().coverage.as_ref().unwrap();
+    assert!(c.watched.is_empty());
+    assert_eq!(pretty(&old), golden);
+    assert!(!golden.contains("\"watched\""));
+
+    let mut e = coverage_event();
+    let c = e.lineage.as_mut().unwrap().coverage.as_mut().unwrap();
+    c.watched = vec!["00ff00ff00ff00ff".into()];
+    let v = serde_json::to_value(&e).unwrap();
+    assert_eq!(v["lineage"]["coverage"]["watched"][0], "00ff00ff00ff00ff");
+    let back: Event = serde_json::from_value(v).unwrap();
+    assert_eq!(back, e);
+}
+
 /// W1: the three coverage blocks are additive in the same way.
 #[test]
 fn coverage_w1_blocks_are_additive() {
@@ -823,6 +867,70 @@ fn tamper_canary_missing_serialises() {
     let json = serde_json::to_string(&t).unwrap();
     assert_eq!(json, "\"canary_missing\"");
     assert_eq!(serde_json::from_str::<Tamper>(&json).unwrap(), t);
+}
+
+#[test]
+fn tamper_hook_starved_serialises() {
+    let t = Tamper::HookStarved;
+    assert_eq!(t.as_str(), "hook_starved");
+    let json = serde_json::to_string(&t).unwrap();
+    assert_eq!(json, "\"hook_starved\"");
+    assert_eq!(serde_json::from_str::<Tamper>(&json).unwrap(), t);
+}
+
+#[test]
+fn tamper_trampoline_starved_serialises() {
+    let t = Tamper::TrampolineStarved;
+    assert_eq!(t.as_str(), "trampoline_starved");
+    let json = serde_json::to_string(&t).unwrap();
+    assert_eq!(json, "\"trampoline_starved\"");
+    assert_eq!(serde_json::from_str::<Tamper>(&json).unwrap(), t);
+}
+
+#[test]
+fn tamper_integrity_names() {
+    for (t, name) in [
+        (Tamper::TraceViewFiltered, "trace_view_filtered"),
+        (Tamper::SymbolViewFiltered, "symbol_view_filtered"),
+    ] {
+        assert_eq!(t.as_str(), name);
+        let json = serde_json::to_string(&t).unwrap();
+        assert_eq!(json, format!("\"{name}\""));
+        assert_eq!(serde_json::from_str::<Tamper>(&json).unwrap(), t);
+    }
+}
+
+/// `coverage.integrity` is additive: omitted while absent (so the golden,
+/// which predates it, is still written byte for byte), written and read
+/// back when set.
+#[test]
+fn coverage_integrity_is_additive() {
+    let json = serde_json::to_string(&Coverage::default()).unwrap();
+    assert!(!json.contains("integrity"), "{json}");
+    let golden: Event = serde_json::from_str(include_str!("golden/coverage.json")).unwrap();
+    let c = golden.lineage.as_ref().unwrap().coverage.as_ref().unwrap();
+    assert_eq!(c.integrity, None);
+    assert!(!pretty(&golden).contains("integrity"));
+    let set = Coverage {
+        integrity: Some(IntegrityCoverage {
+            checked_at: ts(),
+            checks: vec![IntegrityCheck {
+                name: "watch_list".into(),
+                state: "clean".into(),
+                detail: String::new(),
+            }],
+        }),
+        ..Coverage::default()
+    };
+    let v = serde_json::to_value(&set).unwrap();
+    assert_eq!(
+        v["integrity"],
+        serde_json::json!({
+            "checked_at": "2026-11-24T12:00:00.123Z",
+            "checks": [{"name": "watch_list", "state": "clean", "detail": ""}],
+        })
+    );
+    assert_eq!(serde_json::from_value::<Coverage>(v).unwrap(), set);
 }
 
 /// `kernel_drops.seq_gap` is additive: omitted at 0 (so the golden, which

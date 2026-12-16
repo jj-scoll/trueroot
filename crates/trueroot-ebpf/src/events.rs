@@ -15,7 +15,7 @@ use aya_ebpf::{
 };
 use trueroot_common::{EventHeader, RAW_VERSION, TaskLineage, seq};
 
-use crate::maps::{DROPS, EVENTS, SEQ};
+use crate::maps::{DROPS, EVENTS, SEQ, XCOUNT};
 use crate::offsets::{
     OFF_CRED_EUID, OFF_CRED_UID, OFF_TASK_CRED, OFF_TASK_PID, parent_tgid_of, process_start_ns, rd,
     tgid_of,
@@ -27,6 +27,23 @@ pub fn count_drop(idx: u32) {
     if let Some(p) = DROPS.get_ptr_mut(idx) {
         // SAFETY: a per-CPU slot; nothing else on this CPU runs concurrently.
         unsafe { *p += 1 };
+    }
+}
+
+/// Adds one to the shared `XCOUNT[idx]` (item 8 C), atomically: execs on
+/// two CPUs bump the same slot.
+///
+/// `AtomicU64::fetch_add` does not exist on the BPF target (it has no
+/// compare-and-swap, so no `target_has_atomic`); the intrinsic under it
+/// does. Its result must stay unused: LLVM then emits the plain atomic add
+/// every kernel since 5.8 runs, and refuses the fetching form at the
+/// object's BPF CPU version (see [`stamp_seq`]).
+#[inline(always)]
+pub fn count_x(idx: u32) {
+    use core::intrinsics::{AtomicOrdering, atomic_xadd};
+    if let Some(p) = XCOUNT.get_ptr_mut(idx) {
+        // SAFETY: `p` is a valid, aligned map value for the program run.
+        let _ = unsafe { atomic_xadd::<u64, u64, { AtomicOrdering::Relaxed }>(p, 1) };
     }
 }
 

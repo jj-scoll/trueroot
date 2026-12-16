@@ -40,11 +40,13 @@ use crate::entity::{self, EntityCache};
 use crate::fim;
 use crate::forward;
 use crate::heartbeat;
-use crate::kernel_maps::{BpfCatalogueMaps, DropCounters, RingCounters, RingReader};
+use crate::integrity;
+use crate::kernel_maps::{BpfCatalogueMaps, DropCounters, RingCounters, RingReader, XCounters};
 use crate::loader::{self, LoadError, Loaded, PinLayout, TestSwitches};
 use crate::pipeline::{CanaryTap, EventSink, ExecTap, Pipeline, Taps};
 use crate::policy_maps::{self, AyaBackend, PolicyNames, PolicyRuntime};
 use crate::probe::{self, ProbeEnv, Tier, TierDecision};
+use crate::response::skips::ForkSkips;
 use crate::secure;
 use crate::seed::{self, SeedMaps, SeedProc, SeedRecord, SeedStats};
 use crate::sink::{EcsSink, EcsStats};
@@ -55,6 +57,7 @@ use crate::status::{
 use crate::store::{Store, StoreHandle};
 use crate::task_storage::TaskStorageMap;
 use crate::watchdog;
+use crate::xcheck::{self, XCheck};
 // W4 (network).
 use crate::net_flows;
 use crate::net_names::{NameTable, NetUserStats};
@@ -287,6 +290,19 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
                 .ok();
         }
     }
+    // Item 8 C: off when no trampoline program attached (the loader said
+    // why in its reasons).
+    let mut cross_hook = loaded.as_mut().and_then(|l| {
+        let variant = l.cross_hook?;
+        let program = (
+            loader::CrossHookProgram::of(&l.ebpf, variant),
+            loader::CrossHookProgram::tracepoint(&l.ebpf),
+        );
+        XCounters::take(&mut l.ebpf)
+            .inspect_err(|e| log::warn!("cross-hook counters unavailable: {e}"))
+            .ok()
+            .map(|c| (variant, c, program, XCheck::new(xcheck::threshold(variant))))
+    });
     let fim_maps = loaded.as_mut().filter(|_| cfg.fim_enabled).and_then(|l| {
         fim::maps::FimMaps::take(&mut l.ebpf, &pins)
             .inspect_err(|e| log::error!("file-integrity watch maps unavailable: {e}"))
@@ -419,6 +435,8 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
         &cfg,
         decision.tier,
         &pins,
+        &status.hooks_attached,
+        loaded.as_ref().and_then(|l| ForkSkips::of(&l.ebpf)),
         pipeline.as_ref().map(Pipeline::event_sender),
         response_status.clone(),
     );
@@ -508,6 +526,23 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
                 }),
             )
         });
+
+    // Item 8 E: hook-site integrity, on a thread of its own.
+    let (integrity, integrity_thread) = (cfg.integrity_interval_s > 0)
+        .then(|| {
+            integrity::spawn(
+                t.integrity_root.clone().unwrap_or_else(|| "/".into()),
+                loaded
+                    .as_ref()
+                    .map(|l| loader::trampoline_sites(&l.hooks_attached))
+                    .unwrap_or_default(),
+                loaded.as_ref().map(|l| l.integrity_sentinel.clone()),
+                Duration::from_secs(cfg.integrity_interval_s),
+                clock.clone(),
+                &STOP,
+            )
+        })
+        .unzip();
 
     let mut coverage = CoverageEmitter::new(
         CoverageTracker::new(Duration::from_secs(cfg.coverage_interval_s), clock.clone()),
@@ -610,12 +645,66 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
             }
             None => false,
         };
+        let integrity_tamper = match &integrity {
+            Some(l) => {
+                let (latest, tamper) = integrity::latest(l);
+                status.integrity = latest;
+                tamper
+            }
+            None => Vec::new(),
+        };
         status.tamper = coverage::tamper_of(
             link_tamper,
             &status.policy,
             status.drops.seq_gap > prev_gap,
             canary_missing,
+            &integrity_tamper,
         );
+        if let Some((variant, counters, program, check)) = cross_hook.as_mut() {
+            match counters.read() {
+                Ok((exec_ok, exec_tp)) => {
+                    let read = |p: &Option<loader::CrossHookProgram>| {
+                        p.as_ref()
+                            .and_then(|p| p.recursion_misses().ok())
+                            .unwrap_or(0)
+                    };
+                    let misses = xcheck::Misses {
+                        trampoline: read(&program.0),
+                        tracepoint: read(&program.1),
+                    };
+                    let verdict = check.observe(exec_ok, exec_tp, misses, || {
+                        xcheck::traced_stops(Path::new("/proc"))
+                    });
+                    let block = xcheck::status(variant, &check.snapshot());
+                    let was = status.cross_hook.as_ref().map_or(0, |b| b.arming_deferred);
+                    if block.arming_deferred > 0 && block.arming_deferred != was {
+                        log::warn!(
+                            "cross-hook exec count not armed: {} tasks in a tracing stop",
+                            block.arming_deferred
+                        );
+                    } else if block.arming_deferred == 0 && was > 0 {
+                        log::info!("cross-hook exec count armed: no task in a tracing stop");
+                    }
+                    if let Some(t) = verdict {
+                        log::error!(
+                            "cross-hook exec count: {}: {variant} counted {} execs, \
+                             sched_process_exec ran {} times (gap {}, lost {}, \
+                             skipped runs {}, skipped tracepoint runs {})",
+                            t.as_str(),
+                            block.exec_ok,
+                            block.exec_tp,
+                            block.gap,
+                            block.lost_execs,
+                            block.recursion_misses,
+                            block.tp_recursion_misses
+                        );
+                        status.tamper.push(t);
+                    }
+                    status.cross_hook = Some(block);
+                }
+                Err(e) => log::warn!("cross-hook counters: {e}"),
+            }
+        }
         if !status.tamper.is_empty() {
             status.last_tamper = Some(TamperRecord {
                 kinds: status.tamper.clone(),
@@ -726,6 +815,11 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
         && t.join().is_err()
     {
         log::error!("catalogue refresh thread panicked");
+    }
+    if let Some(t) = integrity_thread
+        && t.join().is_err()
+    {
+        log::error!("hook-site integrity thread panicked");
     }
     // So does the file-integrity worker.
     if let Some(f) = &fim {
@@ -1251,7 +1345,11 @@ fn check_link_pins(
 /// executor refuses everything. A socket that cannot be bound is logged:
 /// the commands then exit "daemon not running".
 /// The marks, signallers, clock and limits an enforced kill uses.
-fn kill_parts(cfg: &Config, pins: &PinLayout) -> std::io::Result<crate::response::exec::KillParts> {
+fn kill_parts(
+    cfg: &Config,
+    pins: &PinLayout,
+    fork_skips: Option<ForkSkips>,
+) -> std::io::Result<crate::response::exec::KillParts> {
     use crate::response::{Signaller, marks::PinnedMarks, pidfd::PidfdSignaller};
     use aya::maps::MapData;
     use trueroot_common::maps;
@@ -1277,6 +1375,7 @@ fn kill_parts(cfg: &Config, pins: &PinLayout) -> std::io::Result<crate::response
         sleep: Box::new(thread::sleep),
         // Unknown counts as lossy: a mirror listing is then never `complete`.
         mirror_lossy: Box::new(move || drops.as_ref().is_none_or(|d| d.read().tgid_map_full > 0)),
+        fork_skips: Box::new(move || fork_skips.as_ref()?.read()),
         lease_s: cfg.kill_lease_s,
         lease_max_s: cfg.kill_lease_max_s,
         deadline_s: cfg.kill_deadline_s,
@@ -1288,6 +1387,8 @@ fn spawn_response(
     cfg: &Config,
     tier: Tier,
     pins: &PinLayout,
+    hooks_attached: &[String],
+    fork_skips: Option<ForkSkips>,
     events: Option<SyncSender<Event>>,
     status: Arc<Mutex<ResponseStatus>>,
 ) {
@@ -1325,24 +1426,18 @@ fn spawn_response(
     let enabled = cfg.response_enabled;
     // Enforcing a kill: only with response enabled and a sensor.
     let kill = (enabled && sensor)
-        .then(|| kill_parts(cfg, pins))
+        .then(|| kill_parts(cfg, pins, fork_skips))
         .and_then(|r| {
             r.inspect_err(|e| log::warn!("response: kill_lineage cannot be enforced: {e}"))
                 .ok()
         });
+    let closure = exec::closure_of(hooks_attached);
     let spawned = thread::Builder::new()
         .name("response".into())
         .spawn(move || {
             let procs = Box::new(exec::HostProcs::new(task, boot_id.clone()));
-            let mut x = exec::Executor::new(
-                enabled,
-                boot_id,
-                trueroot_events::Closure::None,
-                events,
-                status,
-                enumerator,
-                procs,
-            );
+            let mut x =
+                exec::Executor::new(enabled, boot_id, closure, events, status, enumerator, procs);
             if let Some(k) = kill {
                 x = x.with_kill(k);
             }
