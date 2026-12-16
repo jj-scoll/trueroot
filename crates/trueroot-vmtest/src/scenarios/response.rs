@@ -18,8 +18,9 @@ use trueroot::loader::PinLayout;
 use trueroot::response::Marks;
 use trueroot::response::marks::PinnedMarks;
 use trueroot::response::pidfd::pidfd_open;
+use trueroot::response::skips::ForkSkips;
 use trueroot::task_storage::TaskStorageMap;
-use trueroot_common::{RESP_MODE_HOLD, SessionRef, maps};
+use trueroot_common::{RESP_MODE_HOLD, SessionRef, TaskLineage, maps};
 use trueroot_events::{Closure, Event, Mode, Outcome, Phase, Response};
 
 use super::coverage::{coverage, is_coverage};
@@ -72,6 +73,14 @@ pub const SCENARIOS: &[Scenario] = &[
     t2(
         "response_dry_run_leaves_no_mark",
         response_dry_run_leaves_no_mark,
+    ),
+    t2(
+        "response_failed_fork_frees_storage",
+        response_failed_fork_frees_storage,
+    ),
+    t2(
+        "response_child_inherits_without_fork_program",
+        response_child_inherits_without_fork_program,
     ),
 ];
 
@@ -1072,9 +1081,15 @@ fn response_hooks_rejected_degrade(ctx: &Ctx) -> Result<()> {
         explained(wait_for("three sleepers", || new().len() == 3), &before)?;
         let r = kill_json(ctx, &session)?;
         ensure!(r.closure == Some(Closure::None), "closure {:?}", r.closure);
+        // Without closure a fork the kernel skipped the fork program for,
+        // anywhere on the host, makes the kill `partial`; status counts it.
+        let skipped = ctx.status_json()?["response"]["fork_skipped"]
+            .as_u64()
+            .context("no response.fork_skipped in status")?;
         ensure!(
-            r.outcome == Some(Outcome::Complete),
-            "outcome {:?}",
+            r.outcome == Some(Outcome::Complete) && skipped == 0
+                || r.outcome == Some(Outcome::Partial) && skipped > 0,
+            "outcome {:?} with {skipped} skipped fork(s)",
             r.outcome
         );
         wait_for("the three gone", || new().is_empty())?;
@@ -1290,6 +1305,13 @@ fn response_dry_run_leaves_no_mark(ctx: &Ctx) -> Result<()> {
         ensure!(n == 0, "RESP_ACTIVE after a dry run: {n}");
         let got = probe_next("a")?;
         ensure!(got == "ok", "after a dry run: A's fork: {got}");
+        // The probe forks every 100 ms: a mark put and taken away again
+        // by the dry run would have refused one of them.
+        let log = fs::read_to_string(format!("{PROBE}a")).context("reading the probe file")?;
+        ensure!(
+            log.lines().all(|l| l == "ok"),
+            "a fork was refused around the dry run: {log:?}"
+        );
         ensure!(alive(pid), "the dry run killed the member");
         Ok(())
     })();
@@ -1299,20 +1321,153 @@ fn response_dry_run_leaves_no_mark(ctx: &Ctx) -> Result<()> {
     result.and(r)
 }
 
-/// How often the kernel has skipped `trueroot_fork` since it was loaded: a
-/// tracing program does not run on a CPU where it is already running, which
-/// happens when it was preempted mid-run. Each skip is a fork whose child
-/// got no lineage from that program.
-fn fork_skips() -> Option<u64> {
-    use std::os::fd::{AsFd, AsRawFd};
-    let info = aya::programs::loaded_programs()
-        .flatten()
-        .find(|i| i.name_as_str() == Some("trueroot_fork"))?;
-    let fd = info.fd().ok()?;
-    let text = fs::read_to_string(format!("/proc/self/fdinfo/{}", fd.as_fd().as_raw_fd())).ok()?;
+/// The lineage the kernel holds for `pid`, from its task storage.
+fn stored_lineage(pid: u32) -> Result<Option<TaskLineage>> {
+    use std::os::fd::AsRawFd;
+    let storage = MapData::from_pin(Path::new(PIN_ROOT).join("maps").join(maps::TASK_LINEAGE))
+        .map(TaskStorageMap::new)
+        .context("opening TASK_LINEAGE")?;
+    let fd = pidfd_open(pid).context("pidfd_open")?;
+    storage
+        .get(fd.as_raw_fd())
+        .with_context(|| format!("reading the task storage of {pid}"))
+}
+
+/// With the fork program not attached (`--test-no-fork-program`, standing
+/// in for a kernel that skips every run of it), the child of a tagged
+/// process still has its parent's session: `resp_task_alloc` wrote it.
+fn response_child_inherits_without_fork_program(ctx: &Ctx) -> Result<()> {
+    fresh()?;
+    install_fixtures()?;
+    ctx.install_test_catalogue(CATALOGUE);
+    let (d, status) = start_ready(ctx, ENABLED, &["--test-no-fork-program"])?;
+    let mut session = None;
+    let result = (|| {
+        ensure!(
+            status["hooks_attached"]
+                .as_array()
+                .is_some_and(|a| !a.iter().any(|h| h == "sched_process_fork")),
+            "hooks_attached {}",
+            status["hooks_attached"]
+        );
+        // Two commands, so the shell forks for the first.
+        let (child, _) = tagged_session(ctx, "sleep 300; true")?;
+        let pid = child.id();
+        session = Some(child);
+        let children = || {
+            fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"))
+                .unwrap_or_default()
+                .split_whitespace()
+                .filter_map(|c| c.parse::<u32>().ok())
+                .collect::<Vec<_>>()
+        };
+        wait_for("the session's child", || !children().is_empty())?;
+        let kid = children()[0];
+        let parent = stored_lineage(pid)?.context("the session root has no lineage")?;
+        ensure!(
+            parent.agent_session.root_tgid != 0,
+            "the root has no session"
+        );
+        let got =
+            stored_lineage(kid)?.with_context(|| format!("child {kid} of {pid} has no lineage"))?;
+        ensure!(
+            got.agent_session == parent.agent_session,
+            "child session {:?}, parent {:?}",
+            got.agent_session,
+            parent.agent_session
+        );
+        ensure!(
+            got.parent_tgid_at_fork == pid,
+            "parent_tgid_at_fork {} (want {pid})",
+            got.parent_tgid_at_fork
+        );
+        Ok(())
+    })();
+    if let Some(mut c) = session {
+        let _ = command(&["pkill", "-KILL", "-P", &c.id().to_string()]).status();
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+    let r = end(d);
+    result.and(r)
+}
+
+/// `SUnreclaim` of `/proc/meminfo`, in kB: slab memory the kernel cannot
+/// give back, which is where a leaked task storage element stays.
+fn sunreclaim_kb() -> Result<u64> {
+    let text = fs::read_to_string("/proc/meminfo").context("reading /proc/meminfo")?;
     text.lines()
-        .find_map(|l| l.strip_prefix("recursion_misses:"))?
-        .trim()
-        .parse()
-        .ok()
+        .find_map(|l| l.strip_prefix("SUnreclaim:"))
+        .and_then(|v| v.trim().trim_end_matches("kB").trim().parse().ok())
+        .context("no SUnreclaim line")
+}
+
+/// The growth of `SUnreclaim` (kB, may be negative) over `n` forks of a
+/// tagged process that all fail after `task_alloc`, with a daemon started
+/// with `extra`.
+fn failed_forks_growth_kb(ctx: &Ctx, n: u64, extra: &[&str]) -> Result<i64> {
+    const FILE: &str = "/run/w5-fork-fail";
+    fresh()?;
+    install_fixtures()?;
+    ctx.install_test_catalogue(CATALOGUE);
+    let (d, _) = start_ready(ctx, ENABLED, extra)?;
+    let _ = fs::remove_file(FILE);
+    let result = (|| {
+        let before = sunreclaim_kb()?;
+        let (mut child, _) = tagged_session(
+            ctx,
+            &format!(
+                "exec systemd-run --scope --quiet -p TasksMax=1 \
+                 trueroot-vmtest helper fork-fail {n} {FILE}"
+            ),
+        )?;
+        let done = wait_for("the failed forks", || Path::new(FILE).exists());
+        // Else `task_alloc` wrote nothing and the comparison shows nothing.
+        let tagged = stored_lineage(child.id());
+        let after = sunreclaim_kb();
+        let failed = fs::read_to_string(FILE).unwrap_or_default();
+        let _ = child.kill();
+        let _ = child.wait();
+        done?;
+        ensure!(
+            tagged?.is_some_and(|l| l.agent_session.root_tgid != 0),
+            "the forking process has no session"
+        );
+        ensure!(
+            failed.trim().parse() == Ok(n),
+            "{} of {n} forks failed with EAGAIN",
+            failed.trim()
+        );
+        Ok(i64::try_from(after?).unwrap_or(i64::MAX) - i64::try_from(before).unwrap_or(0))
+    })();
+    let _ = fs::remove_file(FILE);
+    let r = end(d);
+    let kb = result?;
+    r?;
+    Ok(kb)
+}
+
+/// A fork that fails after `task_alloc` (here at the cgroup's task limit)
+/// leaves nothing behind: 100,000 of them by a tagged process grow the
+/// kernel's unreclaimable slab no more with `resp_task_alloc` attached than
+/// with it rejected. A task storage element per failed fork would be tens
+/// of MiB.
+fn response_failed_fork_frees_storage(ctx: &Ctx) -> Result<()> {
+    const N: u64 = 100_000;
+    const ALLOWED_KB: i64 = 8 * 1024;
+    let without = failed_forks_growth_kb(ctx, N, &["--test-reject-program", FORK_HOOK])?;
+    let with = failed_forks_growth_kb(ctx, N, &[])?;
+    println!(
+        "{N} failed forks: SUnreclaim grew {without} kB with {FORK_HOOK} rejected, {with} kB with it attached"
+    );
+    ensure!(
+        with - without <= ALLOWED_KB,
+        "{N} failed forks grew SUnreclaim by {with} kB with {FORK_HOOK} attached, {without} kB without"
+    );
+    Ok(())
+}
+
+/// How often the kernel has skipped `trueroot_fork` since it was loaded.
+fn fork_skips() -> Option<u64> {
+    ForkSkips::open()?.read()
 }

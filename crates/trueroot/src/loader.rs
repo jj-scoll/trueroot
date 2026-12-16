@@ -315,6 +315,10 @@ pub struct TestSwitches {
     /// The hook-site integrity checks read the kernel's views under this
     /// directory instead of `/` (item 8 E).
     pub integrity_root: Option<PathBuf>,
+    /// The fork program (`sched_process_fork`) is not attached, standing
+    /// in for a kernel that skips every run of it: a child then gets its
+    /// lineage from `task_alloc` or not at all.
+    pub no_fork_program: bool,
 }
 
 /// `--test-unresolve-offset`: marks `global` unresolved in whichever of
@@ -1423,6 +1427,9 @@ pub fn load_and_attach_with(
     let mut unpinned = Vec::new();
     let mut hooks_attached = Vec::new();
     for hook in CORE {
+        if t.no_fork_program && hook.name == "sched_process_fork" {
+            continue;
+        }
         let link = attach(&mut ebpf, &btf, hook, hook.program_for(test_reject))?;
         unpinned.push((hook.name, link));
         hooks_attached.push(hook.name.to_string());
