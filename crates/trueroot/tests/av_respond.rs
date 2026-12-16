@@ -11,7 +11,9 @@ use trueroot::av::cache::Cookie;
 use trueroot::av::holders::KillOutcome;
 use trueroot::av::kernel::{DenyMap, VecDenyMap};
 use trueroot::av::quarantine::{AllowList, KnownBad, QuarantineStore};
-use trueroot::av::respond::{Action, FileMeta, MatchCtx, Outcome, clear, respond_with, rule_ref};
+use trueroot::av::respond::{
+    Action, FileMeta, MatchCtx, Outcome, OwnExe, clear, respond_with, rule_ref,
+};
 use trueroot::config::{AvMode, Config};
 use trueroot_common::InodeKey;
 use trueroot_common::fsid::Mounts;
@@ -28,6 +30,8 @@ struct Env {
     bad: KnownBad,
     deny: VecDenyMap,
     cfg: Config,
+    /// What the response is told the running trueroot binary is.
+    own: Option<OwnExe>,
 }
 
 fn env_with_cap(max_bytes: u64) -> Env {
@@ -55,6 +59,7 @@ fn env_with_cap(max_bytes: u64) -> Env {
         bad: KnownBad::open(&dir.join("known-bad.json")).unwrap(),
         deny: VecDenyMap::default(),
         cfg,
+        own: None,
         _t: t,
         dir,
         file,
@@ -94,6 +99,7 @@ fn run(e: &mut Env, operator: bool, log: &RefCell<Vec<String>>, kill: KillOutcom
         rules_epoch: 4,
         chain: &[],
         never: &[999],
+        own: e.own.as_ref(),
         operator,
     };
     let store = &e.store;
@@ -137,6 +143,78 @@ fn audit_mode_only_alerts() {
     assert_eq!((o.action, o.reason), (Action::AlertOnly, Some("audit")));
     assert!(e.deny.is_empty());
     untouched(&e, &log);
+}
+
+/// The daemon scans its own binary when it starts a worker from
+/// `/proc/self/exe`, a path outside every alert-only prefix.
+#[test]
+fn own_executable_is_alert_only_in_enforce() {
+    let mut e = env();
+    e.own = Some(OwnExe {
+        key: e.key,
+        sha256: e.sha.clone(),
+    });
+    let log = RefCell::new(vec![]);
+    let o = run(&mut e, false, &log, none());
+    assert_eq!(
+        (o.action, o.reason),
+        (Action::AlertOnly, Some("own executable"))
+    );
+    assert!(!o.failed);
+    assert!(e.deny.is_empty(), "no deny entry for the running binary");
+    assert!(e.bad.all().is_empty(), "not listed as known bad");
+    untouched(&e, &log);
+}
+
+/// Identity is the inode, not the name: another file is responded to
+/// as usual, and the operator's override does not reach the binary.
+#[test]
+fn own_executable_guard_is_by_inode_and_holds_for_the_operator() {
+    let mut e = env();
+    e.own = Some(OwnExe {
+        key: InodeKey {
+            dev: e.key.dev,
+            ino: e.key.ino + 1,
+        },
+        sha256: e.sha.clone(),
+    });
+    let log = RefCell::new(vec![]);
+    let o = run(&mut e, false, &log, none());
+    assert_eq!(o.action, Action::Quarantined);
+    assert!(!e.file.exists());
+
+    let mut e = env();
+    e.own = Some(OwnExe {
+        key: e.key,
+        sha256: e.sha.clone(),
+    });
+    let log = RefCell::new(vec![]);
+    let o = run(&mut e, true, &log, none());
+    assert_eq!(
+        (o.action, o.reason),
+        (Action::AlertOnly, Some("own executable"))
+    );
+    assert!(e.deny.is_empty());
+    untouched(&e, &log);
+}
+
+/// On btrfs and bcachefs a user can make a file whose key is the running
+/// binary's. It is not the binary: it is denied and quarantined.
+#[test]
+fn a_file_that_only_shares_the_own_key_is_denied_and_quarantined() {
+    let mut e = env();
+    e.own = Some(OwnExe {
+        key: e.key,
+        sha256: "0".repeat(64),
+    });
+    let log = RefCell::new(vec![]);
+    let o = run(&mut e, false, &log, none());
+    assert_eq!((o.action, o.reason), (Action::Quarantined, None));
+    assert!(!e.file.exists(), "the name is removed");
+    assert_eq!(e.store.list().unwrap().len(), 1);
+    // The fake kill ignores the never-list: this shows the step ran, not
+    // who a real kill would spare.
+    assert_eq!(log.borrow().len(), 1, "the kill step ran");
 }
 
 #[test]
@@ -253,6 +331,7 @@ fn entry_exists_when_holders_are_killed() {
         rules_epoch: 1,
         chain: &[],
         never: &[],
+        own: None,
         operator: false,
     };
     let deny = RefCell::new(VecDenyMap::default());
