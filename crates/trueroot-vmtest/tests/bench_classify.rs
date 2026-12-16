@@ -141,6 +141,7 @@ fn status_structs_are_destructured_exhaustively() {
         enabled: _,
         closure: _,
         freeze: _,
+        inheritance: _,
         marks: _,
         kill_pending: _,
         thawed: _,

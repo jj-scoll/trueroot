@@ -628,6 +628,11 @@ pub struct ResponseStatus {
     pub closure: String,
     /// `available` or `unavailable: <reason>`.
     pub freeze: String,
+    /// The attached hooks that give a new task its lineage, in the order
+    /// they run for one fork (`response::exec::inheritance_of`):
+    /// `resp_task_alloc`, `inherit_task_alloc` or `security_task_alloc`,
+    /// then `sched_process_fork`.
+    pub inheritance: Vec<String>,
     /// The live rows of `RESP_SESSIONS`.
     pub marks: Vec<MarkStatus>,
     /// Kill actions whose outcome is `pending`.
@@ -654,6 +659,7 @@ impl Default for ResponseStatus {
             enabled: false,
             closure: "none".into(),
             freeze: "unavailable: not probed".into(),
+            inheritance: Vec::new(),
             marks: Vec::new(),
             kill_pending: 0,
             thawed: 0,

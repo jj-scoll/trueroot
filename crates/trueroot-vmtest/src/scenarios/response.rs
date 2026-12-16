@@ -82,6 +82,19 @@ pub const SCENARIOS: &[Scenario] = &[
         "response_child_inherits_without_fork_program",
         response_child_inherits_without_fork_program,
     ),
+    t2(
+        "response_inherit_only_without_fork_deny",
+        response_inherit_only_without_fork_deny,
+    ),
+    t2(
+        "kill_lineage_fork_bomb_inherit_only",
+        kill_lineage_fork_bomb_inherit_only,
+    ),
+    Scenario {
+        name: "response_inherit_twin_below_t2",
+        distros: &["ubuntu2404-nolsm"],
+        run: response_inherit_twin_below_t2,
+    },
 ];
 
 const fn s(name: &'static str, run: fn(&Ctx) -> Result<()>) -> Scenario {
@@ -1053,6 +1066,16 @@ const KILL_REPLY: Duration = Duration::from_secs(30);
 /// One kill of a session running `helper <args>`: the reply, the wall time
 /// of the command, and the members alive in `/proc` when it returned.
 fn kill_bomb(ctx: &Ctx, args: &[&str]) -> Result<(Response, Duration, Vec<u32>)> {
+    kill_bomb_exit(ctx, args, &[0])
+}
+
+/// [`kill_bomb`] for a kill that may exit with any of `exits`: without
+/// fork closure the command exits 1 on an outcome that is not `complete`.
+fn kill_bomb_exit(
+    ctx: &Ctx,
+    args: &[&str],
+    exits: &[i32],
+) -> Result<(Response, Duration, Vec<u32>)> {
     let (root, cg) = bomb_session(args)?;
     sleep(Duration::from_millis(300));
     // Counted from the scope, not from every command line in /proc: a read
@@ -1079,7 +1102,7 @@ fn kill_bomb(ctx: &Ctx, args: &[&str]) -> Result<(Response, Duration, Vec<u32>)>
     let live = helpers(args);
     end_bomb(root, cg.as_str(), args)?;
     ensure!(
-        out.status.code() == Some(0),
+        out.status.code().is_some_and(|c| exits.contains(&c)),
         "{before} members before; kill-lineage: {}",
         show_out(&out)
     );
@@ -1499,21 +1522,57 @@ fn stored_lineage(pid: u32) -> Result<Option<TaskLineage>> {
 
 /// With the fork program not attached (`--test-no-fork-program`, standing
 /// in for a kernel that skips every run of it), the child of a tagged
-/// process still has its parent's session: `resp_task_alloc` wrote it.
+/// process still has its parent's session: `resp_task_alloc` wrote it, and
+/// the inherit-only program, with nothing left to do, is not attached.
 fn response_child_inherits_without_fork_program(ctx: &Ctx) -> Result<()> {
+    child_lineage(ctx, &["--test-no-fork-program"], Some(FORK_HOOK))
+}
+
+/// The inherit-only program on `task_alloc`, and its fentry twin.
+const INHERIT_HOOK: &str = "inherit_task_alloc";
+const INHERIT_TWIN: &str = "security_task_alloc";
+/// A daemon with neither the fork deny nor the fork program: what is left
+/// to give a new task its lineage is the inherit-only program.
+const INHERIT_ONLY: &[&str] = &["--test-reject-program", FORK_HOOK, "--test-no-fork-program"];
+
+/// Whether `hook` is in the status' `hooks_attached`.
+fn attached(status: &serde_json::Value, hook: &str) -> bool {
+    status["hooks_attached"]
+        .as_array()
+        .is_some_and(|a| a.iter().any(|h| h == hook))
+}
+
+/// With a daemon started with `extra`, which must not attach the fork
+/// program: `writer` is the one attached hook that gives a new task its
+/// lineage (and all `response.inheritance` lists), and the child of a
+/// tagged process has its parent's session. With no `writer`, nothing is
+/// attached that could, and the child has no lineage: the control that
+/// shows the other runs test the writer.
+fn child_lineage(ctx: &Ctx, extra: &[&str], writer: Option<&str>) -> Result<()> {
     fresh()?;
     install_fixtures()?;
     ctx.install_test_catalogue(CATALOGUE);
-    let (d, status) = start_ready(ctx, ENABLED, &["--test-no-fork-program"])?;
+    let (d, status) = start_ready(ctx, ENABLED, extra)?;
     let mut session = None;
     let result = (|| {
-        ensure!(
-            status["hooks_attached"]
-                .as_array()
-                .is_some_and(|a| !a.iter().any(|h| h == "sched_process_fork")),
-            "hooks_attached {}",
-            status["hooks_attached"]
-        );
+        for hook in ["sched_process_fork", FORK_HOOK, INHERIT_HOOK, INHERIT_TWIN] {
+            ensure!(
+                attached(&status, hook) == (writer == Some(hook)),
+                "{extra:?}: want only {writer:?} of the lineage hooks, hooks_attached {}",
+                status["hooks_attached"]
+            );
+        }
+        let want: Vec<&str> = writer.into_iter().collect();
+        wait_for("status response.inheritance", || {
+            ctx.status_json()
+                .is_ok_and(|st| st["response"]["inheritance"] == serde_json::json!(want))
+        })
+        .with_context(|| {
+            format!(
+                "response {:?} (want inheritance {want:?})",
+                ctx.status_json().map(|s| s["response"].clone())
+            )
+        })?;
         // Two commands, so the shell forks for the first.
         let (child, _) = tagged_session(ctx, "sleep 300; true")?;
         let pid = child.id();
@@ -1532,8 +1591,16 @@ fn response_child_inherits_without_fork_program(ctx: &Ctx) -> Result<()> {
             parent.agent_session.root_tgid != 0,
             "the root has no session"
         );
-        let got =
-            stored_lineage(kid)?.with_context(|| format!("child {kid} of {pid} has no lineage"))?;
+        let got = stored_lineage(kid)?;
+        if writer.is_none() {
+            ensure!(
+                got.is_none_or(|l| l.agent_session.root_tgid == 0),
+                "{extra:?}: child {kid} of {pid} has session {:?} with nothing attached to write it",
+                got.map(|l| l.agent_session)
+            );
+            return Ok(());
+        }
+        let got = got.with_context(|| format!("child {kid} of {pid} has no lineage"))?;
         ensure!(
             got.agent_session == parent.agent_session,
             "child session {:?}, parent {:?}",
@@ -1556,6 +1623,87 @@ fn response_child_inherits_without_fork_program(ctx: &Ctx) -> Result<()> {
     result.and(r)
 }
 
+/// The fork deny rejected by the verifier and the fork program not
+/// attached: the tier stays T2, the inherit-only program is attached in
+/// the fork deny's place, and the child of a tagged process has its
+/// parent's session. With the inherit-only program held back too
+/// (`--test-no-inherit-program`), the child has none.
+fn response_inherit_only_without_fork_deny(ctx: &Ctx) -> Result<()> {
+    child_lineage(ctx, INHERIT_ONLY, Some(INHERIT_HOOK))?;
+    let status = ctx.status_json()?;
+    ensure!(status["tier"] == "T2", "tier {} (want T2)", status["tier"]);
+    let mut none = INHERIT_ONLY.to_vec();
+    none.push("--test-no-inherit-program");
+    child_lineage(ctx, &none, None)
+}
+
+/// `runs` kills of a fork bomb by a daemon started with `extra`, which has
+/// no fork closure: each ends the session with no member left in `/proc`.
+/// The outcome is `partial` when the daemon cannot say that no fork went
+/// without the fork program (always, when that program is not attached),
+/// and never `pending`.
+fn bombs_without_closure(ctx: &Ctx, extra: &[&str], writer: &str, runs: usize) -> Result<()> {
+    const ARGS: &[&str] = &["fork-bomb"];
+    fresh()?;
+    install_fixtures()?;
+    ctx.install_test_catalogue(CATALOGUE);
+    let (d, status) = start_ready(ctx, ENABLED, extra)?;
+    let result = (|| {
+        ensure!(
+            attached(&status, writer) && !attached(&status, FORK_HOOK),
+            "{extra:?}: hooks_attached {}",
+            status["hooks_attached"]
+        );
+        for run in 1..=runs {
+            let (r, _, live) =
+                kill_bomb_exit(ctx, ARGS, &[0, 1]).with_context(|| format!("run {run}"))?;
+            ensure!(
+                r.closure == Some(Closure::None),
+                "run {run}: closure {:?}",
+                r.closure
+            );
+            ensure!(live.is_empty(), "run {run}: alive afterwards: {live:?}");
+            ensure!(
+                matches!(r.outcome, Some(Outcome::Complete | Outcome::Partial)),
+                "run {run}: outcome {:?}",
+                r.outcome
+            );
+        }
+        wait_no_marks(ctx)
+    })();
+    let r = end(d);
+    result.and(r)
+}
+
+/// A fork bomb in a tagged session, with the fork deny rejected and the
+/// fork program not attached: every member has its lineage from the
+/// inherit-only program alone, and 20 kills out of 20 leave no survivor in
+/// `/proc`.
+fn kill_lineage_fork_bomb_inherit_only(ctx: &Ctx) -> Result<()> {
+    bombs_without_closure(ctx, INHERIT_ONLY, INHERIT_HOOK, 20)
+}
+
+/// Below T2 the fentry twin on `security_task_alloc` is attached. With the
+/// fork program not attached, a child has its parent's session and 10
+/// kills of a fork bomb leave no survivor; and failed forks leave no task
+/// storage behind without the BPF LSM to free it.
+fn response_inherit_twin_below_t2(ctx: &Ctx) -> Result<()> {
+    const N: u64 = 300_000;
+    const NO_FORK: &[&str] = &["--test-no-fork-program"];
+    child_lineage(ctx, NO_FORK, Some(INHERIT_TWIN))?;
+    bombs_without_closure(ctx, NO_FORK, INHERIT_TWIN, 10)?;
+    let without = failed_forks_growth_kb(ctx, N, &["--test-no-inherit-program"], None)?;
+    let with = failed_forks_growth_kb(ctx, N, &[], Some(INHERIT_TWIN))?;
+    println!(
+        "{N} failed forks: SUnreclaim grew {without} kB without {INHERIT_TWIN}, {with} kB with it attached"
+    );
+    ensure!(
+        with - without <= FAILED_FORKS_ALLOWED_KB,
+        "{N} failed forks grew SUnreclaim by {with} kB with {INHERIT_TWIN} attached, {without} kB without"
+    );
+    Ok(())
+}
+
 /// `SUnreclaim` of `/proc/meminfo`, in kB: slab memory the kernel cannot
 /// give back, which is where a leaked task storage element stays.
 fn sunreclaim_kb() -> Result<u64> {
@@ -1569,7 +1717,8 @@ fn sunreclaim_kb() -> Result<u64> {
 /// The growth of `SUnreclaim` (kB, may be negative) over `n` forks of a
 /// tagged process that all fail after `task_alloc`, with a daemon started
 /// with `extra`: from before the forks to its lowest in the 6 s after.
-fn failed_forks_growth_kb(ctx: &Ctx, n: u64, extra: &[&str]) -> Result<i64> {
+/// `writer` is the one hook on `task_alloc` that is attached, if any.
+fn failed_forks_growth_kb(ctx: &Ctx, n: u64, extra: &[&str], writer: Option<&str>) -> Result<i64> {
     const FILE: &str = "/run/w5-fork-fail";
     fresh()?;
     install_fixtures()?;
@@ -1577,14 +1726,14 @@ fn failed_forks_growth_kb(ctx: &Ctx, n: u64, extra: &[&str]) -> Result<i64> {
     let (d, status) = start_ready(ctx, ENABLED, extra)?;
     let _ = fs::remove_file(FILE);
     let result = (|| {
-        // The run "with" the program has it attached, the other has not.
-        let attached = status["hooks_attached"]
-            .as_array()
-            .is_some_and(|a| a.iter().any(|h| h == FORK_HOOK));
-        ensure!(
-            attached == extra.is_empty(),
-            "{FORK_HOOK} attached: {attached}, daemon arguments {extra:?}"
-        );
+        // The run "with" a program has that one attached, the other none.
+        for hook in [FORK_HOOK, INHERIT_HOOK, INHERIT_TWIN] {
+            ensure!(
+                attached(&status, hook) == (writer == Some(hook)),
+                "want only {writer:?} on task_alloc, daemon arguments {extra:?}, hooks_attached {}",
+                status["hooks_attached"]
+            );
+        }
         let before = sunreclaim_kb()?;
         let (mut child, _) = tagged_session(
             ctx,
@@ -1625,23 +1774,30 @@ fn failed_forks_growth_kb(ctx: &Ctx, n: u64, extra: &[&str]) -> Result<i64> {
     Ok(kb)
 }
 
+/// What the unreclaimable slab may grow by more with a program on
+/// `task_alloc` than without one, over the failed forks. A task storage
+/// element per failed fork would be tens of MiB.
+const FAILED_FORKS_ALLOWED_KB: i64 = 8 * 1024;
+
 /// A fork that fails after `task_alloc` (here at the cgroup's task limit)
 /// leaves nothing behind: 300,000 of them by a tagged process grow the
-/// kernel's unreclaimable slab no more with `resp_task_alloc` attached than
-/// with it rejected. A task storage element per failed fork would be tens
-/// of MiB.
+/// kernel's unreclaimable slab no more with `resp_task_alloc` attached, or
+/// with the inherit-only program in its place, than with neither.
 fn response_failed_fork_frees_storage(ctx: &Ctx) -> Result<()> {
     const N: u64 = 300_000;
-    const ALLOWED_KB: i64 = 8 * 1024;
-    let without = failed_forks_growth_kb(ctx, N, &["--test-reject-program", FORK_HOOK])?;
-    let with = failed_forks_growth_kb(ctx, N, &[])?;
-    println!(
-        "{N} failed forks: SUnreclaim grew {without} kB with {FORK_HOOK} rejected, {with} kB with it attached"
-    );
-    ensure!(
-        with - without <= ALLOWED_KB,
-        "{N} failed forks grew SUnreclaim by {with} kB with {FORK_HOOK} attached, {without} kB without"
-    );
+    const REJECT: &[&str] = &["--test-reject-program", FORK_HOOK];
+    let neither = [REJECT, &["--test-no-inherit-program"]].concat();
+    let without = failed_forks_growth_kb(ctx, N, &neither, None)?;
+    for (extra, hook) in [(&[][..], FORK_HOOK), (REJECT, INHERIT_HOOK)] {
+        let with = failed_forks_growth_kb(ctx, N, extra, Some(hook))?;
+        println!(
+            "{N} failed forks: SUnreclaim grew {without} kB with no program on task_alloc, {with} kB with {hook} attached"
+        );
+        ensure!(
+            with - without <= FAILED_FORKS_ALLOWED_KB,
+            "{N} failed forks grew SUnreclaim by {with} kB with {hook} attached, {without} kB without"
+        );
+    }
     Ok(())
 }
 

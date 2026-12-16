@@ -16,7 +16,9 @@
 //! does not skip an LSM program that way from mainline 6.2 on, in the 6.1
 //! stable series from 6.1.54, and in CentOS Stream 9; an
 //! older 6.1 can, and then the creation is allowed and only
-//! `trueroot_fork` is left to write the lineage.
+//! `trueroot_fork` is left to write the lineage. Where this program is not
+//! attached, `trueroot_ifork` or its twin does the inherit half alone
+//! (`inherit.rs`).
 //!
 //! A creation that fails after this hook (the cgroup's task limit, a
 //! pending signal, no pid) frees what was written: the kernel's error path
@@ -35,21 +37,15 @@
 //! daemon dies, and is bounded by its own lease and by the watchdog
 //! removing the links.
 
-use core::ptr;
-
 use aya_ebpf::bindings::task_struct;
-use aya_ebpf::helpers::generated::{
-    bpf_get_current_task_btf, bpf_ktime_get_boot_ns, bpf_send_signal, bpf_task_storage_get,
-};
+use aya_ebpf::helpers::generated::{bpf_ktime_get_boot_ns, bpf_send_signal};
 use trueroot_common::{RESP_MODE_DOOM, RESP_MODE_HOLD, TaskLineage};
 
-use crate::lineage::{is_empty, lineage_store};
-use crate::maps::{RESP_ACTIVE, RESP_SESSIONS, TASK_LINEAGE};
-use crate::offsets::tgid_of;
+use crate::inherit::{caller, store_child};
+use crate::maps::{RESP_ACTIVE, RESP_SESSIONS};
 
 const EPERM: i32 = 1;
 const SIGKILL: u32 = 9;
-const CLONE_THREAD: u64 = 0x0001_0000;
 
 /// The verdict on the current task creating `child`.
 ///
@@ -57,31 +53,15 @@ const CLONE_THREAD: u64 = 0x0001_0000;
 /// Must run in an LSM program on `task_alloc`, with its two arguments.
 #[inline(always)]
 pub unsafe fn on_task_alloc(child: *mut task_struct, clone_flags: u64) -> i32 {
-    // SAFETY: no arguments; LSM programs may call it.
-    let task = unsafe { bpf_get_current_task_btf() };
     // The idle path: one task storage lookup for a caller without lineage.
-    // SAFETY: a `bpf_get_current_task_btf` pointer; flags 0 only looks up.
-    let l = unsafe { bpf_task_storage_get(TASK_LINEAGE.as_ptr(), task, ptr::null_mut(), 0) }
-        .cast::<TaskLineage>();
-    if l.is_null() {
+    let Some((task, p)) = caller() else {
         return 0;
-    }
-    // SAFETY: a non-null storage value, valid for this program run.
-    let p = unsafe { *l };
-    if is_empty(&p) {
-        return 0;
-    }
+    };
     if denied(&p) {
         return -EPERM;
     }
-    let mut c = p;
-    if clone_flags & CLONE_THREAD == 0 {
-        // As `fork::on_fork` for a new process.
-        c.tags = p.tags | p.child_tags;
-        c.parent_tgid_at_fork = tgid_of(task as u64);
-    }
     // SAFETY: the hook's task argument, a BTF `task_struct` pointer.
-    unsafe { lineage_store(child, &c) };
+    unsafe { store_child(task, child, clone_flags, &p) };
     0
 }
 

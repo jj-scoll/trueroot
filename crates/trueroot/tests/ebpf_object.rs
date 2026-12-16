@@ -374,3 +374,15 @@ fn object_has_the_response_lsm_programs() {
     // programs by it.
     assert!(syms.iter().all(|s| s.len() <= 15), "{syms:?}");
 }
+
+/// The inherit-only programs: lineage at `task_alloc` where the fork deny
+/// is not attached, as an LSM program and as its fentry twin.
+#[test]
+fn object_has_the_inherit_only_programs() {
+    let file = object::File::parse(EBPF_OBJ).unwrap();
+    let lsm = symbols_in(&file, "lsm/task_alloc");
+    assert!(lsm.contains(&"trueroot_ifork"), "{lsm:?}");
+    let fentry = symbols_in(&file, "fentry/security_task_alloc");
+    assert_eq!(fentry, ["trueroot_iforkf"]);
+    assert!("trueroot_iforkf".len() <= 15);
+}
