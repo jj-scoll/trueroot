@@ -1132,6 +1132,10 @@ on executable mappings of a file.
   inode's change time and the entry holds the change time the scan saw
   (**not measured**; from the kernel's unlink path).
   The other name is reported the next time the scanner sees it.
+- **The daemon's own executable is never denied.** The daemon starts
+  its scan workers from that file, so an entry for it would stop the
+  workers and the daemon's next start. A rule that matches it is reported
+  with a failed response and nothing else is done to the file.
 - **A changed file is a different file.** The entry matches on the
   change time and size the scan saw. A file changed after its scan passes
   the hook until it is scanned again.

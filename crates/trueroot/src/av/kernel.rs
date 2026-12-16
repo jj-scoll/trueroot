@@ -4,10 +4,11 @@
 //! [`NoDenyMap`].
 
 use std::io;
+use std::path::Path;
 
 use aya::Ebpf;
 use aya::maps::{Array, HashMap as BpfHashMap, MapData, MapError, PerCpuArray};
-use trueroot_common::{AvDenyEntry, InodeKey, av_config_idx, av_drop_idx, maps};
+use trueroot_common::{AvDenyEntry, InodeKey, av_config_idx, av_drop_idx, fsid, maps};
 
 use crate::av::cache::Cookie;
 use crate::config::{AvMode, Config};
@@ -99,9 +100,23 @@ pub fn write_av_config(ebpf: &mut Ebpf, cfg: &Config) -> io::Result<()> {
         .map_err(map_err(maps::AV_CONFIG))
 }
 
+/// Refuses a deny entry for the daemon's own executable, `own`. The
+/// daemon starts its scan workers from that file, so an entry for it would
+/// refuse the workers and the daemon's next start.
+fn refuse_own(own: Option<InodeKey>, key: InodeKey) -> io::Result<()> {
+    if own == Some(key) {
+        return Err(io::Error::other(
+            "the daemon's own executable is never denied",
+        ));
+    }
+    Ok(())
+}
+
 /// The kernel's `AV_DENY`.
 pub struct BpfDenyMap {
     deny: BpfHashMap<MapData, InodeKey, AvDenyEntry>,
+    /// The daemon's own executable; `None` when it could not be read.
+    own: Option<InodeKey>,
 }
 
 impl BpfDenyMap {
@@ -112,14 +127,20 @@ impl BpfDenyMap {
                 maps::AV_DENY
             ))
         })?;
-        Ok(Self {
-            deny: BpfHashMap::try_from(deny).map_err(map_err(maps::AV_DENY))?,
-        })
+        let mut deny: BpfHashMap<MapData, InodeKey, AvDenyEntry> =
+            BpfHashMap::try_from(deny).map_err(map_err(maps::AV_DENY))?;
+        let own = fsid::inode_key_for(Path::new("/proc/self/exe")).ok();
+        // The table is pinned: an entry an earlier build wrote goes too.
+        if let Some(own) = own {
+            let _ = deny.remove(&own);
+        }
+        Ok(Self { deny, own })
     }
 }
 
 impl DenyMap for BpfDenyMap {
     fn insert(&mut self, key: InodeKey, c: Cookie, rule_ref: u32) -> io::Result<()> {
+        refuse_own(self.own, key)?;
         self.deny
             .insert(&key, &entry_of(c, rule_ref), 0)
             .map_err(map_err(maps::AV_DENY))
@@ -211,6 +232,17 @@ impl DenyMap for VecDenyMap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_daemons_own_executable_is_never_denied() {
+        let own = InodeKey { dev: 7, ino: 11 };
+        let other = InodeKey { dev: 7, ino: 12 };
+        let e = refuse_own(Some(own), own).unwrap_err();
+        assert!(e.to_string().contains("own executable"), "{e}");
+        assert!(refuse_own(Some(own), other).is_ok());
+        // The key could not be read: nothing to compare with.
+        assert!(refuse_own(None, own).is_ok());
+    }
 
     /// What the kernel compares is exactly what the scan saw; the report
     /// time and the hit count start at 0, so the first access reports.
