@@ -78,6 +78,8 @@ pub const TABLE: &[(&str, Class)] = &[
     // A missed canary already shows as `tamper: canary_missing`; its own
     // counters (late rounds under load, rtt) are not loss of work.
     ("canary", Class::Ignore),
+    // Likewise `tamper: hook_starved`; the counters only grow with execs.
+    ("cross_hook", Class::Ignore),
     // A filtered view already shows as `tamper`; a watch-list finding (a
     // tracer on a BPF function) is not loss of work.
     ("integrity", Class::Ignore),

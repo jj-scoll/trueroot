@@ -26,8 +26,9 @@ fn object_declares_every_contract_map() {
     }
     // 49 + LAUNCH_UNITS_A/B (K2 6(b)) + WEB_UNITS (web-runtime slice 4)
     // + SUFFIX_KEY (slice 5) + SEQ (EDR item 4) + SELF_SEEN (self-protection
-    // relief iii-b) + UNTAGGED_OBJ_A/B (issue #83).
-    assert_eq!(maps::ALL.len(), 57);
+    // relief iii-b) + UNTAGGED_OBJ_A/B (issue #83) + XCOUNT (item 8 C).
+    assert_eq!(maps::ALL.len(), 58);
+    assert!(maps::ALL.contains(&maps::XCOUNT));
     assert!(maps::ALL.contains(&maps::SELF_SEEN));
     assert!(maps::ALL.contains(&maps::WEB_UNITS));
     assert!(maps::ALL.contains(&maps::SEQ));
@@ -130,6 +131,25 @@ fn object_has_the_task9_core_programs() {
         assert!(syms.contains(&prog), "{sec}: {syms:?}");
         assert!(prog.starts_with("trueroot_") && prog.len() <= 15, "{prog}");
     }
+}
+
+/// Item 8 C: the trampoline side of the cross-hook exec count, one program
+/// per place the counted function's return value sits in the context.
+#[test]
+fn object_has_the_cross_hook_programs() {
+    let file = object::File::parse(EBPF_OBJ).unwrap();
+    for (sec, prog) in [
+        ("fexit/bprm_execve", "trueroot_xok"),
+        ("fexit/bprm_execve", "trueroot_xok4"),
+        ("fexit/begin_new_exec", "trueroot_xbne"),
+    ] {
+        let syms = symbols_in(&file, sec);
+        assert!(syms.contains(&prog), "{sec}: {syms:?}");
+        assert!(prog.starts_with("trueroot_") && prog.len() <= 15, "{prog}");
+    }
+    // `--test-reject-program bprm_execve` loads this in their place.
+    let syms = symbols_in(&file, "fexit/bprm_execve");
+    assert!(syms.contains(&"test_reject_fexit"), "{syms:?}");
 }
 
 /// Every offset the loader writes exists in the object (`override_global`

@@ -100,6 +100,15 @@ pub enum Tamper {
     /// when the exec program is detached or replaced, or every tracepoint
     /// program is suppressed.
     CanaryMissing,
+    /// Execs succeeded that the `sched_process_exec` program never ran for
+    /// (item 8 C): the count taken on a BPF trampoline ran ahead of the
+    /// tracepoint program's own. Something keeps tracepoint programs from
+    /// running, for some processes at least.
+    HookStarved,
+    /// The reverse (item 8 C): the tracepoint program's count ran ahead of
+    /// the trampoline's, so something keeps trampoline programs from
+    /// running.
+    TrampolineStarved,
     /// The kernel's ftrace listing (`enabled_functions`) lacks the daemon's
     /// own attached trampoline sites (item 8 E): something filters the
     /// view, as a rootkit that hides its own ftrace hooks does.
@@ -118,6 +127,8 @@ impl Tamper {
             Self::ObjectInTwoClasses => "object_in_two_classes",
             Self::RingGap => "ring_gap",
             Self::CanaryMissing => "canary_missing",
+            Self::HookStarved => "hook_starved",
+            Self::TrampolineStarved => "trampoline_starved",
             Self::TraceViewFiltered => "trace_view_filtered",
             Self::SymbolViewFiltered => "symbol_view_filtered",
         }

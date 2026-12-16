@@ -1034,6 +1034,149 @@ exit is `exit_missing`; two in a row are `missing`. The round state is in
   verdict and the tamper, not a kernel-side blind.
 - **Off at Tx** (no exec program) and when the ring reader did not start.
 
+## Cross-hook exec count (EDR item 8 C)
+
+The kernel counts every exec twice in the shared `XCOUNT` map: an fexit
+program on `bprm_execve` counts each one that returned 0 (`EXEC_OK`, run
+by a BPF trampoline), and the `sched_process_exec` program counts each
+time it runs (`EXEC_TP`, run by `bpf_trace_run3`). The daemon reads both
+once a second and keeps the last ten gaps (`EXEC_OK - EXEC_TP`), and
+every minute it keeps where the gap was, for an hour. When all ten gaps are
+at least 3 above the lowest of those references it raises
+`tamper: hook_starved` (execs succeeded that the tracepoint program never
+ran for) and counts them in `status.json` `cross_hook.lost_execs`; when
+all ten are at least 3 below the highest, `tamper: trampoline_starved`. A
+verdict moves the references of its own direction, so one loss is raised
+once (it stays in `last_tamper`) and the gap coming back is not the
+opposite verdict.
+
+- **A hook on both paths is not seen.** A rootkit that also suppresses
+  the fexit, clears trueroot's whole `bpf_prog_array` and trampoline
+  together, or rewrites `XCOUNT` (it is a pinned map, writable by root)
+  keeps the counts level. So does one in place before the daemon's first
+  ten readings: the gap it found is the baseline.
+- **A loss slower than 3 execs an hour is not raised.** The threshold is a
+  rate: a healthy kernel loses a count now and then (below), and a budget
+  for the daemon's whole life would end in a false alert on every
+  long-lived host. So a rootkit that hides at most 2 execs in any hour (4
+  on `begin_new_exec`) stays under it for good. `cross_hook.lost_execs`
+  still shows the total since start, forgiven or not. A loss of 3 or more
+  inside an hour is raised about ten seconds after the third, not at
+  once: every reading in the window has to agree, because an exec in
+  flight between the two count points moves one reading.
+- **Each verdict and each daemon restart re-arms the full threshold.** A
+  verdict moves the references to the gap it was raised at, and a
+  restarted daemon takes the gap it finds (with no task in a tracing
+  stop) as its baseline, so 2 more
+  execs (4 on `begin_new_exec`) can be hidden right after either without
+  a second verdict. The first one stays in `last_tamper` until the
+  restart.
+- **A skipped trampoline run is forgiven, and is slack for an attacker.**
+  The kernel does not run a trampoline program that is already running on
+  that CPU (a task preempted inside it while another execs), and counts
+  the skip in the program's `recursion_misses` (Linux 5.12;
+  `cross_hook.recursion_misses`). A fall of the gap is weighed against
+  the skips of the last hour, so they never raise `trampoline_starved`;
+  on an older kernel they are only covered by the rate.
+- **A skipped run of the exec program is forgiven too, and hides that
+  exec.** A kernel that runs tracepoint programs preemptibly skips the
+  `sched_process_exec` program the same way (seen under an exec flood on
+  a 7.2 kernel) and counts it in that program's `recursion_misses`
+  (`cross_hook.tp_recursion_misses`). Each is an exec trueroot did not
+  see: no event, no lineage. A rise of the gap is weighed against the
+  skips of the last hour, so load is not `hook_starved`, and so an
+  attacker who can provoke skips (heavy exec load on such a kernel, by
+  any user) hides that many execs from `hook_starved` as well as from
+  the event stream. The count is the only sign: a
+  `tp_recursion_misses` that grows is lost visibility. A window explained
+  by skips may become a reference, and carries its skip count with it.
+  The allowance is larger than what the skips explain: the rise is net
+  (from the lowest point the gap reached in the hour) and the skips are
+  gross (all of the hour's), so whatever pulled the gap down in that
+  hour, by skipped trampoline runs or execs lost on the other side,
+  leaves that much of the allowance unused, up to the hour's tracepoint
+  skips, for execs hidden on top.
+- **Execs held by a tracer are forgiven, by a count that is only an upper
+  bound.** A traced exec stops (`PTRACE_EVENT_EXEC`) after the tracepoint
+  and before `bprm_execve` returns, for as long as the tracer leaves it
+  (`strace -f` behind on a parallel build, `gdb` with `catch exec`), so
+  the gap is low by one for each. When a fall reaches the threshold the
+  daemon counts the tasks in a tracing stop (`/proc/<pid>/stat` state
+  `t`) and raises `trampoline_starved` only for what they do not explain.
+  A window that may be held execs is never a reference, so the resume is
+  not `hook_starved`: the first reference is not taken while any task
+  is in a tracing stop (below), and after that, while the gap is below
+  the newest reference and any task is in a tracing stop, no reference
+  is taken and none is dropped. The hour does not run in that state: the
+  references stop ageing, so for as long as it lasts the threshold is a
+  budget again, in both directions, and a stopped tracee that is not in
+  an exec keeps it so for as long as the gap stays below that
+  reference. Any tracing stop counts, not only an exec stop, so each
+  stopped tracee on the host hides one starved trampoline run. The count
+  is taken a moment after the reading, so a tracer that releases its
+  tracees in between can still raise a false `trampoline_starved`.
+  `/proc` is read once a minute until the first reference is taken, once
+  a second while the gap is down by the threshold, and once a minute
+  while it is below the newest reference at all.
+- **The count is not armed while any task is in a tracing stop at
+  start.** Execs parked in an exec stop across a daemon start hold the
+  gap down, other stops (a debugger's, `strace` in a syscall stop) do
+  not, and the daemon cannot tell which, so it takes no first reference
+  and raises neither verdict until a look at `/proc`, once a minute,
+  finds none. Until then `cross_hook.baseline` is null,
+  `cross_hook.arming_deferred` is the number of stopped tasks, the log
+  says `cross-hook exec count not armed`, and coverage reads `degraded`
+  with that count in `tier_reasons` (never a tamper verdict); the look
+  that arms clears it. Any user can keep it so
+  across a restart with one self-traced task, for as long as the task
+  lives: the cost is the whole check, not a part of it, and it shows as
+  degraded coverage rather than in a quietly looser threshold. A host that always
+  has a stopped tracee (a debugger left attached) never arms. Once
+  armed, a later tracing stop does not disarm it. One race is
+  left: 3 or more execs parked through all ten readings of the window
+  and released after the tenth, before the look at `/proc` has seen
+  them (milliseconds), arm the check low, and their release is a false
+  `hook_starved` ten readings on. A stop that begins inside the window
+  is harmless: one high sample keeps the reference up.
+- **Noise in the first ten readings costs sensitivity in one direction**
+  for the first hour. The reference keeps that window's highest and
+  lowest gap, so execs in flight then make `trampoline_starved` (on
+  `bprm_execve`) or `hook_starved` (on `begin_new_exec`) need that many
+  more.
+- **On `begin_new_exec` the count is looser.** Where `bprm_execve` cannot
+  be attached, or its prototype has a parameter count no program reads
+  the return value after, the fexit goes on `begin_new_exec` and the
+  threshold is 5. An exec whose binary loader fails after that point is
+  counted with no tracepoint, so five such failures inside an hour raise
+  a false `hook_starved`; fewer are forgiven. `cross_hook.variant` names
+  the function in use, and nothing is reported as failed while either is
+  attached. The design's last fallback (the first-round branch of the
+  `security_bprm_check` program) is not built: its residual is every `#!`
+  round and every failed exec, which cannot be told from a blinded one.
+- **With neither fexit attached the check is off and the status does not
+  say degraded.** The two functions are alternatives for one tamper
+  check and no event class listens on them, so they are not listed in
+  `hooks_failed`: `status.json` has no `cross_hook` block and `reasons`
+  has one line, "the cross-hook exec count is off (tier unchanged): ...",
+  with why each was passed over.
+- **Only exec is counted.** The fork and exit pairs (`XCOUNT` slots 2 to
+  7) are not built.
+- **BPF run by the interpreter is not checked for.** The `XCOUNT` lookup
+  is inlined only in JITed programs; with `bpf_jit_enable = 0` both
+  increments call a helper a rootkit can filter. Nothing reads that
+  setting yet.
+- **`EXEC_TP` is not compared with the records received.** A program that
+  runs and whose records are then discarded is the ring sequence's to find
+  (`ring_gap`), not this check's.
+- **The VM legs move the counter, not the kernel.** No rootkit is loaded
+  in CI and a `tp_btf` link cannot be detached (see the canary above), so
+  `cross_hook_starved_detected` and
+  `cross_hook_trampoline_starved_detected` add 20 to one pinned `XCOUNT`
+  slot. They prove the verdict, the tamper and the count, not a
+  kernel-side blind. `cross_hook_balanced` proves the two counts stay
+  level under real execs.
+- **Off at Tx** (nothing is loaded).
+
 ## Hook-site integrity (EDR item 8 E)
 
 At start and every `integrity_interval_s` (300 s) the daemon reads the

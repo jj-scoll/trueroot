@@ -157,6 +157,12 @@ pub const SLOW: &[(&str, u32)] = &[
     ("fim_owned_hooks_attach", 46),
     ("fim_kf1_hook_corpus", 36),
     ("bench_harness_smoke", 29),
+    // Item 8 C: ten readings a second apart to arm, ten more for a
+    // verdict. Estimates.
+    ("cross_hook_balanced", 28),
+    ("cross_hook_fallback_balanced", 28),
+    ("cross_hook_starved_detected", 25),
+    ("cross_hook_trampoline_starved_detected", 25),
     ("policy_swap_no_gap", 27),
     // 242 s at 20,000 execs per arm; 2,000 since, so about a tenth. Estimate.
     ("guard_exec_cost_reported", 25),
