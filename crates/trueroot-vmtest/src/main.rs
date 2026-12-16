@@ -48,6 +48,8 @@
 //! - `helper fork-bomb`, `helper clone-loop <vfork|clone3|thread>`: creates
 //!   tasks without limit (`bomb.rs`); refuses to start (exit 3) unless its
 //!   cgroup has a `pids.max`.
+//! - `helper fork-probe <file>`: forks every 100 ms and appends `ok` or
+//!   `errno <n>` to `file` (`bomb.rs`).
 
 use std::ffi::CString;
 use std::fs::File;
@@ -102,7 +104,8 @@ const USAGE: &str = "usage: trueroot-vmtest run <scenario|all> --distro <leg> [-
                      trueroot-vmtest helper spawn-many <n> <seconds>\n       \
                      trueroot-vmtest helper zombie -- <cmd> [args...]\n       \
                      trueroot-vmtest helper fork-bomb\n       \
-                     trueroot-vmtest helper clone-loop <vfork|clone3|thread>";
+                     trueroot-vmtest helper clone-loop <vfork|clone3|thread>\n       \
+                     trueroot-vmtest helper fork-probe <file>";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -222,6 +225,7 @@ fn main() -> ExitCode {
         }
         [helper, kind] if helper == "helper" && kind == "fork-bomb" => bomb::cli("fork"),
         [helper, kind, how] if helper == "helper" && kind == "clone-loop" => bomb::cli(how),
+        [helper, kind, file] if helper == "helper" && kind == "fork-probe" => bomb::probe(file),
         [helper, kind, op, path, rest @ ..] if helper == "helper" && kind == "fim-op" => {
             fim_op::cli(op, path, rest.first().map(String::as_str))
         }

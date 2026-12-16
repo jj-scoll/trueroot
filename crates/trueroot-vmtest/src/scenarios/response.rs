@@ -12,13 +12,21 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
+use aya::maps::{Array, Map, MapData};
+use trueroot::clock::{Clock, SystemClock};
+use trueroot::loader::PinLayout;
+use trueroot::response::Marks;
+use trueroot::response::marks::PinnedMarks;
+use trueroot::response::pidfd::pidfd_open;
+use trueroot::task_storage::TaskStorageMap;
+use trueroot_common::{RESP_MODE_HOLD, SessionRef, maps};
 use trueroot_events::{Closure, Event, Mode, Outcome, Phase, Response};
 
 use super::coverage::{coverage, is_coverage};
 use super::lineage::{AGENT, CATALOGUE, command, install_fixtures};
 use super::loader::{READY, fresh, start_ready};
 use super::{Scenario, T2_LEGS};
-use crate::ctx::{Ctx, DaemonGuard, TRUEROOT_BIN};
+use crate::ctx::{Ctx, DaemonGuard, PIN_ROOT, TRUEROOT_BIN};
 
 pub const SCENARIOS: &[Scenario] = &[
     s(
@@ -59,6 +67,11 @@ pub const SCENARIOS: &[Scenario] = &[
     t2(
         "response_idle_fork_cost_reported",
         response_idle_fork_cost_reported,
+    ),
+    t2("response_mark_scope", response_mark_scope),
+    t2(
+        "response_dry_run_leaves_no_mark",
+        response_dry_run_leaves_no_mark,
     ),
 ];
 
@@ -1115,6 +1128,175 @@ fn response_idle_fork_cost_reported(ctx: &Ctx) -> Result<()> {
         attached?
     );
     Ok(())
+}
+
+const PROBE: &str = "/run/w5-probe-";
+
+/// A tagged session whose root runs `helper fork-probe` into
+/// `PROBE<name>`; returns it with its session as the kernel holds it.
+fn probe_session(ctx: &Ctx, name: &str) -> Result<(Child, SessionRef)> {
+    use std::os::fd::AsRawFd;
+    let file = format!("{PROBE}{name}");
+    let _ = fs::remove_file(&file);
+    let (child, _) = tagged_session(
+        ctx,
+        &format!("exec trueroot-vmtest helper fork-probe {file}"),
+    )?;
+    wait_for("the probe's first line", || {
+        fs::read_to_string(&file).is_ok_and(|t| !t.is_empty())
+    })?;
+    let storage = MapData::from_pin(Path::new(PIN_ROOT).join("maps").join(maps::TASK_LINEAGE))
+        .map(TaskStorageMap::new)
+        .context("opening TASK_LINEAGE")?;
+    let fd = pidfd_open(child.id()).context("pidfd_open")?;
+    let session = storage
+        .get(fd.as_raw_fd())
+        .context("reading the probe's task storage")?
+        .context("the probe has no lineage")?
+        .agent_session;
+    ensure!(session.root_tgid != 0, "the probe has no agent session");
+    Ok((child, session))
+}
+
+/// The outcome of a fork the probe `name` started after this call: the
+/// line after the next one, since the next attempt may already be under
+/// way.
+fn probe_next(name: &str) -> Result<String> {
+    let file = format!("{PROBE}{name}");
+    let lines = || fs::read_to_string(&file).map_or(0, |t| t.lines().count());
+    let have = lines();
+    wait_for("two more probe lines", || lines() >= have + 2)?;
+    let text = fs::read_to_string(&file).context("reading the probe file")?;
+    Ok(text.lines().last().unwrap_or_default().to_owned())
+}
+
+fn end_probes(children: Vec<Child>) {
+    for mut c in children {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+    for name in ["a", "b"] {
+        let _ = fs::remove_file(format!("{PROBE}{name}"));
+    }
+}
+
+fn resp_active() -> Result<u32> {
+    let pin = Path::new(PIN_ROOT).join("maps").join(maps::RESP_ACTIVE);
+    let data = MapData::from_pin(&pin).with_context(|| format!("opening {}", pin.display()))?;
+    let a: Array<MapData, u32> = Array::try_from(Map::Array(data)).context("RESP_ACTIVE")?;
+    a.get(&0, 0).context("reading RESP_ACTIVE")
+}
+
+/// What a mark may refuse, and what removes it. With a live hold mark on
+/// session A: A's fork fails with `EPERM` and A lives; session B (lineage,
+/// no mark) and the harness (no lineage) fork as before. An expired mark
+/// refuses nothing. A mark that is in the maps when a daemon starts is
+/// removed by it, with `response_enabled` off as well, and A forks again.
+fn response_mark_scope(ctx: &Ctx) -> Result<()> {
+    let d = begin(ctx, ENABLED)?;
+    let mut children = Vec::new();
+    let result = mark_scope(ctx, d, &mut children);
+    end_probes(children);
+    let _ = command(&["pkill", "-KILL", "-f", PROBE]).status();
+    result.and_then(end)
+}
+
+fn mark_scope(ctx: &Ctx, d: DaemonGuard, children: &mut Vec<Child>) -> Result<DaemonGuard> {
+    const EPERM: &str = "errno 1";
+    const LEASE_NS: u64 = 120_000_000_000;
+    let (a, sa) = probe_session(ctx, "a")?;
+    let a_pid = a.id();
+    children.push(a);
+    let (b, sb) = probe_session(ctx, "b")?;
+    children.push(b);
+    ensure!(sa != sb, "both probes share a session");
+    let status = ctx.status_json()?;
+    ensure!(
+        status["hooks_attached"]
+            .as_array()
+            .is_some_and(|h| h.iter().any(|x| x == FORK_HOOK)),
+        "{FORK_HOOK} is not attached: {}",
+        status["hooks_attached"]
+    );
+    let now = || SystemClock.boot_ns().context("boot clock");
+    let mut marks = PinnedMarks::open(&PinLayout::default()).context("opening the mark maps")?;
+    ensure!(probe_next("a")? == "ok", "A cannot fork before any mark");
+
+    marks
+        .put(sa, RESP_MODE_HOLD, now()? + LEASE_NS)
+        .map_err(anyhow::Error::msg)?;
+    let got = probe_next("a")?;
+    ensure!(got == EPERM, "live hold mark: A's fork: {got}");
+    ensure!(alive(a_pid), "a hold mark killed A");
+    let got = probe_next("b")?;
+    ensure!(got == "ok", "live mark on A: B's fork: {got}");
+    ensure!(
+        command(&["true"]).status().is_ok_and(|s| s.success()),
+        "live mark on A: the harness cannot fork"
+    );
+    let denied = marks.get(sa).map_or(0, |m| m.denied_forks);
+    ensure!(denied > 0, "denied_forks is {denied}");
+
+    marks
+        .put(sa, RESP_MODE_HOLD, now()?.saturating_sub(1))
+        .map_err(anyhow::Error::msg)?;
+    let got = probe_next("a")?;
+    ensure!(got == "ok", "expired mark: A's fork: {got}");
+
+    // A daemon that dies leaves its mark; the next one removes it.
+    marks
+        .put(sa, RESP_MODE_HOLD, now()? + LEASE_NS)
+        .map_err(anyhow::Error::msg)?;
+    let got = probe_next("a")?;
+    ensure!(got == EPERM, "renewed mark: A's fork: {got}");
+    drop(d);
+    let got = probe_next("a")?;
+    ensure!(got == EPERM, "daemon killed, lease live: A's fork: {got}");
+    let (d, _) = start_ready(ctx, "", &[])?;
+    let left = marks.all();
+    ensure!(left.is_empty(), "marks after a restart: {left:?}");
+    let n = resp_active()?;
+    ensure!(n == 0, "RESP_ACTIVE after a restart: {n}");
+    let got = probe_next("a")?;
+    ensure!(got == "ok", "after a restart: A's fork: {got}");
+    Ok(d)
+}
+
+/// A dry run of `kill-lineage` writes no mark: none is in the maps after
+/// it, `RESP_ACTIVE` is 0, and the session's member forks through it and
+/// lives.
+fn response_dry_run_leaves_no_mark(ctx: &Ctx) -> Result<()> {
+    let d = begin(ctx, ENABLED)?;
+    let mut children = Vec::new();
+    let result = (|| {
+        let (a, sa) = probe_session(ctx, "a")?;
+        let pid = a.id();
+        children.push(a);
+        let marks = PinnedMarks::open(&PinLayout::default()).context("opening the mark maps")?;
+        let pid_arg = pid.to_string();
+        let out = ctx.trueroot_cli(&["kill-lineage", "--pid", &pid_arg, "--dry-run", "--json"]);
+        ensure!(
+            out.status.code() == Some(0),
+            "kill-lineage --dry-run: {}",
+            show_out(&out)
+        );
+        let r: Response = serde_json::from_slice(&out.stdout).context("parsing the reply")?;
+        ensure!(r.mode == Mode::Audit, "mode {:?}", r.mode);
+        ensure!(r.members.is_some_and(|n| n >= 1), "members {:?}", r.members);
+        let left = marks.all();
+        ensure!(left.is_empty(), "marks after a dry run: {left:?}");
+        ensure!(marks.get(sa).is_none(), "the session is marked");
+        let n = resp_active()?;
+        ensure!(n == 0, "RESP_ACTIVE after a dry run: {n}");
+        let got = probe_next("a")?;
+        ensure!(got == "ok", "after a dry run: A's fork: {got}");
+        ensure!(alive(pid), "the dry run killed the member");
+        Ok(())
+    })();
+    end_probes(children);
+    let _ = command(&["pkill", "-KILL", "-f", PROBE]).status();
+    let r = end(d);
+    result.and(r)
 }
 
 /// How often the kernel has skipped `trueroot_fork` since it was loaded: a

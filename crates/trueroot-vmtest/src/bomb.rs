@@ -1,6 +1,7 @@
 //! `helper fork-bomb` and `helper clone-loop <vfork|clone3|thread>`: a
 //! process that creates tasks without limit, for the response scenarios
-//! (K-RESP-1). Every task it creates does the same, except under `vfork`,
+//! (K-RESP-1); and `helper fork-probe <file>`, which forks slowly and
+//! writes down how each attempt went. Every task it creates does the same, except under `vfork`,
 //! where the child cannot.
 //!
 //! It refuses to start unless its own cgroup has a numeric `pids.max`: the
@@ -136,5 +137,39 @@ fn threads() -> ! {
         if made.is_err() {
             pause();
         }
+    }
+}
+
+/// `helper fork-probe <file>`: forks every 100 ms and appends `ok` or
+/// `errno <n>` to `file`, one line per attempt, until it is killed. The
+/// child exits at once.
+pub fn probe(file: &str) -> ExitCode {
+    use std::io::Write;
+    loop {
+        // SAFETY: the child makes one system call and is gone.
+        let pid = unsafe { libc::fork() };
+        let line = match pid {
+            // SAFETY: `_exit` takes a status and does not return.
+            0 => unsafe { libc::_exit(0) },
+            -1 => {
+                let e = std::io::Error::last_os_error();
+                format!("errno {}\n", e.raw_os_error().unwrap_or(0))
+            }
+            _ => {
+                // SAFETY: reaps the child just made; a null status is allowed.
+                unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
+                "ok\n".to_owned()
+            }
+        };
+        let written = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(file)
+            .and_then(|mut f| f.write_all(line.as_bytes()));
+        if let Err(e) = written {
+            eprintln!("trueroot-vmtest: fork-probe: {file}: {e}");
+            return ExitCode::from(1);
+        }
+        std::thread::sleep(Duration::from_millis(100));
     }
 }
