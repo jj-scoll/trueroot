@@ -1571,12 +1571,25 @@ File integrity (W3) is off unless `fim_enabled = true`.
   thread and the `kill-lineage` command run at the default scheduling
   priority. A session with thousands of runnable tasks on a host with
   few CPUs leaves them a small share: on a 2-CPU VM a session of 2000
-  threads that all create threads held a kill off for tens of seconds. The mark that refuses the session's forks is
-  written first, before the members are listed, so what the daemon needs
-  the CPU for before the session stops growing is small; the request
-  still has to reach the daemon, and the rounds that kill the members
-  still wait their turn. A kill that has not finished by
-  `kill_deadline_s` answers `pending` and goes on.
+  threads that all create threads held a kill off for tens of seconds.
+  The mark that refuses the session's forks is written first, before the
+  members are listed, so what the daemon needs the CPU for before the
+  session stops growing is small; the request still has to reach the
+  daemon, and the rounds that kill the members still wait their turn. A
+  kill that has not finished by `kill_deadline_s` answers `pending` and
+  goes on.
+- **A kill refused after its mark has already acted.** Everything that
+  decides whether the request is allowed runs before the mark is
+  written: the requester is root and not itself in a tagged session, the
+  target resolves to a session, that session is not the zero session or
+  the daemon's own, and no other kill holds it (`Executor::answer`,
+  `Executor::doom`). A request can still be refused after the mark:
+  the listing fails, the session has no live member, or the signaller
+  cannot be opened. While the mark was in place the kernel refused the
+  session's forks, and a member that tried to fork was sent SIGKILL
+  (`trueroot_rfork`). The mark is then removed and its counters are
+  dropped with it: neither the reply nor the `refused` event reports
+  the forks denied or the members killed that way.
 - **An old 6.1 kernel can skip the hook too.** The kernel exempts LSM
   programs from that skip in mainline 6.2 and later, in the 6.1 stable
   series from 6.1.54 (6.1.53 does not have it), and in

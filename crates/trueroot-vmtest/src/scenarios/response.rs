@@ -1568,7 +1568,7 @@ fn sunreclaim_kb() -> Result<u64> {
 
 /// The growth of `SUnreclaim` (kB, may be negative) over `n` forks of a
 /// tagged process that all fail after `task_alloc`, with a daemon started
-/// with `extra`.
+/// with `extra`: from before the forks to its lowest in the 6 s after.
 fn failed_forks_growth_kb(ctx: &Ctx, n: u64, extra: &[&str]) -> Result<i64> {
     const FILE: &str = "/run/w5-fork-fail";
     fresh()?;
@@ -1596,7 +1596,13 @@ fn failed_forks_growth_kb(ctx: &Ctx, n: u64, extra: &[&str]) -> Result<i64> {
         let done = wait_for("the failed forks", || Path::new(FILE).exists());
         // Else `task_alloc` wrote nothing and the comparison shows nothing.
         let tagged = stored_lineage(child.id());
-        let after = sunreclaim_kb();
+        // The lowest reading over 6 s: the kernel frees task storage after
+        // an RCU grace period and can hold a batch for 5 s before it does.
+        let mut after = sunreclaim_kb();
+        for _ in 0..12 {
+            sleep(Duration::from_millis(500));
+            after = after.and_then(|least| Ok(least.min(sunreclaim_kb()?)));
+        }
         let failed = fs::read_to_string(FILE).unwrap_or_default();
         let _ = child.kill();
         let _ = child.wait();
