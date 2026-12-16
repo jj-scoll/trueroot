@@ -838,17 +838,17 @@ mod daemon_side {
         };
         let deny = policy("deny");
         assert_eq!(
-            tamper_of(vec![Tamper::LinksRemoved], &deny, false, false),
+            tamper_of(vec![Tamper::LinksRemoved], &deny, false, false, &[]),
             [Tamper::LinksRemoved, Tamper::ObjectInTwoClasses]
         );
         let mut s = open_status();
-        s.tamper = tamper_of(vec![], &deny, false, false);
+        s.tamper = tamper_of(vec![], &deny, false, false, &[]);
         let e = CoverageTracker::new(INTERVAL, clock())
             .tick(snapshot_from_status(&s, (0, 0), vec![], Enforce::Off))
             .unwrap();
         assert_eq!(cov(&e).status, CoverageStatus::Degraded);
         assert_eq!(cov(&e).tamper, [Tamper::ObjectInTwoClasses]);
-        assert!(tamper_of(vec![], &policy("allow"), false, false).is_empty());
+        assert!(tamper_of(vec![], &policy("allow"), false, false, &[]).is_empty());
     }
 
     /// EDR item 4: ring records that were reserved and never delivered
@@ -862,15 +862,15 @@ mod daemon_side {
         use trueroot::status::PolicyStatus;
         let none = PolicyStatus::default();
         assert_eq!(
-            tamper_of(vec![], &none, false, true),
+            tamper_of(vec![], &none, false, true, &[]),
             [Tamper::CanaryMissing]
         );
         assert_eq!(
-            tamper_of(vec![], &none, true, true),
+            tamper_of(vec![], &none, true, true, &[]),
             [Tamper::RingGap, Tamper::CanaryMissing]
         );
         let mut s = open_status();
-        s.tamper = tamper_of(vec![], &none, false, true);
+        s.tamper = tamper_of(vec![], &none, false, true, &[]);
         let e = CoverageTracker::new(INTERVAL, clock())
             .tick(snapshot_from_status(&s, (0, 0), vec![], Enforce::Off))
             .unwrap();
@@ -878,20 +878,93 @@ mod daemon_side {
         assert_eq!(cov(&e).tamper, [Tamper::CanaryMissing]);
     }
 
+    /// Item 8 E: the hook-site integrity run's tamper comes last and is
+    /// not repeated; its checks ride on the coverage event. A watch-list
+    /// finding (a legitimate tracer makes one) is reported at once and
+    /// does not degrade.
+    #[test]
+    fn integrity_tamper_and_checks_are_reported() {
+        use trueroot::coverage::tamper_of;
+        use trueroot::status::PolicyStatus;
+        use trueroot_events::{IntegrityCheck, IntegrityCoverage};
+        let none = PolicyStatus::default();
+        assert_eq!(
+            tamper_of(vec![], &none, false, false, &[Tamper::SymbolViewFiltered]),
+            [Tamper::SymbolViewFiltered]
+        );
+        assert_eq!(
+            tamper_of(
+                vec![Tamper::LinksRemoved],
+                &none,
+                true,
+                true,
+                &[
+                    Tamper::TraceViewFiltered,
+                    Tamper::SymbolViewFiltered,
+                    Tamper::TraceViewFiltered
+                ]
+            ),
+            [
+                Tamper::LinksRemoved,
+                Tamper::RingGap,
+                Tamper::CanaryMissing,
+                Tamper::TraceViewFiltered,
+                Tamper::SymbolViewFiltered
+            ]
+        );
+        let integrity = |state: &str| {
+            Some(IntegrityCoverage {
+                checked_at: clock().now_utc(),
+                checks: vec![IntegrityCheck {
+                    name: "watch_list".into(),
+                    state: state.into(),
+                    detail: String::new(),
+                }],
+            })
+        };
+        let mut tracker = CoverageTracker::new(INTERVAL, clock());
+        let mut s = open_status();
+        let first = tracker
+            .tick(snapshot_from_status(&s, (0, 0), vec![], Enforce::Off))
+            .unwrap();
+        assert_eq!(cov(&first).integrity, None);
+        // The first run arriving clean is not news.
+        s.integrity = integrity("clean");
+        assert!(
+            tracker
+                .tick(snapshot_from_status(&s, (0, 0), vec![], Enforce::Off))
+                .is_none()
+        );
+        s.integrity = integrity("finding");
+        let e = tracker
+            .tick(snapshot_from_status(&s, (0, 0), vec![], Enforce::Off))
+            .unwrap();
+        assert_eq!(cov(&e).integrity, s.integrity);
+        assert_eq!(cov(&e).status, cov(&first).status);
+        assert!(
+            tracker
+                .tick(snapshot_from_status(&s, (0, 0), vec![], Enforce::Off))
+                .is_none()
+        );
+    }
+
     #[test]
     fn a_ring_gap_is_tamper() {
         use trueroot::coverage::tamper_of;
         use trueroot::status::PolicyStatus;
         let none = PolicyStatus::default();
-        assert_eq!(tamper_of(vec![], &none, true, false), [Tamper::RingGap]);
         assert_eq!(
-            tamper_of(vec![Tamper::LinksRemoved], &none, true, false),
+            tamper_of(vec![], &none, true, false, &[]),
+            [Tamper::RingGap]
+        );
+        assert_eq!(
+            tamper_of(vec![Tamper::LinksRemoved], &none, true, false, &[]),
             [Tamper::LinksRemoved, Tamper::RingGap]
         );
-        assert!(tamper_of(vec![], &none, false, false).is_empty());
+        assert!(tamper_of(vec![], &none, false, false, &[]).is_empty());
         let mut s = open_status();
         s.drops.seq_gap = 2;
-        s.tamper = tamper_of(vec![], &none, true, false);
+        s.tamper = tamper_of(vec![], &none, true, false, &[]);
         let e = CoverageTracker::new(INTERVAL, clock())
             .tick(snapshot_from_status(&s, (0, 0), vec![], Enforce::Off))
             .unwrap();

@@ -545,6 +545,10 @@ pub struct Status {
     /// The exec canary (item 8 D); absent when it is off or not started.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub canary: Option<CanaryStatus>,
+    /// The latest hook-site integrity run (item 8 E); absent while
+    /// `integrity_interval_s` is 0 and until the first run finishes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integrity: Option<trueroot_events::IntegrityCoverage>,
 }
 
 /// `status.json` `canary`: the last verdict and the counters since start.

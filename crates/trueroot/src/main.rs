@@ -109,6 +109,11 @@ enum Cmd {
         /// attached before or after trueroot's.
         #[arg(long, hide = true, value_parser = ["before", "after"])]
         test_extra_bprm: Option<String>,
+        /// VM tests only: the hook-site integrity checks read the kernel's
+        /// views (`proc/kallsyms`, `sys/kernel/tracing/enabled_functions`,
+        /// ...) under this directory instead of `/`.
+        #[arg(long, hide = true, value_name = "DIR")]
+        test_integrity_root: Option<PathBuf>,
     },
     /// Unpin trueroot's links if the daemon is dead and its heartbeat stale.
     Watchdog {
@@ -854,6 +859,7 @@ fn main() -> ExitCode {
             test_boot_id,
             test_extra_bprm,
             test_sigma_delay_ms,
+            test_integrity_root,
         } => daemon::run(
             &config,
             &trueroot::loader::TestSwitches {
@@ -868,6 +874,7 @@ fn main() -> ExitCode {
                 extra_bprm: test_extra_bprm,
                 sigma_delay_ms: test_sigma_delay_ms,
                 av_crash_marker: test_av_crash_marker,
+                integrity_root: test_integrity_root,
             },
         ),
         Cmd::Watchdog { once: _, config } => Config::load(&config)
