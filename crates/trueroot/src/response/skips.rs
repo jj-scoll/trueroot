@@ -16,11 +16,22 @@ const FORK_PROGRAM: &str = "trueroot_fork";
 pub struct ForkSkips(ProgramFd);
 
 impl ForkSkips {
-    /// `None` when no loaded program has the name, or it cannot be opened.
-    pub fn open() -> Option<Self> {
+    /// The fork program of `ebpf`, the object this daemon loaded. Not a
+    /// lookup by name: after a restart the previous daemon's program can
+    /// still be listed, detached, with a count that never moves.
+    pub fn of(ebpf: &aya::Ebpf) -> Option<Self> {
+        let fd = ebpf.program(FORK_PROGRAM)?.fd().ok()?;
+        fd.try_clone().ok().map(Self)
+    }
+
+    /// For the test harness, which has no object: the newest loaded
+    /// program with the name. `None` when there is none or it cannot be
+    /// opened.
+    pub fn newest_loaded() -> Option<Self> {
         let info = aya::programs::loaded_programs()
             .flatten()
-            .find(|i| i.name_as_str() == Some(FORK_PROGRAM))?;
+            .filter(|i| i.name_as_str() == Some(FORK_PROGRAM))
+            .max_by_key(aya::programs::ProgramInfo::id)?;
         info.fd().ok().map(Self)
     }
 
