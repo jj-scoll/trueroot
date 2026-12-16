@@ -109,6 +109,11 @@ rustPlatform.buildRustPackage {
     # cargoSetupHook asks libsqlite3-sys for a system SQLite; the static
     # build needs rusqlite's `bundled` copy, as in `cargo xtask dist`.
     unset LIBSQLITE3_SYS_USE_PKG_CONFIG
+    # It also points tikv-jemalloc-sys at a system jemalloc (a placeholder
+    # path); build the vendored one statically instead, as `cargo xtask dist`
+    # does, with its arm64 page size (xtask/src/dist.rs).
+    unset JEMALLOC_OVERRIDE
+    ${lib.optionalString (lib.hasPrefix "aarch64" target) "export JEMALLOC_SYS_WITH_LG_PAGE=16"}
     cargo zigbuild --release --offline --target ${target} \
       --package trueroot --package trueroot-vmtest
     runHook postBuild
