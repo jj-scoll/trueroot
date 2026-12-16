@@ -809,11 +809,25 @@ fn plan_predicts_enforced_denials(ctx: &Ctx) -> Result<()> {
             .as_u64()
             .unwrap_or(0)
     };
+    // The group that ends at this scenario's open. The store outlives the
+    // daemon, so the window also holds the canary opens of scenarios that
+    // ran earlier in the same VM, and the largest group may be theirs.
+    let own = |v: &serde_json::Value| {
+        canary(&v["rules"])["groups"]
+            .as_array()
+            .and_then(|groups| {
+                groups
+                    .iter()
+                    .find(|g| g["last"].as_str().and_then(|t| t.parse().ok()) == Some(e.timestamp))
+            })
+            .cloned()
+            .unwrap_or_default()
+    };
     let deadline = Instant::now() + Duration::from_secs(15);
     let (out, report) = loop {
         let out = ctx.trueroot_cli(&args);
         let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
-        if (records(&report) > 0 && recorded(&report) > 0) || Instant::now() >= deadline {
+        if (!own(&report).is_null() && recorded(&report) > 0) || Instant::now() >= deadline {
             break (out, report);
         }
         sleep(Duration::from_millis(100));
@@ -832,7 +846,12 @@ fn plan_predicts_enforced_denials(ctx: &Ctx) -> Result<()> {
         rule["rule"] == "enforce.canary" && rule["mode"] == "enforce" && records(&report) > 0,
         "plan does not list the open under the candidate's rule: {rule}"
     );
-    let group = &rule["groups"][0];
+    let group = &own(&report);
+    ensure!(
+        !group.is_null(),
+        "no group ends at the open of {}: {rule}",
+        e.timestamp
+    );
     ensure!(
         group["path"] == CANARY
             && group["hook"] == "file_open"
