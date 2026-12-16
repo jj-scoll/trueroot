@@ -911,6 +911,12 @@ opposite verdict.
   inside an hour is raised about ten seconds after the third, not at
   once: every reading in the window has to agree, because an exec in
   flight between the two count points moves one reading.
+- **Each verdict and each daemon restart re-arms the full threshold.** A
+  verdict moves the references to the gap it was raised at, and a
+  restarted daemon takes the gap it finds as its baseline, so 2 more
+  execs (4 on `begin_new_exec`) can be hidden right after either without
+  a second verdict. The first one stays in `last_tamper` until the
+  restart.
 - **A skipped trampoline run is forgiven, and is slack for an attacker.**
   The kernel does not run a trampoline program that is already running on
   that CPU (a task preempted inside it while another execs), and counts
@@ -927,16 +933,25 @@ opposite verdict.
   (`strace -f` behind on a parallel build, `gdb` with `catch exec`), so
   the gap is low by one for each. When a fall reaches the threshold the
   daemon counts the tasks in a tracing stop (`/proc/<pid>/stat` state
-  `t`) and raises `trampoline_starved` only for what they do not explain;
-  a window that may be held execs is not kept as a reference, so the
-  resume is not `hook_starved`. Any tracing stop counts, not only an
-  exec stop, so each stopped tracee on the host hides one starved
-  trampoline run; the count is taken a moment after the reading, so a
-  tracer that releases its tracees in between can still raise a false
-  `trampoline_starved`; and fewer than 3 execs held for over an hour
-  become the reference, so their release together with other drift can
-  raise a false `hook_starved`. `/proc` is read only while the gap is
-  down by the threshold, once a second.
+  `t`) and raises `trampoline_starved` only for what they do not explain.
+  A window that may be held execs is never a reference, so the resume is
+  not `hook_starved`: the first reference is taken as if every task
+  stopped at that moment had resumed (execs parked across a daemon
+  restart are not the baseline), and after that, while the gap is below
+  the newest reference and any task is in a tracing stop, no reference
+  is taken and none is dropped. The hour does not run in that state: the
+  references stop ageing, so for as long as it lasts the threshold is a
+  budget again, in both directions, and a stopped tracee that is not in
+  an exec keeps it so for as long as the gap stays below that
+  reference. Any tracing stop counts, not only an exec stop, so each
+  stopped tracee on the host hides one starved trampoline run, and one
+  that is stopped when the daemon starts sets the first reference one
+  too high, which costs `hook_starved` that much sensitivity until it
+  resumes. The count is taken a moment after the reading, so a tracer
+  that releases its tracees in between can still raise a false
+  `trampoline_starved`. `/proc` is read once when the first reference is
+  taken, once a second while the gap is down by the threshold, and once
+  a minute while it is below the newest reference at all.
 - **Noise in the first ten readings costs sensitivity in one direction**
   for the first hour. The reference keeps that window's highest and
   lowest gap, so execs in flight then make `trampoline_starved` (on
