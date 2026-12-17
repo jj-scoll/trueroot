@@ -30,7 +30,10 @@ let
     }
   );
 
-  pkg = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
+  # The VM test build: the scenarios pass the daemon's `--test-*` switches,
+  # which the package leaves out. The module runs it too, so the test
+  # builds trueroot once.
+  pkg = self.packages.${pkgs.stdenv.hostPlatform.system}.default.override { vmTests = true; };
 
   # The shipped catalogue plus lt-agent, found by name in the shipped
   # search paths (`/run/current-system/sw/bin` among them).
@@ -79,6 +82,7 @@ testPkgs.testers.runNixOSTest {
 
       services.trueroot = {
         enable = true;
+        package = pkg;
         inherit catalogue policy;
       };
 

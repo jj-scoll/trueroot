@@ -1,6 +1,6 @@
 //! Developer automation: `cargo xtask dist`, `cargo xtask size`,
-//! `cargo xtask vmtest`, `cargo xtask bench`, `cargo xtask dogfood-report`, `cargo xtask failure-table-check`
-//! and `cargo xtask sigma-boundary-check`.
+//! `cargo xtask vmtest`, `cargo xtask bench`, `cargo xtask dogfood-report`, `cargo xtask failure-table-check`,
+//! `cargo xtask sigma-boundary-check` and `cargo xtask test-switch-check`.
 
 mod bench;
 // The scenario-claims table, shared with `trueroot-vmtest` (no `crate::`
@@ -13,6 +13,7 @@ mod dogfood_report;
 mod failure_table;
 mod sigma_boundary;
 mod size;
+mod test_switches;
 mod vmtest;
 
 use std::path::PathBuf;
@@ -28,6 +29,7 @@ const USAGE: &str = "usage:
   cargo xtask dogfood-report --host <user@host> [--since 7d] [--ssh-config <path>]
   cargo xtask failure-table-check
   cargo xtask sigma-boundary-check
+  cargo xtask test-switch-check <binary>
 
   --distro takes one leg, a comma-separated list (debian12,alma9) or all.
   bench runs one leg at a time on trueroot-bench-<distro>-<tag> instances and
@@ -47,7 +49,10 @@ const USAGE: &str = "usage:
   building them (CI builds them once for every leg).
   size reports SQLite's share of the dist trueroot binary (K-STORE-3); run dist first.
   sigma-boundary-check proves the sigma-eval dependency compiles in nothing
-  from outside its own crate directory (skipped while there is none).";
+  from outside its own crate directory (skipped while there is none).
+  dist builds without the `vm-tests` feature and fails if the trueroot it
+  built names a daemon `--test-*` switch; vmtest and bench build with it.
+  test-switch-check runs that check on <binary>.";
 
 fn main() -> ExitCode {
     match run(std::env::args().skip(1).collect()) {
@@ -66,13 +71,13 @@ fn run(args: Vec<String>) -> Result<ExitCode> {
     match cmd.as_str() {
         "dist" => {
             let mut flags = Flags::parse(rest, &["--target"])?;
-            match flags.take("--target") {
-                Some(t) => dist::build(dist::target(&t)?)?,
-                None => {
-                    for t in dist::TARGETS {
-                        dist::build(t)?;
-                    }
-                }
+            let targets = match flags.take("--target") {
+                Some(t) => vec![dist::target(&t)?],
+                None => dist::TARGETS.to_vec(),
+            };
+            for t in targets {
+                dist::build(t, false)?;
+                test_switches::check(&dist::release_dir(t).join("trueroot"))?;
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -173,6 +178,10 @@ fn run(args: Vec<String>) -> Result<ExitCode> {
             }
             sigma_boundary::run(&workspace_root())
         }
+        "test-switch-check" => match rest {
+            [bin] => test_switches::run(std::path::Path::new(bin)),
+            _ => bail!("test-switch-check takes one binary path\n{USAGE}"),
+        },
         "-h" | "--help" | "help" => {
             println!("{USAGE}");
             Ok(ExitCode::SUCCESS)

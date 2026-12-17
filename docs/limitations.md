@@ -1427,8 +1427,10 @@ A Wazuh agent can ship the forward feed with this `ossec.conf` block
   thread behind a 1024-event queue. When the queue is full an exec is not
   evaluated: it is counted in `pipeline.sigma.dropped_input` (and in
   coverage `detection.unevaluated`, which reads `degraded`), while the
-  store, the ECS feed and the verdicts keep every event. The hidden,
-  test-only `--test-sigma-delay-ms` slows every evaluation to force this.
+  store, the ECS feed and the verdicts keep every event. The test-only
+  `--test-sigma-delay-ms` slows every evaluation to force this; like every
+  daemon `--test-*` switch it exists only in the VM test build (the
+  `vm-tests` feature), not in a release binary.
 - **The forward feed is lossy over its rate.** Alert lines past
   `forward_rate_bytes_per_s` are dropped and counted
   (`pipeline.forward.dropped_rate`, coverage `userspace_drops.alerts`,
