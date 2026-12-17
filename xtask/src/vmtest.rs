@@ -588,7 +588,8 @@ pub fn run(
     let bin_dir = match prebuilt {
         Some(dir) => prebuilt_dir(dir)?,
         None => {
-            dist::build(target)?;
+            // The scenarios pass the daemon's `--test-*` switches.
+            dist::build(target, true)?;
             workspace_root().join("target").join(target).join("release")
         }
     };

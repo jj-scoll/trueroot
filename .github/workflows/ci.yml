@@ -217,6 +217,7 @@ jobs:
           primary-key: nix-devshell-${{ runner.os }}-${{ steps.nixver.outputs.v }}-${{ hashFiles('flake.nix', 'flake.lock') }}
           restore-prefixes-first-match: nix-devshell-${{ runner.os }}-${{ steps.nixver.outputs.v }}-
           save: false
+      # Fails if the trueroot it built names a daemon `--test-*` switch.
       - name: build
         run: nix develop -c cargo xtask dist --target ${{ matrix.target }}
       - name: size
@@ -234,7 +235,9 @@ jobs:
 
   # Builds what the vm legs stage, once: static x86_64 musl trueroot and
   # trueroot-vmtest (the stripped `cargo zigbuild` that `cargo xtask dist`
-  # runs last, xtask/src/dist.rs) and a static xtask to drive the leg.
+  # runs last, xtask/src/dist.rs, plus the `vm-tests` feature: the scenarios
+  # pass the daemon's `--test-*` switches, which dist leaves out) and a
+  # static xtask to drive the leg.
   build:
     needs: [changes, launch]
     if: ${{ !cancelled() && needs.changes.outputs.code == 'true' && (needs.launch.result == 'success' || needs.launch.result == 'skipped') }}
@@ -258,7 +261,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: build
         run: |
-          nix develop -c cargo zigbuild --release --target x86_64-unknown-linux-musl --package trueroot --package trueroot-vmtest
+          nix develop -c cargo zigbuild --release --target x86_64-unknown-linux-musl --package trueroot --package trueroot-vmtest --features trueroot/vm-tests
           # Its own invocation, so xtask's dependency features cannot change the binaries above.
           nix develop -c cargo zigbuild --release --target x86_64-unknown-linux-musl --package xtask
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
