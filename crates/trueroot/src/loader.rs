@@ -133,8 +133,10 @@ fn test_reject_for<'a>(hook: &'a str, test_reject: Option<&'a str>) -> Option<&'
 /// Linux 6.4 on. The twin writes task storage for a task that
 /// `copy_process` can still fail to create. Without the BPF LSM, whose
 /// `task_free` hook frees it, only `free_task` does, and it does so from
-/// 6.4 on; on an older kernel each such fork would leave the storage
-/// allocated. A version that could not be read is `(0, 0, 0)`.
+/// 6.4 on (b0fd1852bcc2, "bpf: Fix UAF in task local storage"); on an
+/// older kernel each such fork would leave the storage allocated with a
+/// freed task as its owner. A version that could not be read is
+/// `(0, 0, 0)`.
 fn inherit_twin_fits(kernel: (u32, u32, u32)) -> bool {
     kernel >= (6, 4, 0)
 }
@@ -4076,7 +4078,8 @@ mod tests {
     /// Without the BPF LSM, a fork that fails after `security_task_alloc`
     /// frees the task storage the twin wrote only from Linux 6.4 on
     /// (`free_task` calls `bpf_task_storage_free`); before, it would stay
-    /// allocated. An unreadable version is treated as old.
+    /// allocated with a freed task as its owner. An unreadable version is
+    /// treated as old.
     #[test]
     fn inherit_twin_fits_linux_6_4_and_later() {
         for (kernel, want) in [

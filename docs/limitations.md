@@ -1792,7 +1792,10 @@ File integrity (W3) is off unless `fim_enabled = true`.
   which a failed fork reaches; before, in `__put_task_struct`, which it
   does not, and only the BPF LSM's `task_free` hook frees it there.
   Without the BPF LSM that hook is absent, so on an older kernel every
-  failed fork of a tagged task would leave its storage allocated. The
+  failed fork of a tagged task would leave its storage allocated with a
+  freed task as its owner. "bpf: Fix UAF in task local storage"
+  (b0fd1852bcc2, first in 6.4; also in stable 5.15.117, 6.1.34 and
+  6.3.8) is the kernel change that frees it in `free_task`. The
   twin is therefore attached from Linux 6.4 only, by version number, and
   below that the fork program alone gives a child its lineage. The twin
   is in neither `hooks_attached` nor `hooks_failed`; what says so is one
@@ -1853,13 +1856,6 @@ File integrity (W3) is off unless `fim_enabled = true`.
   from the kernel sources and changelogs; it has not been measured on a
   trueroot host. The daemon does not detect an affected kernel and does
   not warn about one.
-- **Before 6.4 a failed fork would leave the twin's storage with a
-  freed owner.** This corrects "leave its storage allocated" in the
-  fentry twin entry above: on a kernel without "bpf: Fix UAF in task
-  local storage" (b0fd1852bcc2, first in 6.4; also in stable 5.15.117,
-  6.1.34 and 6.3.8) the storage is not only left allocated, its owner is
-  a task the kernel has freed. That is why the twin is withheld below
-  6.4. Read from the kernel sources, not measured.
 - **A session that takes the CPU slows its own kill.** The response
   thread and the `kill-lineage` command run at the default scheduling
   priority. A session with thousands of runnable tasks on a host with
