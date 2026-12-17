@@ -95,6 +95,10 @@ pub const SCENARIOS: &[Scenario] = &[
         distros: &["ubuntu2404-nolsm"],
         run: response_inherit_twin_below_t2,
     },
+    s(
+        "response_inherit_program_rejected",
+        response_inherit_program_rejected,
+    ),
 ];
 
 const fn s(name: &'static str, run: fn(&Ctx) -> Result<()>) -> Scenario {
@@ -1708,6 +1712,185 @@ fn response_inherit_twin_below_t2(ctx: &Ctx) -> Result<()> {
         "{N} failed forks grew SUnreclaim by {with} kB with {INHERIT_TWIN} attached, {without} kB without"
     );
     Ok(())
+}
+
+/// The reason `status.json` gives for the failed `hook` (`hook_reasons`).
+fn hook_reason(status: &serde_json::Value, hook: &str) -> Option<String> {
+    let pair = status["hook_reasons"]
+        .as_array()?
+        .iter()
+        .find(|pair| pair[0] == hook)?;
+    pair[1].as_str().map(str::to_owned)
+}
+
+/// A daemon started with `--test-reject-program <reject>`, where `reject`
+/// is the inherit-only program or its twin: the verifier refuses that
+/// program and every lineage writer at `task_alloc` tried before it.
+/// `failed` are the writers that must be in `hooks_failed`, each with the
+/// reason of a rejection, and `twin` says whether the twin must be
+/// attached; a writer that is neither is not attempted or is withheld from
+/// this kernel. The daemon still starts (at T2 on a T2 leg), the fork
+/// program is attached, `response.inheritance` lists what is attached, and
+/// a coverage event reads `degraded` and carries the rejection. `then`
+/// runs with the daemon up.
+fn inherit_rejected(
+    ctx: &Ctx,
+    reject: &str,
+    failed: &[&str],
+    twin: bool,
+    then: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    const FORK: &str = "sched_process_fork";
+    fresh()?;
+    install_fixtures()?;
+    ctx.install_test_catalogue(CATALOGUE);
+    let (d, status) = start_ready(ctx, ENABLED, &["--test-reject-program", reject])?;
+    let result = (|| {
+        println!(
+            "{reject} rejected: tier {}, hooks_failed {}, hook_reasons {}",
+            status["tier"], status["hooks_failed"], status["hook_reasons"]
+        );
+        if T2_LEGS.contains(&ctx.distro.as_str()) {
+            ensure!(status["tier"] == "T2", "tier {} (want T2)", status["tier"]);
+        }
+        ensure!(
+            !failed.is_empty(),
+            "nothing to reject on this leg: the scenario would show nothing"
+        );
+        for hook in [FORK_HOOK, INHERIT_HOOK, INHERIT_TWIN] {
+            let in_failed = status["hooks_failed"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|h| h == hook));
+            ensure!(
+                in_failed == failed.contains(&hook),
+                "{hook}: want hooks_failed {failed:?}, got {}",
+                status["hooks_failed"]
+            );
+            ensure!(
+                attached(&status, hook) == (twin && hook == INHERIT_TWIN),
+                "{hook}: want the twin attached: {twin}, and no other writer at task_alloc; hooks_attached {}",
+                status["hooks_attached"]
+            );
+        }
+        for hook in failed {
+            let reason = hook_reason(&status, hook)
+                .with_context(|| format!("no reason for {hook}: {}", status["hook_reasons"]))?;
+            // What the loader says of a program the kernel refused, and of
+            // what is left without it. A withheld twin has no reason at
+            // all, and a group a test switch leaves out is never failed.
+            let left = if *hook == INHERIT_TWIN {
+                "only the fork program gives a new task its lineage"
+            } else {
+                "is not attached (tier unchanged)"
+            };
+            ensure!(
+                reason.contains(&format!("verifier rejected {hook}")) && reason.contains(left),
+                "{hook}: reason {reason:?}"
+            );
+        }
+        ensure!(
+            attached(&status, FORK),
+            "{FORK} not attached: {}",
+            status["hooks_attached"]
+        );
+        let want: Vec<&str> = twin
+            .then_some(INHERIT_TWIN)
+            .into_iter()
+            .chain([FORK])
+            .collect();
+        wait_for("status response.inheritance", || {
+            ctx.status_json()
+                .is_ok_and(|st| st["response"]["inheritance"] == serde_json::json!(want))
+        })
+        .with_context(|| {
+            format!(
+                "response {:?} (want inheritance {want:?})",
+                ctx.status_json().map(|s| s["response"].clone())
+            )
+        })?;
+        let named = failed[failed.len() - 1];
+        let rejected = |c: &trueroot_events::Coverage| {
+            c.hooks_failed
+                .iter()
+                .any(|h| h.hook == named && h.reason.contains("verifier rejected"))
+        };
+        let e = ctx
+            .wait_event(
+                |e| is_coverage(e) && coverage(e).is_some_and(rejected),
+                READY,
+            )
+            .with_context(|| format!("no coverage event with {named} rejected"))?;
+        let c = coverage(&e).context("coverage event without coverage")?;
+        ensure!(
+            c.status.as_str() == "degraded",
+            "coverage status {} (want degraded)",
+            c.status.as_str()
+        );
+        then()
+    })();
+    let r = end(d);
+    result.and(r)
+}
+
+/// The kernel refuses the inherit-only program
+/// (`--test-reject-program inherit_task_alloc`, which refuses the fork
+/// deny before it too): the daemon starts at T2 with both in
+/// `hooks_failed` as rejected, and the fentry twin is attached in their
+/// place, or on a kernel older than 6.4 withheld, so that the fork program
+/// alone is left. Then the twin is refused as well
+/// (`--test-reject-program security_task_alloc`), on every leg: no program
+/// writes lineage at `task_alloc`, `response.inheritance` lists the fork
+/// program only, and a kill still ends the session, without closure, and
+/// is `partial` if the kernel skipped the fork program for any fork.
+fn response_inherit_program_rejected(ctx: &Ctx) -> Result<()> {
+    const LSM: &[&str] = &[FORK_HOOK, INHERIT_HOOK];
+    let t2 = T2_LEGS.contains(&ctx.distro.as_str());
+    // The daemon's rule for the twin (`loader::inherit_twin_fits`).
+    let kernel = trueroot::probe::running_kernel();
+    let twin_fits = kernel >= (6, 4, 0);
+    println!(
+        "leg {}: T2 {t2}, kernel {kernel:?}, twin fits {twin_fits}",
+        ctx.distro
+    );
+    if t2 {
+        inherit_rejected(ctx, INHERIT_HOOK, LSM, twin_fits, || Ok(()))?;
+    }
+    let lsm = if t2 { LSM } else { &[] };
+    let twin = if twin_fits { &[INHERIT_TWIN][..] } else { &[] };
+    inherit_rejected(ctx, INHERIT_TWIN, &[lsm, twin].concat(), false, || {
+        let before = sleepers();
+        let (mut agent, session) =
+            tagged_session(ctx, &format!("{SLEEP} & {SLEEP} & exec {SLEEP}"))?;
+        let new = || -> Vec<u32> {
+            sleepers()
+                .into_iter()
+                .filter(|p| !before.contains(p))
+                .collect()
+        };
+        let result = (|| {
+            explained(wait_for("three sleepers", || new().len() == 3), &before)?;
+            let r = kill_json(ctx, &session)?;
+            ensure!(r.closure == Some(Closure::None), "closure {:?}", r.closure);
+            let skipped = ctx.status_json()?["response"]["fork_skipped"]
+                .as_u64()
+                .context("no response.fork_skipped in status")?;
+            println!("outcome {:?} with {skipped} skipped fork(s)", r.outcome);
+            // Without closure a skipped fork, anywhere on the host, may be
+            // a member no round saw: never `complete` then. `partial` has
+            // other causes too, so it is allowed with none skipped.
+            ensure!(
+                r.outcome == Some(Outcome::Partial)
+                    || r.outcome == Some(Outcome::Complete) && skipped == 0,
+                "outcome {:?} with {skipped} skipped fork(s)",
+                r.outcome
+            );
+            wait_for("the three gone", || new().is_empty())?;
+            wait_no_marks(ctx)
+        })();
+        let _ = agent.kill();
+        let _ = agent.wait();
+        result
+    })
 }
 
 /// `SUnreclaim` of `/proc/meminfo`, in kB: slab memory the kernel cannot
