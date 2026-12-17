@@ -1757,11 +1757,13 @@ File integrity (W3) is off unless `fim_enabled = true`.
     signal, no map but the lineage storage). It is optional as the fork
     deny is: a kernel that rejects it keeps its tier and lists it in
     `hooks_failed` (`response_inherit_only_without_fork_deny`,
-    `kill_lineage_fork_bomb_inherit_only`). It is not attempted where the
+    `kill_lineage_fork_bomb_inherit_only`,
+    `response_inherit_program_rejected`). It is not attempted where the
     fork deny is attached.
   - `security_task_alloc`, an fentry program with the same body, where
     neither LSM program is attached: below T2, or at T2 when both failed
-    (`response_inherit_twin_below_t2`). It is a tracing program and the
+    (`response_inherit_twin_below_t2`,
+    `response_inherit_program_rejected`). It is a tracing program and the
     kernel can skip it as it skips the fork program. The two are skipped
     independently (the kernel keeps the "already running" mark per
     program), so a child is lost only when both were skipped for its

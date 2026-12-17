@@ -54,7 +54,9 @@ pub const PIN_ROOT: &str = "/sys/fs/bpf/trueroot";
 /// Hooks `--test-reject-program` accepts: each has a program the verifier
 /// always rejects in place of its own (`Hook::test_reject`). The first is a
 /// core hook (Tx), the second the core LSM hook (T1), then the optional LSM
-/// hooks (tier kept), then the net hooks (tier kept, only that hook lost),
+/// hooks (tier kept; the inherit-only program and its twin also reject the
+/// lineage writers tried before them, [`test_reject_for`]), then the net
+/// hooks (tier kept, only that hook lost),
 /// then the close observer candidates (the next one attaches) and
 /// [`CLOSE_OBSERVER_REJECT`] (none does), then the cross-hook exec count's
 /// first function (the count attaches to the fallback).
@@ -74,6 +76,8 @@ pub const TEST_REJECT_HOOKS: &[&str] = &[
     "inode_removexattr",
     "bprm_check_security",
     RESP_TASK_ALLOC,
+    INHERIT_TASK_ALLOC,
+    INHERIT_TWIN,
     "cgroup_connect4",
     "cgroup_skb_ingress",
     "security_file_release",
@@ -105,6 +109,24 @@ const INHERIT_GROUP: &str = "inherit.task_alloc";
 /// attaches: nothing is missing, so nothing is listed as failed.
 fn stands_in_for(group: &OptionalLsm) -> Option<&'static str> {
     (group.name == INHERIT_GROUP).then_some(RESP_TASK_ALLOC)
+}
+
+/// The programs that write a new task's lineage at `task_alloc`, in the
+/// order they are tried: each is attempted only where the ones before it
+/// are not attached ([`stands_in_for`], [`twins_of`]).
+const TASK_ALLOC_WRITERS: [&str; 3] = [RESP_TASK_ALLOC, INHERIT_TASK_ALLOC, INHERIT_TWIN];
+
+/// `--test-reject-program` as the hook called `hook` reads it (VM tests
+/// only). Naming one of [`TASK_ALLOC_WRITERS`] also rejects the ones tried
+/// before it, or it would never be attempted: each of those reads its own
+/// name. Every other hook, and every hook without the switch, reads
+/// `test_reject` as given.
+fn test_reject_for<'a>(hook: &'a str, test_reject: Option<&'a str>) -> Option<&'a str> {
+    let at = |name: &str| TASK_ALLOC_WRITERS.iter().position(|w| *w == name);
+    match (at(hook), test_reject.and_then(at)) {
+        (Some(this), Some(named)) if this <= named => Some(hook),
+        _ => test_reject,
+    }
 }
 
 /// Whether [`INHERIT_TWIN`] may attach on a kernel of this version: from
@@ -786,13 +808,13 @@ const OPTIONAL_LSM: &[OptionalLsm] = &[
             name: INHERIT_TASK_ALLOC,
             program: "trueroot_ifork",
             attach: Attach::Lsm("task_alloc"),
-            test_reject: None,
+            test_reject: Some("test_verifier_reject"),
         }],
         twins: &[Hook {
             name: INHERIT_TWIN,
             program: "trueroot_iforkf",
             attach: Attach::FEntry("security_task_alloc"),
-            test_reject: None,
+            test_reject: Some("test_reject_fentry"),
         }],
         twin_requires: &[],
     },
@@ -1793,7 +1815,8 @@ pub fn load_and_attach_with(
     }
     let optional = optional_lsm_for(cfg, t);
     let lsm = attach_lsm(tier, &optional, &offsets.unresolved, |hook| {
-        let program = program_of(hook, test_reject, &args.values)?;
+        let reject = test_reject_for(hook.name, test_reject);
+        let program = program_of(hook, reject, &args.values)?;
         let extra = (hook.name == "bprm_check_security")
             .then_some(t.extra_bprm.as_deref())
             .flatten();
@@ -1835,7 +1858,10 @@ pub fn load_and_attach_with(
         &[]
     };
     for hook in audit.iter().chain(twins.attach) {
-        let link = program_of(hook, None, &args.values)
+        // Of these only the inherit twin has a `--test-reject-program`
+        // stand-in.
+        let reject = test_reject_for(hook.name, test_reject);
+        let link = program_of(hook, reject, &args.values)
             .and_then(|program| attach(&mut loaded.ebpf, &btf, hook, program));
         match link {
             Ok(link) => {
@@ -2738,7 +2764,11 @@ mod tests {
         let hooks: Vec<&str> = CORE
             .iter()
             .chain(LSM)
-            .chain(OPTIONAL_LSM.iter().flat_map(|g| g.hooks))
+            .chain(
+                OPTIONAL_LSM
+                    .iter()
+                    .flat_map(|g| g.hooks.iter().chain(g.twins)),
+            )
             .chain(NET)
             .chain(FIM)
             .chain(CLOSE_OBSERVERS)
@@ -2888,7 +2918,13 @@ mod tests {
             for (hook, twin) in group.hooks.iter().zip(group.twins) {
                 assert_ne!(hook.name, twin.name);
                 assert!(matches!(twin.attach, Attach::FEntry(_)), "{}", twin.name);
-                assert!(twin.test_reject.is_none(), "{}", twin.name);
+                // Only the inherit twin has a stand-in ([`test_reject_for`]).
+                assert_eq!(
+                    twin.test_reject.is_some(),
+                    twin.name == INHERIT_TWIN,
+                    "{}",
+                    twin.name
+                );
             }
         }
     }
@@ -3964,9 +4000,9 @@ mod tests {
 
     /// The inherit-only group: an LSM program on `task_alloc` under a hook
     /// name of its own, with an fentry twin on `security_task_alloc`. It
-    /// requires nothing and has no test stand-in: it is only attempted
-    /// where the fork deny is not attached, which one
-    /// `--test-reject-program` cannot arrange for both.
+    /// requires nothing. It is only attempted where the fork deny is not
+    /// attached, so its `--test-reject-program` stand-in is reached through
+    /// [`test_reject_for`] (`inherit_programs_have_test_stand_ins`).
     #[test]
     fn inherit_group_is_optional_with_a_twin_and_follows_the_fork_deny() {
         let at = |name: &str| OPTIONAL_LSM.iter().position(|g| g.name == name);
@@ -3983,7 +4019,6 @@ mod tests {
         assert!(matches!(h.attach, Attach::Lsm("task_alloc")));
         assert_eq!((t.name, t.program), (INHERIT_TWIN, "trueroot_iforkf"));
         assert!(matches!(t.attach, Attach::FEntry("security_task_alloc")));
-        assert!(h.test_reject.is_none() && t.test_reject.is_none());
         assert_eq!(stands_in_for(g), Some(RESP_TASK_ALLOC));
         for other in OPTIONAL_LSM.iter().filter(|o| o.name != INHERIT_GROUP) {
             assert_eq!(stands_in_for(other), None, "{}", other.name);
@@ -4231,6 +4266,176 @@ mod tests {
                 .withheld
                 .is_empty()
         );
+    }
+
+    /// What a start reports for the lineage writers ([`start_rejecting`]).
+    #[derive(Debug)]
+    struct RejectedStart {
+        /// Every hook an attach was attempted for, in order.
+        tried: Vec<&'static str>,
+        tier: Tier,
+        failed: Vec<String>,
+        withheld: Vec<&'static str>,
+        /// `status.json` `response.inheritance`.
+        inheritance: Vec<String>,
+    }
+
+    /// A start at `tier` on `kernel` under `--test-reject-program <reject>`,
+    /// through the loader's seams in its order: [`optional_groups`],
+    /// [`attach_lsm`], [`twins_for`], then each twin. The fake kernel
+    /// refuses a program exactly when it is not the hook's own, so a hook
+    /// fails here only by its stand-in, never by being left out.
+    fn start_rejecting(tier: Tier, kernel: (u32, u32, u32), reject: Option<&str>) -> RejectedStart {
+        let t = TestSwitches {
+            reject_program: reject.map(str::to_string),
+            ..TestSwitches::default()
+        };
+        let stand_in =
+            |hook: &Hook| hook.program_for(test_reject_for(hook.name, reject)) != hook.program;
+        let mut tried = Vec::new();
+        let lsm = attach_lsm(tier, &optional_groups(&t), &[], |hook| {
+            tried.push(hook.name);
+            if stand_in(hook) {
+                Err(LoadError::Verifier {
+                    program: hook.name.to_string(),
+                    log_tail: "infinite loop detected at insn 0".to_string(),
+                })
+            } else {
+                Ok(())
+            }
+        });
+        let lsm_attached = names(&lsm.attached);
+        let twins = twins_for(lsm.tier, &lsm_attached, &[], kernel, &t);
+        let mut attached: Vec<String> = CORE
+            .iter()
+            .map(|h| h.name)
+            .chain(lsm_attached)
+            .map(str::to_string)
+            .collect();
+        let mut failed = lsm.failed;
+        for twin in twins.attach {
+            tried.push(twin.name);
+            if stand_in(twin) {
+                failed.push(twin.name.to_string());
+            } else {
+                attached.push(twin.name.to_string());
+            }
+        }
+        RejectedStart {
+            tried,
+            tier: lsm.tier,
+            failed,
+            withheld: twins.withheld,
+            inheritance: crate::response::exec::inheritance_of(&attached),
+        }
+    }
+
+    /// The inherit-only program and its twin have stand-ins the verifier
+    /// rejects, and `--test-reject-program` accepts both names. Without the
+    /// switch no hook loads anything but its own program, and a name that
+    /// is not a lineage writer's reaches every hook unchanged.
+    #[test]
+    fn inherit_programs_have_test_stand_ins() {
+        let g = OPTIONAL_LSM
+            .iter()
+            .find(|g| g.name == INHERIT_GROUP)
+            .expect("no inherit group");
+        let (h, twin) = (g.hooks[0], g.twins[0]);
+        assert_eq!(h.test_reject, Some("test_verifier_reject"));
+        assert_eq!(twin.test_reject, Some("test_reject_fentry"));
+        for name in [INHERIT_TASK_ALLOC, INHERIT_TWIN] {
+            assert!(TEST_REJECT_HOOKS.contains(&name), "{name} missing");
+        }
+        for hook in all_hooks() {
+            assert_eq!(test_reject_for(hook.name, None), None, "{}", hook.name);
+            assert_eq!(hook.program_for(None), hook.program, "{}", hook.name);
+            for other in ["file_open", CLOSE_OBSERVER_REJECT] {
+                assert_eq!(test_reject_for(hook.name, Some(other)), Some(other));
+            }
+            // Only a lineage writer reads a lineage writer's name as its own.
+            if !TASK_ALLOC_WRITERS.contains(&hook.name) {
+                for writer in TASK_ALLOC_WRITERS {
+                    assert_eq!(test_reject_for(hook.name, Some(writer)), Some(writer));
+                }
+            }
+        }
+        // The fork deny's own switch is as it was: it alone is rejected.
+        assert_eq!(
+            test_reject_for(INHERIT_TASK_ALLOC, Some(RESP_TASK_ALLOC)),
+            Some(RESP_TASK_ALLOC)
+        );
+        assert_eq!(
+            test_reject_for(INHERIT_TWIN, Some(INHERIT_TASK_ALLOC)),
+            Some(INHERIT_TASK_ALLOC)
+        );
+    }
+
+    /// `--test-reject-program inherit_task_alloc` at T2: the fork deny and
+    /// the inherit-only program are both attempted and rejected, the tier
+    /// is kept, and the twin takes over where the kernel fits it.
+    #[test]
+    fn rejected_inherit_program_falls_back_to_the_twin() {
+        let reject = Some(INHERIT_TASK_ALLOC);
+        let s = start_rejecting(Tier::T2, (6, 8, 0), reject);
+        for hook in TASK_ALLOC_WRITERS {
+            assert!(s.tried.contains(&hook), "{hook} not attempted: {s:?}");
+        }
+        assert_eq!(s.tier, Tier::T2);
+        assert_eq!(s.failed, [RESP_TASK_ALLOC, INHERIT_TASK_ALLOC]);
+        assert!(s.withheld.is_empty());
+        assert_eq!(s.inheritance, [INHERIT_TWIN, "sched_process_fork"]);
+
+        // Below 6.4 the twin is withheld, not failed: the fork program alone.
+        let s = start_rejecting(Tier::T2, (5, 14, 0), reject);
+        assert_eq!(s.failed, [RESP_TASK_ALLOC, INHERIT_TASK_ALLOC]);
+        assert!(!s.tried.contains(&INHERIT_TWIN), "{s:?}");
+        assert_eq!(s.withheld, [INHERIT_TWIN]);
+        assert_eq!(s.inheritance, ["sched_process_fork"]);
+    }
+
+    /// `--test-reject-program security_task_alloc`: every lineage writer at
+    /// `task_alloc` that is attempted is rejected, at T2 and below, and the
+    /// fork program alone is left.
+    #[test]
+    fn rejected_inherit_twin_leaves_the_fork_program_alone() {
+        let reject = Some(INHERIT_TWIN);
+        let s = start_rejecting(Tier::T2, (6, 8, 0), reject);
+        assert_eq!(s.tier, Tier::T2);
+        assert_eq!(s.failed, TASK_ALLOC_WRITERS);
+        assert_eq!(s.inheritance, ["sched_process_fork"]);
+
+        for tier in [Tier::T1, Tier::T0] {
+            let s = start_rejecting(tier, (6, 8, 0), reject);
+            assert!(s.tried.contains(&INHERIT_TWIN), "{tier:?}: {s:?}");
+            assert_eq!(s.failed, [INHERIT_TWIN], "{tier:?}");
+            assert_eq!(s.inheritance, ["sched_process_fork"], "{tier:?}");
+        }
+
+        let s = start_rejecting(Tier::T2, (5, 14, 0), reject);
+        assert_eq!(s.failed, [RESP_TASK_ALLOC, INHERIT_TASK_ALLOC]);
+        assert_eq!(s.withheld, [INHERIT_TWIN]);
+    }
+
+    /// The rejection is a failed attach, not `--test-no-inherit-program`:
+    /// the group stays in the list and its hook is attempted. The fork
+    /// deny's own switch and a start without one are as before.
+    #[test]
+    fn inherit_rejection_is_not_the_no_inherit_switch() {
+        let t = TestSwitches {
+            reject_program: Some(INHERIT_TASK_ALLOC.to_string()),
+            ..TestSwitches::default()
+        };
+        assert!(!t.no_inherit_program);
+        assert!(optional_groups(&t).iter().any(|g| g.name == INHERIT_GROUP));
+
+        let s = start_rejecting(Tier::T2, (6, 8, 0), None);
+        assert!(!s.tried.contains(&INHERIT_TASK_ALLOC), "{s:?}");
+        assert!(s.failed.is_empty(), "{s:?}");
+        assert_eq!(s.inheritance, [RESP_TASK_ALLOC, "sched_process_fork"]);
+
+        let s = start_rejecting(Tier::T2, (6, 8, 0), Some(RESP_TASK_ALLOC));
+        assert_eq!(s.failed, [RESP_TASK_ALLOC]);
+        assert_eq!(s.inheritance, [INHERIT_TASK_ALLOC, "sched_process_fork"]);
     }
 
     /// The inherit-only programs touch the lineage task storage and no
