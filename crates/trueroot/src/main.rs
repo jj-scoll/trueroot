@@ -87,59 +87,73 @@ enum Cmd {
         #[arg(long, default_value = config::DEFAULT_PATH)]
         config: PathBuf,
         /// VM tests only: load a program the verifier rejects for this hook.
+        #[cfg(feature = "vm-tests")]
         #[arg(long, hide = true, value_parser = clap::builder::PossibleValuesParser::new(trueroot::loader::TEST_REJECT_HOOKS))]
         test_reject_program: Option<String>,
         /// VM tests only: the ring-buffer reader sleeps this long before it
         /// drains, so the kernel counts drops.
+        #[cfg(feature = "vm-tests")]
         #[arg(long, hide = true, default_value_t = 0)]
         test_pause_consumer_ms: u64,
         /// VM tests only: exec and exit records are swallowed in the decoder,
         /// no loss counted, standing in for kernel-side blinding (item 8 D).
+        #[cfg(feature = "vm-tests")]
         #[arg(long, hide = true)]
         test_blind_exec: bool,
         /// VM tests only: the fork program is not attached, as if the kernel
         /// skipped every run of it.
+        #[cfg(feature = "vm-tests")]
         #[arg(long, hide = true)]
         test_no_fork_program: bool,
         /// VM tests only: the inherit-only program and its twin are not
         /// attached.
+        #[cfg(feature = "vm-tests")]
         #[arg(long, hide = true)]
         test_no_inherit_program: bool,
         /// VM tests only: a few seconds after start, allocate memory until
         /// the cgroup's OOM killer ends the daemon. Never use outside a
         /// memory-limited test unit.
+        #[cfg(feature = "vm-tests")]
         #[arg(long, hide = true)]
         test_alloc_balloon: bool,
         /// VM tests only: the detection thread sleeps this long per exec
         /// event, so its queue overflows and `dropped_input` is counted.
+        #[cfg(feature = "vm-tests")]
         #[arg(long, hide = true, default_value_t = 0)]
         test_sigma_delay_ms: u64,
         /// VM tests only: the scanner crashes its worker on a file that
         /// starts with the test crash marker.
+        #[cfg(feature = "vm-tests")]
         #[arg(long, hide = true)]
         test_av_crash_marker: bool,
         /// VM tests only: treat this optional offset or LSM argument global
         /// as if the kernel lacked it.
+        #[cfg(feature = "vm-tests")]
         #[arg(long, hide = true, value_name = "GLOBAL")]
         test_unresolve_offset: Option<String>,
         /// VM tests only: the launch guard is told `page_offset_base` could
         /// not be read.
+        #[cfg(feature = "vm-tests")]
         #[arg(long, hide = true)]
         test_withhold_page_offset: bool,
         /// VM tests only: the launch guard reads the direct-map base from
         /// the wrong kernel variable, so its self-test fails.
+        #[cfg(feature = "vm-tests")]
         #[arg(long, hide = true)]
         test_corrupt_page_offset: bool,
         /// VM tests only: stands in for the boot id.
+        #[cfg(feature = "vm-tests")]
         #[arg(long, hide = true, value_name = "ID")]
         test_boot_id: Option<String>,
         /// VM tests only: a second program on `bprm_check_security`,
         /// attached before or after trueroot's.
+        #[cfg(feature = "vm-tests")]
         #[arg(long, hide = true, value_parser = ["before", "after"])]
         test_extra_bprm: Option<String>,
         /// VM tests only: the hook-site integrity checks read the kernel's
         /// views (`proc/kallsyms`, `sys/kernel/tracing/enabled_functions`,
         /// ...) under this directory instead of `/`.
+        #[cfg(feature = "vm-tests")]
         #[arg(long, hide = true, value_name = "DIR")]
         test_integrity_root: Option<PathBuf>,
     },
@@ -874,6 +888,7 @@ fn main() -> ExitCode {
             };
             return response_cli(&config, cmd, None, None, lease, dry_run, json);
         }
+        #[cfg(feature = "vm-tests")]
         Cmd::Daemon {
             config,
             test_reject_program,
@@ -909,6 +924,10 @@ fn main() -> ExitCode {
                 integrity_root: test_integrity_root,
             },
         ),
+        // Without `vm-tests` (a release build) the switches do not parse and
+        // the daemon starts as it does without them.
+        #[cfg(not(feature = "vm-tests"))]
+        Cmd::Daemon { config } => daemon::run(&config, &trueroot::loader::TestSwitches::default()),
         Cmd::Watchdog { once: _, config } => Config::load(&config)
             .map_err(anyhow::Error::from)
             .and_then(|(cfg, _)| Ok(watchdog::run_once(&cfg)?))
