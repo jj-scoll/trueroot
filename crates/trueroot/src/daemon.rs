@@ -75,6 +75,7 @@ const PIPELINE_QUEUE: usize = 4096;
 
 /// `--test-alloc-balloon` waits this long before it allocates, so a VM
 /// scenario can count the attached programs while the daemon still lives.
+#[cfg(feature = "vm-tests")]
 const BALLOON_DELAY: Duration = Duration::from_secs(3);
 
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -550,6 +551,7 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
         store_handle.clone(),
     );
     let status_file = StatusFile::new(&cfg.run_dir);
+    #[cfg(feature = "vm-tests")]
     if t.alloc_balloon {
         spawn_balloon();
     }
@@ -1029,6 +1031,7 @@ fn spawn_refresher(
 /// `--test-alloc-balloon` (VM tests only, `agent_oom_same_as_crash`): after
 /// [`BALLOON_DELAY`], fills 1 MiB after another and keeps them until the
 /// cgroup's OOM killer ends the process.
+#[cfg(feature = "vm-tests")]
 fn spawn_balloon() {
     thread::spawn(|| {
         sleep(BALLOON_DELAY);

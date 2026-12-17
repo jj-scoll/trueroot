@@ -17,6 +17,10 @@
   zig,
   file,
   nightlyDate,
+  # The VM test build (`vm-tests` feature: the daemon's `--test-*`
+  # switches). Only nix/tests/vm.nix turns it on; the package is built
+  # without it, like `cargo xtask dist`.
+  vmTests ? false,
 }:
 let
   target =
@@ -115,7 +119,7 @@ rustPlatform.buildRustPackage {
     unset JEMALLOC_OVERRIDE
     ${lib.optionalString (lib.hasPrefix "aarch64" target) "export JEMALLOC_SYS_WITH_LG_PAGE=16"}
     cargo zigbuild --release --offline --target ${target} \
-      --package trueroot --package trueroot-vmtest
+      --package trueroot --package trueroot-vmtest${lib.optionalString vmTests " --features trueroot/vm-tests"}
     runHook postBuild
   '';
 

@@ -445,6 +445,7 @@ pub struct TestSwitches {
 /// `offsets` and `args` has it, as if the kernel lacked it. An error for a
 /// global that is not optional (or not known): withholding a core offset
 /// would fail the load.
+#[cfg(feature = "vm-tests")]
 fn unresolve(
     global: &str,
     offsets: &mut btf::Offsets,
@@ -1725,6 +1726,7 @@ pub fn load_and_attach_with(
     });
     let integrity_sentinel = integrity::sentinel_names(raw_btf.func_names());
     drop(raw_btf);
+    #[cfg(feature = "vm-tests")]
     if let Some(global) = &t.unresolve_offset {
         unresolve(global, &mut offsets, &mut args)?;
     }
