@@ -1683,7 +1683,10 @@ A Wazuh agent can ship the forward feed with this `ossec.conf` block
   `docker login -p`), or when it starts like a well-known token (GitHub,
   GitLab, Slack, a JSON Web Token and others). In `name:x`, for `curl -u`
   and in a URL, the name is masked too when it is such a token or when the
-  password is empty, because some APIs take the key there.
+  password is empty, because some APIs take the key there. When the password
+  is a command in backticks and it is in doubt where the backticks open, or
+  the command starts with a space or an operator (``admin:`</run/pw` ``), it
+  can count as empty.
   `pipeline.forward.redacted` in `status.json` counts them, in the lines
   that were written. Only process arguments and burst command lines are
   masked, not file paths. **Do not rely on it to keep secrets out of a log
