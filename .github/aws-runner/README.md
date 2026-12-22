@@ -68,7 +68,7 @@ fresh run instead:
 gh workflow run ci --ref <branch>
 ```
 
-A dispatch runs the nightly set: all five vm legs and `dist`, plus `nixos`
+A dispatch runs the nightly set: every vm leg and `dist`, plus `nixos`
 when the `scenarios` input is empty. The `ci.yml` concurrency group is the
 event name plus the PR number or ref, with `cancel-in-progress`, so a
 second dispatch on the same ref cancels the first; it does not cancel the

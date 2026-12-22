@@ -41,6 +41,9 @@ pub const LEGS: &[&str] = &[
     "ubuntu2404",
     "ubuntu2404-nolsm",
     "alma9",
+    "ubuntu2604",
+    "al2023",
+    "debian13",
 ];
 
 /// Env var that overrides the path-derived instance tag.
@@ -65,6 +68,10 @@ pub fn leg(distro: &str) -> Option<Leg> {
         // Same image, BPF-LSM left off: the T1 leg.
         "ubuntu2404-nolsm" => ("ubuntu2404-nolsm", "ubuntu2404.yaml", false),
         "alma9" => ("alma9", "alma9.yaml", false),
+        // From 7.0.0-39.39 the kernel's default LSM list has `bpf`.
+        "ubuntu2604" => ("ubuntu2604", "ubuntu2604.yaml", false),
+        "al2023" => ("al2023", "al2023.yaml", false),
+        "debian13" => ("debian13", "debian13.yaml", false),
         _ => return None,
     };
     Some(Leg {
@@ -1340,6 +1347,74 @@ mod tests {
         assert_eq!(leg("ubuntu2404-nolsm").unwrap().yaml, "ubuntu2404.yaml");
         assert!(leg("all").is_none());
         assert!(leg("ubuntu").is_none());
+    }
+
+    #[test]
+    fn t1_legs_leave_bpf_lsm_off() {
+        // A leg the scenarios expect at T1 must not have it switched on.
+        for d in trueroot_vmtest::scenarios::T1_LEGS {
+            assert!(!leg(d).unwrap().enable_bpf_lsm, "{d}");
+        }
+    }
+
+    /// Each template pins one x86_64 image by digest, so the mirror
+    /// (`mirror-images.yml` skips an image without one) and Lima's own check
+    /// both cover it, and masks `la57` like every other leg.
+    #[test]
+    fn every_template_pins_one_x86_64_image_by_digest() {
+        for d in LEGS {
+            let yaml = workspace_root().join("vm/lima").join(leg(d).unwrap().yaml);
+            let text = std::fs::read_to_string(&yaml).unwrap();
+            let values = |key: &str| -> Vec<&str> {
+                text.lines()
+                    .filter_map(|l| l.trim_start_matches("- ").trim().strip_prefix(key))
+                    .map(|v| v.trim().trim_matches('"'))
+                    .collect()
+            };
+            let location = values("location:");
+            assert_eq!(location.len(), 1, "{d}: {location:?}");
+            assert!(location[0].starts_with("https://"), "{d}: {location:?}");
+            assert!(!location[0].contains("/latest/"), "{d}: {location:?}");
+            assert_eq!(values("arch:"), ["x86_64"], "{d}");
+            let digest = values("digest:");
+            assert_eq!(digest.len(), 1, "{d}: {digest:?}");
+            let (algo, hex) = digest[0].split_once(':').unwrap();
+            let want = match algo {
+                "sha256" => 64,
+                "sha512" => 128,
+                other => panic!("{d}: digest algorithm {other}"),
+            };
+            assert_eq!(hex.len(), want, "{d}");
+            assert!(hex.bytes().all(|b| b.is_ascii_hexdigit()), "{d}");
+            assert_eq!(values("x86_64:"), ["host,-la57"], "{d}");
+        }
+    }
+
+    /// Which legs ci.yml runs per event. Every leg is a paid machine per run
+    /// (owner rulings): a PR runs one, a push three, and the nightly and
+    /// dispatches run every leg. `launch` starts its boxes from this list.
+    #[test]
+    fn ci_runs_every_leg_nightly_and_few_on_prs_and_pushes() {
+        let ci =
+            std::fs::read_to_string(workspace_root().join(".github/workflows/ci.yml")).unwrap();
+        let line = ci
+            .lines()
+            .find(|l| l.trim_start().starts_with("distros: ${{"))
+            .expect("ci.yml's changes job has a distros output");
+        // `<pr test> && '[..]' || <push test> && '[..]' || '[..]'`
+        let lists: Vec<Vec<String>> = line
+            .split('\'')
+            .filter(|s| s.starts_with('['))
+            .map(|s| serde_json::from_str(s).unwrap())
+            .collect();
+        assert_eq!(lists.len(), 3, "{line}");
+        assert_eq!(lists[0], ["ubuntu2404"], "pull_request");
+        assert_eq!(lists[1], ["ubuntu2404", "debian12", "alma9"], "push");
+        assert_eq!(lists[2], LEGS, "nightly and dispatch");
+        assert!(
+            ci.contains("DISTROS: ${{ join(fromJSON(needs.changes.outputs.distros), ' ') }}"),
+            "launch must size its boxes from the same list"
+        );
     }
 
     #[test]

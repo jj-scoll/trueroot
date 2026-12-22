@@ -1,5 +1,5 @@
 //! `smoke`: the guest kernel has BTF, and the leg's BPF-LSM state is the one
-//! its name promises (`ubuntu2404` has `bpf` in the LSM list, `-nolsm` lacks it).
+//! its tier needs (`bpf` is in the LSM list on every leg but [`T1_LEGS`]).
 
 use std::fs;
 use std::path::Path;
@@ -7,7 +7,7 @@ use std::process::Command;
 
 use anyhow::{Context, Result, ensure};
 
-use super::Scenario;
+use super::{Scenario, T1_LEGS};
 use crate::ctx::Ctx;
 
 pub const SCENARIO: Scenario = Scenario {
@@ -34,10 +34,10 @@ fn run(ctx: &Ctx) -> Result<()> {
     );
 
     let has_bpf = lsm.split(',').any(|m| m == "bpf");
-    match ctx.distro.as_str() {
-        "ubuntu2404" => ensure!(has_bpf, "bpf missing from lsm list {lsm:?}"),
-        "ubuntu2404-nolsm" => ensure!(!has_bpf, "bpf unexpectedly in lsm list {lsm:?}"),
-        _ => {}
+    if T1_LEGS.contains(&ctx.distro.as_str()) {
+        ensure!(!has_bpf, "bpf unexpectedly in lsm list {lsm:?}");
+    } else {
+        ensure!(has_bpf, "bpf missing from lsm list {lsm:?}");
     }
     Ok(())
 }

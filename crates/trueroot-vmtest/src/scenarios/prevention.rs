@@ -21,7 +21,7 @@ use super::loader::{READY, fresh, start_ready};
 use super::policy::{
     LT_PMSH, apply, begin_with, effective, file_path, is_policy, remove_dir, rule_id, sh_in, write,
 };
-use super::{LEGS, NIXOS, Scenario, T2_LEGS};
+use super::{LEGS, Scenario, T1_LEGS, T2_LEGS};
 use crate::bench::arms::alive;
 use crate::bench::workloads::net_storm::{ns_per_run, read_stats_of};
 use crate::ctx::{Ctx, DaemonGuard};
@@ -44,7 +44,7 @@ pub const SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         name: "optional_groups_not_attempted_below_t2",
-        distros: &["ubuntu2404-nolsm"],
+        distros: T1_LEGS,
         run: optional_groups_not_attempted_below_t2,
     },
     Scenario {
@@ -69,14 +69,7 @@ pub const SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         name: "untagged_decoy_read_audited",
-        distros: &[
-            "fedora",
-            "debian12",
-            "ubuntu2404",
-            "ubuntu2404-nolsm",
-            "alma9",
-            NIXOS,
-        ],
+        distros: &[],
         run: untagged_decoy_read_audited,
     },
     Scenario {
@@ -166,7 +159,7 @@ pub const SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         name: "w1_twins_audit_below_t2",
-        distros: &["ubuntu2404-nolsm"],
+        distros: T1_LEGS,
         run: w1_twins_audit_below_t2,
     },
     Scenario {
@@ -221,14 +214,7 @@ pub const SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         name: "guard_argv_unavailable",
-        distros: &[
-            "fedora",
-            "debian12",
-            "ubuntu2404",
-            "alma9",
-            NIXOS,
-            "ubuntu2404-nolsm",
-        ],
+        distros: &[],
         run: guard_argv_unavailable,
     },
     Scenario {
@@ -268,7 +254,7 @@ pub const SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         name: "enable_bpf_lsm_dry_run",
-        distros: &["ubuntu2404-nolsm"],
+        distros: T1_LEGS,
         run: enable_bpf_lsm_dry_run,
     },
     Scenario {
@@ -278,7 +264,7 @@ pub const SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         name: "selfprot_below_t2",
-        distros: &["ubuntu2404-nolsm"],
+        distros: T1_LEGS,
         run: selfprot_below_t2,
     },
 ];
@@ -537,7 +523,7 @@ const VMTEST: &str = "/usr/local/bin/trueroot-vmtest";
 /// `except_openers` executable on btrfs (Fedora's root). Named `head`:
 /// nixpkgs coreutils is one multicall binary that dispatches on argv[0]
 /// ("unknown program 'lt-head'"); its own directory keeps it off `PATH`.
-const LT_HEAD: &str = "/run/lt-pm/opener/head";
+pub(super) const LT_HEAD: &str = "/run/lt-pm/opener/head";
 const EACCES: i32 = libc::EACCES;
 
 /// `MODE` is the rules' mode. `w1-cred` also guards moving or linking its
@@ -1205,7 +1191,7 @@ mode = "audit"
 /// unlisted file of the same class, a file of another class, the excepted
 /// opener, and an untagged rename or link of the decoy are not recorded; an
 /// install lineage's read is recorded under its tagged rule only. `policy
-/// check` refuses the rule in enforce mode. On `ubuntu2404-nolsm` the
+/// check` refuses the rule in enforce mode. On [`T1_LEGS`] the
 /// `security_file_open` fentry (T1) gives the same records (V6).
 fn untagged_decoy_read_audited(ctx: &Ctx) -> Result<()> {
     let policy = format!("{SHIPPED_POLICY}{DECOY_POLICY}");
@@ -2781,7 +2767,7 @@ fn guard_selftest_fails_disarms(ctx: &Ctx) -> Result<()> {
 /// The guard without a usable `bprm` argv: audit only, from the exec-time
 /// window, and nothing for a flag past that window.
 fn guard_argv_unavailable(ctx: &Ctx) -> Result<()> {
-    // `ubuntu2404-nolsm`: no `bpf` in the LSM list, so the daemon is T1.
+    // `T1_LEGS`: no `bpf` in the LSM list, so the daemon is T1.
     let lsm = fs::read_to_string("/sys/kernel/security/lsm").unwrap_or_default();
     let t1 = !lsm.split(',').any(|l| l.trim() == "bpf");
     let (args, why): (&[&str], &str) = if t1 {

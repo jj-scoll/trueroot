@@ -1,0 +1,35 @@
+# trueroot vmtest leg `ubuntu2604` (instance trueroot-ubuntu2604): Ubuntu 26.04
+# server cloud image, kernel 7.0.0-48, AppArmor. BPF-LSM active by default:
+# Ubuntu put `bpf` in this kernel's default LSM list in 7.0.0-39.39, so the
+# leg needs no `trueroot enable-bpf-lsm`; an older kernel would be T1.
+# Digest from the official checksum file:
+#   https://cloud-images.ubuntu.com/releases/resolute/release-20261212/SHA256SUMS
+# Ubuntu removes dated builds after some months; bump the date and digest then.
+minimumLimaVersion: 2.0.0
+vmType: qemu
+images:
+- location: "https://cloud-images.ubuntu.com/releases/resolute/release-20261212/ubuntu-26.04-server-cloudimg-amd64.img"
+  arch: x86_64
+  digest: "sha256:3deac6366b7ab3a2f0c60e96292362ec707ea245c8a5d3cbdff02f5afaa6f1c0"
+cpus: 4
+memory: 4GiB
+# Mask 5-level paging: the launch guard's page walk is 4-level only, and a
+# guest that lists `la57` is refused the guard (audit, "5-level paging").
+# A GitHub runner's CPU passed `la57` through to the fedora guest
+# (CI run 46824142669), so every leg masks it to always test enforce.
+vmOpts:
+  qemu:
+    cpuType:
+      x86_64: "host,-la57"
+# No host mounts and no containerd: binaries are copied in with `limactl copy`.
+mounts: []
+containerd:
+  system: false
+  user: false
+# Forward no guest ports to the host (0.0.0.0 with guestIPMustBeZero false
+# matches every bound address, so Lima's 127.0.0.1 fallback never applies).
+portForwards:
+- guestIP: 0.0.0.0
+  guestIPMustBeZero: false
+  proto: any
+  ignore: true

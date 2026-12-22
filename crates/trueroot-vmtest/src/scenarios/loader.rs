@@ -22,7 +22,7 @@ use trueroot_common::maps;
 use trueroot_events::{Event, Tamper};
 
 use super::coverage::{coverage, is_coverage};
-use super::{LEGS, Scenario, T2_LEGS};
+use super::{LEGS, Scenario, T1_LEGS, T2_LEGS};
 use crate::ctx::{CONFIG_PATH, Ctx, DaemonGuard, PIN_ROOT, STATUS_PATH, wait_until};
 
 pub const SCENARIOS: &[Scenario] = &[
@@ -33,7 +33,7 @@ pub const SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         name: "tier_ubuntu_nolsm_is_t1",
-        distros: &["ubuntu2404-nolsm"],
+        distros: T1_LEGS,
         run: tier_ubuntu_nolsm_is_t1,
     },
     Scenario {
@@ -832,7 +832,7 @@ fn drops_pin_of_8_slots_is_replaced(ctx: &Ctx) -> Result<()> {
         drop_idx::LEN
     );
     print_tier(&status);
-    // The leg's usual tier: T2 with BPF-LSM, T1 on `ubuntu2404-nolsm`.
+    // The leg's usual tier: T2 with BPF-LSM, T1 on `T1_LEGS`.
     let want = if T2_LEGS.contains(&ctx.distro.as_str()) {
         "T2"
     } else {

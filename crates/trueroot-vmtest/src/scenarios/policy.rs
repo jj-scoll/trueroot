@@ -24,6 +24,7 @@ use super::lineage::{
     install_fixtures, show,
 };
 use super::loader::{fresh, start_ready};
+use super::prevention::LT_HEAD;
 use super::{Scenario, T2_LEGS};
 use crate::ctx::{CONFIG_PATH, Ctx, DaemonGuard};
 
@@ -217,7 +218,7 @@ pub(super) fn apply(ctx: &Ctx, file: &str) -> Result<u64> {
 // Scenarios
 
 /// Shipped policy: an AGENT-tagged `cat` of the canary is reported, in
-/// audit mode, and succeeds (on ubuntu2404-nolsm via the fentry hook).
+/// audit mode, and succeeds (on `T1_LEGS` via the fentry hook).
 fn trivial_audit_rule_fires(ctx: &Ctx) -> Result<()> {
     let d = begin(ctx, "", None)?;
     let e = agent_opens_canary(ctx)?;
@@ -460,7 +461,7 @@ id = "pa.deny"
 object_class = "pa"
 tags = ["AGENT"]
 action = "deny"
-except_openers = ["/usr/bin/head"]
+except_openers = ["/run/lt-pm/opener/head"]
 
 [[rule]]
 id = "pa.allow"
@@ -488,11 +489,17 @@ tags = ["AGENT"]
 action = "allow"
 "#;
 
+/// The opener [`PARITY_POLICY`] does not except. The one it does is
+/// [`LT_HEAD`], a copy: openers are told apart by inode, and on Ubuntu 26.04
+/// `/usr/bin/cat` and `/usr/bin/head` are the same inode.
+const CAT: &str = "/usr/bin/cat";
+
 struct Combo {
     /// Shell that gives the opener its tags (`plain`: untagged `/bin/sh`).
     shell: &'static str,
     /// The tags the opener gets from `shell`.
     tags: u32,
+    /// The opener's executable.
     tool: &'static str,
     class: &'static str,
     /// The rule `evaluate` must pick (`None`: no match).
@@ -503,70 +510,70 @@ const COMBOS: &[Combo] = &[
     Combo {
         shell: "agent",
         tags: tags::AGENT,
-        tool: "cat",
+        tool: CAT,
         class: "pa",
         want: Some(("pa.deny", Mode::Audit)),
     },
     Combo {
         shell: "agent",
         tags: tags::AGENT,
-        tool: "head",
+        tool: LT_HEAD,
         class: "pa",
         want: None,
     },
     Combo {
         shell: "pmsh",
         tags: tags::PKG_MANAGER,
-        tool: "cat",
+        tool: CAT,
         class: "pa",
         want: Some(("pa.allow", Mode::Audit)),
     },
     Combo {
         shell: "agent+pmsh",
         tags: tags::AGENT | tags::PKG_MANAGER,
-        tool: "head",
+        tool: LT_HEAD,
         class: "pa",
         want: Some(("pa.allow", Mode::Audit)),
     },
     Combo {
         shell: "plain",
         tags: 0,
-        tool: "cat",
+        tool: CAT,
         class: "pa",
         want: None,
     },
     Combo {
         shell: "agent",
         tags: tags::AGENT,
-        tool: "cat",
+        tool: CAT,
         class: "pb",
         want: Some(("pb.enforce", Mode::Enforce)),
     },
     Combo {
         shell: "npm",
         tags: tags::PKG_INSTALL,
-        tool: "cat",
+        tool: CAT,
         class: "pb",
         want: Some(("pb.audit", Mode::Audit)),
     },
     Combo {
         shell: "pmsh",
         tags: tags::PKG_MANAGER,
-        tool: "cat",
+        tool: CAT,
         class: "pb",
         want: None,
     },
     Combo {
         shell: "agent",
         tags: tags::AGENT,
-        tool: "cat",
+        tool: CAT,
         class: "pc",
         want: Some(("pc.allow", Mode::Audit)),
     },
     Combo {
         shell: "plain",
         tags: 0,
-        tool: "head",
+        tool: LT_HEAD,
         class: "pc",
         want: None,
     },
@@ -577,6 +584,7 @@ const COMBOS: &[Combo] = &[
 /// `trueroot_policy::evaluate` on the same policy compiled in the VM.
 fn kernel_matches_userspace_evaluator(ctx: &Ctx) -> Result<()> {
     let d = begin(ctx, "", None)?;
+    copy_exe("/usr/bin/head", LT_HEAD, 0o755)?;
     let mut files = Vec::new();
     for (i, c) in COMBOS.iter().enumerate() {
         let f = format!("{WORK}/{}/{i}", c.class);
@@ -611,7 +619,7 @@ fn kernel_matches_userspace_evaluator(ctx: &Ctx) -> Result<()> {
 
     for (i, (c, f)) in COMBOS.iter().zip(&files).enumerate() {
         let object = fsid::inode_key_for(Path::new(f))?;
-        let opener: InodeKey = fsid::inode_key_for(Path::new(&format!("/usr/bin/{}", c.tool)))?;
+        let opener: InodeKey = fsid::inode_key_for(Path::new(c.tool))?;
         let class_id = compiled
             .obj_class
             .iter()
