@@ -1,7 +1,9 @@
 //! Frozen userspace event contract: ECS-shaped JSON with a `lineage.*`
 //! namespace. Golden files in `tests/golden/` pin the byte-exact output.
-//! Version 1 is the shape frozen at the Phase 0 merge; after that merge any
-//! golden diff requires a `SCHEMA_VERSION` bump. The `coverage` payload was
+//! Version 1 is the shape frozen at the Phase 0 merge; after that merge a
+//! golden diff requires a `SCHEMA_VERSION` bump, unless all it does is add
+//! optional fields that older events omit (host, agent, severity, threat and
+//! `coverage.resources` were added so). The `coverage` payload was
 //! never emitted before Task 11 gave it this shape, so that change did not
 //! bump it.
 
@@ -14,10 +16,11 @@ pub mod tag;
 
 pub use coverage::{
     Coverage, CoverageStatus, Detection, EnforcementCoverage, GuardCoverage, HookFailure,
-    KernelDrops, ObjectCoverage, ObjectState, SelfProtCoverage, Tamper, TamperRecord,
+    KernelDrops, ObjectCoverage, ObjectState, Resources, SelfProtCoverage, Tamper, TamperRecord,
     UserspaceDrops,
 };
 pub use ecs::FileHash;
+pub use ecs::{Agent, Host, HostOs, Subtechnique, Technique, Threat, severity};
 pub use ecs::{
     ArgvSource, BurstTrigger, Ecs, Effective, EffectiveUser, Event, EventMeta, File, GuardInfo,
     Lineage, Mode, Opener, Parent, Process, Rule, SelfProtInfo, User, WebBurst,
@@ -42,9 +45,10 @@ pub use response::{
 pub use tag::{MatchKind, Tag, TagOrigin};
 
 /// Version of the `lineage.*` contract. 1 is the shape frozen at the Phase 0
-/// merge; any later golden change bumps it. 2 since the self-protection
-/// relief: `lineage.self_protection.suppressed` and `.probe_shaped`
-/// (golden `self_protection_probe`), both omitted when 0 or false.
+/// merge; a later change to an existing field bumps it. 2 since the
+/// self-protection relief: `lineage.self_protection.suppressed` and
+/// `.probe_shaped` (golden `self_protection_probe`), both omitted when 0 or
+/// false.
 pub const SCHEMA_VERSION: u32 = 2;
 
 /// Elastic Common Schema version emitted in `ecs.version`.

@@ -25,7 +25,7 @@ use trueroot_common::{
 };
 use trueroot_events::{
     ArgvSource, EntityId, Event, GuardInfo, MatchKind, Mode, SelfProtInfo, Tag, TagOrigin,
-    ecs::Effective,
+    ecs::Effective, severity,
 };
 
 const BOOT: &str = "1a2b3c4d-0000-0000-0000-000000000000";
@@ -341,6 +341,7 @@ fn launch_guard_reason_names_every_input() {
         | guard_flag::ARGV_FROM_EXEC;
     g.parent_exe = parent;
     let ev = c.observe(RawEvent::LaunchGuard(g), &*clock).unwrap();
+    assert_eq!(ev.event.severity, Some(severity::INFORMATIONAL));
     let l = ev.lineage.unwrap();
     assert_eq!(
         l.reason.as_deref(),
@@ -351,6 +352,11 @@ fn launch_guard_reason_names_every_input() {
     );
     let info = l.launch_guard.unwrap();
     assert_eq!(info.allowed_parent.as_deref(), Some("/usr/bin/cron"));
+    // A record that does not decode was not an allow.
+    let mut odd = g;
+    odd.effective = 99;
+    let ev = c.observe(RawEvent::LaunchGuard(odd), &*clock).unwrap();
+    assert_eq!(ev.event.severity, Some(severity::MEDIUM));
     assert_eq!(
         (info.scan_complete, info.argv_source),
         (false, ArgvSource::Exec)
@@ -1345,11 +1351,9 @@ fn exit_and_policy_match_become_events() {
     // N1: an allow match must not claim a deny rule matched.
     m.action = trueroot_common::action::ALLOW;
     m.effective = 0;
-    let l = c
-        .observe(RawEvent::PolicyMatch(m), &*clock)
-        .unwrap()
-        .lineage
-        .unwrap();
+    let ev = c.observe(RawEvent::PolicyMatch(m), &*clock).unwrap();
+    assert_eq!(ev.event.severity, Some(severity::INFORMATIONAL));
+    let l = ev.lineage.unwrap();
     assert_eq!(
         l.reason.as_deref(),
         Some("allow by rule audit.canary on class trueroot-canary; mode audit")
@@ -2579,6 +2583,7 @@ fn canary_tap_consumes_before_the_cache_and_the_sinks() {
             o.lock().unwrap().push(tgid);
             tgid == 10
         })),
+        identity: None,
     };
     let p = Pipeline::start_with_taps(
         cache(),
@@ -2599,6 +2604,60 @@ fn canary_tap_consumes_before_the_cache_and_the_sinks() {
         .map(|e: &Event| e.process.as_ref().unwrap().pid)
         .collect();
     assert_eq!(pids, [20, 30], "pid 10's exec and exit never reach a sink");
+}
+
+/// Every kind of event the daemon can write (one golden each), sent the way
+/// the scanner, the detector, file integrity and response send theirs, and
+/// the kernel's own records: every sink sees the host and the agent, also on
+/// an event that came in with someone else's.
+#[test]
+fn every_event_kind_reaches_the_sinks_with_host_and_agent() {
+    let state = tempfile::tempdir().unwrap();
+    let identity = trueroot::identity::Identity::load(state.path(), state.path());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let p = Pipeline::start_with_taps(
+        cache(),
+        vec![Box::new(Collect(seen.clone()))],
+        FakeClock::at("2026-11-24T12:00:00Z"),
+        64,
+        None,
+        Taps {
+            identity: Some(identity.clone()),
+            ..Taps::default()
+        },
+    );
+    let dir = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../trueroot-events/tests/golden"
+    );
+    let mut sent = 0;
+    for f in std::fs::read_dir(dir).unwrap() {
+        let text = std::fs::read_to_string(f.unwrap().path()).unwrap();
+        let e: Event = serde_json::from_str(&text).unwrap();
+        for host in [None, e.host.clone()] {
+            let e = Event {
+                host,
+                agent: None,
+                ..e.clone()
+            };
+            p.event_sender().send(e).unwrap();
+            sent += 1;
+        }
+    }
+    assert!(sent >= 56, "{sent}");
+    tap_input(&p);
+    p.shutdown();
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), sent + 4, "the goldens, three execs and an exit");
+    for e in seen.iter() {
+        let host = e.host.as_ref().unwrap();
+        assert!(!host.name.is_empty(), "{}", e.event.action);
+        assert_eq!(host.id, identity.host_id(), "{}", e.event.action);
+        assert_eq!(host.os.is_some(), e.event.action == "coverage");
+        let agent = e.agent.as_ref().unwrap();
+        assert_eq!(agent.r#type, "trueroot");
+        assert_eq!(agent.version, trueroot::identity::agent_version());
+    }
 }
 
 #[test]

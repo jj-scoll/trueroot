@@ -40,6 +40,7 @@ use crate::entity::{self, EntityCache};
 use crate::fim;
 use crate::forward;
 use crate::heartbeat;
+use crate::identity::Identity;
 use crate::integrity;
 use crate::kernel_maps::{BpfCatalogueMaps, DropCounters, RingCounters, RingReader, XCounters};
 use crate::loader::{self, LoadError, Loaded, PinLayout, TestSwitches};
@@ -403,9 +404,11 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
         }
         None => (None, None),
     };
+    let identity = Identity::load(Path::new("/"), &cfg.state_dir);
     let taps = Taps {
         exec: cfg.av_enabled.then(|| exec_tap(av_jobs.clone())),
         canary: canary_tap,
+        identity: Some(identity.clone()),
     };
     let fim_chan = cfg.fim_enabled.then(|| fim::channel(fim::FIM_QUEUE));
     let (pipeline, ecs_stats, forward_stats, detector) = match start_pipeline(
@@ -549,7 +552,8 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
         CoverageTracker::new(Duration::from_secs(cfg.coverage_interval_s), clock.clone()),
         pipeline.as_ref().map(Pipeline::event_sender),
         store_handle.clone(),
-    );
+    )
+    .with_identity(identity);
     let status_file = StatusFile::new(&cfg.run_dir);
     #[cfg(feature = "vm-tests")]
     if t.alloc_balloon {

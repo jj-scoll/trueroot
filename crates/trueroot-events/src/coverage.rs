@@ -278,6 +278,10 @@ pub struct Coverage {
     pub seeded: u64,
     pub seed_fixups: u64,
     pub catalogue_unmatchable: Vec<String>,
+    /// Additive: what the daemon itself uses. Absent from older events and
+    /// when `/proc/self` could not be read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resources: Option<Resources>,
     pub policy_generation: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scan_backlog: Option<u64>,
@@ -329,6 +333,20 @@ pub struct Coverage {
     /// run finishes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub integrity: Option<IntegrityCoverage>,
+}
+
+/// The daemon process's own resource use (`coverage.resources`), read when
+/// the event was made. Its child processes are not in it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Resources {
+    /// `RssAnon`: the heap and stacks, without file-backed pages.
+    pub anonymous_bytes: u64,
+    /// `VmRSS`.
+    pub rss_bytes: u64,
+    /// User and system time since the daemon started.
+    pub cpu_time_ms: u64,
+    pub open_files: u64,
 }
 
 /// What response actions are live (`coverage.response`).
