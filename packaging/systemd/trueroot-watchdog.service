@@ -1,8 +1,13 @@
 # Fail-open: a dead daemon leaves its BPF links pinned; this unpins them once
-# the daemon is dead and its heartbeat stale. Run by trueroot-watchdog.timer.
+# the daemon is dead and its heartbeat stale. A daemon that is alive but
+# frozen (SIGSTOP) is reported and resumed. Run by trueroot-watchdog.timer.
+# WatchdogSec= is not used on trueroot.service: it cannot tell a slow daemon
+# from a stopped one, and it always kills.
 [Unit]
-Description=trueroot watchdog: unpin links if the daemon is dead and its heartbeat stale
+Description=trueroot watchdog: unpin links if the daemon is dead, resume it if it is frozen
 
 [Service]
 Type=oneshot
 ExecStart=/usr/local/bin/trueroot watchdog --once
+# A pass takes a few seconds at most; a stuck one must not hold up the next.
+TimeoutStartSec=30

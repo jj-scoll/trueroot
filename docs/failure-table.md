@@ -10,6 +10,8 @@ outlive its test. Only the rows for later work packages (W2, W5) may say
 |---|---|---|
 | Agent crash (`kill -9`) | Pinned links keep enforcing until `heartbeat_timeout_s`. In-kernel fail-open follows, then the watchdog unpins (loud ERR) | `k1_denials_continue_after_sigkill` |
 | Agent OOM | Same as a crash | `agent_oom_same_as_crash` |
+| Daemon frozen (SIGSTOP, or held by a tracer) | Pinned links keep enforcing until `heartbeat_timeout_s`, then in-kernel fail-open, as after a crash; the daemon is alive, so the watchdog does not unpin. A stopped daemon: the next watchdog pass logs an ERROR, writes a coverage event with `tamper: daemon_frozen` to the ECS and forward feeds, and sends SIGCONT; stopped again after 3 resumes in 10 minutes, it is killed for a restart, at most once an hour. A traced or hung one is slower (see Notes) | `watchdog_resumes_frozen_daemon` |
+| Daemon crash loop | Restarted for ever, never `failed`: after 1 s at first, up to 15 s between tries (1 s every time before systemd 254). While it is down for longer than `heartbeat_timeout_s`, the crash row | `crash_loop_backs_off` |
 | Ring-buffer overflow | Verdicts unaffected; drops counted; coverage event within one tick | `ringbuf_overflow_emits_coverage` |
 | Ring records reserved and never delivered (a hook on `bpf_ringbuf_submit` discards them) | Counted in `drops.seq_gap` from the per-CPU ring sequence within about two `SEQ` checks (2 s each); `tamper: ring_gap`; coverage degraded at once | `ring_gap_detected` |
 | Exec telemetry delayed while the canary waits: consumer paused, ring overflow | Canary round `late` (inconclusive), `canary.late` counted; never `tamper: canary_missing` | `canary_late_under_consumer_pause`, `canary_quiet_under_ring_flood` |
@@ -66,6 +68,39 @@ kill is a SIGKILL, so the outcome is
 the crash row's. On a host with `vm.panic_on_oom=2` (the NixOS test VM sets it)
 even a cgroup-confined OOM panics the kernel, so the scenario sets it to 1 while
 it runs and restores it afterwards.
+
+**Memory cap.** The shipped units set `MemoryMax=1G` (provisional until a
+7-day soak). Page cache counts towards it and is reclaimed first. At the cap
+the kernel's OOM killer ends the largest process of the unit, and
+`OOMPolicy=continue` keeps systemd from stopping the rest: a scan worker is
+the scanner-worker row, the daemon is the agent OOM row, and systemd starts
+it again. On a host with `vm.panic_on_oom=2`, reaching the cap panics the
+kernel; do not combine the two.
+
+**Frozen daemon.** The watchdog runs every 10 s. It judges a live daemon only
+after watching it for 3 s, and one heartbeat in that time clears it unless it
+is stopped, so an old heartbeat after a suspend, a paused VM or a clock jump is
+not taken for a freeze. It also leaves a live daemon alone on the first pass
+after a suspend.
+
+- *Stopped* (`T`) at both ends of those 3 s: resumed on the first pass,
+  however fresh its heartbeat.
+- *Traced, hung or starved of CPU*, with a heartbeat older than
+  `heartbeat_timeout_s` (a traced one also when there is no heartbeat to
+  read): an ERROR on every pass and a coverage event at most once a minute
+  (`tamper: daemon_frozen` only when traced). After 30 such passes in a row,
+  about 5 minutes, it is killed for a restart, at most once an hour. A cgroup freeze looks like a hang. Only the unit tests of the
+  decision cover this case, not a VM scenario.
+- *Unknown*: the daemon's lock is held, but its pid file names no running
+  process. Normal for a pass or two around a start or an exit; after 30
+  passes in a row it is reported like a hang, and nothing is killed.
+- *Dead*: unpinned as before; none of the above delays it.
+
+The kill is a SIGKILL, so the links stay pinned for the next daemon to adopt.
+It needs a service manager to start one. systemd's `WatchdogSec=` is not
+used: it cannot tell a slow daemon from a stopped one and always kills. To
+debug the daemon, stop `trueroot-watchdog.timer` first; nothing then unpins a
+dead daemon's links until it is started again.
 
 **Root tamper: the 2 s gap.** The daemon checks every heartbeat (1 s) that
 each of its links is still pinned under `/sys/fs/bpf/trueroot/links/`:

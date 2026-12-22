@@ -192,7 +192,7 @@ fn today(clock: &dyn Clock) -> Date {
 
 /// Opens (creating if needed) the chunk file for appending; returns it with
 /// its current size.
-fn open_chunk(dir: &Path, key: ChunkKey) -> io::Result<(File, u64)> {
+pub(crate) fn open_chunk(dir: &Path, key: ChunkKey) -> io::Result<(File, u64)> {
     let path = dir.join(chunk_name(key));
     let f = OpenOptions::new()
         .create(true)

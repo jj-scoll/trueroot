@@ -73,6 +73,8 @@ rustPlatform.buildRustPackage {
       ../.cargo
       ../crates
       ../xtask
+      # crash_loop_backs_off (crates/trueroot-vmtest) runs the shipped unit.
+      ../packaging/systemd
     ];
   };
   # One vendor directory: ours (with its config and Cargo.lock, which
