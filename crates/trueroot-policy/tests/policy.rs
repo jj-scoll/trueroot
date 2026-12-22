@@ -4876,6 +4876,13 @@ fn shipped_policy_guards_repository_files_by_name() {
         ("/r/.git/hooks/pre-commit", Some("persist.repo-hooks")),
         ("/r/.git/hooks/pre-commit.sample", None),
         ("/r/.git/hooks/sendemail-validate.sample", None),
+        // cargo's built-in git writes this one. By whole name only: what is
+        // next to it is still recorded.
+        ("/r/.git/hooks/README.sample", None),
+        ("/r/.git/hooks/README", Some("persist.repo-hooks")),
+        ("/r/.git/hooks/README.sample.sh", Some("persist.repo-hooks")),
+        ("/r/.git/hooks/other.sample", Some("persist.repo-hooks")),
+        ("/r/.git/hooks/post-checkout", Some("persist.repo-hooks")),
         ("/r/.mcp.json", Some("persist.repo-tools")),
         ("/r/.vscode/tasks.json", Some("persist.repo-tools")),
         ("/r/.cursor/mcp.json", Some("persist.repo-tools")),

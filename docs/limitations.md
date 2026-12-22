@@ -180,8 +180,12 @@ deliberate trade-off of the Phase 1 design, not a bug. The tag catalogue is
     Debian and Ubuntu, which `git worktree add`, `pull` and `stash` run)
     and `/usr/libexec/git-core/git`. Any other git is recorded, checkouts
     included: one in a per-user profile, where a user can replace the file,
-    and a program with git built in. cargo, for example, writes
-    `.git/config` about 10 times for a git dependency.
+    and a program with git built in, such as cargo (below).
+    The exception is by inode, and names resolve when a policy is applied.
+    So after an upgrade of the git package, git's own writes are recorded
+    until the daemon restarts or a policy is applied. `LD_PRELOAD` into the
+    system's git runs other code under the exception; it does not reach
+    hooks, where git is not excepted.
   - *Git directories laid out another way*: a submodule's
     `.git/modules/<name>/`, a bare repository, `config.worktree`, and a
     repository's directory that is not called `.git`. Nor is the write of a
@@ -198,16 +202,23 @@ deliberate trade-off of the Phase 1 design, not a bug. The tag catalogue is
     name that is already a link to a file called something else
     (`.mcp.json -> config/mcp.json`).
 
+  cargo writes `.git/config` with its built-in git 10 times when it first
+  fetches a git dependency, and 5 times for `cargo new`. With one
+  `.git/hooks/README.sample`, which is left out, that is about 11 writes
+  per dependency; a repeat adds 0. The set is written once per pinned
+  commit, so again when the pin changes or the cargo home is new. The
+  counts are measured from cargo's file writes, not from trueroot records.
+
   A git hook with one of the names of git's own samples
-  (`pre-commit.sample`) is left out, since git does not run it. Such an
-  `exclude` also takes the name out of every other class's `dir/sub/`
-  entries; a `dir/file` entry with that name still matches. The reader
-  decides what to run by interpreting the text, which no hook sees. Phase 3
-  does not close this (design §9): its taint could record who wrote such a
-  file, but denying the read would break editing and git, and a reader
-  that is itself an agent is not a handoff by the tag test. Owner decision
-  8 (§14) leaves agent config-text handoffs to detection, a later Sigma
-  pack.
+  (`pre-commit.sample`), or `README.sample`, is left out, since git does
+  not run it. Such an `exclude` also takes the name out of every other
+  class's `dir/sub/` entries; a `dir/file` entry with that name still
+  matches. The reader decides what to run by interpreting the text, which
+  no hook sees. Phase 3 does not close this (design §9): its taint could
+  record who wrote such a file, but denying the read would break editing
+  and git, and a reader that is itself an agent is not a handoff by the
+  tag test. Owner decision 8 (§14) leaves agent config-text handoffs to
+  detection, a later Sigma pack.
 
 - **An untagged copy or rewrite launders what a tagged lineage wrote.**
   An agent writes a file; then a person's `cp`, a checkout, stash or

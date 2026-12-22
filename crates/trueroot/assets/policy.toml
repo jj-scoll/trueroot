@@ -10,7 +10,9 @@
 # one day), so the AGENT rules (`<class>.agent`) are audit-only and must not
 # be switched to enforce. They ship so that the records exist (owner ruling,
 # 2026-12-02). The install and orphan rules (`<class>.install`) are the
-# enforce-ready part of the profile.
+# enforce-ready part of the profile, except cred.agent-tokens.install (it
+# could break an agent's own installer) and the three persist.repo-*.install
+# (no audit period yet; docs/limitations.md).
 #
 # [[object_class]] fields:
 #   id       name, referenced by rules
@@ -529,14 +531,16 @@ mode = "audit"
 # an agent's normal work stays under about 20 records a day.
 
 # git runs these. Its template samples are not run, and every `git init` and
-# `git clone` writes all 14, so they are left out. git itself is not excepted:
-# a template directory (--template, init.templateDir) can hold a real hook.
+# `git clone` writes all 14, so they are left out. So is README.sample, which
+# the git built into cargo writes. git itself is not excepted: a template
+# directory (--template, init.templateDir) can hold a real hook.
 [[object_class]]
 id = "persist.repo-hooks"
 hooks = ["file_write", "inode_link", "inode_rename", "inode_symlink"]
 paths = []
 names = [".git/hooks/"]
 exclude = [
+    "README.sample",
     "applypatch-msg.sample",
     "commit-msg.sample",
     "fsmonitor-watchman.sample",
@@ -598,8 +602,9 @@ except_openers = ["git", "/usr/lib/git-core/git", "/usr/libexec/git-core/git"]
 # Settings that can name a command to run. git is excepted: one clone writes
 # .git/config 10 times. So an agent's `git config` is not recorded here, only
 # in its exec record. A program with git built in is recorded: cargo writes
-# .git/config about 10 times for a git dependency. No ORPHAN_OF: an agent or
-# an install whose parent exited keeps its own tag.
+# .git/config about 10 times when it first fetches a git dependency, and 5
+# times for `cargo new`. No ORPHAN_OF: an agent or an install whose parent
+# exited keeps its own tag.
 [[object_class]]
 id = "persist.repo-settings"
 hooks = ["file_write", "inode_link", "inode_rename", "inode_symlink"]
