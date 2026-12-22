@@ -1862,8 +1862,10 @@ File integrity (W3) is off unless `fim_enabled = true`.
   found by the scan at daemon start, by
   `trueroot fim scan`, or by the timer (`fim_rescan_interval_s`, a day by
   default). A file changed and changed back between two scans is not seen,
-  and a finding names no process. `coverage.fim.capture` says so; it does
-  not by itself make coverage `degraded`.
+  and a finding names no process. The daemon reports `scan_only` in
+  `coverage.fim.capture`, and keeps the timer running, also when the hooks
+  are attached and report changes as they happen. `scan_only` does not by
+  itself make coverage `degraded`.
 - **What the default sets leave out.** `system-bin` is a short list (`sshd`
   and its helpers, `ssh`, `sudo`, `su`, `login`, `passwd`, the shells,
   `systemd`, `unix_chkpwd`, `ps`, `ls`, `ss`, `find`), not every binary: a
@@ -1915,11 +1917,14 @@ File integrity (W3) is off unless `fim_enabled = true`.
   5.14.0-687) boots with `kernel.io_uring_disabled = 2`, the kernel's own
   default (no sysctl file sets it), so there `io_uring_setup` gives
   `EPERM` to every process, root included, until an admin lowers it.
-- **A rename that takes more than a second is found late.** The hook reports
-  a rename before the filesystem does it, so file integrity waits up to a
-  second for it to be done. One that is not done by then is taken as failed.
-  If it is done later, and no other record names the file, the next scan (a
-  day by default, or `trueroot fim scan`) finds it, and names no process.
+- **A slow rename is reported late, and without its process.** The hook
+  reports a rename before the filesystem does it, so file integrity waits a
+  second for it to be done. One that is not done by then has failed or still
+  runs, and nothing tells which: it is counted in `status.json` as
+  `fim.lost.rename_unfinished`, coverage is `degraded`, and about a minute
+  later a scan reports what changed, or nothing when the rename failed. A
+  rename still not done at that scan is left to the next one (a day by
+  default, or `trueroot fim scan`).
 - **Only `security.*` extended attributes are tracked.** A file's
   `security.*` attributes (capabilities, SELinux label, IMA and EVM) are
   part of its state, so adding, changing or removing one is a change.
