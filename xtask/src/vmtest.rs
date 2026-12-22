@@ -828,71 +828,10 @@ fn run_leg(
     scenario: &str,
 ) -> Result<i32> {
     stage(sink, u.leg, inst, bin_dir)?;
-    if scenario == "selfprot_untagged_recorded" {
-        measure_volume(sink, inst)?;
-    }
     let status = run_logged(sink, guest(inst).args(plan.guest_argv(u, scenario)))
         .context("running trueroot-vmtest in the guest")?;
     // A signal-killed ssh has no code; treat it as a failure.
     Ok(status.code().unwrap_or(1))
-}
-
-/// Temporary (`vm/measure.py`): counts the `record_only` records of a boot
-/// with the shipped unit and of package installs, then takes the unit out
-/// and reboots, so the scenario starts clean.
-fn measure_volume(sink: &Sink, inst: &str) -> Result<()> {
-    let root = workspace_root();
-    let mut copy = limactl();
-    copy.arg("copy");
-    for f in [
-        "packaging/systemd/trueroot.service",
-        "packaging/systemd/trueroot-watchdog.service",
-        "packaging/systemd/trueroot-watchdog.timer",
-        "vm/measure.py",
-    ] {
-        copy.arg(root.join(f));
-    }
-    copy.arg(format!("{inst}:{GUEST_STAGING}/"));
-    check(sink, &mut copy, "limactl copy (measurement)")?;
-    let sh = |script: String| guest_ok(sink, inst, &["sudo", "sh", "-c", &script]);
-    // /tmp may not survive the reboot.
-    sh(format!(
-        "install -m 0644 {GUEST_STAGING}/trueroot*.service {GUEST_STAGING}/trueroot-watchdog.timer \
-         /etc/systemd/system/ && install -m 0644 {GUEST_STAGING}/measure.py /root/measure.py && \
-         systemctl daemon-reload && systemctl enable trueroot.service trueroot-watchdog.timer"
-    ))?;
-    reboot_guest(sink, inst)?;
-    sh("python3 /root/measure.py boot && python3 /root/measure.py packages".into())?;
-    sh(
-        "systemctl disable --now trueroot-watchdog.timer trueroot.service && \
-         rm -rf /etc/systemd/system/trueroot.service \
-         /etc/systemd/system/trueroot-watchdog.service \
-         /etc/systemd/system/trueroot-watchdog.timer /var/lib/trueroot /var/log/trueroot"
-            .into(),
-    )?;
-    reboot_guest(sink, inst)
-}
-
-/// Temporary: reboots the guest and waits for its next boot.
-fn reboot_guest(sink: &Sink, inst: &str) -> Result<()> {
-    let boot_id = || -> Option<String> {
-        let out = capture(guest(inst).args(["cat", "/proc/sys/kernel/random/boot_id"])).ok()?;
-        let id = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-        (out.status.success() && !id.is_empty()).then_some(id)
-    };
-    let before = boot_id().context("reading the boot id")?;
-    // ssh may drop (255) as the guest goes down.
-    let _ = run_logged(sink, guest(inst).args(["sudo", "reboot"]))?;
-    let start = Instant::now();
-    loop {
-        sleep(Duration::from_secs(10));
-        if boot_id().is_some_and(|id| id != before) {
-            return Ok(());
-        }
-        if start.elapsed() > REBOOT_TIMEOUT {
-            bail!("{inst}: not back {REBOOT_TIMEOUT:?} after a reboot");
-        }
-    }
 }
 
 /// Starts (or creates) the instance, installs both binaries in the guest's
