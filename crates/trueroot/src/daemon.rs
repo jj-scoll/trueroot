@@ -1162,11 +1162,13 @@ fn start_pipeline(
     // that is a symlink to it is only visible once both exist.
     cfg.check()?;
     let mut sinks: Vec<Box<dyn EventSink + Send>> = vec![Box::new(sink)];
-    // Alerts and coverage only, for a log shipper; like the ECS sink it
-    // prepares its directory itself and starts closed if it cannot.
+    // Alerts and coverage only, for a log shipper, so with known secrets
+    // masked; like the ECS sink it prepares its directory itself and starts
+    // closed if it cannot.
     let forward_stats = cfg.forward_dir.as_ref().map(|d| {
         let f = EcsSink::new(d, secure::ROOT_UID, clock.clone(), cfg.forward_limits())
-            .with_filters(forward::wanted, forward::rate_limited);
+            .with_filters(forward::wanted, forward::rate_limited)
+            .redacting();
         let stats = f.stats();
         sinks.push(Box::new(f));
         stats

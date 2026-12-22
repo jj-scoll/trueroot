@@ -96,6 +96,8 @@ pub struct EcsStats {
     pub dropped_full: AtomicU64,
     pub dropped_closed: AtomicU64,
     pub write_errors: AtomicU64,
+    /// Secrets masked in command lines; see [`EcsSink::redacting`].
+    pub redacted: AtomicU64,
     /// Why the sink is closed, when it is.
     pub error: Mutex<Option<String>>,
 }
@@ -169,6 +171,8 @@ pub struct EcsSink {
     /// See [`EcsSink::with_filters`].
     keep: EventFilter,
     rate_limited: EventFilter,
+    /// See [`EcsSink::redacting`].
+    redact: bool,
 }
 
 /// Selects events by content; see [`EcsSink::with_filters`].
@@ -266,6 +270,7 @@ impl EcsSink {
             logged_close: None,
             keep: |_| true,
             rate_limited: is_telemetry,
+            redact: false,
         };
         sink.open_dir();
         sink
@@ -323,6 +328,13 @@ impl EcsSink {
     pub fn with_filters(mut self, keep: EventFilter, rate_limited: EventFilter) -> Self {
         self.keep = keep;
         self.rate_limited = rate_limited;
+        self
+    }
+
+    /// Masks the secrets [`crate::redact`] recognises before a line is
+    /// written, for a directory whose content leaves the host.
+    pub fn redacting(mut self) -> Self {
+        self.redact = true;
         self
     }
 
@@ -630,7 +642,14 @@ impl EcsSink {
         if !(self.keep)(event) {
             return Ok(());
         }
-        let line = encode_line(event)?;
+        let line = if self.redact {
+            let mut masked = event.clone();
+            let n = crate::redact::event(&mut masked);
+            self.stats.redacted.fetch_add(n, Ordering::Relaxed);
+            encode_line(&masked)?
+        } else {
+            encode_line(event)?
+        };
         let coverage = event.event.action == "coverage";
         let now = Instant::now();
 

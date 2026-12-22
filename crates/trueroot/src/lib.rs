@@ -29,6 +29,7 @@ pub mod net_stats;
 pub mod pipeline;
 pub mod policy_maps;
 pub mod probe;
+pub mod redact;
 pub mod replay;
 pub mod resources;
 pub mod response;

@@ -1084,3 +1084,37 @@ fn default_filters_unchanged() {
     assert_eq!(count_action(dir.path(), "coverage"), 3);
     assert_eq!(drops(&stats), [2, 0, 0, 0]);
 }
+
+/// OPS-11: the feed that leaves the host carries no secret the masker knows;
+/// a sink that was not asked to mask keeps the command line as typed.
+#[test]
+fn a_redacting_sink_masks_and_counts_and_the_others_do_not() {
+    let mut e = alert_event(1);
+    e.process.as_mut().unwrap().args = ["mysqldump", "--password", "hunter2", "db"]
+        .map(str::to_owned)
+        .to_vec();
+    let before = e.clone();
+    let text = |dir: &Path| {
+        let chunks = list_chunks(dir).unwrap();
+        fs::read_to_string(&chunks[0].path).unwrap()
+    };
+    for redact in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = clock_at("2026-11-25T12:00:00Z");
+        let mut sink = EcsSink::new(dir.path(), euid(), clock, limits());
+        if redact {
+            sink = sink.redacting();
+        }
+        let stats = sink.stats();
+        sink.write(&e).unwrap();
+        sink.write(&coverage_event()).unwrap();
+        let text = text(dir.path());
+        assert_eq!(text.contains("hunter2"), !redact, "{text}");
+        assert_eq!(text.contains("[REDACTED]"), redact, "{text}");
+        assert!(text.contains("mysqldump"), "{text}");
+        assert_eq!(stats.redacted.load(Ordering::Relaxed), u64::from(redact));
+        let status = trueroot::status::EcsStatus::from_stats(&stats);
+        assert_eq!(status.redacted, u64::from(redact));
+    }
+    assert_eq!(e, before);
+}

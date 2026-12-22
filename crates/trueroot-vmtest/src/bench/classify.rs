@@ -100,9 +100,11 @@ pub const TABLE: &[(&str, Class)] = &[
     // The next two are recorded as cost, not as loss.
     ("pipeline.ecs.bytes", Class::Ignore),
     ("pipeline.ecs.chunks_deleted", Class::Ignore),
+    ("pipeline.ecs.redacted", Class::Ignore),
     ("pipeline.forward.error", Class::Ignore),
     ("pipeline.forward.bytes", Class::Ignore),
     ("pipeline.forward.chunks_deleted", Class::Ignore),
+    ("pipeline.forward.redacted", Class::Ignore),
     ("store.error", Class::Ignore),
     // The guard's configuration, not a loss: the policy decides it.
     ("launch_guard", Class::Ignore),
