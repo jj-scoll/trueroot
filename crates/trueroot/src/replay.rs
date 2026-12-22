@@ -28,8 +28,8 @@ use trueroot_common::{
 };
 use trueroot_events::{Effective, Event, EventId, Mode, Tag, Tamper, TamperRecord};
 use trueroot_policy::{
-    ACTION_DENY, Action, CompiledPolicy, Decision, MODE_ENFORCE, Policy, SELF_CLASS, evaluate_name,
-    evaluate_untagged, expand_web,
+    ACTION_DENY, Action, CompiledPolicy, Decision, MODE_ENFORCE, Policy, SELF_CLASS,
+    class_in_any_dir, evaluate_name, evaluate_untagged, expand_web,
 };
 
 /// The key the replay evaluates with when the opener was not recorded: it is
@@ -48,6 +48,8 @@ pub struct Recorded {
     /// `None` for a name that had no inode.
     pub object: Option<InodeKey>,
     pub path: String,
+    /// `lineage.object_class`.
+    pub class: Option<String>,
     pub executable: String,
     pub opener: Option<InodeKey>,
     pub effective: Option<Effective>,
@@ -100,6 +102,7 @@ impl Recorded {
             hook,
             object: key_of(file.device.as_deref(), file.inode.as_deref()),
             path: file.path.clone(),
+            class: l.object_class.clone(),
             executable: e
                 .process
                 .as_ref()
@@ -226,7 +229,16 @@ impl<'a> Replay<'a> {
             }
         }
         if !r.path.starts_with('/') {
-            return Err(Unresolved::NameOnly);
+            // A name guarded in any directory is recorded without one.
+            return r
+                .class
+                .as_deref()
+                .and_then(|class| {
+                    self.c.any_dir.iter().find_map(|&(_, id)| {
+                        (self.c.class_name(id) == Some(class)).then_some(Some(id))
+                    })
+                })
+                .ok_or(Unresolved::NameOnly);
         }
         // The inode is not one the candidate keys (the file was replaced,
         // or did not exist when the candidate was compiled): by path.
@@ -270,6 +282,13 @@ impl<'a> Replay<'a> {
                 Some((up, _)) => at = up,
                 None => break,
             }
+        }
+        // `names` rows, which the kernel looks up on no read or exec.
+        const READS: u32 = hook_bit::FILE_OPEN | hook_bit::FILE_EXEC | hook_bit::EXEC_TARGET;
+        if on_bits(r.hook) & !READS != 0
+            && let Some(id) = class_in_any_dir(self.c, &r.path)
+        {
+            return Ok(Some(id));
         }
         Err(Unresolved::NotInCandidate)
     }
@@ -637,7 +656,7 @@ impl Tally {
 ///
 /// A signature is a digest of what decides whether an operation leaves a
 /// `policy_match` record under the rule:
-/// - which files its class holds: the id, paths and exclusions of every
+/// - which files its class holds: the id, paths, `names` and exclusions of every
 ///   class of the policy, with `@web/` expanded by `[web] roots` and read
 ///   as policy version 1 or 2. Every class counts because a file or
 ///   directory two classes reach is in neither, the nearest directory entry
@@ -669,7 +688,14 @@ pub fn watch_signatures(p: &Policy) -> Vec<(String, String)> {
     let mut classes: Vec<String> = p
         .object_class
         .iter()
-        .map(|c| format!("{:?} {:?} {:?}", c.id, web(&c.paths), web(&c.exclude)))
+        .map(|c| {
+            let mut s = format!("{:?} {:?} {:?}", c.id, web(&c.paths), web(&c.exclude));
+            // Only where set: a signature from before `names` stays the same.
+            if !c.names.is_empty() {
+                s += &format!(" names {:?}", sorted(&c.names));
+            }
+            s
+        })
         .collect();
     classes.sort();
     let mut out: Vec<(String, String)> = p
@@ -1135,6 +1161,7 @@ action = "deny"
             hook: hook_bit::FILE_OPEN,
             object: Some(ID),
             path: "/home/u/.ssh/id_ed25519".into(),
+            class: Some("keys".into()),
             executable: "/usr/bin/cat".into(),
             opener: Some(CAT),
             effective: Some(Effective::Audit),
@@ -1268,6 +1295,68 @@ action = "deny"
             decide(&c, &r).outcome,
             Outcome::Unresolved(Unresolved::NotInCandidate)
         );
+    }
+
+    const NAMES: &str = r#"
+[[object_class]]
+id = "repo"
+hooks = ["file_write", "inode_rename"]
+paths = []
+names = [".git/hooks/"]
+
+[[rule]]
+id = "repo.agent"
+object_class = "repo"
+tags = ["AGENT"]
+action = "deny"
+"#;
+
+    /// A record of a class of `names` has no directory, only the file's
+    /// name: the class it was recorded for places it.
+    #[test]
+    fn a_name_guarded_in_any_directory_is_replayed() {
+        let c = compile(&parse(&(POLICY.to_owned() + NAMES)).unwrap(), &Fake).unwrap();
+        let r = Recorded {
+            hook: hook_bit::FILE_WRITE,
+            object: Some(key(995)),
+            path: "pre-commit".into(),
+            class: Some("repo".into()),
+            ..rec()
+        };
+        let repo = Outcome::WouldAudit {
+            rule: rule(&c, "repo.agent"),
+        };
+        assert_eq!(decide(&c, &r).outcome, repo);
+        // The candidate has no such class, or has it without `names`.
+        let unplaced = Outcome::Unresolved(Unresolved::NameOnly);
+        assert_eq!(decide(&compiled(), &r).outcome, unplaced);
+        let units = Recorded {
+            class: Some("units".into()),
+            ..r.clone()
+        };
+        assert_eq!(decide(&c, &units).outcome, unplaced);
+        // With a directory, as the kernel looks it up.
+        let full = Recorded {
+            path: "/opt/r/.git/hooks/pre-commit".into(),
+            ..r.clone()
+        };
+        assert_eq!(decide(&c, &full).outcome, repo);
+        let miss = Recorded {
+            path: "/opt/r/git/hooks/pre-commit".into(),
+            ..r
+        };
+        assert_eq!(
+            decide(&c, &miss).outcome,
+            Outcome::Unresolved(Unresolved::NotInCandidate)
+        );
+    }
+
+    #[test]
+    fn a_signature_covers_the_names_of_every_class() {
+        let with = POLICY.to_owned() + NAMES;
+        let other = with.replacen("[\".git/hooks/\"]", "[\".mcp.json\"]", 1);
+        assert_ne!(sig(&with, "repo.agent"), sig(&other, "repo.agent"));
+        assert_ne!(sig(&with, "keys.agent"), sig(&other, "keys.agent"));
     }
 
     #[test]

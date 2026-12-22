@@ -43,8 +43,8 @@ const LIMITS: [&str; 9] = [
      left no record, so a class, path or tag the candidate adds has nothing to replay.",
     "A rule counts as recorded in a coverage report only when the policy then in force had \
      a rule with the same tags or decoy paths and the same except_openers, on a class with \
-     the same hooks and suffixes, and the same id, paths and exclusions (with the same \
-     [web] roots) for every class: any class can take a file from another one, so a \
+     the same hooks and suffixes, and the same id, paths, names and exclusions (with the \
+     same [web] roots) for every class: any class can take a file from another one, so a \
      candidate that adds, drops, renames or moves any class has no recorded rule. Reports \
      from a daemon that did not yet write these signatures count as not recorded. Files a \
      glob matches, what an except_openers name resolved to, and the daemon's own files may \
@@ -70,7 +70,7 @@ const LIMITS: [&str; 9] = [
     "A record names one hook: a write or exec open recorded as file_open, and the second \
      name of a link or rename, are not replayed.",
     "A record with a bare file name (a file below a tree class's top directory) is placed \
-     only by its inode; inodes and paths are looked up in today's filesystem.",
+     only by its inode, or by its recorded class when that lists names; inodes and paths are looked up in today's filesystem.",
     "File rules only: egress, the launch guard and response actions (kill, isolate) are \
      not replayed.",
     "Nothing is denied below tier T2 or with enforce_enabled = false, whatever a rule's \
