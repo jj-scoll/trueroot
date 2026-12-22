@@ -6,6 +6,7 @@
   "event": {
     "id": "01a20d6d-5a7b-7000-8000-00000000000a",
     "kind": "alert",
+    "severity": 21,
     "category": [
       "network"
     ],
@@ -13,6 +14,14 @@
       "info"
     ],
     "action": "isolate_host"
+  },
+  "host": {
+    "name": "host-a",
+    "id": "00112233445546778899aabbccddeeff"
+  },
+  "agent": {
+    "type": "trueroot",
+    "version": "0.0.0"
   },
   "lineage": {
     "schema_version": 2,

@@ -558,6 +558,12 @@ fn forward_feed_alerts_only_bounded(ctx: &Ctx) -> Result<()> {
         for line in text.lines() {
             let v: serde_json::Value = serde_json::from_str(line)
                 .with_context(|| format!("parsing a line of {}", p.display()))?;
+            for (object, key) in [("host", "name"), ("host", "id"), ("agent", "version")] {
+                ensure!(
+                    v[object][key].as_str().is_some_and(|s| !s.is_empty()),
+                    "a forward line has no {object}.{key}: {line}"
+                );
+            }
             actions.push(v["event"]["action"].as_str().unwrap_or("?").to_owned());
         }
     }

@@ -29,6 +29,8 @@ use trueroot_events::IntegrityCoverage;
 use crate::clock::Clock;
 use crate::config::Config;
 use crate::fim::FimStatus;
+use crate::identity::Identity;
+use crate::resources;
 use crate::status::{EcsStatus, PolicyStatus, SigmaStatus, Status, StoreStatus};
 use crate::store::{Store, StoreConfig, StoreHandle};
 
@@ -464,6 +466,8 @@ impl CoverageTracker {
                 seeded: snapshot.seeded,
                 seed_fixups: snapshot.seed_fixups,
                 catalogue_unmatchable: snapshot.catalogue_unmatchable,
+                // `CoverageEmitter` reads them for an event that is due.
+                resources: None,
                 policy_generation: snapshot.policy_generation,
                 scan_backlog: snapshot.scan_backlog,
                 skipped_by_size: snapshot.skipped_by_size,
@@ -925,6 +929,7 @@ pub struct CoverageEmitter {
     events: Option<SyncSender<Event>>,
     store: Option<StoreHandle>,
     pending: Option<Event>,
+    identity: Option<Identity>,
 }
 
 impl CoverageEmitter {
@@ -938,7 +943,15 @@ impl CoverageEmitter {
             events,
             store,
             pending: None,
+            identity: None,
         }
+    }
+
+    /// Stamps the events that go straight to the store; the pipeline stamps
+    /// the rest.
+    pub fn with_identity(mut self, identity: Identity) -> Self {
+        self.identity = Some(identity);
+        self
     }
 
     /// True while an event waits for room in the pipeline queue.
@@ -947,7 +960,10 @@ impl CoverageEmitter {
     }
 
     pub fn tick(&mut self, snapshot: Snapshot) {
-        if let Some(e) = self.tracker.tick(snapshot) {
+        if let Some(mut e) = self.tracker.tick(snapshot) {
+            if let Some(c) = e.lineage.as_mut().and_then(|l| l.coverage.as_mut()) {
+                c.resources = resources::read();
+            }
             self.pending = Some(e);
         }
         if let Some(e) = self.pending.take() {
@@ -968,6 +984,10 @@ impl CoverageEmitter {
         // No pipeline (or it died): the store alone. Refusals are counted
         // in the store's own drop counters.
         if let Some(h) = &self.store {
+            let mut e = e;
+            if let Some(i) = &self.identity {
+                i.stamp(&mut e);
+            }
             h.submit(e);
         }
         None

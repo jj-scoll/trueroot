@@ -1,6 +1,9 @@
 //! Frozen userspace JSON contract. The golden files under `tests/golden/` are
 //! hand-written; the code must match them, never the reverse.
 
+mod common;
+
+use common::stamped;
 use jiff::Timestamp;
 use trueroot_events::{
     ArgvSource, Closure, Coverage, CoverageStatus, ECS_VERSION, Effective, EnforcementCoverage,
@@ -10,7 +13,7 @@ use trueroot_events::{
     Process, Requester, Response, ResponseAction, Rule, SCHEMA_VERSION, SelfProtCoverage,
     SelfProtInfo, Tag, TagOrigin, Tamper, TamperRecord, User, UserspaceDrops,
 };
-use trueroot_events::{AvAction, FileHash, Scan};
+use trueroot_events::{AvAction, FileHash, Resources, Scan, Threat};
 
 const BOOT: &str = "0123456789abcdef0123456789abcdef";
 
@@ -160,6 +163,12 @@ fn coverage_event() -> Event {
             seeded: 412,
             seed_fixups: 2,
             catalogue_unmatchable: vec!["lt-agent: no such file".into()],
+            resources: Some(Resources {
+                anonymous_bytes: 50_331_648,
+                rss_bytes: 73_400_320,
+                cpu_time_ms: 1_250,
+                open_files: 64,
+            }),
             policy_generation: 7,
             watched: vec![],
             scan_backlog: Some(12),
@@ -196,7 +205,9 @@ fn sigma_rule() -> Rule {
 }
 
 fn sigma_event() -> Event {
-    Event::sigma_match(ts(), id(5), &sigma_exec(), sigma_rule(), "high")
+    let mut e = Event::sigma_match(ts(), id(5), &sigma_exec(), sigma_rule(), "high");
+    e.threat = Threat::from_sigma_tags(&["attack.execution", "attack.t1059.004"]);
+    e
 }
 
 /// The process of the W1 events: the one that asked.
@@ -255,20 +266,26 @@ fn launch_guard_event() -> Event {
 }
 
 fn self_protection_event_on(hook: &str, target: &str, effective: Effective) -> Event {
+    let info = SelfProtInfo {
+        hook: hook.into(),
+        target: target.into(),
+        suppressed: 0,
+        probe_shaped: false,
+    };
+    let reason = format!(
+        "deny {hook} on {target} by rule self.protect on class trueroot.self; mode enforce"
+    );
+    self_protection_event_of(info, reason, effective)
+}
+
+fn self_protection_event_of(info: SelfProtInfo, reason: String, effective: Effective) -> Event {
     let mut l = Lineage::new(vec![Tag::Agent]);
     l.chain = vec![parent_entity(), me()];
     l.object_class = Some("trueroot.self".into());
     l.mode = Some(Mode::Enforce);
     l.effective = Some(effective);
-    l.self_protection = Some(SelfProtInfo {
-        hook: hook.into(),
-        target: target.into(),
-        suppressed: 0,
-        probe_shaped: false,
-    });
-    l.reason = Some(format!(
-        "deny {hook} on {target} by rule self.protect on class trueroot.self; mode enforce"
-    ));
+    l.self_protection = Some(info);
+    l.reason = Some(reason);
     Event::self_protection(
         ts(),
         id(6),
@@ -287,21 +304,18 @@ fn self_protection_event() -> Event {
 /// program load whose record replaced 4 repeats. Both fields are omitted
 /// when 0 or false (`self_protection.json`).
 fn self_protection_probe_event() -> Event {
-    let mut e = self_protection_event_on(
-        "bpf",
-        "program load of type kprobe, probe-shaped",
-        Effective::Denied,
-    );
-    let l = e.lineage.as_mut().unwrap();
-    let info = l.self_protection.as_mut().unwrap();
-    info.suppressed = 4;
-    info.probe_shaped = true;
-    l.reason = Some(
+    self_protection_event_of(
+        SelfProtInfo {
+            hook: "bpf".into(),
+            target: "program load of type kprobe, probe-shaped".into(),
+            suppressed: 4,
+            probe_shaped: true,
+        },
         "deny bpf on program load of type kprobe, probe-shaped by rule self.protect on class \
          trueroot.self; mode enforce; 4 repeats since the previous record"
             .into(),
-    );
-    e
+        Effective::Denied,
+    )
 }
 
 // W5 (response).
@@ -475,7 +489,7 @@ macro_rules! golden_byte_exact {
         #[test]
         fn $name() {
             let golden = include_str!(concat!("golden/", $file));
-            assert_eq!(pretty(&$ctor), golden);
+            assert_eq!(pretty(&stamped($ctor)), golden);
         }
     };
 }
@@ -1491,6 +1505,7 @@ fn av_events() -> [(&'static str, Event); 5] {
         ("av_quarantine", av_quarantine_event()),
         ("av_restore", av_restore_event()),
     ]
+    .map(|(name, e)| (name, stamped(e)))
 }
 
 /// Each `av_*` action has a golden: the constructor writes it byte for byte
@@ -1945,7 +1960,7 @@ fn av_purge_event() -> Event {
 fn av_purge_golden_roundtrips() {
     let path = format!("{}/tests/golden/av_purge.json", env!("CARGO_MANIFEST_DIR"));
     let golden = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
-    let e = av_purge_event();
+    let e = stamped(av_purge_event());
     assert_eq!(pretty(&e), golden);
     let back: Event = serde_json::from_str(&golden).unwrap();
     assert_eq!(back, e);

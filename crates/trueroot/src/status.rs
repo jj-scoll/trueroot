@@ -118,6 +118,8 @@ pub struct EcsStatus {
     pub dropped_full: u64,
     pub dropped_closed: u64,
     pub write_errors: u64,
+    /// Secrets masked in command lines; always 0 for `ecs_dir`.
+    pub redacted: u64,
 }
 
 impl EcsStatus {
@@ -144,6 +146,7 @@ impl EcsStatus {
             dropped_full: s.dropped_full.load(Ordering::Relaxed),
             dropped_closed: s.dropped_closed.load(Ordering::Relaxed),
             write_errors: s.write_errors.load(Ordering::Relaxed),
+            redacted: s.redacted.load(Ordering::Relaxed),
         }
     }
 }

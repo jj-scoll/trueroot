@@ -2,6 +2,9 @@
 //! `SCHEMA_VERSION = 1` (rulings 2026-12-01, ruling 1): the goldens that
 //! existed before stay byte-identical and never mention these fields.
 
+mod common;
+
+use common::stamped;
 use jiff::Timestamp;
 use trueroot_events::{
     Coverage, CoverageStatus, EntityId, Event, EventId, File, FileHash, Fim, FimAdopted,
@@ -202,7 +205,7 @@ macro_rules! golden_byte_exact {
         #[test]
         fn $name() {
             let golden = include_str!(concat!("golden/", $file));
-            assert_eq!(pretty(&$ctor), golden);
+            assert_eq!(pretty(&stamped($ctor)), golden);
             let back: Event = serde_json::from_str(golden).unwrap();
             assert_eq!(pretty(&back), golden, "round trip");
         }

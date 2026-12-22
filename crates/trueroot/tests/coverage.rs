@@ -1365,7 +1365,8 @@ mod daemon_side {
             CoverageTracker::new(INTERVAL, c),
             Some(tx),
             Some(store.handle()),
-        );
+        )
+        .with_identity(trueroot::identity::Identity::load(dir.path(), dir.path()));
         em.tick(t2());
         assert!(!em.has_pending());
         store.flush();
@@ -1376,6 +1377,12 @@ mod daemon_side {
         .unwrap();
         let e = dir_reader.latest_coverage().unwrap().expect("stored");
         assert_eq!(cov(&e).tier, "T2");
+        // This path does not pass the pipeline, which stamps the others.
+        let host = e.host.as_ref().unwrap();
+        assert!(!host.name.is_empty() && !host.id.is_empty());
+        assert!(host.os.is_some() && host.architecture.is_some());
+        assert_eq!(e.agent.as_ref().unwrap().r#type, "trueroot");
+        assert!(cov(&e).resources.unwrap().open_files > 0);
     }
 
     /// Task 13 hand-off: after a policy apply, the snapshot (and so the
