@@ -75,5 +75,7 @@ The shipped `AGENT` rules are meant to stay audit-only. A day of audit on a
 real desktop found 65 legitimate lineage, class and opener combinations.
 The `PKG_INSTALL` and `ORPHAN_OF` rules are the enforce-ready part of the
 policy, except `cred.agent-tokens.install`, which could break an agent's own
-installer. The web-runtime rules ship audit-only and are not yet meant to be
-switched to enforce ([docs/limitations.md](limitations.md)).
+installer, and the `persist.repo-*.install` rules, which have had no audit
+period and of which two match an agent whose parent exited. The web-runtime
+rules ship audit-only and are not yet meant to be switched to enforce
+([docs/limitations.md](limitations.md)).
