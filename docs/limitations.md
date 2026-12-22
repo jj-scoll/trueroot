@@ -64,16 +64,21 @@ deliberate trade-off of the Phase 1 design, not a bug. The tag catalogue is
   database migration tool, `grok` a log-pattern tool and `hermes` a
   JavaScript engine. GitHub Copilot is found by its npm package, Grok and
   Hermes by their installers' own directories, and goose only as
-  `npx @aaif/goose` or `goose-tui`. **GitHub Copilot and goose installed by
-  their native installers (`~/.local/bin`, `/usr/local/bin`) run untagged.**
+  `npx @aaif/goose` or `goose-tui`. **Untagged: GitHub Copilot and goose
+  from their native installers (`~/.local/bin`, `/usr/local/bin`), Copilot
+  installed with `pnpm add -g` or `bun add -g`, and Grok installed with
+  `npm install -g`** (its command is then a file inside the npm package, not
+  the one in `~/.grok/bin`).
   The older `q` entry does match by name, so the `q` text-query tool that
   Debian and Ubuntu package as `python3-q-text-as-data` is tagged AGENT.
-- **The catalogue has limits, so that one user cannot fill it.** A `*` below
-  a home gives at most 128 directories, one home at most 256 files, and all
-  files together at most 2,048 (half the kernel map, because a refresh adds
-  new rows before it removes old ones). Files in homes take at most 256 of
-  the 1,024 (file, unit) rows. Root-controlled files are added first. Past a
-  limit the rest are left out with a `catalogue:` warning.
+- **The catalogue has limits, so that one user cannot fill or stall it.** The
+  `*`s of one path below a home read at most 1,024 directory entries and give
+  at most 128 directories. One home gets at most 256 files and 2 seconds of
+  each refresh. All files together are at most 2,048 (half the kernel map,
+  because a refresh adds new rows before it removes old ones); root-controlled
+  files are added first. Past a limit the rest are left out with a
+  `catalogue:` warning, so agents in a home on very slow storage can be
+  missed. The time limit is per home: several users can each use theirs.
 - **One class per inode.** `bunx` is a symlink to `bun`, so it shares bun's
   inode and is treated as `node`-class; `bunx <pkg>` is not matched by
   package name.
@@ -196,14 +201,22 @@ deliberate trade-off of the Phase 1 design, not a bug. The tag catalogue is
   file is a runtime in. The shipped catalogue lists Tomcat's JVM in
   `tomcat.service`, `tomcat9.service`, `tomcat10.service` and
   `tomcat11.service` (from any JDK under `/usr/lib/jvm`), and in the same
-  way Jetty, Solr, ActiveMQ, Openfire, Elasticsearch and Grafana in the
-  units their packages install. Python and Perl servers are left out,
+  way Jetty, Solr 10 and later, ActiveMQ, Openfire, Elasticsearch and
+  Grafana in the units their packages install. Solr 8 and 9 are not covered
+  when installed by their own script: it writes an init script that starts
+  Solr through `su -`, which can move it to a login session outside any
+  unit. Python and Perl servers are left out,
   because `exec.web-deny` lists both interpreters and would record the
   server's own starts. Jenkins is left out because its builds run git, ssh
   and compilers in the same unit. TeamCity, Confluence, GeoServer and Nexus
   have no packaged unit that was confirmed; append an entry. No node entry
   ships, since node apps have no standard unit name, and the catalogue
   shows the line to append. Where it falls short:
+  - Only a root-controlled file counts, found by a root-controlled path. A
+    user who could choose the file could make a shell a runtime and so hide
+    it from the web rules. A server whose `java` or `node` belongs to a
+    service account, or sits in a user's home, is not a runtime; a
+    `catalogue:` warning names the file.
   - The match is on the executable the kernel runs inside the unit, so
     only the server process is a runtime. A server started through a
     wrapper (`ExecStart=npm start`, `yarn start`, a shell script that
