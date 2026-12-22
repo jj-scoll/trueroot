@@ -1,0 +1,25 @@
+title: AI agent calls a D-Bus method
+id: trueroot.agent.bus_call
+status: experimental
+description: >
+  busctl call, gdbus call or dbus-send in an agent's tree (AGENT). A bus
+  call asks another process to act: StartTransientUnit makes systemd run a
+  command outside the agent's lineage. Reads such as `busctl list` do not
+  match. dbus-send has no read-only form, so every use of it matches.
+author: trueroot
+license: MIT
+logsource:
+  category: process_creation
+  product: linux
+detection:
+  selection_call:
+    Image|endswith:
+      - /busctl
+      - /gdbus
+    CommandLine|contains: ' call '
+  selection_send:
+    Image|endswith: /dbus-send
+  selection_agent:
+    Tags: AGENT
+  condition: (selection_call or selection_send) and selection_agent
+level: medium

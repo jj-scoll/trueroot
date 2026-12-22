@@ -29,6 +29,7 @@ pub mod net_flows;
 pub mod policy;
 pub mod prevention;
 pub mod response;
+pub mod server_profile;
 pub mod sigma;
 pub mod smoke;
 pub mod web;
@@ -88,6 +89,7 @@ pub fn by_module() -> Vec<(&'static str, &'static [Scenario])> {
         ("response", response::SCENARIOS),
         ("web", web::SCENARIOS),
         ("install", install::SCENARIOS),
+        ("server_profile", server_profile::SCENARIOS),
         ("bench", bench::SCENARIOS),
     ]
 }

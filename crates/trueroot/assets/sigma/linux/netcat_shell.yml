@@ -1,0 +1,48 @@
+title: shell connected to netcat or socat
+id: trueroot.exec.netcat_shell
+status: experimental
+description: >
+  nc, ncat or netcat told to run a shell, socat with a shell as an address,
+  or a shell command line that joins mkfifo and nc (the usual form for an nc
+  without -e). Joined flags (`-lvpe`) are not seen.
+author: trueroot
+license: MIT
+logsource:
+  category: process_creation
+  product: linux
+detection:
+  selection_nc:
+    Image|endswith:
+      - /nc
+      - /ncat
+      - /netcat
+      - /nc.traditional
+    CommandLine|contains:
+      - ' -e '
+      - ' -c '
+      - ' --exec '
+      - ' --sh-exec '
+  selection_socat:
+    Image|endswith:
+      - /socat
+      - /socat1
+    CommandLine|contains:
+      - 'EXEC:'
+      - 'SYSTEM:'
+      - 'exec:'
+      - 'system:'
+  selection_shell_name:
+    CommandLine|re:
+      - '[^a-zA-Z0-9_.-](ba|da|z|k)?sh[^a-zA-Z0-9_.-]'
+      - '[^a-zA-Z0-9_.-](ba|da|z|k)?sh$'
+  selection_fifo:
+    CommandLine|contains|all:
+      - 'mkfifo '
+      - 'sh '
+  selection_fifo_nc:
+    CommandLine|contains:
+      - ' nc '
+      - '|nc '
+      - '/nc '
+  condition: (selection_fifo and selection_fifo_nc) or ((selection_nc or selection_socat) and selection_shell_name)
+level: high

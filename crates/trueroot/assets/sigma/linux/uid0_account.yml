@@ -1,0 +1,23 @@
+title: second account with uid 0
+id: trueroot.persist.uid0_account
+status: experimental
+description: >
+  useradd, adduser or usermod giving an account uid 0, which makes it
+  another root. File integrity reports the edit of /etc/passwd as well.
+author: trueroot
+license: MIT
+logsource:
+  category: process_creation
+  product: linux
+detection:
+  selection_image:
+    Image|endswith:
+      - /useradd
+      - /adduser
+      - /usermod
+  selection_uid:
+    CommandLine|re:
+      - ' (-[a-zA-Z]*u|--uid)[ =]*0 '
+      - ' (-[a-zA-Z]*u|--uid)[ =]*0$'
+  condition: selection_image and selection_uid
+level: high
