@@ -1,0 +1,134 @@
+# A `v<version>` tag builds the static binaries, packs one archive per
+# target, attests where they were built, and leaves a DRAFT GitHub release:
+# a person reads it, then publishes it.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+# No cache is restored here: other workflows write those caches, and what
+# they hold would end up in a release.
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    permissions:
+      contents: read
+    strategy:
+      matrix:
+        target: [x86_64-unknown-linux-musl, aarch64-unknown-linux-musl]
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - name: free runner disk
+        run: |
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: the tag is the workspace version
+        run: |
+          version=$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' Cargo.toml)
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "tag $GITHUB_REF_NAME, but Cargo.toml has version $version" >&2
+            exit 1
+          fi
+      - uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
+        with:
+          source-tag: v3.24.5
+      # Fails if the trueroot it built names a daemon `--test-*` switch.
+      - name: build
+        run: nix develop -c cargo xtask dist --target "$TARGET"
+      - name: static check
+        run: |
+          out=$(file "target/$TARGET/release/trueroot")
+          echo "$out"
+          case "$out" in
+            *"statically linked"*|*"static-pie linked"*) ;;
+            *) echo "trueroot is not static" >&2; exit 1 ;;
+          esac
+      # The aarch64 binary does not run here, so look for the string.
+      - name: the binary names this version and commit
+        run: grep -aqF "${GITHUB_REF_NAME#v}+${GITHUB_SHA::12}" "target/$TARGET/release/trueroot"
+      - name: pack
+        run: sh packaging/pack.sh "target/$TARGET/release/trueroot" "trueroot-${GITHUB_REF_NAME#v}-$TARGET" dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  attest:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: dist
+      # Without a predicate this writes SLSA build provenance.
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: dist/*.tar.gz
+
+  draft:
+    needs: attest
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: dist
+      - name: checksums
+        working-directory: dist
+        run: sha256sum -- *.tar.gz | tee SHA256SUMS
+      - name: notes
+        run: |
+          version=${GITHUB_REF_NAME#v}
+          x86=trueroot-$version-x86_64-unknown-linux-musl
+          cat > notes.md <<NOTES
+          trueroot $version, built from $GITHUB_SHA.
+
+          | Archive | Status |
+          |---|---|
+          | \`$x86.tar.gz\` | the architecture CI tests in VMs |
+          | \`trueroot-$version-aarch64-unknown-linux-musl.tar.gz\` | **untested**: it compiles, but no test has run it on ARM64 |
+
+          Check the download, then install on a systemd host:
+
+          \`\`\`sh
+          sha256sum --check --ignore-missing SHA256SUMS
+          gh attestation verify $x86.tar.gz --repo $GITHUB_REPOSITORY
+          tar -xzf $x86.tar.gz
+          sudo ./$x86/install.sh
+          \`\`\`
+
+          \`sudo ./$x86/uninstall.sh\` removes it and keeps the config and event data; \`--purge\` deletes those too.
+          NOTES
+      - name: draft release
+        run: |
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag \
+            --title "trueroot ${GITHUB_REF_NAME#v}" --notes-file notes.md \
+            dist/*.tar.gz dist/SHA256SUMS
