@@ -25,7 +25,9 @@ response_enabled = false
 # records what is there and trusts it, so start from a machine you trust.
 # "alert" only labels an unexpected change as an alert, which is what sends it
 # to the forward feed. "audit" would keep it in the local store. Neither
-# blocks the change.
+# blocks the change. Expect alerts from any tool other than the package manager
+# that writes these files: configuration management does, and so does snapd,
+# which writes unit files below /etc/systemd/system at every snap refresh.
 fim_enabled = true
 fim_mode = "alert"
 
@@ -48,8 +50,15 @@ forward_dir = "/var/log/trueroot/forward"
 # The directories are where a server's uploads and droppers land, in place of
 # the desktop default (~/Downloads). `~` means every home directory. One that
 # does not exist is passed over; one that is a symlink is not followed, so
-# name its target. They are swept once an hour, files that did not change are
-# skipped, and one worker is enough for that.
+# name its target. They are swept once an hour, and one worker is enough for
+# that on a small server.
+#
+# The directories limit the sweep, not the scanner: every program start, from
+# any directory, also has its executable (and its script) scanned. A file that
+# did not change is not scanned again while its result is remembered. trueroot
+# remembers 65,536 files; with more than that below these directories, each
+# hourly sweep scans many or all of them again. Take a large tree such as /srv
+# out of the list then.
 av_enabled = true
 av_mode = "audit"
 av_strict = "off"
@@ -87,5 +96,7 @@ ecs_max_bytes = 268435456 # 256 MiB (default 512 MiB)
 forward_max_bytes = 33554432 # 32 MiB (default 64 MiB)
 
 # Alerts over this rate are dropped from the forward feed, counted, and kept in
-# the store: about 25 alerts a second, after a burst of 16 seconds' worth.
+# the store: about 25 alerts a second, after a burst of 16 seconds' worth. All
+# alerts share this rate, so a local user who sets off one rule in a loop can
+# keep other alerts out of the feed. Watch the coverage events for drops.
 forward_rate_bytes_per_s = 32768 # 32 KiB/s (default 64 KiB/s)

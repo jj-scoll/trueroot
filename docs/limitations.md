@@ -1401,6 +1401,17 @@ without blocking anything; its comments explain each value. Copy it to
 to `/etc/trueroot/sigma/<pack>/`: real files, root-owned, 0644 in 0755
 directories.
 
+**Expect some alerts from normal work.** With this profile a file change that
+the package manager did not make is an alert. snapd is not known as a package
+manager, and each snap refresh writes and removes unit files and links below
+`/etc/systemd/system`, so a server with snaps gives several file alerts per
+refresh, which can be every week. Configuration management and certificate
+tools that write watched files do the same. Log rotation gives none: `/var/log`
+is not watched, and `security_tool_stop` leaves out the reload signal that
+rotation sends. Stopping or restarting a security service, also during its
+package upgrade, does match that rule. This is read from the rules and the
+code, not measured on a server.
+
 | Pack | Rules | What it looks for |
 |---|---|---|
 | `linpeas` | 8 | Local enumeration and credential search |
@@ -1458,6 +1469,13 @@ A Wazuh agent can ship the forward feed with this `ossec.conf` block
   `degraded`); the store still holds them. Coverage lines are never rate
   limited and never counted as drops. Exec and exit events never go to the
   forward feed.
+- **A local user can crowd alerts out of the forward feed.** All alerts share
+  the one rate, and there is no limit per rule or per user. A user who sets
+  off any rule in a loop uses up the rate, and other alerts are dropped from
+  the feed meanwhile. If the shipper is down, the same loop also pushes older
+  alerts out of `forward_max_bytes`. The drops are counted as above, so treat
+  `degraded` with `userspace_drops.alerts` as a reason to look at the store on
+  the host. A higher rate only makes the loop work harder.
 - **A skipped scan is not an alert.** `av_skip` (a file due a scan got no
   verdict) is `event.kind = "event"`, so it stays in the store and the ECS
   feed but not the forward feed. There a skip shows as the coverage event:
