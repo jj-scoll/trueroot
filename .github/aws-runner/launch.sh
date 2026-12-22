@@ -1,16 +1,19 @@
 #!/bin/bash
 # Starts one EC2 box per job key, each running a single-use (JIT) GitHub
 # Actions runner, then waits until every runner is online. Called by the
-# `launch` jobs in .github/workflows/ci.yml and bench.yml, which have already
-# assumed the trueroot-ci-runner role.
+# `launch` jobs in .github/workflows/ci.yml and bench.yml and by
+# ci-reclaimed.yml, which have already assumed the trueroot-ci-runner role.
 #
 # Env: KEYS (space-separated job keys, e.g. "check build vm-debian12"; empty
 # launches nothing), LIFETIME_MIN (minutes after boot at which a box powers
 # itself off whatever it is doing; default 60), RUNNER_LAUNCH_TEMPLATE (the
 # launch template id), RUNNER_SUBNETS (space-separated subnet ids, tried in
 # order; both from repo secrets), RUN_ID, RUN_ATTEMPT, REPO
-# (owner/name), GH_TOKEN (the RUNNER_PAT: used only by `gh api` here, never
-# printed), GITHUB_OUTPUT, RUNNER_TEMP.
+# (owner/name), MARKETS (the markets to try, in order; default "spot
+# on-demand"), LABELS (JSON object job key -> the runs-on label its runner
+# must carry; a key without one gets its runner's name; default {}),
+# GH_TOKEN (the RUNNER_PAT: used only by `gh api` here, never printed),
+# GITHUB_OUTPUT, RUNNER_TEMP.
 #
 # Writes `labels`, a JSON object job key -> runs-on label, to GITHUB_OUTPUT.
 # Each label ends in a random nonce, so it cannot be predicted from the run
@@ -32,6 +35,9 @@ if ! [[ $LIFETIME_MIN =~ ^[1-9][0-9]*$ ]]; then
   exit 1
 fi
 
+MARKETS=${MARKETS:-spot on-demand}
+LABELS=${LABELS:-'{}'}
+
 here=$(cd "$(dirname "$0")" && pwd)
 template=$(<"$here/user-data.sh")
 template=${template//@LIFETIME_MIN@/$LIFETIME_MIN}
@@ -40,12 +46,12 @@ userdata="$RUNNER_TEMP/user-data.sh"
 errfile="$RUNNER_TEMP/run-instances.err"
 trap 'rm -f "$userdata" "$errfile"' EXIT
 
-# launch KEY NAME: spot in each subnet, then on-demand in each subnet. Fails
-# only when all six attempts fail.
+# launch KEY NAME: each market of MARKETS in turn, in each subnet. Fails
+# only when every attempt fails.
 launch() {
   local key=$1 name=$2 market subnet id err
   local tags="ResourceType=instance,Tags=[{Key=project,Value=trueroot-ci},{Key=managed-by,Value=manual},{Key=Name,Value=$name},{Key=gh-run-id,Value=$RUN_ID},{Key=gh-run-attempt,Value=$RUN_ATTEMPT},{Key=gh-job,Value=$key}]"
-  for market in spot on-demand; do
+  for market in $MARKETS; do
     for subnet in "${SUBNETS[@]}"; do
       local args=(ec2 run-instances
         --launch-template "LaunchTemplateId=$LAUNCH_TEMPLATE"
@@ -62,7 +68,7 @@ launch() {
       echo "$key: $market in $subnet failed: $err"
     done
   done
-  echo "::error::$key: no box could be launched (spot and on-demand, all subnets)"
+  echo "::error::$key: no box could be launched ($MARKETS, all subnets)"
   return 1
 }
 
@@ -71,6 +77,7 @@ names=()
 for key in $KEYS; do
   # At most 62 characters for the longest key (dist-aarch64-unknown-linux-musl).
   name="tr-$RUN_ID-$RUN_ATTEMPT-$key-$nonce"
+  label=$(jq -r --arg k "$key" --arg n "$name" '.[$k] // $n' <<< "$LABELS")
   # One call returns the JIT config and the labels GitHub gave the runner
   # (tab-separated); only the labels are printed.
   # work_folder ../work puts the workspace at /home/runner/work/<repo>/<repo>,
@@ -78,7 +85,7 @@ for key in $KEYS; do
   # workspace, so at the default (actions-runner/_work, one level deeper)
   # a hosted-saved Nix cache unpacks beside /nix instead of into it.
   resp=$(gh api -X POST "repos/$REPO/actions/runners/generate-jitconfig" \
-    -f "name=$name" -F runner_group_id=1 -f "labels[]=$name" -f work_folder=../work \
+    -f "name=$name" -F runner_group_id=1 -f "labels[]=$label" -f work_folder=../work \
     --jq '[.encoded_jit_config, (.runner.labels | map(.name) | join(","))] | @tsv')
   jit=${resp%%$'\t'*}
   echo "::add-mask::$jit"
@@ -93,7 +100,7 @@ for key in $KEYS; do
   (umask 077 && printf '%s\n' "${template//@JIT_CONFIG@/"$jit"}" > "$userdata")
   launch "$key" "$name"
   rm -f "$userdata"
-  labels=$(jq -c --arg k "$key" --arg v "$name" '. + {($k): $v}' <<< "$labels")
+  labels=$(jq -c --arg k "$key" --arg v "$label" '. + {($k): $v}' <<< "$labels")
   names+=("$name")
 done
 
