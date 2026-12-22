@@ -71,7 +71,7 @@ impl Fixture {
         cmdline.push('\0');
         self.write(&format!("{d}/cmdline"), cmdline);
         fs::create_dir_all(self.path(&format!("{d}/fd"))).unwrap();
-        if let Some(a) = args.first() {
+        if let Some(a) = args.first().filter(|a| !a.is_empty()) {
             symlink(a, self.path(&format!("{d}/exe"))).unwrap();
         }
     }
@@ -181,6 +181,13 @@ fn one(ctx: Ctx, name: &str) -> Done {
         .copied()
         .collect();
     assert_eq!(s.len(), 1, "section {name}");
+    collect_all(&Arc::new(ctx), &s, Duration::from_secs(30)).remove(0)
+}
+
+/// [`one`] with a size limit of `cap`.
+fn one_capped(ctx: Ctx, name: &str, cap: usize) -> Done {
+    let s = SECTIONS.iter().find(|s| s.name == name).unwrap();
+    let s = [Section { cap, ..*s }];
     collect_all(&Arc::new(ctx), &s, Duration::from_secs(30)).remove(0)
 }
 
@@ -326,9 +333,9 @@ fn sockets_have_addresses_states_and_owners() {
         short,
         [
             "tcp listen 127.0.0.1:8080 0.0.0.0:0",
-            "tcp established 10.0.0.2:22 10.0.0.3:49153",
             "tcp6 listen [::1]:53 [::]:0",
             "udp bound 0.0.0.0:68 0.0.0.0:0",
+            "tcp established 10.0.0.2:22 10.0.0.3:49153",
         ]
     );
     assert_eq!(v[0]["uid"], 1000);
@@ -337,6 +344,268 @@ fn sockets_have_addresses_states_and_owners() {
         serde_json::json!([{"pid": 42, "comm": "worker"}])
     );
     assert_eq!(v[1]["owners"], serde_json::json!([]));
+}
+
+/// Forked children share their parent's sockets, so owners multiply.
+#[test]
+fn owners_of_a_shared_socket_are_limited_and_counted() {
+    let f = Fixture::new();
+    for pid in 100..140 {
+        f.process(pid, "w", 1, &["/bin/w"]);
+        symlink("socket:[5555]", f.path(&format!("proc/{pid}/fd/3"))).unwrap();
+    }
+    let d = one(f.ctx(), "sockets");
+    let v = lines(&d);
+    assert_eq!(v[0]["owners"].as_array().unwrap().len(), MAX_OWNERS);
+    assert_eq!(v[0]["more_owners"], 40 - MAX_OWNERS);
+    assert_eq!(v[0]["owners"][0]["pid"], 100);
+    assert!(v[1]["more_owners"].is_null());
+    assert!(
+        d.notes.iter().any(|n| n.contains("more_owners")),
+        "{:?}",
+        d.notes
+    );
+}
+
+#[test]
+fn a_slow_search_for_owners_does_not_cost_the_sockets() {
+    let f = Fixture::new();
+    let mut c = f.ctx();
+    c.tool_limit = Duration::ZERO;
+    let d = one(c, "sockets");
+    assert_eq!(lines(&d).len(), 4);
+    assert_eq!(d.status, "incomplete");
+}
+
+/// A busy host's connections must not push out what listens.
+#[test]
+fn listeners_of_every_table_come_before_connections() {
+    let f = Fixture::new();
+    let mut tcp = TCP.to_owned();
+    for i in 0..50_000 {
+        tcp.push_str(&format!(
+            "   3: 0200000A:0016 0300000A:C001 01 0:0 0:0 0 0 0 {} 1\n",
+            10_000 + i
+        ));
+    }
+    f.write("proc/net/tcp", tcp);
+    let d = one(f.ctx(), "sockets");
+    let v = lines(&d);
+    let listening: Vec<&Value> = v[..3].iter().map(|s| &s["proto"]).collect();
+    assert_eq!(listening, ["tcp", "tcp6", "udp"]);
+    assert_eq!(v[3]["state"], "established");
+    assert_eq!(d.status, "incomplete");
+}
+
+#[test]
+fn hostile_arguments_cannot_hide_other_processes() {
+    let f = Fixture::new();
+    let escapes = "\u{1b}".repeat(4000);
+    let empty = vec![""; 60_000];
+    for pid in 100..200 {
+        if pid % 2 == 0 {
+            f.process(pid, "evil", 1, &["/bin/evil", &escapes]);
+        } else {
+            f.process(pid, "evil", 1, &empty);
+        }
+    }
+    f.process(999, "sshd", 1, &["/usr/sbin/sshd", "-D"]);
+
+    // Room for everybody: each is cut after escaping, on its own.
+    let d = one(f.ctx(), "processes");
+    assert_eq!(lines(&d).len(), 102);
+    let longest = d.data.split(|b| *b == b'\n').map(<[u8]>::len).max();
+    assert!(longest < Some(ARGS_CAP + 1000), "{longest:?}");
+    assert_eq!(d.status, "ok", "{:?}", d.notes);
+
+    // Too little room: every pid is there, and an ordinary one is whole.
+    let d = one_capped(f.ctx(), "processes", 64 * KIB);
+    let v = lines(&d);
+    assert_eq!(v.len(), 102);
+    assert!(v.iter().all(|p| p["comm"].is_string()));
+    assert_eq!(
+        v[101]["args"],
+        serde_json::json!(["/usr/sbin/sshd", "-D"]),
+        "the last pid lost its arguments to the others"
+    );
+    assert_eq!(d.status, "incomplete");
+    assert!(d.data.len() <= 64 * KIB);
+
+    // Hardly any room: still every pid.
+    let d = one_capped(f.ctx(), "processes", 3000);
+    let pids: Vec<u64> = lines(&d)
+        .iter()
+        .map(|p| p["pid"].as_u64().unwrap())
+        .collect();
+    assert_eq!(pids.len(), 102);
+    assert_eq!(pids[101], 999);
+    assert!(d.notes.iter().any(|n| n.contains("shortened")));
+
+    // None: the number left out is said.
+    let d = one_capped(f.ctx(), "processes", 500);
+    let left = 102 - lines(&d).len();
+    assert!(left > 0);
+    assert!(
+        d.notes.iter().any(|n| n.contains(&format!("{left} proc"))),
+        "{:?}",
+        d.notes
+    );
+}
+
+#[test]
+fn a_section_that_lacks_something_is_not_ok() {
+    fn too_large(_: &Ctx, s: &Sink) -> Result<(), String> {
+        s.document(json!({ "a": "y".repeat(200) }))
+    }
+    fn full(_: &Ctx, s: &Sink) -> Result<(), String> {
+        while s.text("a line") {}
+        Ok(())
+    }
+    fn fine(_: &Ctx, s: &Sink) -> Result<(), String> {
+        s.note("only a remark");
+        s.document(json!({}))
+    }
+    let f = Fixture::new();
+    let ctx = Arc::new(f.ctx());
+    let run = |collect| {
+        let s = Section {
+            name: "x",
+            file: "x",
+            cap: 100,
+            keep: Keep::First,
+            collect,
+        };
+        collect_all(&ctx, &[s], Duration::from_secs(30))
+    };
+    let d = run(too_large);
+    assert_eq!((d[0].status, exit_code(&d)), ("failed", EXIT_INCOMPLETE));
+    assert!(d[0].error.as_ref().unwrap().contains("size limit"));
+    let d = run(full);
+    assert_eq!(
+        (d[0].status, exit_code(&d)),
+        ("incomplete", EXIT_INCOMPLETE)
+    );
+    let m: Value = serde_json::from_slice(&manifest(&ctx, &d)).unwrap();
+    assert_eq!(m["sections"][0]["status"], "incomplete");
+    let d = run(fine);
+    assert_eq!((d[0].status, exit_code(&d)), ("ok", 0));
+}
+
+#[test]
+fn a_journal_cut_by_its_line_limit_or_with_an_endless_line_says_so() {
+    let f = Fixture::new();
+    let mut c = f.ctx();
+    c.journalctl = f.script("j", &format!("yes line | head -n {JOURNAL_LINES}"));
+    assert_eq!(one(c, "journal").status, "incomplete");
+
+    let mut c = f.ctx();
+    c.journalctl = f.script(
+        "j",
+        "printf token=; head -c 300000 /dev/zero | tr '\\0' y; echo planted; echo after",
+    );
+    let d = one(c, "journal");
+    assert_eq!(d.status, "incomplete");
+    assert!(d.data.len() < 100_000, "{}", d.data.len());
+    assert!(d.data.ends_with(b"\nafter\n"));
+    assert!(!String::from_utf8(d.data).unwrap().contains("planted"));
+}
+
+/// Lowercase string literals in the code of `block`, comments left out.
+fn literals(block: &str) -> Vec<&str> {
+    block
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("//"))
+        .flat_map(|l| l.split('"').skip(1).step_by(2))
+        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'))
+        .collect()
+}
+
+/// The source from `start` to the closing brace in the first column.
+fn block<'a>(src: &'a str, start: &str) -> &'a str {
+    let at = src.find(start).unwrap_or_else(|| panic!("no {start:?}"));
+    let end = src[at..].find("\n}").unwrap();
+    &src[at..at + end]
+}
+
+/// Words in the constructors of `Event` that are neither a known alert nor
+/// known to be something else.
+fn unknown_actions(ecs: &str, response: &str) -> Vec<String> {
+    // `event.kind`, `category`, `type`, `outcome`, hook names, and the
+    // actions of events that are not alerts.
+    const OTHER: &[&str] = &[
+        "event",
+        "alert",
+        "state",
+        "process",
+        "file",
+        "network",
+        "host",
+        "malware",
+        "configuration",
+        "driver",
+        "start",
+        "end",
+        "info",
+        "denied",
+        "indicator",
+        "creation",
+        "deletion",
+        "change",
+        "connection",
+        "success",
+        "failure",
+        "unknown",
+        "bpf",
+        "kernel_",
+        "sb_umount",
+        "move_mount",
+        "sb_mount",
+        "exec",
+        "exit",
+        "net_flow",
+        "connect",
+        "coverage",
+        "av_skip",
+    ];
+    let events = block(ecs, "\nimpl Event {");
+    // An action enum this test does not read would go unseen.
+    assert_eq!(events.matches("action.as_str()").count(), 2);
+    let mut found = literals(events);
+    found.extend(literals(block(ecs, "\nimpl AvAction {")));
+    found.extend(literals(block(response, "\nimpl ResponseAction {")));
+    found.retain(|s| !ALERT_ACTIONS.contains(s) && !OTHER.contains(s));
+    found.into_iter().map(str::to_owned).collect()
+}
+
+/// The store is searched by action, so an alert that [`ALERT_ACTIONS`] does
+/// not name would be left out without a word.
+#[test]
+fn every_alert_the_code_can_emit_is_listed() {
+    let ecs = include_str!("../../../../trueroot-events/src/ecs.rs");
+    let response = include_str!("../../../../trueroot-events/src/response.rs");
+    let none: Vec<String> = Vec::new();
+    assert_eq!(
+        unknown_actions(ecs, response),
+        none,
+        "an alert belongs in ALERT_ACTIONS, anything else in OTHER"
+    );
+    // The check itself finds a new alert wherever one can be added.
+    for (ecs, response) in [
+        (
+            ecs.replace("\"web_burst\"", "\"new_alert\""),
+            response.to_owned(),
+        ),
+        (
+            ecs.replace("\"av_match\"", "\"new_alert\""),
+            response.to_owned(),
+        ),
+        (
+            ecs.to_owned(),
+            response.replace("\"kill_lineage\"", "\"new_alert\""),
+        ),
+    ] {
+        assert!(unknown_actions(&ecs, &response).contains(&"new_alert".to_owned()));
+    }
 }
 
 #[test]
@@ -459,7 +728,8 @@ fn pins_are_listed_and_their_absence_is_said() {
     let mut c = f.ctx();
     c.programs = || Err("not permitted".into());
     let d = one(c, "bpf");
-    assert_eq!(d.status, "ok", "the pins are still worth having");
+    assert_eq!(d.status, "incomplete");
+    assert!(!d.data.is_empty(), "the pins are still worth having");
     assert!(d.notes.iter().any(|n| n.contains("not permitted")));
 }
 

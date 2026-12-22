@@ -134,12 +134,16 @@ and latest coverage report, probe results, the effective config, which policy
 is loaded, trueroot's programs and pins, processes with their lineage tags,
 listening and established sockets with their owners, enabled units and timers,
 and the journal lines and alerts of the window (`--since`, default 24h).
-`manifest.json` says which sections failed, ran out of time or were cut to
-their size limit.
+`manifest.json` gives each section's status: `ok`, `incomplete` (cut to its
+size limit, or a note says what could not be read), `failed` or `timeout`. The
+exit code is 0 when all are `ok` and 1 otherwise. Two things are shortened in
+place and do not count as incomplete: a command line over 2 KiB ends in
+`[cut]`, and a socket lists 16 owners and the number of others.
 
-**Look through a bundle before you share it.** Environment variables are never
-collected, and passwords, tokens and keys are masked where they look like
-one, but that is pattern matching and can miss a secret. Host paths, user
+**Look through a bundle before you share it.** The environment of a process is
+never read, but variables set on a command line are part of it. Passwords,
+tokens and keys are masked where they look like one, but that is pattern
+matching and can miss a secret. Host paths, user
 ids, addresses and command lines are in there as they are.
 
 Run it from an ordinary root shell. From an agent's session, self-protection

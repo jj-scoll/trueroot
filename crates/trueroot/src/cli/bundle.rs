@@ -12,7 +12,7 @@
 //! constants in [`SECTIONS`]: no name found on the host reaches the archive's
 //! directory.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead as _, BufReader, ErrorKind, Read as _, Write as _};
@@ -49,14 +49,15 @@ mod redact;
 #[cfg(test)]
 mod tests;
 
-/// The bundle was written and a section is missing or incomplete.
+/// The bundle was written, and a section is not `ok`.
 const EXIT_INCOMPLETE: u8 = 1;
 /// `--since` is not a duration.
 const EXIT_INVALID: u8 = 2;
 
 /// Time every section has, counted from the start: they run side by side.
 const SECTION_LIMIT: Duration = Duration::from_secs(20);
-/// Time one external tool has; shorter, so it is killed rather than left.
+/// Time one external tool has, and the search for socket owners; shorter,
+/// so it is stopped rather than left.
 const TOOL_LIMIT: Duration = Duration::from_secs(8);
 
 const KIB: usize = 1 << 10;
@@ -66,11 +67,16 @@ const MIB: usize = 1 << 20;
 const TOTAL_CAP: usize = 32 * MIB;
 /// The most read of one small `/proc` or state file.
 const FILE_CAP: u64 = 64 << 10;
-/// The most kept of one process's arguments.
+/// The most kept of one process's arguments, counted as they are written.
 const ARGS_CAP: usize = 2 * KIB;
+/// The most sockets kept in memory of each kind, listening and connected:
+/// more than fit in the section.
+const MAX_SOCKETS: usize = 40_000;
 /// The most read from one external tool.
 const TOOL_OUTPUT_CAP: u64 = 64 << 20;
-const JOURNAL_LINES: &str = "20000";
+const JOURNAL_LINES: usize = 20_000;
+/// Owners listed for one socket; the rest are counted.
+const MAX_OWNERS: usize = 16;
 const DIR_IN_ARCHIVE: &str = "trueroot-bundle";
 const REVIEW: &str = "Secrets are masked by pattern, which can miss one. \
                       Look through this bundle before sharing it.";
@@ -161,6 +167,8 @@ struct Content {
     lines: VecDeque<String>,
     bytes: usize,
     truncated: bool,
+    /// Something could not be read or did not fit; a note says what.
+    incomplete: bool,
     notes: Vec<String>,
     /// The section's time is up; a collector still running is ignored.
     closed: bool,
@@ -232,8 +240,22 @@ impl Sink {
     /// The section's only JSON value, indented. Kept whole or not at all.
     fn document(&self, v: Value) -> Result<(), String> {
         let s = serde_json::to_string_pretty(&clean_json(v)).map_err(|e| e.to_string())?;
-        self.push(s);
-        Ok(())
+        if self.push(s) {
+            Ok(())
+        } else {
+            Err("left out: larger than the section's size limit".to_owned())
+        }
+    }
+
+    /// Bytes still free.
+    fn room(&self) -> usize {
+        self.cap - self.lock().bytes
+    }
+
+    /// A [`Self::note`] about something that is missing.
+    fn gap(&self, s: &str) {
+        self.lock().incomplete = true;
+        self.note(s);
     }
 
     /// Something the reader of this section must know.
@@ -295,7 +317,8 @@ fn clean_json(v: Value) -> Value {
 struct Done {
     name: &'static str,
     file: &'static str,
-    /// `ok`, `failed` or `timeout`. The last two may still have data.
+    /// `ok`, `incomplete` (cut to its size limit, or a note says what is
+    /// missing), `failed` or `timeout`. The last two may still have data.
     status: &'static str,
     error: Option<String>,
     notes: Vec<String>,
@@ -324,19 +347,27 @@ fn collect_all(ctx: &Arc<Ctx>, sections: &[Section], limit: Duration) -> Vec<Don
         .into_iter()
         .map(|(s, sink, rx, spawn_error)| {
             let left = deadline.saturating_duration_since(Instant::now());
-            let (status, error) = match (spawn_error, rx.recv_timeout(left)) {
+            let (mut status, error) = match (spawn_error, rx.recv_timeout(left)) {
                 (Some(e), _) => ("failed", Some(format!("starting a thread: {e}"))),
                 (_, Ok(Ok(()))) => ("ok", None),
                 (_, Ok(Err(e))) => ("failed", Some(clean(&e))),
-                (_, Err(RecvTimeoutError::Timeout)) => (
-                    "timeout",
-                    Some(format!("not finished after {} s", limit.as_secs())),
-                ),
+                (_, Err(RecvTimeoutError::Timeout)) => {
+                    // These are read oldest first.
+                    let lost = match s.keep {
+                        Keep::First => "",
+                        Keep::Last => "; the newest lines are missing",
+                    };
+                    let e = format!("not finished after {} s{lost}", limit.as_secs());
+                    ("timeout", Some(e))
+                }
                 (_, Err(RecvTimeoutError::Disconnected)) => {
                     ("failed", Some("the collector panicked".to_owned()))
                 }
             };
             let content = sink.close();
+            if status == "ok" && (content.truncated || content.incomplete) {
+                status = "incomplete";
+            }
             Done {
                 name: s.name,
                 file: s.file,
@@ -531,6 +562,10 @@ pub fn run(config: &Path, output: Option<PathBuf>, since: &str) -> u8 {
         }
     }
     println!("{REVIEW}");
+    exit_code(&done)
+}
+
+fn exit_code(done: &[Done]) -> u8 {
     if done.iter().all(|d| d.status == "ok") {
         0
     } else {
@@ -617,7 +652,7 @@ fn host(ctx: &Ctx, sink: &Sink) -> Result<(), String> {
     let read = |rel: &str| {
         let path = ctx.root.join(rel);
         named(&path, read_small(&path))
-            .map_err(|e| sink.note(&e))
+            .map_err(|e| sink.gap(&e))
             .ok()
     };
     let os_release: Option<BTreeMap<String, String>> = read("etc/os-release").map(|s| {
@@ -648,7 +683,7 @@ fn config(ctx: &Ctx, sink: &Sink) -> Result<(), String> {
 /// the operator's paths and rules, so its text is not copied.
 fn policy(ctx: &Ctx, sink: &Sink) -> Result<(), String> {
     let st = read_status(ctx).unwrap_or_else(|e| {
-        sink.note(&e);
+        sink.gap(&e);
         None
     });
     let st = st.map(|s| s["policy"].clone()).unwrap_or_default();
@@ -665,7 +700,7 @@ fn policy(ctx: &Ctx, sink: &Sink) -> Result<(), String> {
                 "is_shipped_policy": buf == policy_maps::SHIPPED.as_bytes(),
             })),
             Err(e) if e.kind() == ErrorKind::NotFound => {}
-            Err(e) => sink.note(&format!("reading {}: {e}", path.display())),
+            Err(e) => sink.gap(&format!("reading {}: {e}", path.display())),
         }
     }
     sink.document(json!({
@@ -689,7 +724,7 @@ fn bpf(ctx: &Ctx, sink: &Sink) -> Result<(), String> {
             }
             Err(e) if e.kind() == ErrorKind::NotFound => Vec::new(),
             Err(e) => {
-                sink.note(&format!("reading {}: {e}", dir.display()));
+                sink.gap(&format!("reading {}: {e}", dir.display()));
                 Vec::new()
             }
         }
@@ -703,7 +738,7 @@ fn bpf(ctx: &Ctx, sink: &Sink) -> Result<(), String> {
         sink.note(&format!("no pins found at {}", ctx.pins.root.display()));
     }
     let programs = (ctx.programs)().unwrap_or_else(|e| {
-        sink.note(&format!("listing loaded programs: {e}"));
+        sink.gap(&format!("listing loaded programs: {e}"));
         Vec::new()
     });
     let programs: Vec<Value> = programs
@@ -756,12 +791,22 @@ fn tool(ctx: &Ctx, sink: &Sink, name: &str, argv: &[String], args: &[&str]) -> R
             let Some(out) = out else { return };
             let mut out = BufReader::new(out.take(TOOL_OUTPUT_CAP));
             let mut line = Vec::new();
-            while out.read_until(b'\n', &mut line).is_ok_and(|n| n > 0) {
+            loop {
+                line.clear();
+                let read = out.by_ref().take(FILE_CAP).read_until(b'\n', &mut line);
+                if !read.is_ok_and(|n| n > 0) {
+                    break;
+                }
+                // The rest is dropped: as a line of its own, the second
+                // half of a secret would not look like one.
+                if line.len() as u64 == FILE_CAP && !line.ends_with(b"\n") {
+                    sink.gap("a very long line was cut");
+                    let _ = out.skip_until(b'\n');
+                }
                 let text = String::from_utf8_lossy(&line);
                 if !sink.text(text.trim_end_matches('\n')) {
                     break;
                 }
-                line.clear();
             }
         });
         let complaint = s.spawn(move || {
@@ -801,18 +846,24 @@ fn tool(ctx: &Ctx, sink: &Sink, name: &str, argv: &[String], args: &[&str]) -> R
 /// The newest lines of the two services in the window.
 fn journal(ctx: &Ctx, sink: &Sink) -> Result<(), String> {
     let since = format!("--since=@{}", ctx.since.as_second());
+    let limit = JOURNAL_LINES.to_string();
     let args = [
         "--unit=trueroot.service",
         "--unit=trueroot-watchdog.service",
         &since,
         "--lines",
-        JOURNAL_LINES,
+        &limit,
         "--output=short-iso",
         "--no-hostname",
         "--no-pager",
         "--quiet",
     ];
-    tool(ctx, sink, "journalctl", &ctx.journalctl, &args)
+    tool(ctx, sink, "journalctl", &ctx.journalctl, &args)?;
+    // journalctl does not say that it left older entries out.
+    if sink.lock().lines.len() >= JOURNAL_LINES {
+        sink.gap(&format!("only the newest {JOURNAL_LINES} entries"));
+    }
+    Ok(())
 }
 
 fn units(ctx: &Ctx, sink: &Sink) -> Result<(), String> {
@@ -849,7 +900,12 @@ fn processes_with_lineage(ctx: &Ctx, sink: &Sink) -> Result<(), String> {
     let map = match open_pin(&pin) {
         Ok(m) => Some(TaskStorageMap::new(m)),
         Err(e) => {
-            sink.note(&format!("no lineage tags: opening {}: {e}", pin.display()));
+            let why = format!("no lineage tags: opening {}: {e}", pin.display());
+            if e.kind() == ErrorKind::NotFound {
+                sink.note(&why);
+            } else {
+                sink.gap(&why);
+            }
             None
         }
     };
@@ -913,6 +969,10 @@ fn lineage_of(map: &TaskStorageMap, pid: u32) -> io::Result<Option<TaskLineage>>
 }
 
 /// One row per process. `environ` is never opened.
+///
+/// A process may use an equal share of the room that is left, so a user's
+/// many processes with long arguments cost their own rows the detail and
+/// never another process its row.
 fn processes(
     ctx: &Ctx,
     sink: &Sink,
@@ -925,7 +985,10 @@ fn processes(
                 .find_map(|l| l.strip_prefix("btime ")?.trim().parse().ok())
         })
         .unwrap_or(0);
-    for pid in pids(ctx)? {
+    let pids = pids(ctx)?;
+    let mut shortened = 0;
+    for (i, &pid) in pids.iter().enumerate() {
+        let share = sink.room() / (pids.len() - i);
         let dir = ctx.root.join(format!("proc/{pid}"));
         // Gone since the listing.
         let Ok(stat) = read_small(&dir.join("stat")) else {
@@ -948,34 +1011,62 @@ fn processes(
         });
         let exe = fs::read_link(dir.join("exe")).ok();
         let tags = lineage(pid).unwrap_or_else(|e| {
-            sink.note(&format!("lineage of pid {pid}: {e}"));
+            sink.gap(&format!("lineage of pid {pid}: {e}"));
             None
         });
-        let row = json!({
+        let ppid = field(4).and_then(|p| p.parse::<u32>().ok());
+        let mut row = json!({
             "pid": pid,
-            "ppid": field(4).and_then(|p| p.parse::<u32>().ok()),
+            "ppid": ppid,
             "uid": uid,
             "state": field(3),
             "started": started.map(|t| t.to_string()),
             "comm": comm,
             "exe": exe.map(|p| p.to_string_lossy().into_owned()),
-            "args": arguments(&dir),
+            "args": [],
             "lineage": tags.map(|l| lineage_json(&l)),
         });
-        if !sink.row(row) {
+        let text = |v: Value| clean_json(v).to_string();
+        let left = share.saturating_sub(text(row.clone()).len() + 1);
+        let (args, cut) = arguments(&dir, left.min(ARGS_CAP));
+        row["args"] = args.into();
+        let mut line = text(row);
+        let mut short = cut && left < ARGS_CAP;
+        for smaller in [
+            json!({ "pid": pid, "ppid": ppid, "uid": uid, "comm": comm }),
+            json!({ "pid": pid }),
+        ] {
+            if line.len() < share {
+                break;
+            }
+            line = text(smaller);
+            short = true;
+        }
+        shortened += u32::from(short);
+        if !sink.push(line) {
+            sink.gap(&format!("{} processes were left out", pids.len() - i));
             break;
         }
+    }
+    if shortened > 0 {
+        sink.lock().truncated = true;
+        sink.gap(&format!(
+            "{shortened} rows were shortened, so that every process fits"
+        ));
     }
     Ok(())
 }
 
-/// The argument vector, masked before it is cut: half a secret would no
-/// longer look like one.
-fn arguments(dir: &Path) -> Vec<String> {
+/// The argument vector in at most `room` bytes of JSON, and whether it was
+/// cut. Masked before it is cut: half a secret would no longer look like one.
+fn arguments(dir: &Path, room: usize) -> (Vec<String>, bool) {
+    const CUT: &str = "[cut]";
+    // Quotes and a comma.
+    const EACH: usize = 3;
     let raw = read_small(&dir.join("cmdline")).unwrap_or_default();
     // A kernel thread has none.
     if raw.is_empty() {
-        return Vec::new();
+        return (Vec::new(), false);
     }
     let args: Vec<String> = raw
         .trim_end_matches('\0')
@@ -983,21 +1074,42 @@ fn arguments(dir: &Path) -> Vec<String> {
         .map(str::to_owned)
         .collect();
     let mut cut = raw.len() as u64 >= FILE_CAP;
-    let mut left = ARGS_CAP;
+    let mut left = room.saturating_sub(CUT.len() + EACH);
     let mut out = Vec::new();
     for a in redact::redact_args(&args) {
-        let kept: String = a.chars().take(left).collect();
-        cut |= kept.len() < a.len();
-        left -= kept.chars().count();
+        if left < EACH {
+            cut = true;
+            break;
+        }
+        left -= EACH;
+        let kept: String = a
+            .chars()
+            .take_while(|c| {
+                let after = left.checked_sub(written_len(*c));
+                left = after.unwrap_or(0);
+                after.is_some()
+            })
+            .collect();
+        let whole = kept.len() == a.len();
         out.push(kept);
-        if left == 0 {
+        if !whole {
+            cut = true;
             break;
         }
     }
     if cut {
-        out.push("[cut]".to_owned());
+        out.push(CUT.to_owned());
     }
-    out
+    (out, cut)
+}
+
+/// The bytes `c` takes in a row, escaped by [`sanitize`] and then by JSON.
+fn written_len(c: char) -> usize {
+    match c {
+        '"' | '\\' => 2,
+        c if c.is_control() => 1 + sanitize(c.encode_utf8(&mut [0; 4])).len(),
+        c => c.len_utf8(),
+    }
 }
 
 fn lineage_json(l: &TaskLineage) -> Value {
@@ -1013,11 +1125,31 @@ fn lineage_json(l: &TaskLineage) -> Value {
     })
 }
 
-/// Which processes hold each socket inode.
-fn socket_owners(ctx: &Ctx, sink: &Sink) -> Result<BTreeMap<u64, Vec<Value>>, String> {
-    let mut owners: BTreeMap<u64, Vec<Value>> = BTreeMap::new();
+/// The processes that hold one socket.
+#[derive(Default)]
+struct Owners {
+    /// At most [`MAX_OWNERS`]: the pid, and where its name is.
+    first: Vec<(u32, usize)>,
+    more: u32,
+}
+
+/// Fills in who holds the sockets in `owners`, and returns the processes'
+/// names. Any other socket is passed over: a user can hold a great many, and
+/// each forked child holds them all again.
+fn find_owners(ctx: &Ctx, sink: &Sink, owners: &mut BTreeMap<u64, Owners>) -> Vec<String> {
+    let mut names = Vec::new();
     let mut denied = 0;
-    for pid in pids(ctx)? {
+    let pids = pids(ctx).unwrap_or_else(|e| {
+        sink.gap(&e);
+        Vec::new()
+    });
+    let deadline = Instant::now() + ctx.tool_limit;
+    for pid in pids {
+        // The sockets are worth more than the last owners.
+        if Instant::now() >= deadline {
+            sink.gap(&format!("owners from pid {pid} on were not looked up"));
+            break;
+        }
         let dir = ctx.root.join(format!("proc/{pid}"));
         let fds = match fs::read_dir(dir.join("fd")) {
             Ok(d) => d,
@@ -1026,36 +1158,82 @@ fn socket_owners(ctx: &Ctx, sink: &Sink) -> Result<BTreeMap<u64, Vec<Value>>, St
                 continue;
             }
         };
-        let mut inodes: Vec<u64> = fds
+        let held: BTreeSet<u64> = fds
             .filter_map(|e| {
                 let link = fs::read_link(e.ok()?.path()).ok()?;
                 let inode = link.to_str()?.strip_prefix("socket:[")?.strip_suffix(']')?;
                 inode.parse().ok()
             })
+            .filter(|i| owners.contains_key(i))
             .collect();
-        if inodes.is_empty() {
-            continue;
+        let mut listed = false;
+        for i in &held {
+            let Some(o) = owners.get_mut(i) else { continue };
+            if o.first.len() < MAX_OWNERS {
+                o.first.push((pid, names.len()));
+                listed = true;
+            } else {
+                o.more += 1;
+            }
         }
-        inodes.sort_unstable();
-        inodes.dedup();
-        let comm = read_small(&dir.join("comm")).unwrap_or_default();
-        let owner = json!({ "pid": pid, "comm": comm.trim_end_matches('\n') });
-        for i in inodes {
-            owners.entry(i).or_default().push(owner.clone());
+        if listed {
+            let comm = read_small(&dir.join("comm")).unwrap_or_default();
+            names.push(comm.trim_end_matches('\n').to_owned());
         }
     }
     if denied > 0 {
-        sink.note(&format!(
+        sink.gap(&format!(
             "the open files of {denied} processes could not be read, so owners are missing"
         ));
     }
-    Ok(owners)
+    if owners.values().any(|o| o.more > 0) {
+        sink.note(&format!(
+            "a socket lists {MAX_OWNERS} owners; more_owners counts the others"
+        ));
+    }
+    names
 }
 
-/// Listening and established TCP and UDP sockets.
+struct Socket {
+    proto: &'static str,
+    state: &'static str,
+    local: Option<SocketAddr>,
+    remote: Option<SocketAddr>,
+    uid: Option<u32>,
+    /// 0 for a connection that no process holds any more.
+    inode: u64,
+}
+
+impl Socket {
+    /// A line of `/proc/net/{tcp,udp}*`; `None` for the states not listed.
+    fn parse(proto: &'static str, line: &str) -> Option<Self> {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        let [_, local, remote, state, _, _, _, uid, _, inode, ..] = f[..] else {
+            return None;
+        };
+        let state = match (state, proto.starts_with("udp")) {
+            ("01", _) => "established",
+            ("0A", false) => "listen",
+            ("07", true) => "bound",
+            _ => return None,
+        };
+        Some(Self {
+            proto,
+            state,
+            local: socket_address(local),
+            remote: socket_address(remote),
+            uid: uid.parse().ok(),
+            inode: inode.parse().unwrap_or(0),
+        })
+    }
+}
+
+/// TCP and UDP sockets: first what listens, then what is connected, so that
+/// many connections cannot push a listener out.
 fn sockets(ctx: &Ctx, sink: &Sink) -> Result<(), String> {
     sink.note("only this network namespace; sockets inside containers are not listed");
-    let owners = socket_owners(ctx, sink)?;
+    let (mut listening, mut connected) = (Vec::new(), Vec::new());
+    let mut left_out = 0;
     let mut read = 0;
     for proto in ["tcp", "tcp6", "udp", "udp6"] {
         let path = ctx.root.join("proc/net").join(proto);
@@ -1064,47 +1242,78 @@ fn sockets(ctx: &Ctx, sink: &Sink) -> Result<(), String> {
             // No IPv6 on this host.
             Err(e) if e.kind() == ErrorKind::NotFound => continue,
             Err(e) => {
-                sink.note(&format!("reading {}: {e}", path.display()));
+                sink.gap(&format!("reading {}: {e}", path.display()));
                 continue;
             }
         };
         read += 1;
         for line in BufReader::new(file).lines().skip(1) {
-            let line = named(&path, line)?;
-            let f: Vec<&str> = line.split_whitespace().collect();
-            let [_, local, remote, state, _, _, _, uid, _, inode, ..] = f[..] else {
+            let line = match line {
+                Ok(l) => l,
+                Err(e) => {
+                    sink.gap(&format!("reading {}: {e}", path.display()));
+                    break;
+                }
+            };
+            let Some(s) = Socket::parse(proto, &line) else {
                 continue;
             };
-            let state = match (state, proto.starts_with("udp")) {
-                ("01", _) => "established",
-                ("0A", false) => "listen",
-                ("07", true) => "bound",
-                _ => continue,
+            let kind = if s.state == "established" {
+                &mut connected
+            } else {
+                &mut listening
             };
-            let inode = inode.parse::<u64>().unwrap_or(0);
-            let more = sink.row(json!({
-                "proto": proto,
-                "state": state,
-                "local": socket_address(local),
-                "remote": socket_address(remote),
-                "uid": uid.parse::<u32>().ok(),
-                "inode": inode,
-                "owners": owners.get(&inode).cloned().unwrap_or_default(),
-            }));
-            if !more {
-                return Ok(());
+            if kind.len() < MAX_SOCKETS {
+                kind.push(s);
+            } else {
+                left_out += 1;
             }
         }
     }
     if read == 0 {
         return Err("no socket table could be read".to_owned());
     }
+    let mut owners: BTreeMap<u64, Owners> = listening
+        .iter()
+        .chain(&connected)
+        .filter(|s| s.inode != 0)
+        .map(|s| (s.inode, Owners::default()))
+        .collect();
+    let names = find_owners(ctx, sink, &mut owners);
+    let total = listening.len() + connected.len();
+    for (i, s) in listening.iter().chain(&connected).enumerate() {
+        let held = owners.get(&s.inode);
+        let first: Vec<Value> = held
+            .iter()
+            .flat_map(|o| &o.first)
+            .map(|(pid, name)| json!({ "pid": pid, "comm": names.get(*name) }))
+            .collect();
+        let mut row = json!({
+            "proto": s.proto,
+            "state": s.state,
+            "local": s.local.map(|a| a.to_string()),
+            "remote": s.remote.map(|a| a.to_string()),
+            "uid": s.uid,
+            "inode": s.inode,
+            "owners": first,
+        });
+        if let Some(o) = held.filter(|o| o.more > 0) {
+            row["more_owners"] = o.more.into();
+        }
+        if !sink.row(row) {
+            left_out += total - i;
+            break;
+        }
+    }
+    if left_out > 0 {
+        sink.gap(&format!("{left_out} sockets were left out"));
+    }
     Ok(())
 }
 
 /// `0100007F:1F90`: each 32-bit word of the address in host byte order,
 /// the port as a number.
-fn socket_address(s: &str) -> Option<String> {
+fn socket_address(s: &str) -> Option<SocketAddr> {
     let (addr, port) = s.split_once(':')?;
     let port = u16::from_str_radix(port, 16).ok()?;
     let mut bytes = Vec::new();
@@ -1116,7 +1325,7 @@ fn socket_address(s: &str) -> Option<String> {
         Ok(v4) => Ipv4Addr::from(v4).into(),
         Err(_) => Ipv6Addr::from(<[u8; 16]>::try_from(&bytes[..]).ok()?).into(),
     };
-    Some(SocketAddr::new(ip, port).to_string())
+    Some(SocketAddr::new(ip, port))
 }
 
 /// `event.action` of every event that can be an alert. The store indexes
@@ -1159,10 +1368,10 @@ fn alerts(ctx: &Ctx, sink: &Sink) -> Result<(), String> {
         })
         .map_err(|e| e.to_string())?;
     if unread > 0 {
-        sink.note(&format!("{unread} stored events do not parse"));
+        sink.gap(&format!("{unread} stored events do not parse"));
     }
     for e in stats.days.iter().filter_map(|d| d.error.as_ref()) {
-        sink.note(e);
+        sink.gap(e);
     }
     Ok(())
 }

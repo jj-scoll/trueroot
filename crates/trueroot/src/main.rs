@@ -44,9 +44,10 @@ before sharing it.
 
 Exit codes:
   0   written, with every section complete
-  1   written, but a section failed or ran out of time (see manifest.json)
+  1   written, but a section failed, ran out of time or is incomplete: cut to
+      its size limit, or something could not be read (see manifest.json)
   2   --since is not a duration
-  70  nothing written: the output exists, or writing it failed
+  70  the output exists, or writing it failed and left it empty
   77  permission denied creating the output";
 
 const PLAN_EXIT: &str = "\
