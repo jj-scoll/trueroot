@@ -35,6 +35,11 @@ landlock = { workspace = true }
 seccompiler = { workspace = true }
 sha2 = { workspace = true }
 yara-x = { workspace = true }
+# `trueroot bundle` writes a .tar.gz. Nothing in the lock file compressed;
+# this backend is pure Rust, so the musl build needs no C library.
+flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
+# Already in the lock file through sigma-eval and yara-x.
+regex = "1"
 
 # musl's mallocng fragments under the daemon's allocation churn: RssAnon
 # grew without bound while the live bytes stayed flat. jemalloc does not.
