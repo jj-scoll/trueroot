@@ -1,0 +1,459 @@
+#!/bin/sh
+# Tests for pack.sh, install.sh and uninstall.sh: archives packed around a
+# fake trueroot are installed into a fake root, with systemctl, journalctl,
+# id and sleep stubbed on PATH.
+# usage: sh packaging/test-install.sh
+set -eu
+
+HERE=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+T=$(mktemp -d)
+trap 'rm -rf "${T:?}"' EXIT
+fails=0
+export T
+
+mkdir "$T/bin"
+cat >"$T/bin/id" <<'STUB'
+#!/bin/sh
+echo "${FAKE_UID:-0}"
+STUB
+cat >"$T/bin/sleep" <<'STUB'
+#!/bin/sh
+STUB
+cat >"$T/bin/journalctl" <<'STUB'
+#!/bin/sh
+STUB
+# `active` exists while the fake service runs. A binary whose text says
+# CRASHES restarts once more every time NRestarts is read. One that never
+# comes up (tier Tx) uses up systemd's start limit: every later start is
+# refused until reset-failed.
+cat >"$T/bin/systemctl" <<'STUB'
+#!/bin/sh
+echo "$*" >>"$T/systemctl.log"
+case "$*" in
+"restart trueroot.service "* | "start trueroot.service "*)
+	[ ! -e "$T/start-limit-hit" ] || exit 1
+	touch "$T/active"
+	if grep -q '^tier=Tx' "$TRUEROOT_INSTALL_ROOT/usr/local/bin/trueroot"; then
+		touch "$T/start-limit-hit"
+	fi
+	;;
+"reset-failed trueroot.service") rm -f "$T/start-limit-hit" ;;
+"disable --now trueroot.service") [ -n "${STUCK:-}" ] || rm -f "$T/active" ;;
+"is-active --quiet trueroot.service") [ -e "$T/active" ] ;;
+"show -p NRestarts --value trueroot.service")
+	if grep -q CRASHES "$TRUEROOT_INSTALL_ROOT/usr/local/bin/trueroot"; then
+		echo x >>"$T/restarts"
+	fi
+	wc -l <"$T/restarts"
+	;;
+esac
+STUB
+chmod +x "$T"/bin/*
+export PATH="$T/bin:$PATH"
+
+# fake_bin <file> <version> <tier> [NO_FLAG] [CRASHES]: a trueroot that is
+# healthy at <tier> while its service runs. NO_FLAG: `status` lacks
+# --expect-tier, as before that option existed.
+fake_bin() {
+	cat >"$1" <<BIN
+#!/bin/sh
+# $*
+tier=$3
+version=$2
+BIN
+	cat >>"$1" <<'BIN'
+case "$*" in
+--version) echo "trueroot $version" ;;
+"status --help") grep -q '^# .*NO_FLAG' "$0" || echo "  --expect-tier <T>" ;;
+"status --expect-tier "*)
+	! grep -q '^# .*NO_FLAG' "$0" || exit 2
+	[ -e "$T/active" ] || exit 3
+	case $3:$tier in T0:T? | T1:T1 | T1:T2 | T2:T2) [ "$tier" != Tx ] ;; *) exit 1 ;; esac
+	;;
+"status --json")
+	[ -e "$T/active" ] || {
+		echo '{"reason":"no status file","running":false}'
+		exit 3
+	}
+	sed "s/@TIER@/$tier/" "${STATUS_JSON:-$T/status.json}"
+	;;
+"enable-bpf-lsm --revert") rm "$TRUEROOT_INSTALL_ROOT/etc/default/grub.d/99-trueroot-lsm.cfg" ;;
+*) exit 64 ;;
+esac
+BIN
+	chmod +x "$1"
+}
+
+# The keys the installer reads, laid out as `trueroot status --json` does.
+cat >"$T/status.json" <<'JSON'
+{
+  "heartbeat_age_ns": 412345678,
+  "running": true,
+  "status": {
+    "hooks_attached": [
+      "file_open"
+    ],
+    "pipeline": {
+      "alive": true,
+      "ecs": {
+        "error": null,
+        "last_write_full": false,
+        "open": true
+      },
+      "started": true
+    },
+    "scanner": null,
+    "tier": "@TIER@"
+  },
+  "tier_line": "tier: @TIER@"
+}
+JSON
+
+# archive <name> <version> <tier> [flags]: packs and unpacks to $T/<name>.
+archive() {
+	name=$1
+	shift
+	fake_bin "$T/$name.bin" "$@"
+	sh "$HERE/pack.sh" "$T/$name.bin" "$name" "$T/out" >/dev/null
+	tar -C "$T" -xzf "$T/out/$name.tar.gz"
+}
+archive v1 1.0.0 T1
+archive v2 2.0.0 T1
+archive bad 3.0.0 Tx
+archive crashes 4.0.0 T1 CRASHES
+archive old 0.9.0 T1 NO_FLAG
+archive oldbad 0.9.1 Tx NO_FLAG
+
+UNITS="trueroot-watchdog.service trueroot-watchdog.timer trueroot.service"
+
+# new_root: an empty host.
+new_root() {
+	n=$((${n:-0} + 1))
+	R=$T/root$n
+	export TRUEROOT_INSTALL_ROOT="$R"
+	mkdir -p "$R/run/systemd/system" "$R/etc/systemd/system" "$R/var/log" "$R/usr/local/bin"
+	echo keep >"$R/etc/systemd/system/other.service"
+	echo keep >"$R/usr/local/bin/other"
+	rm -f "$T/active" "$T/start-limit-hit"
+	: >"$T/restarts"
+	: >"$T/systemctl.log"
+}
+
+# run <archive> <script> [args]: sets rc; the log is in $T/err.
+run() {
+	dir=$1
+	script=$2
+	shift 2
+	rc=0
+	sh "$T/$dir/$script" "$@" >"$T/err" 2>&1 || rc=$?
+}
+
+# snapshot: every path of the fake root with its contents' hash.
+snapshot() {
+	(cd "$R" && find . | LC_ALL=C sort | while read -r p; do
+		if [ -f "$p" ]; then sha256sum "$p"; else echo "$p"; fi
+	done)
+}
+
+# begin <test>, check <what> <command...>, end: one PASS or FAIL per test.
+begin() {
+	name=$1
+	bad=""
+}
+check() {
+	what=$1
+	shift
+	"$@" || bad="$bad; $what"
+}
+end() {
+	if [ -z "$bad" ]; then
+		echo "PASS $name"
+	else
+		echo "FAIL $name: ${bad#; }"
+		cat "$T/err"
+		fails=$((fails + 1))
+	fi
+}
+rc_is() { [ "$rc" -eq "$1" ]; }
+absent() { [ ! -e "$R$1" ] && [ ! -L "$R$1" ]; }
+present() { [ -e "$R$1" ]; }
+installed_is() { cmp -s "$T/$1/trueroot" "$R/usr/local/bin/trueroot"; }
+units_are_shipped() {
+	for u in $UNITS; do cmp -s "$HERE/systemd/$u" "$R/etc/systemd/system/$u" || return 1; done
+}
+no_leftovers() { [ -z "$(find "$R" -name '*.new' -o -name pending -o -name new-config.toml)" ]; }
+said() { grep -q -e "$1" "$T/err"; }
+called() { grep -q -x -e "$1" "$T/systemctl.log"; }
+others_kept() { present /etc/systemd/system/other.service && present /usr/local/bin/other; }
+
+# Both scripts name the units one by one; a new unit file must reach them.
+begin scripts_name_every_packaged_unit
+: >"$T/err"
+shipped=$(find "$HERE/systemd" -type f -exec basename {} \; | LC_ALL=C sort | xargs)
+for s in install.sh uninstall.sh; do
+	named=$(sed -n 's/^UNITS="\(.*\)"$/\1/p' "$HERE/$s" | xargs -n1 | LC_ALL=C sort | xargs)
+	check "$s names '$named', packaging/systemd has '$shipped'" [ "$named" = "$shipped" ]
+done
+end
+
+begin pack_is_complete_and_reproducible
+sum=$(sha256sum "$T/out/v1.tar.gz")
+sh "$HERE/pack.sh" "$T/v1.bin" v1 "$T/out" >"$T/err"
+check "same inputs, different archive" [ "$sum" = "$(sha256sum "$T/out/v1.tar.gz")" ]
+for f in trueroot install.sh uninstall.sh LICENSE-MIT LICENSE-GPL-2.0 NOTICE SHA256SUMS; do
+	check "no $f" [ -f "$T/v1/$f" ]
+done
+end
+
+new_root
+begin fresh_install
+run v1 install.sh
+check "exit $rc" rc_is 0
+check binary installed_is v1
+check units units_are_shipped
+check "wrote a config" absent /etc/trueroot/config.toml
+check enable called "enable trueroot.service trueroot-watchdog.timer"
+check restart called "restart trueroot.service trueroot-watchdog.timer"
+check leftovers no_leftovers
+end
+
+begin rerun_changes_nothing
+snapshot >"$T/before"
+: >"$T/systemctl.log"
+run v1 install.sh
+snapshot >"$T/after"
+check "exit $rc" rc_is 0
+check "files changed" cmp -s "$T/before" "$T/after"
+check "restarted the daemon" [ -z "$(grep '^restart' "$T/systemctl.log")" ]
+end
+
+begin rerun_with_a_higher_tier_reports_and_keeps
+run v1 install.sh --expect-tier T2
+snapshot >"$T/after"
+check "exit $rc" rc_is 1
+check "files changed" cmp -s "$T/before" "$T/after"
+end
+
+begin upgrade_keeps_the_previous_binary_and_the_config
+echo 'retention_days = 7' >"$R/etc/trueroot/config.toml"
+echo 'retention_days = 1' >"$T/given.toml"
+run v2 install.sh --config "$T/given.toml"
+check "exit $rc" rc_is 0
+check binary installed_is v2
+check previous cmp -s "$T/v1/trueroot" "$R/var/lib/trueroot-install/previous/trueroot"
+check "config overwritten" grep -qx 'retention_days = 7' "$R/etc/trueroot/config.toml"
+check "did not say so" said 'keeping the existing /etc/trueroot/config.toml'
+check leftovers no_leftovers
+end
+
+begin failed_upgrade_rolls_back
+echo '# older unit' >"$R/etc/systemd/system/trueroot.service"
+run bad install.sh
+check "exit $rc" rc_is 1
+check binary installed_is v2
+check unit grep -qx '# older unit' "$R/etc/systemd/system/trueroot.service"
+check config present /etc/trueroot/config.toml
+check "not running" [ -e "$T/active" ]
+check leftovers no_leftovers
+end
+
+begin crash_loop_rolls_back
+run crashes install.sh
+check "exit $rc" rc_is 1
+check binary installed_is v2
+end
+
+# Killed after the new binary went in: the next run must not take the
+# unverified binary for the one to go back to.
+begin interrupted_upgrade_keeps_its_backup
+cp "$T/crashes/trueroot" "$R/usr/local/bin/trueroot"
+rm -rf "${R:?}/var/lib/trueroot-install/previous"
+mkdir "$R/var/lib/trueroot-install/previous"
+cp "$T/v2/trueroot" "$R/var/lib/trueroot-install/previous/trueroot"
+touch "$R/var/lib/trueroot-install/pending"
+run bad install.sh
+check "exit $rc" rc_is 1
+check binary installed_is v2
+check leftovers no_leftovers
+end
+
+begin unhealthy_previous_version_exits_3
+run bad install.sh --expect-tier T2
+check "exit $rc" rc_is 3
+check binary installed_is v2
+end
+
+new_root
+begin failed_first_install_is_removed
+mkdir -p "$R/etc/default/grub.d" "$R/var/lib/trueroot"
+echo lsm >"$R/etc/default/grub.d/99-trueroot-lsm.cfg"
+echo event >"$R/var/lib/trueroot/store"
+run bad install.sh --config "$T/given.toml"
+check "exit $rc" rc_is 1
+check binary absent /usr/local/bin/trueroot
+for u in $UNITS; do check "$u" absent "/etc/systemd/system/$u"; done
+check config absent /etc/trueroot/config.toml
+check state absent /var/lib/trueroot-install
+check "event data" present /var/lib/trueroot/store
+check "boot parameter" present /etc/default/grub.d/99-trueroot-lsm.cfg
+check running [ ! -e "$T/active" ]
+check others others_kept
+end
+
+begin config_is_installed_when_there_is_none
+run v1 install.sh --config "$T/given.toml"
+check "exit $rc" rc_is 0
+check config cmp -s "$T/given.toml" "$R/etc/trueroot/config.toml"
+end
+
+# refused <test> <archive> <message> [args]: exit 2 and no file changed.
+refused() {
+	begin "$1"
+	arc=$2
+	msg=$3
+	shift 3
+	snapshot >"$T/before"
+	: >"$T/systemctl.log"
+	run "$arc" install.sh "$@"
+	snapshot >"$T/after"
+	check "exit $rc" rc_is 2
+	check "files changed" cmp -s "$T/before" "$T/after"
+	check "called systemctl" [ ! -s "$T/systemctl.log" ]
+	check "no '$msg'" said "$msg"
+	end
+}
+new_root
+run v1 install.sh
+cp -r "$T/v2" "$T/flipped"
+echo '# one more line' >>"$T/flipped/trueroot"
+refused bad_checksum_changes_nothing flipped 'checksum mismatch'
+cp -r "$T/v2" "$T/unlisted"
+grep -v '  ./trueroot$' "$T/v2/SHA256SUMS" >"$T/unlisted/SHA256SUMS"
+refused unlisted_binary_changes_nothing unlisted 'does not list trueroot'
+cp -r "$T/v2" "$T/nosums"
+rm "$T/nosums/SHA256SUMS"
+refused missing_checksums_change_nothing nosums 'SHA256SUMS is missing'
+printf '#!/nonexistent\n' >"$T/alien.bin"
+sh "$HERE/pack.sh" "$T/alien.bin" alien "$T/out" >/dev/null
+tar -C "$T" -xzf "$T/out/alien.tar.gz"
+refused binary_that_cannot_run_changes_nothing alien 'cannot run the binary'
+refused missing_config_file_changes_nothing v2 'no config file' --config "$T/nope.toml"
+export FAKE_UID=1000
+refused not_root_changes_nothing v2 'run as root'
+unset FAKE_UID
+
+begin unknown_tier_is_a_usage_error
+run v2 install.sh --expect-tier T9
+check "exit $rc" rc_is 64
+end
+
+# The gate for a binary whose `status` has no --expect-tier.
+new_root
+begin json_gate_accepts_a_healthy_daemon
+run old install.sh
+check "exit $rc" rc_is 0
+end
+begin json_gate_applies_the_tier
+run old install.sh --expect-tier T2
+check "exit $rc" rc_is 1
+end
+begin json_gate_rejects_a_bad_upgrade
+run oldbad install.sh
+check "exit $rc" rc_is 1
+check binary installed_is old
+end
+# json_gate_rejects <test> <sed script on the healthy status>
+json_gate_rejects() {
+	begin "$1"
+	sed "$2" "$T/status.json" >"$T/sick.json"
+	check "the edit changed nothing" [ -n "$(cmp "$T/status.json" "$T/sick.json" 2>&1)" ]
+	export STATUS_JSON="$T/sick.json"
+	run old install.sh
+	unset STATUS_JSON
+	check "exit $rc" rc_is 1
+	end
+}
+json_gate_rejects json_gate_stale_heartbeat 's/412345678/45000000000/'
+json_gate_rejects json_gate_no_heartbeat 's/412345678/null/'
+json_gate_rejects json_gate_dead_pipeline 's/"alive": true/"alive": false/'
+json_gate_rejects json_gate_closed_feed 's/"open": true/"open": false/'
+json_gate_rejects json_gate_full_disk 's/"last_write_full": false/"last_write_full": true/'
+json_gate_rejects json_gate_stopped_scanner 's/"scanner": null,/"scanner": {\n      "state": "failed"\n    },/'
+
+# A host with data, pins and a symlinked log directory.
+populate() {
+	new_root
+	run v1 install.sh --config "$T/given.toml"
+	mkdir -p "$R/sys/fs/bpf/trueroot/links" "$R/sys/fs/bpf/other" "$R/run/trueroot" \
+		"$R/var/lib/trueroot/store" "$R/etc/default/grub.d" "$R/srv/logs"
+	touch "$R/sys/fs/bpf/trueroot/links/file_open" "$R/srv/logs/events"
+	echo lsm >"$R/etc/default/grub.d/99-trueroot-lsm.cfg"
+	ln -s "$R/srv/logs" "$R/var/log/trueroot"
+}
+program_gone() {
+	absent /usr/local/bin/trueroot && absent /var/lib/trueroot-install &&
+		absent /sys/fs/bpf/trueroot && absent /run/trueroot &&
+		absent /etc/default/grub.d/99-trueroot-lsm.cfg || return 1
+	for u in $UNITS; do absent "/etc/systemd/system/$u" || return 1; done
+}
+
+populate
+begin uninstall_keeps_config_and_data
+run v1 uninstall.sh
+check "exit $rc" rc_is 0
+check program program_gone
+check config present /etc/trueroot/config.toml
+check store present /var/lib/trueroot/store
+check log present /var/log/trueroot/events
+check others others_kept
+check "others' pins" present /sys/fs/bpf/other
+stop=$(grep -n 'disable --now trueroot.service' "$T/systemctl.log" | cut -d: -f1)
+check "service not stopped" [ -n "$stop" ]
+end
+
+begin uninstall_twice
+run v1 uninstall.sh
+check "exit $rc" rc_is 0
+end
+
+populate
+begin purge_removes_config_and_data
+# The copy install.sh leaves on the host, which deletes itself.
+rc=0
+sh "$R/var/lib/trueroot-install/uninstall.sh" --purge >"$T/err" 2>&1 || rc=$?
+check "exit $rc" rc_is 0
+check program program_gone
+for p in /etc/trueroot /var/lib/trueroot /var/log/trueroot; do check "$p" absent "$p"; done
+check "followed a symlink" present /srv/logs/events
+check others others_kept
+end
+
+populate
+begin uninstall_stops_if_the_daemon_will_not
+export STUCK=1
+run v1 uninstall.sh --purge
+unset STUCK
+check "exit $rc" rc_is 1
+check binary present /usr/local/bin/trueroot
+check pins present /sys/fs/bpf/trueroot/links/file_open
+check config present /etc/trueroot/config.toml
+end
+
+# remove() is the only thing that deletes; call it with other paths.
+begin uninstall_refuses_other_paths
+sed -n '/^log()/p; /^remove() {$/,/^}$/p' "$HERE/uninstall.sh" >"$T/remove.sh"
+for p in / /etc /var/lib /etc/trueroot/../passwd /var/lib/trueroot/ "" /etc/systemd/system/other.service; do
+	rc=0
+	# shellcheck disable=SC2016 # expanded by the inner shell
+	ROOT="$R" PURGE=1 sh -c '. "$1"; remove "$2"' sh "$T/remove.sh" "$p" >"$T/err" 2>&1 || rc=$?
+	check "'$p' exit $rc" rc_is 1
+	check "'$p' not refused" said refusing
+done
+rc=0
+# shellcheck disable=SC2016 # expanded by the inner shell
+ROOT="$R" PURGE=0 sh -c '. "$1"; remove /etc/trueroot' sh "$T/remove.sh" >"$T/err" 2>&1 || rc=$?
+check "/etc/trueroot without --purge" rc_is 1
+check config present /etc/trueroot/config.toml
+end
+
+[ "$fails" -eq 0 ]

@@ -72,6 +72,7 @@ rustPlatform.buildRustPackage {
       ../Cargo.lock
       ../.cargo
       ../crates
+      ../packaging
       ../xtask
     ];
   };

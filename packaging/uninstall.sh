@@ -1,0 +1,114 @@
+#!/bin/sh
+# Remove trueroot from a systemd host: stop its units, then remove its BPF
+# pins (which detaches it from the kernel), units, binary and the backup
+# install.sh keeps. Safe to run again.
+#
+# usage: uninstall.sh [--purge] [--keep-lsm]
+#   --purge     also delete the config and all event data: /etc/trueroot,
+#               /var/lib/trueroot (quarantined files too) and
+#               /var/log/trueroot. A directory that config.toml moved
+#               elsewhere is never deleted.
+#   --keep-lsm  keep the boot parameter `trueroot enable-bpf-lsm` added
+# Exit codes:
+#   0   trueroot is removed
+#   1   something could not be stopped or removed; the log says what
+#   2   refused before changing anything (not root, no systemd)
+#   64  usage
+set -eu
+
+log() { echo "uninstall: $*" >&2; }
+
+PURGE=0
+KEEP_LSM=0
+for arg; do
+	case $arg in
+	--purge) PURGE=1 ;;
+	--keep-lsm) KEEP_LSM=1 ;;
+	*)
+		echo "usage: $0 [--purge] [--keep-lsm]" >&2
+		exit 64
+		;;
+	esac
+done
+
+# Tests only: a directory that stands in for /.
+ROOT=${TRUEROOT_INSTALL_ROOT:-}
+BIN=/usr/local/bin/trueroot
+UNIT_DIR=/etc/systemd/system
+UNITS="trueroot.service trueroot-watchdog.service trueroot-watchdog.timer"
+LSM_DROP_IN=/etc/default/grub.d/99-trueroot-lsm.cfg
+
+# The only paths this script deletes. Each is fixed here: none comes from
+# the config, an argument or the environment.
+remove() {
+	case $1 in
+	/usr/local/bin/trueroot) ;;
+	/etc/systemd/system/trueroot.service) ;;
+	/etc/systemd/system/trueroot-watchdog.service) ;;
+	/etc/systemd/system/trueroot-watchdog.timer) ;;
+	/sys/fs/bpf/trueroot | /run/trueroot | /var/lib/trueroot-install) ;;
+	/etc/trueroot | /var/lib/trueroot | /var/log/trueroot)
+		[ "$PURGE" = 1 ] || {
+			log "refusing to delete $1 without --purge"
+			return 1
+		}
+		;;
+	*)
+		log "refusing to delete $1: not one of trueroot's paths"
+		return 1
+		;;
+	esac
+	if [ -e "$ROOT$1" ] || [ -L "$ROOT$1" ]; then
+		rm -rf --one-file-system -- "$ROOT${1:?}" || return 1
+		log "removed $1"
+	fi
+}
+
+[ "$(id -u)" = 0 ] || {
+	log "run as root"
+	exit 2
+}
+[ -d "$ROOT/run/systemd/system" ] || {
+	log "systemd is not running this host"
+	exit 2
+}
+
+# The timer first, so the watchdog does not start again meanwhile.
+for u in trueroot-watchdog.timer trueroot-watchdog.service trueroot.service; do
+	[ -e "$ROOT$UNIT_DIR/$u" ] || continue
+	systemctl disable --now "$u" || log "systemctl disable --now $u failed"
+done
+if systemctl is-active --quiet trueroot.service; then
+	log "trueroot.service is still running; nothing was removed"
+	exit 1
+fi
+
+failed=0
+if [ "$KEEP_LSM" = 0 ] && [ -e "$ROOT$LSM_DROP_IN" ]; then
+	"$ROOT$BIN" enable-bpf-lsm --revert || {
+		log "could not remove $LSM_DROP_IN; delete it and run update-grub"
+		failed=1
+	}
+fi
+
+remove /sys/fs/bpf/trueroot || failed=1
+for u in $UNITS; do
+	remove "$UNIT_DIR/$u" || failed=1
+done
+systemctl daemon-reload || failed=1
+for p in "$BIN" /run/trueroot /var/lib/trueroot-install; do
+	remove "$p" || failed=1
+done
+if [ "$PURGE" = 1 ]; then
+	for p in /etc/trueroot /var/lib/trueroot /var/log/trueroot; do
+		remove "$p" || failed=1
+	done
+else
+	log "kept /etc/trueroot, /var/lib/trueroot and /var/log/trueroot; --purge deletes them"
+fi
+
+[ "$failed" = 0 ] || {
+	log "trueroot is not completely removed; see above and run again"
+	exit 1
+}
+log "trueroot is removed"

@@ -19,8 +19,23 @@ builds both targets.
 
 ## Install and run (systemd)
 
-The units in `packaging/systemd/` expect the binary at
-`/usr/local/bin/trueroot`. The daemon unit must sit at exactly
+From a release archive, `install.sh` checks the files against the archive's
+`SHA256SUMS`, installs the binary and units, starts them and waits until the
+daemon is healthy:
+
+```sh
+sudo ./install.sh [--expect-tier T2|T1|T0] [--config FILE]
+```
+
+If the daemon does not get healthy, it puts the previous version back, or
+removes a first install. It never overwrites `/etc/trueroot/config.toml`.
+Run it again from a newer archive to upgrade. `uninstall.sh` (also kept at
+`/var/lib/trueroot-install/uninstall.sh`) removes trueroot but keeps its
+config and event data; `--purge` deletes those too. The aarch64 archive is
+untested.
+
+By hand, from a source build: the units in `packaging/systemd/` expect the
+binary at `/usr/local/bin/trueroot`. The daemon unit must sit at exactly
 `/etc/systemd/system/trueroot.service`, because self-protection expects it
 there.
 

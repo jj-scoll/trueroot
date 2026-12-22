@@ -132,6 +132,14 @@ pub const CLAIMS: &[(&str, &[&str])] = &[
             "crates/trueroot/assets/sigma/web/",
         ],
     ),
+    // The only scenario that runs the shipped units and scripts.
+    (
+        "install",
+        &[
+            "crates/trueroot-vmtest/src/scenarios/install.rs",
+            "packaging/",
+        ],
+    ),
     (
         "bench",
         &[

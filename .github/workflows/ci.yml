@@ -176,11 +176,13 @@ jobs:
       - name: clippy
         run: nix develop -c cargo clippy --workspace -- -D warnings
       - name: shellcheck
-        run: nix develop -c shellcheck deploy/dogfood/*.sh .github/aws-runner/*.sh .github/scripts/*.sh
+        run: nix develop -c shellcheck deploy/dogfood/*.sh packaging/*.sh .github/aws-runner/*.sh .github/scripts/*.sh
       - name: dogfood post-boot check
         run: sh deploy/dogfood/test-postboot.sh
       - name: dogfood setup
         run: sh deploy/dogfood/test-setup.sh
+      - name: install and uninstall scripts
+        run: sh packaging/test-install.sh
       - name: runner launch retries a failed listing
         run: bash .github/aws-runner/test-launch.sh
       - name: ci-ok gate verdicts

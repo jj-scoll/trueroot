@@ -19,6 +19,7 @@ pub mod coverage;
 pub mod ecs;
 pub mod failure;
 pub mod fim;
+pub mod install;
 pub mod lineage;
 pub mod loader;
 pub mod net;
@@ -86,6 +87,7 @@ pub fn by_module() -> Vec<(&'static str, &'static [Scenario])> {
         ("prevention", prevention::SCENARIOS),
         ("response", response::SCENARIOS),
         ("web", web::SCENARIOS),
+        ("install", install::SCENARIOS),
         ("bench", bench::SCENARIOS),
     ]
 }
@@ -152,6 +154,8 @@ pub fn shard<'a>(scenarios: &'a [Scenario], distro: &str, s: Shard) -> Vec<&'a S
 /// `fim_offline_change_reported_at_start`, fedora on run 46821373933. Only
 /// the shard deal reads these; a stale value costs balance, not coverage.
 pub const SLOW: &[(&str, u32)] = &[
+    // Two health gates of 15 s and one of 60 s that must fail. Estimate.
+    ("install_bad_upgrade_uninstall", 110),
     ("fim_offline_change_reported_at_start", 75),
     ("boot_assess_fallback", 51),
     ("fim_owned_hooks_attach", 46),
