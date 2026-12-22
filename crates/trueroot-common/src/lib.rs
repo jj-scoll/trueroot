@@ -24,20 +24,29 @@ pub mod tags {
     /// runtime (`php-fpm -> sh`), and its descendants. Derived at exec
     /// ([`web_spawn`]), never set by a catalogue.
     pub const WEB_SPAWN: u32 = 64;
-    pub const ALL: u32 = 127;
+    /// The process came from an unattended exec of a file a tagged lineage
+    /// wrote, and so do its descendants. Derived at exec, never set by a
+    /// catalogue. Reserved: nothing sets it until the Phase 3 `taint`
+    /// group exists (docs/superpowers/specs/2026-12-09-handoff-tag-addendum.md).
+    pub const HANDOFF: u32 = 128;
+    pub const ALL: u32 = 255;
 
     /// Tags self-protection guards (the self class's rule and the
     /// `selfprot` hooks): every tag of the Phase 0 set but `PKG_MANAGER`,
     /// which upgrades trueroot itself. The web tags are left out on purpose
-    /// in the web-runtime slice 1 (audit only, no new deny).
-    pub const SELF_GUARDED: u32 = AGENT | PKG_INSTALL | AGENT_UNSAFE_LAUNCH | ORPHAN_OF;
+    /// in the web-runtime slice 1 (audit only, no new deny). `HANDOFF` is
+    /// guarded (owner answer 5, 2026-12-10): a root cron payload a tagged
+    /// lineage wrote must not be able to stop trueroot.
+    pub const SELF_GUARDED: u32 = AGENT | PKG_INSTALL | AGENT_UNSAFE_LAUNCH | ORPHAN_OF | HANDOFF;
 
     /// Tags whose holder becomes `ORPHAN_OF` when it is reparented: every
     /// tag but `WEB_RUNTIME`, since a web server that daemonises (a double
-    /// fork at start, as apache2 and nginx do) is reparented by design.
-    /// A process holding only `PKG_MANAGER` still triggers it (owner
-    /// ruling 2026-12-04: unchanged).
-    pub const ORPHAN_TRIGGER: u32 = ALL & !WEB_RUNTIME;
+    /// fork at start, as apache2 and nginx do) is reparented by design,
+    /// and `HANDOFF`, since a forking service does the same and its
+    /// detached children keep `HANDOFF` by inheritance (owner answer 4,
+    /// 2026-12-10). A process holding only `PKG_MANAGER` still triggers it
+    /// (owner ruling 2026-12-04: unchanged).
+    pub const ORPHAN_TRIGGER: u32 = ALL & !(WEB_RUNTIME | HANDOFF);
 
     /// The web-spawn rule, shared by the kernel (`exec.rs` phase 6) and the
     /// seed: the bits an exec adds when the task already holds `tags` and
@@ -65,6 +74,9 @@ pub mod match_kind {
     /// A `WEB_UNITS` row: the executable inside a listed systemd unit
     /// (web-runtime slice 4).
     pub const UNIT: u32 = 7;
+    /// The exec added `HANDOFF` and no catalogue entry hit (Phase 3 slice
+    /// H). Reserved: no program writes it yet.
+    pub const HANDOFF: u32 = 8;
 }
 
 pub mod interp {
@@ -361,7 +373,15 @@ pub mod drop_idx {
     pub const DIR_WALK_TRUNCATED: u32 = 10;
     /// W3: a file-change record the ring buffer had no room for.
     pub const FILE_CHANGE: u32 = 11;
-    // 12..=15 are free.
+    /// Phase 3 slice H: the taint program found no exec scratch to pass a
+    /// handoff hit through. Reserved: no program counts into it yet (12
+    /// is left for Phase 3's `TAINT`).
+    pub const HANDOFF_SCRATCH: u32 = 13;
+    /// Self-protection: a record of an unguarded lineage's module, kexec or
+    /// BPF load, or signal to the daemon ([`crate::self_flag::RECORD_ONLY`]),
+    /// that was over [`crate::SELF_RECORD_ONLY_BUDGET`].
+    pub const RECORD_ONLY_LIMITED: u32 = 14;
+    // 12 and 15 are free.
     pub const LEN: u32 = 16;
 }
 
@@ -599,7 +619,9 @@ pub const KIND_DNS_LEARN: u16 = 10;
 /// slice 4: `TaskLineage.web_session` grows every record's header by 16.
 /// 4 since EDR item 4: `EventHeader.seq` (the former `_pad`) carries the
 /// ring sequence. The layout is that of 3, whose `seq` is padding.
-pub const RAW_VERSION: u16 = 4;
+/// 5 since `RawExec` ends in `loginuid` and `sessionid`; every other record
+/// is that of 4.
+pub const RAW_VERSION: u16 = 5;
 
 /// The per-CPU ring sequence in `EventHeader.seq` (EDR item 4):
 /// `(cpu << CTR_BITS) | (counter mod 2^CTR_BITS)`. The counter is the
@@ -870,7 +892,15 @@ pub struct RawExec {
     pub path: [u8; 256],
     pub script_path: [u8; 256],
     pub args: [u8; 512],
+    /// The kernel's audit login uid: who logged in, whatever the uid is
+    /// now. [`AUDIT_UNSET`] when no login set it, or the kernel has none.
+    pub loginuid: u32,
+    /// The audit session of that login, or [`AUDIT_UNSET`].
+    pub sessionid: u32,
 }
+
+/// `INVALID_UID` and `AUDIT_SID_UNSET`: 0 is root's login, not "none".
+pub const AUDIT_UNSET: u32 = u32::MAX;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
@@ -974,11 +1004,44 @@ pub mod self_flag {
     /// still refused and recorded.
     pub const PROBE_SHAPED: u32 = 1;
     pub const PROBE_MAX_INSNS: u32 = 8;
+    /// The caller's lineage has no guarded tag ([`crate::self_guarded`]):
+    /// recorded, never refused, whatever the enforce setting.
+    pub const RECORD_ONLY: u32 = 2;
+}
+
+/// Whether self-protection decides a lineage with `tags` at all.
+#[inline(always)]
+pub const fn self_guarded(tags: u32) -> bool {
+    tags & tags::SELF_GUARDED != 0
+}
+
+/// Whether self-protection refuses the action: only for a guarded lineage,
+/// and only when `effective` is denied (1).
+#[inline(always)]
+pub const fn self_refuses(tags: u32, effective: u32) -> bool {
+    self_guarded(tags) && effective == 1
+}
+
+/// Whether `sig` stops or ends the daemon, so an unguarded sender is
+/// recorded. Not 0 (a liveness check), HUP 1 (a reload), PIPE 13 (ignored),
+/// CHLD 17, CONT 18, URG 23 and WINCH 28 (no effect on it).
+#[inline(always)]
+pub const fn self_signal_stops(sig: u32) -> bool {
+    !matches!(sig, 0 | 1 | 13 | 17 | 18 | 23 | 28)
 }
 
 /// The window in which self-protection records repeats of one key
 /// (`SELF_SEEN`) as a count instead of a record: 10 s.
 pub const SELF_SEEN_WINDOW_NS: u64 = 10_000_000_000;
+
+/// How many record-only self-protection records one hook emits per
+/// `SELF_SEEN_WINDOW_NS`, over every process, with root and other callers
+/// counted apart, so another user's own calls do not use up root's. Root is
+/// effective uid 0 in the initial user namespace, whatever its
+/// capabilities: uid 0 in a container without a user namespace of its own
+/// shares root's count, and so does a `modprobe` the kernel starts for a
+/// user. The rest are counted in [`drop_idx::RECORD_ONLY_LIMITED`].
+pub const SELF_RECORD_ONLY_BUDGET: u32 = 32;
 
 /// `DIR_CLASS_*` value: the class a directory's contents are in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

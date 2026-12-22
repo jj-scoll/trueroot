@@ -14,6 +14,7 @@ use crate::ctx::Ctx;
 
 pub mod av;
 pub mod bench;
+pub mod bundle;
 pub mod claims;
 pub mod coverage;
 pub mod ecs;
@@ -21,6 +22,7 @@ pub mod failure;
 pub mod fim;
 pub mod lineage;
 pub mod loader;
+pub mod memory;
 pub mod net;
 pub mod net_dns;
 pub mod net_egress;
@@ -104,7 +106,9 @@ pub fn by_module() -> Vec<(&'static str, &'static [Scenario])> {
         ("response", response::SCENARIOS),
         ("web", web::SCENARIOS),
         ("server_profile", server_profile::SCENARIOS),
+        ("bundle", bundle::SCENARIOS),
         ("bench", bench::SCENARIOS),
+        ("memory", memory::SCENARIOS),
     ]
 }
 
@@ -170,6 +174,8 @@ pub fn shard<'a>(scenarios: &'a [Scenario], distro: &str, s: Shard) -> Vec<&'a S
 /// `fim_offline_change_reported_at_start`, fedora on run 46821373933. Only
 /// the shard deal reads these; a stale value costs balance, not coverage.
 pub const SLOW: &[(&str, u32)] = &[
+    // 360,000 execs at 1,000 a second: 363 s on fedora, run 51166063954.
+    ("av_exec_load_anon_bounded", 363),
     ("fim_offline_change_reported_at_start", 75),
     ("boot_assess_fallback", 51),
     ("fim_owned_hooks_attach", 46),

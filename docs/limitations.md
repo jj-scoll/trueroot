@@ -234,6 +234,44 @@ deliberate trade-off of the Phase 1 design, not a bug. The tag catalogue is
   rejected (§6.3), and an untagged in-place `O_TRUNC` rewrite clears the
   taint (§14, owner decision 3). It is not planned to be closed.
 
+## Handoff (reserved, audit only)
+
+- **`HANDOFF` is never set.** The tag, its policy spelling, its
+  `tag_origin` kind (`handoff`) and the shipped rules exist
+  (`<class>.handoff` on ten `cred.*` and six `persist.*` classes,
+  `audit.canary.handoff` and `handoff-egress`), but no kernel
+  program sets the bit: that needs the Phase 3 taint programs
+  (`taint_bprm` and inode storage, design
+  `docs/superpowers/specs/2026-12-09-phase3-trust-handoff-design.md` §12
+  slice 1), which are not built. Until then every rule naming `HANDOFF`
+  matches nothing, at every tier, and nothing in `coverage` says so. "An
+  agent can plant a script that an untagged cron job, unit or shell runs
+  later" (under Agent identity) stays fully open.
+- **A rule naming `HANDOFF` cannot be enforce.** `policy check` refuses
+  it, so a rule that lists `HANDOFF` beside other tags is refused in
+  enforce as a whole; give the other tags their own rule. The exception
+  is self-protection: its mask holds `HANDOFF` and the self class is
+  enforce, so once the tag is set, a `HANDOFF` process is refused what an
+  agent is refused there. An agent-written admin script that cron runs to
+  restart trueroot will then fail.
+- **By design, once it is set** (handoff-tag addendum §5; none of this is
+  built or tested):
+  - *False positives.* "Unattended" is the launch guard's test, no
+    terminal on the task or its 16 nearest ancestors, so an IDE run
+    button, a file-manager double-click or a `.desktop` launcher on
+    agent-built code, and `ssh host cmd` without `-t`, Ansible or a CI
+    runner, are all tagged. A git hook an agent wrote is tagged even at a
+    terminal.
+  - *Interpreter reads are missed.* Cron runs each job through `sh -c`.
+    A crontab line `bash /tmp/x.sh` or `python3 x.py` reads the tainted
+    file; it does not exec it, so nothing is tagged. This is the largest
+    gap, left to detection (owner decision 3, 2026-12-10).
+  - *A terminal nobody sits at reads as attended*, as for
+    `AGENT_UNSAFE_LAUNCH` ("A terminal on any of 16 ancestors counts as a
+    person present").
+  - *Processes that predate the daemon are not tagged.* The seed has no
+    taint and no exec-time terminal state to derive `HANDOFF` from.
+
 ## Web runtimes (slices 1, 2, 4 and 5, audit only)
 
 - **A web runtime is matched by its executable, not its name.** The
@@ -453,8 +491,9 @@ deliberate trade-off of the Phase 1 design, not a bug. The tag catalogue is
   `/etc/php.ini`, `/etc/php.d` and `/etc/php-fpm.d` are in the FIM set but
   not in `persist.php`.
 - **An agent's use of its own token and settings files is not recorded.**
-  `cred.agent-tokens` has an install rule only, without ORPHAN_OF: an agent
-  whose parent has exited carries that tag, and agents read and rewrite
+  `cred.agent-tokens` has an install rule, without ORPHAN_OF, and a
+  `HANDOFF` rule, which matches nothing yet: an agent whose parent has
+  exited carries ORPHAN_OF, and agents read and rewrite
   these files all the time. So one agent reading another's token leaves no
   record in this class. Two more kinds of reader leave none, which the rule
   recorded while it matched ORPHAN_OF: a detached child of an agent, and a
@@ -903,7 +942,9 @@ have denied".
 
 - **Freezing the daemon is reported and undone, not prevented.** Untagged
   root can SIGSTOP the daemon. Until the watchdog's next pass (every 10 s)
-  nothing is recorded, and events beyond what the ring buffers hold are lost.
+  nothing is written, and events beyond what the ring buffers hold are lost.
+  At T2 the signal itself is one of those records (next item): the daemon
+  writes it if it runs again, not if it is killed first.
   Every pass that finds it stopped says so in the journal, and the feeds get
   an event about once a minute, but the daemon is restarted at most once an
   hour. Each pass is a sample of a few seconds at most: a freeze that falls
@@ -912,6 +953,47 @@ have denied".
   too. The watchdog's event goes to the ECS and forward feeds, not to the
   store, so `trueroot coverage` does not show it; it carries `tier`,
   `tier_reasons` and `tamper`, and its counters are zero because it has none.
+
+- **Untagged root is recorded in four places, never refused.** At T2, a
+  process outside every guarded lineage (no `AGENT`, `PKG_INSTALL`,
+  `AGENT_UNSAFE_LAUNCH`, `ORPHAN_OF` or `HANDOFF` tag) that loads a kernel
+  module, a kexec image or a BPF program of the types below, or sends the
+  daemon a signal that stops it, leaves a `self_protection` record with
+  `record_only: true`, mode audit, severity low
+  (`selfprot_untagged_recorded`). The action goes ahead whatever
+  `enforce_enabled` says. The limits:
+  - It is an indicator, and it says what was asked for, not that it worked:
+    the kernel can still refuse the load. Some kernels (6.8 and 7.0, by
+    their source) ask the `bpf` hook before they check privileges, so an
+    ordinary user's failed attempt leaves a record too. There, any user who
+    may call `bpf(2)` can put up to 32 low alerts per 10 s on the alert
+    feed, and turn coverage `degraded` by going over that. The record names
+    the process, not the module.
+  - Routine loads are recorded as well: `modprobe` started by udev or the
+    kernel, systemd's and container runtimes' cgroup programs, trueroot's
+    own programs as it starts. There is no allow list, since a name proves
+    nothing. Repeats by one process are collapsed as for refusals, and each
+    hook leaves at most 32 records in 10 s for root and 32 for everyone
+    else. What is over that is counted in `drops.record_only_limited`, and
+    coverage reads `degraded` when it rises. A burst of module loads at
+    boot can do that.
+  - Root here is effective uid 0 in the initial user namespace, whatever
+    its capabilities. Uid 0 in a container without a user namespace of its
+    own shares root's 32: where the kernel asks the hook first (above) and
+    seccomp lets the container call `bpf(2)`, its failed loads can use
+    them up, and the host's root is then only counted. A `modprobe` the
+    kernel starts for a user (autoload) counts as root's too.
+  - The record of a signal that ends the daemon (SIGTERM, SIGKILL) is best
+    effort: the daemon may be gone before it reads it. systemd stopping the
+    unit sends such a signal. A reload (SIGHUP) is not recorded.
+  - Nothing else untagged root does is recorded by these hooks. No such
+    record is left by a write to `cgroup.kill` or `cgroup.freeze` of the
+    daemon's cgroup, neither of which passes the signal hook (read in the
+    kernel source at 5.14, 6.8 and 7.0; not tested), by a ptrace of the
+    daemon, by opening its maps, programs or links, or by unmounting the
+    bpffs that holds its pins. The watchdog and the tamper check may still
+    report the effect (a daemon that is dead, traced or hung, a missing
+    link pin), but not who caused it.
 
 - **A hang shows only through the heartbeat.** At tier Tx the daemon has no
   heartbeat, so the watchdog reports it when it is stopped or traced, but not
@@ -955,7 +1037,8 @@ have denied".
   - Firmware, IMA policy and certificate reads pass (ids 1, 5, 6).
   - Lockdown requests (`locked_down`) are not decided. tracefs probe
     events and the pins' bpffs are, below.
-  - Untagged root is not decided at all (the threat model trusts it).
+  - Untagged root is never refused (the threat model trusts it); its loads
+    are recorded, above.
   False denies: a tagged `bpftrace` or `perf` with BPF, and tagged tc or
   XDP tooling (`tc ... bpf`, `ip link ... xdp`), are refused, which is
   wrong for an agent that legitimately traces or shapes traffic. Tagged
@@ -1137,7 +1220,7 @@ have denied".
 ## Ring-buffer loss detection (EDR item 4)
 
 Every record the kernel reserves in `EVENTS` carries a per-CPU sequence in
-`EventHeader.seq` (`RAW_VERSION` 4): `(cpu << 22) | counter`, from that
+`EventHeader.seq` (since `RAW_VERSION` 4): `(cpu << 22) | counter`, from that
 CPU's `SEQ` slot, taken only after the reserve succeeded. The ring reader
 counts a sequence that never arrives in `drops.seq_gap` and raises
 `tamper: ring_gap` on the tick it rises (`ring_gap_detected`). It is
@@ -1567,6 +1650,24 @@ A failed sentinel raises `tamper: trace_view_filtered` or
   the feed is closed the store, the hooks and the heartbeat keep running,
   and `status` keeps exiting 1 until a write succeeds again.
 
+## Login user (`user.audit`)
+
+An exec event carries the kernel's audit login uid (`user.audit.id`) and
+audit session (`user.audit.session_id`), so a command run after `sudo -i`
+still names who logged in (`exec_names_login_user`).
+
+- **It can be changed.** PAM sets it at login. After that, root with
+  `CAP_AUDIT_CONTROL` can set it to anything, and a process in no login yet
+  can set it once without privilege, unless audit rules make it immutable
+  (`auditctl --loginuid-immutable`). Read it as attribution, not proof.
+- **Absent is normal.** A service, a timer and anything else no login
+  started has none, and neither does a login whose PAM stack lacks
+  `pam_loginuid`. On a kernel without `CONFIG_AUDIT` it is always absent; the
+  daemon logs the unresolved offset once at start and loses nothing else.
+- **Numeric, and on exec events only.** The name is not looked up, and exit,
+  policy, network and self-protection events do not carry it: join on
+  `process.entity_id`. Where the login came from is not recorded.
+
 ## Host, agent and severity fields
 
 Every event carries `host.name`, `host.id`, `agent.type` (`trueroot`) and
@@ -1727,7 +1828,10 @@ A Wazuh agent can ship the forward feed with this `ossec.conf` block
   `docker login -p`), or when it starts like a well-known token (GitHub,
   GitLab, Slack, a JSON Web Token and others). In `name:x`, for `curl -u`
   and in a URL, the name is masked too when it is such a token or when the
-  password is empty, because some APIs take the key there.
+  password is empty, because some APIs take the key there. When the password
+  is a command in backticks and it is in doubt where the backticks open, or
+  the command starts with a space or an operator (``admin:`</run/pw` ``), it
+  can count as empty.
   `pipeline.forward.redacted` in `status.json` counts them, in the lines
   that were written. Only process arguments and burst command lines are
   masked, not file paths. **Do not rely on it to keep secrets out of a log

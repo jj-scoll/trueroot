@@ -134,7 +134,7 @@ struct Report {
 }
 
 /// `90`, `90s`, `15m`, `4h` or `7d`, in seconds.
-fn parse_since(s: &str) -> Result<u64, String> {
+pub(crate) fn parse_since(s: &str) -> Result<u64, String> {
     let bad = || format!("{s:?} is not a duration (90s, 15m, 4h, 7d)");
     match s.strip_suffix('d') {
         Some(days) if !days.is_empty() && days.bytes().all(|b| b.is_ascii_digit()) => days

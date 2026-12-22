@@ -251,6 +251,30 @@ const WEB_RULED: &[&str] = &[
 /// runs is recorded (owner ruling, 2026-12-09).
 const WEB_SPAWN_ONLY: &[&str] = &["cred.tokens.web"];
 
+/// Shipped classes with a `<class>.handoff` rule (`HANDOFF`), audit: the
+/// ten `cred.*` and six `persist.*` classes of the handoff-tag addendum
+/// §4.5 (owner answer 8, 2026-12-10).
+const HANDOFF_RULED: &[&str] = &[
+    "cred.ssh",
+    "cred.tokens",
+    "cred.aws-sso",
+    "cred.cloud",
+    "cred.dev-tokens",
+    "cred.agent-tokens",
+    "cred.history",
+    "cred.gpg",
+    "cred.browser",
+    "cred.system",
+    "persist.shell-rc",
+    "persist.user-units",
+    "persist.system",
+    "persist.login",
+    "persist.privilege",
+    "persist.path",
+];
+/// The canary's `HANDOFF` rule, named after `audit.canary`, not its class.
+const CANARY_HANDOFF: &str = "audit.canary.handoff";
+
 /// Shipped exec classes (web-runtime slice 5, design §5.2, on `file_exec`;
 /// issue #86's `exec.web-loader`, on `exec_target`), each with one
 /// `<class>.spawn` rule.
@@ -626,7 +650,11 @@ fn shipped_policy_has_the_expected_rule_ids() {
     let p = parse_ok(SHIPPED);
     let mut ids: Vec<&str> = p.rule.iter().map(|r| r.id.as_str()).collect();
     ids.sort_unstable();
-    let mut want = vec!["audit.canary".to_string(), "web.appcfg.spawn".to_string()];
+    let mut want = vec![
+        "audit.canary".to_string(),
+        CANARY_HANDOFF.to_string(),
+        "web.appcfg.spawn".to_string(),
+    ];
     want.extend(WEB_EXEC_CLASSES.iter().map(|c| format!("{c}.spawn")));
     for class in WEB_TREE_CLASSES {
         want.push(format!("{class}.spawn"));
@@ -639,6 +667,9 @@ fn shipped_policy_has_the_expected_rule_ids() {
         want.push(format!("{class}.install"));
         if WEB_RULED.contains(class) {
             want.push(format!("{class}.web"));
+        }
+        if HANDOFF_RULED.contains(class) {
+            want.push(format!("{class}.handoff"));
         }
     }
     want.sort_unstable();
@@ -654,7 +685,7 @@ fn shipped_policy_has_the_expected_rule_ids() {
     want_classes.sort_unstable();
     assert_eq!(classes, want_classes);
     for r in &p.rule {
-        if r.id == "audit.canary" {
+        if r.id == "audit.canary" || r.id == CANARY_HANDOFF {
             continue;
         }
         let (class, kind) = r.id.rsplit_once('.').unwrap();
@@ -683,9 +714,97 @@ fn shipped_policy_has_the_expected_rule_ids() {
             "spawn" => vec![Tag::WebSpawn],
             // Gated by the class's suffixes.
             "runtime" => vec![Tag::WebRuntime],
+            "handoff" => vec![Tag::Handoff],
             other => panic!("rule kind {other}"),
         };
         assert_eq!(r.tags, tags, "{}", r.id);
+    }
+}
+
+/// U8 (handoff-tag addendum §9): every shipped rule naming `HANDOFF` is a
+/// `.handoff` audit deny on that tag alone. But for the canary's, it excepts
+/// the openers its class's `.install` sibling excepts and leaves its class
+/// within the per-class rule limit.
+#[test]
+fn shipped_policy_handoff_rules_audit() {
+    let p = parse_ok(SHIPPED);
+    let handoff: Vec<_> = p
+        .rule
+        .iter()
+        .filter(|r| r.id.ends_with(".handoff") || r.tags.contains(&Tag::Handoff))
+        .collect();
+    assert_eq!(handoff.len(), HANDOFF_RULED.len() + 1);
+    for r in handoff {
+        assert_eq!(r.mode, Mode::Audit, "{}", r.id);
+        assert_eq!(r.action, Action::Deny, "{}", r.id);
+        assert_eq!(r.tags, vec![Tag::Handoff], "{}", r.id);
+        if r.id == CANARY_HANDOFF {
+            assert_eq!(r.object_class, "trueroot-canary");
+            continue;
+        }
+        let class = r.id.strip_suffix(".handoff").unwrap();
+        assert!(HANDOFF_RULED.contains(&class), "{}", r.id);
+        let sibling = p
+            .rule
+            .iter()
+            .find(|s| s.id == format!("{class}.install"))
+            .expect("install sibling");
+        assert_eq!(r.except_openers, sibling.except_openers, "{}", r.id);
+        let in_class = p.rule.iter().filter(|s| s.object_class == class).count();
+        assert!(
+            in_class <= trueroot_common::MAX_RULES_PER_CLASS,
+            "{class} has {in_class} rules"
+        );
+    }
+    let e: Vec<_> = p
+        .egress
+        .iter()
+        .filter(|e| e.tags.contains(&Tag::Handoff))
+        .collect();
+    assert_eq!(e.len(), 1);
+    assert_eq!(e[0].id, "handoff-egress");
+    assert_eq!(e[0].tags, vec![Tag::Handoff]);
+    assert_eq!(e[0].allow, vec!["loopback".to_string()]);
+    assert_eq!(e[0].mode, Mode::Audit);
+}
+
+/// U4: `"HANDOFF"` is a policy tag, compiled to bit 128.
+#[test]
+fn policy_parses_handoff_tag() {
+    let r = FakeResolver::default().path("/x", &[ik(1)]);
+    let c = compile_x(&[rule("x.handoff", "\"HANDOFF\"", "deny", "")], &r);
+    let cls = class_for(&c, "x");
+    assert_eq!(c.rules[0].1.rules[0].tag_mask, tags::HANDOFF);
+    assert_eq!(tags::HANDOFF, 128);
+    assert_eq!(
+        evaluate(&c, cls, tags::HANDOFF, ik(9)),
+        Decision::Deny {
+            rule: rule_for(&c, "x.handoff"),
+            mode: Mode::Audit,
+        }
+    );
+    assert_eq!(
+        evaluate(&c, cls, tags::ALL & !tags::HANDOFF, ik(9)),
+        Decision::NoMatch
+    );
+}
+
+/// U5: `HANDOFF` rules are audit only until the handoff kill tests pass
+/// (handoff-tag addendum §4.5, goal H4).
+#[test]
+fn check_refuses_enforce_handoff() {
+    let enforce = "mode = \"enforce\"";
+    for tags in ["\"HANDOFF\"", "\"AGENT\", \"HANDOFF\""] {
+        let src = format!("{CLASS_X}{}", rule("r", tags, "deny", enforce));
+        let errs = check_errors(&src);
+        assert_eq!(errs, vec![CheckError::HandoffEnforce { rule: "r".into() }]);
+        let msg = errs[0].to_string();
+        assert!(msg.contains("HANDOFF") && msg.contains("audit"), "{msg}");
+    }
+    // Audit is accepted, and so is enforce on a rule that does not name it.
+    for (tags, mode) in [("\"HANDOFF\"", "mode = \"audit\""), ("\"AGENT\"", enforce)] {
+        let src = format!("{CLASS_X}{}", rule("r", tags, "deny", mode));
+        assert_eq!(check(&parse_ok(&src)), Ok(vec![]), "{tags} {mode}");
     }
 }
 
@@ -763,8 +882,9 @@ fn class_at(c: &CompiledPolicy, path: &Path) -> Option<u32> {
 }
 
 /// Gap AI-4: every agent's token and config files are in the class whose
-/// only rule is for installs, so an agent that reads and rewrites its own
-/// is not recorded, started from a terminal or left behind by its parent.
+/// rules are for installs and the reserved HANDOFF only, so an agent that
+/// reads and rewrites its own is not recorded, started from a terminal or
+/// left behind by its parent.
 /// Two homes, `/root` standing beside a user's: `~/` covers both.
 #[test]
 fn shipped_cred_agent_tokens_cover_each_agent_and_spare_the_agent() {
@@ -3184,6 +3304,30 @@ fn shipped_policy_end_to_end() {
     );
 }
 
+/// `audit.canary` in enforce is the simplest way to try enforcement, so it
+/// names no tag that `check` keeps in audit: `HANDOFF` has its own rule.
+#[test]
+fn shipped_canary_rule_can_be_enforced() {
+    let mut p = parse_ok(SHIPPED);
+    let rule = p.rule.iter_mut().find(|r| r.id == "audit.canary").unwrap();
+    rule.mode = Mode::Enforce;
+    assert_eq!(check(&p), Ok(vec![]));
+    let r = FakeResolver::default().path("/var/lib/trueroot/canary", &[ik(42)]);
+    let c = compile(&p, &r).unwrap();
+    let canary = class_for(&c, "trueroot-canary");
+    for (tag, id, mode) in [
+        (tags::AGENT, "audit.canary", Mode::Enforce),
+        (tags::HANDOFF, CANARY_HANDOFF, Mode::Audit),
+    ] {
+        let rule = rule_for(&c, id);
+        assert_eq!(
+            evaluate(&c, canary, tag, ik(7)),
+            Decision::Deny { rule, mode },
+            "{id}"
+        );
+    }
+}
+
 // W4 Task 11: `[[dest_set]]` and `[[egress]]`.
 
 /// The spec's example (W4 design, "Egress") under version 2, with a second,
@@ -3838,11 +3982,15 @@ fn evaluate_egress_cases() {
 #[test]
 fn shipped_egress_compiles() {
     let e = egress_ok(SHIPPED, &KEY);
-    assert_eq!(e.rules.len(), 1, "{e:?}");
-    assert_eq!(e.rules[0].set_mask, 0b11);
-    assert_eq!(e.sets.len(), 2);
-    // Compiled sets are sorted by id.
+    // Rules are sorted by id: `handoff-egress` (loopback only), then
+    // `pkg-install-egress`.
+    assert_eq!(e.rule_ids, ["handoff-egress", "pkg-install-egress"]);
     let lo = e.set_ids.iter().position(|s| s == "loopback").unwrap();
+    assert_eq!(e.rules[0].tag_mask, tags::HANDOFF);
+    assert_eq!(e.rules[0].set_mask, 1 << lo);
+    assert_eq!(e.rules[1].tag_mask, tags::PKG_INSTALL);
+    assert_eq!(e.rules[1].set_mask, 0b11);
+    assert_eq!(e.sets.len(), 2);
     assert_eq!(e.sets[lo].n_ports, SET_PORTS_ANY);
 }
 

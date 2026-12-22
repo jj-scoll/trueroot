@@ -63,7 +63,7 @@ fn drop_increase_emits_immediately() {
 /// emits at once and that event reads `degraded`.
 #[test]
 fn phase2_drop_counters_emit_and_degrade() {
-    let bumps: [(&str, fn(&mut KernelDrops)); 5] = [
+    let bumps: [(&str, fn(&mut KernelDrops)); 6] = [
         ("guard_scan_incomplete", |k| k.guard_scan_incomplete += 1),
         ("guard_argv_unreadable", |k| k.guard_argv_unreadable += 1),
         ("ancestor_walk_truncated", |k| {
@@ -71,6 +71,7 @@ fn phase2_drop_counters_emit_and_degrade() {
         }),
         ("dir_walk_truncated", |k| k.dir_walk_truncated += 1),
         ("file_change", |k| k.file_change += 1),
+        ("record_only_limited", |k| k.record_only_limited += 1),
     ];
     let (mut t, clock) = tracker();
     assert_eq!(cov(&t.tick(t2()).unwrap()).status, CoverageStatus::Partial);
@@ -1232,6 +1233,7 @@ mod daemon_side {
             ancestor_walk_truncated: 10,
             dir_walk_truncated: 11,
             file_change: 12,
+            record_only_limited: 14,
             seq_gap: 13,
         };
         s.policy.generation = 9;
@@ -1254,6 +1256,7 @@ mod daemon_side {
                 ancestor_walk_truncated: 10,
                 dir_walk_truncated: 11,
                 file_change: 12,
+                record_only_limited: 14,
                 seq_gap: 13,
             }
         );

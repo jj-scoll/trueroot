@@ -26,8 +26,10 @@ use trueroot_events::{Closure, Event, Mode, Outcome, Phase, Response};
 use super::coverage::{coverage, is_coverage};
 use super::lineage::{AGENT, CATALOGUE, command, install_fixtures};
 use super::loader::{READY, fresh, start_ready};
+use super::policy::remove_dir;
 use super::{Scenario, T1_LEGS, T2_LEGS};
 use crate::bench::arms::alive;
+use crate::bench::procfs::clk_tck;
 use crate::ctx::{Ctx, DaemonGuard, PIN_ROOT, TRUEROOT_BIN};
 
 pub const SCENARIOS: &[Scenario] = &[
@@ -121,6 +123,8 @@ const fn t2(name: &'static str, run: fn(&Ctx) -> Result<()>) -> Scenario {
 const WAIT: Duration = Duration::from_secs(20);
 /// The sleep the fixtures' members run; `pkill -f` finds them by it.
 const SLEEP: &str = "sleep 3007";
+/// The store below the daemon's default `state_dir`.
+const STORE_DIR: &str = "/var/lib/trueroot/store";
 
 /// Clean slate, fixtures, test catalogue, a daemon with `cfg` that has
 /// beaten once.
@@ -133,10 +137,13 @@ fn begin(ctx: &Ctx, cfg: &str) -> Result<DaemonGuard> {
 }
 
 /// Ends the fixtures' members (each runs [`SLEEP`]), the daemon, and the
-/// state.
+/// state. The store too: 100 fork bombs write about 900 MiB to it, and the
+/// daemon never deletes today's file, so a small disk stays full for the
+/// scenarios that follow.
 fn end(d: DaemonGuard) -> Result<()> {
     let _ = command(&["pkill", "-KILL", "-f", SLEEP]).status();
     drop(d);
+    remove_dir(STORE_DIR)?;
     fresh()
 }
 
@@ -1053,23 +1060,113 @@ fn bomb_report(cg: &str, root: u32) -> String {
     out
 }
 
+/// `/proc/stat` and `/proc/pressure/cpu` as read, or why they were not.
+/// Taken before and after every bomb kill, and parsed only for the message
+/// of one that missed its bound.
+struct CpuSample {
+    stat: Result<String, String>,
+    pressure: Result<String, String>,
+}
+
+impl CpuSample {
+    fn read() -> Self {
+        let read = |p: &str| fs::read_to_string(p).map_err(|e| format!("reading {p}: {e}"));
+        Self {
+            stat: read("/proc/stat"),
+            pressure: read("/proc/pressure/cpu"),
+        }
+    }
+}
+
+/// The steal ticks and all ticks of every CPU together, from `/proc/stat`.
+/// `guest` and `guest_nice`, the fields after steal, are left out: the
+/// kernel already counts them in `user` and `nice`.
+fn steal_and_total(stat: &str) -> Option<(u64, u64)> {
+    let ticks = stat
+        .lines()
+        .find_map(|l| l.strip_prefix("cpu "))?
+        .split_ascii_whitespace()
+        .take(8)
+        .map(|f| f.parse().ok())
+        .collect::<Option<Vec<u64>>>()?;
+    Some((*ticks.get(7)?, ticks.iter().sum()))
+}
+
+/// The `some` total of `/proc/pressure/cpu`, in microseconds.
+fn some_total_us(pressure: &str) -> Option<u64> {
+    pressure
+        .lines()
+        .find_map(|l| l.strip_prefix("some "))?
+        .split_ascii_whitespace()
+        .find_map(|f| f.strip_prefix("total="))?
+        .parse()
+        .ok()
+}
+
+/// `parse` of the same file read before and after, or why there is none.
+fn parsed<T>(
+    before: &Result<String, String>,
+    after: &Result<String, String>,
+    parse: fn(&str) -> Option<T>,
+) -> Result<(T, T), String> {
+    let one = |text: &Result<String, String>| {
+        let text = text.as_ref().map_err(Clone::clone)?;
+        parse(text).ok_or_else(|| format!("unexpected text {:?}", text.lines().next()))
+    };
+    Ok((one(before)?, one(after)?))
+}
+
+/// The message of a bomb kill that missed its bound, with what the VM's
+/// CPUs did between the two samples: a slow daemon and a VM short of CPU
+/// look the same in the wall time alone. A steal of 0 also comes from a
+/// hypervisor that does not report it.
+fn slow_kill(
+    wall: Duration,
+    bound: Duration,
+    cpus: usize,
+    [before, after]: &[CpuSample; 2],
+    hz: u64,
+) -> String {
+    let steal = match parsed(&before.stat, &after.stat, steal_and_total) {
+        Ok(((steal0, total0), (steal1, total1))) => {
+            let secs = |from: u64, to: u64| to.saturating_sub(from) as f64 / hz as f64;
+            let (steal, total) = (secs(steal0, steal1), secs(total0, total1));
+            let share = if total > 0.0 {
+                100.0 * steal / total
+            } else {
+                0.0
+            };
+            format!("{steal:.2} s of {total:.2} s CPU time ({share:.1}%)")
+        }
+        Err(why) => format!("unknown ({why})"),
+    };
+    let pressure = match parsed(&before.pressure, &after.pressure, some_total_us) {
+        Ok((from, to)) => format!("(some) {:.2} s", to.saturating_sub(from) as f64 / 1e6),
+        Err(why) => format!("unknown ({why})"),
+    };
+    format!(
+        "the kill took {wall:?} (bound {bound:?}, {cpus} CPUs); \
+         meanwhile CPU steal {steal}, CPU pressure {pressure}"
+    )
+}
+
 /// How long a `kill-lineage` on a bomb may take to answer: the kill
 /// deadline (5 s), after which the reply is `pending`, and slack.
 const KILL_REPLY: Duration = Duration::from_secs(30);
 
+/// What [`kill_bomb`] returns.
+type BombKill = (Response, Duration, Vec<u32>, [CpuSample; 2]);
+
 /// One kill of a session running `helper <args>`: the reply, the wall time
-/// of the command, and the members alive in `/proc` when it returned.
-fn kill_bomb(ctx: &Ctx, args: &[&str]) -> Result<(Response, Duration, Vec<u32>)> {
+/// of the command, the members alive in `/proc` when it returned, and the
+/// CPU samples from just before and just after that time.
+fn kill_bomb(ctx: &Ctx, args: &[&str]) -> Result<BombKill> {
     kill_bomb_exit(ctx, args, &[0])
 }
 
 /// [`kill_bomb`] for a kill that may exit with any of `exits`: without
 /// fork closure the command exits 1 on an outcome that is not `complete`.
-fn kill_bomb_exit(
-    ctx: &Ctx,
-    args: &[&str],
-    exits: &[i32],
-) -> Result<(Response, Duration, Vec<u32>)> {
+fn kill_bomb_exit(ctx: &Ctx, args: &[&str], exits: &[i32]) -> Result<BombKill> {
     let (root, cg) = bomb_session(args)?;
     sleep(Duration::from_millis(300));
     // Counted from the scope, not from every command line in /proc: a read
@@ -1080,6 +1177,7 @@ fn kill_bomb_exit(
         .lines()
         .count();
     let pid = root.id().to_string();
+    let cpu_before = CpuSample::read();
     let start = Instant::now();
     let Some(out) = ctx.trueroot_cli_within(
         &["kill-lineage", "--pid", pid.as_str(), "--json"],
@@ -1093,6 +1191,7 @@ fn kill_bomb_exit(
         );
     };
     let wall = start.elapsed();
+    let cpu = [cpu_before, CpuSample::read()];
     let live = helpers(args);
     end_bomb(root, cg.as_str(), args)?;
     ensure!(
@@ -1110,7 +1209,7 @@ fn kill_bomb_exit(
         r.counters,
         fork_skips()
     );
-    Ok((r, wall, live))
+    Ok((r, wall, live, cpu))
 }
 
 /// The bound on one fork-bomb kill: 2 s with four CPUs or more, and the
@@ -1132,7 +1231,8 @@ fn kill_lineage_fork_bomb_no_survivors(ctx: &Ctx) -> Result<()> {
     let result = (|| {
         let mut slowest = (Duration::ZERO, 0);
         for run in 1..=RUNS {
-            let (r, wall, live) = kill_bomb(ctx, ARGS).with_context(|| format!("run {run}"))?;
+            let (r, wall, live, cpu) =
+                kill_bomb(ctx, ARGS).with_context(|| format!("run {run}"))?;
             ensure!(
                 matches!(r.closure, Some(Closure::ForkOnly | Closure::Full)),
                 "run {run}: closure {:?}, expected fork_only or full",
@@ -1146,7 +1246,8 @@ fn kill_lineage_fork_bomb_no_survivors(ctx: &Ctx) -> Result<()> {
             ensure!(live.is_empty(), "run {run}: alive afterwards: {live:?}");
             ensure!(
                 wall <= bound,
-                "run {run}: the kill took {wall:?} (bound {bound:?}, {cpus} CPUs)"
+                "run {run}: {}",
+                slow_kill(wall, bound, cpus, &cpu, clk_tck())
             );
             let denied = r.counters.as_ref().map_or(0, |c| c.denied_forks);
             ensure!(denied > 0, "run {run}: denied_forks is {denied}");
@@ -1175,7 +1276,7 @@ fn kill_lineage_clone_kinds(ctx: &Ctx) -> Result<()> {
             let args = ["clone-loop", kind];
             let mut counted = 0;
             for run in 1..=RUNS {
-                let (r, _, live) =
+                let (r, _, live, _) =
                     kill_bomb(ctx, &args).with_context(|| format!("{kind} run {run}"))?;
                 ensure!(
                     r.outcome == Some(Outcome::Complete),
@@ -1655,7 +1756,7 @@ fn bombs_without_closure(ctx: &Ctx, extra: &[&str], writer: &str, runs: usize) -
             status["hooks_attached"]
         );
         for run in 1..=runs {
-            let (r, _, live) =
+            let (r, _, live, _) =
                 kill_bomb_exit(ctx, ARGS, &[0, 1]).with_context(|| format!("run {run}"))?;
             ensure!(
                 r.closure == Some(Closure::None),
@@ -1984,4 +2085,82 @@ fn response_failed_fork_frees_storage(ctx: &Ctx) -> Result<()> {
 /// How often the kernel has skipped `trueroot_fork` since it was loaded.
 fn fork_skips() -> Option<u64> {
     ForkSkips::newest_loaded()?.read()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::{CpuSample, slow_kill, some_total_us, steal_and_total};
+
+    const STAT: &str = "cpu  100 5 50 800 20 3 2 20 90 4\n\
+                        cpu0 50 2 25 400 10 1 1 10 45 2\nctxt 7\n";
+    const PRESSURE: &str = "some avg10=1.50 avg60=0.40 avg300=0.10 total=2500000\n\
+                            full avg10=0.00 avg60=0.00 avg300=0.00 total=9\n";
+
+    fn sample(stat: &str, pressure: Result<&str, &str>) -> CpuSample {
+        CpuSample {
+            stat: Ok(stat.to_owned()),
+            pressure: pressure.map(str::to_owned).map_err(str::to_owned),
+        }
+    }
+
+    fn message(cpu: &[CpuSample; 2]) -> String {
+        slow_kill(
+            Duration::from_millis(2080),
+            Duration::from_secs(2),
+            4,
+            cpu,
+            100,
+        )
+    }
+
+    #[test]
+    fn steal_and_total_come_from_the_line_of_all_cpus() {
+        // guest and guest_nice (90 and 4) are already in user and nice.
+        assert_eq!(steal_and_total(STAT), Some((20, 1000)));
+        for bad in [
+            "",
+            "cpu0 1 2 3 4 5 6 7 8\n",
+            "cpu  1 2 3 4 5 6 7\n",
+            "cpu  x",
+        ] {
+            assert_eq!(steal_and_total(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn cpu_pressure_is_the_some_total() {
+        assert_eq!(some_total_us(PRESSURE), Some(2_500_000));
+        for bad in ["", "full avg10=0.00 total=9\n", "some avg10=0.00\n"] {
+            assert_eq!(some_total_us(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_slow_kill_names_steal_and_pressure_of_its_interval() {
+        let after = "cpu  300 5 350 1000 20 3 2 120 90 4\n";
+        let cpu = [
+            sample(STAT, Ok(PRESSURE)),
+            sample(after, Ok("some avg10=9.00 total=4020000\n")),
+        ];
+        assert_eq!(
+            message(&cpu),
+            "the kill took 2.08s (bound 2s, 4 CPUs); meanwhile CPU steal 1.00 s of 8.00 s \
+             CPU time (12.5%), CPU pressure (some) 1.52 s"
+        );
+    }
+
+    #[test]
+    fn a_slow_kill_says_when_there_is_no_cpu_pressure() {
+        let gone = "reading /proc/pressure/cpu: No such file or directory (os error 2)";
+        let cpu = [sample(STAT, Err(gone)), sample(STAT, Err(gone))];
+        assert_eq!(
+            message(&cpu),
+            format!(
+                "the kill took 2.08s (bound 2s, 4 CPUs); meanwhile CPU steal 0.00 s of 0.00 s \
+                 CPU time (0.0%), CPU pressure unknown ({gone})"
+            )
+        );
+    }
 }

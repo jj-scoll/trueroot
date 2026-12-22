@@ -1,5 +1,5 @@
-//! The user-facing commands: `status`, `coverage`, `explain`, `plan`
-//! (read-only),
+//! The user-facing commands: `status`, `coverage`, `explain`, `plan`,
+//! `bundle` (read-only),
 //! `policy check | apply`, `sigs list | add | remove`,
 //! `quarantine list | add | restore | purge`, `kill-lineage`, `freeze`,
 //! `thaw`, `isolate`, `fim`, `sigma check`,
@@ -13,6 +13,7 @@ use serde::Serialize;
 
 use crate::store::ReadError;
 
+pub mod bundle;
 pub mod coverage;
 pub mod enable_lsm;
 pub mod enforce;

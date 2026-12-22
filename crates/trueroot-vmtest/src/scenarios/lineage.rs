@@ -24,7 +24,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, ensure};
 use trueroot::catalogue;
 use trueroot_common::interp;
-use trueroot_events::{EntityId, Event, MatchKind, Tag};
+use trueroot_events::{AuditUser, EntityId, Event, MatchKind, Tag};
 
 use super::Scenario;
 use super::loader::{fresh, start_ready};
@@ -32,6 +32,7 @@ use crate::ctx::{Ctx, DaemonGuard};
 
 pub const SCENARIOS: &[Scenario] = &[
     s("untagged_baseline", untagged_baseline),
+    s("exec_names_login_user", exec_names_login_user),
     s("inherit_fork_exec", inherit_fork_exec),
     s("setuid_exec_keeps_tags", setuid_exec_keeps_tags),
     s("thread_inherits", thread_inherits),
@@ -389,6 +390,57 @@ fn expect_tags(e: &Event, want: &[Tag]) -> Result<()> {
 
 // ---------------------------------------------------------------------------
 // Scenarios
+
+/// A root process in the login of uid 4242 (what `sudo -i` leaves behind)
+/// names it on its exec; one in no login names none, and neither does any on
+/// a kernel without the field. The shell sets its own login uid, as
+/// `pam_loginuid` does, and reports the session the kernel gave it.
+fn exec_names_login_user(ctx: &Ctx) -> Result<()> {
+    const UNSET: &str = "4294967295";
+    let login = |uid: &str| -> Result<(Option<String>, Option<AuditUser>)> {
+        let script = format!(
+            "echo {uid} > /proc/self/loginuid || exit 9; read s < /proc/self/sessionid; \
+             echo $s; exec sleep 0"
+        );
+        let child = command(&["/bin/sh", "-c", &script])
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let pid_ = child.id();
+        let out = child.wait_with_output()?;
+        ensure!(out.status.success(), "loginuid {uid}: {}", out.status);
+        let session = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        // Busybox and uutils run `sleep` from a binary of another name.
+        let e = ctx
+            .wait_event(
+                |e| {
+                    is_exec(e)
+                        && pid(e) == Some(pid_)
+                        && e.process.as_ref().is_some_and(|p| p.args == ["sleep", "0"])
+                },
+                EV,
+            )
+            .with_context(|| format!("exec of sleep by pid {pid_}"))?;
+        println!("loginuid {uid}: session {session}: {:?}", e.user);
+        let user = e.user.context("exec without a user")?;
+        ensure!(user.id == "0", "uid {} (want 0)", user.id);
+        Ok(((session != UNSET).then_some(session), user.audit))
+    };
+    let d = begin(ctx)?;
+    let (session, audit) = login("4242")?;
+    let audit = audit.context("no user.audit in a login")?;
+    ensure!(
+        audit.id == "4242" && session.is_some() && audit.session_id == session,
+        "{audit:?}, kernel session {session:?}"
+    );
+    let (_, audit) = login(UNSET)?;
+    ensure!(audit.is_none(), "user.audit outside a login: {audit:?}");
+    end(d)?;
+
+    let (d, _) = start_ready(ctx, "", &["--test-unresolve-offset", "OFF_TASK_LOGINUID"])?;
+    let (_, audit) = login("4242")?;
+    ensure!(audit.is_none(), "user.audit without the offset: {audit:?}");
+    end(d)
+}
 
 fn untagged_baseline(ctx: &Ctx) -> Result<()> {
     let d = begin(ctx)?;

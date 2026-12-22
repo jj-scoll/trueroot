@@ -361,6 +361,7 @@ impl CoverageTracker {
                     || k.ancestor_walk_truncated > l.kernel.ancestor_walk_truncated
                     || k.dir_walk_truncated > l.kernel.dir_walk_truncated
                     || k.file_change > l.kernel.file_change
+                    || k.record_only_limited > l.kernel.record_only_limited
                     || k.seq_gap > l.kernel.seq_gap
                     || u.telemetry > l.user.telemetry
                     || u.alerts > l.user.alerts
@@ -721,6 +722,7 @@ pub fn snapshot_from_status(
             ancestor_walk_truncated: d.ancestor_walk_truncated,
             dir_walk_truncated: d.dir_walk_truncated,
             file_change: d.file_change,
+            record_only_limited: d.record_only_limited,
             seq_gap: d.seq_gap,
         },
         // Records lost between the ring buffer and the sinks: queue full,

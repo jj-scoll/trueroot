@@ -15,6 +15,7 @@ fn tag_bits_are_distinct_powers_of_two_and_or_to_all() {
         tags::PKG_MANAGER,
         tags::WEB_RUNTIME,
         tags::WEB_SPAWN,
+        tags::HANDOFF,
     ];
     let mut acc = 0u32;
     for t in all {
@@ -23,7 +24,8 @@ fn tag_bits_are_distinct_powers_of_two_and_or_to_all() {
         acc |= t;
     }
     assert_eq!(acc, tags::ALL);
-    assert_eq!(tags::ALL, 127);
+    assert_eq!(tags::HANDOFF, 128);
+    assert_eq!(tags::ALL, 255);
 }
 
 /// Web-runtime slice 1: the self class still guards the Phase 0 tags
@@ -32,13 +34,35 @@ fn tag_bits_are_distinct_powers_of_two_and_or_to_all() {
 #[test]
 fn self_guard_and_orphan_trigger_masks() {
     assert_eq!(
-        tags::SELF_GUARDED,
+        tags::SELF_GUARDED & !tags::HANDOFF,
         tags::AGENT | tags::PKG_INSTALL | tags::AGENT_UNSAFE_LAUNCH | tags::ORPHAN_OF
     );
-    assert_eq!(tags::SELF_GUARDED, 31 & !tags::PKG_MANAGER);
+    assert_eq!(tags::SELF_GUARDED & !tags::HANDOFF, 31 & !tags::PKG_MANAGER);
     assert_ne!(tags::ORPHAN_TRIGGER & tags::PKG_MANAGER, 0);
     assert_ne!(tags::ORPHAN_TRIGGER & tags::WEB_SPAWN, 0);
     assert_eq!(tags::ORPHAN_TRIGGER & tags::WEB_RUNTIME, 0);
+}
+
+/// Phase 3 slice H (owner answers 4 and 5, 2026-12-10): a reparented
+/// process holding only HANDOFF does not become ORPHAN_OF (a forking
+/// service daemonises by design), and the self class guards HANDOFF.
+#[test]
+fn orphan_trigger_excludes_handoff() {
+    assert_eq!(tags::ORPHAN_TRIGGER & tags::HANDOFF, 0);
+    assert_eq!(
+        tags::ORPHAN_TRIGGER,
+        tags::ALL & !(tags::WEB_RUNTIME | tags::HANDOFF)
+    );
+}
+
+#[test]
+fn self_guarded_includes_handoff() {
+    assert_ne!(tags::SELF_GUARDED & tags::HANDOFF, 0);
+    assert_eq!(tags::SELF_GUARDED & tags::PKG_MANAGER, 0);
+    assert_eq!(
+        tags::SELF_GUARDED & (tags::WEB_RUNTIME | tags::WEB_SPAWN),
+        0
+    );
 }
 
 #[test]
@@ -81,7 +105,7 @@ fn task_lineage_carries_web_session() {
 fn event_header_carries_the_ring_sequence() {
     use core::mem::offset_of;
     use trueroot_common::{RAW_VERSION, seq};
-    assert_eq!(RAW_VERSION, 4);
+    assert_eq!(RAW_VERSION, 5);
     assert_eq!(offset_of!(EventHeader, seq), 36);
     assert_eq!(size_of::<EventHeader>(), 112);
     assert_eq!(seq::CTR_BITS, 22);
@@ -122,7 +146,10 @@ fn layouts_are_pinned() {
     assert_eq!(size_of::<TaskLineage>(), 64);
     assert_eq!(size_of::<InodeKey>(), 16);
     assert_eq!(size_of::<EventHeader>(), 112);
-    assert_eq!(size_of::<RawExec>(), 1184);
+    assert_eq!(size_of::<RawExec>(), 1192);
+    // Appended (version 5): a version 4 record is its first 1184 bytes.
+    assert_eq!(core::mem::offset_of!(RawExec, loginuid), 1184);
+    assert_eq!(core::mem::offset_of!(RawExec, sessionid), 1188);
     assert_eq!(size_of::<RawFork>(), 112);
     assert_eq!(align_of::<EventHeader>(), 8);
 
@@ -417,8 +444,8 @@ fn phase2_reserved_slots_are_pinned() {
         [5, 6, 7, 8, 9, 10]
     );
     // 3 since web-runtime slice 4 (`TaskLineage.web_session`); 4 since EDR
-    // item 4 (`EventHeader.seq`).
-    assert_eq!(RAW_VERSION, 4);
+    // item 4 (`EventHeader.seq`); 5 since `RawExec.loginuid`.
+    assert_eq!(RAW_VERSION, 5);
 
     assert_eq!(drop_idx::ARGV_TRUNCATED, 6);
     assert_eq!(
@@ -431,7 +458,10 @@ fn phase2_reserved_slots_are_pinned() {
         ],
         [7, 8, 9, 10, 11]
     );
+    // Phase 3 slice H reserves 13 (12 is left for Phase 3's `TAINT`).
+    assert_eq!(drop_idx::HANDOFF_SCRATCH, 13);
     assert_eq!(drop_idx::LEN, 16);
+    assert_eq!(trueroot_common::match_kind::HANDOFF, 8);
 
     assert_eq!(config_idx::POLICY_GEN_B, 4);
     assert_eq!(config_idx::FIM_ENABLED, 5);
@@ -577,4 +607,85 @@ fn av_layouts_are_pinned() {
     for m in [maps::AV_DENY, maps::AV_CONFIG, maps::AV_DROPS] {
         assert!(maps::ALL.contains(&m), "{m} not in maps::ALL");
     }
+}
+
+/// Untagged root is recorded, never refused. This is the whole verdict: no
+/// combination of tags without a guarded one can refuse, whatever
+/// `effective` says, and a guarded lineage is refused only as `denied`.
+#[test]
+fn self_protection_never_refuses_an_unguarded_lineage() {
+    use trueroot_common::{self_guarded, self_refuses, tags};
+    for t in 0..=tags::ALL {
+        let guarded = t & tags::SELF_GUARDED != 0;
+        assert_eq!(self_guarded(t), guarded, "tags {t:#x}");
+        for effective in 0..=3 {
+            assert_eq!(
+                self_refuses(t, effective),
+                guarded && effective == 1,
+                "tags {t:#x}, effective {effective}"
+            );
+        }
+    }
+    assert!(!self_refuses(0, 1));
+    assert!(!self_refuses(tags::PKG_MANAGER, 1));
+    assert!(self_refuses(tags::HANDOFF, 1));
+    // A bit no tag has yet is not a guarded one either.
+    assert!(!self_refuses(!tags::SELF_GUARDED, 1));
+}
+
+/// The signals an unguarded sender is recorded for: those that stop or end
+/// the daemon. The rest are routine (a reload, a child's exit, a resize) or
+/// harmless to it.
+#[test]
+fn self_protection_records_the_signals_that_stop_the_daemon() {
+    use trueroot_common::self_signal_stops;
+    // HUP reloads; PIPE is ignored by the runtime; CHLD, CONT, URG and
+    // WINCH do nothing by default. 0 only asks whether the pid exists.
+    let quiet = [0, 1, 13, 17, 18, 23, 28];
+    for sig in 0..=64 {
+        assert_eq!(self_signal_stops(sig), !quiet.contains(&sig), "{sig}");
+    }
+    for sig in [2, 3, 6, 9, 15, 19, 20] {
+        assert!(self_signal_stops(sig), "{sig}");
+    }
+}
+
+/// The record-only flag, its budget and its drop slot.
+#[test]
+fn record_only_constants_are_pinned() {
+    use trueroot_common::{SELF_RECORD_ONLY_BUDGET, drop_idx, self_flag};
+    assert_eq!(self_flag::RECORD_ONLY, 2);
+    assert_eq!(self_flag::RECORD_ONLY & self_flag::PROBE_SHAPED, 0);
+    assert_eq!(SELF_RECORD_ONLY_BUDGET, 32);
+    assert_eq!(drop_idx::RECORD_ONLY_LIMITED, 14);
+    assert!(drop_idx::RECORD_ONLY_LIMITED < drop_idx::LEN);
+}
+
+/// Two counters in one slot would add up as one. Read from the source, so a
+/// counter that no test names is checked too.
+#[test]
+fn every_drop_counter_has_a_slot_of_its_own() {
+    use trueroot_common::drop_idx;
+    let src = include_str!("../src/lib.rs");
+    let (_, body) = src.split_once("\npub mod drop_idx {").unwrap();
+    let (body, _) = body.split_once("\n}").unwrap();
+    let mut slots = std::collections::BTreeMap::new();
+    for line in body.lines().map(str::trim) {
+        let Some(def) = line.strip_prefix("pub const ") else {
+            continue;
+        };
+        let (name, slot) = def.trim_end_matches(';').split_once(": u32 = ").unwrap();
+        if name == "LEN" {
+            continue;
+        }
+        let slot: u32 = slot.parse().unwrap();
+        assert!(slot < drop_idx::LEN, "{name} is past LEN");
+        if let Some(other) = slots.insert(slot, name) {
+            panic!("{name} and {other} share slot {slot}");
+        }
+    }
+    assert_eq!(
+        slots.get(&drop_idx::RECORD_ONLY_LIMITED),
+        Some(&"RECORD_ONLY_LIMITED")
+    );
 }

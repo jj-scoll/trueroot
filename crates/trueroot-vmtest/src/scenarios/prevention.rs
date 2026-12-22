@@ -16,6 +16,7 @@ use trueroot_events::{ArgvSource, Effective, Event, ObjectState};
 use super::coverage::{coverage, is_coverage};
 use super::lineage::{
     AGENT, EV, LT_NPM, command, copy_exe, entity, exec_by_pid, in_chain, install_fixtures, show,
+    tags,
 };
 use super::loader::{READY, fresh, start_ready};
 use super::policy::{
@@ -251,6 +252,11 @@ pub const SCENARIOS: &[Scenario] = &[
         name: "selfprot_module_request",
         distros: T2_LEGS,
         run: selfprot_module_request,
+    },
+    Scenario {
+        name: "selfprot_untagged_recorded",
+        distros: T2_LEGS,
+        run: selfprot_untagged_recorded,
     },
     Scenario {
         name: "stale_heartbeat_fails_open_w1",
@@ -3342,7 +3348,8 @@ fn sp_targets() -> Result<(u32, String)> {
 }
 
 /// Every self-protection case from `shell`. `want`: `None` untagged (all
-/// succeed, no record), `Some(Denied)` enforced, `Some(Audit)` reported.
+/// succeed; what is recorded is `selfprot_untagged_recorded`'s to check),
+/// `Some(Denied)` enforced, `Some(Audit)` reported.
 /// The signal case runs last only when `kill_term`: it stops the daemon
 /// where it is not refused.
 fn sp_cases(
@@ -4055,6 +4062,213 @@ fn selfprot_module_request(ctx: &Ctx) -> Result<()> {
     sp_end(d)?;
     ensure!(failed.is_empty(), "cases failed: {failed:?}");
     Ok(())
+}
+
+/// The `record_only` self-protection records in the lineage of the
+/// `/bin/sh` run as `pid`: waits for the first when `want` is not 0, then
+/// 1 s for any more.
+fn untagged_records(ctx: &Ctx, pid: u32, want: usize) -> Result<Vec<Event>> {
+    let root = entity(&exec_by_pid(ctx, pid, "sh")?)?;
+    let is = |e: &Event| in_chain(e, &root) && self_info(e).is_some_and(|i| i.record_only);
+    if want > 0 {
+        ctx.wait_event(is, EV).context("no record_only record")?;
+    }
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    let recs = ctx.events_matching(is);
+    ensure!(
+        recs.len() == want,
+        "{} records, want {want}: {}",
+        recs.len(),
+        recs.iter().map(show).collect::<Vec<_>>().join(" | ")
+    );
+    for e in &recs {
+        ensure!(
+            effective(e) == Some(Effective::Audit) && tags(e).is_empty(),
+            "want an untagged audit record: {}",
+            show(e)
+        );
+    }
+    Ok(recs)
+}
+
+/// An untagged root shell with enforcement on: a module load, a kprobe
+/// program load and a stop signal to the daemon all succeed, a kexec load
+/// of a text file fails as it would without trueroot, and each leaves one
+/// `record_only` record. A signal that does not stop the daemon
+/// leaves none. A flood of loads is never refused either: what is over the
+/// budget is counted, and records and count add up to the loads.
+fn selfprot_untagged_recorded(ctx: &Ctx) -> Result<()> {
+    /// More than two windows' budget: the flood can straddle one boundary.
+    const FLOOD: u64 = 100;
+    autoload_ready()?;
+    let d = sp_begin(ctx, "enforce_enabled = true\n")?;
+    sp_status(ctx, "enforce")?;
+    let daemon = d.pid();
+    let mut failed: Vec<String> = Vec::new();
+    let mut report = |name: &str, r: Result<()>| match r {
+        Ok(()) => println!("case {name}: ok"),
+        Err(e) => {
+            println!("case {name}: FAILED: {e:#}");
+            failed.push(name.to_string());
+        }
+    };
+
+    // The control: the same load is refused in a tagged lineage, so the
+    // hooks do refuse while the untagged cases below run.
+    let (_, got) = helper_in(AGENT, "bpf-prog-load kprobe-16")?;
+    ensure!(got == "EPERM", "tagged program load: {got}");
+
+    let module = || -> Result<()> {
+        let (pid, code, err) = sh_in("/bin/sh", &format!("modprobe {AUTOLOAD_MOD}; exit $?"))?;
+        ensure!(
+            code == 0 && module_loaded(AUTOLOAD_MOD)?,
+            "modprobe {AUTOLOAD_MOD}: exit {code}: {err}"
+        );
+        let recs = untagged_records(ctx, pid, 1)?;
+        // A compressed module is read from memory where `modprobe`
+        // decompresses it.
+        ensure!(
+            matches!(
+                self_hook(&recs[0]),
+                Some("kernel_read_file" | "kernel_load_data")
+            ),
+            "{}",
+            show(&recs[0])
+        );
+        println!("module: {}", show(&recs[0]));
+        Ok(())
+    };
+    report("module_load", module());
+    autoload_reset()?;
+
+    // A text file: read, recorded, then refused as no kernel. No image is
+    // ever loaded.
+    let kexec = || -> Result<()> {
+        let (pid, got) = helper_in("/bin/sh", "kexec-not-an-image /etc/passwd")?;
+        let off = fs::read_to_string("/proc/sys/kernel/kexec_load_disabled")
+            .is_ok_and(|v| v.trim() == "1");
+        if off || got == format!("errno {}", libc::ENOSYS) {
+            println!("kexec: not run, the kernel has it off ({got})");
+            return Ok(());
+        }
+        ensure!(got == "ok", "want ok, got {got}");
+        let recs = untagged_records(ctx, pid, 1)?;
+        ensure!(
+            self_info(&recs[0])
+                .is_some_and(|i| i.hook == "kernel_read_file" && i.target == "kexec image file"),
+            "{}",
+            show(&recs[0])
+        );
+        println!("kexec: {}", show(&recs[0]));
+        Ok(())
+    };
+    report("kexec_load", kexec());
+
+    let prog = || -> Result<()> {
+        let (pid, got) = helper_in("/bin/sh", "bpf-prog-load kprobe-16")?;
+        ensure!(got == "ok", "want ok, got {got}");
+        let recs = untagged_records(ctx, pid, 1)?;
+        ensure!(self_hook(&recs[0]) == Some("bpf"), "{}", show(&recs[0]));
+        println!("bpf: {}", show(&recs[0]));
+        Ok(())
+    };
+    report("prog_load", prog());
+
+    let stop = || -> Result<()> {
+        let (pid, got) = helper_in("/bin/sh", &format!("kill STOP {daemon}"))?;
+        let deadline = Instant::now() + std::time::Duration::from_secs(2);
+        let stopped = loop {
+            let st = fs::read_to_string(format!("/proc/{daemon}/status"))?;
+            let t = st.lines().any(|l| l.starts_with("State:\tT"));
+            if t || Instant::now() > deadline {
+                break t;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        let (cont, went_on) = helper_in("/bin/sh", &format!("kill {} {daemon}", libc::SIGCONT))?;
+        ensure!(
+            got == "ok" && went_on == "ok" && stopped,
+            "STOP: {got}, CONT: {went_on}, stopped: {stopped}"
+        );
+        untagged_records(ctx, cont, 0)?;
+        let recs = untagged_records(ctx, pid, 1)?;
+        ensure!(
+            self_info(&recs[0]).is_some_and(|i| i.hook == "task_kill"
+                && i.target == format!("daemon pid {daemon}, signal {}", libc::SIGSTOP)),
+            "{}",
+            show(&recs[0])
+        );
+        println!("signal: {}", show(&recs[0]));
+        Ok(())
+    };
+    report("signal_stop", stop());
+
+    let quiet = || -> Result<()> {
+        let (pid, got) = helper_in("/bin/sh", &format!("kill 0 {daemon}"))?;
+        ensure!(got == "ok", "kill -0: {got}");
+        untagged_records(ctx, pid, 0)?;
+        Ok(())
+    };
+    report("signal_0", quiet());
+
+    let limited = || -> Result<u64> {
+        ctx.status_json()?["drops"]["record_only_limited"]
+            .as_u64()
+            .context("no drops.record_only_limited in the status")
+    };
+    let flood = || -> Result<()> {
+        // A window of its own.
+        std::thread::sleep(std::time::Duration::from_nanos(
+            trueroot_common::SELF_SEEN_WINDOW_NS + 1_000_000_000,
+        ));
+        let before = limited()?;
+        let at = Instant::now();
+        let (pid, code, err) = sh_in(
+            "/bin/sh",
+            &format!(
+                "i=0; while [ $i -lt {FLOOD} ]; do \
+                 [ \"$({VMTEST} helper bpf-prog-load kprobe-16)\" = ok ] || exit 1; \
+                 i=$((i+1)); done"
+            ),
+        )?;
+        let took = at.elapsed();
+        ensure!(code == 0, "a load in the flood was refused: {err}");
+        let root = entity(&exec_by_pid(ctx, pid, "sh")?)?;
+        let deadline = Instant::now() + EV;
+        loop {
+            let n = ctx
+                .events_matching(|e| {
+                    in_chain(e, &root) && self_info(e).is_some_and(|i| i.record_only)
+                })
+                .len() as u64;
+            let over = limited()? - before;
+            // Another program's load over the budget only adds to `over`.
+            if n + over >= FLOOD && over > 0 {
+                println!("flood: {FLOOD} loads in {took:?}: {n} records, {over} counted");
+                return Ok(());
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "{FLOOD} loads in {took:?}: {n} records and {over} counted; want {FLOOD} or more in all \
+                 and some counted"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+    };
+    report("flood", flood());
+
+    ensure!(alive(daemon), "the daemon is gone");
+    // What everything else on the machine left since the daemon started:
+    // the daemon's own loads and any service's.
+    let mut seen: std::collections::BTreeMap<String, u32> = std::collections::BTreeMap::new();
+    for e in ctx.events_matching(|e| self_info(e).is_some_and(|i| i.record_only)) {
+        let exe = e.process.as_ref().map_or("", |p| p.executable.as_str());
+        let what = self_info(&e).map_or("", |i| i.target.as_str());
+        *seen.entry(format!("{exe}: {what}")).or_default() += 1;
+    }
+    println!("record_only records by program and target: {seen:#?}");
+    ensure!(failed.is_empty(), "cases failed: {failed:?}");
+    sp_end(d)
 }
 
 /// Below T2 the twelve hooks are not attached: `off` with the tier, and the

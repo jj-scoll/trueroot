@@ -63,6 +63,11 @@ pub struct KernelDrops {
     pub dir_walk_truncated: u64,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub file_change: u64,
+    /// Additive: actions of a process outside every guarded lineage
+    /// (`lineage.self_protection.record_only`) that were over the budget
+    /// for such records, counted instead. Omitted when 0.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub record_only_limited: u64,
     /// Additive (EDR item 4): ring records reserved and never delivered,
     /// found by their per-CPU sequence (not a kernel counter: the daemon
     /// counts it). Absent from older events, omitted when 0.

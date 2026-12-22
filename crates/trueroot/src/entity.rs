@@ -22,13 +22,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use trueroot_common::{
-    EventHeader, InodeKey, RawAvHit, RawExec, RawExit, RawFork, RawLaunchGuard, RawPolicyMatch,
-    RawSelfProtection, SessionRef, av_hit_kind, guard_flag, hook_bit, match_kind, self_flag,
-    self_hook, self_proc, tags as tagbits,
+    AUDIT_UNSET, EventHeader, InodeKey, RawAvHit, RawExec, RawExit, RawFork, RawLaunchGuard,
+    RawPolicyMatch, RawSelfProtection, SessionRef, av_hit_kind, guard_flag, hook_bit, match_kind,
+    self_flag, self_hook, self_proc, tags as tagbits,
 };
 use trueroot_events::{
-    ArgvSource, AvAction, Effective, EntityId, Event, EventId, File, GuardInfo, Lineage, MatchKind,
-    Mode, Opener, Parent, Process, Rule, Scan, SelfProtInfo, Tag, TagOrigin, User, severity,
+    ArgvSource, AuditUser, AvAction, Effective, EntityId, Event, EventId, File, GuardInfo, Lineage,
+    MatchKind, Mode, Opener, Parent, Process, Rule, Scan, SelfProtInfo, Tag, TagOrigin, User,
+    severity,
 };
 use trueroot_policy::{SELF_CLASS, SELF_RULE};
 // W4 (network).
@@ -175,6 +176,15 @@ fn exit_code(status: i32) -> i32 {
 /// test drives that formatter through each decision to keep the two tied.
 pub fn policy_match_is_allow(reason: &str) -> bool {
     reason.starts_with("allow by rule ")
+}
+
+/// Who logged in, by the kernel's audit login uid; `None` in no login.
+fn login(raw: &RawExec) -> Option<AuditUser> {
+    let set = |v: u32| (v != AUDIT_UNSET).then(|| v.to_string());
+    Some(AuditUser {
+        id: set(raw.loginuid)?,
+        session_id: set(raw.sessionid),
+    })
 }
 
 fn cstr(bytes: &[u8]) -> String {
@@ -688,10 +698,12 @@ impl EntityCache {
                 continue;
             }
             if tags_added & bit != 0 {
-                // WEB_SPAWN comes from the web-spawn rule, never from a
-                // catalogue hit, so `own_kind` says nothing about it.
+                // WEB_SPAWN comes from the web-spawn rule and HANDOFF from
+                // the taint of the file exec'd, never from a catalogue hit,
+                // so `own_kind` says nothing about them.
                 let named = match tag {
                     Tag::WebSpawn => Some((MatchKind::WebSpawn, None)),
+                    Tag::Handoff => Some((MatchKind::Handoff, None)),
                     _ => kind_of(own_kind).map(|mk| (mk, self.catalogue_name(own_catalogue))),
                 };
                 if let Some((match_kind, catalogue_id)) = named {
@@ -844,7 +856,10 @@ impl EntityCache {
                 parent: parent.map(|(entity_id, pid)| Parent { entity_id, pid }),
                 exit_code: None,
             },
-            Some(Self::user(h)),
+            Some(User {
+                audit: login(raw),
+                ..Self::user(h)
+            }),
             self.lineage(h, chain, origins, path_relative),
         )
     }
@@ -1256,8 +1271,14 @@ impl EntityCache {
         let mut lineage = self.lineage(h, chain, origins, false);
         lineage.object_class = Some(SELF_CLASS.into());
         // The record has no mode: the self class is always enforce, and
-        // `effective` says whether the kernel was denying.
-        lineage.mode = Some(Mode::Enforce);
+        // `effective` says whether the kernel was denying. An unguarded
+        // lineage is never refused, so for it the class only audits.
+        let record_only = s.flags & self_flag::RECORD_ONLY != 0;
+        lineage.mode = Some(if record_only {
+            Mode::Audit
+        } else {
+            Mode::Enforce
+        });
         let effective = u8::try_from(s.effective).ok().and_then(Effective::from_raw);
         lineage.effective = effective;
         let hook = (s.hook as usize)
@@ -1313,14 +1334,16 @@ impl EntityCache {
             (None, _) => format!("decode problem: unknown hook value {}", s.hook),
             (_, None) => format!("decode problem: unknown effective value {}", s.effective),
             (Some(hook), Some(e)) => {
-                let decision = if e == Effective::Denied {
-                    "deny"
+                let (decision, why) = if record_only {
+                    ("recorded", "no guarded tag, never refused")
+                } else if e == Effective::Denied {
+                    ("deny", "mode enforce")
                 } else {
-                    "would deny"
+                    ("would deny", "mode enforce")
                 };
                 format!(
                     "{decision} {hook} on {target} by rule {SELF_RULE} on class {SELF_CLASS}; \
-                     mode enforce{repeats}"
+                     {why}{repeats}"
                 )
             }
         });
@@ -1329,6 +1352,7 @@ impl EntityCache {
             target,
             suppressed: s.suppressed,
             probe_shaped,
+            record_only,
         });
         let ts = self.stamp(clock, h.ts_boot_ns);
         Event::self_protection(
