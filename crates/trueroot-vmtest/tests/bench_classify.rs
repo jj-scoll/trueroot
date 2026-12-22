@@ -386,6 +386,7 @@ fn status_structs_are_destructured_exhaustively() {
         degraded: _,
         dropped_telemetry: _,
         dropped_alerts: _,
+        dropped_coverage: _,
     } = StoreStatus::default();
 }
 
@@ -465,6 +466,7 @@ fn lossy_from_counter_or_flag() {
         "pipeline.decode_drops.zero_start",
         "pipeline.ecs.dropped_rate",
         "store.dropped_alerts",
+        "store.dropped_coverage",
     ] {
         let mut after = before.clone();
         let (parent, leaf) = path.rsplit_once('.').unwrap();

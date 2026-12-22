@@ -293,6 +293,9 @@ pub struct StoreStatus {
     pub degraded: bool,
     pub dropped_telemetry: u64,
     pub dropped_alerts: u64,
+    /// The daemon's own coverage events that were not stored. Not in the
+    /// coverage event's drop counters.
+    pub dropped_coverage: u64,
 }
 
 /// The launch guard (W1), as `loader::guard_status` derives it.

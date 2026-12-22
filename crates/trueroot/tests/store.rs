@@ -3,10 +3,11 @@ use std::{path::Path, sync::Arc};
 use jiff::{SignedDuration, Timestamp};
 use trueroot::{
     clock::{Clock, FakeClock},
+    coverage::{CoverageTracker, Snapshot},
     store::{Store, StoreConfig, SubmitResult},
 };
 use trueroot_events::{
-    EntityId, Event, EventId, Lineage, Process, Tag,
+    EntityId, Event, EventId, Lineage, Process, Tag, UserspaceDrops,
     ecs::{Effective, File, Rule},
 };
 
@@ -619,6 +620,15 @@ fn count(f: &Fixture, day: &str, kind: &str) -> u64 {
         .unwrap() as u64
 }
 
+/// Pages of one day's database, those still in the WAL included.
+fn pages(f: &Fixture, day: &str) -> u64 {
+    let db = f.dir.path().join(format!("store/events-{day}.db"));
+    rusqlite::Connection::open(db)
+        .unwrap()
+        .pragma_query_value(None, "page_count", |r| r.get::<_, i64>(0))
+        .unwrap() as u64
+}
+
 #[test]
 fn one_busy_day_stays_within_the_size_limit() {
     let f = fixture_with(AT, 30, 16 * MIB);
@@ -661,6 +671,13 @@ fn alerts_outlast_telemetry_at_the_size_limit() {
         peak = peak.max(alerts(&f, 100));
         sent += 100;
         let left = count(&f, "2026-11-24", "exec");
+        if left < telemetry_left && !partly {
+            let db = pages(&f, "2026-11-24") * 4096;
+            assert!(
+                db + MIB / 8 >= 16 * MIB,
+                "deleted at {db}: the WAL had room"
+            );
+        }
         if left < telemetry_left && left > 0 {
             partly = true;
             assert!(f.store.dropped_alerts() == 0, "telemetry gives way first");
@@ -747,15 +764,7 @@ fn a_store_opened_over_the_limit_does_not_grow() {
     let f = fixture_with(AT, 30, u64::MAX);
     flood(&f, 2_000);
     let f = reopen(f, 30, 4 * MIB);
-    // Counts pages that are still in the WAL too.
-    let db = f.dir.path().join("store/events-2026-11-24.db");
-    let pages = || {
-        rusqlite::Connection::open(&db)
-            .unwrap()
-            .pragma_query_value(None, "page_count", |r| r.get::<_, i64>(0))
-            .unwrap()
-    };
-    let before = pages();
+    let before = pages(&f, "2026-11-24");
     assert!(store_bytes(&f) > 4 * MIB);
     let h = f.store.handle();
     h.submit(exec_at(ts(AT), 5));
@@ -766,7 +775,7 @@ fn a_store_opened_over_the_limit_does_not_grow() {
     assert_eq!(count(&f, "2026-11-24", "policy_match"), 1_000);
     // The new rows went into the space of deleted ones.
     assert!(f.store.dropped_telemetry() > 1);
-    assert_eq!(pages(), before);
+    assert_eq!(pages(&f, "2026-11-24"), before);
 }
 
 /// A reader keeps the WAL from being reset. The limit still holds, and
@@ -777,9 +786,7 @@ fn a_reader_holding_the_wal_cannot_push_the_store_past_the_limit() {
     let h = f.store.handle();
     h.submit(exec_at(ts(AT), 5));
     f.store.flush();
-    let reader =
-        rusqlite::Connection::open(f.dir.path().join("store/events-2026-11-24.db")).unwrap();
-    reader.execute_batch("BEGIN").unwrap();
+    let reader = hold_snapshot(&f, "2026-11-24");
     let held = |r: &rusqlite::Connection| {
         r.query_row("SELECT count(*) FROM events", [], |r| r.get::<_, i64>(0))
             .unwrap()
@@ -800,4 +807,174 @@ fn a_reader_holding_the_wal_cannot_push_the_store_past_the_limit() {
     f.store.retention_sweep().unwrap();
     let after = store_bytes(&f);
     assert!(after < peak, "the WAL is given back: {peak} -> {after}");
+}
+
+/// Runs the daemon's coverage loop against the store for `secs` seconds, one
+/// tick a second, with `load` before each. Returns the events it emitted.
+fn coverage_loop(f: &Fixture, secs: u32, load: impl Fn(u32)) -> u64 {
+    let h = f.store.handle();
+    let clock: Arc<dyn Clock> = f.clock.clone();
+    let mut tracker = CoverageTracker::new(std::time::Duration::from_secs(60), clock);
+    let mut emitted = 0;
+    for i in 0..secs {
+        f.clock
+            .set(f.clock.now_utc() + SignedDuration::from_secs(1));
+        load(i);
+        let event = tracker.tick(Snapshot {
+            tier: "T2".into(),
+            store_degraded: h.store_degraded(),
+            store_full: h.store_degraded(),
+            userspace_drops: UserspaceDrops {
+                telemetry: h.dropped_telemetry(),
+                alerts: h.dropped_alerts(),
+            },
+            ..Snapshot::default()
+        });
+        if let Some(e) = event {
+            h.submit(e);
+            emitted += 1;
+        }
+        f.store.flush();
+    }
+    emitted
+}
+
+/// While telemetry is refused, the daemon's own reports must not use up the
+/// space kept for alerts.
+#[test]
+fn coverage_of_a_degraded_store_leaves_the_alert_reserve() {
+    let f = fixture_with(AT, 30, 16 * MIB);
+    flood(&f, 5_000);
+    assert!(f.store.store_degraded());
+    let h = f.store.handle();
+    let stored = count(&f, "2026-11-24", "exec");
+    let emitted = coverage_loop(&f, 600, |i| {
+        h.submit(exec_at(f.clock.now_utc(), 50_000 + i));
+    });
+    assert_eq!(emitted, 10, "one a minute");
+    assert_eq!(count(&f, "2026-11-24", "coverage"), emitted);
+    assert_eq!(count(&f, "2026-11-24", "exec"), stored);
+}
+
+/// A store full of alerts refuses coverage events too. That is no lost alert,
+/// and it must not make the next event due.
+#[test]
+fn refused_coverage_does_not_feed_itself() {
+    let f = fixture_with(AT, 30, 4 * MIB);
+    let mut sent = 0;
+    while f.store.dropped_alerts() == 0 {
+        assert!(sent < 20_000, "alerts are never refused");
+        alerts(&f, 200);
+        sent += 200;
+    }
+    // Fill what a batch of alerts no longer fits into.
+    let h = f.store.handle();
+    let full = f.store.dropped_alerts();
+    while f.store.dropped_alerts() < full + 3 {
+        h.submit(padded(alert_at(ts(AT), 7)));
+        f.store.flush();
+    }
+    let before = f.store.dropped_alerts();
+    let emitted = coverage_loop(&f, 600, |_| {});
+    assert_eq!(emitted, 10, "one a minute");
+    assert_eq!(f.store.dropped_alerts(), before, "no alert was lost");
+    assert!(
+        f.store.dropped_coverage() > 0,
+        "but the refusals are counted"
+    );
+    assert_eq!(
+        count(&f, "2026-11-24", "coverage") + f.store.dropped_coverage(),
+        emitted
+    );
+}
+
+/// Opens a second connection on a day's file and starts a read, so that the
+/// WAL cannot be reset until the connection is dropped.
+fn hold_snapshot(f: &Fixture, day: &str) -> rusqlite::Connection {
+    let db = f.dir.path().join(format!("store/events-{day}.db"));
+    let reader = rusqlite::Connection::open(db).unwrap();
+    reader.execute_batch("BEGIN").unwrap();
+    reader
+        .query_row("SELECT count(*) FROM events", [], |r| r.get::<_, i64>(0))
+        .unwrap();
+    reader
+}
+
+/// While a reader holds a snapshot the WAL grows; when it leaves, the WAL is
+/// copied into the database and counts twice until it is emptied. That must
+/// cost neither an older day nor today's telemetry.
+fn end_of_a_long_read(limit: u64, older_alerts: u32, read_until: u64) {
+    let f = fixture_with(AT, 30, limit);
+    if older_alerts > 0 {
+        alerts(&f, older_alerts);
+        f.clock.set(ts("2026-11-25T10:00:00Z"));
+    }
+    let days = day_files(&f.dir.path().join("store"));
+    let today = f.clock.now_utc().to_string()[..10].to_string();
+    let mut n = 200;
+    flood(&f, n);
+    let reader = hold_snapshot(&f, &today);
+    while store_bytes(&f) < read_until {
+        flood(&f, 200);
+        n += 200;
+    }
+    let wal = f.dir.path().join(format!("store/events-{today}.db-wal"));
+    let twice = store_bytes(&f) + wal.metadata().unwrap().len();
+    assert!(
+        twice > limit / 8 * 7,
+        "the test must reach the limit: {twice}"
+    );
+    drop(reader);
+    for _ in 0..4 {
+        flood(&f, 40);
+        n += 40;
+    }
+    println!("limit {limit}, {twice} at most, now {}", store_bytes(&f));
+    // The content fits, so nothing has to go.
+    let kept = day_files(&f.dir.path().join("store"));
+    assert!(
+        days.iter().all(|d| kept.contains(d)),
+        "{days:?} -> {kept:?}"
+    );
+    assert_eq!(
+        count(&f, "2026-11-24", "policy_match"),
+        u64::from(older_alerts)
+    );
+    assert_eq!(f.store.dropped_telemetry(), 0);
+    assert!(!f.store.store_degraded());
+    assert_eq!(count(&f, &today, "exec"), u64::from(n));
+}
+
+#[test]
+fn an_older_day_survives_the_end_of_a_long_read() {
+    end_of_a_long_read(64 * MIB, 3_500, 44 * MIB);
+}
+
+#[test]
+fn telemetry_goes_on_after_the_end_of_a_long_read() {
+    end_of_a_long_read(48 * MIB, 0, 32 * MIB);
+}
+
+/// Making room tries to empty the WAL. With a reader still open that cannot
+/// work, and the writer must not wait for it (SQLite's busy timeout is 5 s).
+#[test]
+fn an_open_reader_does_not_block_making_room() {
+    let f = fixture_with(AT, 30, 24 * MIB);
+    alerts(&f, 200);
+    f.clock.set(ts("2026-11-25T10:00:00Z"));
+    flood(&f, 200);
+    let reader = hold_snapshot(&f, "2026-11-25");
+    flood(&f, 6_000);
+    assert!(f.store.store_degraded());
+    while f.store.dropped_alerts() == 0 {
+        alerts(&f, 200);
+    }
+    let start = std::time::Instant::now();
+    for _ in 0..20 {
+        alerts(&f, 1);
+    }
+    let took = start.elapsed();
+    println!("20 batches at the limit: {took:?}");
+    assert!(took.as_secs() < 25, "the writer waited: {took:?}");
+    drop(reader);
 }

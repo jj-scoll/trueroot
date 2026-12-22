@@ -28,6 +28,8 @@
 //!
 //! `max_bytes` covers every day file with its WAL and index, today's included.
 //!
+//! - **Older day files** go first, whole, with the alerts in them. That is
+//!   logged and not counted.
 //! - **Telemetry** stops an eighth of the limit below it (at most 256 MiB),
 //!   once no older day file is left to delete. The store is then degraded and
 //!   counts what it refuses. What is already stored stays.
@@ -36,10 +38,16 @@
 //!   dropped. SQLite reuses the freed pages, so the file stops growing; it does
 //!   not shrink. With no telemetry left, new alerts are dropped and counted.
 //!
-//! Sizes are checked before a batch is written, so the total can pass the
-//! limit by [`WAL_SLACK`] and one batch. While a reader keeps a WAL of that
-//! size from being reset at the limit, alerts are dropped (and counted) even
-//! if telemetry is left: deleting it would only make the WAL grow.
+//! Sizes are checked before a batch is written, so without a long read the
+//! total can pass the limit by [`WAL_SLACK`] and one batch. A reader keeps the
+//! WAL from being reset; it grows, within the limit. When the reader leaves,
+//! the next commit copies the WAL into the database before anything can empty
+//! it, so the total can reach almost twice the limit until the batch after
+//! that, whose size check empties the WAL ([`Inner::evict`]).
+//!
+//! While a reader keeps a WAL of [`WAL_SLACK`] from being reset at the limit,
+//! alerts are dropped (and counted) even if telemetry is left: deleting it
+//! would only make the WAL grow.
 //!
 //! Telemetry resumes when a sweep finds the total an eighth below the point
 //! where it stopped, which the next UTC day's first sweep brings about by
@@ -70,7 +78,8 @@ const SCHEMA: &str = include_str!("store/schema.sql");
 
 /// Bounded queue for exec/exit events; overflow is dropped and counted.
 pub const TELEMETRY_QUEUE: usize = 65_536;
-/// Bounded queue for alerts and coverage; overflow is counted as `dropped_alerts`.
+/// Bounded queue for alerts and coverage; overflow is counted as
+/// `dropped_alerts` and `dropped_coverage`.
 pub const PRIORITY_QUEUE: usize = 10_000;
 const BATCH: usize = 1_024;
 /// How often the writer re-runs the retention sweep while the daemon is up.
@@ -105,7 +114,8 @@ pub enum SubmitResult {
     Queued,
     /// An exec/exit event was dropped (queue full, store degraded or shut down).
     DroppedTelemetry,
-    /// The priority queue overflowed; reported via `dropped_alerts()`.
+    /// The priority queue overflowed; counted in `dropped_alerts()`, or in
+    /// `dropped_coverage()` for a coverage event.
     DroppedAlert,
 }
 
@@ -224,10 +234,27 @@ struct Shared {
     idle: Condvar,
     dropped_telemetry: AtomicU64,
     dropped_alerts: AtomicU64,
+    dropped_coverage: AtomicU64,
     degraded: AtomicBool,
     /// Writer batches that panicked. Non-zero means events were lost and the
     /// daemon should report the store as unhealthy.
     writer_failures: AtomicU64,
+}
+
+impl Shared {
+    /// Counts one lost event. The daemon's own coverage events are not
+    /// alerts, and have a counter that coverage does not report: a refused
+    /// one would otherwise be the loss that makes the next one due.
+    fn count_lost(&self, e: &Event) {
+        let ctr = if is_telemetry(e) {
+            &self.dropped_telemetry
+        } else if e.event.action == "coverage" {
+            &self.dropped_coverage
+        } else {
+            &self.dropped_alerts
+        };
+        ctr.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 struct Inner {
@@ -303,18 +330,18 @@ impl StoreHandle {
         let mut q = lock(&s.q);
         if q.shutdown {
             drop(q);
-            return count_drop(s, telemetry);
+            return count_drop(s, &e);
         }
         if telemetry {
             if q.tele.len() >= TELEMETRY_QUEUE {
                 drop(q);
-                return count_drop(s, true);
+                return count_drop(s, &e);
             }
             q.tele.push_back(e);
         } else {
             if q.prio.len() >= PRIORITY_QUEUE {
                 drop(q);
-                return count_drop(s, false);
+                return count_drop(s, &e);
             }
             q.prio.push_back(e);
         }
@@ -329,6 +356,11 @@ impl StoreHandle {
 
     pub fn dropped_alerts(&self) -> u64 {
         self.shared.dropped_alerts.load(Ordering::Relaxed)
+    }
+
+    /// The daemon's own coverage events that were not stored.
+    pub fn dropped_coverage(&self) -> u64 {
+        self.shared.dropped_coverage.load(Ordering::Relaxed)
     }
 
     /// See `Store::store_degraded`.
@@ -352,12 +384,11 @@ impl crate::pipeline::EventSink for StoreHandle {
     }
 }
 
-fn count_drop(s: &Shared, telemetry: bool) -> SubmitResult {
-    if telemetry {
-        s.dropped_telemetry.fetch_add(1, Ordering::Relaxed);
+fn count_drop(s: &Shared, e: &Event) -> SubmitResult {
+    s.count_lost(e);
+    if is_telemetry(e) {
         SubmitResult::DroppedTelemetry
     } else {
-        s.dropped_alerts.fetch_add(1, Ordering::Relaxed);
         SubmitResult::DroppedAlert
     }
 }
@@ -393,6 +424,7 @@ impl Store {
             idle: Condvar::new(),
             dropped_telemetry: AtomicU64::new(0),
             dropped_alerts: AtomicU64::new(0),
+            dropped_coverage: AtomicU64::new(0),
             degraded: AtomicBool::new(false),
             writer_failures: AtomicU64::new(0),
         });
@@ -431,6 +463,11 @@ impl Store {
 
     pub fn dropped_alerts(&self) -> u64 {
         self.handle().dropped_alerts()
+    }
+
+    /// See [`StoreHandle::dropped_coverage`].
+    pub fn dropped_coverage(&self) -> u64 {
+        self.handle().dropped_coverage()
     }
 
     /// True while telemetry writes are stopped, by the size limit or a full
@@ -915,23 +952,15 @@ impl Inner {
             };
             // A panic must not leave `busy` set (flush() would hang) or kill
             // the thread (persistence would silently stop).
-            let (n_tele, n_alert) = batch.iter().fold((0u64, 0u64), |(t, a), e| {
-                if is_telemetry(e) {
-                    (t + 1, a)
-                } else {
-                    (t, a + 1)
-                }
-            });
             let opened_new = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                self.write_batch(batch)
+                self.write_batch(&batch)
             })) {
                 Ok(v) => v,
                 Err(_) => {
                     log::error!("store: writer panicked; batch counted as dropped");
                     s.writer_failures.fetch_add(1, Ordering::Relaxed);
                     // Upper bound: part of the batch may have committed.
-                    s.dropped_telemetry.fetch_add(n_tele, Ordering::Relaxed);
-                    s.dropped_alerts.fetch_add(n_alert, Ordering::Relaxed);
+                    batch.iter().for_each(|e| s.count_lost(e));
                     false
                 }
             };
@@ -951,7 +980,7 @@ impl Inner {
 
     /// Writes a batch, switching day files as needed. Returns true when a new
     /// day file was opened.
-    fn write_batch(&self, batch: Vec<Event>) -> bool {
+    fn write_batch(&self, batch: &[Event]) -> bool {
         let mut opened_new = false;
         let today = day_of(self.clock.now_utc());
         let retention = self.cfg.retention_days;
@@ -967,7 +996,7 @@ impl Inner {
                 day
             }
         };
-        let mut rest = batch.as_slice();
+        let mut rest = batch;
         while let Some(first) = rest.first() {
             let day = day_for(first);
             let n = rest.iter().take_while(|e| day_for(e) == day).count();
@@ -1033,16 +1062,12 @@ impl Inner {
                 // Alerts get one more try on their own.
                 let (t, a): (Vec<&Event>, Vec<&Event>) =
                     to_write.into_iter().partition(|e| is_telemetry(e));
-                self.shared
-                    .dropped_telemetry
-                    .fetch_add(t.len() as u64, Ordering::Relaxed);
+                self.account_lost(t.into_iter());
                 if !a.is_empty()
                     && let Err(e2) = insert_events(conn, &a)
                 {
                     log::error!("store: alert write failed while degraded: {e2}");
-                    self.shared
-                        .dropped_alerts
-                        .fetch_add(a.len() as u64, Ordering::Relaxed);
+                    self.account_lost(a.into_iter());
                 }
             }
             Err(e) => {
@@ -1053,14 +1078,7 @@ impl Inner {
     }
 
     fn account_lost<'a>(&self, events: impl Iterator<Item = &'a Event>) {
-        for e in events {
-            let ctr = if is_telemetry(e) {
-                &self.shared.dropped_telemetry
-            } else {
-                &self.shared.dropped_alerts
-            };
-            ctr.fetch_add(1, Ordering::Relaxed);
-        }
+        events.for_each(|e| self.shared.count_lost(e));
     }
 
     /// Stops telemetry writes; a sweep resumes them.
@@ -1101,12 +1119,14 @@ impl Inner {
             .iter()
             .map(|e| ROW_OVERHEAD + serde_json::to_string(e).map_or(0, |j| j.len() as u64))
             .sum();
+        let mut emptied = false;
         while open.bytes(dir) >= limit {
             if wal_bytes(dir, open.day()) >= WAL_SLACK {
                 open.truncate_wal();
                 if wal_bytes(dir, open.day()) >= WAL_SLACK {
                     return false;
                 }
+                continue; // that may have been enough
             }
             let Some((_, conn)) = open.file.as_mut() else {
                 return false;
@@ -1119,8 +1139,15 @@ impl Inner {
                     return false;
                 }
             }
+            if !emptied {
+                // The WAL counts too; see `evict`.
+                emptied = true;
+                open.truncate_wal();
+                continue;
+            }
             match purge_telemetry(conn, &mut open.purged_to) {
                 Ok(Some(n)) => {
+                    self.degrade("size limit reached, stored telemetry deleted for alerts");
                     self.shared
                         .dropped_telemetry
                         .fetch_add(n, Ordering::Relaxed);
@@ -1141,18 +1168,30 @@ impl Inner {
     /// Deletes whole day files other than today's and the open one until the
     /// store is smaller than `limit`: past days first, oldest first, then
     /// future-dated ones (left by a clock that was set back).
+    ///
+    /// What a checkpoint copied from the WAL counts twice until the WAL is
+    /// emptied, and after a long read that can be most of the store. So it is
+    /// emptied before anything is given up for good. While a reader still
+    /// holds it that does nothing, without waiting.
     fn evict(&self, open: &mut Open, limit: u64) -> Result<Vec<PathBuf>> {
+        let dir = &self.cfg.dir;
+        if open.bytes(dir) < limit {
+            return Ok(Vec::new());
+        }
         let today = day_of(self.clock.now_utc());
-        let mut days = list_days(&self.cfg.dir);
+        let mut days = list_days(dir);
         days.retain(|(d, _)| *d != today && Some(*d) != open.day());
+        if !days.is_empty() || wal_bytes(dir, open.day()) >= WAL_SLACK {
+            open.truncate_wal();
+        }
         days.sort_unstable_by_key(|(d, _)| (*d > today, *d));
         let mut deleted = Vec::new();
         for (day, bytes) in days {
-            if open.bytes(&self.cfg.dir) < limit {
+            if open.bytes(dir) < limit {
                 break;
             }
-            deleted.push(remove_day(&self.cfg.dir, day)?);
-            open.recount(&self.cfg.dir);
+            deleted.push(remove_day(dir, day)?);
+            open.recount(dir);
             log::warn!("store: size limit: deleted {day} ({bytes} bytes), alerts included");
         }
         Ok(deleted)
@@ -1459,7 +1498,7 @@ mod tests {
                 .unwrap();
         }
         let batch: Vec<Event> = (0..400).map(|i| exec(at, i, 400)).collect();
-        store.inner.write_batch(batch);
+        store.inner.write_batch(&batch);
         assert!(store.store_degraded());
         assert!(store.dropped_telemetry() > 0);
         let dropped = store.dropped_telemetry();
