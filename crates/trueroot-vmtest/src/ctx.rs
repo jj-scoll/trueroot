@@ -287,21 +287,24 @@ impl Ctx {
     /// Tails the ECS JSON-lines in [`ECS_DIR`] (every `events-*.jsonl`, in
     /// chunk order, so rotation is followed) from the beginning, and returns
     /// the first event for which `pred` is true. Errors with `timeout waiting
-    /// for event` after `timeout`. Malformed lines (a write cut short by a
-    /// full disk) are skipped and logged to stderr.
+    /// for event` after `timeout`, with the daemon's loss counters at the
+    /// start and the end of the wait. Malformed lines (a write cut short by
+    /// a full disk) are skipped and logged to stderr.
     pub fn wait_event(&self, pred: impl Fn(&Event) -> bool, timeout: Duration) -> Result<Event> {
         let mut tail = EcsTail::new(&self.ecs_dir);
         let deadline = Instant::now() + timeout;
+        let start = self.status_json().ok();
         loop {
             if let Some(ev) = tail.poll()?.into_iter().find(|e| pred(e)) {
                 return Ok(ev);
             }
             if Instant::now() >= deadline {
                 bail!(
-                    "timeout waiting for event after {timeout:?} ({} events read from {}, {} malformed lines skipped)",
+                    "timeout waiting for event after {timeout:?} ({} events read from {}, {} malformed lines skipped); {}",
                     tail.seen,
                     self.ecs_dir.display(),
-                    tail.malformed
+                    tail.malformed,
+                    losses_text(start.as_ref(), self.status_json().ok().as_ref())
                 );
             }
             sleep(POLL_INTERVAL);
@@ -440,6 +443,67 @@ impl Ctx {
         });
         count_trueroot(names)
     }
+}
+
+/// The `status.json` counters of records and events that did not reach the
+/// ECS file, by their path in it.
+fn loss_counters(status: &serde_json::Value) -> BTreeMap<String, u64> {
+    let p = &status["pipeline"];
+    let mut out = BTreeMap::new();
+    for (path, group, only) in [
+        ("drops", &status["drops"], &[][..]),
+        ("pipeline", p, &["queue_drops", "sink_failures"][..]),
+        ("pipeline.decode_drops", &p["decode_drops"], &[][..]),
+        (
+            "pipeline.ecs",
+            &p["ecs"],
+            &[
+                "dropped_rate",
+                "dropped_full",
+                "dropped_closed",
+                "write_errors",
+            ][..],
+        ),
+    ] {
+        for (name, n) in group.as_object().into_iter().flatten() {
+            if let Some(n) = n.as_u64()
+                && (only.is_empty() || only.contains(&name.as_str()))
+            {
+                out.insert(format!("{path}.{name}"), n);
+            }
+        }
+    }
+    out
+}
+
+/// What the daemon lost, for a wait that timed out: each counter above 0 at
+/// the end, with its value at the start. One that did not move is listed
+/// too, since a record can be lost before the wait for it begins. `?` is a
+/// start value that was not read from the same daemon.
+fn losses_text(start: Option<&serde_json::Value>, end: Option<&serde_json::Value>) -> String {
+    let Some(end) = end else {
+        return "daemon losses unknown: no readable status.json".into();
+    };
+    let start = start.filter(|s| s["pid"] == end["pid"]).map(loss_counters);
+    let lost: Vec<String> = loss_counters(end)
+        .into_iter()
+        .filter(|(_, n)| *n > 0)
+        .map(|(name, n)| {
+            let from = start.as_ref().map_or("?".into(), |s| {
+                s.get(&name).copied().unwrap_or(0).to_string()
+            });
+            format!("{name} {from} -> {n}")
+        })
+        .collect();
+    format!(
+        "daemon {} losses, start -> end of the wait: {}",
+        end["pid"],
+        if lost.is_empty() {
+            "none".into()
+        } else {
+            lost.join(", ")
+        }
+    )
 }
 
 /// Counts names starting with [`PROG_PREFIX`].
@@ -814,6 +878,72 @@ mod tests {
         assert!(
             err.to_string().contains("timeout waiting for event"),
             "{err:#}"
+        );
+    }
+
+    fn status_of(pid: u32, exec: u64, queue: u64) -> serde_json::Value {
+        serde_json::json!({
+            "pid": pid,
+            "drops": { "exec": exec, "exit": 0 },
+            "pipeline": {
+                "started": true,
+                "queue_drops": queue,
+                "sink_failures": 0,
+                "decode_drops": { "truncated": 0 },
+                "ecs": { "bytes": 4096, "chunks_deleted": 2, "dropped_rate": 0, "write_errors": 0 },
+            },
+        })
+    }
+
+    #[test]
+    fn wait_event_timeout_reports_the_daemon_losses() {
+        let root = temp_dir("losses");
+        let c = ctx(&root, "true", &[]);
+        append(&c.ecs_dir.join("events-a.jsonl"), &line(1));
+        write_file(&c.status_path, &status_of(7, 0, 25).to_string()).unwrap();
+        let status_path = c.status_path.clone();
+        let daemon = std::thread::spawn(move || {
+            sleep(Duration::from_millis(200));
+            write_file(&status_path, &status_of(7, 3, 25).to_string()).unwrap();
+        });
+        let err = c
+            .wait_event(|e| pid_of(e) == 2, Duration::from_millis(600))
+            .unwrap_err();
+        daemon.join().unwrap();
+        let msg = err.to_string();
+        assert!(msg.contains("1 events read"), "{msg}");
+        // One that rose during the wait, one that was lost before it.
+        assert!(msg.contains("drops.exec 0 -> 3"), "{msg}");
+        assert!(msg.contains("pipeline.queue_drops 25 -> 25"), "{msg}");
+    }
+
+    #[test]
+    fn losses_text_names_only_counters_that_lost_something() {
+        let (a, b) = (status_of(7, 0, 0), status_of(7, 0, 9));
+        assert_eq!(
+            losses_text(Some(&a), Some(&b)),
+            "daemon 7 losses, start -> end of the wait: pipeline.queue_drops 0 -> 9"
+        );
+        assert_eq!(
+            losses_text(Some(&a), Some(&a)),
+            "daemon 7 losses, start -> end of the wait: none"
+        );
+    }
+
+    #[test]
+    fn losses_text_does_not_compare_two_daemons() {
+        // The wait began on an earlier daemon's status file, or on none.
+        let end = status_of(8, 0, 9);
+        let want = "daemon 8 losses, start -> end of the wait: pipeline.queue_drops ? -> 9";
+        assert_eq!(losses_text(Some(&status_of(7, 0, 50)), Some(&end)), want);
+        assert_eq!(losses_text(None, Some(&end)), want);
+    }
+
+    #[test]
+    fn losses_text_says_when_there_is_no_status() {
+        assert_eq!(
+            losses_text(Some(&status_of(7, 0, 0)), None),
+            "daemon losses unknown: no readable status.json"
         );
     }
 
