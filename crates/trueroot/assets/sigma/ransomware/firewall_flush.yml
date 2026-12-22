@@ -6,7 +6,9 @@ description: >
   or on INPUT, nft flush ruleset, ufw disable or reset. Flushing a named
   chain, as Docker, kube-proxy and fail2ban do, does not match.
   nftables.service runs `nft flush ruleset` when it stops, so a host that
-  uses it can match once per shutdown.
+  uses it can match once per shutdown. ufw flushes the built-in chains itself
+  when MANAGE_BUILTINS=yes. Opening the firewall another way (a policy of
+  ACCEPT, iptables-restore, nft -f) is not seen.
 author: trueroot
 license: MIT
 logsource:

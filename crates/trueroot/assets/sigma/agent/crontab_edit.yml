@@ -13,7 +13,7 @@ detection:
   selection_image:
     Image|endswith: /crontab
   filter_list:
-    CommandLine|contains: ' -l'
+    CommandLine|re: '^[^ ]+( -u ?[^ ]+)? -l( -u ?[^ ]+)?$'
   selection_agent:
     Tags: AGENT
   condition: selection_image and not filter_list and selection_agent

@@ -14,11 +14,7 @@ detection:
   selection_image:
     Image|endswith: /at
   filter_read:
-    CommandLine|contains:
-      - ' -l'
-      - ' -c '
-      - ' -r '
-      - ' -d '
+    CommandLine|re: '^[^ ]+( -q ?[a-zA-Z])? -[lcrd]( -q ?[a-zA-Z])?( [0-9]+)*$'
   selection_agent:
     Tags: AGENT
   condition: selection_image and not filter_read and selection_agent

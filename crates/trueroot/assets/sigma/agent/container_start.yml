@@ -17,14 +17,18 @@ detection:
       - /docker
       - /podman
       - /nerdctl
+      - /docker-compose
   selection_verb:
     CommandLine|contains:
       - ' run '
       - ' exec '
       - ' create '
       - ' start '
-      - ' compose up'
+  selection_compose:
+    CommandLine|re:
+      - 'compose (.* )?up '
+      - 'compose (.* )?up$'
   selection_agent:
     Tags: AGENT
-  condition: selection_image and selection_verb and selection_agent
+  condition: selection_image and (selection_verb or selection_compose) and selection_agent
 level: low

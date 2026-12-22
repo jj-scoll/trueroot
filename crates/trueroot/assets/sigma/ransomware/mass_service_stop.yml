@@ -6,7 +6,7 @@ description: >
   units, or a shell command line that does so in a loop. Ransomware stops
   databases and backup agents to unlock their files. Sigma cannot count
   separate commands, so a script that runs systemctl once per unit is not
-  seen.
+  seen. Removing a package with many units, such as snapd, matches.
 author: trueroot
 license: MIT
 logsource:
@@ -15,7 +15,7 @@ logsource:
 detection:
   selection_many:
     Image|endswith: /systemctl
-    CommandLine|re: 'systemctl ([^ ]+ )*(stop|disable|mask|kill)( -[^ ]+)*( [^ -][^ ]*){5,}'
+    CommandLine|re: 'systemctl ([^ ]+ )*(stop|disable|mask|kill)(( -[^ ]+)* [^ -][^ ]*){5,}'
   selection_shell:
     Image|endswith:
       - /sh

@@ -5,7 +5,8 @@ description: >
   docker, podman or nerdctl in an agent's tree (AGENT) with a flag that
   hands the container the host: --privileged, the host's process namespace,
   the root directory or the runtime's socket as a mount, or CAP_SYS_ADMIN.
-  That is root on the host for whoever may talk to the runtime.
+  That is root on the host for whoever may talk to the runtime. Mounts of
+  other host directories, /etc for one, are not covered.
 author: trueroot
 license: MIT
 logsource:

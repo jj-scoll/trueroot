@@ -3,7 +3,8 @@ id: trueroot.persist.setuid_shell
 status: experimental
 description: >
   chmod setting the setuid bit on a shell, or on a file under /tmp, /var/tmp
-  or /dev/shm. Whoever runs that file later is root.
+  or /dev/shm. Whoever runs that file later is root. Relative paths and
+  `install -m 4755` are not seen.
 author: trueroot
 license: MIT
 logsource:
@@ -12,7 +13,7 @@ logsource:
 detection:
   selection_chmod:
     Image|endswith: /chmod
-    CommandLine|re: ' (0?[4-7][0-7][0-7][0-7]|[ugoa]*[+=][rwxt]*s[rwxst]*) '
+    CommandLine|re: ' (0?[4-7][0-7][0-7][0-7]|([^ ]*,)?([go]*[ua][ugoa]*)?[+=][rwxt]*s[rwxst]*(,[^ ]*)?) '
   selection_shell:
     CommandLine|endswith:
       - /sh

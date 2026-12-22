@@ -5,7 +5,11 @@ description: >
   An audit, logging, firewall or endpoint-security service stopped,
   disabled, masked or killed by name, SELinux set to permissive, or the
   kernel's audit rules turned off or deleted. A package upgrade of one of
-  these services stops it too and matches.
+  these services stops it too and matches, and so does a normal stop of the
+  Wazuh agent (a restart or a shutdown): its unit runs `wazuh-control stop`.
+  A signal that only asks a service to reopen its log or reload, as log
+  rotation sends it, does not match when every service named is known to
+  handle it. A script in /etc/init.d run directly is not seen.
 author: trueroot
 license: MIT
 logsource:
@@ -26,6 +30,20 @@ detection:
     Image|endswith:
       - /pkill
       - /killall
+  selection_control:
+    Image|endswith:
+      - /wazuh-control
+      - /ossec-control
+    CommandLine|endswith: ' stop'
+  # Whole command lines, so that a second signal or another service still
+  # matches the rule. HUP and USR1 end a program that does not handle them.
+  filter_reload:
+    CommandLine|re:
+      - '^[^ ]+( kill)? (-s ?|--signal[ =])(SIG)?HUP( kill)?( (rsyslog|syslog-ng|auditd|firewalld|falco|clamav-daemon|clamav-freshclam|trueroot)([.]service)?)+$'
+      - '^[^ ]+( kill)? (-s ?|--signal[ =])(SIG)?USR[12]( kill)?( (auditd|systemd-journald)([.]service)?)+$'
+      - '^[^ ]+( -[qx])* (-|-s |--signal[ =])(SIG)?HUP( -[qx])*( (rsyslogd|syslog-ng|auditd|firewalld|falco|trueroot))+$'
+      - '^[^ ]+( -[qx])* (-|-s |--signal[ =])(SIG)?USR[12]( -[qx])*( (auditd|systemd-journald))+$'
+      - '^[^ ]+( -[qx])* (-|-s |--signal[ =])(SIG)?USR1( -[qx])*( falco)+$'
   selection_name:
     CommandLine|contains:
       - ' trueroot'
@@ -55,5 +73,5 @@ detection:
       - ' -e 0'
       - ' -e0'
       - ' -D'
-  condition: ((selection_stop or selection_service or selection_kill) and selection_name) or selection_selinux or selection_auditctl
+  condition: ((selection_stop or selection_service or selection_kill) and selection_name and not filter_reload) or selection_control or selection_selinux or selection_auditctl
 level: high

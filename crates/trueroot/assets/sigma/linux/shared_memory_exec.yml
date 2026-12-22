@@ -5,8 +5,9 @@ description: >
   A program whose path is under /dev/shm or /run/shm, or in a dot-directory
   or dot-file of /tmp or /var/tmp. AppImages mount themselves on
   /tmp/.mount_*, which is left out, so a payload that takes that name is
-  missed. The path is the one given to execve: a relative one (./x) does not
-  match.
+  missed. A relative path (./x) matches unless the process was gone or had
+  changed directory before it was looked up. A script handed to its
+  interpreter (`bash /dev/shm/x.sh`) does not match.
 author: trueroot
 license: MIT
 logsource:

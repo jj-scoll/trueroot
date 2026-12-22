@@ -4,7 +4,7 @@ status: experimental
 description: >
   nc, ncat or netcat told to run a shell, socat with a shell as an address,
   or a shell command line that joins mkfifo and nc (the usual form for an nc
-  without -e).
+  without -e). Joined flags (`-lvpe`) are not seen.
 author: trueroot
 license: MIT
 logsource:
@@ -32,18 +32,17 @@ detection:
       - 'exec:'
       - 'system:'
   selection_shell_name:
-    CommandLine|contains:
-      - /sh
-      - /bash
-      - /dash
-      - ' sh'
-      - ' bash'
-      - ':sh'
-      - ':bash'
+    CommandLine|re:
+      - '[^a-zA-Z0-9_.-](ba|da|z|k)?sh[^a-zA-Z0-9_.-]'
+      - '[^a-zA-Z0-9_.-](ba|da|z|k)?sh$'
   selection_fifo:
     CommandLine|contains|all:
       - 'mkfifo '
-      - 'nc '
       - 'sh '
-  condition: selection_fifo or ((selection_nc or selection_socat) and selection_shell_name)
+  selection_fifo_nc:
+    CommandLine|contains:
+      - ' nc '
+      - '|nc '
+      - '/nc '
+  condition: (selection_fifo and selection_fifo_nc) or ((selection_nc or selection_socat) and selection_shell_name)
 level: high
