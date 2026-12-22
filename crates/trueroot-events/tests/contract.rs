@@ -271,6 +271,7 @@ fn self_protection_event_on(hook: &str, target: &str, effective: Effective) -> E
         target: target.into(),
         suppressed: 0,
         probe_shaped: false,
+        record_only: false,
     };
     let reason = format!(
         "deny {hook} on {target} by rule self.protect on class trueroot.self; mode enforce"
@@ -310,11 +311,42 @@ fn self_protection_probe_event() -> Event {
             target: "program load of type kprobe, probe-shaped".into(),
             suppressed: 4,
             probe_shaped: true,
+            record_only: false,
         },
         "deny bpf on program load of type kprobe, probe-shaped by rule self.protect on class \
          trueroot.self; mode enforce; 4 repeats since the previous record"
             .into(),
         Effective::Denied,
+    )
+}
+
+/// An unguarded lineage's module load: recorded, never refused.
+/// `record_only` is omitted when false (`self_protection.json`).
+fn self_protection_record_only_event() -> Event {
+    let mut l = Lineage::new(vec![]);
+    l.chain = vec![parent_entity(), me()];
+    l.object_class = Some("trueroot.self".into());
+    l.mode = Some(Mode::Audit);
+    l.effective = Some(Effective::Audit);
+    l.self_protection = Some(SelfProtInfo {
+        hook: "kernel_read_file".into(),
+        target: "kernel module file".into(),
+        suppressed: 0,
+        probe_shaped: false,
+        record_only: true,
+    });
+    l.reason = Some(
+        "recorded kernel_read_file on kernel module file by rule self.protect on class trueroot.self; \
+         no guarded tag, never refused"
+            .into(),
+    );
+    Event::self_protection(
+        ts(),
+        id(6),
+        w1_process(),
+        Some(user()),
+        l,
+        w1_rule("self.protect"),
     )
 }
 
@@ -530,6 +562,11 @@ golden_byte_exact!(
     self_protection_probe_event()
 );
 golden_byte_exact!(
+    golden_self_protection_record_only_byte_exact,
+    "self_protection_record_only.json",
+    self_protection_record_only_event()
+);
+golden_byte_exact!(
     golden_sigma_match_byte_exact,
     "sigma_match.json",
     sigma_event()
@@ -564,9 +601,9 @@ golden_byte_exact!(
 /// The goldens from before W5 (and W6's `sigma_match`, and the
 /// self-protection relief's `self_protection_probe`); none may mention
 /// `response`.
-const PRE_W5_GOLDENS: usize = 8;
+const PRE_W5_GOLDENS: usize = 9;
 
-const GOLDENS: [(&str, &str); 13] = [
+const GOLDENS: [(&str, &str); 14] = [
     ("process_exec", include_str!("golden/process_exec.json")),
     ("process_exit", include_str!("golden/process_exit.json")),
     ("policy_match", include_str!("golden/policy_match.json")),
@@ -579,6 +616,10 @@ const GOLDENS: [(&str, &str); 13] = [
     (
         "self_protection_probe",
         include_str!("golden/self_protection_probe.json"),
+    ),
+    (
+        "self_protection_record_only",
+        include_str!("golden/self_protection_record_only.json"),
     ),
     ("sigma_match", include_str!("golden/sigma_match.json")),
     (
@@ -1332,12 +1373,13 @@ fn phase2_kernel_drops_are_additive() {
         ancestor_walk_truncated: 3,
         dir_walk_truncated: 4,
         file_change: 5,
+        record_only_limited: 6,
         ..KernelDrops::default()
     };
     let json = serde_json::to_string(&set).unwrap();
     assert_eq!(
         json,
-        r#"{"exec":0,"exit":0,"policy_match":0,"scratch_miss":0,"tgid_map_full":0,"guard_scan_incomplete":1,"guard_argv_unreadable":2,"ancestor_walk_truncated":3,"dir_walk_truncated":4,"file_change":5}"#
+        r#"{"exec":0,"exit":0,"policy_match":0,"scratch_miss":0,"tgid_map_full":0,"guard_scan_incomplete":1,"guard_argv_unreadable":2,"ancestor_walk_truncated":3,"dir_walk_truncated":4,"file_change":5,"record_only_limited":6}"#
     );
     assert_eq!(serde_json::from_str::<KernelDrops>(&json).unwrap(), set);
 }

@@ -431,6 +431,7 @@ fn self_protection_reason_names_hook_and_target() {
             target: "daemon pid 812, signal 15".into(),
             suppressed: 0,
             probe_shaped: false,
+            record_only: false,
         })
     );
     assert_eq!(
@@ -700,6 +701,7 @@ fn self_protection_renders_suppressed_count_and_probe_shape() {
             target: "daemon pid 812, ptrace mode 9".into(),
             suppressed: 140,
             probe_shaped: false,
+            record_only: false,
         })
     );
     assert_eq!(
@@ -725,6 +727,7 @@ fn self_protection_renders_suppressed_count_and_probe_shape() {
             target: "program load of type kprobe, probe-shaped".into(),
             suppressed: 0,
             probe_shaped: true,
+            record_only: false,
         })
     );
     assert_eq!(
@@ -876,6 +879,68 @@ fn decode_unknown_kind_is_error() {
         decode(&bytes_of(&v)),
         Err(DecodeError::Version(7))
     ));
+}
+
+/// An unguarded lineage's action is recorded, never refused: the event says
+/// so, in audit mode, and does not read as a denial or a would-be one.
+#[test]
+fn record_only_self_protection_reads_as_a_record_not_a_denial() {
+    let clock = FakeClock::at("2026-11-24T12:00:00Z");
+    let mut c = cache();
+    for (hook, target, arg, category, words) in [
+        (
+            self_hook::TASK_KILL,
+            812,
+            19,
+            "process",
+            "task_kill on daemon pid 812, signal 19",
+        ),
+        (
+            self_hook::BPF,
+            2,
+            5,
+            "configuration",
+            "bpf on program load of type kprobe",
+        ),
+        (
+            self_hook::KERNEL_READ_FILE,
+            2,
+            0,
+            "driver",
+            "kernel_read_file on kernel module file",
+        ),
+        (
+            self_hook::KERNEL_LOAD_DATA,
+            3,
+            0,
+            "driver",
+            "kernel_load_data on kexec image from memory",
+        ),
+    ] {
+        let mut s = raw_self(10, 100, hook, target, arg);
+        s.hdr.lineage.tags = 0;
+        s.flags = self_flag::RECORD_ONLY;
+        s.suppressed = 3;
+        let ev = c.observe(RawEvent::SelfProtection(s), &*clock).unwrap();
+        assert_eq!(ev.event.action, "self_protection", "{words}");
+        assert_eq!(ev.event.kind, "alert", "{words}");
+        assert_eq!(ev.event.category, vec![category], "{words}");
+        assert_eq!(ev.event.types, vec!["info"], "{words}");
+        assert_eq!(ev.event.severity, Some(21), "{words}");
+        let l = ev.lineage.unwrap();
+        assert_eq!(l.mode, Some(Mode::Audit), "{words}");
+        assert_eq!(l.effective, Some(Effective::Audit), "{words}");
+        let info = l.self_protection.unwrap();
+        assert!(info.record_only, "{words}");
+        assert_eq!(info.suppressed, 3, "{words}");
+        assert_eq!(
+            l.reason.unwrap(),
+            format!(
+                "recorded {words} by rule self.protect on class trueroot.self; no guarded tag, \
+                 never refused; 3 repeats since the previous record"
+            )
+        );
+    }
 }
 
 /// Web-runtime slice 4 bumped `RAW_VERSION` to 3. A record from a slice 3
@@ -2505,9 +2570,10 @@ fn status_drops_without_new_counters_still_parse() {
             d.guard_argv_unreadable,
             d.ancestor_walk_truncated,
             d.dir_walk_truncated,
-            d.file_change
+            d.file_change,
+            d.record_only_limited
         ),
-        (0, 0, 0, 0, 0)
+        (0, 0, 0, 0, 0, 0)
     );
 }
 

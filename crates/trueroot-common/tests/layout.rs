@@ -578,3 +578,54 @@ fn av_layouts_are_pinned() {
         assert!(maps::ALL.contains(&m), "{m} not in maps::ALL");
     }
 }
+
+/// Untagged root is recorded, never refused. This is the whole verdict: no
+/// combination of tags without a guarded one can refuse, whatever
+/// `effective` says, and a guarded lineage is refused only as `denied`.
+#[test]
+fn self_protection_never_refuses_an_unguarded_lineage() {
+    use trueroot_common::{self_guarded, self_refuses, tags};
+    for t in 0..=tags::ALL {
+        let guarded = t & tags::SELF_GUARDED != 0;
+        assert_eq!(self_guarded(t), guarded, "tags {t:#x}");
+        for effective in 0..=3 {
+            assert_eq!(
+                self_refuses(t, effective),
+                guarded && effective == 1,
+                "tags {t:#x}, effective {effective}"
+            );
+        }
+    }
+    assert!(!self_refuses(0, 1));
+    assert!(!self_refuses(tags::PKG_MANAGER, 1));
+    // A bit no tag has yet is not a guarded one either.
+    assert!(!self_refuses(!tags::SELF_GUARDED, 1));
+}
+
+/// The signals an unguarded sender is recorded for: those that stop or end
+/// the daemon. The rest are routine (a reload, a child's exit, a resize) or
+/// harmless to it.
+#[test]
+fn self_protection_records_the_signals_that_stop_the_daemon() {
+    use trueroot_common::self_signal_stops;
+    // HUP reloads; PIPE is ignored by the runtime; CHLD, CONT, URG and
+    // WINCH do nothing by default. 0 only asks whether the pid exists.
+    let quiet = [0, 1, 13, 17, 18, 23, 28];
+    for sig in 0..=64 {
+        assert_eq!(self_signal_stops(sig), !quiet.contains(&sig), "{sig}");
+    }
+    for sig in [2, 3, 6, 9, 15, 19, 20] {
+        assert!(self_signal_stops(sig), "{sig}");
+    }
+}
+
+/// The record-only flag, its budget and its drop slot.
+#[test]
+fn record_only_constants_are_pinned() {
+    use trueroot_common::{SELF_RECORD_ONLY_BUDGET, drop_idx, self_flag};
+    assert_eq!(self_flag::RECORD_ONLY, 2);
+    assert_eq!(self_flag::RECORD_ONLY & self_flag::PROBE_SHAPED, 0);
+    assert_eq!(SELF_RECORD_ONLY_BUDGET, 32);
+    assert_eq!(drop_idx::RECORD_ONLY_LIMITED, 12);
+    assert!(drop_idx::RECORD_ONLY_LIMITED < drop_idx::LEN);
+}

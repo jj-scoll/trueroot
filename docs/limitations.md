@@ -859,7 +859,9 @@ have denied".
 
 - **Freezing the daemon is reported and undone, not prevented.** Untagged
   root can SIGSTOP the daemon. Until the watchdog's next pass (every 10 s)
-  nothing is recorded, and events beyond what the ring buffers hold are lost.
+  nothing is written, and events beyond what the ring buffers hold are lost.
+  At T2 the signal itself is one of those records (next item): the daemon
+  writes it if it runs again, not if it is killed first.
   Every pass that finds it stopped says so in the journal, and the feeds get
   an event about once a minute, but the daemon is restarted at most once an
   hour. Each pass is a sample of a few seconds at most: a freeze that falls
@@ -868,6 +870,31 @@ have denied".
   too. The watchdog's event goes to the ECS and forward feeds, not to the
   store, so `trueroot coverage` does not show it; it carries `tier`,
   `tier_reasons` and `tamper`, and its counters are zero because it has none.
+
+- **Untagged root is recorded in four places, never refused.** At T2, a
+  process outside every guarded lineage (no `AGENT`, `PKG_INSTALL`,
+  `AGENT_UNSAFE_LAUNCH` or `ORPHAN_OF` tag) that loads a kernel module, a
+  kexec image or a BPF program of the types below, or sends the daemon a
+  signal that stops it, leaves a `self_protection` record with
+  `record_only: true`, mode audit, severity low
+  (`selfprot_untagged_recorded`). The action goes ahead whatever
+  `enforce_enabled` says. The limits:
+  - It is an indicator, and it says what was asked for, not that it worked:
+    the kernel can still refuse the load. Some kernels ask the `bpf` hook
+    before they check privileges, so an ordinary user's failed attempt can
+    leave a record too. The record names the process, not the module.
+  - Routine loads are recorded as well: `modprobe` started by udev or the
+    kernel, systemd's and container runtimes' cgroup programs, trueroot's
+    own programs as it starts. There is no allow list, since a name proves
+    nothing. Repeats by one process are collapsed as for refusals, and each
+    hook records at most 32 processes in 10 s for root and 32 for everyone
+    else. What is over that is counted in `drops.record_only_limited`, and
+    coverage reads `degraded` when it rises. A burst of module loads at
+    boot can do that.
+  - The record of a signal that ends the daemon (SIGTERM, SIGKILL) is best
+    effort: the daemon may be gone before it reads it. systemd stopping the
+    unit sends such a signal. A reload (SIGHUP) is not recorded.
+  - What else untagged root does is, as before, not decided by these hooks.
 
 - **A hang shows only through the heartbeat.** At tier Tx the daemon has no
   heartbeat, so the watchdog reports it when it is stopped or traced, but not
@@ -911,7 +938,8 @@ have denied".
   - Firmware, IMA policy and certificate reads pass (ids 1, 5, 6).
   - Lockdown requests (`locked_down`) are not decided. tracefs probe
     events and the pins' bpffs are, below.
-  - Untagged root is not decided at all (the threat model trusts it).
+  - Untagged root is never refused (the threat model trusts it); its loads
+    are recorded, above.
   False denies: a tagged `bpftrace` or `perf` with BPF, and tagged tc or
   XDP tooling (`tc ... bpf`, `ip link ... xdp`), are refused, which is
   wrong for an agent that legitimately traces or shapes traffic. Tagged

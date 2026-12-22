@@ -394,6 +394,10 @@ pub struct SelfProtInfo {
     /// false. `SCHEMA_VERSION` 2.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub probe_shaped: bool,
+    /// The process' lineage has no guarded tag: its action was recorded and
+    /// never refused, whatever the enforce setting. Omitted when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub record_only: bool,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -879,7 +883,8 @@ impl Event {
         )
     }
 
-    /// A tagged process acted on the daemon or on its BPF objects.
+    /// A tagged process acted on the daemon or on its BPF objects, or an
+    /// unguarded one did something that is only recorded (`record_only`).
     /// `event.category` follows `lineage.self_protection.hook`: the three
     /// `bpf` hooks and the three mount hooks (on the pins' bpffs) are
     /// `configuration`, the three `kernel_*` hooks (module and kexec loads,
@@ -894,9 +899,11 @@ impl Event {
     ) -> Self {
         let info = lineage.self_protection.as_ref();
         // Someone acting on the sensor is high whether or not it was
-        // denied; a libbpf feature probe only looks like that.
+        // denied; a libbpf feature probe only looks like that, and a
+        // process outside every guarded lineage is trusted: its record is
+        // an indicator.
         let severity = match info {
-            Some(s) if s.probe_shaped => severity::LOW,
+            Some(s) if s.probe_shaped || s.record_only => severity::LOW,
             _ => severity::HIGH,
         };
         let hook = info.map(|s| s.hook.as_str());

@@ -1256,8 +1256,14 @@ impl EntityCache {
         let mut lineage = self.lineage(h, chain, origins, false);
         lineage.object_class = Some(SELF_CLASS.into());
         // The record has no mode: the self class is always enforce, and
-        // `effective` says whether the kernel was denying.
-        lineage.mode = Some(Mode::Enforce);
+        // `effective` says whether the kernel was denying. An unguarded
+        // lineage is never refused, so for it the class only audits.
+        let record_only = s.flags & self_flag::RECORD_ONLY != 0;
+        lineage.mode = Some(if record_only {
+            Mode::Audit
+        } else {
+            Mode::Enforce
+        });
         let effective = u8::try_from(s.effective).ok().and_then(Effective::from_raw);
         lineage.effective = effective;
         let hook = (s.hook as usize)
@@ -1313,14 +1319,16 @@ impl EntityCache {
             (None, _) => format!("decode problem: unknown hook value {}", s.hook),
             (_, None) => format!("decode problem: unknown effective value {}", s.effective),
             (Some(hook), Some(e)) => {
-                let decision = if e == Effective::Denied {
-                    "deny"
+                let (decision, why) = if record_only {
+                    ("recorded", "no guarded tag, never refused")
+                } else if e == Effective::Denied {
+                    ("deny", "mode enforce")
                 } else {
-                    "would deny"
+                    ("would deny", "mode enforce")
                 };
                 format!(
                     "{decision} {hook} on {target} by rule {SELF_RULE} on class {SELF_CLASS}; \
-                     mode enforce{repeats}"
+                     {why}{repeats}"
                 )
             }
         });
@@ -1329,6 +1337,7 @@ impl EntityCache {
             target,
             suppressed: s.suppressed,
             probe_shaped,
+            record_only,
         });
         let ts = self.stamp(clock, h.ts_boot_ns);
         Event::self_protection(

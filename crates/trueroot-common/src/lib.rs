@@ -361,7 +361,11 @@ pub mod drop_idx {
     pub const DIR_WALK_TRUNCATED: u32 = 10;
     /// W3: a file-change record the ring buffer had no room for.
     pub const FILE_CHANGE: u32 = 11;
-    // 12..=15 are free.
+    /// Self-protection: a record of an unguarded lineage's module, kexec or
+    /// BPF load, or signal to the daemon ([`crate::self_flag::RECORD_ONLY`]),
+    /// that was over [`crate::SELF_RECORD_ONLY_BUDGET`].
+    pub const RECORD_ONLY_LIMITED: u32 = 12;
+    // 13..=15 are free.
     pub const LEN: u32 = 16;
 }
 
@@ -938,11 +942,41 @@ pub mod self_flag {
     /// still refused and recorded.
     pub const PROBE_SHAPED: u32 = 1;
     pub const PROBE_MAX_INSNS: u32 = 8;
+    /// The caller's lineage has no guarded tag ([`crate::self_guarded`]):
+    /// recorded, never refused, whatever the enforce setting.
+    pub const RECORD_ONLY: u32 = 2;
+}
+
+/// Whether self-protection decides a lineage with `tags` at all.
+#[inline(always)]
+pub const fn self_guarded(tags: u32) -> bool {
+    tags & tags::SELF_GUARDED != 0
+}
+
+/// Whether self-protection refuses the action: only for a guarded lineage,
+/// and only when `effective` is denied (1).
+#[inline(always)]
+pub const fn self_refuses(tags: u32, effective: u32) -> bool {
+    self_guarded(tags) && effective == 1
+}
+
+/// Whether `sig` stops or ends the daemon, so an unguarded sender is
+/// recorded. Not 0 (a liveness check), HUP 1 (a reload), PIPE 13 (ignored),
+/// CHLD 17, CONT 18, URG 23 and WINCH 28 (no effect on it).
+#[inline(always)]
+pub const fn self_signal_stops(sig: u32) -> bool {
+    !matches!(sig, 0 | 1 | 13 | 17 | 18 | 23 | 28)
 }
 
 /// The window in which self-protection records repeats of one key
 /// (`SELF_SEEN`) as a count instead of a record: 10 s.
 pub const SELF_SEEN_WINDOW_NS: u64 = 10_000_000_000;
+
+/// How many record-only self-protection records one hook emits per
+/// `SELF_SEEN_WINDOW_NS`, over every process, with root and other callers
+/// counted apart (so a user cannot use up root's). The rest are counted in
+/// [`drop_idx::RECORD_ONLY_LIMITED`].
+pub const SELF_RECORD_ONLY_BUDGET: u32 = 32;
 
 /// `DIR_CLASS_*` value: the class a directory's contents are in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
