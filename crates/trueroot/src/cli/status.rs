@@ -263,11 +263,12 @@ pub fn render(st: &Status, d: &TierDecision, age_ns: Option<u64>, timeout_s: u64
     );
     let _ = writeln!(
         out,
-        "       guard_scan_incomplete {}, guard_argv_unreadable {}, ancestor_walk_truncated {}, dir_walk_truncated {}",
+        "       guard_scan_incomplete {}, guard_argv_unreadable {}, ancestor_walk_truncated {}, dir_walk_truncated {}, record_only_limited {}",
         dr.guard_scan_incomplete,
         dr.guard_argv_unreadable,
         dr.ancestor_walk_truncated,
-        dr.dir_walk_truncated
+        dr.dir_walk_truncated,
+        dr.record_only_limited
     );
     let _ = writeln!(
         out,

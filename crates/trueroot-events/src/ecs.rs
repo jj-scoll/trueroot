@@ -292,6 +292,22 @@ pub struct User {
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effective: Option<EffectiveUser>,
+    /// Additive: on `exec` events, who logged in, by the kernel's audit
+    /// login uid. Absent when no login set it (a service), when the kernel
+    /// has no audit, and from older events.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit: Option<AuditUser>,
+}
+
+/// The login a process descends from. It outlives `su` and `sudo`; root
+/// with `CAP_AUDIT_CONTROL` can change it. Not ECS: `user.audit.id` is the
+/// name Auditbeat uses.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditUser {
+    pub id: String,
+    /// The kernel's audit session number of that login.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
 }
 
 impl User {
@@ -301,6 +317,7 @@ impl User {
             effective: Some(EffectiveUser {
                 id: effective_id.into(),
             }),
+            audit: None,
         }
     }
 }
@@ -394,6 +411,10 @@ pub struct SelfProtInfo {
     /// false. `SCHEMA_VERSION` 2.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub probe_shaped: bool,
+    /// The process' lineage has no guarded tag: its action was recorded and
+    /// never refused, whatever the enforce setting. Omitted when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub record_only: bool,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -879,7 +900,8 @@ impl Event {
         )
     }
 
-    /// A tagged process acted on the daemon or on its BPF objects.
+    /// A tagged process acted on the daemon or on its BPF objects, or an
+    /// unguarded one did something that is only recorded (`record_only`).
     /// `event.category` follows `lineage.self_protection.hook`: the three
     /// `bpf` hooks and the three mount hooks (on the pins' bpffs) are
     /// `configuration`, the three `kernel_*` hooks (module and kexec loads,
@@ -894,9 +916,11 @@ impl Event {
     ) -> Self {
         let info = lineage.self_protection.as_ref();
         // Someone acting on the sensor is high whether or not it was
-        // denied; a libbpf feature probe only looks like that.
+        // denied; a libbpf feature probe only looks like that, and a
+        // process outside every guarded lineage is trusted: its record is
+        // an indicator.
         let severity = match info {
-            Some(s) if s.probe_shaped => severity::LOW,
+            Some(s) if s.probe_shaped || s.record_only => severity::LOW,
             _ => severity::HIGH,
         };
         let hook = info.map(|s| s.hook.as_str());

@@ -377,7 +377,11 @@ pub mod drop_idx {
     /// handoff hit through. Reserved: no program counts into it yet (12
     /// is left for Phase 3's `TAINT`).
     pub const HANDOFF_SCRATCH: u32 = 13;
-    // 12, 14 and 15 are free.
+    /// Self-protection: a record of an unguarded lineage's module, kexec or
+    /// BPF load, or signal to the daemon ([`crate::self_flag::RECORD_ONLY`]),
+    /// that was over [`crate::SELF_RECORD_ONLY_BUDGET`].
+    pub const RECORD_ONLY_LIMITED: u32 = 14;
+    // 12 and 15 are free.
     pub const LEN: u32 = 16;
 }
 
@@ -609,7 +613,9 @@ pub const KIND_DNS_LEARN: u16 = 10;
 /// slice 4: `TaskLineage.web_session` grows every record's header by 16.
 /// 4 since EDR item 4: `EventHeader.seq` (the former `_pad`) carries the
 /// ring sequence. The layout is that of 3, whose `seq` is padding.
-pub const RAW_VERSION: u16 = 4;
+/// 5 since `RawExec` ends in `loginuid` and `sessionid`; every other record
+/// is that of 4.
+pub const RAW_VERSION: u16 = 5;
 
 /// The per-CPU ring sequence in `EventHeader.seq` (EDR item 4):
 /// `(cpu << CTR_BITS) | (counter mod 2^CTR_BITS)`. The counter is the
@@ -850,7 +856,15 @@ pub struct RawExec {
     pub path: [u8; 256],
     pub script_path: [u8; 256],
     pub args: [u8; 512],
+    /// The kernel's audit login uid: who logged in, whatever the uid is
+    /// now. [`AUDIT_UNSET`] when no login set it, or the kernel has none.
+    pub loginuid: u32,
+    /// The audit session of that login, or [`AUDIT_UNSET`].
+    pub sessionid: u32,
 }
+
+/// `INVALID_UID` and `AUDIT_SID_UNSET`: 0 is root's login, not "none".
+pub const AUDIT_UNSET: u32 = u32::MAX;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
@@ -954,11 +968,44 @@ pub mod self_flag {
     /// still refused and recorded.
     pub const PROBE_SHAPED: u32 = 1;
     pub const PROBE_MAX_INSNS: u32 = 8;
+    /// The caller's lineage has no guarded tag ([`crate::self_guarded`]):
+    /// recorded, never refused, whatever the enforce setting.
+    pub const RECORD_ONLY: u32 = 2;
+}
+
+/// Whether self-protection decides a lineage with `tags` at all.
+#[inline(always)]
+pub const fn self_guarded(tags: u32) -> bool {
+    tags & tags::SELF_GUARDED != 0
+}
+
+/// Whether self-protection refuses the action: only for a guarded lineage,
+/// and only when `effective` is denied (1).
+#[inline(always)]
+pub const fn self_refuses(tags: u32, effective: u32) -> bool {
+    self_guarded(tags) && effective == 1
+}
+
+/// Whether `sig` stops or ends the daemon, so an unguarded sender is
+/// recorded. Not 0 (a liveness check), HUP 1 (a reload), PIPE 13 (ignored),
+/// CHLD 17, CONT 18, URG 23 and WINCH 28 (no effect on it).
+#[inline(always)]
+pub const fn self_signal_stops(sig: u32) -> bool {
+    !matches!(sig, 0 | 1 | 13 | 17 | 18 | 23 | 28)
 }
 
 /// The window in which self-protection records repeats of one key
 /// (`SELF_SEEN`) as a count instead of a record: 10 s.
 pub const SELF_SEEN_WINDOW_NS: u64 = 10_000_000_000;
+
+/// How many record-only self-protection records one hook emits per
+/// `SELF_SEEN_WINDOW_NS`, over every process, with root and other callers
+/// counted apart, so another user's own calls do not use up root's. Root is
+/// effective uid 0 in the initial user namespace, whatever its
+/// capabilities: uid 0 in a container without a user namespace of its own
+/// shares root's count, and so does a `modprobe` the kernel starts for a
+/// user. The rest are counted in [`drop_idx::RECORD_ONLY_LIMITED`].
+pub const SELF_RECORD_ONLY_BUDGET: u32 = 32;
 
 /// `DIR_CLASS_*` value: the class a directory's contents are in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

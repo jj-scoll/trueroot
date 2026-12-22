@@ -19,9 +19,10 @@ use trueroot::policy_maps::{GenNames, PolicyNames};
 use trueroot::seed::{SeedOrigin, SeedProc, SeedRecord};
 use trueroot::sink::EcsSink;
 use trueroot_common::{
-    EventHeader, InodeKey, KIND_EXEC, KIND_EXIT, KIND_FORK, KIND_LAUNCH_GUARD, KIND_POLICY_MATCH,
-    KIND_SELF_PROTECTION, RAW_VERSION, RawExec, RawExit, RawFork, RawLaunchGuard, RawPolicyMatch,
-    RawSelfProtection, TaskLineage, guard_flag, hook_bit, match_kind, self_flag, self_hook, tags,
+    AUDIT_UNSET, EventHeader, InodeKey, KIND_EXEC, KIND_EXIT, KIND_FORK, KIND_LAUNCH_GUARD,
+    KIND_POLICY_MATCH, KIND_SELF_PROTECTION, RAW_VERSION, RawExec, RawExit, RawFork,
+    RawLaunchGuard, RawPolicyMatch, RawSelfProtection, TaskLineage, guard_flag, hook_bit,
+    match_kind, self_flag, self_hook, tags,
 };
 use trueroot_events::{
     ArgvSource, EntityId, Event, GuardInfo, MatchKind, Mode, SelfProtInfo, Tag, TagOrigin,
@@ -118,6 +119,8 @@ fn raw_exec(
     put(&mut e.path, path);
     let joined: Vec<u8> = argv.iter().flat_map(|a| a.bytes().chain([0])).collect();
     e.args[..joined.len()].copy_from_slice(&joined);
+    e.loginuid = AUDIT_UNSET;
+    e.sessionid = AUDIT_UNSET;
     e
 }
 
@@ -431,6 +434,7 @@ fn self_protection_reason_names_hook_and_target() {
             target: "daemon pid 812, signal 15".into(),
             suppressed: 0,
             probe_shaped: false,
+            record_only: false,
         })
     );
     assert_eq!(
@@ -700,6 +704,7 @@ fn self_protection_renders_suppressed_count_and_probe_shape() {
             target: "daemon pid 812, ptrace mode 9".into(),
             suppressed: 140,
             probe_shaped: false,
+            record_only: false,
         })
     );
     assert_eq!(
@@ -725,6 +730,7 @@ fn self_protection_renders_suppressed_count_and_probe_shape() {
             target: "program load of type kprobe, probe-shaped".into(),
             suppressed: 0,
             probe_shaped: true,
+            record_only: false,
         })
     );
     assert_eq!(
@@ -878,12 +884,74 @@ fn decode_unknown_kind_is_error() {
     ));
 }
 
+/// An unguarded lineage's action is recorded, never refused: the event says
+/// so, in audit mode, and does not read as a denial or a would-be one.
+#[test]
+fn record_only_self_protection_reads_as_a_record_not_a_denial() {
+    let clock = FakeClock::at("2026-11-24T12:00:00Z");
+    let mut c = cache();
+    for (hook, target, arg, category, words) in [
+        (
+            self_hook::TASK_KILL,
+            812,
+            19,
+            "process",
+            "task_kill on daemon pid 812, signal 19",
+        ),
+        (
+            self_hook::BPF,
+            2,
+            5,
+            "configuration",
+            "bpf on program load of type kprobe",
+        ),
+        (
+            self_hook::KERNEL_READ_FILE,
+            2,
+            0,
+            "driver",
+            "kernel_read_file on kernel module file",
+        ),
+        (
+            self_hook::KERNEL_LOAD_DATA,
+            3,
+            0,
+            "driver",
+            "kernel_load_data on kexec image from memory",
+        ),
+    ] {
+        let mut s = raw_self(10, 100, hook, target, arg);
+        s.hdr.lineage.tags = 0;
+        s.flags = self_flag::RECORD_ONLY;
+        s.suppressed = 3;
+        let ev = c.observe(RawEvent::SelfProtection(s), &*clock).unwrap();
+        assert_eq!(ev.event.action, "self_protection", "{words}");
+        assert_eq!(ev.event.kind, "alert", "{words}");
+        assert_eq!(ev.event.category, vec![category], "{words}");
+        assert_eq!(ev.event.types, vec!["info"], "{words}");
+        assert_eq!(ev.event.severity, Some(21), "{words}");
+        let l = ev.lineage.unwrap();
+        assert_eq!(l.mode, Some(Mode::Audit), "{words}");
+        assert_eq!(l.effective, Some(Effective::Audit), "{words}");
+        let info = l.self_protection.unwrap();
+        assert!(info.record_only, "{words}");
+        assert_eq!(info.suppressed, 3, "{words}");
+        assert_eq!(
+            l.reason.unwrap(),
+            format!(
+                "recorded {words} by rule self.protect on class trueroot.self; no guarded tag, \
+                 never refused; 3 repeats since the previous record"
+            )
+        );
+    }
+}
+
 /// Web-runtime slice 4 bumped `RAW_VERSION` to 3. A record from a slice 3
 /// program still attached (version 2, its 96-byte header, 1168-byte exec)
 /// is refused by its version, never read with the new header's layout.
 #[test]
 fn version_2_records_are_refused() {
-    assert_eq!(RAW_VERSION, 4);
+    assert_eq!(RAW_VERSION, 5);
     let mut old = raw_exec(1, 0, 1, 0, 0, "/a", &["a"]);
     old.hdr.version = 2;
     old.hdr.len = 1168;
@@ -900,7 +968,7 @@ fn version_2_records_are_refused() {
 /// EDR item 4 bumped `RAW_VERSION` to 4 to put the ring sequence in the
 /// header's spare word; the layout did not change. A version 3 record (a
 /// program from before the bump still attached across an upgrade) still
-/// decodes, and carries no sequence; version 5 is refused.
+/// decodes, and carries no sequence; one from a later program is refused.
 #[test]
 fn version_3_records_still_decode_without_a_sequence() {
     use trueroot::decode::seq_of;
@@ -916,12 +984,70 @@ fn version_3_records_still_decode_without_a_sequence() {
         seq_of(&bytes_of(&v4)),
         Some(trueroot_common::seq::pack(2, 9))
     );
-    let mut v5 = v3;
-    v5.hdr.version = 5;
+    let mut v6 = v3;
+    v6.hdr.version = 6;
     assert!(matches!(
-        decode(&bytes_of(&v5)),
-        Err(DecodeError::Version(5))
+        decode(&bytes_of(&v6)),
+        Err(DecodeError::Version(6))
     ));
+}
+
+/// Version 5 appended the login to the exec record. A program from before
+/// it, still attached across an upgrade, writes the first 1184 bytes: the
+/// exec is kept, with no login. It must not read as uid 0, root's.
+#[test]
+fn version_3_and_4_execs_decode_without_a_login() {
+    const OLD: usize = 1184;
+    for version in [3, 4] {
+        let mut old = raw_exec(1, 0, 1, 0, 0, "/a", &["a", "b"]);
+        old.hdr.version = version;
+        old.hdr.len = OLD as u32;
+        let bytes = bytes_of(&old);
+        let Ok(RawEvent::Exec(got)) = decode(&bytes[..OLD]) else {
+            panic!("version {version}: {:?}", decode(&bytes[..OLD]));
+        };
+        assert_eq!(got, old, "version {version}");
+        let ev = observe(&mut cache(), got, &*FakeClock::at("2026-11-24T12:00:00Z"));
+        assert_eq!(ev.user.unwrap().audit, None, "version {version}");
+        // What follows an old record in its slot is not a login.
+        let mut padded = bytes[..OLD].to_vec();
+        padded.resize(OLD + 8, 0);
+        let Ok(RawEvent::Exec(got)) = decode(&padded) else {
+            panic!("version {version}, padded");
+        };
+        assert_eq!((got.loginuid, got.sessionid), (AUDIT_UNSET, AUDIT_UNSET));
+        assert_eq!(decode(&bytes[..OLD - 1]), Err(DecodeError::Truncated));
+    }
+    // A current record of the old length is cut, not old.
+    let mut cut = raw_exec(1, 0, 1, 0, 0, "/a", &["a"]);
+    cut.hdr.len = OLD as u32;
+    assert_eq!(decode(&bytes_of(&cut)[..OLD]), Err(DecodeError::Truncated));
+}
+
+/// A root shell from `sudo -i` still names who logged in. No login at all
+/// (a service) is absent; root's own login is uid 0, not absent.
+#[test]
+fn an_exec_names_the_login_user() {
+    let exec = |loginuid, sessionid| {
+        let mut e = raw_exec(1, 0, 1, 0, 0, "/bin/id", &["id"]);
+        e.hdr.uid = 0;
+        e.loginuid = loginuid;
+        e.sessionid = sessionid;
+        let user = observe(&mut cache(), e, &*FakeClock::at("2026-11-24T12:00:00Z"))
+            .user
+            .unwrap();
+        (user.id, user.audit.map(|a| (a.id, a.session_id)))
+    };
+    let root = |audit: Option<(&str, Option<&str>)>| {
+        (
+            "0".to_string(),
+            audit.map(|(id, s)| (id.to_string(), s.map(str::to_string))),
+        )
+    };
+    assert_eq!(exec(1000, 7), root(Some(("1000", Some("7")))));
+    assert_eq!(exec(0, 1), root(Some(("0", Some("1")))));
+    assert_eq!(exec(1000, AUDIT_UNSET), root(Some(("1000", None))));
+    assert_eq!(exec(AUDIT_UNSET, AUDIT_UNSET), root(None));
 }
 
 #[test]
@@ -2562,9 +2688,10 @@ fn status_drops_without_new_counters_still_parse() {
             d.guard_argv_unreadable,
             d.ancestor_walk_truncated,
             d.dir_walk_truncated,
-            d.file_change
+            d.file_change,
+            d.record_only_limited
         ),
-        (0, 0, 0, 0, 0)
+        (0, 0, 0, 0, 0, 0)
     );
 }
 

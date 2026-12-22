@@ -51,7 +51,7 @@ use crate::lineage::{is_empty, lineage_get, lineage_store, mirror, orphan_check}
 use crate::maps::{ARGV_WORK, CATALOGUE_ARGV, CATALOGUE_INODE, EXEC_SCRATCH, UNSAFE_FLAGS};
 use crate::offsets::{
     NO_INODE, OFF_BPRM_ARGC, OFF_BPRM_FILE, OFF_BPRM_FILENAME, OFF_BPRM_INTERP, OFF_DENTRY_NAME,
-    OFF_FILE_DENTRY, OFF_MM_ARG_END, OFF_MM_ARG_START, OFF_TASK_MM, file_inode_key,
+    OFF_FILE_DENTRY, OFF_MM_ARG_END, OFF_MM_ARG_START, OFF_TASK_MM, file_inode_key, login_of,
     process_start_ns, rd, tgid_of,
 };
 
@@ -518,6 +518,7 @@ unsafe fn emit(w: *mut ArgvWork, t: u64, bprm: u64) {
         (*r).match_kind = vr(&raw const (*v).kind);
         (*r).catalogue_id = vr(&raw const (*v).id);
         (*r).argc = vr(&raw const (*v).argc);
+        ((*r).loginuid, (*r).sessionid) = login_of(t);
         bpf_probe_read_kernel_str((&raw mut (*r).path).cast(), PATH_LEN, filename as *const _);
         if vr(&raw const (*v).rounds) > 1 {
             (*r).script.dev = vr(&raw const (*v).first.dev);
