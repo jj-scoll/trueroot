@@ -91,13 +91,15 @@ fn remove_dir(dir: &str) -> Result<()> {
     }
 }
 
-/// What the daemon and the scenario leave behind.
+/// What the daemon and the scenario leave behind, and the antivirus rules an
+/// earlier scenario imported: the profile starts without any.
 fn clean() -> Result<()> {
     for dir in [
         SIGMA_DIR,
         FORWARD_DIR,
         "/var/lib/trueroot/fim",
         "/var/lib/trueroot/av",
+        "/var/lib/trueroot/sigs",
         "/run/trueroot/fim",
     ] {
         remove_dir(dir)?;
