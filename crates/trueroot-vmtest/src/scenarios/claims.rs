@@ -149,11 +149,23 @@ pub const CLAIMS: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "bundle",
+        &[
+            "crates/trueroot-vmtest/src/scenarios/bundle.rs",
+            "crates/trueroot/src/cli/bundle.rs",
+            "crates/trueroot/src/cli/bundle/",
+        ],
+    ),
+    (
         "bench",
         &[
             "crates/trueroot-vmtest/src/scenarios/bench.rs",
             "crates/trueroot-vmtest/src/bench/",
         ],
+    ),
+    (
+        "memory",
+        &["crates/trueroot-vmtest/src/scenarios/memory.rs"],
     ),
 ];
 

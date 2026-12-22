@@ -1197,7 +1197,17 @@ fn tag_bits_match_common() {
     assert_eq!(Tag::WebSpawn.bit(), tags::WEB_SPAWN);
     assert_eq!(Tag::from_bits(3), vec![Tag::Agent, Tag::PkgInstall]);
     assert_eq!(Tag::from_bits(0), vec![]);
-    assert_eq!(Tag::from_bits(tags::ALL).len(), 7);
+    assert_eq!(Tag::from_bits(tags::ALL).len(), 8);
+}
+
+/// Phase 3 slice H: the `HANDOFF` tag, bit 128, spelled `"HANDOFF"`.
+#[test]
+fn tags_all_includes_handoff() {
+    use trueroot_common::tags;
+    assert_eq!(tags::ALL, 255);
+    assert_eq!(Tag::ALL.len(), 8);
+    assert_eq!(Tag::from_bits(128), vec![Tag::Handoff]);
+    assert_eq!(serde_json::to_string(&Tag::Handoff).unwrap(), "\"HANDOFF\"");
 }
 
 /// Web-runtime slice 1: the two new `lineage.tags` / `tag_origin.tag`
@@ -1941,6 +1951,14 @@ fn web_spawn_match_kind_is_snake_case() {
     );
     let back: MatchKind = serde_json::from_value("web_spawn".into()).unwrap();
     assert_eq!(back, MatchKind::WebSpawn);
+}
+
+/// Phase 3 slice H: the handoff origin prints as `"handoff"`; additive.
+#[test]
+fn handoff_match_kind_is_snake_case() {
+    assert_eq!(serde_json::to_value(MatchKind::Handoff).unwrap(), "handoff");
+    let back: MatchKind = serde_json::from_value("handoff".into()).unwrap();
+    assert_eq!(back, MatchKind::Handoff);
 }
 
 /// W2 Task 16: `av_purge`, the retention form. A purge reports the
