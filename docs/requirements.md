@@ -38,9 +38,15 @@ CI runs the VM test suite on these legs (`.github/workflows/ci.yml`,
 | `alma9` | RHEL 9 family | push to main, nightly |
 | `fedora` | | nightly |
 | `ubuntu2404-nolsm` | Same image with BPF-LSM left off: the T1 leg | nightly |
-| `ubuntu2604` | New, no passing run recorded yet. Kernel 7.0; `bpf` is in the kernel's default LSM list | nightly |
-| `al2023` | New, no passing run recorded yet. Amazon Linux 2023 with kernel 6.1; its 6.12 and 6.18 kernels are not tested | nightly |
-| `debian13` | New, no passing run recorded yet. Kernel 6.12 | nightly |
+| `ubuntu2604` | New, no fully passing run recorded yet: 3 of 188 scenarios failed in its one run, and those three tests have been changed since. Kernel 7.0; `bpf` is in the kernel's default LSM list | nightly |
+| `al2023` | Amazon Linux 2023 with kernel 6.1; its 6.12 and 6.18 kernels are not tested | nightly |
+| `debian13` | Kernel 6.12 | nightly |
 | `nixos` | NixOS VM test through `nix flake check`, two shards | nightly |
+
+**Ubuntu 22.04 is not supported today.** With its 5.15 kernel the daemon did
+not finish starting in the VM tests: a normal start wrote no `status.json`
+within 60 seconds, and 132 of 137 scenarios failed. The cause is not known,
+and CI has no Ubuntu 22.04 leg. The tier table above gives the rules the probe
+applies; it does not promise that the daemon starts on every kernel it covers.
 
 Builds target x86_64 and aarch64 (musl); the VM legs run x86_64.

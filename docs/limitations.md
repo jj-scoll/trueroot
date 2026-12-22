@@ -259,6 +259,15 @@ deliberate trade-off of the Phase 1 design, not a bug. The tag catalogue is
   running. The hook is its own BPF-LSM program on `bprm_check_security`
   (`trueroot_xtgt`, with an fentry twin), so a kernel that rejects it
   clamps `exec.web-loader` alone.
+- **On Ubuntu 26.04 `exec.web-deny` matches almost every coreutils
+  command.** Its coreutils (uutils) is one binary, and the commands in
+  `/usr/bin` resolve to hard links of it, so they share one inode; `cp`,
+  `df`, `mv`, `rm` and `true` are separate GNU binaries. The class lists
+  `base64` and `mkfifo` and is compared by inode, so a `cat`, `ls` or
+  `head` run by a web runtime or its shell matches too. In the shipped
+  audit mode that is false `exec.web-deny.spawn` records; with the rule in
+  enforce those commands would be refused. Read from the packages and the
+  policy compiler, not observed on a host.
 - **`web.staged` matches execs from `/tmp`, `/var/tmp` and `/dev/shm`**
   (slice 5): `web.staged.spawn` records `WEB_SPAWN` execing a file there.
   No content filter (ELF or `#!`) is built, so a legitimate helper a web
