@@ -1723,7 +1723,8 @@ File integrity (W3) is off unless `fim_enabled = true`.
   `trueroot freeze` is refused ("not implemented in this build"); in audit
   it lists the members and changes nothing. The kernel program already
   denies forks for a hold mark (without the SIGKILL), but nothing writes a
-  hold mark yet.
+  hold mark yet. `thaw` and every form of `isolate` (`--renew` and
+  `--release` too) are refused the same way.
 - **A mark outlives the daemon until its lease, the watchdog, or the next
   start.** The fork deny does not check the heartbeat or the enforce
   switch: a daemon that dies in the middle of a kill leaves the session
