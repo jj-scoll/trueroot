@@ -7,11 +7,17 @@
 //! files, are the `trueroot.self` object class
 //! (`trueroot_policy::compile_with`), decided by the policy hooks.
 //!
-//! Each hook decides only a lineage with one of [`GUARDED`] (the self
-//! class's rule tags) acting on the daemon: its tgid (`CONFIG[DAEMON_TGID]`)
+//! Each hook decides only a guarded lineage ([`self_guarded`]: one of the
+//! self class's rule tags, `tags::SELF_GUARDED`; not `PKG_MANAGER`, which
+//! upgrades trueroot itself, and not yet the web tags) acting on the daemon: its tgid (`CONFIG[DAEMON_TGID]`)
 //! or an id in `SELF_IDS`. It denies with `-EPERM` (`-ENOENT` for a get of
 //! one of the daemon's own BPF objects) while `enforcing()` and
 //! enforcement is on, and reports otherwise; a stale heartbeat falls open.
+//!
+//! A lineage with none of them is never refused: every path for it returns
+//! 0. Four of its actions are recorded ([`record_only`]): a module or kexec
+//! load, the load of a [`KERNEL_PROG_TYPES`] program, and a signal that
+//! stops the daemon.
 //!
 //! The record, never the verdict, is collapsed: a process repeating one
 //! refusal within `SELF_SEEN_WINDOW_NS` of its record is counted in
@@ -24,18 +30,19 @@ use aya_ebpf::helpers::generated::{
 };
 use core::ffi::c_void;
 use trueroot_common::{
-    KIND_SELF_PROTECTION, RawSelfProtection, SELF_SEEN_WINDOW_NS, SelfId, SelfSeen, SelfSeenKey,
-    config_idx, drop_idx, self_flag, self_hook, self_kind, self_proc, tags,
+    KIND_SELF_PROTECTION, RawSelfProtection, SELF_RECORD_ONLY_BUDGET, SELF_SEEN_WINDOW_NS, SelfId,
+    SelfSeen, SelfSeenKey, TaskLineage, config_idx, drop_idx, self_flag, self_guarded, self_hook,
+    self_kind, self_proc, self_refuses, self_signal_stops,
 };
 
-use crate::events::{fill_header, reserve};
+use crate::events::{count_drop, fill_header, reserve};
 use crate::lineage::{EMPTY, lineage_get};
 use crate::maps::{SELF_IDS, SELF_SEEN, config, enforcing};
 use crate::offsets::{
-    OFF_BPF_MAP_ID, OFF_BPF_PROG_AUX, OFF_BPF_PROG_AUX_ID, OFF_DENTRY_NAME, OFF_FILE_DENTRY,
-    OFF_FILE_INODE, OFF_FILE_MODE, OFF_INODE_SB, OFF_PATH_DENTRY, OFF_PID_TASKS,
-    OFF_PROC_INODE_PID, OFF_PROC_INODE_VFS, OFF_SB_DEV, OFF_SB_MAGIC, OFF_TASK_PID_LINKS,
-    OFF_VFSMOUNT_SB, dentry_key, off, rd, tgid_of,
+    OFF_BPF_MAP_ID, OFF_BPF_PROG_AUX, OFF_BPF_PROG_AUX_ID, OFF_CRED_EUID, OFF_DENTRY_NAME,
+    OFF_FILE_DENTRY, OFF_FILE_INODE, OFF_FILE_MODE, OFF_INODE_SB, OFF_PATH_DENTRY, OFF_PID_TASKS,
+    OFF_PROC_INODE_PID, OFF_PROC_INODE_VFS, OFF_SB_DEV, OFF_SB_MAGIC, OFF_TASK_CRED,
+    OFF_TASK_PID_LINKS, OFF_VFSMOUNT_SB, dentry_key, off, rd, tgid_of,
 };
 
 const EPERM: i32 = 1;
@@ -44,11 +51,6 @@ const ENOENT: i32 = 2;
 const EFF_AUDIT: u32 = 0;
 const EFF_DENIED: u32 = 1;
 const EFF_STALE: u32 = 2;
-
-/// The tags self-protection acts on: those of the self class's rule
-/// (`tags::SELF_GUARDED`: not `PKG_MANAGER`, which upgrades trueroot
-/// itself, and not yet the web tags).
-const GUARDED: u32 = tags::SELF_GUARDED;
 
 /// `bpf()` commands: `BPF_OBJ_GET` opens any pin, so every read-write one
 /// by a tagged lineage is decided; `BPF_LINK_GET_FD_BY_ID` is the only
@@ -169,67 +171,194 @@ fn first_in_window(key: &SelfSeenKey) -> Option<u32> {
     Some(0)
 }
 
-/// The verdict on the current task acting on the daemon: 0 for a lineage
-/// without a [`GUARDED`] tag; otherwise a record (none for [`Rec::Quiet`],
-/// or for a repeat inside the window: [`first_in_window`]) and `-EPERM`
-/// while enforcing. `flags`: [`self_flag`] bits for the record.
+/// Whether a record-only record may be emitted now: at most
+/// `SELF_RECORD_ONLY_BUDGET` per hook and window over every process, root
+/// and other callers apart. The count is a `SELF_SEEN` entry of its own
+/// (tgid 0 is no caller). Not atomic, as [`first_in_window`].
+#[inline(always)]
+fn in_budget(hook: u32, root: bool) -> bool {
+    let key = SelfSeenKey {
+        tgid: 0,
+        hook,
+        target: root as u32,
+        arg: 0,
+        flags: self_flag::RECORD_ONLY,
+        effective: EFF_AUDIT,
+    };
+    // SAFETY: no arguments; available from 5.8, the floor.
+    let now = unsafe { bpf_ktime_get_boot_ns() };
+    if let Some(v) = SELF_SEEN.get_ptr_mut(&key) {
+        // SAFETY: `v` is the key's value, valid for this program run.
+        unsafe {
+            if now.wrapping_sub((*v).first_ns) >= SELF_SEEN_WINDOW_NS {
+                (*v).first_ns = now;
+                (*v).count = 0;
+            }
+            if (*v).count >= SELF_RECORD_ONLY_BUDGET {
+                return false;
+            }
+            (*v).count += 1;
+        }
+        return true;
+    }
+    let _ = SELF_SEEN.insert(
+        &key,
+        &SelfSeen {
+            first_ns: now,
+            count: 1,
+            _pad: 0,
+        },
+        0,
+    );
+    true
+}
+
+/// Whether `key` had a record within the window.
+#[inline(always)]
+fn seen_in_window(key: &SelfSeenKey) -> bool {
+    // SAFETY: no arguments; available from 5.8, the floor.
+    let now = unsafe { bpf_ktime_get_boot_ns() };
+    SELF_SEEN.get_ptr_mut(key).is_some_and(|v| {
+        // SAFETY: `v` is the key's value, valid for this program run.
+        now.wrapping_sub(unsafe { (*v).first_ns }) < SELF_SEEN_WINDOW_NS
+    })
+}
+
+/// One action of the current task, whose lineage is `l`, on `target`, as
+/// `effective`.
+struct Act<'a> {
+    task: u64,
+    l: &'a TaskLineage,
+    hook: u32,
+    target: u32,
+    arg: u32,
+    /// [`self_flag`] bits.
+    flags: u32,
+    effective: u32,
+}
+
+impl Act<'_> {
+    /// The key repeats are counted under.
+    #[inline(always)]
+    fn key(&self, by_id: bool) -> SelfSeenKey {
+        SelfSeenKey {
+            // SAFETY: no arguments.
+            tgid: (unsafe { bpf_get_current_pid_tgid() } >> 32) as u32,
+            hook: self.hook,
+            target: if by_id { 0 } else { self.target },
+            arg: if by_id { 0 } else { self.arg },
+            flags: self.flags,
+            effective: self.effective,
+        }
+    }
+
+    /// Records the action, unless it repeats `key` inside the window.
+    #[inline(always)]
+    fn record(&self, key: &SelfSeenKey) {
+        // The window is consulted before the reserve: a reserved record is
+        // stamped with a ring sequence and must be submitted (EDR item 4).
+        if let Some(suppressed) = first_in_window(key)
+            && let Some(mut ev) = reserve::<RawSelfProtection>(drop_idx::POLICY_MATCH)
+        {
+            let r = ev.as_mut_ptr();
+            // SAFETY: `r` is the zeroed reservation; `task` is the current
+            // task.
+            unsafe {
+                fill_header(
+                    &raw mut (*r).hdr,
+                    KIND_SELF_PROTECTION,
+                    size_of::<RawSelfProtection>(),
+                    self.task,
+                    self.l,
+                );
+                (*r).hook = self.hook;
+                (*r).effective = self.effective;
+                (*r).target = self.target;
+                (*r).arg = self.arg;
+                (*r).suppressed = suppressed;
+                (*r).flags = self.flags;
+            }
+            ev.submit(0);
+        }
+    }
+}
+
+/// Records an action of an unguarded lineage, which is always allowed:
+/// nothing here has a verdict to return. A repeat inside its window is
+/// counted before the budget, so one busy process does not use it up, and
+/// a process over the budget gets no `SELF_SEEN` entry, so a flood of them
+/// cannot push out the guarded keys.
+#[inline(always)]
+fn record_only(act: &Act) {
+    let key = act.key(false);
+    if !seen_in_window(&key) {
+        let cred = rd::<u64>(act.task, &OFF_TASK_CRED).unwrap_or(0);
+        if !in_budget(act.hook, rd::<u32>(cred, &OFF_CRED_EUID) == Some(0)) {
+            count_drop(drop_idx::RECORD_ONLY_LIMITED);
+            return;
+        }
+    }
+    act.record(&key);
+}
+
+/// The verdict on the current task acting on the daemon: 0 for an unguarded
+/// lineage; otherwise a record (none for [`Rec::Quiet`], or for a repeat
+/// inside the window: [`first_in_window`]) and `-EPERM` while enforcing.
+/// `flags`: [`self_flag`] bits for the record.
 ///
 /// # Safety
 /// Must run in an LSM program.
 #[inline(always)]
 unsafe fn verdict(hook: u32, target: u32, arg: u32, flags: u32, rec: Rec) -> i32 {
+    // SAFETY: per the function contract.
+    unsafe { decide(hook, target, arg, flags, rec, false) }
+}
+
+/// [`verdict`]; an unguarded lineage's action is recorded too when
+/// `watched` ([`record_only`]), and allowed either way.
+///
+/// # Safety
+/// Must run in an LSM program.
+#[inline(always)]
+unsafe fn decide(hook: u32, target: u32, arg: u32, flags: u32, rec: Rec, watched: bool) -> i32 {
     // SAFETY: no arguments; LSM programs may call it.
     let task = unsafe { bpf_get_current_task_btf() };
     // SAFETY: a `bpf_get_current_task_btf` pointer, as `lineage_get` needs.
     let lp = unsafe { lineage_get(task) };
     // SAFETY: a non-null lineage pointer is valid for this program run.
     let l = lp.map_or(EMPTY, |p| unsafe { *p });
-    if l.tags & GUARDED == 0 {
+    let mut act = Act {
+        task: task as u64,
+        l: &l,
+        hook,
+        target,
+        arg,
+        flags,
+        effective: EFF_AUDIT,
+    };
+    if !self_guarded(l.tags) {
+        if watched {
+            act.flags |= self_flag::RECORD_ONLY;
+            record_only(&act);
+        }
+        // Allowed on every path, and the enforce setting is not read.
         return 0;
     }
-    let effective = if config(config_idx::ENFORCE_ENABLED) != 1 {
+    act.effective = if config(config_idx::ENFORCE_ENABLED) != 1 {
         EFF_AUDIT
     } else if enforcing() {
         EFF_DENIED
     } else {
         EFF_STALE
     };
-    let by_id = rec == Rec::ById;
-    let key = SelfSeenKey {
-        // SAFETY: no arguments.
-        tgid: (unsafe { bpf_get_current_pid_tgid() } >> 32) as u32,
-        hook,
-        target: if by_id { 0 } else { target },
-        arg: if by_id { 0 } else { arg },
-        flags,
-        effective,
-    };
-    // The window is consulted before the reserve: a reserved record is
-    // stamped with a ring sequence and must be submitted (EDR item 4).
-    if rec != Rec::Quiet
-        && let Some(suppressed) = first_in_window(&key)
-        && let Some(mut ev) = reserve::<RawSelfProtection>(drop_idx::POLICY_MATCH)
-    {
-        let r = ev.as_mut_ptr();
-        // SAFETY: `r` is the zeroed reservation; `task` is the current task.
-        unsafe {
-            fill_header(
-                &raw mut (*r).hdr,
-                KIND_SELF_PROTECTION,
-                size_of::<RawSelfProtection>(),
-                task as u64,
-                &l,
-            );
-            (*r).hook = hook;
-            (*r).effective = effective;
-            (*r).target = target;
-            (*r).arg = arg;
-            (*r).suppressed = suppressed;
-            (*r).flags = flags;
-        }
-        ev.submit(0);
+    if rec != Rec::Quiet {
+        act.record(&act.key(rec == Rec::ById));
     }
-    if effective == EFF_DENIED { -EPERM } else { 0 }
+    if self_refuses(l.tags, act.effective) {
+        -EPERM
+    } else {
+        0
+    }
 }
 
 /// [`verdict`] for a get of one of the daemon's own BPF objects: refused
@@ -248,7 +377,9 @@ unsafe fn hidden(hook: u32, target: u32, arg: u32) -> i32 {
     }
 }
 
-/// `task_kill`: any signal but 0 to a thread of the daemon.
+/// `task_kill`: any signal but 0 to a thread of the daemon. From an
+/// unguarded lineage, one that stops the daemon ([`self_signal_stops`]) is
+/// recorded; the daemon's own are not.
 ///
 /// # Safety
 /// `p` must be the hook's `struct task_struct *`; LSM program only.
@@ -258,8 +389,12 @@ pub unsafe fn on_kill(p: u64, sig: i32) -> i32 {
     if d == 0 || sig == 0 || tgid_of(p) != d {
         return 0;
     }
+    let sig = sig as u32;
+    // SAFETY: no arguments.
+    let from = (unsafe { bpf_get_current_pid_tgid() } >> 32) as u32;
+    let watched = from != d && self_signal_stops(sig);
     // SAFETY: per the function contract.
-    unsafe { verdict(self_hook::TASK_KILL, d, sig as u32, 0, Rec::Each) }
+    unsafe { decide(self_hook::TASK_KILL, d, sig, 0, Rec::Each, watched) }
 }
 
 /// `ptrace_access_check`: any mode against the daemon (ptrace, and the
@@ -331,7 +466,7 @@ pub unsafe fn on_bpf(cmd: u32, attr: u64) -> i32 {
                 return 0;
             }
             // SAFETY: per the function contract.
-            return unsafe { verdict(self_hook::BPF, t, cmd, probe_shape(attr), Rec::Each) };
+            return unsafe { decide(self_hook::BPF, t, cmd, probe_shape(attr), Rec::Each, true) };
         }
         _ => return 0,
     };
@@ -409,7 +544,7 @@ pub unsafe fn on_kernel_read_file(id: u32) -> i32 {
         return 0;
     }
     // SAFETY: per the function contract.
-    unsafe { verdict(self_hook::KERNEL_READ_FILE, id, 0, 0, Rec::Each) }
+    unsafe { decide(self_hook::KERNEL_READ_FILE, id, 0, 0, Rec::Each, true) }
 }
 
 /// `kernel_load_data`: a module or kexec image from memory (`init_module`,
@@ -423,7 +558,7 @@ pub unsafe fn on_kernel_load_data(id: u32) -> i32 {
         return 0;
     }
     // SAFETY: per the function contract.
-    unsafe { verdict(self_hook::KERNEL_LOAD_DATA, id, 0, 0, Rec::Each) }
+    unsafe { decide(self_hook::KERNEL_LOAD_DATA, id, 0, 0, Rec::Each, true) }
 }
 
 /// `PROC_SUPER_MAGIC`: `s_magic` of every procfs superblock.

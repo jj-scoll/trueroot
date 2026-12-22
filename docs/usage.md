@@ -278,7 +278,7 @@ These parts stay off until you set their key:
 | File integrity | `fim_enabled = true` | [limitations](limitations.md#file-integrity) |
 | Antivirus | `av_enabled = true` | [limitations](limitations.md#antivirus) |
 | Sigma rules, and the web burst alert | `sigma_rules_dir = "<directory>"` | [limitations](limitations.md#detection-and-forward-feed) |
-| Alert and coverage feed for a log shipper | `forward_dir = "<directory>"` | [limitations](limitations.md#detection-and-forward-feed) |
+| Alert and coverage feed for a log shipper, tested with Wazuh 5.0.0; 4.x loses lines | `forward_dir = "<directory>"` | [limitations](limitations.md#detection-and-forward-feed) |
 | Blocking by policy rules | `enforce_enabled = true`, and more | [policy](policy.md) |
 | Self-protection refusals | `enforce_enabled = true` (T2 only), whatever mode the rules have | [limitations](limitations.md#self-protection) |
 | `kill-lineage` | `response_enabled = true` | [limitations](limitations.md#response-kill-lineage) |

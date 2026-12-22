@@ -1215,6 +1215,7 @@ fn explain_renders_launch_guard_and_self_protection() {
         target: "daemon pid 812, signal 15".into(),
         suppressed: 0,
         probe_shaped: false,
+        record_only: false,
     });
     let self_id = EventId::new_at(at("12:00:05"));
     h.submit(Event::self_protection(

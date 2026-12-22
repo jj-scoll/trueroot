@@ -34,6 +34,7 @@ pub const TABLE: &[(&str, Class)] = &[
     ("drops.ancestor_walk_truncated", Class::Loss),
     ("drops.dir_walk_truncated", Class::Loss),
     ("drops.file_change", Class::Loss),
+    ("drops.record_only_limited", Class::Loss),
     ("drops.seq_gap", Class::Loss),
     ("pipeline.decode_drops.truncated", Class::Loss),
     ("pipeline.decode_drops.unknown_kind", Class::Loss),

@@ -461,7 +461,7 @@ fn unresolve(
 ) -> Result<(), LoadError> {
     let optional_offset = btf::OFFSETS
         .iter()
-        .any(|(g, need, _)| *g == global && *need == btf::Need::Optional);
+        .any(|(g, need, _)| *g == global && *need != btf::Need::Core);
     let (values, unresolved) = if optional_offset {
         (&mut offsets.values, &mut offsets.unresolved)
     } else {
@@ -3140,6 +3140,13 @@ mod tests {
             "{why}"
         );
         assert_eq!(offsets, fresh().0);
+
+        // One its reader checks is withheld the same way.
+        let (mut offsets, mut args) = fresh();
+        offsets.values.push(("OFF_TASK_LOGINUID", 8));
+        unresolve("OFF_TASK_LOGINUID", &mut offsets, &mut args).unwrap();
+        assert_eq!(offsets.values[1], ("OFF_TASK_LOGINUID", btf::UNRESOLVED));
+        assert_eq!(offsets.unresolved.len(), 1);
 
         for global in ["OFF_TASK_PID", "ARG_NOPE"] {
             let (mut offsets, mut args) = fresh();

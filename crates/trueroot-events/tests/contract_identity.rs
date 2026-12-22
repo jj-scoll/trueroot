@@ -108,6 +108,7 @@ fn derived_severities() {
         ("response_thaw_lineage", 21),
         ("self_protection", 73),
         ("self_protection_probe", 21),
+        ("self_protection_record_only", 21),
         ("sigma_match", 73),
         ("web_burst", 73),
     ];

@@ -898,7 +898,9 @@ have denied".
 
 - **Freezing the daemon is reported and undone, not prevented.** Untagged
   root can SIGSTOP the daemon. Until the watchdog's next pass (every 10 s)
-  nothing is recorded, and events beyond what the ring buffers hold are lost.
+  nothing is written, and events beyond what the ring buffers hold are lost.
+  At T2 the signal itself is one of those records (next item): the daemon
+  writes it if it runs again, not if it is killed first.
   Every pass that finds it stopped says so in the journal, and the feeds get
   an event about once a minute, but the daemon is restarted at most once an
   hour. Each pass is a sample of a few seconds at most: a freeze that falls
@@ -907,6 +909,47 @@ have denied".
   too. The watchdog's event goes to the ECS and forward feeds, not to the
   store, so `trueroot coverage` does not show it; it carries `tier`,
   `tier_reasons` and `tamper`, and its counters are zero because it has none.
+
+- **Untagged root is recorded in four places, never refused.** At T2, a
+  process outside every guarded lineage (no `AGENT`, `PKG_INSTALL`,
+  `AGENT_UNSAFE_LAUNCH`, `ORPHAN_OF` or `HANDOFF` tag) that loads a kernel
+  module, a kexec image or a BPF program of the types below, or sends the
+  daemon a signal that stops it, leaves a `self_protection` record with
+  `record_only: true`, mode audit, severity low
+  (`selfprot_untagged_recorded`). The action goes ahead whatever
+  `enforce_enabled` says. The limits:
+  - It is an indicator, and it says what was asked for, not that it worked:
+    the kernel can still refuse the load. Some kernels (6.8 and 7.0, by
+    their source) ask the `bpf` hook before they check privileges, so an
+    ordinary user's failed attempt leaves a record too. There, any user who
+    may call `bpf(2)` can put up to 32 low alerts per 10 s on the alert
+    feed, and turn coverage `degraded` by going over that. The record names
+    the process, not the module.
+  - Routine loads are recorded as well: `modprobe` started by udev or the
+    kernel, systemd's and container runtimes' cgroup programs, trueroot's
+    own programs as it starts. There is no allow list, since a name proves
+    nothing. Repeats by one process are collapsed as for refusals, and each
+    hook leaves at most 32 records in 10 s for root and 32 for everyone
+    else. What is over that is counted in `drops.record_only_limited`, and
+    coverage reads `degraded` when it rises. A burst of module loads at
+    boot can do that.
+  - Root here is effective uid 0 in the initial user namespace, whatever
+    its capabilities. Uid 0 in a container without a user namespace of its
+    own shares root's 32: where the kernel asks the hook first (above) and
+    seccomp lets the container call `bpf(2)`, its failed loads can use
+    them up, and the host's root is then only counted. A `modprobe` the
+    kernel starts for a user (autoload) counts as root's too.
+  - The record of a signal that ends the daemon (SIGTERM, SIGKILL) is best
+    effort: the daemon may be gone before it reads it. systemd stopping the
+    unit sends such a signal. A reload (SIGHUP) is not recorded.
+  - Nothing else untagged root does is recorded by these hooks. No such
+    record is left by a write to `cgroup.kill` or `cgroup.freeze` of the
+    daemon's cgroup, neither of which passes the signal hook (read in the
+    kernel source at 5.14, 6.8 and 7.0; not tested), by a ptrace of the
+    daemon, by opening its maps, programs or links, or by unmounting the
+    bpffs that holds its pins. The watchdog and the tamper check may still
+    report the effect (a daemon that is dead, traced or hung, a missing
+    link pin), but not who caused it.
 
 - **A hang shows only through the heartbeat.** At tier Tx the daemon has no
   heartbeat, so the watchdog reports it when it is stopped or traced, but not
@@ -950,7 +993,8 @@ have denied".
   - Firmware, IMA policy and certificate reads pass (ids 1, 5, 6).
   - Lockdown requests (`locked_down`) are not decided. tracefs probe
     events and the pins' bpffs are, below.
-  - Untagged root is not decided at all (the threat model trusts it).
+  - Untagged root is never refused (the threat model trusts it); its loads
+    are recorded, above.
   False denies: a tagged `bpftrace` or `perf` with BPF, and tagged tc or
   XDP tooling (`tc ... bpf`, `ip link ... xdp`), are refused, which is
   wrong for an agent that legitimately traces or shapes traffic. Tagged
@@ -1132,7 +1176,7 @@ have denied".
 ## Ring-buffer loss detection (EDR item 4)
 
 Every record the kernel reserves in `EVENTS` carries a per-CPU sequence in
-`EventHeader.seq` (`RAW_VERSION` 4): `(cpu << 22) | counter`, from that
+`EventHeader.seq` (since `RAW_VERSION` 4): `(cpu << 22) | counter`, from that
 CPU's `SEQ` slot, taken only after the reserve succeeded. The ring reader
 counts a sequence that never arrives in `drops.seq_gap` and raises
 `tamper: ring_gap` on the tick it rises (`ring_gap_detected`). It is
@@ -1562,6 +1606,24 @@ A failed sentinel raises `tamper: trace_view_filtered` or
   the feed is closed the store, the hooks and the heartbeat keep running,
   and `status` keeps exiting 1 until a write succeeds again.
 
+## Login user (`user.audit`)
+
+An exec event carries the kernel's audit login uid (`user.audit.id`) and
+audit session (`user.audit.session_id`), so a command run after `sudo -i`
+still names who logged in (`exec_names_login_user`).
+
+- **It can be changed.** PAM sets it at login. After that, root with
+  `CAP_AUDIT_CONTROL` can set it to anything, and a process in no login yet
+  can set it once without privilege, unless audit rules make it immutable
+  (`auditctl --loginuid-immutable`). Read it as attribution, not proof.
+- **Absent is normal.** A service, a timer and anything else no login
+  started has none, and neither does a login whose PAM stack lacks
+  `pam_loginuid`. On a kernel without `CONFIG_AUDIT` it is always absent; the
+  daemon logs the unresolved offset once at start and loses nothing else.
+- **Numeric, and on exec events only.** The name is not looked up, and exit,
+  policy, network and self-protection events do not carry it: join on
+  `process.entity_id`. Where the login came from is not recorded.
+
 ## Host, agent and severity fields
 
 Every event carries `host.name`, `host.id`, `agent.type` (`trueroot`) and
@@ -1648,15 +1710,91 @@ code, not measured on a server.
 does, with the caller in place of root as the required owner, and reports
 each file's class and how many rules the kernel hook could express.
 
-A Wazuh agent can ship the forward feed with this `ossec.conf` block
-(**unverified against a Wazuh 5.0 agent**, O10):
+A Wazuh agent can ship the forward feed with this block in its `ossec.conf`,
+inside `<ossec_config>`:
 
 ```xml
 <localfile>
   <log_format>json</log_format>
   <location>/var/log/trueroot/forward/events-*.jsonl</location>
+  <only-future-events>no</only-future-events>
 </localfile>
 ```
+
+Restart the agent after this change. Lines already in the feed files at that
+moment are not sent, only what is added later.
+
+`deploy/wazuh/test-delivery.sh` tests it against a Wazuh **5.0.0** agent,
+manager and indexer in containers, with events written by the daemon's own
+sink. No test ran on a server. What it shows for 5.0.0:
+
+- **Lines arrive once and unchanged**, also across chunks, at the change of
+  day, and after trueroot restarts. 300 lines written while the manager was
+  stopped for some minutes arrived later.
+- **A longer outage of the manager loses lines.** This is read from Wazuh's
+  source and documentation, not tested. The agent goes on reading the feed and
+  keeps the lines in memory: 1024 in the log collector's queue
+  (`logcollector.queue_size`), and up to 4 MB, by default, in the agent's send
+  buffer. A line that does not fit is dropped, with a warning in the agent's
+  `ossec.log`. A reboot or a restart of the agent loses what is still in
+  memory. The agent does not read those lines again; they stay in the feed
+  files until trueroot removes the old chunks. The same queue can overflow without an
+  outage, when many lines are read at once, such as the backlog after the agent
+  was stopped. To raise the limit, set for example
+  `logcollector.queue_size=20000` (128 to 220000) in the agent's
+  `/var/ossec/etc/local_internal_options.conf` and restart the agent. A larger
+  queue takes more memory and moves the limit; it does not remove it.
+- **Wazuh 5.0 needs our decoders and rule.** Without them it receives the
+  lines and keeps none of them as an event or a finding. The files are in
+  `deploy/wazuh/`, and the script shows the API calls that load them: two
+  integrations, a decoder in each, the rule, the root decoder in the space's
+  policy, promotion from draft to test to custom, and a detector on
+  `wazuh-events-v5-security`. Then each alert raises one finding, all at level
+  `high`; trueroot's own severity is in `event.severity`. A coverage report
+  becomes an event only. Do not run these calls as they are on a server with
+  custom content: they promote everything that is in draft, not only our files,
+  and replace the root decoder of the custom policy.
+- **Most of `lineage` is not searchable there.** The Wazuh schema has no such
+  field. The decoder keeps the reason in `event.reason` and the tags in
+  `tags`; the rest is only in `event.original`.
+- **Each event names its host twice**: Wazuh's agent name in
+  `wazuh.agent.name`, and trueroot's `host.name` and `host.id`.
+- **The agent can read the feed.** Its files are 0600 and owned by root, and
+  the agent's log collector runs as root.
+- **Lines are skipped when a chunk begins while the agent is stopped.** The
+  agent starts at the end of a file it has not seen before, so what that chunk
+  holds by then stays on the host only. A chunk begins at 00:00 UTC, when the
+  last one is full, and at the first event after a boot on a new day. Without
+  `<only-future-events>no</only-future-events>` the agent also skips what was
+  added to a chunk it knows.
+- **A line over 65279 bytes is dropped**, with an error in the agent's log for
+  the first one. From the code, an ordinary alert stays below that. The report
+  of a `kill-lineage` with many long program paths can pass it, and so can a
+  coverage report with very long lists. trueroot does not cap the line.
+
+**Wazuh 4.x loses lines at every new chunk.** Checked by hand on **4.14.12**,
+manager and agent only, with the same block:
+
+- The agent looks for new files every 64 seconds and starts at the end of each
+  one it finds, whatever `<only-future-events>` says. Of 300 lines written
+  within a minute over six small chunks, 70 arrived. With
+  `logcollector.vcheck_files=1` in the agent's `local_internal_options.conf`,
+  and the agent restarted, it was 257 of 300, and 11 of 12 at the change of
+  day. So the first alerts of a day can be missing in Wazuh; they stay in the
+  feed and the store on the host.
+- Within a chunk the agent knows, lines arrive once and unchanged, also after
+  the agent or the manager was away for some minutes. The 65279 byte limit and
+  `logcollector.queue_size`, with its default and range, are the same. The
+  agent warns only once, at the first line it drops from a full queue.
+- 4.x decodes the JSON by itself, `lineage` included, but raises no alert until
+  `deploy/wazuh/rule-trueroot-4.x.xml` is in the manager's `local_rules.xml`
+  and the manager is restarted.
+- **Alerts about a file probably do not reach the indexer or the dashboard.**
+  Verified in the 4.14.12 source: its index template maps `data.file` as a
+  plain `keyword`, while `file_change`, `av_match`, `policy_match` and the
+  antivirus action alerts carry `file` as an object. Inferred and not tested,
+  since no 4.x indexer ran: the indexer rejects such an alert as a whole. It is
+  in the manager's `alerts.json` either way.
 
 - **Detection observes; it never denies.** A `sigma_match` is an audit
   alert. The kernel verdicts do not wait for it.
