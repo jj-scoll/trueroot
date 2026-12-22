@@ -38,6 +38,17 @@ Exit codes:
   70  other error (corrupt store)
   77  permission denied: the store is root-only, run with sudo";
 
+const BUNDLE_EXIT: &str = "\
+Secrets are masked by pattern, which can miss one: look through a bundle
+before sharing it.
+
+Exit codes:
+  0   written, with every section complete
+  1   written, but a section failed or ran out of time (see manifest.json)
+  2   --since is not a duration
+  70  nothing written: the output exists, or writing it failed
+  77  permission denied creating the output";
+
 const PLAN_EXIT: &str = "\
 Exit codes:
   0   replayed, and all of these hold (whatever the replay would deny):
@@ -186,6 +197,21 @@ enum Cmd {
     Explain {
         /// The event id (UUID v7), as in the ECS log's `event.id`.
         event_id: String,
+        #[arg(long, default_value = config::DEFAULT_PATH)]
+        config: PathBuf,
+    },
+    /// Collect a support and triage bundle: agent and host facts, processes,
+    /// sockets, units and recent alerts (needs root; reads only, sends
+    /// nothing).
+    #[command(after_help = BUNDLE_EXIT)]
+    Bundle {
+        /// The file to create, mode 0600; it must not exist. Default:
+        /// `trueroot-bundle-<UTC time>.tar.gz` in the current directory.
+        #[arg(long, short)]
+        output: Option<PathBuf>,
+        /// How far back the alerts and the journal go: 90s, 15m, 4h or 7d.
+        #[arg(long, default_value = "24h")]
+        since: String,
         #[arg(long, default_value = config::DEFAULT_PATH)]
         config: PathBuf,
     },
@@ -717,6 +743,12 @@ fn main() -> ExitCode {
         Cmd::Explain { event_id, config } => {
             return run_cli(&config, |c| cli::explain::run(c, &event_id));
         }
+        // Not `run_cli`: a config that does not load must not stop it.
+        Cmd::Bundle {
+            output,
+            since,
+            config,
+        } => return ExitCode::from(cli::bundle::run(&config, output, &since)),
         Cmd::Plan {
             since,
             policy,
