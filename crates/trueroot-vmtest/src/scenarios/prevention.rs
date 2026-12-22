@@ -22,6 +22,7 @@ use super::policy::{
     LT_PMSH, apply, begin_with, effective, file_path, is_policy, remove_dir, rule_id, sh_in, write,
 };
 use super::{LEGS, NIXOS, Scenario, T2_LEGS};
+use crate::bench::arms::alive;
 use crate::bench::workloads::net_storm::{ns_per_run, read_stats_of};
 use crate::ctx::{Ctx, DaemonGuard};
 
@@ -3600,19 +3601,12 @@ fn selfprot_stale_tgid_expires(ctx: &Ctx) -> Result<()> {
         out.status,
         String::from_utf8_lossy(&out.stderr).trim()
     );
-    let alive = || {
-        fs::read_to_string(format!("/proc/{old}/stat")).is_ok_and(|s| {
-            s.rsplit(')')
-                .next()
-                .is_some_and(|t| !t.trim_start().starts_with('Z'))
-        })
-    };
     let (_, got) = helper_in(AGENT, &format!("kill TERM {old}"))?;
     let at = killed.elapsed();
     println!("tagged SIGTERM {at:?} after the crash: {got}");
     ensure!(at < std::time::Duration::from_secs(2), "too slow: {at:?}");
     ensure!(got == "EPERM", "tagged SIGTERM to the old pid: {got}");
-    ensure!(alive(), "the sleeper died");
+    ensure!(alive(old), "the sleeper died");
     let (_, got) = helper_in(AGENT, &format!("kill 0 {old}"))?;
     ensure!(got == "ok", "tagged kill -0: {got}");
 
@@ -3623,10 +3617,13 @@ fn selfprot_stale_tgid_expires(ctx: &Ctx) -> Result<()> {
         killed.elapsed()
     );
     let deadline = Instant::now() + std::time::Duration::from_secs(2);
-    while alive() && Instant::now() < deadline {
+    // `gone` is the answer that ended the wait: the process is reaped by
+    // someone else, so a second look sees a later state.
+    let mut gone = !alive(old);
+    while !gone && Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(50));
+        gone = !alive(old);
     }
-    let gone = !alive();
     // What held the pid when the SIGTERM did not take: a pending or ignored
     // signal, a kernel wait, or a different process on a reused pid.
     let mut why = String::new();
