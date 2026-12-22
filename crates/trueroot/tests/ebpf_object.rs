@@ -25,15 +25,17 @@ fn object_declares_every_contract_map() {
         );
     }
     // 49 + LAUNCH_UNITS_A/B (K2 6(b)) + WEB_UNITS (web-runtime slice 4)
-    // + SUFFIX_KEY (slice 5) + SEQ (EDR item 4) + SELF_SEEN (self-protection
+    // + SEQ (EDR item 4) + SELF_SEEN (self-protection
     // relief iii-b) + UNTAGGED_OBJ_A/B (issue #83) + XCOUNT (item 8 C)
     // + AV_DENY, AV_CONFIG and AV_DROPS (W2).
-    assert_eq!(maps::ALL.len(), 61);
+    assert_eq!(maps::ALL.len(), 60);
     assert!(maps::ALL.contains(&maps::XCOUNT));
     assert!(maps::ALL.contains(&maps::SELF_SEEN));
     assert!(maps::ALL.contains(&maps::WEB_UNITS));
     assert!(maps::ALL.contains(&maps::SEQ));
-    assert!(maps::ALL.contains(&maps::SUFFIX_KEY));
+    // The suffix scan's key is on the stack: in a per-CPU map a scan that
+    // preempts another on the same CPU replaces the other's key.
+    assert!(!defined.contains(&"SUFFIX_KEY"));
     for m in [maps::FIM_INODE, maps::FIM_DIR] {
         assert!(maps::ALL.contains(&m), "{m} not in maps::ALL");
     }

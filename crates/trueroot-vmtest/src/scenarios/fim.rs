@@ -119,6 +119,11 @@ pub const SCENARIOS: &[Scenario] = &[
         run: tagged_pkg_manager_is_finding,
     },
     Scenario {
+        name: "fim_pam_module_replaced",
+        distros: &[],
+        run: pam_module_replaced,
+    },
+    Scenario {
         name: "fim_setattr_values",
         distros: &[],
         run: setattr_values,
@@ -1728,6 +1733,51 @@ fn tagged_pkg_manager_is_finding(ctx: &Ctx) -> Result<()> {
             && rule_of(&e) == Some("fim.unexpected_change")
             && reason.contains("carries the tag"),
         "not a rule-3 finding: {} reason={reason:?}",
+        summary(&e)
+    );
+    stop(d)?;
+    clean()
+}
+
+/// The default `pam-modules` set, moved below the work directory, over fake
+/// modules: one that root's shell replaces by rename is a finding, one that a
+/// package manager alone replaces is accepted.
+fn pam_module_replaced(ctx: &Ctx) -> Result<()> {
+    const DIR: &str = "usr/lib/x86_64-linux-gnu/security";
+    clean()?;
+    install_fixtures()?;
+    copy_exe("/bin/sh", LT_PMSH, 0o755)?;
+    ctx.install_test_catalogue(&catalogue());
+    let by_hand = put(&format!("{DIR}/pam_byhand.so"), b"not a module\n")?;
+    let by_pkg = put(&format!("{DIR}/pam_bypkg.so"), b"not a module\n")?;
+    let shipped = include_str!("../../../trueroot/assets/fim.toml");
+    let watch = shipped.replace("\"/", &format!("\"{WORK}/"));
+    let d = begin(ctx, NO_RESCAN, &watch)?;
+
+    let replace = |sh: &str, path: &str| -> Result<()> {
+        let cmd = format!("echo replaced > {path}.new && mv {path}.new {path}; exit $?");
+        let (_, code, err) = sh_in(sh, &cmd)?;
+        ensure!(code == 0, "{sh} replacing {path} exited {code}: {err}");
+        Ok(())
+    };
+    replace("/bin/sh", &by_hand)?;
+    let e = one_change(ctx, &by_hand)?;
+    println!("by hand: {}", summary(&e));
+    ensure!(
+        fim_of(&e).set == "pam-modules"
+            && fim_of(&e).verdict == FimVerdict::Finding
+            && rule_of(&e) == Some("fim.unexpected_change"),
+        "a replaced module is not a finding: {}",
+        summary(&e)
+    );
+    replace(LT_PMSH, &by_pkg)?;
+    let e = one_change(ctx, &by_pkg)?;
+    println!("by package manager: {}", summary(&e));
+    ensure!(
+        fim_of(&e).set == "pam-modules"
+            && fim_of(&e).verdict != FimVerdict::Finding
+            && rule_of(&e).is_none(),
+        "a package manager's replacement is not accepted: {}",
         summary(&e)
     );
     stop(d)?;

@@ -15,7 +15,8 @@ nix develop -c cargo xtask dist --target x86_64-unknown-linux-musl
 
 This writes a static binary to
 `target/x86_64-unknown-linux-musl/release/trueroot`. Without `--target` it
-builds both targets.
+builds both targets, x86_64 and ARM64 (aarch64). The ARM64 build has never
+been run in a test.
 
 ## Install and run (systemd)
 
@@ -63,7 +64,8 @@ sudo systemctl enable --now trueroot.service trueroot-watchdog.timer
 Every 10 seconds the watchdog unpins trueroot's BPF links if the daemon is
 dead and its heartbeat stale, so the host fails open. No file under
 `/etc/trueroot` is required: without one the daemon uses its built-in
-config, tag catalogue and policy.
+config, tag catalogue and policy. Read [Off by default](#off-by-default) to
+see what that leaves out.
 
 On NixOS, use the flake's module:
 
@@ -94,14 +96,38 @@ options and exit codes.
 | `sigs` | List, import or remove antivirus (YARA) rule files |
 | `quarantine` | List, add, restore or purge quarantined files |
 | `fim` | File integrity: findings, the watch set and the baseline |
-| `kill-lineage` | Kill every process of an agent session |
-| `freeze` / `thaw` | Freeze, or thaw, every process of an agent session |
-| `isolate` | Isolate the host from the network, renew the isolation or release it |
+| `kill-lineage` | Kill every process of an agent session (dry run by default) |
+| `freeze` / `thaw` | Planned: freeze, or thaw, every process of an agent session |
+| `isolate` | Planned: isolate the host from the network, renew the isolation or release it |
 
-The response commands (`kill-lineage`, `freeze`, `isolate`) are dry runs
-until the config sets `response_enabled = true`. `sudo trueroot status` exits
-0 when the daemon is alive at T2, 1 below T2 or with a stale heartbeat, and 3
-when it is not running.
+`sudo trueroot status` exits 0 when the daemon is healthy at T2 and 3 when it
+is not running. It exits 1 below T2, with a stale heartbeat, or when a part
+that is turned on is not working: the event pipeline, a feed, the Sigma rules
+or the antivirus scanner. A stock Ubuntu 24.04 host starts at T1, so `status`
+exits 1 there until you [turn on BPF-LSM](requirements.md). It exits 70 when
+the status file cannot be read and 77 when you lack permission to read it.
+
+### Response commands
+
+Of these commands, only `kill-lineage` can act today. `response_enabled` is
+`false` by default. `quarantine` is separate and does not depend on it.
+
+| Command | `response_enabled = false` | `response_enabled = true` |
+|---|---|---|
+| `kill-lineage` | Dry run: lists the session's processes | Kills them (`--dry-run` only lists them) |
+| `freeze` | Dry run: lists the session's processes | Refused (`--dry-run` still lists them) |
+| `thaw` | Dry run: lists the session's processes | Refused |
+| `isolate` | Dry run: changes nothing | Refused (`--dry-run` still changes nothing) |
+| `isolate --renew`, `isolate --release` | Dry run: changes nothing | Refused |
+
+Where the table says refused, the command prints `not implemented in this
+build` and exits 1. A dry run exits 0 and prints `completed (audit)`. For
+`isolate`, that does not mean the host is isolated.
+
+Every response command, dry run or not, is also refused when trueroot has no
+sensor loaded (tier Tx), or when it is run from a process that carries a tag.
+An unknown session, or a kill that does not finish, also exits 1, with its own
+message.
 
 ## Explain an event
 
@@ -150,7 +176,7 @@ Tags
 | What | Default path | Retention |
 |---|---|---|
 | ECS JSON lines | `/var/log/trueroot/ecs/events-YYYY-MM-DD.N.jsonl` | 3 days, 512 MiB cap, 64 MiB chunks |
-| SQLite event store | `/var/lib/trueroot/store/events-YYYY-MM-DD.db` | 30 days |
+| SQLite event store | `/var/lib/trueroot/store/events-YYYY-MM-DD.db` | 30 days or 2 GiB, whichever comes first; today's file is never deleted |
 | Daemon status | `/run/trueroot/status.json` | rewritten every heartbeat |
 
 Each line in the ECS feed is one event. Process events carry `lineage.tags`,
@@ -171,3 +197,24 @@ The daemon reads `/etc/trueroot/config.toml` (override with
 are ignored. The key defaults are in `crates/trueroot/src/config.rs`.
 [docs/config.md](config.md) covers the timing keys, their units and
 their clamps.
+
+### Off by default
+
+With no config file, trueroot tags processes, records program starts and
+network connections, and checks tagged processes against the shipped policy.
+These parts stay off until you set their key:
+
+| Part | Key that turns it on | Limits |
+|---|---|---|
+| File integrity | `fim_enabled = true` | [limitations](limitations.md#file-integrity) |
+| Antivirus | `av_enabled = true` | [limitations](limitations.md#antivirus) |
+| Sigma rules, and the web burst alert | `sigma_rules_dir = "<directory>"` | [limitations](limitations.md#detection-and-forward-feed) |
+| Alert and coverage feed for a log shipper | `forward_dir = "<directory>"` | [limitations](limitations.md#detection-and-forward-feed) |
+| Blocking by policy rules | `enforce_enabled = true`, and more | [policy](policy.md) |
+| Self-protection refusals | `enforce_enabled = true` (T2 only), whatever mode the rules have | [limitations](limitations.md#self-protection) |
+| `kill-lineage` | `response_enabled = true` | [limitations](limitations.md#response-kill-lineage) |
+
+The shipped policy covers processes started by an AI agent, a package install
+or a web server. Someone who logs in over SSH has none of those tags. Their
+commands and connections are recorded, but no policy rule raises an alert,
+unless they start something that gets a tag, such as `npm install`.

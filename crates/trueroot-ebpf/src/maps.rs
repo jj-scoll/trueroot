@@ -219,11 +219,6 @@ pub static SELF_SEEN: LruHashMap<SelfSeenKey, SelfSeen, 4096> = LruHashMap::new(
 #[btf_map]
 pub static ARGV_WORK: PerCpuArray<ArgvWork, 1> = PerCpuArray::new();
 
-/// The `NAMED` key `policy::suffix_hit` builds. On the stack it took
-/// `file_open`'s three frames to 544 bytes on debian12 (limit 512).
-#[btf_map]
-pub static SUFFIX_KEY: PerCpuArray<NameKey, 1> = PerCpuArray::new();
-
 /// W3. Watched objects by inode (plan D5: 16 384).
 #[btf_map]
 pub static FIM_INODE: HashMap<InodeKey, FimWatch, 16384> = HashMap::new();

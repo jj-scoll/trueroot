@@ -19,6 +19,7 @@ pub mod forward;
 pub mod heartbeat;
 pub mod integrity;
 pub mod kallsyms;
+pub mod kernel_fix;
 pub mod kernel_maps;
 pub mod loader;
 pub mod net_flows;

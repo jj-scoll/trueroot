@@ -113,7 +113,12 @@ pub const CLAIMS: &[(&str, &[&str])] = &[
     ),
     (
         "prevention",
-        &["crates/trueroot-vmtest/src/scenarios/prevention.rs"],
+        &[
+            "crates/trueroot-vmtest/src/scenarios/prevention.rs",
+            "crates/trueroot-vmtest/src/suffix_race.rs",
+            // `alive`, which `response.rs` uses too.
+            "crates/trueroot-vmtest/src/bench/arms.rs",
+        ],
     ),
     // The web scenarios start the `webd` fixture and install the web pack.
     (
@@ -121,6 +126,7 @@ pub const CLAIMS: &[(&str, &[&str])] = &[
         &[
             "crates/trueroot-vmtest/src/scenarios/response.rs",
             "crates/trueroot-vmtest/src/bomb.rs",
+            "crates/trueroot-vmtest/src/bench/arms.rs",
             "crates/trueroot/src/cli/response.rs",
         ],
     ),
@@ -183,6 +189,7 @@ pub const RUN_ALL: &[&str] = &[
     "crates/trueroot/src/heartbeat.rs",
     "crates/trueroot/src/integrity.rs",
     "crates/trueroot/src/kallsyms.rs",
+    "crates/trueroot/src/kernel_fix.rs",
     "crates/trueroot/src/kernel_maps.rs",
     "crates/trueroot/src/loader.rs",
     "crates/trueroot/src/net_flows.rs",

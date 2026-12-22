@@ -171,6 +171,25 @@ Until a VM run on each leg, the item-5 cases (`environ` through
 fedora (7.2) read `/proc/<daemon>/environ` despite the ptrace hook's
 `denied` record before `proc_file_open` existed.
 
+**Refused at start.** Three conditions are found before the sensor's programs
+load, and no VM leg has any of them, so they are covered by unit tests
+(`crates/trueroot/tests/kernel_fix.rs`, `crates/trueroot/tests/probe.rs`) and
+have no row above. `refused_kernel_removes_all_pins` also runs the first one,
+with a test switch in place of such a kernel:
+
+- A kernel known to lack the fix for CVE-2026-72110: nothing is loaded, tier
+  `Tx`, one error naming the CVE and the first fixed build, and
+  `kernel_check` in `status.json` says `affected`. Everything an earlier
+  daemon left pinned is removed. With `allow_affected_kernel = true` the daemon
+  loads, warns, and says so in the reasons in `status.json` and coverage events.
+- A minimal fentry program that cannot attach: `Tx` with the error. If only
+  an LSM program cannot attach, `T1` with the error.
+- `lockdown=confidentiality`: `Tx`; the kernel rejects every program that
+  reads kernel memory.
+
+`expect_tier_exit_codes` checks that no leg's kernel is refused, and the tier
+scenarios that the test attach succeeds on them.
+
 **Store disk full.** `store_disk_full_keeps_running` puts `state_dir` (and so
 the store) on a 4 MiB tmpfs. The ECS sink (`/var/log/trueroot/ecs`) stays on
 another filesystem.
