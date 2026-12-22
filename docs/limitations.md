@@ -199,7 +199,7 @@ deliberate trade-off of the Phase 1 design, not a bug. The tag catalogue is
 - **`HANDOFF` is never set.** The tag, its policy spelling, its
   `tag_origin` kind (`handoff`) and the shipped rules exist
   (`<class>.handoff` on ten `cred.*` and six `persist.*` classes,
-  `handoff-egress`, and `HANDOFF` on `audit.canary`), but no kernel
+  `audit.canary.handoff` and `handoff-egress`), but no kernel
   program sets the bit: that needs the Phase 3 taint programs
   (`taint_bprm` and inode storage, design
   `docs/superpowers/specs/2026-12-09-phase3-trust-handoff-design.md` §12

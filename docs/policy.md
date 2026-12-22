@@ -69,8 +69,8 @@ built in and has no mode of its own. At T2, `enforce_enabled = true` is enough
 for it to refuse processes tagged `AGENT`, `PKG_INSTALL`, `AGENT_UNSAFE_LAUNCH`,
 `ORPHAN_OF` or `HANDOFF` (reserved: nothing sets it yet), even if every rule is
 in audit ([what it refuses](limitations.md#self-protection)). Egress rules, and
-rules that name `HANDOFF` (the shipped `audit.canary` does), cannot deny yet:
-`policy check` rejects one with `mode = "enforce"`.
+rules that name `HANDOFF`, cannot deny yet: `policy check` rejects one with
+`mode = "enforce"`.
 
 The shipped `AGENT` rules are meant to stay audit-only. A day of audit on a
 real desktop found 65 legitimate lineage, class and opener combinations.
