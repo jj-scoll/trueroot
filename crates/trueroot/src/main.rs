@@ -143,6 +143,11 @@ enum Cmd {
         #[cfg(feature = "vm-tests")]
         #[arg(long, hide = true)]
         test_corrupt_page_offset: bool,
+        /// VM tests only: the kernel check says `affected`, whatever the
+        /// kernel.
+        #[cfg(feature = "vm-tests")]
+        #[arg(long, hide = true)]
+        test_affected_kernel: bool,
         /// VM tests only: stands in for the boot id.
         #[cfg(feature = "vm-tests")]
         #[arg(long, hide = true, value_name = "ID")]
@@ -935,6 +940,7 @@ fn main() -> ExitCode {
             test_unresolve_offset,
             test_withhold_page_offset,
             test_corrupt_page_offset,
+            test_affected_kernel,
             test_boot_id,
             test_extra_bprm,
             test_sigma_delay_ms,
@@ -952,6 +958,7 @@ fn main() -> ExitCode {
                 withhold_page_offset: test_withhold_page_offset,
                 corrupt_page_offset: test_corrupt_page_offset,
                 boot_id: test_boot_id,
+                affected_kernel: test_affected_kernel,
                 extra_bprm: test_extra_bprm,
                 sigma_delay_ms: test_sigma_delay_ms,
                 av_crash_marker: test_av_crash_marker,

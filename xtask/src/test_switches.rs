@@ -23,6 +23,7 @@ pub const SWITCHES: &[&str] = &[
     "test-unresolve-offset",
     "test-withhold-page-offset",
     "test-corrupt-page-offset",
+    "test-affected-kernel",
     "test-boot-id",
     "test-extra-bprm",
     "test-integrity-root",
