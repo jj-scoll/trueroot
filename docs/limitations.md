@@ -1856,8 +1856,14 @@ File integrity (W3) is off unless `fim_enabled = true`.
   older and affected) and in Ubuntu 24.04 from 6.8.0-147 (the generic
   `linux` package; other flavours were not read). All of this is read
   from the kernel sources and changelogs; it has not been measured on a
-  trueroot host. The daemon does not detect an affected kernel and does
-  not warn about one.
+  trueroot host. The daemon checks for the fix at start and loads
+  nothing on a kernel known to lack it, unless `allow_affected_kernel` is
+  set ([requirements](requirements.md)). It goes by version strings and
+  the distributions' trackers, not by testing the kernel: a kernel it
+  does not know loads with a warning, and a fixed kernel newer than its
+  table can be refused. The CVE record (CVE-2026-72110) counts every
+  kernel from 5.13 as affected, and so does the check, so it also refuses
+  kernels that this list, read from the sources, has as not affected.
 - **A session that takes the CPU slows its own kill.** The response
   thread and the `kill-lineage` command run at the default scheduling
   priority. A session with thousands of runnable tasks on a host with
@@ -1902,8 +1908,11 @@ File integrity (W3) is off unless `fim_enabled = true`.
   kernels the scenarios run on have it). On a kernel without the
   exemption a preempted `resp_task_alloc` (or `inherit_task_alloc`) is
   skipped like any tracing program: that fork is allowed, and the child
-  gets its lineage from the fork program or not at all. trueroot does not detect such a kernel and
-  does not count these skips.
+  gets its lineage from the fork program or not at all. At T2 on 6.1.0
+  to 6.1.53 `trueroot status` says so in a reason, where the kernel's
+  strings carry the upstream version (Debian, Amazon Linux, Fedora,
+  NixOS, Arch); on other distributions trueroot does not detect such a
+  kernel. It does not count these skips.
 - **A lineage row can outlive its process.** The lineage programs on fork
   and exec read a task's lineage from its task storage and, when it has
   none, from its `LINEAGE_BY_TGID` row. The row is keyed by pid; when its
