@@ -684,6 +684,38 @@ check "a copy under a shipped name" set_aside_is linux 'mine too'
 check "a copy under another name" present /etc/trueroot/sigma/agent2/ruleset.toml
 end
 
+# A mark that is a link is not one this script made.
+new_root
+begin a_pack_whose_mark_is_a_symlink_is_the_users
+own_pack linux mine
+echo linux >"$T/linux.mark"
+ln -s "$T/linux.mark" "$R/etc/trueroot/sigma/linux/$MARK"
+run v1 install.sh
+check "exit $rc" rc_is 0
+check packs packs_are v1
+check "not set aside" set_aside_is linux mine
+end
+
+new_root
+begin an_edited_shipped_pack_is_replaced_with_a_message
+run v1 install.sh
+run edited install.sh
+check "upgrade: exit $rc" rc_is 0
+check "said so of a pack nobody edited" [ -z "$(grep 'edited shipped pack' "$T/err")" ]
+own_pack linux mine
+echo '# mine' >>"$R/etc/trueroot/sigma/agent/ruleset.toml"
+run v1 install.sh
+check "exit $rc" rc_is 0
+check packs packs_are v1
+check "an added rule: did not say so" said 'edited shipped pack /etc/trueroot/sigma/linux$'
+check "a changed file: did not say so" said 'edited shipped pack /etc/trueroot/sigma/agent$'
+check "one line each" [ "$(grep -c 'edited shipped pack' "$T/err")" -eq 2 ]
+own_pack web mine
+run fewer install.sh
+check "dropped: exit $rc" rc_is 0
+check "dropped: did not say so" said 'edited shipped pack /etc/trueroot/sigma/web$'
+end
+
 # v2 with one more pack, `extra`, and another `linux`; bad with the same.
 cp -r "$T/edited/sigma/linux" "$T/linux.edited"
 for a in v2 bad; do
@@ -748,6 +780,22 @@ SIGNAL=KILL sh -c 'sh "$1"' sh "$T/bad.extra/install.sh" >"$T/err" 2>&1 || :
 check "it was not killed" present /var/lib/trueroot-install/pending
 rm -rf "${R:?}$REPLACED"
 run bad.extra install.sh
+rolled_back
+
+# Only names go in the record of what was moved; a path in it is not followed.
+beside_extra
+begin a_path_in_the_record_is_not_followed
+mkdir "$R/etc/foo"
+snapshot /etc >"$T/before"
+rm -f "$T/signalled"
+SIGNAL=KILL sh -c 'sh "$1"' sh "$T/bad.extra/install.sh" >"$T/err" 2>&1 || :
+check "not set aside" set_aside_is extra mine
+record=$R/var/lib/trueroot-install/set-aside
+cp "$record" "$T/record"
+printf '%s\n' '../../foo ../../bar' '../../foo bar' 'extra ../../bar' '.. bar' '. bar' 'extra ..' 'extra .' |
+	cat - "$T/record" >"$record"
+run bad.extra install.sh
+check "did not say so" said 'not a pack name'
 rolled_back
 
 # beside_older: and an entry of the user's own already has the name that

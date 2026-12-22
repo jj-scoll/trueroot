@@ -12,8 +12,9 @@
 # The archive's Sigma rule packs go to /etc/trueroot/sigma/<pack>/, whether
 # or not the config uses them. Each is replaced as a whole, and one that a
 # newer archive no longer has is removed. A pack is this script's own only if
-# the file `installed-by-trueroot` in it says the pack's name. Everything else
-# in that directory is the user's and is not touched. A pack of the user's
+# the first line of the file `installed-by-trueroot` in it is the pack's name.
+# Changes made in such a pack are lost, and the log says so. Everything else in
+# that directory is the user's and is not touched. A pack of the user's
 # whose name the archive also has is moved to /etc/trueroot/sigma.replaced/,
 # which the daemon does not read and nothing here deletes, except
 # `uninstall.sh --purge`. A rollback moves it back.
@@ -82,7 +83,8 @@ UNIT_DIR=$ROOT/etc/systemd/system
 UNITS="trueroot.service trueroot-watchdog.service trueroot-watchdog.timer"
 ETC_CONFIG=$ROOT/etc/trueroot/config.toml
 SIGMA_DIR=$ROOT/etc/trueroot/sigma
-# In each pack this script installs: the pack's name.
+# In each pack this script installs: the pack's name, and the digest of its
+# files, which shows if somebody edited them.
 MARK=installed-by-trueroot
 # The user's packs that made way for shipped ones.
 REPLACED=$SIGMA_DIR.replaced
@@ -158,12 +160,19 @@ version=$("$NEW_BIN" --version) || refuse "this host cannot run the binary (wron
 
 mkdir -p "$STATE"
 chmod 0700 "$STATE"
+# The names, types and contents in a pack, without the mark.
+digest() { # <pack directory>
+	(cd "$1" && {
+		find . ! -path "./$MARK" -printf '%P %y %l\n'
+		find . -type f ! -path "./$MARK" -exec sha256sum {} +
+	} | LC_ALL=C sort | sha256sum)
+}
 # The packs with the owner and modes they get on the host, whatever those of
 # the unpacked archive are.
 stage_packs() {
 	rm -rf "${NEW_SIGMA:?}" && cp -R "$HERE/sigma" "$NEW_SIGMA" || return 1
 	for d in "$NEW_SIGMA"/*; do
-		echo "${d##*/}" >"$d/$MARK" || return 1
+		sum=$(digest "$d") && printf '%s\n' "${d##*/}" "$sum" >"$d/$MARK" || return 1
 	done
 	chmod -R u=rwX,go=rX "$NEW_SIGMA"
 }
@@ -173,7 +182,11 @@ present() { [ -e "$1" ] || [ -L "$1" ]; }
 # This script installed it. A pack the user made has no mark, and a copy the
 # user made of a shipped one has another name in it.
 ours() { # <pack directory>
-	[ ! -L "$1" ] && [ -f "$1/$MARK" ] && [ "$(cat "$1/$MARK")" = "${1##*/}" ]
+	[ ! -L "$1" ] && [ ! -L "$1/$MARK" ] && [ -f "$1/$MARK" ] &&
+		[ "$(head -n 1 "$1/$MARK")" = "${1##*/}" ]
+}
+edited() { # <pack directory of ours>
+	[ "$(sed -n 2p "$1/$MARK")" != "$(digest "$1")" ]
 }
 
 # Both are missing, or are the same: contents, types, modes and owners.
@@ -234,12 +247,17 @@ set_aside() {
 			mkdir -p "$REPLACED" && mv "$SIGMA_DIR/$p" "$REPLACED/$to" || return 1
 	done
 }
+is_name() { case $1 in "" | . | .. | */*) return 1 ;; esac; }
 # Undoes set_aside. It only renames, so it works on a full disk. A pack that
 # the user has put there since stays.
 move_back() { # all|free: also where a shipped pack is, or only where none is
 	[ -e "$SET_ASIDE" ] || return 0
 	stuck=0
 	while read -r from p; do
+		if ! is_name "$from" || ! is_name "$p"; then
+			log "ignoring a line in ${SET_ASIDE#"$ROOT"}, not a pack name: $from $p"
+			continue
+		fi
 		present "$REPLACED/$from" || continue
 		if ours "$SIGMA_DIR/$p" && [ "$1" = all ]; then
 			drop "$p" || stuck=1
@@ -257,6 +275,8 @@ say_replaced() {
 # Deletes a pack of ours. Renamed first: one deleted in part could have lost
 # its mark.
 drop() { # <pack>
+	! edited "$SIGMA_DIR/$1" ||
+		log "removing the edited shipped pack /etc/trueroot/sigma/$1"
 	rm -rf "${OLD_PACK:?}" && mv "$SIGMA_DIR/$1" "$OLD_PACK" || return 1
 	rm -rf "${OLD_PACK:?}" || :
 }
