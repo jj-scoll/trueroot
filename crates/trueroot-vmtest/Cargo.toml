@@ -11,6 +11,7 @@ publish.workspace = true
 anyhow = { workspace = true }
 aya = { workspace = true }
 aya-obj = { workspace = true }
+flate2 = { version = "1.1.11", default-features = false, features = ["rust_backend"] }
 jiff = { workspace = true }
 libc = { workspace = true }
 serde = { workspace = true }
