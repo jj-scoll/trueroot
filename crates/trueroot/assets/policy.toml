@@ -230,16 +230,50 @@ tags = ["WEB_RUNTIME", "WEB_SPAWN"]
 action = "deny"
 mode = "audit"
 
-# Coding agent login tokens.
+# Coding agents' login tokens and the configuration beside them, which can
+# hold keys too (an `env` block, an MCP server's headers). Directories, since
+# agents save by writing a new file and renaming it over the old one: an entry
+# naming the file would stop guarding it at the first save. `dir/` covers the
+# files directly inside, so sessions, logs and caches stay out.
+# No agent rule, and no ORPHAN_OF: an agent reads and rewrites these all the
+# time, also after the shell that started it has exited. An orphaned install
+# still carries PKG_INSTALL.
+# ~/.cursor/credentials.json, ~/.openai/ and ~/.anthropic/ are here because
+# the ChainDrop npm worm reads them; no vendor documents them.
 [[object_class]]
 id = "cred.agent-tokens"
-hooks = ["file_open", "inode_rename", "inode_link"]
-paths = ["~/.codex/auth.json", "~/.claude/.credentials.json", "~/.gemini/oauth_creds.json"]
+hooks = ["file_open", "write", "namespace"]
+paths = [
+    "~/.claude/",
+    "~/.claude/plugins/",
+    "~/.claude/skills/**",
+    "~/.claude.json*",
+    "~/.codex/",
+    "~/.gemini/",
+    "~/.gemini/antigravity-cli/",
+    "~/.gemini/config/",
+    "~/.qwen/",
+    "~/.copilot/",
+    "~/.copilot/hooks/",
+    "~/.copilot/mcp-oauth-config/",
+    "~/.copilot/mcp-secrets/",
+    "~/.config/anthropic/**",
+    "~/.config/goose/",
+    "~/.config/opencode/",
+    "~/.local/share/opencode/",
+    "~/.hermes/",
+    "~/.kiro/",
+    "~/.kiro/settings/",
+    "~/.openclaw/",
+    "~/.cursor/credentials.json",
+    "~/.openai/",
+    "~/.anthropic/",
+]
 
 [[rule]]
 id = "cred.agent-tokens.install"
 object_class = "cred.agent-tokens"
-tags = ["PKG_INSTALL", "ORPHAN_OF"]
+tags = ["PKG_INSTALL"]
 action = "deny"
 mode = "audit"
 
@@ -434,15 +468,18 @@ tags = ["PKG_INSTALL", "ORPHAN_OF"]
 action = "deny"
 mode = "audit"
 
-# Agent settings and MCP servers in the home directory. Per-repository
-# surfaces (.git/hooks/, a project's .claude/ or .mcp.json) are not here
-# (W1 open item 7).
+# Agent settings, MCP servers, hooks, commands and subagents in the home
+# directory. Per-repository surfaces (.git/hooks/, a project's .claude/ or
+# .mcp.json) are not here (W1 open item 7).
 [[object_class]]
 id = "persist.agent-config"
 hooks = ["write", "namespace"]
 paths = [
     "~/.claude/settings.json",
     "~/.claude/settings.local.json",
+    "~/.claude/hooks/**",
+    "~/.claude/commands/**",
+    "~/.claude/agents/**",
     "~/.mcp.json",
     "~/.cursor/**",
 ]

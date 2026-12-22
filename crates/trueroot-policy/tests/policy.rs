@@ -309,7 +309,31 @@ const HOME_FIXTURE: &[&str] = &[
     ".cargo/credentials.toml",
     ".codex/auth.json",
     ".claude/.credentials.json",
+    ".claude/skills/a/SKILL.md",
+    ".claude/plugins/installed_plugins.json",
+    ".claude/hooks/x.sh",
+    ".claude/commands/x.md",
+    ".claude/agents/x.md",
+    ".claude.json",
     ".gemini/oauth_creds.json",
+    ".gemini/config/mcp_config.json",
+    ".gemini/antigravity-cli/settings.json",
+    ".qwen/settings.json",
+    ".copilot/config.json",
+    ".copilot/hooks/x.json",
+    ".copilot/mcp-oauth-config/x.json",
+    ".copilot/mcp-secrets/x.json",
+    ".config/anthropic/credentials/default.json",
+    ".config/goose/secrets.yaml",
+    ".config/opencode/opencode.json",
+    ".local/share/opencode/auth.json",
+    ".hermes/.env",
+    ".kiro/secrets.json",
+    ".kiro/settings/mcp.json",
+    ".openclaw/openclaw.json",
+    ".cursor/credentials.json",
+    ".openai/auth.json",
+    ".anthropic/auth.json",
     ".bash_history",
     ".zsh_history",
     ".histfile",
@@ -628,6 +652,9 @@ fn shipped_policy_has_the_expected_rule_ids() {
         assert_eq!(r.object_class, class, "{}", r.id);
         let tags = match kind {
             "agent" => vec![Tag::Agent],
+            // An agent whose parent exited carries ORPHAN_OF and uses these
+            // files all the time.
+            "install" if r.id == "cred.agent-tokens.install" => vec![Tag::PkgInstall],
             "install" => vec![Tag::PkgInstall, Tag::OrphanOf],
             "web" if WEB_SPAWN_ONLY.contains(&r.id.as_str()) => vec![Tag::WebSpawn],
             "web" => vec![Tag::WebRuntime, Tag::WebSpawn],
@@ -691,6 +718,152 @@ fn shipped_cred_classes_guard_rename_and_link() {
         };
         assert_eq!(c.hooks, want, "{}", c.id);
     }
+}
+
+/// What the kernel's `class_at` finds for `path`: its inode, its name in
+/// the directory, then up to four directories above, nearest first.
+fn class_at(c: &CompiledPolicy, path: &Path) -> Option<u32> {
+    if let Ok(key) = fsid::inode_key_for(path)
+        && let Some(id) = obj_class_of(c, key)
+    {
+        return Some(id);
+    }
+    let dir = fsid::inode_key_for(path.parent()?).ok()?;
+    let name = name_bytes(path.file_name()?.to_str()?);
+    if let Some((_, id)) = c.named.iter().find(|(k, _)| k.dir == dir && k.name == name) {
+        return Some(*id);
+    }
+    path.ancestors()
+        .skip(1)
+        .take(4)
+        .zip(1u32..)
+        .find_map(|(d, up)| {
+            let key = fsid::inode_key_for(d).ok()?;
+            let (_, dc) = c.dir_class.iter().find(|(k, _)| *k == key)?;
+            (dc.depth >= up).then_some(dc.class_id)
+        })
+}
+
+/// Gap AI-4: every agent's token and config files are in the class whose
+/// only rule is for installs, so an agent that reads and rewrites its own
+/// is not recorded, started from a terminal or left behind by its parent.
+/// Two homes, `/root` standing beside a user's: `~/` covers both.
+#[test]
+fn shipped_cred_agent_tokens_cover_each_agent_and_spare_the_agent() {
+    let homes = [fixture_home(), fixture_home()];
+    let p = parse_ok(SHIPPED);
+    let r = FsResolver::new(homes.iter().map(|h| h.path().into()).collect()).unwrap();
+    let c = compile(&p, &r).unwrap();
+    let cls = class_for(&c, "cred.agent-tokens");
+    for home in &homes {
+        for rel in [
+            ".codex/auth.json",
+            ".codex/config.toml",
+            ".claude/.credentials.json",
+            ".claude/plugins/installed_plugins.json",
+            ".claude/skills/a/SKILL.md",
+            ".claude.json",
+            ".gemini/oauth_creds.json",
+            ".gemini/.env",
+            ".gemini/settings.json",
+            ".gemini/config/hooks.json",
+            ".gemini/antigravity-cli/settings.json",
+            ".qwen/settings.json",
+            ".qwen/.env",
+            ".copilot/config.json",
+            ".copilot/mcp-config.json",
+            ".copilot/mcp-secrets/x.json",
+            ".config/anthropic/credentials/default.json",
+            ".config/goose/secrets.yaml",
+            ".config/opencode/opencode.json",
+            ".local/share/opencode/auth.json",
+            ".hermes/.env",
+            ".kiro/secrets.json",
+            ".kiro/settings/mcp.json",
+            ".openclaw/openclaw.json",
+            ".cursor/credentials.json",
+            ".openai/auth.json",
+            ".anthropic/auth.json",
+        ] {
+            assert_eq!(class_at(&c, &home.path().join(rel)), Some(cls), "~/{rel}");
+        }
+        for rel in [
+            // Transcripts and caches: large, and not a token store.
+            ".claude/projects/p/x.jsonl",
+            ".claude/plugins/cache/m/p/index.js",
+            ".codex/sessions/x.jsonl",
+            ".copilot/session-state/x",
+            ".config/other/auth.json",
+            ".claude-notes",
+        ] {
+            let p = home.path().join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, "x\n").unwrap();
+            assert_ne!(class_at(&c, &p), Some(cls), "~/{rel}");
+        }
+    }
+    let opener = ik(99);
+    for own in [tags::AGENT, tags::AGENT | tags::ORPHAN_OF] {
+        assert_eq!(evaluate(&c, cls, own, opener), Decision::NoMatch);
+    }
+    for install in [
+        tags::PKG_INSTALL,
+        tags::PKG_INSTALL | tags::ORPHAN_OF,
+        tags::AGENT | tags::PKG_INSTALL,
+    ] {
+        assert_eq!(
+            evaluate(&c, cls, install, opener),
+            Decision::Deny {
+                rule: rule_for(&c, "cred.agent-tokens.install"),
+                mode: Mode::Audit,
+            }
+        );
+    }
+}
+
+/// Gap AI-4: what a later session runs or obeys, changed by a deliberate
+/// act and not by an agent's own housekeeping, has the agent rule too.
+#[test]
+fn shipped_persist_agent_config_guards_hooks_commands_and_agents() {
+    let home = fixture_home();
+    let r = FsResolver::new(vec![home.path().into()]).unwrap();
+    let c = compile(&parse_ok(SHIPPED), &r).unwrap();
+    let cls = class_for(&c, "persist.agent-config");
+    std::fs::create_dir(home.path().join(".claude/hooks/lib")).unwrap();
+    for rel in [
+        ".claude/settings.json",
+        ".claude/hooks/x.sh",
+        ".claude/hooks/lib/y.sh",
+        ".claude/commands/x.md",
+        ".claude/agents/x.md",
+    ] {
+        assert_eq!(class_at(&c, &home.path().join(rel)), Some(cls), "~/{rel}");
+    }
+    for rel in [".claude/history.jsonl", ".claude/todos/x.json"] {
+        let p = home.path().join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, "x\n").unwrap();
+        assert_ne!(class_at(&c, &p), Some(cls), "~/{rel}");
+    }
+}
+
+/// No agent directory of the class may cost a `NAMED` row or an absent name
+/// (`MAX_NAMED_CHILDREN`): a home where every agent has run once and stored
+/// nothing yet still compiles.
+#[test]
+fn shipped_policy_compiles_with_empty_agent_directories() {
+    let home = fixture_home();
+    for rel in HOME_FIXTURE {
+        let p = home.path().join(rel);
+        if p.is_file() {
+            std::fs::remove_file(&p).unwrap();
+        }
+    }
+    let r = FsResolver::new(vec![home.path().into()]).unwrap();
+    let c = compile(&parse_ok(SHIPPED), &r).expect("compiles with empty agent directories");
+    let cls = class_for(&c, "cred.agent-tokens");
+    let named = c.named.iter().filter(|(_, id)| *id == cls).count();
+    assert_eq!(named, 1, "only ~/.cursor/credentials.json is named");
 }
 
 /// `~/.aws/credentials` is guarded like the AWS SSO config and cache
@@ -813,6 +986,60 @@ fn shipped_policy_fits_the_maps_with_many_homes() {
                 }
             }
             println!("largest N that fits (web: {web}, empty ~/.aws: {empty_aws}): {fits}");
+        }
+    }
+}
+
+/// The same with every agent of `cred.agent-tokens` in every home, which
+/// costs `DIR_CLASS` rows: once with its directories empty (the most `NAMED`
+/// rows) and once with its files stored.
+#[test]
+fn shipped_policy_fits_the_maps_with_many_agent_homes() {
+    const AGENTS: &[&str] = &[
+        ".claude",
+        ".codex/",
+        ".gemini/",
+        ".qwen/",
+        ".copilot/",
+        ".config/anthropic/",
+        ".config/goose/",
+        ".config/opencode/",
+        ".local/share/opencode/",
+        ".hermes/",
+        ".kiro/",
+        ".openclaw/",
+        ".cursor/",
+        ".openai/",
+        ".anthropic/",
+    ];
+    let p = parse_ok(SHIPPED);
+    for stored in [false, true] {
+        for n in [1usize, 10, 19, 20, 21] {
+            let root = tempfile::tempdir().unwrap();
+            let homes: Vec<PathBuf> = (0..n).map(|i| root.path().join(format!("u{i}"))).collect();
+            for home in &homes {
+                std::fs::create_dir(home).unwrap();
+                for rel in HOME_FIXTURE {
+                    if AGENTS.iter().any(|a| rel.starts_with(a)) {
+                        let f = home.join(rel);
+                        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+                        if stored {
+                            std::fs::write(f, "x\n").unwrap();
+                        }
+                    }
+                }
+            }
+            let c = compile(&p, &FsResolver::new(homes).unwrap()).unwrap();
+            let (o, d, m) = (c.obj_class.len(), c.dir_class.len(), c.named.len());
+            println!(
+                "agent homes {n} (files stored: {stored}): obj_class {o} dir_class {d} named {m}"
+            );
+            if n <= 20 {
+                assert!(
+                    o <= 4096 && d <= 1024 && m <= trueroot_common::NAMED_MAX,
+                    "{n} homes with every agent must fit (stored: {stored})"
+                );
+            }
         }
     }
 }
