@@ -163,9 +163,9 @@ fn scan_backlog_absent_not_zero() {
 fn permanent_gaps_name_the_w1_gaps() {
     let has = |needle: &str| PERMANENT_GAPS.iter().any(|g| g.contains(needle));
     for needle in [
-        ".git/hooks",
-        ".claude/",
-        ".mcp.json",
+        "core.hooksPath",
+        ".git/config",
+        ".claude/settings.json",
         ".cursor/",
         "/proc/<pid>/mem",
         "environ",
@@ -177,6 +177,10 @@ fn permanent_gaps_name_the_w1_gaps() {
             has(needle),
             "no permanent gap names {needle:?}: {PERMANENT_GAPS:?}"
         );
+    }
+    // Recorded since the persist.repo-* classes.
+    for covered in [".git/hooks", ".mcp.json"] {
+        assert!(!has(covered), "{covered:?}: {PERMANENT_GAPS:?}");
     }
 }
 

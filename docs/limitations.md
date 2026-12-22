@@ -161,20 +161,43 @@ deliberate trade-off of the Phase 1 design, not a bug. The tag catalogue is
   `handoff.rc.source`, `handoff.hook.exec`, and `handoff.exec.untagged`
   for a person's shell, audit only). Not built.
 
-- **Config text that a later session or tool reads is not recorded.**
-  An agent that writes instructions into `AGENTS.md` or `CLAUDE.md`, a
-  task into `.vscode/tasks.json`, or a `core.fsmonitor`, `core.hooksPath`
-  or diff driver into `.git/config` or `~/.gitconfig` leaves code that a
-  later agent session, the IDE or git runs. None of these paths is in a
-  policy class or a FIM set; per-repository surfaces are left out of the
-  default policy on purpose (the comment on `persist.agent-config` in
-  `crates/trueroot/assets/policy.toml`, W1 open item 7). Only the
-  home-level agent settings in `persist.agent-config`
-  (`~/.claude/settings.json`, `~/.claude/hooks/`, `~/.claude/commands/`,
-  `~/.claude/agents/`, `~/.mcp.json`, `~/.cursor/**`) record an agent's
-  write, in audit. The reader decides
-  what to run by interpreting the text, which no hook sees. Phase 3 does
-  not close this (design §9): its taint could record who wrote such a
+- **Config text that a later session or tool reads is recorded for listed
+  names only.** An agent that writes a git hook, `.mcp.json` or
+  `.vscode/tasks.json` leaves code that git, a later agent session or the
+  IDE runs. The `persist.repo-*` classes record that write by name in any
+  directory, in audit, and `persist.agent-config` does for the home-level
+  agent settings. What still leaves no record:
+  - *Other names.* `AGENTS.md`, `CLAUDE.md`, the rest of a project's
+    `.claude/` and `.cursor/`, `.vscode/settings.json`, `.husky/` or any
+    other `core.hooksPath` directory, `~/.gitconfig`, and code that a
+    listed file already runs (a `Makefile`, a script in `package.json`).
+  - *An agent's own write of `.git/config` or a project's
+    `.claude/settings.json` or `.claude/settings.local.json`.* Only an
+    install's (PKG_INSTALL) is recorded; an agent's ordinary work writes
+    these too often. An `ORPHAN_OF` write is not recorded either, because
+    an agent whose parent exited carries that tag.
+  - *What git writes.* `git` is excepted for everything but hooks: a
+    checkout, `git apply` or `git config` that puts a command into one of
+    these files leaves only its exec record. An `except_openers` name is
+    looked up in the system bin directories only, so on a host where git is
+    in a per-user profile there is no exception, and its writes are
+    recorded instead.
+  - *Git directories laid out another way*: a submodule's
+    `.git/modules/<name>/`, a bare repository, `config.worktree`, and a
+    repository's directory that is not called `.git`.
+  - *A directory moved into place above the last one.* Renaming or linking
+    `.git/hooks` itself is recorded; renaming a prepared `.git`, `.claude`,
+    `.vscode` or `.cursor`, or the whole repository, is not.
+  - *A repository inside a directory another class guards by path*, such as
+    a web document root: its files stay in that class.
+  - *A write through another name of the same file.* The name used to open
+    it is what is matched. Making the second name with a hard link is
+    recorded; a later write through the first name is not.
+
+  A git hook with one of the names of git's own samples
+  (`pre-commit.sample`) is left out, since git does not run it. The reader
+  decides what to run by interpreting the text, which no hook sees. Phase 3
+  does not close this (design §9): its taint could record who wrote such a
   file, but denying the read would break editing and git, and a reader
   that is itself an agent is not a handoff by the tag test. Owner decision
   8 (§14) leaves agent config-text handoffs to detection, a later Sigma
@@ -559,7 +582,8 @@ lines (`lineage.burst`). It never denies.
   under `persist.php` is recorded with `file.path` `zz.ini` and no
   `file.directory` (seen in `web_app_credentials`, 2026-12-09). The rule,
   class, hook, process and lineage are complete; the FIM set `php` gives
-  the full path.
+  the full path. The same holds for every `persist.repo-*` record: it says
+  `pre-commit` or `.mcp.json`, not in which repository.
 - **The default policy fits `NAMED` on hosts with at most 19 homes (G-26).**
   A file entry that does not exist gets one `NAMED` entry per home whose
   parent directory exists. With the shipped default that is 21 per empty
@@ -716,7 +740,7 @@ have denied".
   carries one signature per file rule of the policy then in force
   (`lineage.coverage.watched`): a digest of the rule's tags or decoy
   paths, `suffix_only` and `except_openers`, of its class's hooks and
-  suffixes, and of the id, paths and exclusions of every class of the
+  suffixes, and of the id, paths, names and exclusions of every class of the
   policy (with `@web/` expanded by `[web] roots`, read as policy version 1
   or 2), without the rule's id, action or mode.
   `plan` prints, per deny rule of the candidate (untagged rules included),
