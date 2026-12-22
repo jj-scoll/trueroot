@@ -235,6 +235,32 @@ testPkgs.testers.runNixOSTest {
         assert_configured_policy_in_force("restart")
   ''
   + pkgs.lib.optionalString (shard == 1) ''
+    with subtest("nixos_frozen_daemon_resumed"):
+        # The module's own daemon, limits and watchdog timer.
+        limits = machine.succeed(
+            "systemctl show -p MemoryMax -p CPUWeight -p OOMPolicy -p RestartMaxDelayUSec trueroot"
+        ).split()
+        assert sorted(limits) == [
+            "CPUWeight=200",
+            "MemoryMax=1073741824",
+            "OOMPolicy=continue",
+            "RestartMaxDelayUSec=1min",
+        ], limits
+        pid = machine.succeed("systemctl show -p MainPID --value trueroot").strip()
+        machine.succeed(f"kill -STOP {pid}")
+        machine.wait_until_succeeds(
+            "journalctl -b -u trueroot-watchdog -p err -o cat"
+            " | grep -q 'daemon frozen (stopped by a signal)'",
+            timeout=30,
+        )
+        machine.wait_until_succeeds(
+            "grep -h daemon_frozen /var/log/trueroot/ecs/events-*.jsonl", timeout=10
+        )
+        machine.wait_until_succeeds(f"grep -q '^State:.[RSD]' /proc/{pid}/status", timeout=10)
+        now = machine.succeed("systemctl show -p MainPID --value trueroot").strip()
+        assert now == pid, f"trueroot restarted: {pid} -> {now}"
+        print("ok nixos_frozen_daemon_resumed")
+
     with subtest("nixos_switch_refreshes_catalogue"):
         # Baseline: the v1 agent is tagged. Its children are bash, never sh,
         # so the only `sh` exec carrying AGENT can come from after the switch.

@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, ensure};
 
 use trueroot_common::maps;
-use trueroot_events::Tamper;
+use trueroot_events::{Event, Tamper};
 
 use super::coverage::{coverage, is_coverage};
 use super::{LEGS, Scenario, T2_LEGS};
@@ -54,6 +54,11 @@ pub const SCENARIOS: &[Scenario] = &[
         name: "watchdog_spares_live_daemon",
         distros: &[],
         run: watchdog_spares_live_daemon,
+    },
+    Scenario {
+        name: "watchdog_resumes_frozen_daemon",
+        distros: &[],
+        run: watchdog_resumes_frozen_daemon,
     },
     Scenario {
         name: "restart_adopts_links_without_gap",
@@ -401,6 +406,106 @@ fn watchdog_spares_live_daemon(ctx: &Ctx) -> Result<()> {
     ensure!(!entries(&links_dir())?.is_empty(), "links were unpinned");
     drop(d);
     fresh()
+}
+
+/// Where [`watchdog_resumes_frozen_daemon`] puts the forward feed.
+const FROZEN_FORWARD_DIR: &str = "/var/log/trueroot/frozen-forward";
+
+/// A SIGSTOPped daemon is reported in the journal and both feeds and runs on
+/// as the same process. Stopped again after every resume, it is killed for a
+/// restart at the fourth pass; with nothing to restart it here, it is then a
+/// dead daemon, whose links the watchdog removes in time.
+fn watchdog_resumes_frozen_daemon(ctx: &Ctx) -> Result<()> {
+    let forward = Path::new(FROZEN_FORWARD_DIR);
+    let clean = || -> Result<()> {
+        fresh()?;
+        remove_file_if_present(Path::new("/run/trueroot/watchdog.json"))?;
+        match fs::remove_dir_all(forward) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                Err(e).context(format!("removing {FROZEN_FORWARD_DIR}"))
+            }
+            _ => Ok(()),
+        }
+    };
+    clean()?;
+    let cfg = format!(
+        "{}forward_dir = \"{FROZEN_FORWARD_DIR}\"\n",
+        heartbeat_cfg()
+    );
+    let (mut d, _) = start_ready(ctx, &cfg, &[])?;
+    let pid = d.pid();
+    let stop = || -> Result<()> {
+        // SAFETY: kill(2) on the daemon this scenario started and has not
+        // reaped.
+        let rc = unsafe { libc::kill(pid.cast_signed(), libc::SIGSTOP) };
+        ensure!(rc == 0, "SIGSTOP: {}", io::Error::last_os_error());
+        Ok(())
+    };
+    // One watchdog pass: its stdout and stderr.
+    let pass = || -> Result<(String, String)> {
+        let out = ctx.trueroot_cli(&["watchdog", "--once"]);
+        let text = |b: &[u8]| String::from_utf8_lossy(b).trim().to_owned();
+        let (stdout, stderr) = (text(&out.stdout), text(&out.stderr));
+        println!("watchdog: {stdout}\n{stderr}");
+        ensure!(
+            out.status.success(),
+            "watchdog --once exited {}",
+            out.status
+        );
+        Ok((stdout, stderr))
+    };
+    let beat = || Ok::<_, anyhow::Error>(pinned_u64_array("HEARTBEAT")?.get(&0, 0)?);
+
+    // Past the timeout, so that enforcement has fallen open.
+    stop()?;
+    sleep(Duration::from_secs(HEARTBEAT_TIMEOUT_S + 1));
+    let frozen_at = beat()?;
+    let (stdout, stderr) = pass()?;
+    ensure!(stdout.contains("Resume"), "want a resume, got {stdout:?}");
+    ensure!(
+        stderr
+            .lines()
+            .any(|l| l.contains("ERROR") && l.contains("daemon frozen (stopped by a signal)")),
+        "the freeze was not logged at ERROR"
+    );
+    wait_until("the heartbeat to move again", SETTLE, || {
+        beat().is_ok_and(|b| b > frozen_at)
+    })?;
+    ensure!(
+        ctx.status_json()?["pid"] == pid,
+        "the daemon is another process"
+    );
+    let frozen = |e: &Event| coverage(e).is_some_and(|c| c.tamper == [Tamper::DaemonFrozen]);
+    let e = ctx.wait_event(frozen, SETTLE)?;
+    println!("event: {}", serde_json::to_string(&e)?);
+    let raw: String = fs::read_dir(forward)?
+        .map(|f| Ok(fs::read_to_string(f?.path())?))
+        .collect::<Result<_>>()?;
+    ensure!(
+        raw.contains("\"daemon_frozen\""),
+        "the forward feed lacks the event"
+    );
+
+    // The heartbeat is fresh each time now, and that must not matter.
+    for n in 2..=4 {
+        stop()?;
+        let (stdout, _) = pass()?;
+        let want = if n < 4 { "Resume" } else { "Restart" };
+        ensure!(
+            stdout.contains(want),
+            "stop {n}: want {want}, got {stdout:?}"
+        );
+    }
+    // Reaps it: the watchdog's SIGKILL is already on its way.
+    d.sigkill();
+    let limit = 3 * Duration::from_secs(HEARTBEAT_TIMEOUT_S);
+    wait_until("the dead daemon's links to go", limit, || {
+        ctx.trueroot_cli(&["watchdog", "--once"]);
+        !links_dir().exists()
+    })?;
+    let n = settle(ctx, |n| n == 0);
+    ensure!(n == 0, "{n} trueroot programs still loaded after the unpin");
+    clean()
 }
 
 fn restart_adopts_links_without_gap(ctx: &Ctx) -> Result<()> {

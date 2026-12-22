@@ -34,7 +34,9 @@ sudo systemctl enable --now trueroot.service trueroot-watchdog.timer
 ```
 
 Every 10 seconds the watchdog unpins trueroot's BPF links if the daemon is
-dead and its heartbeat stale, so the host fails open. No file under
+dead and its heartbeat stale, so the host fails open. It also reports a
+daemon that is alive but frozen, and gets it running again
+([failure table](failure-table.md)). No file under
 `/etc/trueroot` is required: without one the daemon uses its built-in
 config, tag catalogue and policy.
 
@@ -55,7 +57,7 @@ options and exit codes.
 | Command | What it does |
 |---|---|
 | `daemon` | Run the agent in the foreground (systemd runs this) |
-| `watchdog` | Unpin trueroot's links if the daemon is dead and its heartbeat stale |
+| `watchdog` | Unpin trueroot's links if the daemon is dead and its heartbeat stale; report and resume a frozen daemon |
 | `status` | Show the running daemon's tier and counters |
 | `coverage` | Show the latest coverage report from the event store |
 | `explain` | Explain one event: its rule, lineage chain and tags |

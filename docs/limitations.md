@@ -745,6 +745,24 @@ have denied".
 
 ## Self-protection
 
+- **Freezing the daemon is reported and undone, not prevented.** Untagged
+  root can SIGSTOP the daemon. Until the watchdog's next pass (every 10 s)
+  nothing is recorded, and events beyond what the ring buffers hold are lost.
+  A process that keeps stopping it is reported at least once a minute, but
+  the daemon is restarted at most once an hour, and one stopped only between
+  heartbeats is not noticed. Whoever can stop the daemon can also stop the
+  watchdog timer: alert on missing coverage events off the host too. The
+  watchdog's event goes to the ECS and forward feeds, not to the store, so
+  `trueroot coverage` does not show it; it carries `tier`, `tier_reasons` and
+  `tamper`, and its counters are zero because it has none.
+
+- **The memory cap and CPU weight are provisional.** `MemoryMax=1G` rests on
+  2.5 days on one host, not on a soak of a week or on servers of several
+  kinds. systemd's restart delay counts every restart since the unit was last
+  started by hand, so after six in its lifetime each further one waits 60 s,
+  longer than the default `heartbeat_timeout_s`, and the host fails open
+  meanwhile; `systemctl restart trueroot` resets the count.
+
 - **The twelve self-protection hooks report nothing below T2.** They are LSM
   programs with no fentry twin; at T1 and T0 `self_protection.state` is
   `off` with the reason, and only the `trueroot.self` file class reports
