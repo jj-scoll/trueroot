@@ -622,11 +622,16 @@ fn init_module() -> std::io::Result<()> {
 fn kexec_not_an_image(path: &str) -> std::io::Result<()> {
     use std::os::fd::AsRawFd;
     const KEXEC_FILE_NO_INITRAMFS: libc::c_long = 4;
+    // `libc` leaves this one out for aarch64 musl.
+    #[cfg(target_arch = "aarch64")]
+    const SYS_KEXEC_FILE_LOAD: libc::c_long = 294;
+    #[cfg(not(target_arch = "aarch64"))]
+    const SYS_KEXEC_FILE_LOAD: libc::c_long = libc::SYS_kexec_file_load;
     let f = std::fs::File::open(path)?;
     // SAFETY: a valid fd, no initramfs and an empty command line.
     let r = unsafe {
         libc::syscall(
-            libc::SYS_kexec_file_load,
+            SYS_KEXEC_FILE_LOAD,
             f.as_raw_fd(),
             -1,
             0usize,
