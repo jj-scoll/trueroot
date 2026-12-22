@@ -29,15 +29,19 @@ BLOB = "https://github.com/jj-scoll/trueroot/blob/main/"
 # (deploy/, docs/superpowers/, docs/spikes/, docs/plans/, the other
 # docs/research files) stays out. README.md is the landing page.
 CHAPTERS = {
+    "docs/usage.md": "Install and use",
+    "docs/policy.md": "Policy",
+    "docs/requirements.md": "Kernel requirements",
     "docs/spec.md": "Design spec",
     "docs/limitations.md": "Known limitations",
     "docs/config.md": "Timing configuration",
     "docs/failure-table.md": "Failure table",
     "docs/benchmarks.md": "Benchmarks",
+    "docs/development.md": "Development",
     "docs/research/SYNTHESIS.md": "Research synthesis",
 }
 PAGES = ["README.md", *CHAPTERS]
-DESCRIPTION = "Lineage-aware Linux EDR (Rust + aya eBPF), audit-first."
+DESCRIPTION = "Linux EDR that knows when a file access comes from an AI agent or a package install script."
 
 INLINE = re.compile(r"(\]\()(<?)([^)\s>]+)(>?)")
 REFDEF = re.compile(r"^( {0,3}\[[^\]]+\]:[ \t]+)(<?)(\S+?)(>?)(?=\s|$)")
