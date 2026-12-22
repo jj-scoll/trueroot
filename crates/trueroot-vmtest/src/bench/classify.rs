@@ -78,9 +78,15 @@ pub const TABLE: &[(&str, Class)] = &[
     // A missed canary already shows as `tamper: canary_missing`; its own
     // counters (late rounds under load, rtt) are not loss of work.
     ("canary", Class::Ignore),
+    // Likewise `tamper: hook_starved`; the counters only grow with execs.
+    ("cross_hook", Class::Ignore),
+    // A filtered view already shows as `tamper`; a watch-list finding (a
+    // tracer on a BPF function) is not loss of work.
+    ("integrity", Class::Ignore),
     ("last_tamper", Class::Health),
     ("heartbeat_ns", Class::Ignore),
     ("reasons", Class::Ignore),
+    ("kernel_check", Class::Ignore),
     ("hooks_attached", Class::Ignore),
     ("hooks_failed", Class::Ignore),
     ("hook_reasons", Class::Ignore),
@@ -95,9 +101,11 @@ pub const TABLE: &[(&str, Class)] = &[
     // The next two are recorded as cost, not as loss.
     ("pipeline.ecs.bytes", Class::Ignore),
     ("pipeline.ecs.chunks_deleted", Class::Ignore),
+    ("pipeline.ecs.redacted", Class::Ignore),
     ("pipeline.forward.error", Class::Ignore),
     ("pipeline.forward.bytes", Class::Ignore),
     ("pipeline.forward.chunks_deleted", Class::Ignore),
+    ("pipeline.forward.redacted", Class::Ignore),
     ("store.error", Class::Ignore),
     // The guard's configuration, not a loss: the policy decides it.
     ("launch_guard", Class::Ignore),
@@ -214,10 +222,12 @@ pub const TABLE: &[(&str, Class)] = &[
     ("response.enabled", Class::Ignore),
     ("response.closure", Class::Ignore),
     ("response.freeze", Class::Ignore),
+    ("response.inheritance", Class::Ignore),
     ("response.kill_pending", Class::Ignore),
     ("response.thawed", Class::Ignore),
     ("response.not_frozen", Class::Ignore),
     ("response.refused", Class::Ignore),
+    ("response.fork_skipped", Class::Ignore),
     ("response.last", Class::Ignore),
 ];
 

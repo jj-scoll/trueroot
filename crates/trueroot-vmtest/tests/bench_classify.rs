@@ -14,6 +14,7 @@ use trueroot_vmtest::bench::classify::{Class, class_of, delta, leaves};
 /// parts populated, so their leaves are visible to the walk.
 fn full_status() -> Value {
     let mut v = serde_json::to_value(Status::default()).unwrap();
+    v["kernel_check"] = json!({"verdict": "fixed", "detail": ""});
     v["pipeline"]["ecs"] = serde_json::to_value(EcsStatus::default()).unwrap();
     v["launch_guard"] = serde_json::to_value(trueroot::status::GuardStatus {
         state: "audit".into(),
@@ -114,6 +115,7 @@ fn status_structs_are_destructured_exhaustively() {
         pid: _,
         tier: _,
         reasons: _,
+        kernel_check: _,
         heartbeat_ns: _,
         hooks_attached: _,
         hooks_failed: _,
@@ -134,16 +136,20 @@ fn status_structs_are_destructured_exhaustively() {
         net: _,
         response: _,
         canary: _,
+        cross_hook: _,
+        integrity: _,
     } = Status::default();
     let ResponseStatus {
         enabled: _,
         closure: _,
         freeze: _,
+        inheritance: _,
         marks: _,
         kill_pending: _,
         thawed: _,
         not_frozen: _,
         refused: _,
+        fork_skipped: _,
         isolation: _,
         last: _,
     } = ResponseStatus::default();
@@ -323,6 +329,7 @@ fn status_structs_are_destructured_exhaustively() {
         untagged_entries: _,
         objects: _,
         class_hooks: _,
+        watched: _,
         launch_mode: _,
         collision: _,
     } = PolicyStatus::default();
@@ -342,6 +349,7 @@ fn status_structs_are_destructured_exhaustively() {
         dropped_full: _,
         dropped_closed: _,
         write_errors: _,
+        redacted: _,
     } = EcsStatus::default();
     let PipelineStatus {
         started: _,

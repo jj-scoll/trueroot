@@ -18,12 +18,15 @@ The owner wants a **free, open-source** Linux endpoint-security tool that *preve
 What the research found:
 - Open eBPF *collection* is solved (report 02).
 - Open BPF-LSM *blocking* exists: owLSM, Bombini, Tetragon.
-- **No project keys policy on inherited process lineage.** Report 07 checked this in source:
-  - Bombini rules see only self and parent.
-  - owLSM sees self and parent, plus the grandparent's PID.
-  - Tetragon matches the interpreter, not the script.
-  - Leash works per container.
-- No project offers replay-before-enforce for a blocking policy, or a tested failure table.
+- **Policy on inherited process lineage exists, but starts from a narrower choice of process.** (Corrected 2026-12-22; this said that no project does it.)
+  - [Tetragon](https://tetragon.io/docs/concepts/tracing-policy/selectors/) applies a rule to the descendants of a binary path (`followChildren`). For a script it matches the interpreter, not the script. It can filter on the current process's arguments (`matchCmdArgs`), but descendants do not inherit that condition.
+  - [ActPlane](https://github.com/eunomia-bpf/ActPlane/blob/master/docs/rule-language.md) labels a process by its executable's name or path, passes the label on at fork and blocks through BPF-LSM. Its labels also flow through files.
+  - [KernelEye](https://github.com/rxhtt/kerneleye) fences a PID it is given, or a command it launches, and all descendants.
+  - [agent-lock](https://github.com/yeet-src/agent-lock) limits a process, matched by name, and its descendants to one directory.
+  - [Elastic's detection rules](https://github.com/elastic/detection-rules/blob/main/rules/cross-platform/initial_access_elastic_defend_alert_genai_utility_descendant.toml) pick out Elastic Defend alerts from descendants of AI tools. This is detection on recorded events, not a kernel verdict.
+  - Bombini rules see only self and parent. owLSM sees self and parent, plus the grandparent's PID. Leash works per container (report 07, checked in source).
+- **What we did not find in these projects** is the combination: one host-wide tag set decided from the script, its arguments and whether a person is at a terminal, which also covers package installs, orphans and web-server children. Not finding it does not prove that nobody has it.
+- The research found no project with replay-before-enforce for a blocking policy, or a tested failure table.
 
 So the product is a full desktop EDR whose **differentiator is lineage**. The kernel knows which process trees belong to an AI-agent session, a package install or freshly arrived code. It applies prevention, scanning strictness, egress and response to those trees, without ever being able to freeze or brick the machine.
 
@@ -40,7 +43,7 @@ The owner already owns two assets that feed this:
   - `AGENT_UNSAFE_LAUNCH`
   - `ORPHAN_OF(tag)`
   - `PKG_MANAGER` (dpkg/rpm/pacman/apk/nix-daemon/activation; nix-daemon is a symlink to the multicall `nix` binary, so resolution rejects it and it is not tagged, see `limitations.md`)
-  - `WEB_RUNTIME` (php-fpm, php-cgi, apache2/httpd, nginx, lighttpd, uwsgi, unitd and the workers they fork) and `WEB_SPAWN` (anything such a process execs that is not itself a web runtime). Added by the web-runtime lineage design (2026-12-04, slice 1: audit only). Slice 2 adds audit-only policy on them: `<class>.web` rules on the foreign credential and persistence classes (`cred.tokens.web` on `WEB_SPAWN` only), `web.appcfg` (app config under the policy's `[web] roots`, matched for `WEB_SPAWN` only) and `persist.php`; web server accounts' homes count as homes. Slice 3 adds the audit-only burst detector. Slice 4: java and node are `WEB_RUNTIME` only as the executable inside a catalogued systemd unit (`units`, the `WEB_UNITS` map, match kind `unit`; Tomcat ships), and every web lineage carries `web_session`, the runtime master, in `TaskLineage` (`RAW_VERSION` 3) and in ECS `lineage.web_session`; the burst detector keys on it. Slice 5 (all audit, owner ruling D1; deny proven only by VM test policies): the `file_exec` hook bit (a `file_open` with `__FMODE_EXEC`, the open of the file an exec runs), `exec.web-deny` (payload tools in `/usr/bin`) and `web.staged` (`/tmp`, `/var/tmp`, `/dev/shm`) for `WEB_SPAWN` execs (slice 5b: `exec.web-deny` also for the runtime's own `WEB_RUNTIME` exec), and `web.docroot`/`web.uploads` under `[web] roots`: `WEB_SPAWN` writing there, and the runtime writing a name with a script suffix (an object class's `suffixes`, a rule's `suffix_only`; suffix rows live in `NAMED` under device `u64::MAX`). Issue #86 adds the `exec_target` hook bit (the program an exec round runs, `bprm->file` at `bprm_check_security`, so never the ELF interpreter `PT_INTERP` names) and `exec.web-loader` (the ELF loader at its ABI paths, audit, for `WEB_SPAWN` and `WEB_RUNTIME`): `ld.so <payload>`.
+  - `WEB_RUNTIME` (php-fpm, php-cgi, apache2/httpd, nginx, lighttpd, uwsgi, unitd and the workers they fork) and `WEB_SPAWN` (anything such a process execs that is not itself a web runtime). Added by the web-runtime lineage design (2026-12-04, slice 1: audit only). Slice 2 adds audit-only policy on them: `<class>.web` rules on the foreign credential and persistence classes (`cred.tokens.web` on `WEB_SPAWN` only), `web.appcfg` (app config under the policy's `[web] roots`, matched for `WEB_SPAWN` only) and `persist.php`; web server accounts' homes count as homes. Slice 3 adds the audit-only burst detector. Slice 4: java and node are `WEB_RUNTIME` only as the executable inside a catalogued systemd unit (`units`, the `WEB_UNITS` map, match kind `unit`; Tomcat, Jetty, Solr, ActiveMQ, Openfire, Elasticsearch and Grafana ship), and every web lineage carries `web_session`, the runtime master, in `TaskLineage` (`RAW_VERSION` 3) and in ECS `lineage.web_session`; the burst detector keys on it. Slice 5 (all audit, owner ruling D1; deny proven only by VM test policies): the `file_exec` hook bit (a `file_open` with `__FMODE_EXEC`, the open of the file an exec runs), `exec.web-deny` (payload tools in `/usr/bin`) and `web.staged` (`/tmp`, `/var/tmp`, `/dev/shm`) for `WEB_SPAWN` execs (slice 5b: `exec.web-deny` also for the runtime's own `WEB_RUNTIME` exec), and `web.docroot`/`web.uploads` under `[web] roots`: `WEB_SPAWN` writing there, and the runtime writing a name with a script suffix (an object class's `suffixes`, a rule's `suffix_only`; suffix rows live in `NAMED` under device `u64::MAX`). Issue #86 adds the `exec_target` hook bit (the program an exec round runs, `bprm->file` at `bprm_check_security`, so never the ELF interpreter `PT_INTERP` names) and `exec.web-loader` (the ELF loader at its ABI paths, audit, for `WEB_SPAWN` and `WEB_RUNTIME`): `ld.so <payload>`.
   - `HANDOFF` (bit 128): the process came from an unattended exec of a file a tagged lineage wrote, and so do its descendants (handoff-tag addendum, 2026-12-09). **Reserved, not set yet.** The preparatory slice ships the contract only: the bit, `Tag::Handoff` (policy and ECS spelling `"HANDOFF"`), match kind `handoff` (the exec that added it is its own `tag_origin`, with no catalogue id), the reserved drop slot 13 (`HANDOFF_SCRATCH`), an audit `<class>.handoff` rule on ten `cred.*` and six `persist.*` classes, `handoff-egress` (loopback only, audit) and `HANDOFF` on the canary rule. `policy check` refuses `mode = "enforce"` on a rule naming it. A reparented process holding only `HANDOFF` does not become `ORPHAN_OF` (a forking service daemonises by design), and an orphan keeps `HANDOFF` in `orphan_of`. The kernel side (Phase 3's `taint_bprm` passing the hit to the exec program, and the exec program setting the tag) waits for Phase 3 slice 1; until then no process holds the tag and these rules match nothing.
 
   A process can carry several tags.
@@ -103,11 +106,12 @@ The owner already owns two assets that feed this:
   - IMA and fs-verity are opportunistic inputs, never dependencies. This NixOS kernel has no IMA appraisal and no EVM.
   - *Builder's call:* findings fail a `trueroot-fim-alert` oneshot, so the existing `notify-failure@` path keeps working. `~/.local/bin` and `~/.cargo/bin` are recorded only, with no baseline.
 - **G8. Network telemetry and egress by lineage. Source: report 10.**
-  - **Hooks:** `cgroup/connect4/6` and `cgroup/sendmsg4/6` on the root cgroup are the attribution and enforcement point **at every tier**, with a tgid-keyed lineage map below T2. LSM `socket_*` hooks are the richer T2 path.
+  - **Hooks:** `cgroup/connect4/6` and `cgroup/sendmsg4/6` on the root cgroup are the attribution and enforcement point **at every tier** (audit only for now, see the egress allowlist below), with a tgid-keyed lineage map below T2. LSM `socket_*` hooks are the richer T2 path.
   - **DNS:** parsed passively from `cgroup_skb` ingress.
-  - **Egress allowlist:** (lineage × learned IP × port), with IPs learned from observed DNS answers. Audit first. Example: install scripts may reach only their registries.
+  - **Egress allowlist:** (lineage × learned IP × port), with IPs learned from observed DNS answers. Audit only for now: `policy check` rejects an enforce-mode egress rule until kill-tests K-EG-1 and K-EG-2 pass. Example: install scripts may reach only their registries.
   - **Honesty clause:** shared CDN IPs make this weak against deliberate exfiltration. `pypi.org` and `files.pythonhosted.org` resolve to the same 4 IPs (verified). No NFQUEUE-to-userspace verdicts (P1).
 - **G9. Response. Source: report 10.**
+  - *Built so far:* kill and quarantine. Freeze, thaw and host isolation are planned: the commands exist, but they are dry runs or refused (`docs/usage.md`).
   - **Kill a lineage:** mark it doomed, deny fork/exec in the LSM, then pidfd-SIGKILL until a BPF task iterator finds no members. `cgroup.kill` only when the target really is a cgroup.
   - **Freeze:** a short, lease-bound hold. *Builder's call:* **kill when the lease expires.**
   - **Host isolation:** a pinned `cgroup_skb` program plus an LSM deny on raw/packet sockets. The lease expiry is checked inside the program, and the management/Wazuh channel is kept open. It survives an agent crash and ends by itself. *Builder's call:* **not restored across a reboot.** Known gaps: forwarded VM/bridge traffic and some VPN paths.
@@ -126,7 +130,7 @@ The owner already owns two assets that feed this:
 | P2 | Declared failure semantics | A published table covering agent crash, OOM, ring-buffer overflow, verifier rejection after a kernel update, corrupt policy, scanner-worker crash, quarantine of a killed holder, isolation-lease expiry and root tamper. For each: the resulting state and a test that proves it |
 | P3 | Honest coverage | Periodic `coverage` events: attached hooks, tier, scan backlog, skipped-by-size files, uncovered credential stores. Never "degraded but green" |
 | P4 | Explainable | Every deny, alert, kill or quarantine carries the rule id, object class, full lineage chain, reason and (for signatures) the rule source and licence. `trueroot explain <event-id>` |
-| P5 | Plan before enforce | Every rule ships in `audit` first. `trueroot plan --since 7d` replays recorded events against a policy and lists exactly what *would* have been denied, killed or isolated (planned, not built: there is no `plan` command) |
+| P5 | Plan before enforce | Every rule ships in `audit` first. `trueroot plan --since 7d` replays recorded policy matches against a policy and lists what *would* have been denied, per rule, and says where the record is incomplete. Not replayed: kill, isolate, egress and the launch guard, and opens that no rule matched at the time (`docs/limitations.md`, "Plan (replay)") |
 | P6 | Local-first | Works with no network or backend. Sinks: an ECS JSON-lines file, the SQLite store, optional forwarding via Wazuh agent or Fluent Bit. No telemetry leaves the host by default |
 | P7 | Overhead is measured | A reproducible benchmark harness (kernel build, `cargo build`, `npm ci`, pgbench, `nixos-rebuild switch`, cold Firefox start) runs in CI. No "lightweight" claim without its number |
 
@@ -177,10 +181,10 @@ The owner already owns two assets that feed this:
 
 | Approach | Trade-off | Verdict |
 |---|---|---|
-| **1. Own Rust agent on aya, lineage as the policy subject, full desktop EDR modules** | Unoccupied differentiator plus quality properties. Biggest build | **Chosen** |
+| **1. Own Rust agent on aya, lineage as the policy subject, full desktop EDR modules** | Lineage tags no other project was found to combine (§1), plus quality properties. Biggest build | **Chosen** |
 | 2. Fork Bombini (Rust, aya, Apache-2.0) | Right stack, but the parts `trueroot` exists for differ: an 8192-slot process cache that fails open, unpinned links, restart-to-change-policy (its issues #357/#360), self+parent only. One active human committer (report 07) | Rejected. Borrow patterns and CI |
 | 3. Build on owLSM | GPL-2.0 C, vendor roadmap, parent-only context | Rejected. Later interop look |
-| 4. Tetragon policies | Can do "descendants of binary X can't open Y" today. Can't express argv, script or TTY tags; Go/K8s-first | Rejected as the product. **Used as a throwaway rig for K1 and K3** |
+| 4. Tetragon policies | Can do "descendants of binary X can't open Y" today. Can't express inherited argv, script or TTY tags; Go/K8s-first | Rejected as the product. **Used as a throwaway rig for K1 and K3** |
 
 Enforcement uses a **small typed policy** (object class × lineage tag × action, plus an opener-exe dimension for G3) compiled to BPF maps. Sigma stays the detection language. `plan` checks that a policy does what its audit-mode counterpart predicted.
 
@@ -188,12 +192,14 @@ Enforcement uses a **small typed policy** (object class × lineage tag × action
 
 ```
  kernel (BPF-LSM + cgroup + tracepoints, CO-RE, links pinned in bpffs)
-   bprm_check_security ── lineage tagging, launch guard ([launch_guard] policy table), AV verdict lookup
+   bprm_check_security ── lineage tagging, launch guard ([launch_guard] policy table) (AV verdict lookup: planned, not built)
    sched_process_fork ─── inherit lineage (task storage; tgid map below T2)
-   file_open ─ credential firewall, AV verdict/strict mode (mmap_file: planned, not built)
+   file_open ─ credential firewall (AV verdict/strict mode: planned, not built)
+   mmap_file ─ AV deny table on executable file mappings, attached only while av_enabled (strict mode: planned, not built)
    inode_* / file_release ─ persistence firewall + FIM change events (W1: inode_* only, no path_*)
-   cgroup connect/sendmsg/skb ─ net telemetry, DNS learn, egress, isolation lease
-   iterator ─ kill-lineage (task_alloc deny: planned, not built)
+   cgroup connect/sendmsg/skb ─ net telemetry, DNS learn, egress audit (egress enforcement: refused by `policy check` for now; isolation lease: planned, not built)
+   iterator ─ kill-lineage member listing
+   task_alloc ─ fork deny for a session being killed, lineage for the new task (exec deny, freeze: planned, not built)
    bpf / task_kill / ptrace / kernel_read_file / kernel_load_data /
    kernel_module_request / proc_file_open (file_open) / sb_umount /
    move_mount / sb_mount ─ self-protection
@@ -203,20 +209,20 @@ Enforcement uses a **small typed policy** (object class × lineage tag × action
    event decode → lineage graph → Sigma → SQLite store + ECS sink → Wazuh
    FIM hasher + truth sources · response executor · quarantine
    ├── scanner worker (unprivileged, landlock+seccomp, YARA-X; optional clamd socket)
-   CLI: status | coverage | explain | policy | enforce | fim | sigma | sigs | quarantine
-        | kill-lineage | freeze | thaw | isolate | enable-bpf-lsm   (plan: planned, not built)
+   CLI: status | coverage | explain | plan | policy | enforce | fim | sigma | sigs | quarantine
+        | kill-lineage | freeze | thaw | isolate | enable-bpf-lsm
    optional: broodhall bridge (UNIX socket, SO_PEERCRED), phase 4
 ```
 
 **Tiers** (probed at start and re-probed after a kernel change):
-- **T2:** BPF-LSM plus BTF → full enforcement.
-- **T1:** BPF-LSM built but inactive → network enforcement and isolation via cgroup hooks; everything else detect-only; offer `enable-bpf-lsm`.
-- **T0:** no BPF-LSM → cgroup network enforcement plus tracepoint detection.
+- **T2:** BPF-LSM plus BTF → full enforcement, except egress (audit only for now).
+- **T1:** BPF-LSM built but inactive → network telemetry and egress audit via cgroup hooks (egress enforcement: refused by `policy check` for now; isolation: planned, not built); everything else detect-only; offer `enable-bpf-lsm`.
+- **T0:** no BPF-LSM → cgroup network telemetry and egress audit (enforcement as for T1), plus tracepoint detection.
 - **Tx:** nothing usable → "prevention unavailable".
 
 **Failure defaults:**
 - Pinned links keep enforcing if userspace dies.
-- The watchdog unpins after T seconds without a heartbeat (fail open, loud). Isolation and freeze leases expire on their own.
+- The watchdog unpins after T seconds without a heartbeat (fail open, loud). Isolation and freeze leases expire on their own (planned, not built).
 - Policy load is an atomic map swap, gated by `policy check`.
 - A scanner-worker crash means "unscanned", not "clean".
 

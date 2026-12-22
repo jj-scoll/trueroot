@@ -42,6 +42,9 @@ pub struct Config {
     pub ecs_burst_bytes: u64,
     pub run_dir: PathBuf,
     pub enforce_enabled: bool,
+    /// Load the kernel programs on a kernel known to lack the fix for
+    /// CVE-2026-72110 (`kernel_fix`). Off: the daemon refuses, at Tx.
+    pub allow_affected_kernel: bool,
     /// Boots in a row that never confirmed healthy after which configured
     /// enforcement latches to observe-only (`trueroot enforce rearm`).
     pub boot_assess_max_failed: u32,
@@ -127,6 +130,9 @@ pub struct Config {
     pub canary_interval_s: u64,
     /// How long a canary's exec and exit records have to come back.
     pub canary_deadline_ms: u64,
+    /// How often the daemon checks the kernel's views of its hook sites
+    /// (blinding detection, item 8 E); 0 turns it off.
+    pub integrity_interval_s: u64,
 }
 
 /// One `[[isolation_allow]]` entry. `proto` is `tcp` or `udp`; it is
@@ -183,6 +189,7 @@ impl Default for Config {
             ecs_burst_bytes: 16 << 20,
             run_dir: "/run/trueroot".into(),
             enforce_enabled: false,
+            allow_affected_kernel: false,
             boot_assess_max_failed: 3,
             boot_assess_good_after_s: 300,
             sigma_rules_dir: None,
@@ -235,6 +242,7 @@ impl Default for Config {
             net_flow_window_s: 60,
             canary_interval_s: 30,
             canary_deadline_ms: 5000,
+            integrity_interval_s: 300,
             dns_resolvers: Vec::new(),
         }
     }
@@ -298,7 +306,8 @@ impl Config {
     /// Documented minimums for the daemon's timing fields (`docs/config.md`):
     /// `heartbeat_timeout_s` at least 3 (three missed 1 s beats),
     /// `fim_settle_ms` and `canary_deadline_ms` at least 100, and the other
-    /// intervals at least 1 (`canary_interval_s` 0 is off, not clamped).
+    /// intervals at least 1 (`canary_interval_s` and `integrity_interval_s` 0
+    /// are off, not clamped).
     /// Out-of-range values are clamped with a warning; there is no maximum.
     fn clamp_intervals(&mut self) {
         self.heartbeat_timeout_s = clamp_warn(
@@ -747,6 +756,19 @@ mod tests {
         let c = Config::parse("canary_deadline_ms = 10\n").unwrap();
         assert_eq!(c.canary_deadline_ms, 100);
         assert_eq!(warned("canary_deadline_ms = 10 is out of range"), 1);
+    }
+
+    /// `integrity_interval_s`: 300 by default; 0 is off, not clamped.
+    #[test]
+    fn integrity_interval_default_and_off() {
+        let _ = log::set_logger(&CAPTURE);
+        log::set_max_level(log::LevelFilter::Warn);
+        assert_eq!(Config::parse("").unwrap().integrity_interval_s, 300);
+        let off = Config::parse("integrity_interval_s = 0\n").unwrap();
+        assert_eq!(off.integrity_interval_s, 0);
+        assert_eq!(warned("integrity_interval_s"), 0);
+        let c = Config::parse("integrity_interval_s = 2\n").unwrap();
+        assert_eq!(c.integrity_interval_s, 2);
     }
 
     #[test]

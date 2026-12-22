@@ -217,6 +217,8 @@ pub fn add(cfg: &Config, path: &Path) -> u8 {
         rules_epoch: 0,
         chain: &[],
         never: &never,
+        // Refused above; the daemon's own check is for scans.
+        own: None,
         operator: true,
     };
     // Task 18 gives the CLI the pinned deny map.

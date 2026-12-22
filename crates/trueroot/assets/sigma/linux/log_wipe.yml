@@ -1,0 +1,50 @@
+title: system log or shell history removed
+id: trueroot.evasion.log_wipe
+status: experimental
+description: >
+  rm, shred, truncate or unlink on a login, authentication, audit or system
+  log, or on a shell history; a history linked to /dev/null; or journalctl
+  told to keep one second. Logs rotated by logrotate do not match, since it
+  renames files itself. A log emptied by a shell redirection is not seen, nor
+  is journalctl limited by size or number of files.
+author: trueroot
+license: MIT
+logsource:
+  category: process_creation
+  product: linux
+detection:
+  selection_tool:
+    Image|endswith:
+      - /rm
+      - /shred
+      - /truncate
+      - /unlink
+  selection_file:
+    CommandLine|contains:
+      - /var/log/wtmp
+      - /var/log/btmp
+      - /var/log/lastlog
+      - /var/log/auth.log
+      - /var/log/secure
+      - /var/log/syslog
+      - /var/log/messages
+      - /var/log/audit/
+      - /var/log/journal
+      - .bash_history
+      - .zsh_history
+  selection_dir:
+    CommandLine|endswith:
+      - ' /var/log'
+      - ' /var/log/'
+  selection_link:
+    Image|endswith: /ln
+    CommandLine|contains|all:
+      - /dev/null
+      - _history
+  selection_journal:
+    Image|endswith: /journalctl
+    CommandLine|contains:
+      - '--vacuum-time=1s'
+      - '--vacuum-time 1s'
+  condition: (selection_tool and (selection_file or selection_dir)) or selection_link or selection_journal
+level: high

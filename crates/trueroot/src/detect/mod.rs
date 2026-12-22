@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use trueroot_events::{Event, EventId, Rule, WebBurst};
+use trueroot_events::{Event, EventId, Rule, Threat, WebBurst};
 
 use crate::clock::Clock;
 use crate::pipeline::{EventSink, Pipeline, PipelineSnapshot};
@@ -32,6 +32,8 @@ pub mod engine;
 #[cfg(test)]
 mod linpeas_pack;
 pub mod load;
+#[cfg(test)]
+mod server_packs;
 pub mod view;
 #[cfg(test)]
 mod web_pack;
@@ -339,7 +341,7 @@ impl Worker {
                     marker |= id == burst::MARKER_RULE;
                     let info = l.rule.info();
                     let ts = self.clock.now_utc();
-                    let alert = Event::sigma_match(
+                    let mut alert = Event::sigma_match(
                         ts,
                         EventId::new_at(ts),
                         event,
@@ -352,6 +354,7 @@ impl Worker {
                         },
                         info.level.as_deref().unwrap_or("unknown"),
                     );
+                    alert.threat = Threat::from_sigma_tags(&info.tags);
                     if self.alerts.send(alert).is_err() {
                         return false;
                     }
@@ -722,7 +725,8 @@ mod tests {
 
     #[test]
     fn match_emits_sigma_match() {
-        let (_d, dir) = rules_dir(&[("m", marker_rule("7f0c", ""))]);
+        let tags = "tags: attack.execution, attack.t1059.004\n";
+        let (_d, dir) = rules_dir(&[("m", marker_rule("7f0c", tags))]);
         let (det, mut tap, alerts, _) = start(&dir, Duration::ZERO, QUEUE);
         let s = det.stats();
         assert!(eventually(Duration::from_secs(2), || load(&s.rules_loaded) == 1));
@@ -738,6 +742,10 @@ mod tests {
         let l = a.lineage.as_ref().unwrap();
         assert_eq!(l.mode, Some(Mode::Audit));
         assert_eq!(l.reason.as_deref(), Some("sigma high: Marker 7f0c"));
+        assert_eq!(a.event.severity, Some(73));
+        let t = a.threat.as_ref().unwrap();
+        assert_eq!(t.technique.id, ["T1059"]);
+        assert_eq!(t.technique.subtechnique.as_ref().unwrap().id, ["T1059.004"]);
         assert_eq!(a.process, e.process);
         assert!(eventually(Duration::from_secs(1), || load(&s.evaluated) == 1));
         assert_eq!(load(&s.matches), 1);

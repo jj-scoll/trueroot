@@ -23,10 +23,14 @@ use trueroot_events::{
 use trueroot_events::{NetDrops, NetworkCoverage};
 // W5 (response).
 use trueroot_events::{IsolationCoverage, ResponseCoverage};
+// Item 8 E (hook-site integrity).
+use trueroot_events::IntegrityCoverage;
 
 use crate::clock::Clock;
 use crate::config::Config;
 use crate::fim::FimStatus;
+use crate::identity::Identity;
+use crate::resources;
 use crate::status::{EcsStatus, PolicyStatus, SigmaStatus, Status, StoreStatus};
 use crate::store::{Store, StoreConfig, StoreHandle};
 
@@ -68,6 +72,8 @@ pub struct Snapshot {
     /// Passed through verbatim: the daemon fills it from the applied
     /// policy, clamped (`snapshot_from_status`).
     pub objects: Vec<ObjectCoverage>,
+    /// The applied policy's rule signatures (`PolicyStatus::watched`).
+    pub watched: Vec<String>,
     pub seeded: u64,
     pub seed_fixups: u64,
     pub catalogue_unmatchable: Vec<String>,
@@ -106,6 +112,18 @@ pub struct Snapshot {
     /// W5: gap A / gap B ([`response_gaps`]), appended to the permanent
     /// gaps.
     pub response_gaps: Vec<String>,
+    /// Item 8 E: the latest hook-site integrity run; `None` while it is
+    /// off and until the first run finishes.
+    pub integrity: Option<IntegrityCoverage>,
+    /// Item 8 C: tasks in a tracing stop that keep the cross-hook exec
+    /// count from arming (`status.json` `cross_hook.arming_deferred`).
+    /// Above 0 makes the status `degraded`; the count is in
+    /// `tier_reasons`.
+    pub cross_hook_unarmed: u64,
+    /// Item 8 C: no exec count program attached, so the check is off
+    /// (the loader's [`crate::xcheck::OFF_REASON`] line, which stays in
+    /// `tier_reasons`). Makes the status `degraded`.
+    pub cross_hook_off: bool,
 }
 
 /// W5 gap A: no fork closure for kill-lineage and freeze.
@@ -125,6 +143,27 @@ pub fn response_gaps(tier: &str, closure: &str, freeze: &str) -> Vec<String> {
         gaps.push(format!("freeze unavailable: {reason}"));
     }
     gaps
+}
+
+/// The response gap of a host where no LSM program writes a new task's
+/// lineage at `task_alloc` (`status.json` `response.inheritance`): what is
+/// attached is tracing programs, which the kernel can skip. `None` at Tx
+/// and where the fork deny or the inherit-only program is attached.
+pub fn inheritance_gap(tier: &str, inheritance: &[String]) -> Option<String> {
+    use crate::loader::{INHERIT_TASK_ALLOC, RESP_TASK_ALLOC};
+    let lsm = |h: &String| h == RESP_TASK_ALLOC || h == INHERIT_TASK_ALLOC;
+    if tier == "Tx" || inheritance.iter().any(lsm) {
+        return None;
+    }
+    let attached = if inheritance.is_empty() {
+        "none".to_owned()
+    } else {
+        inheritance.join(", ")
+    };
+    Some(format!(
+        "a fork the kernel skips the lineage programs for leaves its session: \
+         none of them is an LSM program (attached: {attached})"
+    ))
 }
 
 /// `ResponseStatus::default()`'s freeze: no response thread has reported,
@@ -213,6 +252,10 @@ struct Last {
     /// File integrity's state, lost changes and whether its baseline
     /// verifies: a change in any is reported at once.
     fim: Option<(String, u64, bool)>,
+    /// The hook-site integrity checks that are a `finding`: a change is
+    /// reported at once.
+    integrity_findings: Vec<String>,
+    cross_hook_unarmed: u64,
 }
 
 /// Decides when a coverage event is due and what status it carries.
@@ -267,6 +310,16 @@ impl CoverageTracker {
             .fim
             .as_ref()
             .is_some_and(|f| fim_degraded(f, snapshot.fim_watch_overflow));
+        // Item 8 E: a check that becomes a finding, or stops being one,
+        // makes an event due. A finding alone does not degrade the status
+        // (a legitimate tracer makes one); the tamper it may carry does.
+        let integrity_findings: Vec<String> = snapshot
+            .integrity
+            .iter()
+            .flat_map(|i| &i.checks)
+            .filter(|c| c.state == "finding")
+            .map(|c| c.name.clone())
+            .collect();
         // W4: a network loss counter that rose, or a changed network state,
         // makes an event due. Neither degrades the status by itself.
         let net_due = {
@@ -325,7 +378,9 @@ impl CoverageTracker {
                     // A backlog that appears or drains; its size while
                     // non-zero waits for the interval.
                     || snapshot.scan_backlog.map(|n| n == 0) != l.scan_backlog.map(|n| n == 0)
-                    || fim != l.fim;
+                    || fim != l.fim
+                    || integrity_findings != l.integrity_findings
+                    || snapshot.cross_hook_unarmed != l.cross_hook_unarmed;
                 let elapsed = now.duration_since(l.at);
                 // A wall clock stepped backwards must not silence the report.
                 let periodic = elapsed.is_negative() || elapsed >= self.interval_signed();
@@ -367,6 +422,8 @@ impl CoverageTracker {
                     .as_ref()
                     .is_some_and(|e| e.configured && !e.armed)
                 || fim_bad
+                || snapshot.cross_hook_unarmed > 0
+                || snapshot.cross_hook_off
                 || new_thaw
                 || snapshot.response.as_ref().is_some_and(resp_degraded),
             !permanent_gaps.is_empty() || snapshot.network.as_ref().is_some_and(net_gap),
@@ -388,6 +445,8 @@ impl CoverageTracker {
             scanner_state: snapshot.scanner_state,
             scanner_degraded: snapshot.scanner_degraded,
             fim,
+            integrity_findings,
+            cross_hook_unarmed: snapshot.cross_hook_unarmed,
         });
         Some(Event::coverage(
             now,
@@ -402,10 +461,13 @@ impl CoverageTracker {
                 userspace_drops: snapshot.userspace_drops,
                 store_degraded: snapshot.store_degraded,
                 objects: snapshot.objects,
+                watched: snapshot.watched,
                 permanent_gaps,
                 seeded: snapshot.seeded,
                 seed_fixups: snapshot.seed_fixups,
                 catalogue_unmatchable: snapshot.catalogue_unmatchable,
+                // `CoverageEmitter` reads them for an event that is due.
+                resources: None,
                 policy_generation: snapshot.policy_generation,
                 scan_backlog: snapshot.scan_backlog,
                 skipped_by_size: snapshot.skipped_by_size,
@@ -418,6 +480,7 @@ impl CoverageTracker {
                 fim: snapshot.fim,
                 network: snapshot.network,
                 response: snapshot.response,
+                integrity: snapshot.integrity,
             },
         ))
     }
@@ -430,8 +493,8 @@ impl CoverageTracker {
 /// `None` at Tx; `Degraded` below T2 or when `degraded` (a new drop or hook
 /// failure, a failed hook, a degraded store, a scanner that is down or that
 /// newly left a file unscanned, a tamper, file integrity that is
-/// [`fim_degraded`]); `Partial` while permanent gaps
-/// exist (always, in v1); otherwise `Full`.
+/// [`fim_degraded`], a cross-hook exec count that is off or not armed); `Partial` while
+/// permanent gaps exist (always, in v1); otherwise `Full`.
 pub fn derive_status(tier: &str, degraded: bool, has_gaps: bool) -> CoverageStatus {
     match tier {
         "Tx" => CoverageStatus::None,
@@ -627,9 +690,21 @@ pub fn snapshot_from_status(
     let d = &status.drops;
     let decode = &status.pipeline.decode_drops;
     let sc = status.scanner.as_ref();
+    let cross_hook_unarmed = status.cross_hook.as_ref().map_or(0, |c| c.arming_deferred);
+    let mut tier_reasons = status.reasons.clone();
+    if cross_hook_unarmed > 0 {
+        tier_reasons.push(format!(
+            "cross-hook exec count not armed: {cross_hook_unarmed} tasks in a tracing stop"
+        ));
+    }
     Snapshot {
+        cross_hook_unarmed,
+        cross_hook_off: status
+            .reasons
+            .iter()
+            .any(|r| r.starts_with(crate::xcheck::OFF_REASON)),
         tier: status.tier.clone(),
-        tier_reasons: status.reasons.clone(),
+        tier_reasons,
         hooks_attached: status.hooks_attached.clone(),
         hooks_failed,
         kernel_drops: KernelDrops {
@@ -694,6 +769,7 @@ pub fn snapshot_from_status(
             &status.hooks_failed,
             &status.policy.class_hooks,
         ),
+        watched: status.policy.watched.clone(),
         seeded,
         seed_fixups,
         catalogue_unmatchable,
@@ -777,12 +853,15 @@ pub fn snapshot_from_status(
         response_gaps: if status.response.freeze == FREEZE_NOT_PROBED {
             Vec::new()
         } else {
-            response_gaps(
+            let mut gaps = response_gaps(
                 &status.tier,
                 &status.response.closure,
                 &status.response.freeze,
-            )
+            );
+            gaps.extend(inheritance_gap(&status.tier, &status.response.inheritance));
+            gaps
         },
+        integrity: status.integrity.clone(),
     }
 }
 
@@ -815,12 +894,14 @@ fn response_coverage(status: &Status) -> Option<ResponseCoverage> {
 /// collision on a class with a deny rule (spec open item 11), then
 /// [`Tamper::RingGap`] when `drops.seq_gap` rose on this tick (EDR item 4),
 /// then [`Tamper::CanaryMissing`] while the canary's last verdict is a miss
-/// (item 8 D).
+/// (item 8 D), then what the latest hook-site integrity run found
+/// (`integrity`, item 8 E), each kind once.
 pub fn tamper_of(
     mut links: Vec<Tamper>,
     policy: &PolicyStatus,
     ring_gap: bool,
     canary_missing: bool,
+    integrity: &[Tamper],
 ) -> Vec<Tamper> {
     if policy.collision && !links.contains(&Tamper::ObjectInTwoClasses) {
         links.push(Tamper::ObjectInTwoClasses);
@@ -830,6 +911,11 @@ pub fn tamper_of(
     }
     if canary_missing {
         links.push(Tamper::CanaryMissing);
+    }
+    for t in integrity {
+        if !links.contains(t) {
+            links.push(*t);
+        }
     }
     links
 }
@@ -843,6 +929,7 @@ pub struct CoverageEmitter {
     events: Option<SyncSender<Event>>,
     store: Option<StoreHandle>,
     pending: Option<Event>,
+    identity: Option<Identity>,
 }
 
 impl CoverageEmitter {
@@ -856,7 +943,15 @@ impl CoverageEmitter {
             events,
             store,
             pending: None,
+            identity: None,
         }
+    }
+
+    /// Stamps the events that go straight to the store; the pipeline stamps
+    /// the rest.
+    pub fn with_identity(mut self, identity: Identity) -> Self {
+        self.identity = Some(identity);
+        self
     }
 
     /// True while an event waits for room in the pipeline queue.
@@ -865,7 +960,10 @@ impl CoverageEmitter {
     }
 
     pub fn tick(&mut self, snapshot: Snapshot) {
-        if let Some(e) = self.tracker.tick(snapshot) {
+        if let Some(mut e) = self.tracker.tick(snapshot) {
+            if let Some(c) = e.lineage.as_mut().and_then(|l| l.coverage.as_mut()) {
+                c.resources = resources::read();
+            }
             self.pending = Some(e);
         }
         if let Some(e) = self.pending.take() {
@@ -886,6 +984,10 @@ impl CoverageEmitter {
         // No pipeline (or it died): the store alone. Refusals are counted
         // in the store's own drop counters.
         if let Some(h) = &self.store {
+            let mut e = e;
+            if let Some(i) = &self.identity {
+                i.stamp(&mut e);
+            }
             h.submit(e);
         }
         None

@@ -1,7 +1,7 @@
 # Built by site/build.py, which fills src/ from the repo first.
 [book]
 title = "trueroot"
-description = "Lineage-aware Linux EDR (Rust + aya eBPF), audit-first"
+description = "Linux EDR that knows when a file access comes from an AI agent or a package install script"
 src = "src"
 
 [output.html]

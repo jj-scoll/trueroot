@@ -3,6 +3,7 @@
 //! BPF or `/sys/fs/bpf`.
 
 use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::fs;
 use std::io;
 use std::os::unix::fs::{PermissionsExt, symlink};
@@ -227,8 +228,8 @@ fn argv_token_edges() {
 /// `bpf_probe_read_user_str(buf, size, p)` returns `size` both for a string
 /// that exactly fills `buf` and for one it truncated, so a value only fits
 /// if it leaves at least two bytes free: the NUL, and one so that a return
-/// of `size` always means "did not fit". Limits: 126 (argv, basename), 30
-/// (unsafe flag), 122 (gate token after the 4-byte id).
+/// of `size` always means "did not fit". Limits: 126 (argv, basename),
+/// 122 (gate token after the 4-byte id). Flags stop at `FLAG_MAX` (48).
 #[test]
 fn kernel_key_limits_leave_a_byte_to_detect_truncation() {
     let s = |n: usize| "a".repeat(n);
@@ -467,8 +468,8 @@ fn shipped_catalogue_has_tomcat_by_unit() {
             assert!(!e.units.is_empty(), "{}: java or node without units", e.id);
         }
     }
-    // Appended: the ids before it are unchanged.
-    assert_eq!(f.entries.last().map(|e| e.id.as_str()), Some("tomcat"));
+    // Later entries are appended: the ids up to it are unchanged.
+    assert_eq!(f.entries.iter().position(|e| e.id == "tomcat"), Some(27));
 }
 
 #[test]
@@ -533,60 +534,102 @@ fn unit_entries_are_web_runtimes_by_executable_only() {
 /// interpreter row on the same file (node) is kept.
 #[test]
 fn unit_entry_resolves_to_web_unit_rows_only() {
-    let root = tempfile::tempdir().unwrap();
-    let java = root.path().join("bin/java");
-    let node = root.path().join("bin/node");
-    write_exe(&java, "#!/bin/sh\n");
-    write_exe(&node, "#!/bin/sh\n");
-    let text = format!(
+    let Some(sys) = root_controlled_exe() else {
+        eprintln!("skipping: no root-controlled executable on this host");
+        return;
+    };
+    let entries = format!(
         r#"
-search_paths = ["{}/bin"]
-[[interpreter]]
-class = "node"
-exe = ["node"]
+search_paths = ["{}"]
 [[entry]]
 id = "tomcat"
 tags = ["WEB_RUNTIME"]
-exe = ["java"]
+scripts = ["{}"]
 units = ["tomcat10.service", "tomcat9.service"]
 [[entry]]
 id = "app"
 tags = ["WEB_RUNTIME"]
-exe = ["node"]
+exe = [{:?}]
 units = ["app.service"]
 "#,
-        root.path().display()
+        sys.parent().unwrap().display(),
+        sys.display(),
+        sys.file_name().unwrap()
     );
-    let r = resolve(&CatalogueFile::parse(&text).unwrap()).unwrap();
-    let (jk, nk) = (key_of(&java), key_of(&node));
-    assert!(!r.inode.contains_key(&jk), "{:?}", r.inode);
-    assert_eq!(r.inode[&nk].0.interp_class, interp::NODE);
-    assert_eq!(r.inode[&nk].0.self_tags, 0);
-    let rows: Vec<_> = r.web_units.iter().map(|(k, e)| (*k, *e)).collect();
-    let want = |k, u: &str, id| (WebUnitKey::new(k, u).unwrap(), entry(id, tags::WEB_RUNTIME));
+    let interpreter = format!(
+        "[[interpreter]]\nclass = \"node\"\nexe = [{:?}]\n",
+        sys.file_name().unwrap()
+    );
+    let key = key_of(&sys);
+    let want = |u: &str, id| {
+        (
+            WebUnitKey::new(key, u).unwrap(),
+            entry(id, tags::WEB_RUNTIME),
+        )
+    };
     let mut expect = vec![
-        want(jk, "tomcat10.service", 1),
-        want(jk, "tomcat9.service", 1),
-        want(nk, "app.service", 2),
+        want("tomcat10.service", 1),
+        want("tomcat9.service", 1),
+        want("app.service", 2),
     ];
     expect.sort_by_key(|(k, _)| *k);
-    assert_eq!(rows, expect);
-    assert_eq!(r.entry("tomcat").unwrap().self_tags, tags::WEB_RUNTIME);
-    assert!(r.rejected.is_empty(), "{:?}", r.rejected);
+    for (text, interps) in [(entries.clone(), 0), (entries + &interpreter, 1)] {
+        let r = resolve(&CatalogueFile::parse(&text).unwrap()).unwrap();
+        assert_eq!(r.inode.len(), interps, "{:?}", r.inode);
+        for (e, _) in r.inode.values() {
+            assert_eq!((e.interp_class, e.self_tags), (interp::NODE, 0));
+        }
+        let rows: Vec<_> = r.web_units.iter().map(|(k, e)| (*k, *e)).collect();
+        assert_eq!(rows, expect);
+        assert_eq!(r.entry("tomcat").unwrap().self_tags, tags::WEB_RUNTIME);
+        assert!(r.rejected.is_empty(), "{:?}", r.rejected);
+    }
+}
+
+/// What a runtime's unit starts is WEB_SPAWN unless it is a runtime itself,
+/// so a user who could name the file (`~/.local/bin/java -> bash`, or a file
+/// of their own) could hide a shell. Only a root-controlled file, found by a
+/// root-controlled path, is a runtime in a unit.
+#[test]
+fn unit_entries_take_only_root_controlled_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bin = |u: &str| tmp.path().join("home").join(u).join(".local/bin");
+    write_exe(&bin("alice").join("java"), "x");
+    let mut users = vec!["alice"];
+    if let Some(sys) = root_controlled_exe() {
+        fs::create_dir_all(bin("mallory")).unwrap();
+        symlink(&sys, bin("mallory").join("java")).unwrap();
+        users.push("mallory");
+    }
+    let r = resolve(&shipped_under(tmp.path())).unwrap();
+    assert!(r.web_units.is_empty(), "{:?}", r.web_units);
+    assert!(r.inode.is_empty(), "{:?}", r.inode);
+    for u in users {
+        let from = format!("tomcat: {}", bin(u).join("java").display());
+        assert!(
+            r.rejected
+                .iter()
+                .any(|m| m.starts_with(&from) && m.contains("root-controlled")),
+            "{u}: {:?}",
+            r.rejected
+        );
+    }
 }
 
 /// Rows past `WEB_UNITS_MAX` are left out and reported, never a failed
 /// apply.
 #[test]
 fn web_unit_rows_past_the_cap_are_rejected() {
-    let root = tempfile::tempdir().unwrap();
-    write_exe(&root.path().join("bin/java"), "#!/bin/sh\n");
+    let Some(sys) = root_controlled_exe() else {
+        eprintln!("skipping: no root-controlled executable on this host");
+        return;
+    };
     let units: Vec<String> = (0..WEB_UNITS_MAX + 3)
         .map(|i| format!("\"u{i}.service\""))
         .collect();
     let text = format!(
-        "search_paths = [\"{}/bin\"]\n[[entry]]\nid = \"tomcat\"\ntags = [\"WEB_RUNTIME\"]\nexe = [\"java\"]\nunits = [{}]\n",
-        root.path().display(),
+        "[[entry]]\nid = \"tomcat\"\ntags = [\"WEB_RUNTIME\"]\nscripts = [\"{}\"]\nunits = [{}]\n",
+        sys.display(),
         units.join(", ")
     );
     let r = resolve(&CatalogueFile::parse(&text).unwrap()).unwrap();
@@ -1180,4 +1223,616 @@ fn shipped_codex_flags_bypass_approvals_and_sandbox() {
         "codex",
         "--dangerously-bypass-approvals-and-sandbox"
     ));
+}
+
+// ---------------------------------------------------------------------------
+// Root's home, version managers, and the entries added with them
+
+/// The shipped catalogue with every search path and script moved under
+/// `root`, so its real patterns resolve against a fixture tree.
+fn shipped_under(root: &Path) -> CatalogueFile {
+    let mut f = CatalogueFile::shipped();
+    let entries = f.entries.iter_mut().flat_map(|e| e.scripts.iter_mut());
+    for p in f.search_paths.iter_mut().chain(entries) {
+        *p = format!("{}{p}", root.display());
+    }
+    f
+}
+
+/// The entry ids and tags `r` gives `path`, or `None` when it has no row.
+fn row<'a>(r: &'a ResolvedCatalogue, path: &Path) -> Option<(&'a str, u32)> {
+    let (e, _) = r.inode.get(&key_of(path))?;
+    Some((r.name(e.id).unwrap_or("interpreter"), e.self_tags))
+}
+
+/// The list exists twice, in Rust (a catalogue file without
+/// `search_paths`) and in the shipped TOML.
+#[test]
+fn default_search_paths_equal_the_shipped_ones() {
+    let omitted = CatalogueFile::parse("").unwrap();
+    assert_eq!(omitted.search_paths, CatalogueFile::shipped().search_paths);
+}
+
+/// Where a user's own installs live, under a home directory.
+const HOME_BINS: &[&str] = &[
+    ".local/bin",
+    ".npm-global/bin",
+    ".nix-profile/bin",
+    ".bun/bin",
+    ".opencode/bin",
+    ".nvm/versions/node/v24.1.0/bin",
+    ".local/share/fnm/node-versions/v24.1.0/installation/bin",
+    ".fnm/node-versions/v24.1.0/installation/bin",
+    ".volta/tools/image/node/24.1.0/bin",
+    ".volta/tools/image/packages/some-agent/bin",
+    ".volta/tools/image/packages/@anthropic-ai/claude-code/bin",
+    ".local/share/pnpm",
+    ".local/share/pnpm/bin",
+    ".local/share/mise/installs/node/24.1.0/bin",
+    ".asdf/installs/nodejs/24.1.0/bin",
+];
+
+/// AI-1: an agent root installed used to run untagged. Every per-user
+/// location is searched for root as well as for the users under /home.
+#[test]
+fn shipped_paths_find_an_agent_in_root_and_user_homes() {
+    for home in ["root", "home/alice"] {
+        for bin in HOME_BINS {
+            let tmp = tempfile::tempdir().unwrap();
+            let exe = tmp.path().join(home).join(bin).join("claude");
+            write_exe(&exe, "#!/bin/sh\n");
+            let r = resolve(&shipped_under(tmp.path())).unwrap();
+            assert_eq!(
+                row(&r, &exe),
+                Some(("claude", tags::AGENT)),
+                "/{home}/{bin}: {:?}",
+                r.rejected
+            );
+        }
+    }
+}
+
+/// Shim directories hold links to one shared binary (volta-shim, mise), so
+/// a row there would tag every tool the version manager starts.
+#[test]
+fn shim_directories_are_not_searched() {
+    let tmp = tempfile::tempdir().unwrap();
+    for home in ["root", "home/alice"] {
+        for shims in [".volta/bin", ".local/share/mise/shims", ".asdf/shims"] {
+            write_exe(&tmp.path().join(home).join(shims).join("claude"), "x");
+        }
+    }
+    let r = resolve(&shipped_under(tmp.path())).unwrap();
+    assert!(r.inode.is_empty(), "{:?}", r.inode);
+}
+
+/// PKG_MANAGER in a version-manager directory is refused like in any other
+/// user-writable path.
+#[test]
+fn version_manager_paths_never_grant_pkg_manager() {
+    for bin in HOME_BINS {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("home/alice").join(bin);
+        write_exe(&dir.join("dpkg"), "#!/bin/sh\n");
+        // Untrusted even when the tests run as root.
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o777)).unwrap();
+        let r = resolve(&shipped_under(tmp.path())).unwrap();
+        assert!(r.inode.is_empty(), "{bin}: {:?}", r.inode);
+        assert!(
+            r.rejected.iter().any(|m| m.starts_with("dpkg")),
+            "{bin}: {:?}",
+            r.rejected
+        );
+    }
+}
+
+/// Files in root's home pass `trusted_path`, but no system package manager
+/// lives there, and an `npm install -g` run by root can create one named
+/// `dpkg`. PKG_MANAGER is refused by location. The VM scenario
+/// `root_home_agent_tagged` covers the refusal in `resolve`.
+#[test]
+fn root_home_is_not_a_package_manager_location() {
+    for p in ["/root", "/root/.local/bin/dpkg", "/root/.nvm/x/bin/rpm"] {
+        assert!(catalogue::in_root_home(Path::new(p)), "{p}");
+    }
+    for p in ["/", "/usr/bin/dpkg", "/rootfs/usr/bin/dpkg", "/home/root/x"] {
+        assert!(!catalogue::in_root_home(Path::new(p)), "{p}");
+    }
+}
+
+/// The `*` for the version comes after the `*` for the user, and the lookup
+/// stays bound to that user's home: a version directory cannot be used to
+/// tag another user's file.
+#[test]
+fn version_directory_symlink_leaving_the_home_is_dropped() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = |u: &str| tmp.path().join("home").join(u);
+    let other = home("bob").join("tools/thing");
+    write_exe(&other, "#!/bin/sh\n");
+    fs::set_permissions(home("bob").join("tools"), fs::Permissions::from_mode(0o777)).unwrap();
+    let node = home("mallory").join(".nvm/versions/node");
+    // The file itself, and a whole version directory, linked to bob's.
+    fs::create_dir_all(node.join("v1/bin")).unwrap();
+    symlink(&other, node.join("v1/bin/claude")).unwrap();
+    write_exe(&home("bob").join("tools/bin/claude"), "#!/bin/sh\n");
+    symlink(home("bob").join("tools"), node.join("v2")).unwrap();
+    let r = resolve(&shipped_under(tmp.path())).unwrap();
+    assert!(r.inode.is_empty(), "{:?}", r.inode);
+    assert_eq!(
+        r.rejected.iter().filter(|m| m.contains("outside")).count(),
+        2,
+        "{:?}",
+        r.rejected
+    );
+}
+
+/// A user's version directory cannot displace a root-controlled row either.
+#[test]
+fn version_directory_symlink_cannot_displace_a_root_controlled_row() {
+    let Some(sys) = root_controlled_exe() else {
+        eprintln!("skipping: no root-controlled executable on this host");
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let bin = tmp.path().join("home/mallory/.nvm/versions/node/v1/bin");
+    fs::create_dir_all(&bin).unwrap();
+    symlink(&sys, bin.join("claude")).unwrap();
+    symlink(&sys, bin.join("node")).unwrap();
+    let mut f = shipped_under(tmp.path());
+    let dpkg = f.entries.iter_mut().find(|e| e.id == "dpkg").unwrap();
+    dpkg.scripts.push(sys.display().to_string());
+    let r = resolve(&f).unwrap();
+    assert_eq!(row(&r, &sys), Some(("dpkg", tags::PKG_MANAGER)));
+    assert_eq!(r.inode[&key_of(&sys)].0.interp_class, interp::NONE);
+}
+
+/// A user can create any number of version directories. Each `*` in a home
+/// gives at most `GLOB_MAX` directories, and the cut is reported.
+#[test]
+fn version_directories_past_the_cap_are_reported() {
+    let tmp = tempfile::tempdir().unwrap();
+    let node = tmp.path().join("home/alice/.nvm/versions/node");
+    for i in 0..catalogue::GLOB_MAX + 5 {
+        write_exe(&node.join(format!("v{i:04}/bin/claude")), "#!/bin/sh\n");
+    }
+    let r = resolve(&shipped_under(tmp.path())).unwrap();
+    assert_eq!(r.inode.len(), catalogue::GLOB_MAX);
+    assert!(
+        r.rejected
+            .iter()
+            .any(|m| m.contains("node/*/bin: more than 128 directories")),
+        "{:?}",
+        r.rejected
+    );
+}
+
+/// The number of users under /home is not capped: every home is searched.
+#[test]
+fn every_home_is_searched() {
+    let tmp = tempfile::tempdir().unwrap();
+    let homes = catalogue::GLOB_MAX + 5;
+    for i in 0..homes {
+        let exe = format!("home/u{i:04}/.local/bin/claude");
+        write_exe(&tmp.path().join(exe), "#!/bin/sh\n");
+    }
+    let r = resolve(&shipped_under(tmp.path())).unwrap();
+    assert_eq!(r.inode.len(), homes, "{:?}", r.rejected);
+}
+
+/// One home gets at most `HOME_ROWS_MAX` rows, so a user cannot use up the
+/// kernel map and leave another user's agents untagged. All rows together
+/// stay at half the map, because a refresh adds the new rows before it
+/// removes the old ones.
+#[test]
+fn inode_rows_are_capped_per_home_and_in_total() {
+    let tmp = tempfile::tempdir().unwrap();
+    let names: Vec<String> = (0..catalogue::HOME_ROWS_MAX + 3)
+        .map(|i| format!("a{i:04}"))
+        .collect();
+    let text = format!(
+        "search_paths = [\"{}/home/*/.local/bin\"]\n[[entry]]\nid = \"agent\"\ntags = [\"AGENT\"]\nexe = {names:?}\n",
+        tmp.path().display()
+    );
+    let f = CatalogueFile::parse(&text).unwrap();
+    let bin = |u: &str| tmp.path().join("home").join(u).join(".local/bin");
+    for n in &names {
+        write_exe(&bin("aaa").join(n), "x");
+    }
+    let last = bin("zoe").join(names.last().unwrap());
+    write_exe(&last, "x");
+    let r = resolve(&f).unwrap();
+    assert_eq!(r.inode.len(), catalogue::HOME_ROWS_MAX + 1);
+    assert_eq!(row(&r, &last), Some(("agent", tags::AGENT)));
+    assert_eq!(r.rejected.len(), 1, "{:?}", r.rejected);
+    assert!(r.rejected[0].contains("aaa"), "{:?}", r.rejected);
+
+    for u in 0..catalogue::INODE_ROWS_MAX / catalogue::HOME_ROWS_MAX {
+        for n in &names {
+            write_exe(&bin(&format!("m{u}")).join(n), "x");
+        }
+    }
+    let r = resolve(&f).unwrap();
+    assert_eq!(r.inode.len(), catalogue::INODE_ROWS_MAX);
+    assert!(
+        r.rejected.iter().any(|m| m.contains("CATALOGUE_INODE")),
+        "{:?}",
+        r.rejected
+    );
+}
+
+/// Each refresh compares every rejection with the previous ones and logs
+/// the new ones, so one home gets at most `HOME_REJECTS_MAX` of them. It
+/// cannot hide another home's.
+#[test]
+fn rejections_are_capped_per_home() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = |u: &str| tmp.path().join("home").join(u);
+    let other = home("bob").join("tools/thing");
+    write_exe(&other, "x");
+    fs::set_permissions(home("bob").join("tools"), fs::Permissions::from_mode(0o777)).unwrap();
+    for (user, versions) in [("aaa", catalogue::GLOB_MAX), ("zoe", 1)] {
+        for v in 0..versions {
+            let bin = home(user).join(format!(".nvm/versions/node/v{v}/bin"));
+            fs::create_dir_all(&bin).unwrap();
+            for name in ["claude", "codex", "node"] {
+                symlink(&other, bin.join(name)).unwrap();
+            }
+        }
+    }
+    let r = resolve(&shipped_under(tmp.path())).unwrap();
+    let of = |u: &str| r.rejected.iter().filter(|m| m.contains(u)).count();
+    assert_eq!(of("/home/aaa"), catalogue::HOME_REJECTS_MAX);
+    assert_eq!(of("/home/zoe"), 3, "{:?}", r.rejected);
+    assert!(r.inode.is_empty());
+}
+
+/// A user can fill a directory with any number of entries, or link many
+/// directories to one large one. The `*`s of one pattern examine at most
+/// `GLOB_SCAN_MAX` entries per home, and say so when they stop.
+#[test]
+fn entries_examined_are_capped_per_home() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = |u: &str| tmp.path().join("home").join(u);
+    let fill = |dir: &Path, n: usize| {
+        fs::create_dir_all(dir).unwrap();
+        for i in 0..n {
+            fs::write(dir.join(format!("f{i}")), "").unwrap();
+        }
+    };
+    // Not one directory among them, so the limit on results never applies.
+    let node = home("alice").join(".nvm/versions/node");
+    fill(&node, catalogue::GLOB_SCAN_MAX + 1);
+    // Exactly at the limit is not a cut.
+    let full = home("carol").join(".nvm/versions/node");
+    fill(&full, catalogue::GLOB_SCAN_MAX);
+    // 128 links to one directory: each is small enough, together they are not.
+    fill(&home("bob").join("big"), 100);
+    let packages = home("bob").join(".volta/tools/image/packages");
+    fs::create_dir_all(&packages).unwrap();
+    for i in 0..catalogue::GLOB_MAX {
+        symlink(home("bob").join("big"), packages.join(format!("p{i}"))).unwrap();
+    }
+    let last = home("zoe").join(".nvm/versions/node/v1/bin/claude");
+    write_exe(&last, "x");
+    let r = resolve(&shipped_under(tmp.path())).unwrap();
+    let told: Vec<_> = r
+        .rejected
+        .iter()
+        .filter(|m| m.contains("more than 1024 entries"))
+        .collect();
+    let of = |p: &str| told.iter().filter(|m| m.contains(p)).count();
+    let search = ("node/*/bin: ", "packages/*/*/bin: ");
+    assert_eq!(of(search.0), 1, "{:?}", r.rejected);
+    assert_eq!(of(search.1), 1, "{:?}", r.rejected);
+    assert_eq!(of("/home/carol/"), 0, "{:?}", r.rejected);
+    assert_eq!(row(&r, &last), Some(("claude", tags::AGENT)));
+}
+
+/// A chain of long symlinks takes milliseconds to follow, and a user can
+/// point every name, or every version directory, at one. The time spent on
+/// one home is limited; the next home is still searched.
+#[test]
+fn time_spent_on_one_home_is_capped() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = |u: &str| tmp.path().join("home").join(u);
+    let f = shipped_under(tmp.path());
+    // `mallory`: every name in 32 versions. `eve`: 128 empty versions.
+    for (user, versions, names) in [("eve", 128, false), ("mallory", 32, true)] {
+        let chain = home(user).join("c");
+        fs::create_dir_all(chain.join("a")).unwrap();
+        fs::create_dir_all(chain.join("x/bin")).unwrap();
+        let mut prev = "x".to_owned();
+        for i in 0..36 {
+            let link = format!("l{i}");
+            symlink(format!("{}{prev}", "a/../".repeat(800)), chain.join(&link)).unwrap();
+            prev = link;
+        }
+        let slow = chain.join(&prev);
+        let node = home(user).join(".nvm/versions/node");
+        fs::create_dir_all(&node).unwrap();
+        let bin = home(user).join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        for name in f
+            .entries
+            .iter()
+            .flat_map(|e| &e.exe)
+            .collect::<BTreeSet<_>>()
+        {
+            symlink(&slow, bin.join(name)).unwrap();
+        }
+        for v in 0..versions {
+            let version = node.join(format!("v{v}"));
+            if names {
+                fs::create_dir_all(&version).unwrap();
+                symlink(&bin, version.join("bin")).unwrap();
+            } else {
+                symlink(&slow, version).unwrap();
+            }
+        }
+    }
+    let last = home("zoe").join(".local/bin/claude");
+    write_exe(&last, "x");
+    let r = resolve(&f).unwrap();
+    for user in ["eve", "mallory"] {
+        let told = format!("home/{user}: searching this home took over 2 s");
+        assert_eq!(
+            r.rejected.iter().filter(|m| m.contains(&told)).count(),
+            1,
+            "{:?}",
+            r.rejected
+        );
+    }
+    assert_eq!(row(&r, &last), Some(("claude", tags::AGENT)));
+}
+
+/// A user chooses the names of version directories, and the messages go to
+/// the log: a newline in one must not start a line of its own.
+#[test]
+fn rejections_hold_no_control_characters() {
+    let tmp = tempfile::tempdir().unwrap();
+    let other = tmp.path().join("home/bob/tools/thing");
+    write_exe(&other, "x");
+    let dir = other.parent().unwrap();
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o777)).unwrap();
+    let node = tmp.path().join("home/mallory/.nvm/versions/node");
+    let bin = node.join("v1\ncatalogue: forged\x1b[2K/bin");
+    fs::create_dir_all(&bin).unwrap();
+    symlink(&other, bin.join("claude")).unwrap();
+    let r = resolve(&shipped_under(tmp.path())).unwrap();
+    assert_eq!(r.rejected.len(), 1, "{:?}", r.rejected);
+    assert!(
+        !r.rejected[0].contains(char::is_control),
+        "{:?}",
+        r.rejected
+    );
+}
+
+/// The shipped rows that do not depend on the host, against the 1024-row
+/// `CATALOGUE_ARGV` and `UNSAFE_FLAGS` maps: at most half, for the same
+/// add-before-remove reason.
+#[test]
+fn shipped_argv_and_flag_rows_fit_their_maps() {
+    let r = shipped_offline();
+    eprintln!("argv rows {}, flag rows {}", r.argv.len(), r.flags.len());
+    assert!(r.argv.len() <= 512, "{}", r.argv.len());
+    assert!(r.flags.len() <= 512, "{}", r.flags.len());
+    assert!(r.unmatchable.is_empty(), "{:?}", r.unmatchable);
+}
+
+/// The shipped agents found by executable name, with the flags that turn
+/// their own approval prompts off.
+#[test]
+fn shipped_agents_by_name() {
+    for (id, names, flags) in [
+        ("opencode", &["opencode"][..], &["--auto"][..]),
+        ("antigravity", &["agy"], &["--dangerously-skip-permissions"]),
+        ("qwen", &["qwen"], &["--yolo", "--approval-mode=yolo"]),
+        ("crush", &["crush"], &["--yolo", "-y"]),
+        ("droid", &["droid"], &["--skip-permissions-unsafe"]),
+        ("llxprt", &["llxprt"], &["--yolo", "--approval-mode=yolo"]),
+        ("hermes", &["hermes-agent", "hermes-acp"], &["--yolo"]),
+        ("goose", &["goose-tui"], &[]),
+    ] {
+        for name in names {
+            let tmp = tempfile::tempdir().unwrap();
+            let exe = tmp.path().join("home/alice/.local/bin").join(name);
+            write_exe(&exe, "#!/bin/sh\n");
+            let r = resolve(&shipped_under(tmp.path())).unwrap();
+            assert_eq!(row(&r, &exe), Some((id, tags::AGENT)), "{name}");
+        }
+        let r = shipped_offline();
+        for flag in flags {
+            assert!(shipped_flag(&r, id, flag), "{id} {flag}");
+        }
+    }
+}
+
+/// `npx <package>` and `pnpm dlx <package>` of every npm-published agent.
+#[test]
+fn shipped_agents_by_npm_package() {
+    let r = shipped_offline();
+    for (id, package) in [
+        ("copilot", "@github/copilot"),
+        ("opencode", "opencode-ai"),
+        ("opencode", "@opencode/cli"),
+        ("qwen", "@qwen-code/qwen-code"),
+        ("crush", "@charmland/crush"),
+        ("droid", "droid"),
+        ("droid", "@factory/cli"),
+        ("grok", "@xai-official/grok"),
+        ("llxprt", "@vybestack/llxprt-code"),
+        ("goose", "@aaif/goose"),
+    ] {
+        for class in [interp::NPX, interp::PNPM] {
+            let key = catalogue::arg_key(class, package).unwrap();
+            let e = r.argv.get(&key).unwrap_or_else(|| panic!("{package}"));
+            assert_eq!((r.name(e.id), e.self_tags), (Some(id), tags::AGENT));
+        }
+    }
+}
+
+/// Flags of the older entries that only have a two-word or newer spelling.
+#[test]
+fn shipped_agents_flag_their_documented_spellings() {
+    let r = shipped_offline();
+    for (id, flag) in [
+        ("claude", "--permission-mode=bypassPermissions"),
+        ("codex", "--sandbox=danger-full-access"),
+        ("gemini", "--approval-mode=yolo"),
+        ("gemini", "-y"),
+        ("aider", "--yes-always"),
+        ("copilot", "--yolo"),
+        ("copilot", "--allow-all"),
+        ("copilot", "--allow-all-tools"),
+        ("grok", "--always-approve"),
+        ("grok", "--yolo"),
+    ] {
+        assert!(shipped_flag(&r, id, flag), "{id} {flag}");
+    }
+    // Keeps Copilot working until the task is done; approvals stay on.
+    assert!(!shipped_flag(&r, "copilot", "--autopilot"));
+}
+
+/// `copilot` is also the AWS Copilot CLI, `goose` a database migration
+/// tool, `grok` a log-pattern tool and `hermes` a JavaScript engine: a file
+/// with one of those bare names stays untagged wherever it is installed.
+#[test]
+fn colliding_names_stay_untagged() {
+    let tmp = tempfile::tempdir().unwrap();
+    for name in ["copilot", "goose", "grok", "hermes"] {
+        for dir in ["usr/bin", "usr/local/bin"] {
+            write_exe(&tmp.path().join(dir).join(name), name);
+        }
+        for home in ["root", "home/alice"] {
+            for bin in HOME_BINS {
+                let dir = tmp.path().join(home).join(bin);
+                write_exe(&dir.join(name), name);
+            }
+        }
+    }
+    let r = resolve(&shipped_under(tmp.path())).unwrap();
+    assert!(r.inode.is_empty(), "{:?}", r.inode);
+    // Nor by file name anywhere, nor as an npx package of that bare name.
+    for name in ["copilot", "goose", "grok", "hermes"] {
+        for class in [interp::BASENAME, interp::NPX, interp::PNPM] {
+            let key = catalogue::arg_key(class, name).unwrap();
+            assert!(!r.argv.contains_key(&key), "{name}");
+        }
+    }
+}
+
+/// The colliding agents are found at paths only they use.
+#[test]
+fn colliding_agents_are_tagged_by_their_own_paths() {
+    let loader = "lib/node_modules/@github/copilot/npm-loader.js";
+    let mut cases = vec![
+        ("copilot", format!("usr/{loader}")),
+        ("copilot", format!("usr/local/{loader}")),
+    ];
+    for home in ["root", "home/alice"] {
+        for prefix in [
+            ".npm-global",
+            ".nvm/versions/node/v24.1.0",
+            ".local/share/fnm/node-versions/v24.1.0/installation",
+            ".local/share/mise/installs/node/24.1.0",
+            ".asdf/installs/nodejs/24.1.0",
+            ".volta/tools/image/packages/@github/copilot",
+        ] {
+            cases.push(("copilot", format!("{home}/{prefix}/{loader}")));
+        }
+        cases.push(("grok", format!("{home}/.grok/bin/grok")));
+        let hermes = ".hermes/hermes-agent/.hermes/bin/hermes";
+        cases.push(("hermes", format!("{home}/{hermes}")));
+    }
+    for (id, path) in cases {
+        let tmp = tempfile::tempdir().unwrap();
+        let exe = tmp.path().join(&path);
+        write_exe(&exe, "#!/bin/sh\n");
+        let r = resolve(&shipped_under(tmp.path())).unwrap();
+        assert_eq!(row(&r, &exe), Some((id, tags::AGENT)), "{path}");
+    }
+}
+
+/// DET-6: servers whose packages name their unit and executable, matched
+/// like Tomcat. The files here are the test's own, so each is found and then
+/// refused; `unit_entry_resolves_to_web_unit_rows_only` covers the rows.
+#[test]
+fn shipped_services_by_unit() {
+    let jvm = "usr/lib/jvm/java-21/bin/java";
+    for (id, exe, units) in [
+        (
+            "jetty",
+            jvm,
+            &["jetty.service", "jetty9.service", "jetty12.service"][..],
+        ),
+        ("solr", jvm, &["solr.service"]),
+        ("activemq", jvm, &["activemq.service"]),
+        ("openfire", jvm, &["openfire.service"]),
+        ("elasticsearch", jvm, &["elasticsearch.service"]),
+        (
+            "elasticsearch",
+            "usr/share/elasticsearch/jdk/bin/java",
+            &["elasticsearch.service"],
+        ),
+        (
+            "grafana",
+            "usr/share/grafana/bin/grafana",
+            &["grafana-server.service"],
+        ),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join(exe);
+        write_exe(&path, "x");
+        let r = resolve(&shipped_under(tmp.path())).unwrap();
+        let from = format!("{id}: {} -> ", path.display());
+        assert!(
+            r.rejected.iter().any(|m| m.starts_with(&from)),
+            "{from}{:?}",
+            r.rejected
+        );
+        assert!(!r.inode.contains_key(&key_of(&path)), "{id}");
+        let f = CatalogueFile::shipped();
+        let e = f.entries.iter().find(|e| e.id == id).unwrap();
+        assert_eq!(e.units, units, "{id}");
+        assert_eq!(e.tags, [catalogue::Tag::WebRuntime], "{id}");
+    }
+}
+
+/// `exec.web-deny` lists python and perl, so a server written in either
+/// would record its own starts. None ships.
+#[test]
+fn no_shipped_service_runs_on_a_denied_interpreter() {
+    for e in &CatalogueFile::shipped().entries {
+        if e.tags.contains(&catalogue::Tag::WebRuntime) {
+            for x in e.exe.iter().chain(&e.scripts) {
+                assert!(!x.contains("python") && !x.contains("perl"), "{x}");
+            }
+        }
+    }
+}
+
+/// The refresh runs every 30 seconds. Ten users with thirty versions in
+/// each of two version managers must stay far below that.
+#[test]
+fn refresh_time_with_many_version_directories() {
+    let tmp = tempfile::tempdir().unwrap();
+    for u in 0..10 {
+        let home = tmp.path().join(format!("home/u{u}"));
+        for v in 0..30 {
+            for bin in [
+                format!(".nvm/versions/node/v{v}/bin"),
+                format!(".local/share/mise/installs/node/{v}/bin"),
+            ] {
+                for name in ["node", "npm", "npx", "claude"] {
+                    write_exe(&home.join(&bin).join(name), "x");
+                }
+            }
+        }
+    }
+    let f = shipped_under(tmp.path());
+    let t = Instant::now();
+    let r = resolve(&f).unwrap();
+    let took = t.elapsed();
+    eprintln!("600 version directories, {} rows: {took:?}", r.inode.len());
+    assert!(took < catalogue::REFRESH_INTERVAL / 3, "{took:?}");
 }

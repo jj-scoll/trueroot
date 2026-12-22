@@ -1347,8 +1347,9 @@ fn web_app_credentials(ctx: &Ctx) -> Result<()> {
 // S1 (slice 5): the `file_exec` hook bit
 
 /// The executable the S1 class guards: a copy of `echo`, so its output
-/// shows whether it ran.
-const S1_TOOL: &str = "/var/tmp/trueroot-web/lt-s1-tool";
+/// shows whether it ran. The name ends in `-echo`: Ubuntu 26.04's coreutils
+/// is one multicall binary that picks the tool from the end of its name.
+const S1_TOOL: &str = "/var/tmp/trueroot-web/lt-s1-echo";
 
 /// S1's test policy: a `file_exec`-only class over [`S1_TOOL`] and a
 /// `WEB_SPAWN` deny rule in `MODE`.
@@ -1357,7 +1358,7 @@ const S1_POLICY: &str = r#"version = 2
 [[object_class]]
 id = "s1.exec"
 hooks = ["file_exec"]
-paths = ["/var/tmp/trueroot-web/lt-s1-tool"]
+paths = ["/var/tmp/trueroot-web/lt-s1-echo"]
 
 [[rule]]
 id = "s1.exec.spawn"
@@ -1517,8 +1518,9 @@ fn web_file_exec(ctx: &Ctx) -> Result<()> {
 /// A payload tool every Lima leg has, in `exec.web-deny`.
 const KW2_TOOLS: &[&str] = &["/usr/bin/curl", "/usr/bin/wget", "/usr/bin/base64"];
 
-/// A native executable staged in a temporary directory: a copy of `echo`.
-const STAGED: &str = "/var/tmp/trueroot-web/lt-staged";
+/// A native executable staged in a temporary directory: a copy of `echo`,
+/// named like [`S1_TOOL`] for the same reason.
+const STAGED: &str = "/var/tmp/trueroot-web/lt-staged-echo";
 
 /// The ELF loader at its ABI path (`PT_INTERP`), x86_64 then aarch64: the
 /// one `ld.so <payload>` names, and the one the kernel opens with

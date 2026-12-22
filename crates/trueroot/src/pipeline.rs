@@ -27,6 +27,7 @@ use crate::clock::Clock;
 use crate::decode::{DecodeCounters, DecodeStats, RawEvent, Record, decode_record_counted};
 use crate::entity::EntityCache;
 use crate::fim::{FimHandle, FimMsg};
+use crate::identity::Identity;
 
 /// A destination for finished events (the JSON-lines file, the store).
 pub trait EventSink {
@@ -73,6 +74,9 @@ pub type CanaryTap = Box<dyn FnMut(&RawEvent) -> bool + Send>;
 pub struct Taps {
     pub exec: Option<ExecTap>,
     pub canary: Option<CanaryTap>,
+    /// Stamped on every event before the first sink sees it, whoever made
+    /// the event. `None` (tests only) leaves events without host and agent.
+    pub identity: Option<Identity>,
 }
 
 impl Pipeline {
@@ -106,6 +110,7 @@ impl Pipeline {
         let clock_fallbacks = cache.clock_fallbacks();
         let events = ev_tx.clone();
         let c = decode.clone();
+        let identity = taps.identity.take();
         let decoder = thread::Builder::new()
             .name("trueroot-decode".into())
             .spawn(move || {
@@ -162,7 +167,10 @@ impl Pipeline {
         let writer = thread::Builder::new()
             .name("trueroot-sink".into())
             .spawn(move || {
-                for ev in ev_rx {
+                for mut ev in ev_rx {
+                    if let Some(i) = &identity {
+                        i.stamp(&mut ev);
+                    }
                     for s in &mut sinks {
                         if let Err(e) = s.write(&ev) {
                             let n = failures.fetch_add(1, Ordering::Relaxed) + 1;

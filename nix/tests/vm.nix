@@ -30,7 +30,10 @@ let
     }
   );
 
-  pkg = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
+  # The VM test build: the scenarios pass the daemon's `--test-*` switches,
+  # which the package leaves out. The module runs it too, so the test
+  # builds trueroot once.
+  pkg = self.packages.${pkgs.stdenv.hostPlatform.system}.default.override { vmTests = true; };
 
   # The shipped catalogue plus lt-agent, found by name in the shipped
   # search paths (`/run/current-system/sw/bin` among them).
@@ -79,6 +82,7 @@ testPkgs.testers.runNixOSTest {
 
       services.trueroot = {
         enable = true;
+        package = pkg;
         inherit catalogue policy;
       };
 
@@ -161,7 +165,7 @@ testPkgs.testers.runNixOSTest {
         "L+ /usr/bin/modinfo - - - - /run/current-system/sw/bin/modinfo"
         "L+ /usr/bin/modprobe - - - - /run/current-system/sw/bin/modprobe"
         # The policy scenarios tell openers apart by inode (/usr/bin/cat vs
-        # an `except_openers = ["/usr/bin/head"]`). nixpkgs coreutils is one
+        # an `except_openers` copy of /usr/bin/head). nixpkgs coreutils is one
         # multicall binary, so copies (dispatching on argv[0]), not links.
         "C /usr/bin/cat - - - - ${pkgs.coreutils}/bin/coreutils"
         "C /usr/bin/head - - - - ${pkgs.coreutils}/bin/coreutils"
@@ -175,29 +179,40 @@ testPkgs.testers.runNixOSTest {
     import json
     import re
 
-    def assert_configured_policy_in_force(phase):
+    def assert_configured_policy_in_force(phase, already_active=False):
         # The daemon loads active.toml (else the shipped policy) at start;
-        # the module must then apply services.trueroot.policy. Generations
-        # survive restarts (pinned maps), so "past the start value" is
-        # measured against this invocation's own start load.
+        # the module must then apply services.trueroot.policy, unless that
+        # already is active.toml (already_active). Generations survive
+        # restarts (pinned maps), so "past the start value" is measured
+        # against this invocation's own start load.
         inv = machine.succeed("systemctl show -p InvocationID --value trueroot").strip()
         log = machine.succeed(f"journalctl -b _SYSTEMD_INVOCATION_ID={inv} -o cat")
         applied = [int(g) for g in re.findall(r"applied: generation (\d+)", log)]
         assert applied, f"{phase}: no policy load logged:\n{log}"
         st = json.loads(machine.succeed("trueroot status --json"))["status"]["policy"]
         assert st["last_error"] is None, f"{phase}: policy error: {st['last_error']}"
-        assert st["generation"] > applied[0], (
-            f"{phase}: generation {st['generation']} is still the start load's "
-            f"{applied[0]}: services.trueroot.policy was not applied"
-        )
+        if already_active:
+            assert "/active.toml applied: generation" in log, (
+                f"{phase}: the start load did not take active.toml:\n{log}"
+            )
+            assert applied == [st["generation"]], (
+                f"{phase}: generation {st['generation']}, but the loads were {applied}"
+            )
+        else:
+            assert st["generation"] > applied[0], (
+                f"{phase}: generation {st['generation']} is still the start load's "
+                f"{applied[0]}: services.trueroot.policy was not applied"
+            )
         machine.succeed("cmp ${policy} /var/lib/trueroot/policy/active.toml")
-        # The extra rule is live: an AGENT open of its object is reported.
-        machine.succeed("lt-agent -c 'cat /var/lib/trueroot-fixture/secret >/dev/null'")
-        machine.wait_until_succeeds(
-            "grep -h policy_match /var/log/trueroot/ecs/events-*.jsonl"
-            " | grep -q audit.nixos-fixture",
-            timeout=15,
+        # The extra rule is live: an AGENT open of its object is reported,
+        # and not only by a daemon that ran before.
+        matches = (
+            "cat /var/log/trueroot/ecs/events-*.jsonl"
+            " | grep policy_match | grep -c audit.nixos-fixture || true"
         )
+        before = int(machine.succeed(matches))
+        machine.succeed("lt-agent -c 'cat /var/lib/trueroot-fixture/secret >/dev/null'")
+        machine.wait_until_succeeds(f"test $({matches}) -gt {before}", timeout=15)
 
     machine.wait_for_unit("trueroot")
     machine.wait_until_succeeds("trueroot status | grep -q 'tier: T2'", timeout=60)
@@ -231,6 +246,57 @@ testPkgs.testers.runNixOSTest {
         assert_configured_policy_in_force("restart")
   ''
   + pkgs.lib.optionalString (shard == 1) ''
+    with subtest("nixos_frozen_daemon_resumed"):
+        # The module's own daemon, limits and watchdog timer.
+        limits = machine.succeed(
+            "systemctl show -p MemoryMax -p CPUWeight -p OOMPolicy -p RestartMaxDelayUSec trueroot"
+        ).split()
+        assert sorted(limits) == [
+            "CPUWeight=200",
+            "MemoryMax=1073741824",
+            "OOMPolicy=continue",
+            "RestartMaxDelayUSec=15s",
+        ], limits
+        pid = machine.succeed("systemctl show -p MainPID --value trueroot").strip()
+        machine.succeed(f"kill -STOP {pid}")
+        machine.wait_until_succeeds(
+            "journalctl -b -u trueroot-watchdog -p err -o cat"
+            " | grep -q 'daemon frozen (stopped by a signal)'",
+            timeout=30,
+        )
+        machine.wait_until_succeeds(
+            "grep -h daemon_frozen /var/log/trueroot/ecs/events-*.jsonl", timeout=10
+        )
+        machine.wait_until_succeeds(f"grep -q '^State:.[RSD]' /proc/{pid}/status", timeout=10)
+        now = machine.succeed("systemctl show -p MainPID --value trueroot").strip()
+        assert now == pid, f"trueroot restarted: {pid} -> {now}"
+        print("ok nixos_frozen_daemon_resumed")
+
+    with subtest("nixos_frozen_daemon_restarted"):
+        # Stopped again after every resume, the daemon is killed by the
+        # watchdog and started by systemd, on links that stayed pinned.
+        unpins = "journalctl -b -u trueroot-watchdog -o cat | grep -c 'links unpinned' || true"
+        unpins_before = int(machine.succeed(unpins))
+        for _ in range(90):
+            now = machine.succeed("systemctl show -p MainPID --value trueroot").strip()
+            if now not in ("0", pid):
+                break
+            machine.execute(f"kill -STOP {pid}")
+            machine.sleep(1)
+        else:
+            raise Exception("the watchdog did not get the daemon restarted")
+        machine.succeed(
+            "journalctl -b -u trueroot-watchdog -p err -o cat"
+            " | grep -q 'killing it for a restart'",
+            "test -n \"$(ls -A /sys/fs/bpf/trueroot/links)\"",
+        )
+        # The unit is active before the daemon has loaded: ExecStartPost has
+        # nothing to wait for when active.toml already is the policy.
+        machine.wait_until_succeeds("trueroot status | grep -q 'tier: T2'", timeout=60)
+        assert_configured_policy_in_force("watchdog restart", already_active=True)
+        assert int(machine.succeed(unpins)) == unpins_before, "the links were unpinned"
+        print("ok nixos_frozen_daemon_restarted")
+
     with subtest("nixos_switch_refreshes_catalogue"):
         # Baseline: the v1 agent is tagged. Its children are bash, never sh,
         # so the only `sh` exec carrying AGENT can come from after the switch.

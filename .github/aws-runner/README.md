@@ -9,6 +9,12 @@ headers.
   template's default version. The template id, the subnets and the AWS
   account id are repo secrets (`RUNNER_LAUNCH_TEMPLATE`, `RUNNER_SUBNETS`,
   space-separated, and `AWS_ACCOUNT_ID`), not in this repository.
+- `reclaimed.sh` (called by `ci-reclaimed.yml` when a `ci` run fails)
+  decides whether the run failed only because AWS reclaimed its spot boxes.
+  If so, that workflow starts on-demand boxes for the lost jobs and re-runs
+  them, once. Not covered: `bench.yml`, and a box lost before its job
+  started (a vm box waiting for `build`): that job stays queued, so the run
+  never ends. Cancel it and start a fresh run.
 - `user-data.sh` is what each box runs on first boot.
 - `launch-template.json` is the `LaunchTemplateData` of the default
   version, copied from AWS with the security group id replaced by
@@ -59,16 +65,17 @@ aws ec2 modify-launch-template --region ca-central-1 \
 
 ## Re-running CI
 
-Never use `gh run rerun --failed` (or "Re-run failed jobs") on `ci.yml`:
-the VM jobs hang. A re-run does not run `launch` again, so the jobs wait
-for the first attempt's single-use runners, whose boxes are gone. Start a
-fresh run instead:
+Never use `gh run rerun --failed` (or "Re-run failed jobs") on `ci.yml`
+by hand: the VM jobs hang. A re-run does not run `launch` again, so the jobs wait
+for the first attempt's single-use runners, whose boxes are gone.
+(`ci-reclaimed.yml` can, because it first starts new boxes under the old
+labels.) Start a fresh run instead:
 
 ```sh
 gh workflow run ci --ref <branch>
 ```
 
-A dispatch runs the nightly set: all five vm legs and `dist`, plus `nixos`
+A dispatch runs the nightly set: every vm leg and `dist`, plus `nixos`
 when the `scenarios` input is empty. The `ci.yml` concurrency group is the
 event name plus the PR number or ref, with `cancel-in-progress`, so a
 second dispatch on the same ref cancels the first; it does not cancel the

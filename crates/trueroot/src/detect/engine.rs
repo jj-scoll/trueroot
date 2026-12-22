@@ -16,6 +16,9 @@ pub struct RuleInfo {
     pub level: Option<String>,
     pub status: Option<String>,
     pub license: Option<String>,
+    /// As written, such as `attack.t1059.004`; entries that are not text are
+    /// left out.
+    pub tags: Vec<String>,
     pub logsource: Logsource,
     pub fields: Vec<FieldUse>,
 }
@@ -70,6 +73,12 @@ impl Engine for SigmaEval {
             level: owned(rule.level()),
             status: owned(rule.status()),
             license: owned(rule.license()),
+            tags: rule.raw["tags"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|t| owned(t.as_str()))
+                .collect(),
             logsource: rule.logsource(),
             fields: rule.field_uses(),
         };
@@ -153,6 +162,7 @@ impl Engine for FakeEngine {
                 (false, "title") => info.title = v,
                 (false, "level") => info.level = Some(v),
                 (false, "license") => info.license = Some(v),
+                (false, "tags") => info.tags = v.split(',').map(|t| t.trim().to_owned()).collect(),
                 (false, "match") => image = Some(v),
                 (false, "panic") => panic_once = v == "once",
                 (false, "fields") => {
@@ -239,6 +249,21 @@ detection:
         assert_eq!(i.fields[0].field, "Image");
         assert_eq!(i.fields[0].modifiers, ["endswith"]);
         assert_eq!(i.fields[0].values, 1);
+    }
+
+    #[test]
+    fn info_reports_tags_and_tolerates_bad_ones() {
+        let tags = |yaml: &str| {
+            let text = format!("{yaml}{MARKER}");
+            SigmaEval.parse(&text).unwrap().info().tags.clone()
+        };
+        assert_eq!(
+            tags("tags:\n  - attack.execution\n  - 7\n  - attack.t1059.004\n"),
+            ["attack.execution", "attack.t1059.004"]
+        );
+        assert!(tags("").is_empty());
+        assert!(tags("tags: attack.t1059\n").is_empty());
+        assert!(tags("tags: []\n").is_empty());
     }
 
     #[test]

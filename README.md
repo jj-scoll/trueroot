@@ -1,107 +1,153 @@
 # trueroot
 
-trueroot is a lineage-aware endpoint detection and response (EDR) agent for
-Linux, written in Rust with eBPF programs built on [aya](https://aya-rs.dev).
-It tags process trees in the kernel at exec time. The tags are `AGENT`,
-`PKG_INSTALL`, `AGENT_UNSAFE_LAUNCH`, `ORPHAN_OF`, `PKG_MANAGER`,
-`WEB_RUNTIME` and `WEB_SPAWN`, and they follow every fork and exec, including
-setuid exec. An eighth tag, `HANDOFF`, is reserved: policy can name it, and
-nothing sets it yet (`docs/limitations.md`, "Handoff"). Policy is keyed on those tags and enforced through BPF-LSM.
-Every shipped rule is in audit mode, and enforcement must be switched on
-deliberately. Events are written as ECS JSON lines.
+**Know when the process reading your SSH keys was started by an AI agent or
+an install script.**
 
-Status: pre-release (workspace version `0.0.0`). One static binary,
-`trueroot`, holds the daemon, the watchdog and the CLI.
+[![ci](https://github.com/jj-scoll/trueroot/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/jj-scoll/trueroot/actions/workflows/ci.yml)
 
-## Why lineage
+trueroot is a security agent for Linux. It marks a process when it starts as
+an AI coding agent (`claude`, `codex`, `gemini`, `cursor-agent` and others)
+or as a package install script (npm, pip, cargo and others). Everything that
+process starts carries the mark too. When a marked process touches your
+credentials or your startup files, trueroot records it, and can block it.
 
-Open eBPF collection and BPF-LSM blocking already exist (Falco, Tetragon,
-Tracee, owLSM, Bombini). The research behind trueroot found no tool that keys
-policy on inherited process lineage. Existing rule engines see the process
-itself, its parent and at most the grandparent's PID
-([docs/spec.md](docs/spec.md) §1).
-
-That gap matters on developer machines and machines running AI agents:
-
-- **Agent sessions.** The process tree of an agent CLI (`claude`, `codex`,
-  `cursor`, `gemini`, …) is tagged `AGENT`. trueroot can then flag an agent
-  launched with permission-skip flags by a parent that has no person at a
-  terminal: the launch guard.
-- **Install scripts.** npm, pnpm, yarn, pip, uv, cargo build scripts and gem
-  lifecycle hooks run as `PKG_INSTALL`. A tagged process that detaches from
-  its tree (is reparented) also gets `ORPHAN_OF`, so a backgrounded payload
-  keeps its history.
-- **Credentials and persistence.** Reads of `~/.ssh`, `~/.aws`, `~/.npmrc` and
-  similar files, and writes to shell rc files, systemd units, `.git/hooks`,
-  PAM and `ld.so.preload`, are judged by the lineage of the process doing
-  them, not by its name.
-
-See [docs/research/SYNTHESIS.md](docs/research/SYNTHESIS.md) §2, gaps A and B.
-
-## Coverage tiers and kernel requirements
-
-At start the daemon probes the kernel and picks a tier. It reports the tier
-in `trueroot status` and in periodic `coverage` events. The rules are applied
-in this order (`crates/trueroot/src/probe.rs`):
-
-| Tier | Condition | What you get |
-|---|---|---|
-| `Tx` | No BTF at `/sys/kernel/btf/vmlinux`, kernel below 5.8, or missing privilege (`CAP_SYS_ADMIN`, or `CAP_BPF` with `CAP_PERFMON`) | Prevention unavailable |
-| `T0` | Kernel built without BPF-LSM, or `lockdown=confidentiality`, or no cgroup2 at `/sys/fs/cgroup` | Degraded: observation only |
-| `T1` | BPF-LSM built in but not in the active LSM list, or active on a kernel below 5.14 | Degraded: rules are audited, not enforced |
-| `T2` | `bpf` in `/sys/kernel/security/lsm` and kernel 5.14 or later | Enforcement available |
-
-Below T2 an enforce rule is recorded as "audited only" with the reason
-(`crates/trueroot/src/coverage.rs`). If BPF-LSM is built in but inactive, add
-`bpf` to the `lsm=` kernel parameter and reboot. On Ubuntu with GRUB,
-trueroot can write that change for you:
-
-```sh
-sudo trueroot enable-bpf-lsm           # dry run: prints what it would change
-sudo trueroot enable-bpf-lsm --apply   # writes /etc/default/grub.d/99-trueroot-lsm.cfg, runs update-grub
+```mermaid
+flowchart LR
+  A["npm install"] --> B["postinstall script<br/>marked PKG_INSTALL"]
+  B --> C["sh"]
+  C --> D["cat ~/.aws/credentials<br/>still PKG_INSTALL"]
+  D -.-> E["rule matches the mark:<br/>recorded, or blocked"]
 ```
 
-On other bootloaders it refuses and prints the parameter to add by hand.
+*An illustration of the idea, not captured output.*
 
-### Tested distributions
+> [!NOTE]
+> Pre-release (`0.0.0`). Every shipped rule only records, and nothing is
+> blocked until you turn blocking on. Nothing leaves the host by default.
+> [What it misses](docs/limitations.md).
 
-CI runs the VM test suite on these legs (`.github/workflows/ci.yml`,
-`xtask/src/vmtest.rs`):
+## What it looks like
 
-| Leg | Notes | Runs on |
-|---|---|---|
-| `ubuntu2404` | BPF-LSM switched on with `trueroot enable-bpf-lsm --apply` and one reboot | every PR, push to main, nightly |
-| `debian12` | Kernel 6.1 | push to main, nightly |
-| `alma9` | RHEL 9 family | push to main, nightly |
-| `fedora` | | nightly |
-| `ubuntu2404-nolsm` | Same image with BPF-LSM left off: the T1 leg | nightly |
-| `nixos` | NixOS VM test through `nix flake check`, two shards | nightly |
+An install script ran `cat ~/.aws/credentials`. trueroot refused the read and
+wrote this event. `cat` is not suspicious by name: the rule matched because
+an install script started it.
 
-Builds target x86_64 and aarch64 (musl); the VM legs run x86_64.
+```text
+{
+  "@timestamp": "2026-12-16T04:58:20.925251009Z",
+  "event": { "type": ["denied"], "action": "policy_match", "outcome": "failure", … },
+  "process": { "executable": "/usr/bin/cat", … },
+  "file": { "path": "/root/.aws/credentials", … },
+  "rule": { "id": "cred.aws-sso.install", … },
+  "lineage": {
+    "tags": ["PKG_INSTALL"],
+    "tag_origin": [{ "tag": "PKG_INSTALL", …, "match_kind": "child_tags", "catalogue_id": "lt-npm" }],
+    "effective": "denied",
+    "reason": "deny by rule cred.aws-sso.install on class cred.aws-sso; mode enforce",
+    …
+  }
+}
+```
 
-## Quick start
+These fields are from one event line of the Ubuntu 24.04 VM test in CI; `…`
+marks what is cut. `lt-npm` is the test's stand-in for npm, and the test
+switches this rule to enforce. As shipped, the rule records the read and
+lets it through. [docs/usage.md](docs/usage.md#explain-an-event) shows
+`trueroot explain` walking the chain of processes behind an event.
 
-### Build
+## What it catches
 
-The dev shell from `flake.nix` provides the Rust toolchains, `bpf-linker`,
-`cargo-zigbuild` and `zig`:
+- **AI agent sessions.** Everything an agent CLI starts is tagged `AGENT`.
+  trueroot can also flag an agent launched with permission-skip flags by a
+  parent that has no person at a terminal.
+- **Install scripts.** npm, pnpm, yarn, pip, uv, cargo build scripts and gem
+  hooks run as `PKG_INSTALL`. A process that detaches from its tree keeps
+  its history, so a payload left running in the background is still known.
+- **Credentials and startup files.** Reads of `~/.ssh`, `~/.npmrc`, cloud
+  credentials and similar files, and writes to shell rc files, systemd
+  units, PAM and `ld.so.preload`, are judged by who started the process,
+  not only by its name.
+
+It misses things. A renamed agent binary runs untagged, work handed to
+another service (`systemd-run`, D-Bus, the Docker socket) loses its tags,
+and containers are out of scope. Some rules cover install scripts only: an
+agent's read of `~/.aws/credentials` is not recorded, so that the aws CLI
+keeps working under an agent. Read
+[docs/limitations.md](docs/limitations.md) before you rely on a rule.
+
+**At the defaults, an intruder who logs in over SSH is barely watched.** The
+shipped rules cover agents, install scripts, web servers and what those
+start. A login shell has none of these tags: trueroot records the programs
+it runs and the addresses it connects to, but no shipped rule matches them.
+File integrity, antivirus, Sigma rules and the alert feed for a log shipper
+are built in but off until you turn them on
+([docs/usage.md](docs/usage.md#off-by-default)).
+
+## Will it break my machine?
+
+- **Nothing is blocked unless you turn it on.** All shipped rules record
+  only. A policy rule blocks only when four conditions hold at once
+  ([docs/policy.md](docs/policy.md)).
+- **`enforce_enabled = true` blocks some things at once.** Where blocking
+  is supported (tier T2), it also turns on self-protection. That stops
+  agents, install scripts and what they start from loading kernel modules
+  or tampering with trueroot, even if every rule still only records
+  ([what it refuses](docs/limitations.md#self-protection)).
+- **If trueroot dies, it lets go.** A watchdog runs every 10 seconds and
+  detaches trueroot from the kernel when the daemon is dead.
+- **Only one response command acts, and it is off by default.**
+  `kill-lineage` is a dry run until the config sets
+  `response_enabled = true`. `freeze`, `thaw` and `isolate` are planned:
+  today they change nothing, whatever the config says
+  ([docs/usage.md](docs/usage.md#response-commands)).
+- **Nothing phones home.** It works with no network or backend. Events go
+  to local files.
+- **Its cost is not measured yet.** The benchmark runs so far are within
+  noise and support no claim either way
+  ([docs/benchmarks.md](docs/benchmarks.md)).
+
+[docs/failure-table.md](docs/failure-table.md) lists what happens when each
+part fails, with the VM test that proves each row. Two rows have no
+test yet: quarantining the file of a killed process, and network isolation.
+
+## How it differs
+
+Falco, Tetragon and Tracee already collect events with eBPF, and Tetragon,
+owLSM and Bombini already block with BPF-LSM. Applying policy to every
+descendant of a process is not new either. Tetragon does it for a binary
+path, [ActPlane](https://github.com/eunomia-bpf/ActPlane) for an executable
+name or path, [KernelEye](https://github.com/rxhtt/kerneleye) for a process
+ID you give it or a command it launches, and
+[agent-lock](https://github.com/yeet-src/agent-lock) for a process name.
+
+trueroot also decides the tag from the script a process runs, its arguments
+and whether a person is at a terminal, and uses the same tags for agents,
+package installs, orphaned processes and web servers. We did not find that
+combination in the projects we read, which does not prove that nobody has it
+([docs/spec.md](docs/spec.md) §1,
+[prior art](docs/research/07-prior-art-reuse.md)).
+
+It is written in Rust, with eBPF programs built on
+[aya](https://aya-rs.dev). Tags are set in the kernel at exec time and
+rules are enforced through BPF-LSM. One static binary holds the daemon, the
+watchdog and the CLI.
+
+## Try it
+
+There are no prebuilt binaries yet, so you build from source, and the build
+needs [Nix](https://nixos.org). You need a Linux kernel of 5.13 or later
+with BTF. Blocking also needs BPF-LSM active and kernel 5.14 or later;
+without it trueroot still records
+([docs/requirements.md](docs/requirements.md)).
+
+CI tests x86_64 only. You can build for ARM64 (aarch64), but that build has
+never been run in a test. Serverless container platforms such as AWS Fargate
+cannot be covered: trueroot has to load programs into the host's kernel, and
+they do not allow that.
 
 ```sh
 nix develop -c cargo xtask dist --target x86_64-unknown-linux-musl
-```
 
-This writes a static binary to
-`target/x86_64-unknown-linux-musl/release/trueroot`. Without `--target` it
-builds both targets.
-
-### Install and run (systemd)
-
-The units in `packaging/systemd/` expect the binary at
-`/usr/local/bin/trueroot`. The daemon unit must sit at exactly
-`/etc/systemd/system/trueroot.service`, because self-protection expects it
-there.
-
-```sh
 sudo install -m 0755 target/x86_64-unknown-linux-musl/release/trueroot /usr/local/bin/trueroot
 sudo install -m 0644 packaging/systemd/trueroot.service \
   packaging/systemd/trueroot-watchdog.service \
@@ -110,167 +156,35 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now trueroot.service trueroot-watchdog.timer
 ```
 
-Every 10 seconds the watchdog unpins trueroot's BPF links if the daemon is
-dead and its heartbeat stale, so the host fails open. No file under
-`/etc/trueroot` is required: without one the daemon uses its built-in
-config, tag catalogue and policy.
-
-On NixOS, use the flake's module:
-
-```nix
-imports = [ trueroot.nixosModules.default ];
-services.trueroot.enable = true;
-```
-
-It writes `services.trueroot.settings` to `/etc/trueroot/config.toml`.
-
-### Commands
-
-Every subcommand of `trueroot --help`. Run `trueroot <command> --help` for
-options and exit codes.
-
-| Command | What it does |
-|---|---|
-| `daemon` | Run the agent in the foreground (systemd runs this) |
-| `watchdog` | Unpin trueroot's links if the daemon is dead and its heartbeat stale |
-| `status` | Show the running daemon's tier and counters |
-| `coverage` | Show the latest coverage report from the event store |
-| `explain` | Explain one event: its rule, lineage chain and tags |
-| `policy` | Validate (`check`) or load (`apply`) a policy file |
-| `enforce` | Boot assessment of enforcement; `rearm` clears the observe-only latch |
-| `enable-bpf-lsm` | Add `bpf` to the kernel's LSM list (Ubuntu GRUB only; dry run unless `--apply`) |
-| `sigma` | Check a directory of Sigma rules |
-| `sigs` | List, import or remove antivirus (YARA) rule files |
-| `quarantine` | List, add, restore or purge quarantined files |
-| `fim` | File integrity: findings, the watch set and the baseline |
-| `kill-lineage` | Kill every process of an agent session |
-| `freeze` / `thaw` | Freeze, or thaw, every process of an agent session |
-| `isolate` | Isolate the host from the network, renew the isolation or release it |
-
-The response commands (`kill-lineage`, `freeze`, `isolate`) are dry runs
-until the config sets `response_enabled = true`. `sudo trueroot status` exits
-0 when the daemon is alive at T2, 1 below T2 or with a stale heartbeat, and 3
-when it is not running.
-
-### Where events land
-
-| What | Default path | Retention |
-|---|---|---|
-| ECS JSON lines | `/var/log/trueroot/ecs/events-YYYY-MM-DD.N.jsonl` | 3 days, 512 MiB cap, 64 MiB chunks |
-| SQLite event store | `/var/lib/trueroot/store/events-YYYY-MM-DD.db` | 30 days |
-| Daemon status | `/run/trueroot/status.json` | rewritten every heartbeat |
-
-Each line in the ECS feed is one event. Process events carry `lineage.tags`,
-and policy matches carry `rule.id`:
+Check that it runs, then list what matched a rule:
 
 ```sh
+sudo trueroot status
 sudo sh -c 'cat /var/log/trueroot/ecs/events-*.jsonl' \
   | jq -c 'select(.rule) | {id: .event.id, action: .event.action, rule: .rule.id, tags: .lineage.tags}'
 ```
 
-The ECS feed is rate-limited and lossy by design. The SQLite store keeps what
-the feed drops. See [docs/limitations.md](docs/limitations.md#ecs-feed).
-
-### Configuration
-
-The daemon reads `/etc/trueroot/config.toml` (override with
-`trueroot daemon --config <path>`). Every key is optional and unknown keys
-are ignored. The key defaults are in `crates/trueroot/src/config.rs`.
-[docs/config.md](docs/config.md) covers the timing keys, their units and
-their clamps.
-
-## Policy
-
-The shipped policy is `crates/trueroot/assets/policy.toml`. It is compiled
-into the binary and loaded when `/var/lib/trueroot/policy/active.toml` does
-not exist. It defines object classes (credential files, persistence paths,
-web-app paths) and rules that pair a class with lineage tags. Every rule in
-it is `mode = "audit"`: it records, it never denies.
-
-One credential class and one of its rules:
-
-```toml
-[[object_class]]
-id = "cred.ssh"
-hooks = ["file_open", "inode_rename", "inode_link"]
-paths = ["~/.ssh/"]
-exclude = ["*.pub", "known_hosts*", "config*", "authorized_keys"]
-
-[[rule]]
-id = "cred.ssh.install"
-object_class = "cred.ssh"
-tags = ["PKG_INSTALL", "ORPHAN_OF"]
-action = "deny"
-mode = "audit"
-except_openers = ["ssh", "ssh-keygen", "ssh-add", "ssh-agent", "scp", "sftp"]
-```
-
-To change policy, edit a copy, then check and load it:
-
-```sh
-trueroot policy check my-policy.toml        # parse, check and compile; loads nothing
-sudo trueroot policy apply my-policy.toml   # the running daemon swaps it in atomically
-```
-
-A rule denies only when all of these hold:
-
-1. The host is at tier T2.
-2. The config sets `enforce_enabled = true` (default `false`).
-3. The rule says `mode = "enforce"`.
-4. Boot assessment has not latched to observe-only. That latch trips after
-   3 boots in a row that never confirmed healthy. `trueroot enforce rearm`
-   clears it.
-
-The shipped `AGENT` rules are meant to stay audit-only. A day of audit on a
-real desktop found 65 legitimate lineage, class and opener combinations.
-The `PKG_INSTALL` and `ORPHAN_OF` rules are the enforce-ready part of the
-policy. The web-runtime rules ship audit-only and are not yet meant to be
-switched to enforce ([docs/limitations.md](docs/limitations.md)).
-
-## Development
-
-Run everything inside the dev shell. CI's `check` job runs these five gates
-on every PR, next to `cargo deny check licenses sources` and shellcheck:
-
-```sh
-nix develop -c cargo fmt --check
-nix develop -c cargo clippy --workspace -- -D warnings
-nix develop -c cargo test --workspace
-nix develop -c cargo xtask failure-table-check
-nix develop -c cargo xtask sigma-boundary-check
-```
-
-The kernel-facing behaviour is tested in VMs. The Lima legs need `limactl`,
-which the dev shell provides:
-
-```sh
-nix develop -c cargo xtask vmtest --distro ubuntu2404 --scenario all
-nix develop -c cargo xtask vmtest --distro all --changed   # only scenarios the diff can affect
-nix flake check -L                                         # the NixOS VM test
-```
-
-Run `cargo xtask` with no arguments for the full usage, including `bench`.
+Pass any `id` from that list to `sudo trueroot explain`. No config file is
+needed. On NixOS, use the flake's module instead
+([docs/usage.md](docs/usage.md)).
 
 ## Documentation
 
-- [docs/spec.md](docs/spec.md): the design. Goals, threat model, the
-  "can't hang or brick the host" properties, architecture and tiers.
+- [docs/usage.md](docs/usage.md): installing, every command, where events
+  land and the config file.
+- [docs/policy.md](docs/policy.md): the shipped policy, how to change it and
+  how to test a rule against recorded events before you enforce it.
 - [docs/limitations.md](docs/limitations.md): what trueroot does not catch,
-  and why. For example: a renamed agent binary runs untagged, containers
-  are out of scope, and DNS over HTTPS, TLS or TCP is never learned. Read it
-  before you rely on any rule.
-- [docs/config.md](docs/config.md): the timing keys of
-  `/etc/trueroot/config.toml`, with units, defaults and clamps.
-- [docs/failure-table.md](docs/failure-table.md): what happens when each part
-  of trueroot fails (crash, OOM, ring-buffer overflow, verifier rejection and
-  more), with the VM test that proves each row.
-- [docs/benchmarks.md](docs/benchmarks.md): measured overhead. Any
-  performance claim must point at a row there.
+  and why.
+- [docs/spec.md](docs/spec.md): the design, the threat model and the
+  "can't hang or brick the host" properties.
+
+More in [docs/](docs/): kernel requirements, timing config, the failure
+table, benchmarks and the development guide.
 
 ## Licence
 
 Userspace crates are MIT ([LICENSE-MIT](LICENSE-MIT)). The eBPF programs in
 `crates/trueroot-ebpf` are dual MIT or GPL-2.0-only
-([LICENSE-GPL-2.0](LICENSE-GPL-2.0)), and the compiled object carries the
-licence string `Dual MIT/GPL`. [NOTICE](NOTICE) lists third-party code
-compiled into the binary.
+([LICENSE-GPL-2.0](crates/trueroot-ebpf/LICENSE-GPL-2.0)). [NOTICE](NOTICE) lists third-party
+code compiled into the binary.

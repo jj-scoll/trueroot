@@ -435,6 +435,99 @@ fn status_t2_exit_0_and_json() {
     assert!(Path::new(&env.run_dir()).join("status.json").exists());
 }
 
+/// Exit code of `status --expect-tier <want>` against a status at `tier`.
+fn expect_tier_code(tier: &str, want: &str, age_ns: u64, edit: impl FnOnce(&mut Status)) -> i32 {
+    let env = Env::new();
+    let fixture = STATUS_T1.replace("\"T1\"", &format!("\"{tier}\""));
+    env.write_status_with(&fixture, std::process::id(), age_ns, edit);
+    code(&env.trueroot(&["status", "--expect-tier", want]))
+}
+
+#[test]
+fn expect_tier_accepts_that_tier_or_better() {
+    for (tier, t0, t1, t2) in [
+        ("T2", 0, 0, 0),
+        ("T1", 0, 0, 1),
+        ("T0", 0, 1, 1),
+        ("Tx", 1, 1, 1),
+        // Not a tier this version knows: read as Tx.
+        ("T9", 1, 1, 1),
+    ] {
+        for (want, exit) in [("T0", t0), ("T1", t1), ("T2", t2)] {
+            assert_eq!(
+                expect_tier_code(tier, want, 2_000_000_000, |_| {}),
+                exit,
+                "tier {tier}, --expect-tier {want}"
+            );
+        }
+    }
+}
+
+#[test]
+fn expect_tier_still_fails_an_unhealthy_daemon() {
+    let fresh = 2_000_000_000;
+    let stale = 3_600_000_000_000;
+    assert_eq!(expect_tier_code("T2", "T0", stale, |_| {}), 1);
+    assert_eq!(
+        expect_tier_code("T1", "T1", fresh, |st| st.pipeline.alive = false),
+        1
+    );
+    assert_eq!(
+        expect_tier_code("T1", "T1", fresh, |st| {
+            st.pipeline.ecs.as_mut().unwrap().open = false;
+        }),
+        1
+    );
+}
+
+/// The daemon has written its status but not beaten yet.
+#[test]
+fn expect_tier_needs_a_first_heartbeat() {
+    assert_eq!(expect_tier_code("T1", "T1", 0, |st| st.heartbeat_ns = 0), 1);
+}
+
+#[test]
+fn expect_tier_exits_3_when_the_daemon_is_not_running() {
+    let env = Env::new();
+    assert_eq!(code(&env.trueroot(&["status", "--expect-tier", "T0"])), 3);
+    let mut child = Command::new("true").spawn().unwrap();
+    let pid = child.id();
+    child.wait().unwrap();
+    env.write_status(STATUS_T1, pid);
+    assert_eq!(code(&env.trueroot(&["status", "--expect-tier", "T0"])), 3);
+}
+
+#[test]
+fn expect_tier_takes_only_the_working_tiers() {
+    let env = Env::new();
+    for bad in ["Tx", "t1", "T3", ""] {
+        let out = env.trueroot(&["status", "--expect-tier", bad]);
+        assert_eq!(code(&out), 2, "{bad:?}: {}", stderr(&out));
+    }
+}
+
+#[test]
+fn status_prints_the_kernel_check() {
+    use trueroot::kernel_fix::{KernelCheck, Verdict};
+    let env = Env::new();
+    let show = |verdict| {
+        env.write_status_with(STATUS_T1, std::process::id(), 2_000_000_000, |st| {
+            st.kernel_check = Some(KernelCheck {
+                verdict,
+                detail: "why\x1b[31m".into(),
+            });
+        });
+        stdout(&env.trueroot(&["status"]))
+    };
+    let s = show(Verdict::Affected);
+    assert!(
+        s.contains("kernel check: AFFECTED: why\\u{1b}[31m\n"),
+        "{s}"
+    );
+    let s = show(Verdict::Unknown);
+    assert!(s.contains("kernel check: unknown: why"), "{s}");
+}
+
 fn assert_no_raw_controls(what: &str, text: &str) {
     for c in text.chars() {
         assert!(
@@ -796,6 +889,11 @@ fn status_exits_1_when_scanner_not_running() {
     let (c, s) = status_code_with(|_| {});
     assert_eq!(c, 0, "{s}");
     assert!(!s.contains("scanner:"), "{s}");
+    // O-4: off is said, and is not a failure.
+    assert!(
+        s.contains("antivirus: disabled (av_enabled = false); its kernel hook is not attached\n"),
+        "{s}"
+    );
 
     let (c, s) = status_code_with(|st| st.scanner = Some(scanner("running")));
     assert_eq!(c, 0, "{s}");
@@ -803,6 +901,7 @@ fn status_exits_1_when_scanner_not_running() {
         s.contains("scanner: running, mode audit, strict off, backlog 0, unscanned 0\n"),
         "{s}"
     );
+    assert!(!s.contains("antivirus: disabled"), "{s}");
 
     for state in ["down", "starting", "off", "x\x1b[31m"] {
         let (c, s) = status_code_with(|st| st.scanner = Some(scanner(state)));

@@ -14,6 +14,18 @@
     ],
     "action": "coverage"
   },
+  "host": {
+    "name": "host-a",
+    "id": "00112233445546778899aabbccddeeff",
+    "architecture": "x86_64",
+    "os": {
+      "kernel": "6.12.0-1-generic"
+    }
+  },
+  "agent": {
+    "type": "trueroot",
+    "version": "0.0.0"
+  },
   "lineage": {
     "schema_version": 2,
     "coverage": {

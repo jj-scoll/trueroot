@@ -7,11 +7,16 @@
 //! verifier always rejects, so they never appear in the kernel's program list.
 #![cfg_attr(target_arch = "bpf", no_std)]
 #![cfg_attr(target_arch = "bpf", no_main)]
+// `events::count_x`: the BPF target has no stable atomic add.
+#![cfg_attr(target_arch = "bpf", feature(core_intrinsics))]
+#![cfg_attr(target_arch = "bpf", allow(internal_features))]
 
 #[cfg(target_arch = "bpf")]
 mod ancestry;
 #[cfg(target_arch = "bpf")]
 mod argv;
+#[cfg(target_arch = "bpf")]
+mod av;
 #[cfg(target_arch = "bpf")]
 mod dns;
 #[cfg(target_arch = "bpf")]
@@ -31,6 +36,8 @@ mod guard;
 #[cfg(target_arch = "bpf")]
 mod hooks;
 #[cfg(target_arch = "bpf")]
+mod inherit;
+#[cfg(target_arch = "bpf")]
 mod iter;
 #[cfg(target_arch = "bpf")]
 mod lineage;
@@ -42,6 +49,8 @@ mod net;
 mod offsets;
 #[cfg(target_arch = "bpf")]
 mod policy;
+#[cfg(target_arch = "bpf")]
+mod response;
 #[cfg(target_arch = "bpf")]
 mod selfprot;
 
@@ -77,9 +86,10 @@ pub static LICENSE: [u8; 13] = *b"Dual MIT/GPL\0";
 #[cfg(target_arch = "bpf")]
 mod programs {
     use aya_ebpf::{
-        macros::{btf_tracepoint, fentry, lsm},
-        programs::{BtfTracePointContext, FEntryContext, LsmContext},
+        macros::{btf_tracepoint, fentry, fexit, lsm},
+        programs::{BtfTracePointContext, FEntryContext, FExitContext, LsmContext},
     };
+    use trueroot_common::xcount;
 
     /// `response`, loaded on demand: lists the tasks that have an agent
     /// session. aya-ebpf-macros has no iterator macro; aya-obj keys on the
@@ -94,9 +104,55 @@ mod programs {
     /// `core` group: lineage at exec, and the `RawExec` record.
     #[btf_tracepoint(function = "sched_process_exec")]
     pub fn trueroot_exec(ctx: BtfTracePointContext) -> i32 {
+        // Item 8 C: counted before anything can return early, so the count
+        // is the times this program ran.
+        crate::events::count_x(xcount::EXEC_TP);
         // SAFETY: this is the sched_process_exec tracepoint.
         unsafe { crate::exec::on_exec(&ctx) };
         0
+    }
+
+    /// Item 8 C, the trampoline side: one per exec that succeeded, which is
+    /// when `sched_process_exec` fired. Optional; the loader attaches the
+    /// first of these three whose function has the prototype it reads.
+    /// `bprm_execve` with one parameter: the return value is context slot 1
+    /// (`bpf_get_func_ret` needs 5.17, so the slot is fixed per program).
+    #[fexit(function = "bprm_execve")]
+    pub fn trueroot_xok(ctx: FExitContext) -> i32 {
+        if ctx.arg::<i32>(1) == 0 {
+            crate::events::count_x(xcount::EXEC_OK);
+        }
+        0
+    }
+
+    /// [`trueroot_xok`] for `bprm_execve` with four parameters (older
+    /// kernels): the return value is slot 4.
+    #[fexit(function = "bprm_execve")]
+    pub fn trueroot_xok4(ctx: FExitContext) -> i32 {
+        if ctx.arg::<i32>(4) == 0 {
+            crate::events::count_x(xcount::EXEC_OK);
+        }
+        0
+    }
+
+    /// [`trueroot_xok`]'s fallback, on `begin_new_exec` (one parameter). A
+    /// binary loader that fails after it counts here and fires no
+    /// tracepoint.
+    #[fexit(function = "begin_new_exec")]
+    pub fn trueroot_xbne(ctx: FExitContext) -> i32 {
+        if ctx.arg::<i32>(1) == 0 {
+            crate::events::count_x(xcount::EXEC_OK);
+        }
+        0
+    }
+
+    /// Loaded in place of the `bprm_execve` exec count only under the
+    /// daemon's `--test-reject-program bprm_execve`: the count attaches to
+    /// `begin_new_exec`.
+    #[fexit(function = "bprm_execve")]
+    pub fn test_reject_fexit(_ctx: FExitContext) -> i32 {
+        #[allow(clippy::empty_loop)]
+        loop {}
     }
 
     /// `core` group: one round per binary handler (`#!` scripts).
@@ -136,6 +192,29 @@ mod programs {
         let file: u64 = ctx.arg(0);
         // SAFETY: argument 0 of the file_open hook is the `struct file *`.
         unsafe { crate::policy::policy_file_open(file, true) }
+    }
+
+    /// `av` group (W2): `mmap_file(file, reqprot, prot, flags)`. Runs on
+    /// every mmap on the host, so a mapping that is not executable or has
+    /// no file returns before any map lookup. The previous verdict is the
+    /// slot after the hook's four arguments.
+    #[lsm(hook = "mmap_file")]
+    pub fn trueroot_avmmap(ctx: LsmContext) -> i32 {
+        let prev: i32 = ctx.arg(4);
+        if prev != 0 {
+            return prev;
+        }
+        let prot: u64 = ctx.arg(2);
+        if prot & crate::av::PROT_EXEC == 0 {
+            return 0;
+        }
+        let file: u64 = ctx.arg(0);
+        if file == 0 {
+            return 0;
+        }
+        // SAFETY: argument 0 of mmap_file is the `struct file *`, non-null
+        // here.
+        unsafe { crate::av::known_bad(file, trueroot_common::av_hit_kind::KNOWN_BAD_MMAP) }
     }
 
     /// `audit` group (T1/T0, or T2 when the LSM attach failed): the same
@@ -274,6 +353,33 @@ mod programs {
     pub fn trueroot_spfo(ctx: LsmContext) -> i32 {
         // SAFETY: argument 0 of file_open is the `struct file *`.
         unsafe { crate::selfprot::on_proc_file_open(ctx.arg(0)) }
+    }
+
+    /// `resp.task_alloc` group (W5 Task 10): the fork deny for a session
+    /// that is being killed or frozen, and lineage for the new task.
+    /// `task_alloc(task, clone_flags)` has had this prototype since the
+    /// hook exists; the previous verdict is not read (see `trueroot_bpf`).
+    #[lsm(hook = "task_alloc")]
+    pub fn trueroot_rfork(ctx: LsmContext) -> i32 {
+        // SAFETY: this is an LSM program on `task_alloc`.
+        unsafe { crate::response::on_task_alloc(ctx.arg(0), ctx.arg(1)) }
+    }
+
+    /// `inherit.task_alloc` group: lineage for the new task and nothing
+    /// else, where `trueroot_rfork` is not attached. It always returns 0.
+    #[lsm(hook = "task_alloc")]
+    pub fn trueroot_ifork(ctx: LsmContext) -> i32 {
+        // SAFETY: this is an LSM program on `task_alloc`.
+        unsafe { crate::inherit::on_task_alloc(ctx.arg(0), ctx.arg(1)) }
+    }
+
+    /// The twin of `trueroot_ifork` where no LSM program is attached on
+    /// `task_alloc`: `security_task_alloc(task, clone_flags)` has the
+    /// hook's prototype.
+    #[fentry(function = "security_task_alloc")]
+    pub fn trueroot_iforkf(ctx: FEntryContext) -> i32 {
+        // SAFETY: this is an fentry on `security_task_alloc`.
+        unsafe { crate::inherit::on_task_alloc(ctx.arg(0), ctx.arg(1)) }
     }
 
     /// Loaded in place of `trueroot_fopen` only under the daemon's

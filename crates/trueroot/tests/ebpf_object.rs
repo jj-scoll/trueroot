@@ -25,13 +25,17 @@ fn object_declares_every_contract_map() {
         );
     }
     // 49 + LAUNCH_UNITS_A/B (K2 6(b)) + WEB_UNITS (web-runtime slice 4)
-    // + SUFFIX_KEY (slice 5) + SEQ (EDR item 4) + SELF_SEEN (self-protection
-    // relief iii-b) + UNTAGGED_OBJ_A/B (issue #83).
-    assert_eq!(maps::ALL.len(), 57);
+    // + SEQ (EDR item 4) + SELF_SEEN (self-protection
+    // relief iii-b) + UNTAGGED_OBJ_A/B (issue #83) + XCOUNT (item 8 C)
+    // + AV_DENY, AV_CONFIG and AV_DROPS (W2).
+    assert_eq!(maps::ALL.len(), 60);
+    assert!(maps::ALL.contains(&maps::XCOUNT));
     assert!(maps::ALL.contains(&maps::SELF_SEEN));
     assert!(maps::ALL.contains(&maps::WEB_UNITS));
     assert!(maps::ALL.contains(&maps::SEQ));
-    assert!(maps::ALL.contains(&maps::SUFFIX_KEY));
+    // The suffix scan's key is on the stack: in a per-CPU map a scan that
+    // preempts another on the same CPU replaces the other's key.
+    assert!(!defined.contains(&"SUFFIX_KEY"));
     for m in [maps::FIM_INODE, maps::FIM_DIR] {
         assert!(maps::ALL.contains(&m), "{m} not in maps::ALL");
     }
@@ -101,6 +105,17 @@ fn web_units_map_holds_its_cap() {
     );
 }
 
+/// `CATALOGUE_INODE` holds two full catalogues: a refresh adds the new rows
+/// before it removes the old ones, and `resolve` stops at
+/// `INODE_ROWS_MAX`.
+#[test]
+fn catalogue_inode_map_holds_two_catalogues() {
+    let obj = aya_obj::Object::parse(EBPF_OBJ).unwrap();
+    let m = obj.maps.get(maps::CATALOGUE_INODE).expect("map missing");
+    let rows = trueroot::catalogue::INODE_ROWS_MAX;
+    assert!(m.max_entries() as usize >= 2 * rows);
+}
+
 #[test]
 fn object_has_the_task6_programs() {
     let file = object::File::parse(EBPF_OBJ).unwrap();
@@ -130,6 +145,25 @@ fn object_has_the_task9_core_programs() {
         assert!(syms.contains(&prog), "{sec}: {syms:?}");
         assert!(prog.starts_with("trueroot_") && prog.len() <= 15, "{prog}");
     }
+}
+
+/// Item 8 C: the trampoline side of the cross-hook exec count, one program
+/// per place the counted function's return value sits in the context.
+#[test]
+fn object_has_the_cross_hook_programs() {
+    let file = object::File::parse(EBPF_OBJ).unwrap();
+    for (sec, prog) in [
+        ("fexit/bprm_execve", "trueroot_xok"),
+        ("fexit/bprm_execve", "trueroot_xok4"),
+        ("fexit/begin_new_exec", "trueroot_xbne"),
+    ] {
+        let syms = symbols_in(&file, sec);
+        assert!(syms.contains(&prog), "{sec}: {syms:?}");
+        assert!(prog.starts_with("trueroot_") && prog.len() <= 15, "{prog}");
+    }
+    // `--test-reject-program bprm_execve` loads this in their place.
+    let syms = symbols_in(&file, "fexit/bprm_execve");
+    assert!(syms.contains(&"test_reject_fexit"), "{syms:?}");
 }
 
 /// Every offset the loader writes exists in the object (`override_global`
@@ -342,4 +376,47 @@ fn object_has_the_response_iterator() {
     let syms = symbols_in(&file, "iter/task");
     assert!(syms.contains(&"trueroot_iter"), "{syms:?}");
     assert!("trueroot_iter".len() <= 15);
+}
+
+/// W2: the `av` group's program, and the deny table at the size and
+/// layout userspace writes.
+#[test]
+fn object_has_the_av_mmap_program_and_maps() {
+    use trueroot_common::{AvDenyEntry, InodeKey, av_config_idx, av_drop_idx};
+    let file = object::File::parse(EBPF_OBJ).unwrap();
+    let lsm = symbols_in(&file, "lsm/mmap_file");
+    assert_eq!(lsm, ["trueroot_avmmap"]);
+    assert!("trueroot_avmmap".len() <= 15);
+    let obj = aya_obj::Object::parse(EBPF_OBJ).unwrap();
+    let deny = obj.maps.get(maps::AV_DENY).expect("AV_DENY missing");
+    assert_eq!(deny.max_entries(), 4096);
+    assert_eq!(deny.key_size() as usize, size_of::<InodeKey>());
+    assert_eq!(deny.value_size() as usize, size_of::<AvDenyEntry>());
+    let config = obj.maps.get(maps::AV_CONFIG).expect("AV_CONFIG missing");
+    assert_eq!(config.max_entries(), av_config_idx::LEN);
+    let drops = obj.maps.get(maps::AV_DROPS).expect("AV_DROPS missing");
+    assert_eq!(drops.max_entries(), av_drop_idx::LEN);
+}
+
+/// W5 Task 10: the response group's fork deny.
+#[test]
+fn object_has_the_response_lsm_programs() {
+    let file = object::File::parse(EBPF_OBJ).unwrap();
+    let syms = symbols_in(&file, "lsm/task_alloc");
+    assert!(syms.contains(&"trueroot_rfork"), "{syms:?}");
+    // The kernel keeps 15 bytes of a program name; the scenarios find the
+    // programs by it.
+    assert!(syms.iter().all(|s| s.len() <= 15), "{syms:?}");
+}
+
+/// The inherit-only programs: lineage at `task_alloc` where the fork deny
+/// is not attached, as an LSM program and as its fentry twin.
+#[test]
+fn object_has_the_inherit_only_programs() {
+    let file = object::File::parse(EBPF_OBJ).unwrap();
+    let lsm = symbols_in(&file, "lsm/task_alloc");
+    assert!(lsm.contains(&"trueroot_ifork"), "{lsm:?}");
+    let fentry = symbols_in(&file, "fentry/security_task_alloc");
+    assert_eq!(fentry, ["trueroot_iforkf"]);
+    assert!("trueroot_iforkf".len() <= 15);
 }

@@ -8,6 +8,7 @@
 
 use std::fs;
 use std::io;
+use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
@@ -18,11 +19,11 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, ensure};
 
 use trueroot_common::maps;
-use trueroot_events::Tamper;
+use trueroot_events::{Event, Tamper};
 
 use super::coverage::{coverage, is_coverage};
-use super::{LEGS, Scenario, T2_LEGS};
-use crate::ctx::{Ctx, DaemonGuard, PIN_ROOT, STATUS_PATH, wait_until};
+use super::{LEGS, Scenario, T1_LEGS, T2_LEGS};
+use crate::ctx::{CONFIG_PATH, Ctx, DaemonGuard, PIN_ROOT, STATUS_PATH, wait_until};
 
 pub const SCENARIOS: &[Scenario] = &[
     Scenario {
@@ -32,8 +33,13 @@ pub const SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         name: "tier_ubuntu_nolsm_is_t1",
-        distros: &["ubuntu2404-nolsm"],
+        distros: T1_LEGS,
         run: tier_ubuntu_nolsm_is_t1,
+    },
+    Scenario {
+        name: "expect_tier_exit_codes",
+        distros: &[],
+        run: expect_tier_exit_codes,
     },
     Scenario {
         name: "pins_exist_after_start",
@@ -54,6 +60,11 @@ pub const SCENARIOS: &[Scenario] = &[
         name: "watchdog_spares_live_daemon",
         distros: &[],
         run: watchdog_spares_live_daemon,
+    },
+    Scenario {
+        name: "watchdog_resumes_frozen_daemon",
+        distros: &[],
+        run: watchdog_resumes_frozen_daemon,
     },
     Scenario {
         name: "restart_adopts_links_without_gap",
@@ -84,6 +95,11 @@ pub const SCENARIOS: &[Scenario] = &[
         name: "core_reject_is_tx_and_unpins_old_links",
         distros: &[],
         run: core_reject_is_tx_and_unpins_old_links,
+    },
+    Scenario {
+        name: "refused_kernel_removes_all_pins",
+        distros: &[],
+        run: refused_kernel_removes_all_pins,
     },
     // By name only (`super::BY_NAME_ONLY`): needs TRUEROOT_VMTEST_PREV_BIN.
     Scenario {
@@ -270,6 +286,43 @@ fn tier_ubuntu_nolsm_is_t1(ctx: &Ctx) -> Result<()> {
     fresh()
 }
 
+/// `trueroot status --expect-tier`: 0 at the leg's tier and below it, 1 above
+/// it, 3 with no daemon. T2 on the LSM legs, T1 on `ubuntu2404-nolsm`. Also
+/// that the leg's kernel is not one the kernel check refuses.
+fn expect_tier_exit_codes(ctx: &Ctx) -> Result<()> {
+    let code = |want: &str| {
+        let args = ["status", "--config", CONFIG_PATH, "--expect-tier", want];
+        ctx.trueroot_cli(&args).status.code().unwrap_or(-1)
+    };
+    fresh()?;
+    ensure!(
+        code("T0") == 3,
+        "exit {} with no daemon (want 3)",
+        code("T0")
+    );
+    let (d, status) = start_ready(ctx, "", &[])?;
+    print_tier(&status);
+    println!("kernel_check: {}", status["kernel_check"]);
+    let verdict = &status["kernel_check"]["verdict"];
+    ensure!(
+        verdict == "fixed" || verdict == "unknown",
+        "kernel check says {verdict}"
+    );
+    let t2 = T2_LEGS.contains(&ctx.distro.as_str());
+    // The feeds may still be opening at the first heartbeat.
+    wait_until("--expect-tier T0 to exit 0", READY, || code("T0") == 0)?;
+    for (want, exit) in [("T0", 0), ("T1", 0), ("T2", i32::from(!t2))] {
+        let got = code(want);
+        println!("--expect-tier {want}: exit {got}");
+        ensure!(
+            got == exit,
+            "--expect-tier {want}: exit {got} (want {exit})"
+        );
+    }
+    drop(d);
+    fresh()
+}
+
 fn pins_exist_after_start(ctx: &Ctx) -> Result<()> {
     fresh()?;
     let (d, _) = start_ready(ctx, "", &[])?;
@@ -403,6 +456,118 @@ fn watchdog_spares_live_daemon(ctx: &Ctx) -> Result<()> {
     fresh()
 }
 
+/// Where [`watchdog_resumes_frozen_daemon`] puts the forward feed.
+const FROZEN_FORWARD_DIR: &str = "/var/log/trueroot/frozen-forward";
+
+/// A SIGSTOPped daemon is reported in the journal and both feeds and runs on
+/// as the same process. Stopped again after every resume, it is killed for a
+/// restart at the fourth pass; with nothing to restart it here, it is then a
+/// dead daemon, whose links the watchdog removes in time.
+fn watchdog_resumes_frozen_daemon(ctx: &Ctx) -> Result<()> {
+    let forward = Path::new(FROZEN_FORWARD_DIR);
+    let clean = || -> Result<()> {
+        fresh()?;
+        remove_file_if_present(Path::new("/run/trueroot/watchdog.json"))?;
+        match fs::remove_dir_all(forward) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                Err(e).context(format!("removing {FROZEN_FORWARD_DIR}"))
+            }
+            _ => Ok(()),
+        }
+    };
+    clean()?;
+    let cfg = format!(
+        "{}forward_dir = \"{FROZEN_FORWARD_DIR}\"\n",
+        heartbeat_cfg()
+    );
+    let (mut d, _) = start_ready(ctx, &cfg, &[])?;
+    let pid = d.pid();
+    let stop = || -> Result<()> {
+        // SAFETY: kill(2) on the daemon this scenario started and has not
+        // reaped.
+        let rc = unsafe { libc::kill(pid.cast_signed(), libc::SIGSTOP) };
+        ensure!(rc == 0, "SIGSTOP: {}", io::Error::last_os_error());
+        wait_until("the daemon to stop", SETTLE, || {
+            fs::read_to_string(format!("/proc/{pid}/stat"))
+                .is_ok_and(|s| s.rsplit_once(") ").is_some_and(|(_, f)| f.starts_with('T')))
+        })?;
+        Ok(())
+    };
+    // One watchdog pass: its stdout and stderr.
+    let pass = || -> Result<(String, String)> {
+        let out = ctx.trueroot_cli(&["watchdog", "--once"]);
+        let text = |b: &[u8]| String::from_utf8_lossy(b).trim().to_owned();
+        let (stdout, stderr) = (text(&out.stdout), text(&out.stderr));
+        println!("watchdog: {stdout}\n{stderr}");
+        ensure!(
+            out.status.success(),
+            "watchdog --once exited {}",
+            out.status
+        );
+        Ok((stdout, stderr))
+    };
+    let beat = || Ok::<_, anyhow::Error>(pinned_u64_array("HEARTBEAT")?.get(&0, 0)?);
+
+    // Past the timeout, so that enforcement has fallen open.
+    stop()?;
+    sleep(Duration::from_secs(HEARTBEAT_TIMEOUT_S + 1));
+    let frozen_at = beat()?;
+    let (stdout, stderr) = pass()?;
+    ensure!(stdout.contains("Resume"), "want a resume, got {stdout:?}");
+    ensure!(
+        stderr
+            .lines()
+            .any(|l| l.contains("ERROR") && l.contains("daemon frozen (stopped by a signal)")),
+        "the freeze was not logged at ERROR"
+    );
+    wait_until("the heartbeat to move again", SETTLE, || {
+        beat().is_ok_and(|b| b > frozen_at)
+    })?;
+    ensure!(
+        ctx.status_json()?["pid"] == pid,
+        "the daemon is another process"
+    );
+    let frozen = |e: &Event| coverage(e).is_some_and(|c| c.tamper == [Tamper::DaemonFrozen]);
+    let e = ctx.wait_event(frozen, SETTLE)?;
+    println!("event: {}", serde_json::to_string(&e)?);
+    let raw: String = fs::read_dir(forward)?
+        .map(|f| Ok(fs::read_to_string(f?.path())?))
+        .collect::<Result<_>>()?;
+    ensure!(
+        raw.contains("\"daemon_frozen\""),
+        "the forward feed lacks the event"
+    );
+
+    // The heartbeat is fresh each time now, and that must not matter.
+    for n in 2..=4 {
+        stop()?;
+        let (stdout, _) = pass()?;
+        let want = if n < 4 { "Resume" } else { "Restart" };
+        ensure!(
+            stdout.contains(want),
+            "stop {n}: want {want}, got {stdout:?}"
+        );
+    }
+    // The kill is the watchdog's own, and leaves the links to the next daemon.
+    let status = d.wait_exit(SETTLE)?;
+    ensure!(
+        status.signal() == Some(libc::SIGKILL),
+        "the daemon ended with {status}, want SIGKILL from the watchdog"
+    );
+    ensure!(
+        !entries(&links_dir())?.is_empty(),
+        "the restart unpinned the links"
+    );
+    let limit = 3 * Duration::from_secs(HEARTBEAT_TIMEOUT_S);
+    wait_until("the dead daemon's links to go", limit, || {
+        ctx.trueroot_cli(&["watchdog", "--once"]);
+        !links_dir().exists()
+    })?;
+    let n = settle(ctx, |n| n == 0);
+    ensure!(n == 0, "{n} trueroot programs still loaded after the unpin");
+    clean()
+}
+
 fn restart_adopts_links_without_gap(ctx: &Ctx) -> Result<()> {
     fresh()?;
     let (mut a, _) = start_ready(ctx, "", &[])?;
@@ -475,6 +640,32 @@ fn verifier_reject_degrades_tier(ctx: &Ctx) -> Result<()> {
         "hooks_failed {}",
         status["hooks_failed"]
     );
+    // At T1 no LSM program is on `task_alloc`, so the fentry twin is what
+    // gives a new task its lineage there. Before Linux 6.4 it is held back:
+    // in neither hook list, and one reason says so. From 6.4 no reason does.
+    const TWIN: &str = "security_task_alloc";
+    let kernel = trueroot::probe::running_kernel();
+    let old = kernel < (6, 4, 0);
+    let said = r.iter().any(|r| {
+        r.starts_with(&format!(
+            "{TWIN} is not attached (tier unchanged): trueroot attaches it from Linux 6.4 only"
+        ))
+    });
+    ensure!(
+        said == old,
+        "kernel {kernel:?}: {TWIN} said to be held back: {said} (want {old}); reasons {r:?}"
+    );
+    if old {
+        for list in ["hooks_attached", "hooks_failed"] {
+            ensure!(
+                !status[list]
+                    .as_array()
+                    .is_some_and(|a| a.iter().any(|h| h == TWIN)),
+                "kernel {kernel:?}: {TWIN} in {list} {}",
+                status[list]
+            );
+        }
+    }
     drop(d);
     fresh()
 }
@@ -641,7 +832,7 @@ fn drops_pin_of_8_slots_is_replaced(ctx: &Ctx) -> Result<()> {
         drop_idx::LEN
     );
     print_tier(&status);
-    // The leg's usual tier: T2 with BPF-LSM, T1 on `ubuntu2404-nolsm`.
+    // The leg's usual tier: T2 with BPF-LSM, T1 on `T1_LEGS`.
     let want = if T2_LEGS.contains(&ctx.distro.as_str()) {
         "T2"
     } else {
@@ -888,6 +1079,77 @@ fn core_reject_is_tx_and_unpins_old_links(ctx: &Ctx) -> Result<()> {
     let n = settle(ctx, |n| n == 0);
     ensure!(n == 0, "{n} trueroot programs still loaded at Tx");
     drop(b);
+    fresh()
+}
+
+/// Loaded maps with the name of the task storage map, pinned or not.
+fn task_storage_maps() -> Result<usize> {
+    let mut n = 0;
+    for info in aya::maps::loaded_maps() {
+        match info {
+            Ok(i) => n += usize::from(i.name_as_str() == Some(maps::TASK_LINEAGE)),
+            // Freed between listing and reading.
+            Err(aya::maps::MapError::SyscallError(e))
+                if e.io_error.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).context("listing maps"),
+        }
+    }
+    Ok(n)
+}
+
+/// `--test-affected-kernel` stands in for a kernel without the fix. The
+/// refusal removes every link and map an earlier daemon left pinned, and does
+/// so again when nothing is pinned. With `allow_affected_kernel = true` the
+/// daemon loads, and its coverage events say that the setting is in use.
+fn refused_kernel_removes_all_pins(ctx: &Ctx) -> Result<()> {
+    const AFFECTED: &[&str] = &["--test-affected-kernel"];
+
+    fresh()?;
+    let (mut a, _) = start_ready(ctx, "", &[])?;
+    a.sigterm_and_wait(Duration::from_secs(10))?;
+    ensure!(ctx.trueroot_prog_count() > 0, "no pinned program was left");
+    ensure!(
+        task_storage_maps()? > 0,
+        "no task storage map was left, so this proves nothing"
+    );
+
+    let log = Path::new("/tmp/trueroot-vmtest-refused-kernel.log");
+    for pass in ["over an earlier daemon's pins", "with nothing pinned"] {
+        let (mut b, status) = start_logged(ctx, AFFECTED, log)?;
+        print_tier(&status);
+        print_log(log);
+        ensure!(
+            status["tier"] == "Tx" && status["kernel_check"]["verdict"] == "affected",
+            "{pass}: tier {}, kernel_check {}",
+            status["tier"],
+            status["kernel_check"]
+        );
+        let n = settle(ctx, |n| n == 0);
+        ensure!(n == 0, "{pass}: {n} trueroot programs still loaded");
+        let left: Vec<_> = match fs::read_dir(PIN_ROOT) {
+            Ok(dir) => dir.collect::<io::Result<_>>()?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(e).context("listing the pins"),
+        };
+        ensure!(left.is_empty(), "{pass}: still pinned: {left:?}");
+        wait_until("the task storage map to be freed", SETTLE, || {
+            matches!(task_storage_maps(), Ok(0))
+        })?;
+        b.sigterm_and_wait(Duration::from_secs(10))?;
+    }
+
+    let (d, status) = start_ready(ctx, "allow_affected_kernel = true\n", AFFECTED)?;
+    print_tier(&status);
+    ensure!(status["tier"] != "Tx", "the override did not load");
+    let e = ctx
+        .wait_event(is_coverage, Duration::from_secs(10))
+        .context("no coverage event")?;
+    let why = &coverage(&e).context("no coverage data")?.tier_reasons;
+    ensure!(
+        why.iter().any(|r| r.contains("allow_affected_kernel")),
+        "the coverage event does not name the override: {why:?}"
+    );
+    drop(d);
     fresh()
 }
 

@@ -8,13 +8,20 @@
 //!
 //! [`select_tier`] applies the rules in order Tx, demote, T2, T1, T0. Every
 //! decision carries at least one reason.
-//! - Tx: no BTF, kernel below 5.8, or unprivileged. Every failing condition
-//!   is listed.
-//! - Demote: `lockdown == Some("confidentiality")` or no cgroup2 gives T0.
-//!   Every demoting condition is listed, so both can appear together.
+//! - Tx: no BTF, kernel below 5.13, `lockdown == Some("confidentiality")`, or
+//!   unprivileged. Every failing condition is listed.
+//! - Demote: no cgroup2 gives T0.
 //! - T2: `bpf` in the LSM list and kernel 5.14 or later.
 //! - T1: BPF-LSM active below 5.14, or built but not active.
 //! - T0: everything else (no BPF-LSM in the kernel).
+//!
+//! [`confirm_tier`] then attaches a minimal program of each kind the tier
+//! needs. The facts do not show whether that works: arm64 has no ftrace
+//! direct calls before 6.4, so there fentry and LSM programs load and then
+//! fail to attach.
+//!
+//! The kernel floor is 5.13 because lineage lives in task storage used from
+//! tracing programs, which needs it (`docs/spikes/taskstorage.md`).
 //!
 //! Wiring that belongs to the daemon (Task 6), not to this module:
 //! - Log WARN at start when the tier is below T2 and ERROR at Tx;
@@ -48,11 +55,7 @@
 //!   at v6.1 uses them at `:2485`, `:2503` and `:2508` for the same program
 //!   load checks. Other tags in between were not read.
 //!
-//! Not probed: `CAP_SYS_RESOURCE`. On 5.8 to 5.10 BPF memory is charged to
-//! `RLIMIT_MEMLOCK`, and raising the limit needs it. The Task 6 loader owns
-//! that.
-//!
-//! # Demotion (the owner's ruling, 2026-11-25)
+//! # Lockdown and cgroup2
 //!
 //! Confidentiality lockdown. Checked against torvalds/linux at tag v6.14:
 //! - `include/linux/security.h:150` defines `LOCKDOWN_BPF_READ_KERNEL`; it sits
@@ -76,30 +79,39 @@
 //!
 //! The helper is therefore removed at program-load time (the lookup returns
 //! NULL, so a program that calls it has no prototype for it), not made to fail
-//! at runtime. That a NULL prototype makes the verifier reject the program
-//! comes from the `get_func_proto` contract; the verifier source was not read.
-//! Not verified: which helpers the trueroot programs call (assumed to include
-//! `bpf_probe_read_kernel`, which CO-RE field reads use), and whether
-//! `bpf_probe_read_user*` is unaffected (`bpf_trace.c:1480-1481` and `:1485-1486`
-//! return the proto unconditionally).
+//! at runtime: the verifier then rejects the program ("program of this type
+//! cannot use helper", `kernel/bpf/verifier.c:10949` at v6.14). The core
+//! programs call `bpf_probe_read_kernel`, so none of them loads: Tx.
+//! Read from the sources; no test host runs with this lockdown level.
 //!
 //! No cgroup2. The DNS-learning and egress programs attach to a cgroup, which
 //! needs a cgroup2 hierarchy; without one they cannot attach.
 //!
 //! `lockdown` values `none` and `integrity`, and an unreadable lockdown file,
-//! do not demote.
+//! change nothing.
 
 use std::fmt;
 use std::fs;
+use std::io;
 use std::path::PathBuf;
 
 use aya::Endianness;
 use aya_obj::btf::{Btf, BtfKind};
 
-/// Lowest kernel with BPF ring buffers; below it the daemon cannot run.
-const RINGBUF_FLOOR: (u32, u32, u32) = (5, 8, 0);
+use crate::kernel_fix;
+
+/// Lowest kernel with task storage for tracing programs; below it the
+/// daemon cannot run.
+const KERNEL_FLOOR: (u32, u32, u32) = (5, 13, 0);
 /// Lowest kernel on which BPF-LSM enforcement is supported.
 const ENFORCE_FLOOR: (u32, u32, u32) = (5, 14, 0);
+/// First upstream release that exempts LSM programs from the recursion check
+/// (`docs/limitations.md`): mainline has the exemption from 6.2, and of the
+/// older series only 6.1 got it (kernel/bpf/trampoline.c read at v5.14,
+/// v5.15.217, v5.16, v5.19.17, v6.0.19, v6.1.53, v6.1.54 and v6.2).
+const LSM_NO_SKIP: (u32, u32, u32) = (6, 1, 54);
+/// First arm64 kernel with ftrace direct calls.
+const ARM64_DIRECT_CALLS: (u32, u32, u32) = (6, 4, 0);
 /// BTF FUNC that exists only when the kernel was built with `CONFIG_BPF_LSM`.
 const LSM_HOOK_FUNC: &str = "bpf_lsm_bprm_check_security";
 
@@ -126,7 +138,15 @@ pub struct ProbeResult {
     pub cgroup2: bool,
     pub lockdown: Option<String>,
     pub privileged: bool,
+    /// `uname -r`.
     pub kernel_release: String,
+    /// `uname -v`: Debian and Ubuntu put the package version here.
+    pub kernel_version: String,
+    /// `ID` and `VERSION_ID` of os-release; empty when it has none.
+    pub os_id: String,
+    pub os_version_id: String,
+    /// `x86_64`, `aarch64`.
+    pub arch: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -172,6 +192,8 @@ pub struct TierDecision {
 /// Read every fact relative to `env.root`:
 ///
 /// - `proc/sys/kernel/osrelease`: kernel release and version triple
+/// - `proc/sys/kernel/version`: the kernel's version string
+/// - `etc/os-release`, else `usr/lib/os-release`: the distribution
 /// - `sys/kernel/security/lsm`: active LSM list
 /// - `sys/kernel/btf/vmlinux`: `btf` is true when it parses as BTF;
 ///   `bpf_lsm_built` when it holds FUNC `bpf_lsm_bprm_check_security`
@@ -186,6 +208,12 @@ pub fn read_facts(env: &ProbeEnv) -> ProbeResult {
         .map(|s| s.trim().to_string())
         .unwrap_or_default();
     let kernel = parse_kernel(&kernel_release);
+    let kernel_version = read("proc/sys/kernel/version")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    let os_release = read("etc/os-release")
+        .or_else(|| read("usr/lib/os-release"))
+        .unwrap_or_default();
 
     let lsm_list = read("sys/kernel/security/lsm")
         .map(|s| {
@@ -228,7 +256,26 @@ pub fn read_facts(env: &ProbeEnv) -> ProbeResult {
         lockdown,
         privileged,
         kernel_release,
+        kernel_version,
+        os_id: os_release_value(&os_release, "ID"),
+        os_version_id: os_release_value(&os_release, "VERSION_ID"),
+        arch: std::env::consts::ARCH.to_string(),
     }
+}
+
+/// The value of `key` in an os-release file, unquoted; empty when absent.
+fn os_release_value(text: &str, key: &str) -> String {
+    text.lines()
+        .find_map(|l| l.trim().strip_prefix(key)?.strip_prefix('='))
+        .map(|v| v.trim_matches(['"', '\'']).to_string())
+        .unwrap_or_default()
+}
+
+/// The running kernel's version triple, from `/proc/sys/kernel/osrelease`;
+/// (0,0,0) when it cannot be read.
+pub fn running_kernel() -> (u32, u32, u32) {
+    let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
+    parse_kernel(&release)
 }
 
 /// `5.14.0-503.el9.x86_64` -> (5,14,0); `6.1` -> (6,1,0); garbage -> (0,0,0).
@@ -278,11 +325,19 @@ pub fn select_tier(p: &ProbeResult) -> TierDecision {
                 .to_string(),
         );
     }
-    if p.kernel < RINGBUF_FLOOR {
+    if p.kernel < KERNEL_FLOOR {
         tx.push(format!(
-            "kernel {} is below 5.8: no ring buffer; prevention unavailable",
+            "kernel {} is below 5.13: no task storage for tracing programs; \
+             prevention unavailable",
             fmt_kernel(p.kernel)
         ));
+    }
+    if p.lockdown.as_deref() == Some("confidentiality") {
+        tx.push(
+            "lockdown=confidentiality: the kernel removes bpf_probe_read_kernel at program \
+             load, so no program loads; prevention unavailable"
+                .to_string(),
+        );
     }
     if !p.privileged {
         tx.push(
@@ -295,37 +350,35 @@ pub fn select_tier(p: &ProbeResult) -> TierDecision {
         return decide(Tier::Tx, tx);
     }
 
-    // Demote: either condition caps the tier at T0. Report both when both hold.
-    let mut demote = Vec::new();
-    if p.lockdown.as_deref() == Some("confidentiality") {
-        demote.push(
-            "lockdown=confidentiality: kernel removes bpf_probe_read_kernel at program load; \
-             programs that need it cannot load"
-                .to_string(),
-        );
-    }
     if !p.cgroup2 {
-        demote.push(
-            "cgroup2 is not mounted at /sys/fs/cgroup: cgroup-attached programs \
-             (DNS learning and egress) are unavailable"
-                .to_string(),
+        return decide(
+            Tier::T0,
+            vec![
+                "cgroup2 is not mounted at /sys/fs/cgroup: cgroup-attached programs \
+                 (DNS learning and egress) are unavailable"
+                    .to_string(),
+            ],
         );
-    }
-    if !demote.is_empty() {
-        return decide(Tier::T0, demote);
     }
 
     let bpf_active = p.lsm_list.iter().any(|l| l == "bpf");
     let above_floor = p.kernel >= ENFORCE_FLOOR;
 
     if bpf_active && above_floor {
-        return decide(
-            Tier::T2,
-            vec![format!(
-                "BPF-LSM active in lsm list and kernel {} >= 5.14: enforcement available",
-                fmt_kernel(p.kernel)
-            )],
-        );
+        let mut reasons = vec![format!(
+            "BPF-LSM active in lsm list and kernel {} >= 5.14: enforcement available",
+            fmt_kernel(p.kernel)
+        )];
+        if let Some(k) = kernel_fix::upstream_version(p)
+            && k < LSM_NO_SKIP
+        {
+            reasons.push(format!(
+                "kernel {} can skip an LSM program that is preempted, so a deny can silently \
+                 not happen; upstream fixed this in 6.1.54 and 6.2",
+                fmt_kernel(k)
+            ));
+        }
+        return decide(Tier::T2, reasons);
     }
     if bpf_active {
         return decide(
@@ -351,6 +404,58 @@ pub fn select_tier(p: &ProbeResult) -> TierDecision {
         Tier::T0,
         vec!["kernel was built without BPF-LSM; observation only".to_string()],
     )
+}
+
+/// The program kinds a tier depends on ([`confirm_tier`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttachKind {
+    /// The core programs, at every tier.
+    Fentry,
+    /// The rules, at T2.
+    Lsm,
+}
+
+/// `d` after a test attach of each kind of program its tier depends on
+/// (`loader::test_attach` in the daemon): Tx when fentry cannot attach, T1
+/// when only LSM programs cannot. Nothing is attached at Tx.
+pub fn confirm_tier(
+    d: TierDecision,
+    p: &ProbeResult,
+    attach: impl Fn(AttachKind) -> io::Result<()>,
+) -> TierDecision {
+    if d.tier == Tier::Tx {
+        return d;
+    }
+    if let Err(e) = attach(AttachKind::Fentry) {
+        let why = if p.arch == "aarch64" && p.kernel < ARM64_DIRECT_CALLS {
+            " (arm64 has no ftrace direct calls before 6.4)"
+        } else {
+            ""
+        };
+        return TierDecision {
+            tier: Tier::Tx,
+            reasons: vec![format!(
+                "test attach of an fentry program failed on {} kernel {}: {e}{why}; \
+                 prevention unavailable",
+                p.arch,
+                fmt_kernel(p.kernel)
+            )],
+        };
+    }
+    if d.tier == Tier::T2
+        && let Err(e) = attach(AttachKind::Lsm)
+    {
+        return TierDecision {
+            tier: Tier::T1,
+            reasons: vec![format!(
+                "BPF-LSM is active but the test attach of an LSM program failed on {} kernel \
+                 {}: {e}",
+                p.arch,
+                fmt_kernel(p.kernel)
+            )],
+        };
+    }
+    d
 }
 
 /// True when `now` differs from the release recorded at the last probe.

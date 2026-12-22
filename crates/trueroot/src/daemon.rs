@@ -13,7 +13,7 @@
 //! caught and repaired every heartbeat (see [`check_link_pins`]).
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -25,6 +25,7 @@ use log::Level;
 use serde::{Deserialize, Serialize};
 use trueroot_events::{Event, Tamper, TamperRecord};
 
+use crate::av::kernel::{self, AvDrops, BpfDenyMap, DenyMap, NoDenyMap};
 use crate::av::manager::{JobSender, Manager, spawn_worker};
 use crate::av::queue::exec_jobs;
 use crate::av::rules::RuleStore;
@@ -39,11 +40,15 @@ use crate::entity::{self, EntityCache};
 use crate::fim;
 use crate::forward;
 use crate::heartbeat;
-use crate::kernel_maps::{BpfCatalogueMaps, DropCounters, RingCounters, RingReader};
+use crate::identity::Identity;
+use crate::integrity;
+use crate::kernel_fix::{self, Verdict};
+use crate::kernel_maps::{BpfCatalogueMaps, DropCounters, RingCounters, RingReader, XCounters};
 use crate::loader::{self, LoadError, Loaded, PinLayout, TestSwitches};
 use crate::pipeline::{CanaryTap, EventSink, ExecTap, Pipeline, Taps};
 use crate::policy_maps::{self, AyaBackend, PolicyNames, PolicyRuntime};
-use crate::probe::{self, ProbeEnv, Tier, TierDecision};
+use crate::probe::{self, ProbeEnv, ProbeResult, Tier, TierDecision};
+use crate::response::skips::ForkSkips;
 use crate::secure;
 use crate::seed::{self, SeedMaps, SeedProc, SeedRecord, SeedStats};
 use crate::sink::{EcsSink, EcsStats};
@@ -54,6 +59,7 @@ use crate::status::{
 use crate::store::{Store, StoreHandle};
 use crate::task_storage::TaskStorageMap;
 use crate::watchdog;
+use crate::xcheck::{self, XCheck};
 // W4 (network).
 use crate::net_flows;
 use crate::net_names::{NameTable, NetUserStats};
@@ -71,6 +77,7 @@ const PIPELINE_QUEUE: usize = 4096;
 
 /// `--test-alloc-balloon` waits this long before it allocates, so a VM
 /// scenario can count the attached programs while the daemon still lives.
+#[cfg(feature = "vm-tests")]
 const BALLOON_DELAY: Duration = Duration::from_secs(3);
 
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -128,7 +135,14 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
     }
 
     let facts = probe::read_facts(&ProbeEnv { root: "/".into() });
-    let mut decision = probe::select_tier(&facts);
+    let mut check = kernel_fix::check(&facts);
+    if t.affected_kernel {
+        check.verdict = Verdict::Affected;
+        check.detail = "test: this kernel counts as affected".into();
+    }
+    let (mut decision, kernel_check) =
+        kernel_fix::gate(check, cfg.allow_affected_kernel, || probe_tier(&facts));
+    let refused = kernel_check.verdict == Verdict::Affected && !cfg.allow_affected_kernel;
     let last_path = cfg.state_dir.join("last-probe.json");
     let last: Option<LastProbe> = fs::read(&last_path)
         .ok()
@@ -189,10 +203,16 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
             .enforce_enabled
             .then(|| boot_assess::load(&boot_path))
             .flatten(),
+        kernel_check: Some(kernel_check),
         ..Status::default()
     };
     let mut loaded = if decision.tier == Tier::Tx {
-        unpin_stale_links(&pins);
+        if refused {
+            // Remove all pinned state when the kernel is refused.
+            unpin_stale(&pins.dirs());
+        } else {
+            unpin_stale(&pins.link_dirs());
+        }
         None
     } else {
         match load_or_reprobe(&mut decision, &load_cfg, &pins, t) {
@@ -219,7 +239,7 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
                     Some(hook) => vec![hook.to_string()],
                     None => loader::core_hooks(),
                 };
-                unpin_stale_links(&pins);
+                unpin_stale(&pins.link_dirs());
                 None
             }
         }
@@ -267,6 +287,38 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
             .inspect_err(|e| log::warn!("drop counters unavailable: {e}"))
             .ok();
     }
+    // Antivirus: the kernel's mode is written at every start (the map is
+    // pinned and reused, so an earlier run's enforce mode would otherwise
+    // remain). The deny table goes to the scanner only where the hook
+    // that reads it attached.
+    let mut av_deny = None;
+    let mut av_drops = None;
+    if let Some(l) = loaded.as_mut() {
+        if let Err(e) = kernel::write_av_config(&mut l.ebpf, &cfg) {
+            log::error!("antivirus: writing AV_CONFIG: {e}");
+        }
+        if l.hooks_attached.iter().any(|h| h == kernel::AV_MMAP_HOOK) {
+            av_deny = BpfDenyMap::take(&mut l.ebpf, &cfg.av_dir().join("deny-handles"))
+                .inspect_err(|e| log::error!("antivirus: deny table unavailable: {e}"))
+                .ok();
+            av_drops = AvDrops::take(&mut l.ebpf)
+                .inspect_err(|e| log::warn!("antivirus: drop counters unavailable: {e}"))
+                .ok();
+        }
+    }
+    // Item 8 C: off when no trampoline program attached (the loader said
+    // why in its reasons).
+    let mut cross_hook = loaded.as_mut().and_then(|l| {
+        let variant = l.cross_hook?;
+        let program = (
+            loader::CrossHookProgram::of(&l.ebpf, variant),
+            loader::CrossHookProgram::tracepoint(&l.ebpf),
+        );
+        XCounters::take(&mut l.ebpf)
+            .inspect_err(|e| log::warn!("cross-hook counters unavailable: {e}"))
+            .ok()
+            .map(|c| (variant, c, program, XCheck::new(xcheck::threshold(variant))))
+    });
     let fim_maps = loaded.as_mut().filter(|_| cfg.fim_enabled).and_then(|l| {
         fim::maps::FimMaps::take(&mut l.ebpf, &pins)
             .inspect_err(|e| log::error!("file-integrity watch maps unavailable: {e}"))
@@ -366,9 +418,11 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
         }
         None => (None, None),
     };
+    let identity = Identity::load(Path::new("/"), &cfg.state_dir);
     let taps = Taps {
         exec: cfg.av_enabled.then(|| exec_tap(av_jobs.clone())),
         canary: canary_tap,
+        identity: Some(identity.clone()),
     };
     let fim_chan = cfg.fim_enabled.then(|| fim::channel(fim::FIM_QUEUE));
     let (pipeline, ecs_stats, forward_stats, detector) = match start_pipeline(
@@ -399,17 +453,23 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
         &cfg,
         decision.tier,
         &pins,
+        &status.hooks_attached,
+        loaded.as_ref().and_then(|l| ForkSkips::of(&l.ebpf)),
         pipeline.as_ref().map(Pipeline::event_sender),
         response_status.clone(),
     );
     // A scanner that cannot start is reported `down`, never fatal. Without
     // a pipeline it has nowhere to report to, so it is not started.
     let scanner = match &pipeline {
-        Some(p) if cfg.av_enabled => {
-            start_scanner(&cfg, p.event_sender(), clock.clone(), t.av_crash_marker)
-                .inspect_err(|e| log::error!("scanner not started; nothing is scanned: {e:#}"))
-                .ok()
-        }
+        Some(p) if cfg.av_enabled => start_scanner(
+            &cfg,
+            p.event_sender(),
+            clock.clone(),
+            t.av_crash_marker,
+            av_deny.take(),
+        )
+        .inspect_err(|e| log::error!("scanner not started; nothing is scanned: {e:#}"))
+        .ok(),
         _ => None,
     };
     if let Some(m) = &scanner {
@@ -485,12 +545,31 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
             )
         });
 
+    // Item 8 E: hook-site integrity, on a thread of its own.
+    let (integrity, integrity_thread) = (cfg.integrity_interval_s > 0)
+        .then(|| {
+            integrity::spawn(
+                t.integrity_root.clone().unwrap_or_else(|| "/".into()),
+                loaded
+                    .as_ref()
+                    .map(|l| loader::trampoline_sites(&l.hooks_attached))
+                    .unwrap_or_default(),
+                loaded.as_ref().map(|l| l.integrity_sentinel.clone()),
+                Duration::from_secs(cfg.integrity_interval_s),
+                clock.clone(),
+                &STOP,
+            )
+        })
+        .unzip();
+
     let mut coverage = CoverageEmitter::new(
         CoverageTracker::new(Duration::from_secs(cfg.coverage_interval_s), clock.clone()),
         pipeline.as_ref().map(Pipeline::event_sender),
         store_handle.clone(),
-    );
+    )
+    .with_identity(identity);
     let status_file = StatusFile::new(&cfg.run_dir);
+    #[cfg(feature = "vm-tests")]
     if t.alloc_balloon {
         spawn_balloon();
     }
@@ -537,6 +616,11 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
             status.pipeline.sigma = sigma_stats.as_deref().map(SigmaStatus::from_stats);
         }
         let prev_gap = status.drops.seq_gap;
+        if let (Some(m), Some(d)) = (&scanner, &av_drops) {
+            m.counters()
+                .kernel_record_drops
+                .store(d.hit(), Ordering::Relaxed);
+        }
         if let Some(d) = &drops {
             status.drops = d.read();
         }
@@ -581,12 +665,66 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
             }
             None => false,
         };
+        let integrity_tamper = match &integrity {
+            Some(l) => {
+                let (latest, tamper) = integrity::latest(l);
+                status.integrity = latest;
+                tamper
+            }
+            None => Vec::new(),
+        };
         status.tamper = coverage::tamper_of(
             link_tamper,
             &status.policy,
             status.drops.seq_gap > prev_gap,
             canary_missing,
+            &integrity_tamper,
         );
+        if let Some((variant, counters, program, check)) = cross_hook.as_mut() {
+            match counters.read() {
+                Ok((exec_ok, exec_tp)) => {
+                    let read = |p: &Option<loader::CrossHookProgram>| {
+                        p.as_ref()
+                            .and_then(|p| p.recursion_misses().ok())
+                            .unwrap_or(0)
+                    };
+                    let misses = xcheck::Misses {
+                        trampoline: read(&program.0),
+                        tracepoint: read(&program.1),
+                    };
+                    let verdict = check.observe(exec_ok, exec_tp, misses, || {
+                        xcheck::traced_stops(Path::new("/proc"))
+                    });
+                    let block = xcheck::status(variant, &check.snapshot());
+                    let was = status.cross_hook.as_ref().map_or(0, |b| b.arming_deferred);
+                    if block.arming_deferred > 0 && block.arming_deferred != was {
+                        log::warn!(
+                            "cross-hook exec count not armed: {} tasks in a tracing stop",
+                            block.arming_deferred
+                        );
+                    } else if block.arming_deferred == 0 && was > 0 {
+                        log::info!("cross-hook exec count armed: no task in a tracing stop");
+                    }
+                    if let Some(t) = verdict {
+                        log::error!(
+                            "cross-hook exec count: {}: {variant} counted {} execs, \
+                             sched_process_exec ran {} times (gap {}, lost {}, \
+                             skipped runs {}, skipped tracepoint runs {})",
+                            t.as_str(),
+                            block.exec_ok,
+                            block.exec_tp,
+                            block.gap,
+                            block.lost_execs,
+                            block.recursion_misses,
+                            block.tp_recursion_misses
+                        );
+                        status.tamper.push(t);
+                    }
+                    status.cross_hook = Some(block);
+                }
+                Err(e) => log::warn!("cross-hook counters: {e}"),
+            }
+        }
         if !status.tamper.is_empty() {
             status.last_tamper = Some(TamperRecord {
                 kinds: status.tamper.clone(),
@@ -698,6 +836,11 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
     {
         log::error!("catalogue refresh thread panicked");
     }
+    if let Some(t) = integrity_thread
+        && t.join().is_err()
+    {
+        log::error!("hook-site integrity thread panicked");
+    }
     // So does the file-integrity worker.
     if let Some(f) = &fim {
         f.shutdown();
@@ -752,6 +895,12 @@ fn start_net_drain(
         .context("spawning the trueroot-net thread")
 }
 
+/// The tier the facts give, confirmed by attaching a minimal program of
+/// each kind it needs.
+fn probe_tier(facts: &ProbeResult) -> TierDecision {
+    probe::confirm_tier(probe::select_tier(facts), facts, loader::test_attach)
+}
+
 /// [`loader::load_and_attach_with`] at `decision.tier`. Lockdown (or
 /// another restriction) can tighten after the probe, so a failure above T0
 /// re-probes (context RULING 13): if the tier is now lower, the load is
@@ -767,7 +916,7 @@ fn load_or_reprobe(
     if decision.tier == Tier::T0 {
         return first;
     }
-    let again = probe::select_tier(&probe::read_facts(&ProbeEnv { root: "/".into() }));
+    let again = probe_tier(&probe::read_facts(&ProbeEnv { root: "/".into() }));
     if again.tier == decision.tier || again.tier == Tier::Tx {
         return first;
     }
@@ -906,6 +1055,7 @@ fn spawn_refresher(
 /// `--test-alloc-balloon` (VM tests only, `agent_oom_same_as_crash`): after
 /// [`BALLOON_DELAY`], fills 1 MiB after another and keeps them until the
 /// cgroup's OOM killer ends the process.
+#[cfg(feature = "vm-tests")]
 fn spawn_balloon() {
     thread::spawn(|| {
         sleep(BALLOON_DELAY);
@@ -1032,11 +1182,13 @@ fn start_pipeline(
     // that is a symlink to it is only visible once both exist.
     cfg.check()?;
     let mut sinks: Vec<Box<dyn EventSink + Send>> = vec![Box::new(sink)];
-    // Alerts and coverage only, for a log shipper; like the ECS sink it
-    // prepares its directory itself and starts closed if it cannot.
+    // Alerts and coverage only, for a log shipper, so with known secrets
+    // masked; like the ECS sink it prepares its directory itself and starts
+    // closed if it cannot.
     let forward_stats = cfg.forward_dir.as_ref().map(|d| {
         let f = EcsSink::new(d, secure::ROOT_UID, clock.clone(), cfg.forward_limits())
-            .with_filters(forward::wanted, forward::rate_limited);
+            .with_filters(forward::wanted, forward::rate_limited)
+            .redacting();
         let stats = f.stats();
         sinks.push(Box::new(f));
         stats
@@ -1103,6 +1255,7 @@ fn start_scanner(
     events: SyncSender<Event>,
     clock: Arc<dyn Clock>,
     test_crash_marker: bool,
+    deny: Option<BpfDenyMap>,
 ) -> Result<Manager> {
     for dir in [cfg.sigs_dir(), cfg.quarantine_dir(), cfg.av_dir()] {
         secure::ensure_dir(&dir, secure::ROOT_UID)
@@ -1111,16 +1264,27 @@ fn start_scanner(
     let sigs = cfg.sigs_dir();
     let store = RuleStore::open(&sigs).with_context(|| format!("opening {}", sigs.display()))?;
     let (uid, gid) = (cfg.av_worker_uid, cfg.av_worker_gid);
-    Ok(Manager::start(cfg, store, events, clock, move || {
-        // The running binary, even after its file was replaced on disk.
-        spawn_worker(
-            Path::new("/proc/self/exe"),
-            uid,
-            gid,
-            &sigs,
-            test_crash_marker,
-        )
-    }))
+    let deny: Box<dyn DenyMap + Send> = match deny {
+        Some(d) => Box::new(d),
+        None => Box::new(NoDenyMap),
+    };
+    Ok(Manager::start_with_deny(
+        cfg,
+        store,
+        events,
+        clock,
+        deny,
+        move || {
+            // The running binary, even after its file was replaced on disk.
+            spawn_worker(
+                Path::new("/proc/self/exe"),
+                uid,
+                gid,
+                &sigs,
+                test_crash_marker,
+            )
+        },
+    ))
 }
 
 /// Root tamper: a pin under `links/` removed, or replaced by something
@@ -1210,7 +1374,11 @@ fn check_link_pins(
 /// executor refuses everything. A socket that cannot be bound is logged:
 /// the commands then exit "daemon not running".
 /// The marks, signallers, clock and limits an enforced kill uses.
-fn kill_parts(cfg: &Config, pins: &PinLayout) -> std::io::Result<crate::response::exec::KillParts> {
+fn kill_parts(
+    cfg: &Config,
+    pins: &PinLayout,
+    fork_skips: Option<ForkSkips>,
+) -> std::io::Result<crate::response::exec::KillParts> {
     use crate::response::{Signaller, marks::PinnedMarks, pidfd::PidfdSignaller};
     use aya::maps::MapData;
     use trueroot_common::maps;
@@ -1236,6 +1404,7 @@ fn kill_parts(cfg: &Config, pins: &PinLayout) -> std::io::Result<crate::response
         sleep: Box::new(thread::sleep),
         // Unknown counts as lossy: a mirror listing is then never `complete`.
         mirror_lossy: Box::new(move || drops.as_ref().is_none_or(|d| d.read().tgid_map_full > 0)),
+        fork_skips: Box::new(move || fork_skips.as_ref()?.read()),
         lease_s: cfg.kill_lease_s,
         lease_max_s: cfg.kill_lease_max_s,
         deadline_s: cfg.kill_deadline_s,
@@ -1247,6 +1416,8 @@ fn spawn_response(
     cfg: &Config,
     tier: Tier,
     pins: &PinLayout,
+    hooks_attached: &[String],
+    fork_skips: Option<ForkSkips>,
     events: Option<SyncSender<Event>>,
     status: Arc<Mutex<ResponseStatus>>,
 ) {
@@ -1254,6 +1425,10 @@ fn spawn_response(
     use aya::maps::MapData;
     use trueroot_common::maps;
 
+    status
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .inheritance = exec::inheritance_of(hooks_attached);
     let path = cfg.run_dir.join(sock::SOCKET);
     let listener = match sock::bind(&path) {
         Ok(l) => l,
@@ -1284,24 +1459,18 @@ fn spawn_response(
     let enabled = cfg.response_enabled;
     // Enforcing a kill: only with response enabled and a sensor.
     let kill = (enabled && sensor)
-        .then(|| kill_parts(cfg, pins))
+        .then(|| kill_parts(cfg, pins, fork_skips))
         .and_then(|r| {
             r.inspect_err(|e| log::warn!("response: kill_lineage cannot be enforced: {e}"))
                 .ok()
         });
+    let closure = exec::closure_of(hooks_attached);
     let spawned = thread::Builder::new()
         .name("response".into())
         .spawn(move || {
             let procs = Box::new(exec::HostProcs::new(task, boot_id.clone()));
-            let mut x = exec::Executor::new(
-                enabled,
-                boot_id,
-                trueroot_events::Closure::None,
-                events,
-                status,
-                enumerator,
-                procs,
-            );
+            let mut x =
+                exec::Executor::new(enabled, boot_id, closure, events, status, enumerator, procs);
             if let Some(k) = kill {
                 x = x.with_kill(k);
             }
@@ -1312,23 +1481,13 @@ fn spawn_response(
     }
 }
 
-fn unpin_stale_links(pins: &PinLayout) {
-    let present: Vec<_> = pins
-        .link_dirs()
-        .into_iter()
-        .filter(|d| d.exists())
-        .collect();
-    if present.is_empty() {
-        return;
+/// Removes the pins under `dirs` that a previous daemon left, at Tx.
+fn unpin_stale(dirs: &[PathBuf]) {
+    if loader::remove_pin_dirs(dirs) {
+        log::error!(
+            "trueroot daemon at Tx: removed what a previous daemon left pinned; host UNPROTECTED (fail open)"
+        );
     }
-    for dir in &present {
-        if let Err(e) = loader::remove_dir_if_exists(dir) {
-            log::error!("removing {}: {e}", dir.display());
-        }
-    }
-    log::error!(
-        "trueroot daemon at Tx: removed a previous daemon's pinned links; host UNPROTECTED (fail open)"
-    );
 }
 
 /// Logs the tier at INFO for T2, WARN for T1/T0, ERROR for Tx.

@@ -96,6 +96,8 @@ pub struct EcsStats {
     pub dropped_full: AtomicU64,
     pub dropped_closed: AtomicU64,
     pub write_errors: AtomicU64,
+    /// Secrets masked in the lines written; see [`EcsSink::redacting`].
+    pub redacted: AtomicU64,
     /// Why the sink is closed, when it is.
     pub error: Mutex<Option<String>>,
 }
@@ -169,6 +171,8 @@ pub struct EcsSink {
     /// See [`EcsSink::with_filters`].
     keep: EventFilter,
     rate_limited: EventFilter,
+    /// See [`EcsSink::redacting`].
+    redact: bool,
 }
 
 /// Selects events by content; see [`EcsSink::with_filters`].
@@ -192,7 +196,7 @@ fn today(clock: &dyn Clock) -> Date {
 
 /// Opens (creating if needed) the chunk file for appending; returns it with
 /// its current size.
-fn open_chunk(dir: &Path, key: ChunkKey) -> io::Result<(File, u64)> {
+pub(crate) fn open_chunk(dir: &Path, key: ChunkKey) -> io::Result<(File, u64)> {
     let path = dir.join(chunk_name(key));
     let f = OpenOptions::new()
         .create(true)
@@ -266,6 +270,7 @@ impl EcsSink {
             logged_close: None,
             keep: |_| true,
             rate_limited: is_telemetry,
+            redact: false,
         };
         sink.open_dir();
         sink
@@ -323,6 +328,13 @@ impl EcsSink {
     pub fn with_filters(mut self, keep: EventFilter, rate_limited: EventFilter) -> Self {
         self.keep = keep;
         self.rate_limited = rate_limited;
+        self
+    }
+
+    /// Masks the secrets [`crate::redact`] recognises before a line is
+    /// written, for a directory whose content leaves the host.
+    pub fn redacting(mut self) -> Self {
+        self.redact = true;
         self
     }
 
@@ -630,7 +642,14 @@ impl EcsSink {
         if !(self.keep)(event) {
             return Ok(());
         }
-        let line = encode_line(event)?;
+        let mut redacted = 0;
+        let line = if self.redact {
+            let mut masked = event.clone();
+            redacted = crate::redact::event(&mut masked);
+            encode_line(&masked)?
+        } else {
+            encode_line(event)?
+        };
         let coverage = event.event.action == "coverage";
         let now = Instant::now();
 
@@ -694,6 +713,7 @@ impl EcsSink {
                 self.stats
                     .bytes
                     .fetch_add(line.len() as u64, Ordering::Relaxed);
+                self.stats.redacted.fetch_add(redacted, Ordering::Relaxed);
                 return Ok(());
             }
             Err(e) => e,
@@ -714,6 +734,7 @@ impl EcsSink {
             match r {
                 Ok(()) => {
                     self.stats.last_write_full.store(false, Ordering::Relaxed);
+                    self.stats.redacted.fetch_add(redacted, Ordering::Relaxed);
                 }
                 Err(e) if is_full(&e) => {
                     self.stats.last_write_full.store(true, Ordering::Relaxed);

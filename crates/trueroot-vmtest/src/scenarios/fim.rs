@@ -97,10 +97,18 @@ pub const SCENARIOS: &[Scenario] = &[
         distros: &[],
         run: create_in_watched_dir,
     },
-    // `/etc/update-motd.d` is Debian and Ubuntu only; NixOS has neither path.
+    // `/etc/update-motd.d` is on Debian, Ubuntu and Amazon Linux only; NixOS
+    // has neither path.
     Scenario {
         name: "fim_default_watches_update_motd",
-        distros: &["debian12", "ubuntu2404", "ubuntu2404-nolsm"],
+        distros: &[
+            "debian12",
+            "ubuntu2404",
+            "ubuntu2404-nolsm",
+            "ubuntu2604",
+            "al2023",
+            "debian13",
+        ],
         run: default_watches_update_motd,
     },
     Scenario {
@@ -117,6 +125,11 @@ pub const SCENARIOS: &[Scenario] = &[
         name: "fim_tagged_pkg_manager_is_finding",
         distros: &[],
         run: tagged_pkg_manager_is_finding,
+    },
+    Scenario {
+        name: "fim_pam_module_replaced",
+        distros: &[],
+        run: pam_module_replaced,
     },
     Scenario {
         name: "fim_setattr_values",
@@ -924,7 +937,7 @@ fn alert_mode_fails_unit(ctx: &Ctx) -> Result<()> {
 /// (`trueroot fim truth-check`, hidden).
 fn probe_truth(ctx: &Ctx) -> Result<()> {
     let (path, want) = match ctx.distro.as_str() {
-        "fedora" | "alma9" => ("/usr/bin/rpm", "match rpm strong"),
+        "fedora" | "alma9" | "al2023" => ("/usr/bin/rpm", "match rpm strong"),
         NIXOS => ("/etc/os-release", "match nixos computed"),
         _ => ("/usr/bin/dpkg", "match dpkg weak"),
     };
@@ -1054,7 +1067,7 @@ fn probe_host_facts(ctx: &Ctx) -> Result<()> {
     let release = fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
     println!("uname -r: {}", release.trim());
     match ctx.distro.as_str() {
-        "fedora" | "alma9" => probe_rpm()?,
+        "fedora" | "alma9" | "al2023" => probe_rpm()?,
         NIXOS => probe_nixos()?,
         _ => probe_dpkg()?,
     }
@@ -1728,6 +1741,51 @@ fn tagged_pkg_manager_is_finding(ctx: &Ctx) -> Result<()> {
             && rule_of(&e) == Some("fim.unexpected_change")
             && reason.contains("carries the tag"),
         "not a rule-3 finding: {} reason={reason:?}",
+        summary(&e)
+    );
+    stop(d)?;
+    clean()
+}
+
+/// The default `pam-modules` set, moved below the work directory, over fake
+/// modules: one that root's shell replaces by rename is a finding, one that a
+/// package manager alone replaces is accepted.
+fn pam_module_replaced(ctx: &Ctx) -> Result<()> {
+    const DIR: &str = "usr/lib/x86_64-linux-gnu/security";
+    clean()?;
+    install_fixtures()?;
+    copy_exe("/bin/sh", LT_PMSH, 0o755)?;
+    ctx.install_test_catalogue(&catalogue());
+    let by_hand = put(&format!("{DIR}/pam_byhand.so"), b"not a module\n")?;
+    let by_pkg = put(&format!("{DIR}/pam_bypkg.so"), b"not a module\n")?;
+    let shipped = include_str!("../../../trueroot/assets/fim.toml");
+    let watch = shipped.replace("\"/", &format!("\"{WORK}/"));
+    let d = begin(ctx, NO_RESCAN, &watch)?;
+
+    let replace = |sh: &str, path: &str| -> Result<()> {
+        let cmd = format!("echo replaced > {path}.new && mv {path}.new {path}; exit $?");
+        let (_, code, err) = sh_in(sh, &cmd)?;
+        ensure!(code == 0, "{sh} replacing {path} exited {code}: {err}");
+        Ok(())
+    };
+    replace("/bin/sh", &by_hand)?;
+    let e = one_change(ctx, &by_hand)?;
+    println!("by hand: {}", summary(&e));
+    ensure!(
+        fim_of(&e).set == "pam-modules"
+            && fim_of(&e).verdict == FimVerdict::Finding
+            && rule_of(&e) == Some("fim.unexpected_change"),
+        "a replaced module is not a finding: {}",
+        summary(&e)
+    );
+    replace(LT_PMSH, &by_pkg)?;
+    let e = one_change(ctx, &by_pkg)?;
+    println!("by package manager: {}", summary(&e));
+    ensure!(
+        fim_of(&e).set == "pam-modules"
+            && fim_of(&e).verdict != FimVerdict::Finding
+            && rule_of(&e).is_none(),
+        "a package manager's replacement is not accepted: {}",
         summary(&e)
     );
     stop(d)?;

@@ -17,6 +17,10 @@
   zig,
   file,
   nightlyDate,
+  # The VM test build (`vm-tests` feature: the daemon's `--test-*`
+  # switches). Only nix/tests/vm.nix turns it on; the package is built
+  # without it, like `cargo xtask dist`.
+  vmTests ? false,
 }:
 let
   target =
@@ -68,7 +72,11 @@ rustPlatform.buildRustPackage {
       ../Cargo.lock
       ../.cargo
       ../crates
+      # trueroot-vmtest embeds the server profile.
+      ../packaging/profiles
       ../xtask
+      # crash_loop_backs_off (crates/trueroot-vmtest) runs the shipped unit.
+      ../packaging/systemd
     ];
   };
   # One vendor directory: ours (with its config and Cargo.lock, which
@@ -109,8 +117,13 @@ rustPlatform.buildRustPackage {
     # cargoSetupHook asks libsqlite3-sys for a system SQLite; the static
     # build needs rusqlite's `bundled` copy, as in `cargo xtask dist`.
     unset LIBSQLITE3_SYS_USE_PKG_CONFIG
+    # It also points tikv-jemalloc-sys at a system jemalloc (a placeholder
+    # path); build the vendored one statically instead, as `cargo xtask dist`
+    # does, with its arm64 page size (xtask/src/dist.rs).
+    unset JEMALLOC_OVERRIDE
+    ${lib.optionalString (lib.hasPrefix "aarch64" target) "export JEMALLOC_SYS_WITH_LG_PAGE=16"}
     cargo zigbuild --release --offline --target ${target} \
-      --package trueroot --package trueroot-vmtest
+      --package trueroot --package trueroot-vmtest${lib.optionalString vmTests " --features trueroot/vm-tests"}
     runHook postBuild
   '';
 
@@ -118,9 +131,8 @@ rustPlatform.buildRustPackage {
     runHook preInstall
     install -Dm755 target/${target}/release/trueroot $out/bin/trueroot
     install -Dm755 target/${target}/release/trueroot-vmtest $vmtest/bin/trueroot-vmtest
-    mkdir -p $out/share/trueroot/sigma
-    cp -r crates/trueroot/assets/sigma/linpeas $out/share/trueroot/sigma/linpeas
-    cp -r crates/trueroot/assets/sigma/web $out/share/trueroot/sigma/web
+    mkdir -p $out/share/trueroot
+    cp -r crates/trueroot/assets/sigma $out/share/trueroot/sigma
     runHook postInstall
   '';
 

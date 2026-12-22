@@ -37,7 +37,7 @@ use super::proto::{self, FromWorker, ToWorker, WireResult};
 use super::quarantine::{AllowList, KnownBad, QuarantineStore};
 use super::queue::{Job, Priority, ScanQueue, Trigger};
 use super::report::PurgeTrigger;
-use super::respond::{self, Action, FileMeta, MatchCtx, Outcome};
+use super::respond::{self, Action, FileMeta, MatchCtx, Outcome, OwnExe};
 use super::rules::{RuleStore, Source, excluded_roots, path_is_excluded};
 use super::worker::{self, Hello};
 use super::{holders, outbox, report, sweep};
@@ -618,7 +618,7 @@ impl Shared {
                 let named: Vec<Rule> = rules.iter().map(|(_, r)| r.clone()).collect();
                 let outcome = sha256
                     .as_deref()
-                    .and_then(|sha| self.respond(&p, sha, &named, epoch));
+                    .and_then(|sha| self.respond(&p, sha, &named, epoch, started));
                 let now = self.clock.now_utc();
                 let mut g = self.lock();
                 match outcome {
@@ -674,7 +674,14 @@ impl Shared {
     /// The response to a match of `p` (deny, kill, quarantine, or an alert
     /// only). `None` when there is nothing to respond with: no store, or
     /// the file's hash or metadata could not be read.
-    fn respond(&self, p: &Prepared, sha256: &str, rules: &[Rule], epoch: u64) -> Option<Outcome> {
+    fn respond(
+        &self,
+        p: &Prepared,
+        sha256: &str,
+        rules: &[Rule],
+        epoch: u64,
+        started: SystemTime,
+    ) -> Option<Outcome> {
         let store = self.store.as_ref()?;
         let md = File::from(p.fd.try_clone().ok()?).metadata().ok()?;
         let meta = FileMeta {
@@ -692,6 +699,13 @@ impl Shared {
             .and_then(|c| c.lineage.as_ref())
             .map(|l| l.chain.clone())
             .unwrap_or_default();
+        let own = own_exe(
+            Path::new("/proc/self/exe"),
+            p.job.key,
+            p.fd.as_fd(),
+            &p.cookie,
+            started,
+        );
         let m = MatchCtx {
             scan_fd: p.fd.as_fd(),
             key: p.job.key,
@@ -705,6 +719,7 @@ impl Shared {
             chain: &chain,
             // Read when holders are about to be killed, not on every match.
             never: &[],
+            own: own.as_ref(),
             operator: false,
         };
         let mut g = self.resp();
@@ -812,6 +827,53 @@ impl Shared {
             g = self.wait(g, TICK);
         }
     }
+}
+
+/// The running binary `exe` (`/proc/self/exe`: the inode this process runs,
+/// also after its file was replaced or unlinked), when the scanned file
+/// `key` has its key and its change time and size are those from before
+/// its scan: `fd` is that file, `cookie` its state before the scan and
+/// `started` when the scan began. Call it after hashing `fd`; the caller
+/// compares the hashes. `None`, and so the normal response, in every other
+/// case.
+///
+/// The change check sees a `write(2)`, a truncate and a replacement. It
+/// does not see a write through a shared writable mapping whose page was
+/// already dirty before the scan: that moves neither value until
+/// writeback. The check on a clean verdict has the same gap.
+pub fn own_exe(
+    exe: &Path,
+    key: InodeKey,
+    fd: BorrowedFd,
+    cookie: &Cookie,
+    started: SystemTime,
+) -> Option<OwnExe> {
+    let own = fsid::inode_key_for(exe)
+        .inspect_err(|e| log::warn!("av: resolving the running binary: {e}"))
+        .ok()?;
+    if own != key {
+        return None;
+    }
+    // The worker matched the bytes it read, and the manager hashed the file
+    // after that. If the file's change time or size moved since before the
+    // scan, the two may be different bytes: a forged-key file can be given
+    // the binary's content in between. A rewrite through an already dirty
+    // shared mapping moves neither and is not caught here.
+    if !opener::unchanged(fd, cookie) || racy_clean(cookie, started) {
+        log::warn!("av: a file with the running binary's key changed around its scan");
+        return None;
+    }
+    let sha256 = File::open(exe)
+        .and_then(|f| Ok((f.metadata()?.len(), f)))
+        .ok()
+        .and_then(|(size, f)| sha256_of(f.as_fd(), size));
+    if sha256.is_none() {
+        log::warn!("av: hashing the running binary failed: responding as to any file");
+    }
+    Some(OwnExe {
+        key,
+        sha256: sha256?,
+    })
 }
 
 /// SHA-256 of the first `size` bytes of `fd`, read without moving its

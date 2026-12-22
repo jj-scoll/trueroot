@@ -2,6 +2,8 @@
 
 Sources: `agent-reports/01..06-*.md`. Labels: **[V]** I verified this myself in this session; **[R]** report claim with cited source, not re-checked by me; **[I]** my inference.
 
+> **Correction, 2026-12-22.** Row A in section 2 says "No OS tool knows agent lineage". That is no longer true. [Tetragon](https://tetragon.io/docs/concepts/tracing-policy/selectors/) (`followChildren`), [ActPlane](https://github.com/eunomia-bpf/ActPlane), [KernelEye](https://github.com/rxhtt/kerneleye) and [agent-lock](https://github.com/yeet-src/agent-lock) apply policy to the descendants of a chosen process, and the last three are built for AI agents. Elastic has [detection rules](https://github.com/elastic/detection-rules/blob/main/rules/cross-platform/initial_access_elastic_defend_alert_genai_utility_descendant.toml) for descendants of AI tools. ActPlane's labels also flow through files, which overlaps with row C. The current claim is in the [design spec](../spec.md), section 1. The text below is unchanged.
+
 ## 1. What's occupied (don't build these as the headline)
 
 | Space | Who already does it | Evidence |

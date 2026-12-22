@@ -36,13 +36,23 @@ seccompiler = { workspace = true }
 sha2 = { workspace = true }
 yara-x = { workspace = true }
 
+# musl's mallocng fragments under the daemon's allocation churn: RssAnon
+# grew without bound while the live bytes stayed flat. jemalloc does not.
+[target.'cfg(target_os = "linux")'.dependencies]
+tikv-jemallocator = "0.6"
+
 [features]
 # Store hooks that stall the writer; never enabled in a dist build.
 test-hooks = []
+# The daemon's hidden `--test-*` switches, for the VM tests (vmtest, bench,
+# the nixosTest, CI's `build` job). Off in `cargo xtask dist` and the nix
+# package, which then reject them as unknown arguments.
+vm-tests = []
 
 [dev-dependencies]
-# Self dev-dependency: turns `test-hooks` on for this crate's tests only.
-trueroot = { path = ".", features = ["test-hooks"] }
+# Self dev-dependency: turns `test-hooks` and `vm-tests` on for this
+# crate's tests only.
+trueroot = { path = ".", features = ["test-hooks", "vm-tests"] }
 object = { workspace = true }
 proptest = { workspace = true }
 tempfile = { workspace = true }

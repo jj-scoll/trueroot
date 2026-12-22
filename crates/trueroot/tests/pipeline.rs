@@ -25,7 +25,7 @@ use trueroot_common::{
 };
 use trueroot_events::{
     ArgvSource, EntityId, Event, GuardInfo, MatchKind, Mode, SelfProtInfo, Tag, TagOrigin,
-    ecs::Effective,
+    ecs::Effective, severity,
 };
 
 const BOOT: &str = "1a2b3c4d-0000-0000-0000-000000000000";
@@ -341,6 +341,7 @@ fn launch_guard_reason_names_every_input() {
         | guard_flag::ARGV_FROM_EXEC;
     g.parent_exe = parent;
     let ev = c.observe(RawEvent::LaunchGuard(g), &*clock).unwrap();
+    assert_eq!(ev.event.severity, Some(severity::INFORMATIONAL));
     let l = ev.lineage.unwrap();
     assert_eq!(
         l.reason.as_deref(),
@@ -351,6 +352,11 @@ fn launch_guard_reason_names_every_input() {
     );
     let info = l.launch_guard.unwrap();
     assert_eq!(info.allowed_parent.as_deref(), Some("/usr/bin/cron"));
+    // A record that does not decode was not an allow.
+    let mut odd = g;
+    odd.effective = 99;
+    let ev = c.observe(RawEvent::LaunchGuard(odd), &*clock).unwrap();
+    assert_eq!(ev.event.severity, Some(severity::MEDIUM));
     assert_eq!(
         (info.scan_complete, info.argv_source),
         (false, ArgvSource::Exec)
@@ -745,6 +751,34 @@ fn self_protection_renders_suppressed_count_and_probe_shape() {
              trueroot.self; mode enforce"
         )
     );
+}
+
+/// `plan` replay needs every input of the evaluator: the opener's key is
+/// recorded when the kernel read one, and left out when it sent zero.
+#[test]
+fn policy_match_records_the_opener_key() {
+    let clock = FakeClock::at(&Timestamp::now().to_string());
+    let mut c = cache();
+    let mut m: RawPolicyMatch = zeroed();
+    m.hdr = header::<RawPolicyMatch>(KIND_POLICY_MATCH, 10, 1, 100, tags::AGENT);
+    m.class_id = 1;
+    m.action = 1;
+    m.opener = InodeKey { dev: 3, ino: 77 };
+    let l = c
+        .observe(RawEvent::PolicyMatch(m), &*clock)
+        .unwrap()
+        .lineage
+        .unwrap();
+    let o = l.opener.expect("opener recorded");
+    assert_eq!((o.device.as_str(), o.inode.as_str()), ("3", "77"));
+
+    m.opener = InodeKey { dev: 0, ino: 0 };
+    let l = c
+        .observe(RawEvent::PolicyMatch(m), &*clock)
+        .unwrap()
+        .lineage
+        .unwrap();
+    assert_eq!(l.opener, None);
 }
 
 /// W1: every kernel `policy_match` names its hook, and one from a hook that
@@ -1317,11 +1351,9 @@ fn exit_and_policy_match_become_events() {
     // N1: an allow match must not claim a deny rule matched.
     m.action = trueroot_common::action::ALLOW;
     m.effective = 0;
-    let l = c
-        .observe(RawEvent::PolicyMatch(m), &*clock)
-        .unwrap()
-        .lineage
-        .unwrap();
+    let ev = c.observe(RawEvent::PolicyMatch(m), &*clock).unwrap();
+    assert_eq!(ev.event.severity, Some(severity::INFORMATIONAL));
+    let l = ev.lineage.unwrap();
     assert_eq!(
         l.reason.as_deref(),
         Some("allow by rule audit.canary on class trueroot-canary; mode audit")
@@ -2608,6 +2640,7 @@ fn canary_tap_consumes_before_the_cache_and_the_sinks() {
             o.lock().unwrap().push(tgid);
             tgid == 10
         })),
+        identity: None,
     };
     let p = Pipeline::start_with_taps(
         cache(),
@@ -2628,6 +2661,60 @@ fn canary_tap_consumes_before_the_cache_and_the_sinks() {
         .map(|e: &Event| e.process.as_ref().unwrap().pid)
         .collect();
     assert_eq!(pids, [20, 30], "pid 10's exec and exit never reach a sink");
+}
+
+/// Every kind of event the daemon can write (one golden each), sent the way
+/// the scanner, the detector, file integrity and response send theirs, and
+/// the kernel's own records: every sink sees the host and the agent, also on
+/// an event that came in with someone else's.
+#[test]
+fn every_event_kind_reaches_the_sinks_with_host_and_agent() {
+    let state = tempfile::tempdir().unwrap();
+    let identity = trueroot::identity::Identity::load(state.path(), state.path());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let p = Pipeline::start_with_taps(
+        cache(),
+        vec![Box::new(Collect(seen.clone()))],
+        FakeClock::at("2026-11-24T12:00:00Z"),
+        64,
+        None,
+        Taps {
+            identity: Some(identity.clone()),
+            ..Taps::default()
+        },
+    );
+    let dir = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../trueroot-events/tests/golden"
+    );
+    let mut sent = 0;
+    for f in std::fs::read_dir(dir).unwrap() {
+        let text = std::fs::read_to_string(f.unwrap().path()).unwrap();
+        let e: Event = serde_json::from_str(&text).unwrap();
+        for host in [None, e.host.clone()] {
+            let e = Event {
+                host,
+                agent: None,
+                ..e.clone()
+            };
+            p.event_sender().send(e).unwrap();
+            sent += 1;
+        }
+    }
+    assert!(sent >= 56, "{sent}");
+    tap_input(&p);
+    p.shutdown();
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), sent + 4, "the goldens, three execs and an exit");
+    for e in seen.iter() {
+        let host = e.host.as_ref().unwrap();
+        assert!(!host.name.is_empty(), "{}", e.event.action);
+        assert_eq!(host.id, identity.host_id(), "{}", e.event.action);
+        assert_eq!(host.os.is_some(), e.event.action == "coverage");
+        let agent = e.agent.as_ref().unwrap();
+        assert_eq!(agent.r#type, "trueroot");
+        assert_eq!(agent.version, trueroot::identity::agent_version());
+    }
 }
 
 #[test]
@@ -2728,4 +2815,81 @@ fn pkg_exit_is_forwarded_only_for_pkg_tagged() {
         .map(|e| e.event.action.clone())
         .collect();
     assert_eq!(actions, ["exec", "exit", "exit"]);
+}
+
+fn raw_av_hit(kind: u32, effective: u32) -> trueroot_common::RawAvHit {
+    let mut r: trueroot_common::RawAvHit = zeroed();
+    r.hdr =
+        header::<trueroot_common::RawAvHit>(trueroot_common::KIND_AV_HIT, 10, 1, 100, tags::AGENT);
+    r.kind = kind;
+    r.effective = effective;
+    r.object = InodeKey {
+        dev: 259,
+        ino: 131_077,
+    };
+    r.rule_ref = 7;
+    put(&mut r.path, "libexample.so");
+    r
+}
+
+/// W2 Task 17: a kernel hit is an `av_hit` whose `lineage.reason` is the
+/// hit kind. The kernel sent the file's name only (`path_full` 0), which
+/// is not a path: the event names the file by inode and device.
+#[test]
+fn av_hit_event_carries_kind_in_reason_and_no_basename_path() {
+    use trueroot_common::av_hit_kind;
+    let clock = FakeClock::at("2026-11-24T12:00:00Z");
+    let mut c = cache();
+    let r = raw_av_hit(av_hit_kind::KNOWN_BAD_MMAP, 1);
+    assert!(matches!(decode(&bytes_of(&r)), Ok(RawEvent::AvHit(d)) if d == r));
+    let ev = c.observe(RawEvent::AvHit(r), &*clock).expect("an event");
+    assert_eq!(ev.event.action, "av_hit");
+    assert_eq!(ev.event.kind, "alert");
+    assert_eq!(ev.event.category, vec!["malware"]);
+    assert_eq!(ev.event.outcome.as_deref(), Some("failure"));
+    assert_eq!(ev.process.as_ref().map(|p| p.pid), Some(10));
+    assert_eq!(ev.user.as_ref().map(|u| u.id.as_str()), Some("1000"));
+    assert!(ev.rule.is_none());
+    let f = ev.file.unwrap();
+    assert_eq!(f.path, "");
+    assert_eq!(
+        (f.inode.as_deref(), f.device.as_deref()),
+        (Some("131077"), Some("259"))
+    );
+    let l = ev.lineage.unwrap();
+    assert_eq!(l.effective, Some(Effective::Denied));
+    assert_eq!(l.reason.as_deref(), Some("known_bad_mmap"));
+    assert_eq!(l.tags, Some(vec![Tag::Agent]));
+    assert_eq!(l.scan.unwrap().trigger.as_deref(), Some("hit"));
+
+    // An absolute path from the kernel is the event's path; audit is not
+    // a failure.
+    let mut full = raw_av_hit(av_hit_kind::KNOWN_BAD_MMAP, 0);
+    full.path_full = 1;
+    full.path = zeroed();
+    put(&mut full.path, "/opt/app/libexample.so");
+    let ev = c.observe(RawEvent::AvHit(full), &*clock).unwrap();
+    assert_eq!(ev.file.unwrap().path, "/opt/app/libexample.so");
+    assert_eq!(ev.event.outcome.as_deref(), Some("success"));
+    assert_eq!(ev.lineage.unwrap().effective, Some(Effective::Audit));
+}
+
+/// A write open is a scan trigger and an unknown kind is nothing this
+/// build knows: neither is an event.
+#[test]
+fn write_open_builds_no_event() {
+    use trueroot_common::av_hit_kind;
+    let clock = FakeClock::at("2026-11-24T12:00:00Z");
+    let mut c = cache();
+    for kind in [av_hit_kind::WRITE_OPEN, 0, 99] {
+        let r = raw_av_hit(kind, 0);
+        assert!(c.observe(RawEvent::AvHit(r), &*clock).is_none(), "{kind}");
+    }
+    // An effective value this build does not know is still reported.
+    let r = raw_av_hit(av_hit_kind::KNOWN_BAD_MMAP, 9);
+    let l = c.observe(RawEvent::AvHit(r), &*clock).unwrap().lineage;
+    assert_eq!(
+        l.unwrap().reason.as_deref(),
+        Some("known_bad_mmap; decode problem: unknown effective value 9")
+    );
 }

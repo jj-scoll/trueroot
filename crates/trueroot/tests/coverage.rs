@@ -253,6 +253,16 @@ fn status_none_at_tx() {
 }
 
 #[test]
+fn rule_signatures_reach_the_event() {
+    let (mut t, _) = tracker();
+    let mut s = t2();
+    assert!(cov(&t.tick(s.clone()).unwrap()).watched.is_empty());
+    let (mut t, _) = tracker();
+    s.watched = vec!["0a".into(), "0b".into()];
+    assert_eq!(cov(&t.tick(s).unwrap()).watched, ["0a", "0b"]);
+}
+
+#[test]
 fn objects_passed_through_verbatim() {
     let (mut t, _) = tracker();
     let objects = vec![
@@ -326,6 +336,91 @@ fn tamper_emits_immediately_and_reads_degraded() {
     let periodic = t.tick(t2()).unwrap();
     assert!(cov(&periodic).tamper.is_empty());
     assert_eq!(cov(&periodic).status, CoverageStatus::Partial);
+}
+
+/// Item 8 C: while the cross-hook exec count has no first reference
+/// (tasks in a tracing stop at start) it checks nothing. That is a
+/// coverage loss, reported at once as `degraded`, never as tamper, and
+/// cleared by the reading that arms.
+#[test]
+fn unarmed_cross_hook_reads_degraded_until_it_arms() {
+    let (mut t, clock) = tracker();
+    assert_eq!(cov(&t.tick(t2()).unwrap()).status, CoverageStatus::Partial);
+    advance(&clock, 1);
+    let unarmed = || Snapshot {
+        cross_hook_unarmed: 3,
+        ..t2()
+    };
+    let e = t.tick(unarmed()).expect("not armed emits at once");
+    assert_eq!(cov(&e).status, CoverageStatus::Degraded);
+    assert!(cov(&e).tamper.is_empty());
+    advance(&clock, 1);
+    assert!(t.tick(unarmed()).is_none(), "still not armed is quiet");
+    advance(&clock, 1);
+    let e = t.tick(t2()).expect("arming emits at once");
+    assert_eq!(cov(&e).status, CoverageStatus::Partial);
+}
+
+/// The snapshot takes the count from `status.json` `cross_hook` and says
+/// why in `tier_reasons`; an armed or absent count adds nothing.
+#[test]
+fn unarmed_cross_hook_is_read_from_status_with_a_reason() {
+    use trueroot::coverage::{Enforce, snapshot_from_status};
+    use trueroot::status::{CrossHookStatus, Status};
+    let reason = "cross-hook exec count not armed: 3 tasks in a tracing stop";
+    let with = |deferred: Option<u64>| {
+        let status = Status {
+            tier: "T2".into(),
+            cross_hook: deferred.map(|arming_deferred| CrossHookStatus {
+                arming_deferred,
+                ..CrossHookStatus::default()
+            }),
+            ..Status::default()
+        };
+        snapshot_from_status(&status, (0, 0), vec![], Enforce::Off)
+    };
+    let s = with(Some(3));
+    assert_eq!(s.cross_hook_unarmed, 3);
+    assert_eq!(s.tier_reasons, [reason]);
+    assert!(s.tamper.is_empty());
+    for armed in [with(Some(0)), with(None)] {
+        assert_eq!(armed.cross_hook_unarmed, 0);
+        assert!(armed.tier_reasons.is_empty(), "{:?}", armed.tier_reasons);
+    }
+}
+
+/// Item 8 C: with no exec count program attached the check is off for the
+/// daemon's life. That is a coverage loss like the count that is not
+/// armed: `degraded`, never tamper, and the loader's reason stays in
+/// `tier_reasons`. Another reason at T2 does not degrade.
+#[test]
+fn cross_hook_with_no_program_attached_reads_degraded() {
+    use trueroot::coverage::{Enforce, snapshot_from_status};
+    use trueroot::status::{Status, StoreStatus};
+    let off = "the cross-hook exec count is off (tier unchanged): \
+               bprm_execve has 3 parameters: no program reads its return value there; \
+               verifier rejected begin_new_exec";
+    let first = |reason: &str| {
+        let status = Status {
+            tier: "T2".into(),
+            reasons: vec![reason.to_owned()],
+            store: StoreStatus {
+                open: true,
+                ..StoreStatus::default()
+            },
+            ..Status::default()
+        };
+        let (mut t, _clock) = tracker();
+        t.tick(snapshot_from_status(&status, (0, 0), vec![], Enforce::Off))
+            .expect("the first tick emits")
+    };
+    let e = first(off);
+    assert_eq!(cov(&e).status, CoverageStatus::Degraded);
+    assert!(cov(&e).tamper.is_empty());
+    assert_eq!(cov(&e).tier, "T2");
+    assert_eq!(cov(&e).tier_reasons, [off]);
+    let other = first("optional lsm hook inode_create is not attached (tier unchanged)");
+    assert_eq!(cov(&other).status, CoverageStatus::Partial);
 }
 
 /// A tamper that persists (the re-pin keeps failing) is reported once at
@@ -828,17 +923,17 @@ mod daemon_side {
         };
         let deny = policy("deny");
         assert_eq!(
-            tamper_of(vec![Tamper::LinksRemoved], &deny, false, false),
+            tamper_of(vec![Tamper::LinksRemoved], &deny, false, false, &[]),
             [Tamper::LinksRemoved, Tamper::ObjectInTwoClasses]
         );
         let mut s = open_status();
-        s.tamper = tamper_of(vec![], &deny, false, false);
+        s.tamper = tamper_of(vec![], &deny, false, false, &[]);
         let e = CoverageTracker::new(INTERVAL, clock())
             .tick(snapshot_from_status(&s, (0, 0), vec![], Enforce::Off))
             .unwrap();
         assert_eq!(cov(&e).status, CoverageStatus::Degraded);
         assert_eq!(cov(&e).tamper, [Tamper::ObjectInTwoClasses]);
-        assert!(tamper_of(vec![], &policy("allow"), false, false).is_empty());
+        assert!(tamper_of(vec![], &policy("allow"), false, false, &[]).is_empty());
     }
 
     /// EDR item 4: ring records that were reserved and never delivered
@@ -852,15 +947,15 @@ mod daemon_side {
         use trueroot::status::PolicyStatus;
         let none = PolicyStatus::default();
         assert_eq!(
-            tamper_of(vec![], &none, false, true),
+            tamper_of(vec![], &none, false, true, &[]),
             [Tamper::CanaryMissing]
         );
         assert_eq!(
-            tamper_of(vec![], &none, true, true),
+            tamper_of(vec![], &none, true, true, &[]),
             [Tamper::RingGap, Tamper::CanaryMissing]
         );
         let mut s = open_status();
-        s.tamper = tamper_of(vec![], &none, false, true);
+        s.tamper = tamper_of(vec![], &none, false, true, &[]);
         let e = CoverageTracker::new(INTERVAL, clock())
             .tick(snapshot_from_status(&s, (0, 0), vec![], Enforce::Off))
             .unwrap();
@@ -868,20 +963,108 @@ mod daemon_side {
         assert_eq!(cov(&e).tamper, [Tamper::CanaryMissing]);
     }
 
+    /// Item 8 C: the cross-hook exec count's verdict is appended to the
+    /// tick's tamper by the daemon; the coverage event carries it.
+    #[test]
+    fn a_starved_hook_is_tamper() {
+        for kind in [Tamper::HookStarved, Tamper::TrampolineStarved] {
+            let mut s = open_status();
+            s.tamper = vec![Tamper::RingGap, kind];
+            let e = CoverageTracker::new(INTERVAL, clock())
+                .tick(snapshot_from_status(&s, (0, 0), vec![], Enforce::Off))
+                .unwrap();
+            assert_eq!(cov(&e).status, CoverageStatus::Degraded);
+            assert_eq!(cov(&e).tamper, [Tamper::RingGap, kind]);
+        }
+    }
+
+    /// Item 8 E: the hook-site integrity run's tamper comes last and is
+    /// not repeated; its checks ride on the coverage event. A watch-list
+    /// finding (a legitimate tracer makes one) is reported at once and
+    /// does not degrade.
+    #[test]
+    fn integrity_tamper_and_checks_are_reported() {
+        use trueroot::coverage::tamper_of;
+        use trueroot::status::PolicyStatus;
+        use trueroot_events::{IntegrityCheck, IntegrityCoverage};
+        let none = PolicyStatus::default();
+        assert_eq!(
+            tamper_of(vec![], &none, false, false, &[Tamper::SymbolViewFiltered]),
+            [Tamper::SymbolViewFiltered]
+        );
+        assert_eq!(
+            tamper_of(
+                vec![Tamper::LinksRemoved],
+                &none,
+                true,
+                true,
+                &[
+                    Tamper::TraceViewFiltered,
+                    Tamper::SymbolViewFiltered,
+                    Tamper::TraceViewFiltered
+                ]
+            ),
+            [
+                Tamper::LinksRemoved,
+                Tamper::RingGap,
+                Tamper::CanaryMissing,
+                Tamper::TraceViewFiltered,
+                Tamper::SymbolViewFiltered
+            ]
+        );
+        let integrity = |state: &str| {
+            Some(IntegrityCoverage {
+                checked_at: clock().now_utc(),
+                checks: vec![IntegrityCheck {
+                    name: "watch_list".into(),
+                    state: state.into(),
+                    detail: String::new(),
+                }],
+            })
+        };
+        let mut tracker = CoverageTracker::new(INTERVAL, clock());
+        let mut s = open_status();
+        let first = tracker
+            .tick(snapshot_from_status(&s, (0, 0), vec![], Enforce::Off))
+            .unwrap();
+        assert_eq!(cov(&first).integrity, None);
+        // The first run arriving clean is not news.
+        s.integrity = integrity("clean");
+        assert!(
+            tracker
+                .tick(snapshot_from_status(&s, (0, 0), vec![], Enforce::Off))
+                .is_none()
+        );
+        s.integrity = integrity("finding");
+        let e = tracker
+            .tick(snapshot_from_status(&s, (0, 0), vec![], Enforce::Off))
+            .unwrap();
+        assert_eq!(cov(&e).integrity, s.integrity);
+        assert_eq!(cov(&e).status, cov(&first).status);
+        assert!(
+            tracker
+                .tick(snapshot_from_status(&s, (0, 0), vec![], Enforce::Off))
+                .is_none()
+        );
+    }
+
     #[test]
     fn a_ring_gap_is_tamper() {
         use trueroot::coverage::tamper_of;
         use trueroot::status::PolicyStatus;
         let none = PolicyStatus::default();
-        assert_eq!(tamper_of(vec![], &none, true, false), [Tamper::RingGap]);
         assert_eq!(
-            tamper_of(vec![Tamper::LinksRemoved], &none, true, false),
+            tamper_of(vec![], &none, true, false, &[]),
+            [Tamper::RingGap]
+        );
+        assert_eq!(
+            tamper_of(vec![Tamper::LinksRemoved], &none, true, false, &[]),
             [Tamper::LinksRemoved, Tamper::RingGap]
         );
-        assert!(tamper_of(vec![], &none, false, false).is_empty());
+        assert!(tamper_of(vec![], &none, false, false, &[]).is_empty());
         let mut s = open_status();
         s.drops.seq_gap = 2;
-        s.tamper = tamper_of(vec![], &none, true, false);
+        s.tamper = tamper_of(vec![], &none, true, false, &[]);
         let e = CoverageTracker::new(INTERVAL, clock())
             .tick(snapshot_from_status(&s, (0, 0), vec![], Enforce::Off))
             .unwrap();
@@ -1182,7 +1365,8 @@ mod daemon_side {
             CoverageTracker::new(INTERVAL, c),
             Some(tx),
             Some(store.handle()),
-        );
+        )
+        .with_identity(trueroot::identity::Identity::load(dir.path(), dir.path()));
         em.tick(t2());
         assert!(!em.has_pending());
         store.flush();
@@ -1193,6 +1377,12 @@ mod daemon_side {
         .unwrap();
         let e = dir_reader.latest_coverage().unwrap().expect("stored");
         assert_eq!(cov(&e).tier, "T2");
+        // This path does not pass the pipeline, which stamps the others.
+        let host = e.host.as_ref().unwrap();
+        assert!(!host.name.is_empty() && !host.id.is_empty());
+        assert!(host.os.is_some() && host.architecture.is_some());
+        assert_eq!(e.agent.as_ref().unwrap().r#type, "trueroot");
+        assert!(cov(&e).resources.unwrap().open_files > 0);
     }
 
     /// Task 13 hand-off: after a policy apply, the snapshot (and so the
@@ -1370,6 +1560,14 @@ mod daemon_side {
         }
     }
 
+    #[test]
+    fn the_applied_policys_rule_signatures_are_in_the_snapshot() {
+        let mut s = open_status();
+        s.policy.watched = vec!["0a".into()];
+        let snap = snapshot_from_status(&s, (0, 0), vec![], Enforce::Armed);
+        assert_eq!(snap.watched, ["0a"]);
+    }
+
     /// A class reads `audit` when a hook it listens on is not attached
     /// (only that hook's fentry twin runs, which cannot deny); a class on
     /// other hooks keeps `enforce`.
@@ -1467,10 +1665,18 @@ mod daemon_side {
             (None, 0)
         );
         let mut t = CoverageTracker::new(INTERVAL, clock());
-        let v = serde_json::to_value(t.tick(sn).unwrap()).unwrap();
+        let e = t.tick(sn).unwrap();
+        let v = serde_json::to_value(&e).unwrap();
         let c = &v["lineage"]["coverage"];
         assert!(c.get("scan_backlog").is_none(), "{c}");
         assert!(c.get("skipped_by_size").is_none(), "{c}");
+        // O-4: the text says the antivirus is off; nothing failed.
+        let text = trueroot::cli::coverage::render(&e);
+        assert!(
+            text.contains("  antivirus:            disabled (kernel hook not attached)\n"),
+            "{text}"
+        );
+        assert!(text.contains("  failed hooks:         (none)\n"), "{text}");
     }
 
     #[test]
@@ -1485,6 +1691,8 @@ mod daemon_side {
         let c = &v["lineage"]["coverage"];
         assert_eq!(c["scan_backlog"], 0, "{c}");
         assert_eq!(c["skipped_by_size"], 0, "{c}");
+        let text = trueroot::cli::coverage::render(&e);
+        assert!(!text.contains("antivirus:"), "{text}");
     }
 
     #[test]
@@ -1630,7 +1838,7 @@ mod daemon_side {
 mod response {
     use super::*;
     use trueroot::coverage::{
-        Enforce, RESPONSE_GAP_NO_CLOSURE, response_gaps, snapshot_from_status,
+        Enforce, RESPONSE_GAP_NO_CLOSURE, inheritance_gap, response_gaps, snapshot_from_status,
     };
     use trueroot::status::{IsoStatus, MarkStatus, Status};
     use trueroot_events::{IsolationCoverage, ResponseCoverage};
@@ -1843,6 +2051,31 @@ mod response {
         assert!(response_gaps("Tx", "none", "unavailable: no sensor (Tx)").is_empty());
     }
 
+    /// A host where only tracing programs write a new task's lineage says
+    /// so, and names them; an LSM program on `task_alloc` closes the gap.
+    #[test]
+    fn inheritance_gap_without_an_lsm_program_on_task_alloc() {
+        let list = |names: &[&str]| names.iter().map(|n| (*n).to_owned()).collect::<Vec<_>>();
+        for attached in [
+            &["resp_task_alloc", "sched_process_fork"][..],
+            &["inherit_task_alloc", "sched_process_fork"],
+            &["inherit_task_alloc"],
+        ] {
+            assert_eq!(inheritance_gap("T2", &list(attached)), None, "{attached:?}");
+        }
+        let twin = inheritance_gap("T1", &list(&["security_task_alloc", "sched_process_fork"]))
+            .expect("a gap with the twin");
+        assert!(
+            twin.contains("security_task_alloc, sched_process_fork") && twin.contains("skip"),
+            "{twin}"
+        );
+        let alone = inheritance_gap("T0", &list(&["sched_process_fork"])).expect("a gap");
+        assert!(alone.contains("(attached: sched_process_fork)"), "{alone}");
+        let nothing = inheritance_gap("T2", &[]).expect("a gap with no writer");
+        assert!(nothing.contains("(attached: none)"), "{nothing}");
+        assert_eq!(inheritance_gap("Tx", &[]), None);
+    }
+
     #[test]
     fn coverage_text_shows_response() {
         let (mut t, _) = tracker();
@@ -1879,13 +2112,21 @@ mod response {
             ..Status::default()
         };
         st.response.freeze = "available".into();
+        st.response.inheritance = vec!["sched_process_fork".into()];
         let sn = snapshot_from_status(&st, (0, 0), vec![], Enforce::Off);
-        assert_eq!(sn.response_gaps, vec![RESPONSE_GAP_NO_CLOSURE.to_owned()]);
+        let inherit = inheritance_gap("T1", &st.response.inheritance).unwrap();
+        assert_eq!(
+            sn.response_gaps,
+            vec![RESPONSE_GAP_NO_CLOSURE.to_owned(), inherit.clone()]
+        );
         let (mut t, _) = tracker();
         let e = t.tick(sn).unwrap();
-        assert_eq!(
-            cov(&e).permanent_gaps.last().map(String::as_str),
-            Some(RESPONSE_GAP_NO_CLOSURE)
+        assert_eq!(cov(&e).permanent_gaps.last(), Some(&inherit));
+        assert!(
+            cov(&e)
+                .permanent_gaps
+                .iter()
+                .any(|g| g == RESPONSE_GAP_NO_CLOSURE)
         );
     }
 }

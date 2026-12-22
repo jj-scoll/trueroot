@@ -121,7 +121,9 @@ pub fn run(
     if target != "x86_64-unknown-linux-musl" {
         bail!("vm/lima/*.yaml pin x86_64 images only; this host builds {target}");
     }
-    dist::build(target)?;
+    // Built as vmtest builds it, with the `vm-tests` feature. The
+    // workloads pass no `--test-*` switch.
+    dist::build(target, true)?;
     let bin_dir = workspace_root().join("target").join(target).join("release");
     let commit = git(&["rev-parse", "HEAD"])?;
     let dirty = !git(&["status", "--porcelain"])?.is_empty();

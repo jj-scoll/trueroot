@@ -297,9 +297,10 @@ translated. "Before" is `main` at 5905248; raising `NAMED` to 512 rows
 mask without a branch (`open_bits`), and the mask is laundered. "S2" adds
 `suffix_hit` in `consider`: at most 16 `NAMED` lookups of the name's last
 L bytes, for the lengths in the class's suffix set, run only when the
-class has gated rules. Its key lives in the per-CPU `SUFFIX_KEY` map: on
+class has gated rules. Its key lived in the per-CPU `SUFFIX_KEY` map: on
 the stack it took `file_open`'s three frames to 544 bytes on debian12
-(limit 512), and the program did not load.
+(limit 512), and the program did not load. It is on the stack since; see
+the last section.
 
 | program | build | debian12 6.1 | alma9 5.14 |
 |---|---|---:|---:|
@@ -421,3 +422,53 @@ open that misses costs 47 to 65 ns more per run (+36 % to +50 %): the
 `UNTAGGED_OBJ` hash lookup, all before the miss is known. Which of these
 dominates is not measured. The owner accepted the alma9 `file_open`
 +13,629 on 2026-12-10.
+
+## W5 Task 10: the fork deny (`trueroot_rfork`, lsm/task_alloc)
+
+A new program, alone on its hook: one task storage lookup of the caller,
+then (for a caller with lineage) one `RESP_ACTIVE` array read, while an
+action is in progress one `RESP_SESSIONS` lookup, `bpf_ktime_get_boot_ns`
+and `bpf_send_signal`, and for a creation it lets through one task storage
+write for the new task. It has no loop and reads the hook's two arguments
+(`task`, `clone_flags`). Its section in the object (`lsm/task_alloc`) is
+1280 bytes, 160 instructions before loading (`readelf -S`, local build).
+
+| program | fedora 7.2 |
+|---|---:|
+| `resp_task_alloc` | 203 / 170 |
+
+The Fedora count is from a local VM run. Before the program wrote the new
+task's lineage it was 752 bytes and 94 instructions, and counted 145 / 105
+on ubuntu2404 6.8 (the pull request's CI leg) and 144 / 106 on Fedora.
+
+`response_idle_fork_cost_reported` on the local Fedora VM printed a median
+`fork` + `wait` of the harness of 64,500 ns with no daemon, 62,315 ns with
+the daemon and this program rejected, and 60,640 ns with it attached and
+idle: one run, and the differences are below its noise. The harness has no
+lineage, so this is the cost of the lookup that misses, not of the write.
+
+## The suffix scan's key back on the stack
+
+A per-CPU value is not private to a hook that can be preempted: BPF
+trampolines disable migration, not preemption, and the kernel's recursion
+guard is per program (LSM programs have none from 6.1.54). A scan that
+preempted another on the same CPU replaced its key between the write and
+the lookup. `suffix_hit` now builds the key on its stack, and
+`policy_hook` makes the room: it holds the lineage's tags across the walk
+and copies the rest only when it writes a record.
+
+Read from the object with `llvm-objdump` (local build, before loading):
+instructions, the program's own frame, and its call chain with each frame
+rounded up to 32 bytes, as `check_max_stack_depth` adds them (limit 512).
+"Key only" is the same change without the room made for it; it would not
+load.
+
+| program | before | key only | after |
+|---|---:|---:|---:|
+| `trueroot_fopen` | 2,772 / 392 / 512 | 2,781 / 432 / 544 | 2,826 / 384 / 480 |
+| `trueroot_fopenf` | 2,697 / 392 / 512 | 2,709 / 432 / 544 | 2,742 / 384 / 480 |
+| `trueroot_ilnk`, `trueroot_iren` | 2,586 / 392 / 512 | 2,579 / 432 / 544 | 2,618 / 384 / 480 |
+| `trueroot_icre` | 1,254 / 376 / 480 | 1,253 / 416 / 512 | 1,287 / 368 / 480 |
+| `trueroot_isat1` | 1,440 / 384 / 480 | 1,438 / 424 / 544 | 1,473 / 376 / 480 |
+| `trueroot_iunl` | 1,325 / 384 / 480 | 1,323 / 424 / 544 | 1,355 / 376 / 480 |
+| `trueroot_xtgt` | 1,330 / 384 / 480 | 1,329 / 424 / 544 | 1,363 / 376 / 480 |

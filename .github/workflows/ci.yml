@@ -4,8 +4,8 @@ on:
   push:
     branches: [main, phase1]
   pull_request:
-  # Nightly full run: fedora, ubuntu2404-nolsm, nixos and dist only run here
-  # (owner ruling, 2026-12-02).
+  # Nightly full run: nixos, dist and every vm leg but ubuntu2404, debian12
+  # and alma9 only run here (owner ruling, 2026-12-02; later legs follow it).
   schedule:
     - cron: '0 8 * * *'
   # `scenarios` (comma-separated names) makes the nixos job and every vm leg
@@ -53,7 +53,7 @@ jobs:
       code: ${{ steps.diff.outputs.code }}
       # The vm legs for this event (a JSON list): vm's matrix and launch's
       # boxes both come from here.
-      distros: ${{ github.event_name == 'pull_request' && '["ubuntu2404"]' || github.event_name == 'push' && '["ubuntu2404","debian12","alma9"]' || '["fedora","debian12","ubuntu2404","ubuntu2404-nolsm","alma9"]' }}
+      distros: ${{ github.event_name == 'pull_request' && '["ubuntu2404"]' || github.event_name == 'push' && '["ubuntu2404","debian12","alma9"]' || '["fedora","debian12","ubuntu2404","ubuntu2404-nolsm","alma9","ubuntu2604","al2023","debian13"]' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         if: github.event_name == 'pull_request'
@@ -183,6 +183,8 @@ jobs:
         run: sh deploy/dogfood/test-setup.sh
       - name: runner launch retries a failed listing
         run: bash .github/aws-runner/test-launch.sh
+      - name: only jobs lost to a spot reclaim are re-run
+        run: bash .github/aws-runner/test-reclaimed.sh
       - name: ci-ok gate verdicts
         run: bash .github/scripts/test-ci-gate.sh
       - name: test
@@ -193,6 +195,11 @@ jobs:
         run: nix develop -c cargo xtask sigma-boundary-check
       - name: licenses
         run: nix develop -c cargo deny check licenses sources
+      # A new RustSec advisory can appear without any change here, so it fails
+      # the nightly only. Elsewhere the step shows its error and the job goes on.
+      - name: advisories
+        continue-on-error: ${{ github.event_name != 'schedule' }}
+        run: nix develop -c cargo deny check advisories
 
   # Release builds for both targets, nightly only: PRs and pushes get the x86_64 musl
   # build from `build`, which the vm legs stage.
@@ -217,6 +224,7 @@ jobs:
           primary-key: nix-devshell-${{ runner.os }}-${{ steps.nixver.outputs.v }}-${{ hashFiles('flake.nix', 'flake.lock') }}
           restore-prefixes-first-match: nix-devshell-${{ runner.os }}-${{ steps.nixver.outputs.v }}-
           save: false
+      # Fails if the trueroot it built names a daemon `--test-*` switch.
       - name: build
         run: nix develop -c cargo xtask dist --target ${{ matrix.target }}
       - name: size
@@ -234,7 +242,9 @@ jobs:
 
   # Builds what the vm legs stage, once: static x86_64 musl trueroot and
   # trueroot-vmtest (the stripped `cargo zigbuild` that `cargo xtask dist`
-  # runs last, xtask/src/dist.rs) and a static xtask to drive the leg.
+  # runs last, xtask/src/dist.rs, plus the `vm-tests` feature: the scenarios
+  # pass the daemon's `--test-*` switches, which dist leaves out) and a
+  # static xtask to drive the leg.
   build:
     needs: [changes, launch]
     if: ${{ !cancelled() && needs.changes.outputs.code == 'true' && (needs.launch.result == 'success' || needs.launch.result == 'skipped') }}
@@ -258,7 +268,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: build
         run: |
-          nix develop -c cargo zigbuild --release --target x86_64-unknown-linux-musl --package trueroot --package trueroot-vmtest
+          nix develop -c cargo zigbuild --release --target x86_64-unknown-linux-musl --package trueroot --package trueroot-vmtest --features trueroot/vm-tests
           # Its own invocation, so xtask's dependency features cannot change the binaries above.
           nix develop -c cargo zigbuild --release --target x86_64-unknown-linux-musl --package xtask
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -272,7 +282,7 @@ jobs:
           retention-days: 3
 
   # PRs: check, build, the ubuntu2404 leg. Pushes to main add debian12 (6.1)
-  # and alma9 (RHEL verifier). Nightly runs nixos and all five legs. Red is
+  # and alma9 (RHEL verifier). Nightly runs nixos and every leg. Red is
   # fixed forward.
   nixos:
     needs: [changes, launch]

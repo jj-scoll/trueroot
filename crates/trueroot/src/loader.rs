@@ -22,6 +22,7 @@
 //! - `lsm` (T2 only): `file_open`. If it fails the daemon runs as T1 with the
 //!   reason `verifier rejected file_open: <log tail>` (or the attach error).
 
+use std::collections::BTreeSet;
 use std::ffi::CString;
 use std::fs;
 use std::io;
@@ -32,8 +33,8 @@ use std::path::{Path, PathBuf};
 use aya::maps::{Array, MapData, MapError};
 use aya::programs::links::FdLink;
 use aya::programs::{
-    BtfTracePoint, CgroupAttachMode, CgroupSkb, CgroupSkbAttachType, CgroupSockAddr, FEntry, Lsm,
-    ProgramError,
+    BtfTracePoint, CgroupAttachMode, CgroupSkb, CgroupSkbAttachType, CgroupSockAddr, FEntry, FExit,
+    Lsm, ProgramError,
 };
 use aya::{Btf, BtfError, Ebpf, EbpfError, EbpfLoader};
 use trueroot_common::{config_idx, maps};
@@ -43,7 +44,8 @@ use crate::btf;
 use crate::config::Config;
 use crate::ebpf_obj::EBPF_OBJ;
 use crate::heartbeat::Heartbeat;
-use crate::probe::Tier;
+use crate::integrity;
+use crate::probe::{AttachKind, Tier};
 use crate::seed;
 use crate::status::{GuardStatus, SelfProtStatus};
 
@@ -52,9 +54,12 @@ pub const PIN_ROOT: &str = "/sys/fs/bpf/trueroot";
 /// Hooks `--test-reject-program` accepts: each has a program the verifier
 /// always rejects in place of its own (`Hook::test_reject`). The first is a
 /// core hook (Tx), the second the core LSM hook (T1), then the optional LSM
-/// hooks (tier kept), then the net hooks (tier kept, only that hook lost),
+/// hooks (tier kept; the inherit-only program and its twin also reject the
+/// lineage writers tried before them, [`test_reject_for`]), then the net
+/// hooks (tier kept, only that hook lost),
 /// then the close observer candidates (the next one attaches) and
-/// [`CLOSE_OBSERVER_REJECT`] (none does).
+/// [`CLOSE_OBSERVER_REJECT`] (none does), then the cross-hook exec count's
+/// first function (the count attaches to the fallback).
 pub const TEST_REJECT_HOOKS: &[&str] = &[
     "sched_process_exec",
     "file_open",
@@ -70,13 +75,71 @@ pub const TEST_REJECT_HOOKS: &[&str] = &[
     "inode_setxattr",
     "inode_removexattr",
     "bprm_check_security",
+    RESP_TASK_ALLOC,
+    INHERIT_TASK_ALLOC,
+    INHERIT_TWIN,
     "cgroup_connect4",
     "cgroup_skb_ingress",
     "security_file_release",
     "security_file_free",
     "__fput",
     CLOSE_OBSERVER_REJECT,
+    "bprm_execve",
 ];
+
+/// The response group's fork deny (W5 Task 10): its hook, so its link pin
+/// and its name in `hooks_attached` and `hooks_failed`.
+pub const RESP_TASK_ALLOC: &str = "resp_task_alloc";
+/// The response group's exec deny (W5 Task 11, not built): no group loads
+/// it, so it is never in `hooks_attached`.
+pub const RESP_BPRM: &str = "resp_bprm";
+
+/// The inherit-only program on `task_alloc`: lineage for a new task where
+/// the fork deny, which writes it too, is not attached. Its hook name, as
+/// [`RESP_TASK_ALLOC`] is the fork deny's.
+pub const INHERIT_TASK_ALLOC: &str = "inherit_task_alloc";
+/// Its fentry twin on `security_task_alloc`, where no LSM program is
+/// attached on the hook.
+pub const INHERIT_TWIN: &str = "security_task_alloc";
+/// The group of the two.
+const INHERIT_GROUP: &str = "inherit.task_alloc";
+
+/// The hook whose program already does all that `group`'s programs do.
+/// Where it is attached the group is not attempted and none of its twins
+/// attaches: nothing is missing, so nothing is listed as failed.
+fn stands_in_for(group: &OptionalLsm) -> Option<&'static str> {
+    (group.name == INHERIT_GROUP).then_some(RESP_TASK_ALLOC)
+}
+
+/// The programs that write a new task's lineage at `task_alloc`, in the
+/// order they are tried: each is attempted only where the ones before it
+/// are not attached ([`stands_in_for`], [`twins_of`]).
+const TASK_ALLOC_WRITERS: [&str; 3] = [RESP_TASK_ALLOC, INHERIT_TASK_ALLOC, INHERIT_TWIN];
+
+/// `--test-reject-program` as the hook called `hook` reads it (VM tests
+/// only). Naming one of [`TASK_ALLOC_WRITERS`] also rejects the ones tried
+/// before it, or it would never be attempted: each of those reads its own
+/// name. Every other hook, and every hook without the switch, reads
+/// `test_reject` as given.
+fn test_reject_for<'a>(hook: &'a str, test_reject: Option<&'a str>) -> Option<&'a str> {
+    let at = |name: &str| TASK_ALLOC_WRITERS.iter().position(|w| *w == name);
+    match (at(hook), test_reject.and_then(at)) {
+        (Some(this), Some(named)) if this <= named => Some(hook),
+        _ => test_reject,
+    }
+}
+
+/// Whether [`INHERIT_TWIN`] may attach on a kernel of this version: from
+/// Linux 6.4 on. The twin writes task storage for a task that
+/// `copy_process` can still fail to create. Without the BPF LSM, whose
+/// `task_free` hook frees it, only `free_task` does, and it does so from
+/// 6.4 on (b0fd1852bcc2, "bpf: Fix UAF in task local storage"); on an
+/// older kernel each such fork would leave the storage allocated with a
+/// freed task as its owner. A version that could not be read is
+/// `(0, 0, 0)`.
+fn inherit_twin_fits(kernel: (u32, u32, u32)) -> bool {
+    kernel >= (6, 4, 0)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PinLayout {
@@ -117,12 +180,20 @@ impl PinLayout {
     pub fn link_dirs(&self) -> [PathBuf; 3] {
         [self.links(), self.links_new(), self.links_old()]
     }
+
+    /// Every directory that can hold a pin: the links, then the maps.
+    pub fn dirs(&self) -> [PathBuf; 4] {
+        let [links, new, old] = self.link_dirs();
+        [links, new, old, self.maps()]
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
 enum Attach {
     BtfTracePoint(&'static str),
     FEntry(&'static str),
+    /// Like `FEntry`, run when the function returns.
+    FExit(&'static str),
     Lsm(&'static str),
     /// A cgroup sock_addr program on [`NET_CGROUP`]; its ELF section names
     /// the hook (`cgroup/connect4`, ...).
@@ -221,6 +292,8 @@ struct Twins<'a> {
     /// `(twin name, reason)` for each twin of a group that requires an
     /// unresolved global.
     skipped: Vec<(&'static str, String)>,
+    /// Twins held back for the kernel's version ([`twins_for`]).
+    withheld: Vec<&'static str>,
 }
 
 /// The fentry twins of `groups` that `tier` needs, given the hooks whose
@@ -237,11 +310,15 @@ fn twins_of<'a>(
     let mut out = Twins {
         attach: Vec::new(),
         skipped: Vec::new(),
+        withheld: Vec::new(),
     };
     if tier == Tier::Tx {
         return out;
     }
     for group in groups {
+        if stands_in_for(group).is_some_and(|hook| attached.contains(&hook)) {
+            continue;
+        }
         let missing = unresolved
             .iter()
             .find(|(global, _)| group.twin_requires.contains(global));
@@ -273,6 +350,60 @@ fn twins_needed(
     twins_of(OPTIONAL_LSM, tier, attached, unresolved)
 }
 
+/// [`twins_needed`] for the running daemon: without [`INHERIT_TWIN`] under
+/// `--test-no-inherit-program`, and on a `kernel` it does not fit
+/// ([`inherit_twin_fits`]), where it is named in `withheld` and is neither
+/// attached nor failed ([`withheld_reasons`] says so).
+fn twins_for(
+    tier: Tier,
+    attached: &[&str],
+    unresolved: &[(&'static str, String)],
+    kernel: (u32, u32, u32),
+    t: &TestSwitches,
+) -> Twins<'static> {
+    let mut twins = twins_needed(tier, attached, unresolved);
+    if t.no_inherit_program || !inherit_twin_fits(kernel) {
+        let before = twins.attach.len();
+        twins.attach.retain(|h| h.name != INHERIT_TWIN);
+        if twins.attach.len() != before && !t.no_inherit_program {
+            twins.withheld.push(INHERIT_TWIN);
+        }
+    }
+    twins
+}
+
+/// One reason for each twin in `twins.withheld` on `kernel`: the start's
+/// only record of it outside the log, since such a twin is in neither hook
+/// list. As a reason it is in `status.json` `reasons` and in a coverage
+/// event's `tier_reasons`. It does not degrade by itself: a host that needs
+/// the twin is below T2, or at T2 with both LSM programs on `task_alloc` in
+/// `hooks_failed`, and reads `degraded` for that.
+fn withheld_reasons(twins: &Twins, kernel: (u32, u32, u32)) -> Vec<String> {
+    twins
+        .withheld
+        .iter()
+        .map(|twin| {
+            format!(
+                "{twin} is not attached (tier unchanged): trueroot attaches it from Linux \
+                 6.4 only (this is {}.{}; an older kernel may free a failed fork's task \
+                 storage only through the BPF LSM); only the fork program gives a new task \
+                 its lineage",
+                kernel.0, kernel.1
+            )
+        })
+        .collect()
+}
+
+/// [`OPTIONAL_LSM`] for the running daemon: without the inherit-only group
+/// under `--test-no-inherit-program`.
+fn optional_groups(t: &TestSwitches) -> Vec<OptionalLsm> {
+    OPTIONAL_LSM
+        .iter()
+        .filter(|g| !(t.no_inherit_program && g.name == INHERIT_GROUP))
+        .copied()
+        .collect()
+}
+
 /// The switches of the hidden `--test-*` daemon flags (VM tests only). The
 /// default is a normal start.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -297,6 +428,8 @@ pub struct TestSwitches {
     pub corrupt_page_offset: bool,
     /// Stands in for the boot id.
     pub boot_id: Option<String>,
+    /// The kernel check says `affected`, whatever the kernel.
+    pub affected_kernel: bool,
     /// `before` or `after`: a second program on `bprm_check_security`.
     pub extra_bprm: Option<String>,
     /// The detection thread sleeps this long per exec event (W6).
@@ -304,12 +437,23 @@ pub struct TestSwitches {
     /// The scanner crashes its worker on a file that starts with the test
     /// crash marker (W2).
     pub av_crash_marker: bool,
+    /// The hook-site integrity checks read the kernel's views under this
+    /// directory instead of `/` (item 8 E).
+    pub integrity_root: Option<PathBuf>,
+    /// The fork program (`sched_process_fork`) is not attached, standing
+    /// in for a kernel that skips every run of it: a child then gets its
+    /// lineage from `task_alloc` or not at all.
+    pub no_fork_program: bool,
+    /// The inherit-only program and its twin ([`INHERIT_GROUP`]) are not
+    /// attached, as before they existed.
+    pub no_inherit_program: bool,
 }
 
 /// `--test-unresolve-offset`: marks `global` unresolved in whichever of
 /// `offsets` and `args` has it, as if the kernel lacked it. An error for a
 /// global that is not optional (or not known): withholding a core offset
 /// would fail the load.
+#[cfg(feature = "vm-tests")]
 fn unresolve(
     global: &str,
     offsets: &mut btf::Offsets,
@@ -607,6 +751,27 @@ const OPTIONAL_LSM: &[OptionalLsm] = &[
         "trueroot_kmr",
         &[]
     ),
+    // W2: the antivirus check of an executable file mapping. No twin: an
+    // fentry cannot refuse a mapping, and the scanner reports the file.
+    // Requires the cookie's offsets and the prototype the program reads.
+    OptionalLsm {
+        name: "av",
+        requires: &[
+            "OFF_INODE_CTIME_SEC",
+            "OFF_INODE_CTIME_NSEC",
+            "OFF_INODE_SIZE",
+            "ARG_MMAP_FILE_PROT",
+            "ARG_MMAP_FILE_RET",
+        ],
+        hooks: &[Hook {
+            name: "av_mmap_file",
+            program: "trueroot_avmmap",
+            attach: Attach::Lsm("mmap_file"),
+            test_reject: None,
+        }],
+        twins: &[],
+        twin_requires: &[],
+    },
     // Issue #86: the policy walk on the program an exec round runs (the
     // `exec_target` hook bit), with a twin like a W1 file hook. Named by
     // the hook bit: the guard already pins `bprm_check_security` and the
@@ -628,7 +793,85 @@ const OPTIONAL_LSM: &[OptionalLsm] = &[
         }],
         twin_requires: &[],
     },
+    // W5 Task 10: the fork deny for a session that is being killed or
+    // frozen. No twin: nothing of it runs below T2, where kill-lineage is
+    // stop-the-world. It reads no hook argument and no optional offset.
+    OptionalLsm {
+        name: "resp.task_alloc",
+        requires: &[],
+        hooks: &[Hook {
+            name: RESP_TASK_ALLOC,
+            program: "trueroot_rfork",
+            attach: Attach::Lsm("task_alloc"),
+            test_reject: Some("test_verifier_reject"),
+        }],
+        twins: &[],
+        twin_requires: &[],
+    },
+    // Lineage for a new task at `task_alloc`, where the fork deny above,
+    // which writes it too, is not attached ([`stands_in_for`]): as an LSM
+    // program at T2, else as the fentry twin ([`inherit_twin_fits`]). It
+    // reads no hook argument beyond the two every kernel has.
+    OptionalLsm {
+        name: INHERIT_GROUP,
+        requires: &[],
+        hooks: &[Hook {
+            name: INHERIT_TASK_ALLOC,
+            program: "trueroot_ifork",
+            attach: Attach::Lsm("task_alloc"),
+            test_reject: Some("test_verifier_reject"),
+        }],
+        twins: &[Hook {
+            name: INHERIT_TWIN,
+            program: "trueroot_iforkf",
+            attach: Attach::FEntry("security_task_alloc"),
+            test_reject: Some("test_reject_fentry"),
+        }],
+        twin_requires: &[],
+    },
 ];
+
+/// The optional LSM groups `cfg` attaches: those of [`optional_groups`],
+/// and the `av` group only while the antivirus is enabled (W2 O-4). Off,
+/// no mapping pays for its program and its hook is not a failed hook; an
+/// entry an earlier run left in the pinned `AV_DENY` is then read by
+/// nothing.
+fn optional_lsm_for(cfg: &Config, t: &TestSwitches) -> Vec<OptionalLsm> {
+    let mut groups = optional_groups(t);
+    groups.retain(|g| g.name != "av" || cfg.av_enabled);
+    groups
+}
+
+/// Every hook of every table, attached on this host or not.
+fn all_hooks() -> impl Iterator<Item = &'static Hook> {
+    let optional = OPTIONAL_LSM
+        .iter()
+        .flat_map(|g| g.hooks.iter().chain(g.twins));
+    [CORE, LSM, AUDIT, NET, FIM, CLOSE_OBSERVERS]
+        .into_iter()
+        .flatten()
+        .chain(optional)
+}
+
+/// The kernel functions that carry a BPF trampoline while the hooks
+/// `attached` (by hook name) are attached, each once, in `attached` order:
+/// `bpf_lsm_<hook>` for an LSM program and the function itself for an
+/// fentry. The kernel lists them in tracefs `enabled_functions` (item 8
+/// E). A tracepoint or cgroup program has no such site.
+pub fn trampoline_sites(attached: &[String]) -> Vec<String> {
+    let mut sites = Vec::new();
+    for name in attached {
+        let site = match all_hooks().find(|h| h.name == name).map(|h| h.attach) {
+            Some(Attach::Lsm(hook)) => format!("bpf_lsm_{hook}"),
+            Some(Attach::FEntry(func)) => func.to_string(),
+            _ => continue,
+        };
+        if !sites.contains(&site) {
+            sites.push(site);
+        }
+    }
+    sites
+}
 
 /// The kernel hooks of the self-protection groups (W1 Task 11), in
 /// [`trueroot_common::self_hook::NAMES`] order.
@@ -643,7 +886,9 @@ fn log_prototypes(btf: &btf::RawBtf) {
         for hook in group.hooks.iter().chain(group.twins) {
             let func = match hook.attach {
                 Attach::Lsm(name) => format!("bpf_lsm_{name}"),
-                Attach::FEntry(name) | Attach::BtfTracePoint(name) => name.to_string(),
+                Attach::FEntry(name) | Attach::FExit(name) | Attach::BtfTracePoint(name) => {
+                    name.to_string()
+                }
                 // A cgroup program has no kernel function; none is optional.
                 Attach::CgroupSockAddr | Attach::CgroupSkb => continue,
             };
@@ -731,6 +976,10 @@ fn attach_lsm<L>(
         return out;
     }
     for group in optional {
+        let done = stands_in_for(group);
+        if done.is_some_and(|hook| out.attached.iter().any(|(name, _)| *name == hook)) {
+            continue;
+        }
         let missing = unresolved
             .iter()
             .find(|(global, _)| group.requires.contains(global));
@@ -983,6 +1232,155 @@ fn attach_fim<L>(
     out
 }
 
+/// The trampoline side of the cross-hook exec count (item 8 C,
+/// [`crate::xcheck`]): an fexit program that counts each exec that
+/// succeeded, on the first of these functions it can attach to. Each
+/// program reads the function's return value at a fixed context slot
+/// (`bpf_get_func_ret` needs 5.17), so it fits only a prototype with that
+/// many parameters: `bprm_execve` has four on older kernels and one on
+/// newer ones, and the kernel's BTF says which. `begin_new_exec` is the
+/// fallback; it also counts the rare exec whose binary loader fails after
+/// it.
+const XOK: &[(Hook, usize)] = &[
+    (
+        Hook {
+            name: "bprm_execve",
+            program: "trueroot_xok",
+            attach: Attach::FExit("bprm_execve"),
+            test_reject: Some("test_reject_fexit"),
+        },
+        1,
+    ),
+    (
+        Hook {
+            name: "bprm_execve",
+            program: "trueroot_xok4",
+            attach: Attach::FExit("bprm_execve"),
+            test_reject: Some("test_reject_fexit"),
+        },
+        4,
+    ),
+    (
+        Hook {
+            name: "begin_new_exec",
+            program: "trueroot_xbne",
+            attach: Attach::FExit("begin_new_exec"),
+            test_reject: None,
+        },
+        1,
+    ),
+];
+
+/// The functions of [`XOK`], in the order they are tried.
+const XOK_FUNCS: [&str; 2] = ["bprm_execve", "begin_new_exec"];
+
+/// What came of [`XOK`]. `L` is the link type (a unit in tests).
+#[derive(Debug)]
+struct XokOutcome<L> {
+    /// The function the count is attached to, and its link.
+    attached: Option<(&'static str, L)>,
+    /// Why the check is off, when no candidate attached.
+    off: Option<String>,
+}
+
+/// Attaches the first [`XOK`] candidate that fits, through
+/// `attach(hook, program)`; `program` is the hook's own or, for the
+/// function `test_reject` names, the one the verifier rejects.
+/// `params(function)` is how many parameters the kernel's BTF gives the
+/// function. A function that is passed over before one attaches is only
+/// logged. When none attaches the check is off, for one reason that names
+/// each: the candidates are alternatives for one check and no event class
+/// listens on them, so they are not failed hooks and the tier is
+/// unchanged; coverage reads `degraded` by that reason
+/// ([`crate::xcheck::OFF_REASON`]).
+fn attach_xok<L>(
+    test_reject: Option<&str>,
+    params: impl Fn(&str) -> Result<usize, String>,
+    mut attach: impl FnMut(&Hook, &'static str) -> Result<L, LoadError>,
+) -> XokOutcome<L> {
+    let mut misses = Vec::new();
+    for func in XOK_FUNCS {
+        let fits = params(func).and_then(|n| {
+            XOK.iter()
+                .find(|(h, want)| h.name == func && *want == n)
+                .map(|(h, _)| h)
+                .ok_or_else(|| {
+                    format!("has {n} parameters: no program reads its return value there")
+                })
+        });
+        let reason = match fits {
+            Ok(hook) => match attach(hook, hook.program_for(test_reject)) {
+                Ok(link) => {
+                    log::info!("exec count on {func}: program {}", hook.program);
+                    return XokOutcome {
+                        attached: Some((hook.name, link)),
+                        off: None,
+                    };
+                }
+                Err(e) => e.to_string(),
+            },
+            Err(why) => format!("{func} {why}"),
+        };
+        log::info!("exec count candidate {func} not attached: {reason}");
+        misses.push(reason);
+    }
+    XokOutcome {
+        attached: None,
+        off: Some(format!(
+            "{} (tier unchanged): {}",
+            crate::xcheck::OFF_REASON,
+            misses.join("; ")
+        )),
+    }
+}
+
+/// The trampoline program of the cross-hook count on `func`
+/// ([`Loaded::cross_hook`]).
+pub struct CrossHookProgram(aya::programs::ProgramFd);
+
+impl CrossHookProgram {
+    pub fn of(ebpf: &Ebpf, func: &str) -> Option<Self> {
+        XOK.iter()
+            .filter(|(h, _)| h.name == func)
+            .find_map(|(h, _)| ebpf.program(h.program)?.fd().ok()?.try_clone().ok())
+            .map(Self)
+    }
+
+    /// The `sched_process_exec` program, the other side of the count.
+    pub fn tracepoint(ebpf: &Ebpf) -> Option<Self> {
+        let fd = ebpf.program("trueroot_exec")?.fd().ok()?;
+        fd.try_clone().ok().map(Self)
+    }
+
+    /// Runs the kernel skipped because the program was already running on
+    /// that CPU (`bpf_prog_info.recursion_misses`, Linux 5.12); 0 from a
+    /// kernel that does not report it.
+    pub fn recursion_misses(&self) -> io::Result<u64> {
+        // SAFETY: `bpf_prog_info` is plain integers and arrays; all-zero
+        // is a valid value.
+        let mut info: aya_obj::generated::bpf_prog_info = unsafe { std::mem::zeroed() };
+        let mut attr = ObjInfoAttr {
+            bpf_fd: self.0.as_fd().as_raw_fd() as u32,
+            info_len: size_of_val(&info) as u32,
+            info: std::ptr::from_mut(&mut info) as u64,
+        };
+        // SAFETY: `attr` is a live `bpf_attr` prefix for this command and
+        // names `info` with its own size; the kernel writes within both.
+        let r = unsafe {
+            libc::syscall(
+                libc::SYS_bpf,
+                BPF_OBJ_GET_INFO_BY_FD,
+                &raw mut attr,
+                size_of::<ObjInfoAttr>() as u32,
+            )
+        };
+        if r < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(info.recursion_misses)
+    }
+}
+
 /// Names of the `core` group's hooks.
 pub fn core_hooks() -> Vec<String> {
     CORE.iter().map(|h| h.name.to_string()).collect()
@@ -1054,6 +1452,9 @@ pub struct Loaded {
     /// The function the `fim` group's close observer is attached to; `None`
     /// when none of [`CLOSE_OBSERVERS`] attached or FIM is off.
     pub close_observer: Option<&'static str>,
+    /// The function the cross-hook exec count (item 8 C) is attached to;
+    /// `None` when none of its candidates attached, and the check is off.
+    pub cross_hook: Option<&'static str>,
     /// Maps whose incompatible pin was replaced by a fresh map.
     pub state_resets: Vec<String>,
     pub heartbeat: Heartbeat,
@@ -1062,6 +1463,9 @@ pub struct Loaded {
     pub guard_readiness: Result<u64, String>,
     /// The load-time self-test: passed, failed, or not run (`None`).
     pub guard_selftest: Option<bool>,
+    /// [`integrity::sentinel_names`] of the kernel BTF this load read, so
+    /// the integrity thread need not read and parse the BTF again.
+    pub integrity_sentinel: BTreeSet<String>,
     unpinned: Vec<(&'static str, FdLink)>,
     /// Pinned links by hook. Holding their fds keeps the programs attached
     /// even when the pins are removed.
@@ -1162,9 +1566,20 @@ impl Loaded {
     }
 }
 
+const BPF_PROG_LOAD: libc::c_long = 5;
 const BPF_OBJ_PIN: libc::c_long = 6;
 const BPF_OBJ_GET: libc::c_long = 7;
+const BPF_OBJ_GET_INFO_BY_FD: libc::c_long = 15;
+const BPF_RAW_TRACEPOINT_OPEN: libc::c_long = 17;
 const BPF_LINK_GET_FD_BY_ID: libc::c_long = 30;
+
+/// `union bpf_attr` as `BPF_OBJ_GET_INFO_BY_FD` reads it.
+#[repr(C)]
+struct ObjInfoAttr {
+    bpf_fd: u32,
+    info_len: u32,
+    info: u64,
+}
 
 /// `union bpf_attr` as `BPF_LINK_GET_FD_BY_ID` reads it.
 #[repr(C)]
@@ -1182,6 +1597,40 @@ struct ObjPinAttr {
     file_flags: u32,
 }
 
+/// `union bpf_attr` as `BPF_PROG_LOAD` reads it, up to `attach_btf_id`.
+#[repr(C)]
+#[derive(Default)]
+struct ProgLoadAttr {
+    prog_type: u32,
+    insn_cnt: u32,
+    insns: u64,
+    license: u64,
+    log_level: u32,
+    log_size: u32,
+    log_buf: u64,
+    kern_version: u32,
+    prog_flags: u32,
+    prog_name: [u8; 16],
+    prog_ifindex: u32,
+    expected_attach_type: u32,
+    prog_btf_fd: u32,
+    func_info_rec_size: u32,
+    func_info: u64,
+    func_info_cnt: u32,
+    line_info_rec_size: u32,
+    line_info: u64,
+    line_info_cnt: u32,
+    attach_btf_id: u32,
+}
+
+/// `union bpf_attr` as `BPF_RAW_TRACEPOINT_OPEN` reads it.
+#[repr(C)]
+struct RawTracepointAttr {
+    name: u64,
+    prog_fd: u32,
+    pad: u32,
+}
+
 fn bpf<T>(cmd: libc::c_long, attr: &T) -> io::Result<libc::c_long> {
     // SAFETY: `attr` is a live `bpf_attr` prefix for this command; the size
     // passed is its own, and the kernel requires the rest to be zero.
@@ -1190,6 +1639,71 @@ fn bpf<T>(cmd: libc::c_long, attr: &T) -> io::Result<libc::c_long> {
         return Err(io::Error::last_os_error());
     }
     Ok(r)
+}
+
+/// Runs `load` again, up to 5 times in all, while it fails with `EAGAIN`:
+/// a signal that arrives during verification ends `BPF_PROG_LOAD` that way.
+/// aya's loader does the same.
+fn retry_eagain<T>(mut load: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    for _ in 1..5 {
+        match load() {
+            Err(e) if e.raw_os_error() == Some(libc::EAGAIN) => {}
+            r => return r,
+        }
+    }
+    load()
+}
+
+/// Attaches a program of `kind` that only returns 0, and detaches it again
+/// (`probe::confirm_tier`). It sits for an instant on the exec check, a
+/// function trueroot hooks anyway and few tasks run; 0 lets the exec go on.
+pub fn test_attach(kind: AttachKind) -> io::Result<()> {
+    use aya_obj::generated::{bpf_attach_type, bpf_prog_type};
+
+    let (func, prog_type, attach_type) = match kind {
+        AttachKind::Fentry => (
+            "security_bprm_check",
+            bpf_prog_type::BPF_PROG_TYPE_TRACING,
+            bpf_attach_type::BPF_TRACE_FENTRY,
+        ),
+        AttachKind::Lsm => (
+            "bpf_lsm_bprm_check_security",
+            bpf_prog_type::BPF_PROG_TYPE_LSM,
+            bpf_attach_type::BPF_LSM_MAC,
+        ),
+    };
+    let attach_btf_id = Btf::from_sys_fs()
+        .and_then(|b| b.id_by_type_name_kind(func, aya_obj::btf::BtfKind::Func))
+        .map_err(io::Error::other)?;
+    // `r0 = 0; exit`.
+    let insns: [[u8; 8]; 2] = [[0xb7, 0, 0, 0, 0, 0, 0, 0], [0x95, 0, 0, 0, 0, 0, 0, 0]];
+    // Not `trueroot_*`: that prefix counts the sensor's own programs.
+    let mut prog_name = [0; 16];
+    prog_name[..13].copy_from_slice(b"test_trueroot");
+    let attr = ProgLoadAttr {
+        prog_type: prog_type as u32,
+        insn_cnt: insns.len() as u32,
+        insns: insns.as_ptr() as u64,
+        license: c"GPL".as_ptr() as u64,
+        prog_name,
+        expected_attach_type: attach_type as u32,
+        attach_btf_id,
+        ..ProgLoadAttr::default()
+    };
+    let prog = retry_eagain(|| bpf(BPF_PROG_LOAD, &attr))?;
+    // SAFETY: the kernel returned a new fd that nothing else owns.
+    let prog = unsafe { OwnedFd::from_raw_fd(prog as RawFd) };
+    let link = bpf(
+        BPF_RAW_TRACEPOINT_OPEN,
+        &RawTracepointAttr {
+            name: 0,
+            prog_fd: prog.as_raw_fd() as u32,
+            pad: 0,
+        },
+    )?;
+    // SAFETY: as above. Closing the only fd of the link detaches it.
+    drop(unsafe { OwnedFd::from_raw_fd(link as RawFd) });
+    Ok(())
 }
 
 /// Pins `link` at `path` through a second fd, reopened by link id.
@@ -1313,7 +1827,15 @@ pub fn load_and_attach_with(
     let mut offsets = btf::resolve_offsets(&raw_btf)?;
     let mut args = btf::resolve_lsm_args(&raw_btf);
     log_prototypes(&raw_btf);
+    let xok_params = XOK_FUNCS.map(|func| {
+        raw_btf
+            .func_proto(func)
+            .map(|proto| proto.params.len())
+            .map_err(|e| e.to_string())
+    });
+    let integrity_sentinel = integrity::sentinel_names(raw_btf.func_names());
     drop(raw_btf);
+    #[cfg(feature = "vm-tests")]
     if let Some(global) = &t.unresolve_offset {
         unresolve(global, &mut offsets, &mut args)?;
     }
@@ -1366,6 +1888,9 @@ pub fn load_and_attach_with(
     let mut unpinned = Vec::new();
     let mut hooks_attached = Vec::new();
     for hook in CORE {
+        if t.no_fork_program && hook.name == "sched_process_fork" {
+            continue;
+        }
         let link = attach(&mut ebpf, &btf, hook, hook.program_for(test_reject))?;
         unpinned.push((hook.name, link));
         hooks_attached.push(hook.name.to_string());
@@ -1374,6 +1899,9 @@ pub fn load_and_attach_with(
     // Beat before writing CONFIG so enforcement never sees a stale beat.
     heartbeat.beat()?;
     write_config(&mut ebpf, cfg)?;
+    // A mark in the pinned maps belonged to a daemon that is gone; the
+    // fork deny would act on it as soon as it is attached below.
+    crate::response::marks::clear_stale(pins);
 
     let mut loaded = Loaded {
         ebpf,
@@ -1383,18 +1911,25 @@ pub fn load_and_attach_with(
         hooks_failed: Vec::new(),
         hook_reasons: Vec::new(),
         close_observer: None,
+        cross_hook: None,
         state_resets,
         heartbeat,
         guard_readiness,
         guard_selftest: None,
+        integrity_sentinel,
         unpinned,
         pinned: Vec::new(),
         test_links: Vec::new(),
     };
 
     let mut test_links = Vec::new();
-    let lsm = attach_lsm(tier, OPTIONAL_LSM, &offsets.unresolved, |hook| {
-        let program = program_of(hook, test_reject, &args.values)?;
+    if !cfg.av_enabled {
+        log::info!("antivirus disabled (av_enabled = false): the av group is not attached");
+    }
+    let optional = optional_lsm_for(cfg, t);
+    let lsm = attach_lsm(tier, &optional, &offsets.unresolved, |hook| {
+        let reject = test_reject_for(hook.name, test_reject);
+        let program = program_of(hook, reject, &args.values)?;
         let extra = (hook.name == "bprm_check_security")
             .then_some(t.extra_bprm.as_deref())
             .flatten();
@@ -1420,7 +1955,12 @@ pub fn load_and_attach_with(
     loaded.hooks_failed.extend(lsm.failed);
     loaded.hook_reasons.extend(lsm.hook_reasons);
     let lsm_attached: Vec<&str> = lsm.attached.iter().map(|(name, _)| *name).collect();
-    let twins = twins_needed(loaded.tier, &lsm_attached, &offsets.unresolved);
+    let kernel = crate::probe::running_kernel();
+    let twins = twins_for(loaded.tier, &lsm_attached, &offsets.unresolved, kernel, t);
+    for reason in withheld_reasons(&twins, kernel) {
+        log::info!("{reason}");
+        loaded.reasons.push(reason);
+    }
     for (name, link) in lsm.attached {
         loaded.unpinned.push((name, link));
         loaded.hooks_attached.push(name.to_string());
@@ -1431,7 +1971,10 @@ pub fn load_and_attach_with(
         &[]
     };
     for hook in audit.iter().chain(twins.attach) {
-        let link = program_of(hook, None, &args.values)
+        // Of these only the inherit twin has a `--test-reject-program`
+        // stand-in.
+        let reject = test_reject_for(hook.name, test_reject);
+        let link = program_of(hook, reject, &args.values)
             .and_then(|program| attach(&mut loaded.ebpf, &btf, hook, program));
         match link {
             Ok(link) => {
@@ -1439,7 +1982,11 @@ pub fn load_and_attach_with(
                 loaded.hooks_attached.push(hook.name.to_string());
             }
             Err(e) => {
-                let reason = format!("{e}; policy matches are not reported");
+                let reason = if hook.name == INHERIT_TWIN {
+                    format!("{e}; only the fork program gives a new task its lineage")
+                } else {
+                    format!("{e}; policy matches are not reported")
+                };
                 loaded.reasons.push(reason.clone());
                 loaded.hooks_failed.push(hook.name.to_string());
                 loaded.hook_reasons.push((hook.name.to_string(), reason));
@@ -1515,6 +2062,23 @@ pub fn load_and_attach_with(
             ));
         }
     }
+    let xok = attach_xok(
+        test_reject,
+        |func| {
+            let i = XOK_FUNCS.iter().position(|f| *f == func);
+            i.map_or_else(
+                || Err("not a candidate".to_string()),
+                |i| xok_params[i].clone(),
+            )
+        },
+        |hook, program| attach(&mut loaded.ebpf, &btf, hook, program),
+    );
+    if let Some((name, link)) = xok.attached {
+        loaded.unpinned.push((name, link));
+        loaded.hooks_attached.push(name.to_string());
+        loaded.cross_hook = Some(name);
+    }
+    loaded.reasons.extend(xok.off);
     Ok(loaded)
 }
 
@@ -1762,6 +2326,12 @@ fn attach(
             let id = p.attach().map_err(prog_err)?;
             p.take_link(id).map_err(prog_err)?.into()
         }
+        Attach::FExit(f) => {
+            let p: &mut FExit = prog.try_into().map_err(prog_err)?;
+            p.load(f, btf).map_err(prog_err)?;
+            let id = p.attach().map_err(prog_err)?;
+            p.take_link(id).map_err(prog_err)?.into()
+        }
         Attach::Lsm(name) => {
             let p: &mut Lsm = prog.try_into().map_err(prog_err)?;
             p.load(name, btf).map_err(prog_err)?;
@@ -1880,6 +2450,19 @@ pub fn adopt_or_replace(pins: &PinLayout, new: &mut Loaded) -> io::Result<()> {
     }
     fs::rename(&staged, &cur)?;
     remove_dir_if_exists(&old)
+}
+
+/// Removes the pin directories in `dirs`, in order, and logs each one it
+/// cannot remove. Whether any was there.
+pub(crate) fn remove_pin_dirs(dirs: &[PathBuf]) -> bool {
+    let mut any = false;
+    for dir in dirs.iter().filter(|d| d.exists()) {
+        any = true;
+        if let Err(e) = remove_dir_if_exists(dir) {
+            log::error!("removing {}: {e}", dir.display());
+        }
+    }
+    any
 }
 
 pub(crate) fn remove_dir_if_exists(dir: &Path) -> io::Result<()> {
@@ -2114,6 +2697,46 @@ fn selftest_word(s: Option<bool>) -> Option<String> {
 mod tests {
     use super::*;
 
+    /// Item 8 E: the functions the kernel lists in `enabled_functions` for
+    /// the attached hooks. An LSM hook sits on `bpf_lsm_<hook>` whatever
+    /// its own name, an fentry on its function; a tracepoint or cgroup
+    /// program has no trampoline site.
+    #[test]
+    fn trampoline_sites_of_attached_hooks() {
+        let attached: Vec<String> = [
+            "security_bprm_check",
+            "sched_process_exec",
+            "file_open",
+            "exec_target",
+            "bprm_check_security",
+            "cgroup_skb_ingress",
+            "no_such_hook",
+        ]
+        .map(String::from)
+        .into();
+        assert_eq!(
+            trampoline_sites(&attached),
+            [
+                "security_bprm_check",
+                "bpf_lsm_file_open",
+                "bpf_lsm_bprm_check_security"
+            ]
+        );
+        assert!(trampoline_sites(&[]).is_empty());
+    }
+
+    /// A hook's name is its pin name, so it names one hook: the lookup by
+    /// name in [`trampoline_sites`] cannot pick another table's entry.
+    #[test]
+    fn hook_names_are_unique_across_tables() {
+        let mut seen = std::collections::BTreeMap::new();
+        for h in all_hooks() {
+            let attach = format!("{:?}", h.attach);
+            let first = seen.entry(h.name).or_insert_with(|| attach.clone());
+            assert_eq!(*first, attach, "{}", h.name);
+        }
+    }
+
     const HELD: &[(&str, u32)] = &[("file_open", 7), ("sched_process_exec", 8)];
 
     /// Stands in for `BPF_OBJ_GET` on a host without bpffs: a regular file
@@ -2222,6 +2845,63 @@ mod tests {
     }
 
     #[test]
+    fn remove_pin_dirs_takes_all_and_can_run_again() {
+        let t = tempfile::tempdir().unwrap();
+        let p = PinLayout {
+            root: t.path().join("trueroot"),
+        };
+        assert!(!remove_pin_dirs(&p.dirs()), "nothing was pinned");
+
+        let pin_all = || {
+            for d in p.dirs() {
+                fs::create_dir_all(&d).unwrap();
+                fs::write(d.join("pin"), "").unwrap();
+            }
+        };
+        pin_all();
+        assert!(remove_pin_dirs(&p.dirs()));
+        assert_eq!(fs::read_dir(&p.root).unwrap().count(), 0);
+        assert!(!remove_pin_dirs(&p.dirs()), "removed twice");
+
+        // Only the maps left, as after a watchdog pass.
+        fs::create_dir_all(p.maps()).unwrap();
+        assert!(remove_pin_dirs(&p.dirs()));
+        assert!(!p.maps().exists());
+
+        // One that cannot be removed does not keep the others.
+        pin_all();
+        fs::remove_dir_all(p.links()).unwrap();
+        fs::write(p.links(), "not a directory").unwrap();
+        assert!(remove_pin_dirs(&p.dirs()));
+        assert!(!p.maps().exists());
+
+        // At any other Tx the maps stay.
+        fs::remove_file(p.links()).unwrap();
+        pin_all();
+        assert!(remove_pin_dirs(&p.link_dirs()));
+        assert!(p.maps().join("pin").exists() && !p.links().exists());
+    }
+
+    #[test]
+    fn an_interrupted_program_load_is_retried() {
+        let run = |errors: &[i32]| {
+            let mut calls = 0;
+            let r = retry_eagain(|| {
+                calls += 1;
+                match errors.get(calls - 1) {
+                    Some(&e) => Err(io::Error::from_raw_os_error(e)),
+                    None => Ok(()),
+                }
+            });
+            (r.map_err(|e| e.raw_os_error().unwrap()), calls)
+        };
+        assert_eq!(run(&[]), (Ok(()), 1));
+        assert_eq!(run(&[libc::EAGAIN; 4]), (Ok(()), 5));
+        assert_eq!(run(&[libc::EAGAIN; 9]), (Err(libc::EAGAIN), 5));
+        assert_eq!(run(&[libc::EPERM]), (Err(libc::EPERM), 1));
+    }
+
+    #[test]
     fn pin_layout_paths() {
         let p = PinLayout::default();
         assert_eq!(p.maps(), Path::new("/sys/fs/bpf/trueroot/maps"));
@@ -2267,15 +2947,27 @@ mod tests {
         let hooks: Vec<&str> = CORE
             .iter()
             .chain(LSM)
-            .chain(OPTIONAL_LSM.iter().flat_map(|g| g.hooks))
+            .chain(
+                OPTIONAL_LSM
+                    .iter()
+                    .flat_map(|g| g.hooks.iter().chain(g.twins)),
+            )
             .chain(NET)
             .chain(FIM)
             .chain(CLOSE_OBSERVERS)
             .filter(|h| h.test_reject.is_some())
             .map(|h| h.name)
-            .chain([CLOSE_OBSERVER_REJECT])
+            .chain([CLOSE_OBSERVER_REJECT, XOK_FUNCS[0]])
             .collect();
         assert_eq!(hooks, TEST_REJECT_HOOKS);
+        for (h, _) in XOK {
+            assert_eq!(
+                h.test_reject.is_some(),
+                h.name == XOK_FUNCS[0],
+                "{}",
+                h.name
+            );
+        }
         for h in CORE
             .iter()
             .chain(LSM)
@@ -2409,7 +3101,13 @@ mod tests {
             for (hook, twin) in group.hooks.iter().zip(group.twins) {
                 assert_ne!(hook.name, twin.name);
                 assert!(matches!(twin.attach, Attach::FEntry(_)), "{}", twin.name);
-                assert!(twin.test_reject.is_none(), "{}", twin.name);
+                // Only the inherit twin has a stand-in ([`test_reject_for`]).
+                assert_eq!(
+                    twin.test_reject.is_some(),
+                    twin.name == INHERIT_TWIN,
+                    "{}",
+                    twin.name
+                );
             }
         }
     }
@@ -2533,6 +3231,95 @@ mod tests {
         let (out, tried) = fake_lsm_at(Tier::T2, GROUPS, &other, &[]);
         assert_eq!(tried, ["file_open", "opt_a", "opt_b", "opt_c"]);
         assert!(out.failed.is_empty() && out.reasons.is_empty());
+    }
+
+    /// W2 Task 18: the `av` group is the `mmap_file` program alone. It
+    /// loads only where the cookie's three offsets resolved and the hook's
+    /// prototype is the one the program reads, has no fentry twin (below
+    /// T2 nothing can refuse a mapping) and no reject stand-in.
+    #[test]
+    fn av_group_requires_its_offsets() {
+        let av = OPTIONAL_LSM
+            .iter()
+            .find(|g| g.name == "av")
+            .expect("an av group");
+        assert_eq!(
+            av.requires,
+            [
+                "OFF_INODE_CTIME_SEC",
+                "OFF_INODE_CTIME_NSEC",
+                "OFF_INODE_SIZE",
+                "ARG_MMAP_FILE_PROT",
+                "ARG_MMAP_FILE_RET",
+            ]
+        );
+        assert!(av.twins.is_empty() && av.twin_requires.is_empty());
+        let [hook] = av.hooks else {
+            panic!("one hook: {}", av.hooks.len());
+        };
+        assert_eq!(
+            (hook.name, hook.program, hook.test_reject),
+            ("av_mmap_file", "trueroot_avmmap", None)
+        );
+        assert_eq!(hook.name, crate::av::kernel::AV_MMAP_HOOK);
+        assert!(matches!(hook.attach, Attach::Lsm("mmap_file")));
+        // Any one of them unresolved: the program is never loaded, the
+        // tier stays T2 and the hook is listed with the reason.
+        for global in av.requires {
+            let global: &'static str = global;
+            let unresolved = [(global, format!("{global}: not in kernel BTF"))];
+            let (out, tried) = fake_lsm_at(Tier::T2, OPTIONAL_LSM, &unresolved, &[]);
+            assert!(!tried.contains(&"av_mmap_file"), "{global}");
+            assert_eq!(out.tier, Tier::T2);
+            assert!(out.failed.iter().any(|h| h == "av_mmap_file"), "{global}");
+            let reason = out
+                .hook_reasons
+                .iter()
+                .find(|(h, _)| h == "av_mmap_file")
+                .map(|(_, r)| r.clone())
+                .unwrap_or_default();
+            assert!(reason.contains(global), "{reason}");
+        }
+        // Below T2 it is not attempted and not a failure.
+        let (out, tried) = fake_lsm_at(Tier::T1, OPTIONAL_LSM, &[], &[]);
+        assert!(!tried.contains(&"av_mmap_file"));
+        assert!(!out.failed.iter().any(|h| h == "av_mmap_file"));
+    }
+
+    /// W2 O-4: the `av` group is attached only while the antivirus is
+    /// enabled. Off (the default), its program is not tried, and the hook
+    /// is neither a failed hook nor a reason: a host that does not scan
+    /// has lost nothing. Every other group is as before.
+    #[test]
+    fn av_group_attaches_only_while_antivirus_is_enabled() {
+        let t = TestSwitches::default();
+        let off = optional_lsm_for(&Config::default(), &t);
+        assert!(!off.iter().any(|g| g.name == "av"));
+        assert_eq!(off.len(), OPTIONAL_LSM.len() - 1);
+        let (out, tried) = fake_lsm_at(Tier::T2, &off, &[], &[]);
+        assert!(!tried.contains(&"av_mmap_file"), "{tried:?}");
+        assert!(out.failed.is_empty() && out.reasons.is_empty(), "{out:?}");
+        // What the `av` group requires being unresolved costs nothing
+        // either, where nothing reads it.
+        let unresolved = [("OFF_INODE_SIZE", "OFF_INODE_SIZE: not in kernel BTF".into())];
+        let (out, _) = fake_lsm_at(Tier::T2, &off, &unresolved, &[]);
+        assert!(out.failed.is_empty() && out.reasons.is_empty(), "{out:?}");
+        // Below T2 the reason names the groups not attempted; not this one.
+        let (out, _) = fake_lsm_at(Tier::T1, &off, &[], &[]);
+        assert!(!out.reasons.iter().any(|r| r.contains("av")), "{out:?}");
+
+        let on = optional_lsm_for(
+            &Config {
+                av_enabled: true,
+                ..Config::default()
+            },
+            &t,
+        );
+        let names = |g: &[OptionalLsm]| g.iter().map(|g| g.name).collect::<Vec<_>>();
+        assert_eq!(names(&on), names(OPTIONAL_LSM));
+        let (out, tried) = fake_lsm_at(Tier::T2, &on, &[], &[]);
+        assert!(tried.contains(&"av_mmap_file"), "{tried:?}");
+        assert!(out.failed.is_empty(), "{out:?}");
     }
 
     /// What a group requires must be an optional offset or an LSM argument
@@ -3025,9 +3812,13 @@ mod tests {
             assert!(symbols.contains(&v.at_1), "{} not in the object", v.at_1);
             assert!(v.at_1.len() <= 15, "{}", v.at_1);
         }
-        // And no row is resolved for nothing.
-        for (name, ..) in btf::LSM_ARGS {
-            assert!(covered.contains(name), "{name} picks no program");
+        // And no row is resolved for nothing: it picks a program, or it
+        // has one readable position and a group requires it (the group's
+        // program reads that position and loads on no other prototype).
+        for (name, _, _, readable) in btf::LSM_ARGS {
+            let gates =
+                readable.len() == 1 && OPTIONAL_LSM.iter().any(|g| g.requires.contains(name));
+            assert!(covered.contains(name) || gates, "{name} picks no program");
         }
     }
 
@@ -3095,9 +3886,12 @@ mod tests {
         // (group, hook name, kernel hook, program, requires): the hook name
         // is the link pin's, so the procfs open is named apart from the
         // policy's `file_open`.
-        // Last, the `exec_target` group (issue #86).
-        assert_eq!(OPTIONAL_LSM.len(), want.len() + 1 + 12 + 1);
-        let xt = OPTIONAL_LSM.last().unwrap();
+        // Then the `av` group (W2; `av_group_requires_its_offsets`), the
+        // `exec_target` group (issue #86), and the response group's fork
+        // deny (W5 Task 10), which has a test of its own. After it, the
+        // inherit-only group, also with a test of its own.
+        assert_eq!(OPTIONAL_LSM.len(), want.len() + 1 + 12 + 1 + 1 + 1 + 1);
+        let xt = &OPTIONAL_LSM[want.len() + 1 + 12 + 1];
         assert_eq!(
             (xt.name, xt.requires, xt.twin_requires),
             ("exec_target", &[][..], &[][..])
@@ -3349,6 +4143,496 @@ mod tests {
             }
         }
         out
+    }
+
+    /// W5 Task 10: the fork deny is a group of its own, with no fentry twin
+    /// (nothing of it runs below T2) and no required global: it reads no
+    /// hook argument and no optional offset, so it fits any kernel that has
+    /// the hook.
+    #[test]
+    fn response_group_is_optional_has_no_twin_and_requires_nothing() {
+        let g = OPTIONAL_LSM
+            .iter()
+            .find(|g| g.name == "resp.task_alloc")
+            .expect("no resp.task_alloc group");
+        assert_eq!((g.requires, g.twin_requires), (&[][..], &[][..]));
+        assert_eq!((g.hooks.len(), g.twins.len()), (1, 0));
+        let h = g.hooks[0];
+        assert_eq!((h.name, h.program), (RESP_TASK_ALLOC, "trueroot_rfork"));
+        assert!(matches!(h.attach, Attach::Lsm("task_alloc")));
+        assert_eq!(h.program_for(Some(RESP_TASK_ALLOC)), "test_verifier_reject");
+        assert_eq!(h.program_for(Some("file_open")), "trueroot_rfork");
+        assert!(TEST_REJECT_HOOKS.contains(&RESP_TASK_ALLOC));
+    }
+
+    /// The fork deny looks the caller up in its task storage and the marks.
+    /// It touches no ring buffer and no policy map.
+    #[test]
+    fn fork_deny_reads_the_marks_and_the_lineage_only() {
+        use trueroot_common::maps;
+        let refs = map_references(EBPF_OBJ);
+        let mut got = refs.get("trueroot_rfork").cloned().unwrap_or_default();
+        got.sort_unstable();
+        got.dedup();
+        // Not `LINEAGE_BY_TGID`: a row there is keyed by a number the
+        // kernel reuses, and a deny must never follow a stale one.
+        let mut want = [maps::RESP_ACTIVE, maps::RESP_SESSIONS, maps::TASK_LINEAGE];
+        want.sort_unstable();
+        assert_eq!(got, want);
+    }
+
+    /// The inherit-only group: an LSM program on `task_alloc` under a hook
+    /// name of its own, with an fentry twin on `security_task_alloc`. It
+    /// requires nothing. It is only attempted where the fork deny is not
+    /// attached, so its `--test-reject-program` stand-in is reached through
+    /// [`test_reject_for`] (`inherit_programs_have_test_stand_ins`).
+    #[test]
+    fn inherit_group_is_optional_with_a_twin_and_follows_the_fork_deny() {
+        let at = |name: &str| OPTIONAL_LSM.iter().position(|g| g.name == name);
+        let (deny, inherit) = (at("resp.task_alloc"), at(INHERIT_GROUP));
+        assert!(inherit.is_some(), "no {INHERIT_GROUP} group");
+        // `attach_lsm` goes through the groups in order, and this one's
+        // attach depends on the fork deny's.
+        assert!(deny < inherit, "{deny:?} {inherit:?}");
+        let g = &OPTIONAL_LSM[inherit.unwrap()];
+        assert_eq!((g.requires, g.twin_requires), (&[][..], &[][..]));
+        assert_eq!((g.hooks.len(), g.twins.len()), (1, 1));
+        let (h, t) = (g.hooks[0], g.twins[0]);
+        assert_eq!((h.name, h.program), (INHERIT_TASK_ALLOC, "trueroot_ifork"));
+        assert!(matches!(h.attach, Attach::Lsm("task_alloc")));
+        assert_eq!((t.name, t.program), (INHERIT_TWIN, "trueroot_iforkf"));
+        assert!(matches!(t.attach, Attach::FEntry("security_task_alloc")));
+        assert_eq!(stands_in_for(g), Some(RESP_TASK_ALLOC));
+        for other in OPTIONAL_LSM.iter().filter(|o| o.name != INHERIT_GROUP) {
+            assert_eq!(stands_in_for(other), None, "{}", other.name);
+        }
+    }
+
+    /// One program writes a new task's lineage at `task_alloc`: the fork
+    /// deny where it attaches, and the inherit-only program only where it
+    /// does not. Neither failing lowers the tier, and the inherit-only
+    /// program is not listed as failed where it was not needed.
+    #[test]
+    fn inherit_only_is_attempted_only_where_the_fork_deny_is_not_attached() {
+        let (out, tried) = fake_lsm(OPTIONAL_LSM, &[]);
+        assert!(tried.contains(&RESP_TASK_ALLOC));
+        assert!(!tried.contains(&INHERIT_TASK_ALLOC), "{tried:?}");
+        assert!(out.failed.is_empty() && out.reasons.is_empty());
+        assert!(!names(&out.attached).contains(&INHERIT_TASK_ALLOC));
+
+        let (out, tried) = fake_lsm(OPTIONAL_LSM, &[RESP_TASK_ALLOC]);
+        assert!(tried.contains(&INHERIT_TASK_ALLOC), "{tried:?}");
+        assert_eq!(out.tier, Tier::T2);
+        assert_eq!(out.failed, [RESP_TASK_ALLOC]);
+        assert!(names(&out.attached).contains(&INHERIT_TASK_ALLOC));
+
+        let (out, _) = fake_lsm(OPTIONAL_LSM, &[RESP_TASK_ALLOC, INHERIT_TASK_ALLOC]);
+        assert_eq!(
+            out.tier,
+            Tier::T2,
+            "an optional group never lowers the tier"
+        );
+        assert_eq!(out.failed, [RESP_TASK_ALLOC, INHERIT_TASK_ALLOC]);
+        let r = out.reasons.last().unwrap();
+        assert!(r.contains(INHERIT_GROUP) && !r.contains("T1"), "{r}");
+        assert!(names(&out.attached).contains(&"file_open"));
+    }
+
+    /// The fentry twin attaches where neither LSM program on `task_alloc`
+    /// is attached: below T2, and at T2 when both failed.
+    #[test]
+    fn inherit_twin_attaches_only_without_an_lsm_program_on_task_alloc() {
+        let wanted = |tier, attached: &[&str]| {
+            twins_needed(tier, attached, &[])
+                .attach
+                .iter()
+                .any(|h| h.name == INHERIT_TWIN)
+        };
+        assert!(!wanted(Tier::T2, &["file_open", RESP_TASK_ALLOC]));
+        assert!(!wanted(Tier::T2, &["file_open", INHERIT_TASK_ALLOC]));
+        assert!(wanted(Tier::T2, &["file_open"]));
+        assert!(wanted(Tier::T1, &[]));
+        assert!(wanted(Tier::T0, &[]));
+        assert!(!wanted(Tier::Tx, &[]));
+    }
+
+    /// Without the BPF LSM, a fork that fails after `security_task_alloc`
+    /// frees the task storage the twin wrote only from Linux 6.4 on
+    /// (`free_task` calls `bpf_task_storage_free`); before, it would stay
+    /// allocated with a freed task as its owner. An unreadable version is
+    /// treated as old.
+    #[test]
+    fn inherit_twin_fits_linux_6_4_and_later() {
+        for (kernel, want) in [
+            ((7, 2, 0), true),
+            ((6, 8, 0), true),
+            ((6, 4, 0), true),
+            ((6, 3, 13), false),
+            ((6, 1, 54), false),
+            ((5, 14, 0), false),
+            ((0, 0, 0), false),
+        ] {
+            assert_eq!(inherit_twin_fits(kernel), want, "{kernel:?}");
+        }
+    }
+
+    /// What a start whose every attach succeeds reports for the twin on a
+    /// host of `tier` and `kernel`: whether it is in `hooks_attached`, in
+    /// `hooks_failed`, and in `response.inheritance`.
+    fn twin_reported(tier: Tier, kernel: (u32, u32, u32), t: &TestSwitches) -> (bool, bool, bool) {
+        let twins = twins_for(tier, &[], &[], kernel, t);
+        let hooks_attached: Vec<String> = CORE
+            .iter()
+            .chain(twins.attach.iter().copied())
+            .map(|h| h.name.to_string())
+            .collect();
+        (
+            hooks_attached.iter().any(|h| h == INHERIT_TWIN),
+            twins.skipped.iter().any(|(name, _)| *name == INHERIT_TWIN),
+            crate::response::exec::inheritance_of(&hooks_attached)
+                .iter()
+                .any(|h| h == INHERIT_TWIN),
+        )
+    }
+
+    /// On a host without the BPF LSM and a kernel older than 6.4 the twin
+    /// is held back: not attached, not failed, not in the inheritance
+    /// list, and named as withheld. From 6.4 it is attached.
+    #[test]
+    fn inherit_twin_is_withheld_from_a_start_below_linux_6_4() {
+        let t = TestSwitches::default();
+        for tier in [Tier::T1, Tier::T0] {
+            for kernel in [(5, 14, 0), (6, 1, 54), (6, 3, 13)] {
+                assert_eq!(
+                    twin_reported(tier, kernel, &t),
+                    (false, false, false),
+                    "{tier:?} {kernel:?}: (attached, failed, inheritance)"
+                );
+                let twins = twins_for(tier, &[], &[], kernel, &t);
+                assert_eq!(twins.withheld, [INHERIT_TWIN], "{tier:?} {kernel:?}");
+                // The other twins are not touched.
+                assert_eq!(
+                    twins.attach.len() + 1,
+                    twins_needed(tier, &[], &[]).attach.len(),
+                    "{tier:?} {kernel:?}"
+                );
+            }
+            for kernel in [(6, 4, 0), (6, 8, 0), (7, 2, 0)] {
+                assert_eq!(
+                    twin_reported(tier, kernel, &t),
+                    (true, false, true),
+                    "{tier:?} {kernel:?}: (attached, failed, inheritance)"
+                );
+                assert!(twins_for(tier, &[], &[], kernel, &t).withheld.is_empty());
+            }
+        }
+        // At T2 with an LSM program on task_alloc there is no twin to hold back.
+        let twins = twins_for(Tier::T2, &[RESP_TASK_ALLOC], &[], (5, 14, 0), &t);
+        assert!(twins.withheld.is_empty());
+    }
+
+    /// A twin held back for the kernel's version is one reason of the
+    /// start, which names the twin and the kernel. `status.json` `reasons`
+    /// carries it, so `trueroot status` prints it and the coverage event has
+    /// it in `tier_reasons`. The line itself does not degrade: such a host
+    /// reads `degraded` already, for its tier or its failed hooks.
+    #[test]
+    fn withheld_inherit_twin_is_a_reason_in_status_and_coverage() {
+        use crate::clock::FakeClock;
+        use crate::coverage::{CoverageTracker, Enforce, snapshot_from_status};
+        use crate::probe::TierDecision;
+        use crate::status::{Status, StoreStatus};
+        use trueroot_events::CoverageStatus;
+
+        let t = TestSwitches::default();
+        let reasons = |tier, attached: &[&str], kernel, t: &TestSwitches| {
+            withheld_reasons(&twins_for(tier, attached, &[], kernel, t), kernel)
+        };
+        // What the first coverage event of a start with `reasons` carries.
+        let coverage = |tier: Tier, reasons: &[String]| {
+            let status = Status {
+                tier: tier.to_string(),
+                reasons: reasons.to_vec(),
+                store: StoreStatus {
+                    open: true,
+                    ..StoreStatus::default()
+                },
+                ..Status::default()
+            };
+            let clock = std::sync::Arc::new(FakeClock::new(jiff::Timestamp::UNIX_EPOCH));
+            let mut tracker = CoverageTracker::new(std::time::Duration::from_secs(60), clock);
+            let event = tracker
+                .tick(snapshot_from_status(&status, (0, 0), vec![], Enforce::Off))
+                .expect("the first tick emits");
+            let shown = crate::cli::status::render(
+                &status,
+                &TierDecision {
+                    tier,
+                    reasons: status.reasons.clone(),
+                },
+                None,
+                30,
+            );
+            (event.lineage.unwrap().coverage.unwrap(), shown)
+        };
+
+        for tier in [Tier::T1, Tier::T0] {
+            for kernel in [(5, 14, 0), (6, 1, 54), (6, 3, 13)] {
+                let got = reasons(tier, &[], kernel, &t);
+                let want = format!(
+                    "security_task_alloc is not attached (tier unchanged): trueroot attaches \
+                     it from Linux 6.4 only (this is {}.{}; an older kernel may free a failed \
+                     fork's task storage only through the BPF LSM); only the fork program \
+                     gives a new task its lineage",
+                    kernel.0, kernel.1
+                );
+                assert_eq!(got, [want.clone()], "{tier:?} {kernel:?}");
+                let (cov, shown) = coverage(tier, &got);
+                assert_eq!(cov.tier_reasons, got, "{tier:?} {kernel:?}");
+                assert_eq!(cov.status, CoverageStatus::Degraded, "{tier:?} {kernel:?}");
+                assert!(shown.contains(&format!("reason: {want}\n")), "{shown}");
+            }
+            // The twin is attached: nothing to say.
+            for kernel in [(6, 4, 0), (6, 8, 0), (7, 2, 0)] {
+                let got = reasons(tier, &[], kernel, &t);
+                assert!(got.is_empty(), "{tier:?} {kernel:?}: {got:?}");
+                let (cov, shown) = coverage(tier, &got);
+                assert!(cov.tier_reasons.is_empty(), "{:?}", cov.tier_reasons);
+                assert!(!shown.contains("security_task_alloc"), "{shown}");
+            }
+        }
+        // At T2 an LSM program on task_alloc writes the lineage: no twin is
+        // needed on any kernel, so none is held back.
+        for lsm in [RESP_TASK_ALLOC, INHERIT_TASK_ALLOC] {
+            for kernel in [(5, 14, 0), (6, 8, 0)] {
+                let got = reasons(Tier::T2, &["file_open", lsm], kernel, &t);
+                assert!(got.is_empty(), "{lsm} {kernel:?}: {got:?}");
+            }
+        }
+        // At T2 where neither attached the twin is needed and held back. The
+        // reason alone leaves the status as it was: what degrades that host
+        // is the two failed hooks.
+        let both_failed = reasons(Tier::T2, &["file_open"], (5, 14, 0), &t);
+        assert_eq!(both_failed.len(), 1, "{both_failed:?}");
+        assert_eq!(
+            coverage(Tier::T2, &both_failed).0.status,
+            CoverageStatus::Partial
+        );
+        // No sensor, no twin; and the test switch is not a kernel limit.
+        assert!(reasons(Tier::Tx, &[], (5, 14, 0), &t).is_empty());
+        let off = TestSwitches {
+            no_inherit_program: true,
+            ..TestSwitches::default()
+        };
+        assert!(reasons(Tier::T1, &[], (5, 14, 0), &off).is_empty());
+    }
+
+    /// `--test-no-inherit-program` leaves out the inherit-only group and
+    /// its twin on any kernel, and nothing is named as withheld.
+    #[test]
+    fn no_inherit_program_holds_back_the_group_and_its_twin() {
+        let t = TestSwitches {
+            no_inherit_program: true,
+            ..TestSwitches::default()
+        };
+        assert!(optional_groups(&t).iter().all(|g| g.name != INHERIT_GROUP));
+        assert_eq!(optional_groups(&t).len() + 1, OPTIONAL_LSM.len());
+        assert_eq!(
+            optional_groups(&TestSwitches::default()).len(),
+            OPTIONAL_LSM.len()
+        );
+        assert_eq!(
+            twin_reported(Tier::T1, (7, 2, 0), &t),
+            (false, false, false)
+        );
+        assert!(
+            twins_for(Tier::T1, &[], &[], (7, 2, 0), &t)
+                .withheld
+                .is_empty()
+        );
+    }
+
+    /// What a start reports for the lineage writers ([`start_rejecting`]).
+    #[derive(Debug)]
+    struct RejectedStart {
+        /// Every hook an attach was attempted for, in order.
+        tried: Vec<&'static str>,
+        tier: Tier,
+        failed: Vec<String>,
+        withheld: Vec<&'static str>,
+        /// `status.json` `response.inheritance`.
+        inheritance: Vec<String>,
+    }
+
+    /// A start at `tier` on `kernel` under `--test-reject-program <reject>`,
+    /// through the loader's seams in its order: [`optional_groups`],
+    /// [`attach_lsm`], [`twins_for`], then each twin. The fake kernel
+    /// refuses a program exactly when it is not the hook's own, so a hook
+    /// fails here only by its stand-in, never by being left out.
+    fn start_rejecting(tier: Tier, kernel: (u32, u32, u32), reject: Option<&str>) -> RejectedStart {
+        let t = TestSwitches {
+            reject_program: reject.map(str::to_string),
+            ..TestSwitches::default()
+        };
+        let stand_in =
+            |hook: &Hook| hook.program_for(test_reject_for(hook.name, reject)) != hook.program;
+        let mut tried = Vec::new();
+        let lsm = attach_lsm(tier, &optional_groups(&t), &[], |hook| {
+            tried.push(hook.name);
+            if stand_in(hook) {
+                Err(LoadError::Verifier {
+                    program: hook.name.to_string(),
+                    log_tail: "infinite loop detected at insn 0".to_string(),
+                })
+            } else {
+                Ok(())
+            }
+        });
+        let lsm_attached = names(&lsm.attached);
+        let twins = twins_for(lsm.tier, &lsm_attached, &[], kernel, &t);
+        let mut attached: Vec<String> = CORE
+            .iter()
+            .map(|h| h.name)
+            .chain(lsm_attached)
+            .map(str::to_string)
+            .collect();
+        let mut failed = lsm.failed;
+        for twin in twins.attach {
+            tried.push(twin.name);
+            if stand_in(twin) {
+                failed.push(twin.name.to_string());
+            } else {
+                attached.push(twin.name.to_string());
+            }
+        }
+        RejectedStart {
+            tried,
+            tier: lsm.tier,
+            failed,
+            withheld: twins.withheld,
+            inheritance: crate::response::exec::inheritance_of(&attached),
+        }
+    }
+
+    /// The inherit-only program and its twin have stand-ins the verifier
+    /// rejects, and `--test-reject-program` accepts both names. Without the
+    /// switch no hook loads anything but its own program, and a name that
+    /// is not a lineage writer's reaches every hook unchanged.
+    #[test]
+    fn inherit_programs_have_test_stand_ins() {
+        let g = OPTIONAL_LSM
+            .iter()
+            .find(|g| g.name == INHERIT_GROUP)
+            .expect("no inherit group");
+        let (h, twin) = (g.hooks[0], g.twins[0]);
+        assert_eq!(h.test_reject, Some("test_verifier_reject"));
+        assert_eq!(twin.test_reject, Some("test_reject_fentry"));
+        for name in [INHERIT_TASK_ALLOC, INHERIT_TWIN] {
+            assert!(TEST_REJECT_HOOKS.contains(&name), "{name} missing");
+        }
+        for hook in all_hooks() {
+            assert_eq!(test_reject_for(hook.name, None), None, "{}", hook.name);
+            assert_eq!(hook.program_for(None), hook.program, "{}", hook.name);
+            for other in ["file_open", CLOSE_OBSERVER_REJECT] {
+                assert_eq!(test_reject_for(hook.name, Some(other)), Some(other));
+            }
+            // Only a lineage writer reads a lineage writer's name as its own.
+            if !TASK_ALLOC_WRITERS.contains(&hook.name) {
+                for writer in TASK_ALLOC_WRITERS {
+                    assert_eq!(test_reject_for(hook.name, Some(writer)), Some(writer));
+                }
+            }
+        }
+        // The fork deny's own switch is as it was: it alone is rejected.
+        assert_eq!(
+            test_reject_for(INHERIT_TASK_ALLOC, Some(RESP_TASK_ALLOC)),
+            Some(RESP_TASK_ALLOC)
+        );
+        assert_eq!(
+            test_reject_for(INHERIT_TWIN, Some(INHERIT_TASK_ALLOC)),
+            Some(INHERIT_TASK_ALLOC)
+        );
+    }
+
+    /// `--test-reject-program inherit_task_alloc` at T2: the fork deny and
+    /// the inherit-only program are both attempted and rejected, the tier
+    /// is kept, and the twin takes over where the kernel fits it.
+    #[test]
+    fn rejected_inherit_program_falls_back_to_the_twin() {
+        let reject = Some(INHERIT_TASK_ALLOC);
+        let s = start_rejecting(Tier::T2, (6, 8, 0), reject);
+        for hook in TASK_ALLOC_WRITERS {
+            assert!(s.tried.contains(&hook), "{hook} not attempted: {s:?}");
+        }
+        assert_eq!(s.tier, Tier::T2);
+        assert_eq!(s.failed, [RESP_TASK_ALLOC, INHERIT_TASK_ALLOC]);
+        assert!(s.withheld.is_empty());
+        assert_eq!(s.inheritance, [INHERIT_TWIN, "sched_process_fork"]);
+
+        // Below 6.4 the twin is withheld, not failed: the fork program alone.
+        let s = start_rejecting(Tier::T2, (5, 14, 0), reject);
+        assert_eq!(s.failed, [RESP_TASK_ALLOC, INHERIT_TASK_ALLOC]);
+        assert!(!s.tried.contains(&INHERIT_TWIN), "{s:?}");
+        assert_eq!(s.withheld, [INHERIT_TWIN]);
+        assert_eq!(s.inheritance, ["sched_process_fork"]);
+    }
+
+    /// `--test-reject-program security_task_alloc`: every lineage writer at
+    /// `task_alloc` that is attempted is rejected, at T2 and below, and the
+    /// fork program alone is left.
+    #[test]
+    fn rejected_inherit_twin_leaves_the_fork_program_alone() {
+        let reject = Some(INHERIT_TWIN);
+        let s = start_rejecting(Tier::T2, (6, 8, 0), reject);
+        assert_eq!(s.tier, Tier::T2);
+        assert_eq!(s.failed, TASK_ALLOC_WRITERS);
+        assert_eq!(s.inheritance, ["sched_process_fork"]);
+
+        for tier in [Tier::T1, Tier::T0] {
+            let s = start_rejecting(tier, (6, 8, 0), reject);
+            assert!(s.tried.contains(&INHERIT_TWIN), "{tier:?}: {s:?}");
+            assert_eq!(s.failed, [INHERIT_TWIN], "{tier:?}");
+            assert_eq!(s.inheritance, ["sched_process_fork"], "{tier:?}");
+        }
+
+        let s = start_rejecting(Tier::T2, (5, 14, 0), reject);
+        assert_eq!(s.failed, [RESP_TASK_ALLOC, INHERIT_TASK_ALLOC]);
+        assert_eq!(s.withheld, [INHERIT_TWIN]);
+    }
+
+    /// The rejection is a failed attach, not `--test-no-inherit-program`:
+    /// the group stays in the list and its hook is attempted. The fork
+    /// deny's own switch and a start without one are as before.
+    #[test]
+    fn inherit_rejection_is_not_the_no_inherit_switch() {
+        let t = TestSwitches {
+            reject_program: Some(INHERIT_TASK_ALLOC.to_string()),
+            ..TestSwitches::default()
+        };
+        assert!(!t.no_inherit_program);
+        assert!(optional_groups(&t).iter().any(|g| g.name == INHERIT_GROUP));
+
+        let s = start_rejecting(Tier::T2, (6, 8, 0), None);
+        assert!(!s.tried.contains(&INHERIT_TASK_ALLOC), "{s:?}");
+        assert!(s.failed.is_empty(), "{s:?}");
+        assert_eq!(s.inheritance, [RESP_TASK_ALLOC, "sched_process_fork"]);
+
+        let s = start_rejecting(Tier::T2, (6, 8, 0), Some(RESP_TASK_ALLOC));
+        assert_eq!(s.failed, [RESP_TASK_ALLOC]);
+        assert_eq!(s.inheritance, [INHERIT_TASK_ALLOC, "sched_process_fork"]);
+    }
+
+    /// The inherit-only programs touch the lineage task storage and no
+    /// other map: no marks, no ring buffer, no counter.
+    #[test]
+    fn inherit_only_programs_reference_the_lineage_storage_only() {
+        use trueroot_common::maps;
+        let refs = map_references(EBPF_OBJ);
+        for program in ["trueroot_ifork", "trueroot_iforkf"] {
+            let mut got = refs.get(program).cloned().unwrap_or_default();
+            got.dedup();
+            assert_eq!(got, [maps::TASK_LINEAGE], "{program}");
+        }
     }
 
     /// W3 Task 13: `fim_observe` runs in every W1 file program, so each of
@@ -3842,5 +5126,142 @@ mod tests {
                 ..g
             })
         );
+    }
+
+    fn xok_tried(
+        params: impl Fn(&str) -> Result<usize, String>,
+        fails: &[&str],
+    ) -> (XokOutcome<()>, Vec<&'static str>) {
+        let mut tried = Vec::new();
+        let out = attach_xok(None, params, |hook, program| {
+            tried.push(program);
+            if fails.contains(&program) {
+                Err(rejected(hook))
+            } else {
+                Ok(())
+            }
+        });
+        (out, tried)
+    }
+
+    #[test]
+    fn xok_candidates_are_fexit_programs_on_their_own_names() {
+        let funcs: Vec<&str> = XOK.iter().map(|(h, _)| h.name).collect();
+        assert_eq!(funcs, ["bprm_execve", "bprm_execve", "begin_new_exec"]);
+        for (h, _) in XOK {
+            assert!(XOK_FUNCS.contains(&h.name), "{}", h.name);
+            assert!(
+                matches!(h.attach, Attach::FExit(f) if f == h.name),
+                "{}",
+                h.name
+            );
+            assert!(
+                h.program.starts_with("trueroot_") && h.program.len() <= 15,
+                "{}",
+                h.program
+            );
+        }
+        // A link is pinned under its hook's name: none may be taken.
+        let taken = CORE
+            .iter()
+            .chain(LSM)
+            .chain(AUDIT)
+            .chain(NET)
+            .chain(FIM)
+            .chain(CLOSE_OBSERVERS)
+            .chain(
+                OPTIONAL_LSM
+                    .iter()
+                    .flat_map(|g| g.hooks.iter().chain(g.twins)),
+            );
+        for h in taken {
+            assert!(!XOK_FUNCS.contains(&h.name), "{}", h.name);
+        }
+    }
+
+    /// The program is picked by how many parameters `bprm_execve` has:
+    /// the return value sits in the context slot after them.
+    #[test]
+    fn xok_program_follows_the_prototype() {
+        let (out, tried) = xok_tried(|_| Ok(1), &[]);
+        assert_eq!(out.attached, Some(("bprm_execve", ())));
+        assert_eq!(tried, ["trueroot_xok"]);
+        assert!(out.off.is_none());
+
+        let (out, tried) = xok_tried(|f| Ok(if f == "bprm_execve" { 4 } else { 1 }), &[]);
+        assert_eq!(out.attached, Some(("bprm_execve", ())));
+        assert_eq!(tried, ["trueroot_xok4"]);
+        assert!(out.off.is_none());
+    }
+
+    #[test]
+    fn xok_falls_back_to_begin_new_exec() {
+        // A prototype no program fits: nothing is loaded against it.
+        let (out, tried) = xok_tried(|f| Ok(if f == "bprm_execve" { 2 } else { 1 }), &[]);
+        assert_eq!(out.attached, Some(("begin_new_exec", ())));
+        assert_eq!(tried, ["trueroot_xbne"]);
+        assert!(out.off.is_none());
+
+        // Not in BTF (inlined, or renamed).
+        let (out, tried) = xok_tried(
+            |f| match f {
+                "bprm_execve" => Err("no such function".to_string()),
+                _ => Ok(1),
+            },
+            &[],
+        );
+        assert_eq!(out.attached, Some(("begin_new_exec", ())));
+        assert_eq!(tried, ["trueroot_xbne"]);
+
+        // In BTF, and the kernel refuses the attach.
+        let (out, tried) = xok_tried(|_| Ok(1), &["trueroot_xok"]);
+        assert_eq!(out.attached, Some(("begin_new_exec", ())));
+        assert_eq!(tried, ["trueroot_xok", "trueroot_xbne"]);
+        assert!(out.off.is_none());
+    }
+
+    /// Review finding 3: the candidates are alternatives for one check,
+    /// not hooks an event class listens on. With none attached the check
+    /// is off for one stated reason, and no hook is listed as failed.
+    #[test]
+    fn xok_none_is_one_reason_and_no_failed_hook() {
+        let (out, tried) = xok_tried(
+            |f| match f {
+                "bprm_execve" => Ok(3),
+                _ => Ok(1),
+            },
+            &["trueroot_xbne"],
+        );
+        assert_eq!(out.attached, None);
+        assert_eq!(tried, ["trueroot_xbne"]);
+        let off = out.off.expect("a reason");
+        assert!(off.starts_with("the cross-hook exec count is off"), "{off}");
+        assert!(off.contains("bprm_execve has 3 parameters"), "{off}");
+        assert!(off.contains("verifier rejected begin_new_exec"), "{off}");
+        assert!(off.contains("tier unchanged"), "{off}");
+    }
+
+    /// `--test-reject-program bprm_execve`: the fallback is what attaches,
+    /// whichever prototype the kernel has, and nothing is reported.
+    #[test]
+    fn xok_test_reject_forces_the_fallback() {
+        for n in [1, 4] {
+            let mut tried = Vec::new();
+            let out = attach_xok(
+                Some("bprm_execve"),
+                |f| Ok(if f == "bprm_execve" { n } else { 1 }),
+                |hook, program| {
+                    tried.push(program);
+                    if program == "test_reject_fexit" {
+                        Err(rejected(hook))
+                    } else {
+                        Ok(())
+                    }
+                },
+            );
+            assert_eq!(tried, ["test_reject_fexit", "trueroot_xbne"]);
+            assert_eq!(out.attached, Some(("begin_new_exec", ())));
+            assert!(out.off.is_none());
+        }
     }
 }

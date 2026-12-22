@@ -24,6 +24,7 @@ use super::lineage::{
     install_fixtures, show,
 };
 use super::loader::{fresh, start_ready};
+use super::prevention::LT_HEAD;
 use super::{Scenario, T2_LEGS};
 use crate::ctx::{CONFIG_PATH, Ctx, DaemonGuard};
 
@@ -51,6 +52,11 @@ pub const SCENARIOS: &[Scenario] = &[
         "k1_denials_continue_after_sigkill",
         T2_LEGS,
         k1_denials_continue_after_sigkill,
+    ),
+    s(
+        "plan_predicts_enforced_denials",
+        T2_LEGS,
+        plan_predicts_enforced_denials,
     ),
 ];
 
@@ -212,7 +218,7 @@ pub(super) fn apply(ctx: &Ctx, file: &str) -> Result<u64> {
 // Scenarios
 
 /// Shipped policy: an AGENT-tagged `cat` of the canary is reported, in
-/// audit mode, and succeeds (on ubuntu2404-nolsm via the fentry hook).
+/// audit mode, and succeeds (on `T1_LEGS` via the fentry hook).
 fn trivial_audit_rule_fires(ctx: &Ctx) -> Result<()> {
     let d = begin(ctx, "", None)?;
     let e = agent_opens_canary(ctx)?;
@@ -455,7 +461,7 @@ id = "pa.deny"
 object_class = "pa"
 tags = ["AGENT"]
 action = "deny"
-except_openers = ["/usr/bin/head"]
+except_openers = ["/run/lt-pm/opener/head"]
 
 [[rule]]
 id = "pa.allow"
@@ -483,11 +489,17 @@ tags = ["AGENT"]
 action = "allow"
 "#;
 
+/// The opener [`PARITY_POLICY`] does not except. The one it does is
+/// [`LT_HEAD`], a copy: openers are told apart by inode, and on Ubuntu 26.04
+/// `/usr/bin/cat` and `/usr/bin/head` are the same inode.
+const CAT: &str = "/usr/bin/cat";
+
 struct Combo {
     /// Shell that gives the opener its tags (`plain`: untagged `/bin/sh`).
     shell: &'static str,
     /// The tags the opener gets from `shell`.
     tags: u32,
+    /// The opener's executable.
     tool: &'static str,
     class: &'static str,
     /// The rule `evaluate` must pick (`None`: no match).
@@ -498,70 +510,70 @@ const COMBOS: &[Combo] = &[
     Combo {
         shell: "agent",
         tags: tags::AGENT,
-        tool: "cat",
+        tool: CAT,
         class: "pa",
         want: Some(("pa.deny", Mode::Audit)),
     },
     Combo {
         shell: "agent",
         tags: tags::AGENT,
-        tool: "head",
+        tool: LT_HEAD,
         class: "pa",
         want: None,
     },
     Combo {
         shell: "pmsh",
         tags: tags::PKG_MANAGER,
-        tool: "cat",
+        tool: CAT,
         class: "pa",
         want: Some(("pa.allow", Mode::Audit)),
     },
     Combo {
         shell: "agent+pmsh",
         tags: tags::AGENT | tags::PKG_MANAGER,
-        tool: "head",
+        tool: LT_HEAD,
         class: "pa",
         want: Some(("pa.allow", Mode::Audit)),
     },
     Combo {
         shell: "plain",
         tags: 0,
-        tool: "cat",
+        tool: CAT,
         class: "pa",
         want: None,
     },
     Combo {
         shell: "agent",
         tags: tags::AGENT,
-        tool: "cat",
+        tool: CAT,
         class: "pb",
         want: Some(("pb.enforce", Mode::Enforce)),
     },
     Combo {
         shell: "npm",
         tags: tags::PKG_INSTALL,
-        tool: "cat",
+        tool: CAT,
         class: "pb",
         want: Some(("pb.audit", Mode::Audit)),
     },
     Combo {
         shell: "pmsh",
         tags: tags::PKG_MANAGER,
-        tool: "cat",
+        tool: CAT,
         class: "pb",
         want: None,
     },
     Combo {
         shell: "agent",
         tags: tags::AGENT,
-        tool: "cat",
+        tool: CAT,
         class: "pc",
         want: Some(("pc.allow", Mode::Audit)),
     },
     Combo {
         shell: "plain",
         tags: 0,
-        tool: "head",
+        tool: LT_HEAD,
         class: "pc",
         want: None,
     },
@@ -572,6 +584,7 @@ const COMBOS: &[Combo] = &[
 /// `trueroot_policy::evaluate` on the same policy compiled in the VM.
 fn kernel_matches_userspace_evaluator(ctx: &Ctx) -> Result<()> {
     let d = begin(ctx, "", None)?;
+    copy_exe("/usr/bin/head", LT_HEAD, 0o755)?;
     let mut files = Vec::new();
     for (i, c) in COMBOS.iter().enumerate() {
         let f = format!("{WORK}/{}/{i}", c.class);
@@ -606,7 +619,7 @@ fn kernel_matches_userspace_evaluator(ctx: &Ctx) -> Result<()> {
 
     for (i, (c, f)) in COMBOS.iter().zip(&files).enumerate() {
         let object = fsid::inode_key_for(Path::new(f))?;
-        let opener: InodeKey = fsid::inode_key_for(Path::new(&format!("/usr/bin/{}", c.tool)))?;
+        let opener: InodeKey = fsid::inode_key_for(Path::new(c.tool))?;
         let class_id = compiled
             .obj_class
             .iter()
@@ -654,6 +667,21 @@ object_class = "trueroot-canary"
 tags = ["AGENT", "PKG_INSTALL", "ORPHAN_OF"]
 action = "deny"
 mode = "enforce"
+"#;
+
+/// The shipped default policy, `crates/trueroot/assets/policy.toml`, and
+/// its canary rule: [`ENFORCE_POLICY`] but for the id and the mode.
+const SHIPPED_POLICY: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../trueroot/assets/policy.toml"
+));
+const SHIPPED_CANARY_RULE: &str = r#"
+[[rule]]
+id = "audit.canary"
+object_class = "trueroot-canary"
+tags = ["AGENT", "PKG_INSTALL", "ORPHAN_OF"]
+action = "deny"
+mode = "audit"
 "#;
 
 /// K1: denial needs no live daemon until the heartbeat goes stale, then
@@ -738,6 +766,138 @@ fn explain_end_to_end(ctx: &Ctx) -> Result<()> {
     for want in ["audit.canary", "trueroot-canary", "/usr/local/bin/lt-agent"] {
         ensure!(stdout.contains(want), "explain stdout lacks {want:?}");
     }
+    end(d)
+}
+
+/// `trueroot plan` end to end: an audited open is recorded with its
+/// opener, `plan` with an enforcing candidate lists it under the candidate's
+/// rule without touching the policy directory, and applying that candidate
+/// then denies the same open.
+fn plan_predicts_enforced_denials(ctx: &Ctx) -> Result<()> {
+    let d = begin(ctx, "enforce_enabled = true\n", None)?;
+    let e = agent_opens_canary(ctx)?;
+    ensure!(
+        effective(&e) == Some(Effective::Audit),
+        "the shipped rule audits: {}",
+        show(&e)
+    );
+    // The shipped policy with its canary rule in enforce mode. Every class
+    // stays as it is: a rule's signature covers all of them.
+    let candidate = format!("{WORK}/candidate.toml");
+    ensure!(
+        SHIPPED_POLICY.contains(SHIPPED_CANARY_RULE),
+        "the shipped policy's canary rule changed"
+    );
+    write(
+        &candidate,
+        &SHIPPED_POLICY.replacen(SHIPPED_CANARY_RULE, ENFORCE_POLICY, 1),
+    )?;
+
+    // The store is written by the daemon, so the read is retried briefly.
+    let args = [
+        "plan",
+        "--since",
+        "10m",
+        "--policy",
+        candidate.as_str(),
+        "--json",
+        "--config",
+        CONFIG_PATH,
+    ];
+    // The candidate's canary rule in a list of the report.
+    let canary = |list: &serde_json::Value| {
+        list.as_array()
+            .and_then(|rules| rules.iter().find(|r| r["rule"] == "enforce.canary"))
+            .cloned()
+            .unwrap_or_default()
+    };
+    let records = |v: &serde_json::Value| canary(&v["rules"])["records"].as_u64().unwrap_or(0);
+    let recorded = |v: &serde_json::Value| {
+        canary(&v["evidence"]["rules"])["recorded_reports"]
+            .as_u64()
+            .unwrap_or(0)
+    };
+    // The group that ends at this scenario's open. The store outlives the
+    // daemon, so the window also holds the canary opens of scenarios that
+    // ran earlier in the same VM, and the largest group may be theirs.
+    let own = |v: &serde_json::Value| {
+        canary(&v["rules"])["groups"]
+            .as_array()
+            .and_then(|groups| {
+                groups
+                    .iter()
+                    .find(|g| g["last"].as_str().and_then(|t| t.parse().ok()) == Some(e.timestamp))
+            })
+            .cloned()
+            .unwrap_or_default()
+    };
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let (out, report) = loop {
+        let out = ctx.trueroot_cli(&args);
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
+        if (!own(&report).is_null() && recorded(&report) > 0) || Instant::now() >= deadline {
+            break (out, report);
+        }
+        sleep(Duration::from_millis(100));
+    };
+    println!("{report:#}");
+    // 1: the daemon has just started, so the record does not cover the
+    // ten minutes asked for.
+    ensure!(
+        matches!(out.status.code(), Some(0 | 1)),
+        "plan exited {}: {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let rule = &canary(&report["rules"]);
+    ensure!(
+        rule["rule"] == "enforce.canary" && rule["mode"] == "enforce" && records(&report) > 0,
+        "plan does not list the open under the candidate's rule: {rule}"
+    );
+    let group = &own(&report);
+    ensure!(
+        !group.is_null(),
+        "no group ends at the open of {}: {rule}",
+        e.timestamp
+    );
+    ensure!(
+        group["path"] == CANARY
+            && group["hook"] == "file_open"
+            && group["recorded"]["audit"].as_u64() > Some(0)
+            && group["executable"]
+                .as_str()
+                .is_some_and(|x| x.ends_with("/cat")),
+        "group: {group}"
+    );
+    // This daemon records the opener, so nothing is assumed.
+    ensure!(
+        group["opener_assumed"] == false && report["opener_assumed"] == 0,
+        "the opener was not recorded: {group}"
+    );
+    // The candidate differs from the shipped policy in the canary rule's
+    // id and mode only, which no signature covers: the daemon's coverage
+    // reports list the rule's signature, so `plan` reads it as recorded.
+    let watch = &canary(&report["evidence"]["rules"]);
+    ensure!(
+        watch["rule"] == "enforce.canary" && recorded(&report) > 0,
+        "no coverage report lists the rule as recorded: {}",
+        report["evidence"]
+    );
+    // `plan` reads: nothing was handed to the daemon.
+    for name in ["active.toml", "pending.toml"] {
+        ensure!(
+            !Path::new(&format!("{POLICY_DIR}/{name}")).exists(),
+            "plan left {POLICY_DIR}/{name}"
+        );
+    }
+
+    // What `plan` predicted happens once the candidate is in force.
+    apply(ctx, &candidate)?;
+    let (_, code, err) = sh_in(AGENT, CAT_CANARY)?;
+    ensure!(
+        code != 0 && err.contains("Permission denied"),
+        "the candidate is enforced, want EACCES; cat exited {code}: {err}"
+    );
     end(d)
 }
 

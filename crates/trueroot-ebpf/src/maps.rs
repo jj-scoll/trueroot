@@ -24,11 +24,11 @@ use trueroot_common::net::{
     NetCtl, RawDnsLearn, net_stat,
 };
 use trueroot_common::{
-    ArgKey, CatalogueEntry, DirClass, EventHeader, ExecScratch, FimWatch, FlagKey, GuardTest,
-    InodeKey, IsoAllowKey, IsolationState, LAUNCH_PARENTS_MAX, LAUNCH_UNITS_MAX, LaunchCfg,
-    NAMED_MAX, NameKey, OpenerKey, RuleSet, SelfId, SelfSeen, SelfSeenKey, SessionMark, SessionRef,
-    TaskLineage, UNTAGGED_OBJ_MAX, UnitKey, UntaggedEntry, WEB_UNITS_MAX, WebUnitKey, config_idx,
-    drop_idx, iso_stat,
+    ArgKey, AvDenyEntry, CatalogueEntry, DirClass, EventHeader, ExecScratch, FimWatch, FlagKey,
+    GuardTest, InodeKey, IsoAllowKey, IsolationState, LAUNCH_PARENTS_MAX, LAUNCH_UNITS_MAX,
+    LaunchCfg, NAMED_MAX, NameKey, OpenerKey, RuleSet, SelfId, SelfSeen, SelfSeenKey, SessionMark,
+    SessionRef, TaskLineage, UNTAGGED_OBJ_MAX, UnitKey, UntaggedEntry, WEB_UNITS_MAX, WebUnitKey,
+    av_config_idx, av_drop_idx, config_idx, drop_idx, iso_stat, xcount,
 };
 
 /// Lineage per task (BPF task storage). aya-ebpf 0.3 has no `TaskStorage`
@@ -111,6 +111,15 @@ pub static DROPS: PerCpuArray<u64, { drop_idx::LEN as usize }> = PerCpuArray::ne
 /// userspace receives is a record reserved and never delivered.
 #[btf_map]
 pub static SEQ: PerCpuArray<u64, 1> = PerCpuArray::new();
+
+/// The cross-hook counts, indexed by `xcount` (item 8 C): execs counted on
+/// a BPF trampoline and by the tracepoint program, which userspace
+/// compares. A shared `Array`, bumped atomically: the verifier inlines its
+/// lookup in a JITed program, so the increment calls no helper that a hook
+/// on `bpf_map_lookup_elem` could filter (a per-CPU array's lookup is a
+/// call on 6.1 and 6.8).
+#[btf_map]
+pub static XCOUNT: Array<u64, { xcount::LEN as usize }> = Array::new();
 
 /// `HEARTBEAT[0]`: `CLOCK_BOOTTIME` ns of the daemon's last beat.
 #[btf_map]
@@ -210,11 +219,6 @@ pub static SELF_SEEN: LruHashMap<SelfSeenKey, SelfSeen, 4096> = LruHashMap::new(
 #[btf_map]
 pub static ARGV_WORK: PerCpuArray<ArgvWork, 1> = PerCpuArray::new();
 
-/// The `NAMED` key `policy::suffix_hit` builds. On the stack it took
-/// `file_open`'s three frames to 544 bytes on debian12 (limit 512).
-#[btf_map]
-pub static SUFFIX_KEY: PerCpuArray<NameKey, 1> = PerCpuArray::new();
-
 /// W3. Watched objects by inode (plan D5: 16 384).
 #[btf_map]
 pub static FIM_INODE: HashMap<InodeKey, FimWatch, 16384> = HashMap::new();
@@ -223,7 +227,8 @@ pub static FIM_INODE: HashMap<InodeKey, FimWatch, 16384> = HashMap::new();
 #[btf_map]
 pub static FIM_DIR: HashMap<InodeKey, FimWatch, 4096> = HashMap::new();
 
-// W5 (response). Nothing reads or writes these yet.
+// W5 (response). `trueroot_rfork` (`response.rs`) reads `RESP_ACTIVE` and
+// reads and counts in `RESP_SESSIONS`; no program touches the rest yet.
 
 /// `RESP_ACTIVE[0]`: the number of rows in `RESP_SESSIONS`.
 #[btf_map]
@@ -251,6 +256,22 @@ pub static ISO_STATS: PerCpuArray<u64, { iso_stat::LEN as usize }> = PerCpuArray
 /// exist, so the sample is the first 64.
 #[btf_map]
 pub static ISO_SAMPLE: HashMap<IsoAllowKey, u64, 64> = HashMap::new();
+
+// W2 (antivirus).
+/// The files a scan found bad, with the change time and size it saw.
+/// Written by the daemon in enforce mode only; never LRU, so a full table
+/// is a failed insert the daemon counts.
+#[btf_map]
+pub static AV_DENY: HashMap<InodeKey, AvDenyEntry, 4096> = HashMap::new();
+
+/// Antivirus settings, indexed by `av_config_idx`. All 0 (audit) until the
+/// daemon writes them.
+#[btf_map]
+pub static AV_CONFIG: Array<u64, { av_config_idx::LEN as usize }> = Array::new();
+
+/// Per-CPU antivirus counters, indexed by `av_drop_idx`.
+#[btf_map]
+pub static AV_DROPS: PerCpuArray<u64, { av_drop_idx::LEN as usize }> = PerCpuArray::new();
 
 // W4 (network). Never LRU: a full map is a counted failed insert
 // (`NET_STATS`), not a silent eviction.

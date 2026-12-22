@@ -34,9 +34,14 @@ pub const CLAIMS: &[(&str, &[&str])] = &[
         "coverage",
         &["crates/trueroot-vmtest/src/scenarios/coverage.rs"],
     ),
+    // `trueroot plan` runs only in `plan_predicts_enforced_denials`.
     (
         "policy",
-        &["crates/trueroot-vmtest/src/scenarios/policy.rs"],
+        &[
+            "crates/trueroot-vmtest/src/scenarios/policy.rs",
+            "crates/trueroot/src/cli/plan.rs",
+            "crates/trueroot/src/replay.rs",
+        ],
     ),
     // `ecs.rs` imports helpers from `failure.rs`, so ecs claims it too.
     (
@@ -57,6 +62,7 @@ pub const CLAIMS: &[(&str, &[&str])] = &[
             "crates/trueroot-vmtest/src/scenarios/sigma.rs",
             "crates/trueroot/src/detect/",
             "crates/trueroot/src/cli/sigma.rs",
+            "crates/trueroot/assets/sigma/linpeas/",
         ],
     ),
     // The AV manager only runs when `av_enabled` is set.
@@ -108,13 +114,20 @@ pub const CLAIMS: &[(&str, &[&str])] = &[
     ),
     (
         "prevention",
-        &["crates/trueroot-vmtest/src/scenarios/prevention.rs"],
+        &[
+            "crates/trueroot-vmtest/src/scenarios/prevention.rs",
+            "crates/trueroot-vmtest/src/suffix_race.rs",
+            // `alive`, which `response.rs` uses too.
+            "crates/trueroot-vmtest/src/bench/arms.rs",
+        ],
     ),
     // The web scenarios start the `webd` fixture and install the web pack.
     (
         "response",
         &[
             "crates/trueroot-vmtest/src/scenarios/response.rs",
+            "crates/trueroot-vmtest/src/bomb.rs",
+            "crates/trueroot-vmtest/src/bench/arms.rs",
             "crates/trueroot/src/cli/response.rs",
         ],
     ),
@@ -124,6 +137,15 @@ pub const CLAIMS: &[(&str, &[&str])] = &[
             "crates/trueroot-vmtest/src/scenarios/web.rs",
             "crates/trueroot-vmtest/src/webd.rs",
             "crates/trueroot/assets/sigma/web/",
+        ],
+    ),
+    // Starts the daemon from the profile with every pack installed.
+    (
+        "server_profile",
+        &[
+            "crates/trueroot-vmtest/src/scenarios/server_profile.rs",
+            "packaging/profiles/",
+            "crates/trueroot/assets/sigma/",
         ],
     ),
     (
@@ -152,6 +174,9 @@ pub const RUN_ALL: &[&str] = &[
     // The rest of the daemon: each of these runs in every scenario's daemon
     // (event pipeline, sinks, status, loader, maps, the always-on flow
     // tracker) or is called from `daemon.rs`.
+    // Every daemon start writes `AV_CONFIG` and, where the `av` hook
+    // attached, takes the deny table, with the antivirus on or off.
+    "crates/trueroot/src/av/kernel.rs",
     "crates/trueroot/src/boot_assess.rs",
     "crates/trueroot/src/btf.rs",
     "crates/trueroot/src/canary.rs",
@@ -164,7 +189,10 @@ pub const RUN_ALL: &[&str] = &[
     "crates/trueroot/src/entity.rs",
     "crates/trueroot/src/forward.rs",
     "crates/trueroot/src/heartbeat.rs",
+    "crates/trueroot/src/identity.rs",
+    "crates/trueroot/src/integrity.rs",
     "crates/trueroot/src/kallsyms.rs",
+    "crates/trueroot/src/kernel_fix.rs",
     "crates/trueroot/src/kernel_maps.rs",
     "crates/trueroot/src/loader.rs",
     "crates/trueroot/src/net_flows.rs",
@@ -174,6 +202,8 @@ pub const RUN_ALL: &[&str] = &[
     "crates/trueroot/src/pipeline.rs",
     "crates/trueroot/src/policy_maps.rs",
     "crates/trueroot/src/probe.rs",
+    "crates/trueroot/src/redact.rs",
+    "crates/trueroot/src/resources.rs",
     "crates/trueroot/src/ring_seq.rs",
     "crates/trueroot/src/secure.rs",
     "crates/trueroot/src/seed.rs",
@@ -183,6 +213,7 @@ pub const RUN_ALL: &[&str] = &[
     "crates/trueroot/src/task_storage.rs",
     "crates/trueroot/src/token_bucket.rs",
     "crates/trueroot/src/watchdog.rs",
+    "crates/trueroot/src/xcheck.rs",
     "crates/trueroot/src/cli/coverage.rs",
     "crates/trueroot/src/cli/enable_lsm.rs",
     "crates/trueroot/src/cli/enforce.rs",

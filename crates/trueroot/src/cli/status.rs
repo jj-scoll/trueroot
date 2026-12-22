@@ -1,4 +1,5 @@
-//! `trueroot status [--json]`: render `run_dir/status.json`.
+//! `trueroot status [--json] [--expect-tier <T0|T1|T2>]`: render
+//! `run_dir/status.json`.
 //!
 //! Exit 0 when the daemon is alive at T2 with a healthy pipeline, 1 when
 //! alive below T2 or with an unhealthy pipeline (not started, a thread died,
@@ -7,6 +8,9 @@
 //! that is configured and not running, 3 when it is not running (no status
 //! file, or its pid is dead). Drop and scanner counters never affect the
 //! exit code.
+//!
+//! `--expect-tier` replaces the T2 in that rule: 0 at that tier or better.
+//! It also exits 1 until the daemon's first heartbeat.
 
 use std::fmt::Write as _;
 use std::fs;
@@ -16,11 +20,12 @@ use std::path::Path;
 use super::{EXIT_ERROR, EXIT_NOT_RUNNING, EXIT_PERMISSION, sanitize};
 use crate::clock::{Clock, SystemClock};
 use crate::config::Config;
+use crate::kernel_fix::Verdict;
 use crate::probe::{self, Tier, TierDecision};
 use crate::status::{self, EcsStatus, SigmaStatus, Status};
 use crate::watchdog;
 
-pub fn run(cfg: &Config, json: bool) -> u8 {
+pub fn run(cfg: &Config, json: bool, expect_tier: Option<Tier>) -> u8 {
     let path = cfg.run_dir.join(status::FILE_NAME);
     let raw = match fs::read(&path) {
         Ok(r) => r,
@@ -77,7 +82,9 @@ pub fn run(cfg: &Config, json: bool) -> u8 {
     }
     // A hung daemon (pid alive, heartbeat older than the timeout) is not
     // healthy: it exits like a daemon below T2.
-    let stale = age_ns.is_some_and(|ns| ns / 1_000_000_000 > cfg.heartbeat_timeout_s);
+    let stale = age_ns.map_or(expect_tier.is_some(), |ns| {
+        ns / 1_000_000_000 > cfg.heartbeat_timeout_s
+    });
     let p = &st.pipeline;
     let ecs_unhealthy = p.ecs.as_ref().is_some_and(|e| !e.open || e.last_write_full);
     let forward_unhealthy = p
@@ -93,7 +100,18 @@ pub fn run(cfg: &Config, json: bool) -> u8 {
         !p.started || !p.alive || ecs_unhealthy || forward_unhealthy || sigma_unhealthy;
     // A configured scanner that is not running; its counters never count.
     let scanner_unhealthy = st.scanner.as_ref().is_some_and(|s| s.state != "running");
-    u8::from(tier != Tier::T2 || stale || pipeline_unhealthy || scanner_unhealthy)
+    let below = rank(tier) < rank(expect_tier.unwrap_or(Tier::T2));
+    u8::from(below || stale || pipeline_unhealthy || scanner_unhealthy)
+}
+
+/// Tiers in order, the best highest.
+fn rank(t: Tier) -> u8 {
+    match t {
+        Tier::T2 => 3,
+        Tier::T1 => 2,
+        Tier::T0 => 1,
+        Tier::Tx => 0,
+    }
 }
 
 fn not_running(json: bool, why: &str) -> u8 {
@@ -151,6 +169,14 @@ pub fn render(st: &Status, d: &TierDecision, age_ns: Option<u64>, timeout_s: u64
     let _ = writeln!(out, "{}", sanitize(&probe::status_line(d)));
     for r in &d.reasons {
         let _ = writeln!(out, "reason: {}", sanitize(r));
+    }
+    if let Some(k) = &st.kernel_check {
+        let verdict = match k.verdict {
+            Verdict::Fixed => "fixed",
+            Verdict::Affected => "AFFECTED",
+            Verdict::Unknown => "unknown",
+        };
+        let _ = writeln!(out, "kernel check: {verdict}: {}", sanitize(&k.detail));
     }
     let _ = writeln!(out, "pid: {}", st.pid);
     match age_ns {
@@ -261,6 +287,13 @@ pub fn render(st: &Status, d: &TierDecision, age_ns: Option<u64>, timeout_s: u64
             sanitize(&s.strict),
             s.backlog,
             s.unscanned.total()
+        );
+    } else {
+        // Off is a setting, not a fault: the `av` group is attached only
+        // while the antivirus is enabled.
+        let _ = writeln!(
+            out,
+            "antivirus: disabled (av_enabled = false); its kernel hook is not attached"
         );
     }
     match &st.fim {

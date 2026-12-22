@@ -22,13 +22,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use trueroot_common::{
-    EventHeader, InodeKey, RawExec, RawExit, RawFork, RawLaunchGuard, RawPolicyMatch,
-    RawSelfProtection, SessionRef, guard_flag, hook_bit, match_kind, self_flag, self_hook,
-    self_proc, tags as tagbits,
+    EventHeader, InodeKey, RawAvHit, RawExec, RawExit, RawFork, RawLaunchGuard, RawPolicyMatch,
+    RawSelfProtection, SessionRef, av_hit_kind, guard_flag, hook_bit, match_kind, self_flag,
+    self_hook, self_proc, tags as tagbits,
 };
 use trueroot_events::{
-    ArgvSource, Effective, EntityId, Event, EventId, File, GuardInfo, Lineage, MatchKind, Mode,
-    Parent, Process, Rule, SelfProtInfo, Tag, TagOrigin, User,
+    ArgvSource, AvAction, Effective, EntityId, Event, EventId, File, GuardInfo, Lineage, MatchKind,
+    Mode, Opener, Parent, Process, Rule, Scan, SelfProtInfo, Tag, TagOrigin, User, severity,
 };
 use trueroot_policy::{SELF_CLASS, SELF_RULE};
 // W4 (network).
@@ -565,6 +565,7 @@ impl EntityCache {
             RawEvent::LaunchGuard(g) => self.launch_guard(&g, clock),
             RawEvent::SelfProtection(s) => self.self_protection(&s, clock),
             RawEvent::NetConn(n) => self.net_conn(&n, clock),
+            RawEvent::AvHit(a) => return self.av_hit(&a, clock),
             RawEvent::FileChange(_) => return None,
         })
     }
@@ -989,6 +990,12 @@ impl EntityCache {
         // distinguishable from the normal reason set below.
         // 0 is what a program from before the hook field wrote: `file_open`.
         lineage.hook = hook_bit::name(m.hook).map(str::to_owned);
+        // What `except_openers` was matched against; `trueroot plan` needs it
+        // to replay the record. Zero is a task with no `mm->exe_file`.
+        lineage.opener = (m.opener != InodeKey { dev: 0, ino: 0 }).then(|| Opener {
+            device: m.opener.dev.to_string(),
+            inode: m.opener.ino.to_string(),
+        });
         let problem = if effective.is_none() {
             Some(format!("unknown effective value {}", m.effective))
         } else if lineage.mode.is_none() {
@@ -1045,7 +1052,7 @@ impl EntityCache {
             }
         });
         let ts = self.stamp(clock, h.ts_boot_ns);
-        Event::policy_match(
+        let mut event = Event::policy_match(
             ts,
             EventId::new_at(ts),
             process,
@@ -1068,7 +1075,11 @@ impl EntityCache {
             },
             effective.unwrap_or(Effective::Audit),
             lineage,
-        )
+        );
+        if m.action == trueroot_common::action::ALLOW {
+            event.event.severity = Some(severity::INFORMATIONAL);
+        }
+        event
     }
 
     /// The path compile recorded for `key` in generation `policy_gen`, or the
@@ -1174,16 +1185,71 @@ impl EntityCache {
                  from {argv}; mode {mode}"
             )
         });
+        let allowed = effective.is_some_and(|e| e != Effective::Denied)
+            && (info.interactive || info.allowed_parent.is_some() || info.allowed_unit.is_some());
         lineage.launch_guard = Some(info);
         let ts = self.stamp(clock, h.ts_boot_ns);
-        Event::launch_guard(
+        let mut event = Event::launch_guard(
             ts,
             EventId::new_at(ts),
             process,
             Some(Self::user(h)),
             lineage,
             fixed_rule(GUARD_RULE),
-        )
+        );
+        if allowed {
+            event.event.severity = Some(severity::INFORMATIONAL);
+        }
+        event
+    }
+
+    /// An access to a file in the antivirus deny table (W2). `None` for a
+    /// write open (a scan trigger, not an alert) and for a kind this build
+    /// does not know. `lineage.reason` is the hit kind. The record's path
+    /// is the event's only when the kernel sent an absolute one; a name
+    /// alone is not a path, and the file is then named by inode and device.
+    fn av_hit(&mut self, a: &RawAvHit, clock: &dyn Clock) -> Option<Event> {
+        let kind = av_hit_kind::name(a.kind).filter(|_| a.kind != av_hit_kind::WRITE_OPEN)?;
+        let h = &a.hdr;
+        let (process, chain, origins) = self.existing(h);
+        let mut lineage = self.lineage(h, chain, origins, false);
+        // 3 is a network value: the `av` programs write 0, 1 or 2.
+        let effective = u8::try_from(a.effective)
+            .ok()
+            .filter(|e| *e <= 2)
+            .and_then(Effective::from_raw);
+        lineage.reason = Some(match effective {
+            Some(_) => kind.to_owned(),
+            None => format!(
+                "{kind}; decode problem: unknown effective value {}",
+                a.effective
+            ),
+        });
+        lineage.scan = Some(Scan {
+            trigger: Some("hit".into()),
+            ..Scan::default()
+        });
+        let ts = self.stamp(clock, h.ts_boot_ns);
+        Some(Event::av(
+            ts,
+            EventId::new_at(ts),
+            AvAction::Hit,
+            Some(process),
+            Some(Self::user(h)),
+            File {
+                path: if a.path_full == 1 {
+                    cstr(&a.path)
+                } else {
+                    String::new()
+                },
+                inode: Some(a.object.ino.to_string()),
+                device: Some(a.object.dev.to_string()),
+                ..File::default()
+            },
+            None,
+            effective.unwrap_or(Effective::Audit),
+            lineage,
+        ))
     }
 
     fn self_protection(&mut self, s: &RawSelfProtection, clock: &dyn Clock) -> Event {

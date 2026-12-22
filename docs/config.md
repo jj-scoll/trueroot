@@ -10,12 +10,12 @@ Every timing field is an ordinary key with a production default. A value below i
 | `coverage_interval_s` | s | 60 | 1 | - | How often a `coverage` event is emitted. |
 | `boot_assess_good_after_s` | s | 300 | - | - | Heartbeat time after which a boot is confirmed good. |
 | `kill_lease_s` | s | 60 | 5 | 3600 | Kill-lineage doom-mark lease. A value above `kill_lease_max_s` raises `kill_lease_max_s` to match; it is not lowered to it. |
-| `kill_lease_max_s` | s | 600 | `kill_lease_s` | 3600 | Ceiling for `--for` on a kill lease. |
+| `kill_lease_max_s` | s | 600 | `kill_lease_s` | 3600 | Longest one kill can hold its mark, renewals included, counted from its start. `kill-lineage` has no `--for`. |
 | `kill_deadline_s` | s | 5 | 1 | `kill_lease_s` | How long one kill keeps signalling before it reports `pending`. |
-| `freeze_lease_s` | s | 600 | 5 | `freeze_lease_max_s` | Freeze (hold) lease. |
-| `freeze_lease_max_s` | s | 3600 | 5 | 86400 | Ceiling for `--for` on a freeze lease. |
-| `isolation_lease_s` | s | 14400 | 5 | `isolation_lease_max_s` | Host isolation lease. |
-| `isolation_lease_max_s` | s | 86400 | 5 | 604800 | Ceiling for `--for` on an isolation lease. |
+| `freeze_lease_s` | s | 600 | 5 | `freeze_lease_max_s` | Freeze (hold) lease. No effect yet: `freeze` is not built. |
+| `freeze_lease_max_s` | s | 3600 | 5 | 86400 | Ceiling for `--for` on a freeze lease. No effect yet. |
+| `isolation_lease_s` | s | 14400 | 5 | `isolation_lease_max_s` | Host isolation lease. No effect yet: `isolate` is not built. |
+| `isolation_lease_max_s` | s | 86400 | 5 | 604800 | Ceiling for `--for` on an isolation lease. No effect yet. |
 | `av_scan_timeout_s` | s | 10 | 1 | 300 | Per-file scan timeout. |
 | `av_sweep_interval_s` | s | 3600 | 60 | 604800 | How often the watch dirs are swept. |
 | `av_dedup_interval_s` | s | 3600 | 1 | 604800 | One summary event per repeated match or skip per this interval. |
@@ -26,9 +26,10 @@ Every timing field is an ordinary key with a production default. A value below i
 | `net_flow_window_s` | s | 60 | 1 | - | How often `NET_FLOWS` is drained into `net_flow` events. |
 | `canary_interval_s` | s | 30 | - | - | How often the daemon execs its canary (`/proc/self/exe canary <nonce>`) to prove exec and exit telemetry arrive end to end. 0 turns it off. |
 | `canary_deadline_ms` | ms | 5000 | 100 | - | How long a canary's exec and exit records have to come back before the round is judged `late` (a loss or pause in the window) or `missing` (`tamper: canary_missing`). |
+| `integrity_interval_s` | s | 300 | - | - | How often the daemon checks the kernel's own views of its hook sites (`enabled_functions`, `kprobes/list`, `/proc/kallsyms`, `bpf_jit_enable`) for tracing of the BPF path and for filtered views (`tamper: trace_view_filtered`, `symbol_view_filtered`); also once at start. Each run reads all of `/proc/kallsyms`. 0 turns it off. |
 
 Retention keys are counted in days and have no minimum: `retention_days` (30), `ecs_retention_days` (3) and `quarantine_retention_days` (30).
 
 The AV fields are clamped when `av_limits()` is read rather than in `parse`, so they apply to the daemon's scanner and not to a raw `Config` value. Defaults are unchanged by the minimums: a shorter value is opt-in, typically for tests (for example `heartbeat_timeout_s = 3`, `fim_settle_ms = 200`).
 
-Hard-coded timings are not configurable: `policy_maps::GRACE` (`policy_maps.rs`), the heartbeat `INTERVAL` (`heartbeat.rs`), `BALLOON_DELAY` (`daemon.rs`), the fim `RETRY` (`fim/mod.rs`) and the catalogue `REFRESH_INTERVAL` (`catalogue.rs`).
+Hard-coded timings are not configurable: `policy_maps::GRACE` (`policy_maps.rs`), the heartbeat `INTERVAL` (`heartbeat.rs`), the frozen-daemon limits (`watchdog.rs`), `BALLOON_DELAY` (`daemon.rs`), the fim `RETRY` (`fim/mod.rs`) and the catalogue `REFRESH_INTERVAL` (`catalogue.rs`).

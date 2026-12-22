@@ -45,6 +45,15 @@
 //! - `helper zombie -- <cmd...>`: forks a child that exits at once, then
 //!   execs `cmd` without reaping it, so `cmd` holds one zombie child (a
 //!   shell's `true & exec cmd` can reap it first: bash does on NixOS).
+//! - `helper fork-bomb`, `helper clone-loop <vfork|clone3|thread>`: creates
+//!   tasks without limit (`bomb.rs`); refuses to start (exit 3) unless its
+//!   cgroup has a `pids.max`.
+//! - `helper fork-probe <file>`: forks every 100 ms and appends `ok` or
+//!   `errno <n>` to `file` (`bomb.rs`).
+//! - `helper fork-fail <n> <file>`: `n` forks that fail at the cgroup's
+//!   task limit; writes the count of failures to `file` (`bomb.rs`).
+//! - `helper suffix-race <dir> <rounds>`: two processes on one CPU whose
+//!   names go through a rule's suffix scan (`suffix_race.rs`).
 
 use std::ffi::CString;
 use std::fs::File;
@@ -61,7 +70,9 @@ use trueroot_vmtest::ctx::Ctx;
 use trueroot_vmtest::scenarios::{self, NIXOS};
 use trueroot_vmtest::soak;
 
+mod bomb;
 mod fim_op;
+mod suffix_race;
 
 /// How long `expect-tag` waits for the exec to reach the ECS log.
 const EXPECT_TAG_TIMEOUT: Duration = Duration::from_secs(10);
@@ -96,7 +107,12 @@ const USAGE: &str = "usage: trueroot-vmtest run <scenario|all> --distro <leg> [-
                      trueroot-vmtest helper fim-op <op> <path> [<path2>]\n       \
                      trueroot-vmtest helper threads <n> <seconds>\n       \
                      trueroot-vmtest helper spawn-many <n> <seconds>\n       \
-                     trueroot-vmtest helper zombie -- <cmd> [args...]";
+                     trueroot-vmtest helper zombie -- <cmd> [args...]\n       \
+                     trueroot-vmtest helper fork-bomb\n       \
+                     trueroot-vmtest helper clone-loop <vfork|clone3|thread>\n       \
+                     trueroot-vmtest helper fork-probe <file>\n       \
+                     trueroot-vmtest helper fork-fail <n> <file>\n       \
+                     trueroot-vmtest helper suffix-race <dir> <rounds>";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -213,6 +229,13 @@ fn main() -> ExitCode {
             if helper == "helper" && kind == "zombie" && dashes == "--" =>
         {
             zombie(cmd, rest)
+        }
+        [helper, kind] if helper == "helper" && kind == "fork-bomb" => bomb::cli("fork"),
+        [helper, kind, how] if helper == "helper" && kind == "clone-loop" => bomb::cli(how),
+        [helper, kind, file] if helper == "helper" && kind == "fork-probe" => bomb::probe(file),
+        [helper, kind, n, file] if helper == "helper" && kind == "fork-fail" => bomb::fail(n, file),
+        [helper, kind, dir, rounds] if helper == "helper" && kind == "suffix-race" => {
+            suffix_race::cli(dir, rounds)
         }
         [helper, kind, op, path, rest @ ..] if helper == "helper" && kind == "fim-op" => {
             fim_op::cli(op, path, rest.first().map(String::as_str))

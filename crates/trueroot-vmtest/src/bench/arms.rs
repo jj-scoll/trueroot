@@ -24,6 +24,7 @@ use super::result::ArmDef;
 use super::runner::{ArmDriver, Snapshot};
 use super::workloads::nixos;
 use crate::ctx::{Ctx, DaemonGuard};
+use crate::scenarios::T1_LEGS;
 use crate::scenarios::loader::{READY, fresh};
 
 /// `(name, daemon, config, udpout)`. The one place a workstream adds an arm.
@@ -75,7 +76,7 @@ pub fn arm(name: &str) -> Result<ArmDef> {
 
 /// The tier a daemon arm must run at on `distro`.
 pub fn expected_tier(distro: &str) -> &'static str {
-    if distro == "ubuntu2404-nolsm" {
+    if T1_LEGS.contains(&distro) {
         "T1"
     } else {
         "T2"
@@ -93,14 +94,19 @@ pub(crate) fn boottime_ns() -> u64 {
     u64::try_from(ts.tv_sec).unwrap_or(0) * 1_000_000_000 + u64::try_from(ts.tv_nsec).unwrap_or(0)
 }
 
-/// Whether `pid` is a live process (present and not a zombie).
+/// Whether `pid` is a live process (present and not exited).
 pub(crate) fn alive(pid: u32) -> bool {
-    fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
-        let state = stat
-            .rfind(')')
-            .and_then(|i| stat[i + 1..].split_ascii_whitespace().next());
-        !matches!(state, None | Some("Z" | "X"))
-    })
+    fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| stat_alive(&stat))
+}
+
+/// Whether a `/proc/<pid>/stat` line is of a process that has not exited:
+/// neither `Z` nor `X`, which a zombie shows while its parent reaps it
+/// (`wait_task_zombie`), just before the entry is gone.
+fn stat_alive(stat: &str) -> bool {
+    let state = stat
+        .rfind(')')
+        .and_then(|i| stat[i + 1..].split_ascii_whitespace().next());
+    !matches!(state, None | Some("Z" | "X"))
 }
 
 /// Polls `trueroot_prog_count()` down to zero for [`SETTLE`]; `Err` is the
@@ -409,5 +415,20 @@ impl ArmDriver for NixosDriver<'_> {
 
     fn expected_tier(&self) -> &str {
         expected_tier(&self.ctx.distro)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::stat_alive;
+
+    #[test]
+    fn an_exited_process_is_not_alive_before_or_while_it_is_reaped() {
+        for live in ["7 (sleep) S 1 7", "7 (a) Z b) R 1 7", "7 (sleep) D 1 7"] {
+            assert!(stat_alive(live), "{live}");
+        }
+        for dead in ["7 (sleep) Z 1 7", "7 (sleep) X 0 -1", ""] {
+            assert!(!stat_alive(dead), "{dead}");
+        }
     }
 }

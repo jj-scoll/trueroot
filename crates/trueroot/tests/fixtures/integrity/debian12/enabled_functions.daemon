@@ -1,0 +1,50 @@
+bpf_lsm_ptrace_access_check (1) R   D	tramp: ftrace_regs_caller+0x0/0x58 (call_direct_funcs+0x0/0x30)
+	direct-->bpf_trampoline_6442539542+0x0/0x1000
+bpf_lsm_bprm_check_security (1) R   D	tramp: ftrace_regs_caller+0x0/0x58 (call_direct_funcs+0x0/0x30)
+	direct-->bpf_trampoline_6442539530+0x0/0x1000
+bpf_lsm_sb_mount (1) R   D	tramp: ftrace_regs_caller+0x0/0x58 (call_direct_funcs+0x0/0x30)
+	direct-->bpf_trampoline_6442539512+0x0/0x1000
+bpf_lsm_sb_umount (1) R   D	tramp: ftrace_regs_caller+0x0/0x58 (call_direct_funcs+0x0/0x30)
+	direct-->bpf_trampoline_6442539511+0x0/0x1000
+bpf_lsm_move_mount (1) R   D	tramp: ftrace_regs_caller+0x0/0x58 (call_direct_funcs+0x0/0x30)
+	direct-->bpf_trampoline_6442539507+0x0/0x1000
+bpf_lsm_inode_create (1) R   D	tramp: ftrace_regs_caller+0x0/0x58 (call_direct_funcs+0x0/0x30)
+	direct-->bpf_trampoline_6442539488+0x0/0x1000
+bpf_lsm_inode_link (1) R   D	tramp: ftrace_regs_caller+0x0/0x58 (call_direct_funcs+0x0/0x30)
+	direct-->bpf_trampoline_6442539487+0x0/0x1000
+bpf_lsm_inode_unlink (1) R   D	tramp: ftrace_regs_caller+0x0/0x58 (call_direct_funcs+0x0/0x30)
+	direct-->bpf_trampoline_6442539486+0x0/0x1000
+bpf_lsm_inode_symlink (1) R   D	tramp: ftrace_regs_caller+0x0/0x58 (call_direct_funcs+0x0/0x30)
+	direct-->bpf_trampoline_6442539485+0x0/0x1000
+bpf_lsm_inode_mkdir (1) R   D	tramp: ftrace_regs_caller+0x0/0x58 (call_direct_funcs+0x0/0x30)
+	direct-->bpf_trampoline_6442539484+0x0/0x1000
+bpf_lsm_inode_rmdir (1) R   D	tramp: ftrace_regs_caller+0x0/0x58 (call_direct_funcs+0x0/0x30)
+	direct-->bpf_trampoline_6442539483+0x0/0x1000
+bpf_lsm_inode_mknod (1) R   D	tramp: ftrace_regs_caller+0x0/0x58 (call_direct_funcs+0x0/0x30)
+	direct-->bpf_trampoline_6442539482+0x0/0x1000
+bpf_lsm_inode_rename (1) R   D	tramp: ftrace_regs_caller+0x0/0x58 (call_direct_funcs+0x0/0x30)
+	direct-->bpf_trampoline_6442539481+0x0/0x1000
+bpf_lsm_inode_setattr (1) R   D	tramp: ftrace_regs_caller+0x0/0x58 (call_direct_funcs+0x0/0x30)
+	direct-->bpf_trampoline_6442539477+0x0/0x1000
+bpf_lsm_inode_setxattr (1) R   D	tramp: ftrace_regs_caller+0x0/0x58 (call_direct_funcs+0x0/0x30)
+	direct-->bpf_trampoline_6442539475+0x0/0x1000
+bpf_lsm_inode_removexattr (1) R   D	tramp: ftrace_regs_caller+0x0/0x58 (call_direct_funcs+0x0/0x30)
+	direct-->bpf_trampoline_6442539471+0x0/0x1000
+bpf_lsm_file_open (1) R   D	tramp: ftrace_regs_caller+0x0/0x58 (call_direct_funcs+0x0/0x30)
+	direct-->bpf_trampoline_6442539448+0x0/0x1000
+bpf_lsm_kernel_module_request (1) R   D	tramp: ftrace_regs_caller+0x0/0x58 (call_direct_funcs+0x0/0x30)
+	direct-->bpf_trampoline_6442539438+0x0/0x1000
+bpf_lsm_kernel_load_data (1) R   D	tramp: ftrace_regs_caller+0x0/0x58 (call_direct_funcs+0x0/0x30)
+	direct-->bpf_trampoline_6442539437+0x0/0x1000
+bpf_lsm_kernel_read_file (1) R   D	tramp: ftrace_regs_caller+0x0/0x58 (call_direct_funcs+0x0/0x30)
+	direct-->bpf_trampoline_6442539435+0x0/0x1000
+bpf_lsm_task_kill (1) R   D	tramp: ftrace_regs_caller+0x0/0x58 (call_direct_funcs+0x0/0x30)
+	direct-->bpf_trampoline_6442539417+0x0/0x1000
+bpf_lsm_bpf (1) R   D	tramp: ftrace_regs_caller+0x0/0x58 (call_direct_funcs+0x0/0x30)
+	direct-->bpf_trampoline_6442539305+0x0/0x1000
+bpf_lsm_bpf_map (1) R   D	tramp: ftrace_regs_caller+0x0/0x58 (call_direct_funcs+0x0/0x30)
+	direct-->bpf_trampoline_6442539304+0x0/0x1000
+bpf_lsm_bpf_prog (1) R   D	tramp: ftrace_regs_caller+0x0/0x58 (call_direct_funcs+0x0/0x30)
+	direct-->bpf_trampoline_6442539303+0x0/0x1000
+security_bprm_check (1) R   D	tramp: ftrace_regs_caller+0x0/0x58 (call_direct_funcs+0x0/0x30)
+	direct-->bpf_trampoline_6442530783+0x0/0x1000

@@ -1,0 +1,86 @@
+name: ci-reclaimed
+
+# Boxes start on spot (see ci.yml's launch job), and AWS can take one back
+# mid-job. GitHub fails such a job after about ten minutes ("lost
+# communication with the server"). When every failed job of a ci run was lost
+# that way, this starts on-demand boxes for them and re-runs only those jobs,
+# once: attempt 2 is never re-run. Any other failure stays red.
+#
+# workflow_run always uses this file and the scripts of the default branch,
+# never the tested branch's.
+on:
+  workflow_run:
+    workflows: [ci]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  rerun:
+    if: >-
+      github.repository == 'jj-scoll/trueroot' &&
+      github.event.workflow_run.conclusion == 'failure' &&
+      github.event.workflow_run.run_attempt == 1 &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      actions: write
+      contents: read
+      id-token: write
+    env:
+      RUN_ID: ${{ github.event.workflow_run.id }}
+      REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          sparse-checkout: .github/aws-runner
+      - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
+        with:
+          role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/trueroot-ci-runner
+          role-session-name: trueroot-ci-${{ github.run_id }}
+          aws-region: ca-central-1
+      - id: lost
+        name: was it a spot reclaim, and which boxes are needed again
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/aws-runner/reclaimed.sh
+      - name: launch on-demand boxes
+        if: steps.lost.outputs.labels != '{}'
+        env:
+          LABELS: ${{ steps.lost.outputs.labels }}
+          MARKETS: on-demand
+          RUN_ATTEMPT: 2
+          GH_TOKEN: ${{ secrets.RUNNER_PAT }}
+          RUNNER_LAUNCH_TEMPLATE: ${{ secrets.RUNNER_LAUNCH_TEMPLATE }}
+          RUNNER_SUBNETS: ${{ secrets.RUNNER_SUBNETS }}
+        run: |
+          KEYS=$(jq -r 'keys | join(" ")' <<< "$LABELS")
+          KEYS=$KEYS bash .github/aws-runner/launch.sh
+      # A re-run joins its old concurrency group and would cancel a newer run
+      # of the same ref, so it gives way to one.
+      - name: re-run the lost jobs
+        if: steps.lost.outputs.labels != '{}'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ github.event.workflow_run.head_branch }}
+          EVENT: ${{ github.event.workflow_run.event }}
+        run: |
+          newest=$(gh run list -R "$REPO" --workflow ci.yml --branch "$BRANCH" \
+            --event "$EVENT" --limit 1 --json databaseId --jq '.[0].databaseId')
+          if [ "$newest" != "$RUN_ID" ]; then
+            echo "::error::run $newest is newer than $RUN_ID on $BRANCH: not re-running"
+            exit 1
+          fi
+          gh run rerun "$RUN_ID" -R "$REPO" --failed
+      # Otherwise the re-run's own cleanup job does this.
+      - name: terminate the boxes if the re-run did not start
+        if: failure() && steps.lost.outputs.labels != '{}'
+        run: |
+          out=$(aws ec2 describe-instances \
+            --filters Name=tag:project,Values=trueroot-ci "Name=tag:gh-run-id,Values=$RUN_ID" \
+              Name=instance-state-name,Values=pending,running,stopping,stopped \
+            --query 'Reservations[].Instances[].InstanceId' --output text)
+          read -ra ids <<< "$out"
+          [ "${#ids[@]}" -eq 0 ] || aws ec2 terminate-instances --instance-ids "${ids[@]}" \
+            --query 'TerminatingInstances[].[InstanceId,CurrentState.Name]' --output text

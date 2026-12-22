@@ -7,10 +7,20 @@ use trueroot::config::{self, Config};
 use trueroot::response::sock::Command;
 use trueroot::{cli, daemon, watchdog};
 
+// Not musl's mallocng: under the daemon's churn it fragments. In a 42-minute
+// soak (300 execs/s plus an apt reinstall every 5 min) musl's RssAnon grew
+// 4 -> 497 MB while the live bytes stayed at 54-76 MB; jemalloc held
+// 155-184 MB.
+#[cfg(target_os = "linux")]
+#[global_allocator]
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 const STATUS_EXIT: &str = "\
 Exit codes:
   0   daemon alive at tier T2 with a fresh heartbeat
-  1   daemon alive but below T2, or its heartbeat is older than heartbeat_timeout_s
+      (with --expect-tier: at that tier or better)
+  1   daemon alive but below T2 (with --expect-tier: below that tier, or before
+      its first heartbeat), or its heartbeat is older than heartbeat_timeout_s
   3   daemon not running (no status file, or its pid is dead)
   70  other error (unreadable or corrupt status file)
   77  permission denied reading the status file";
@@ -30,6 +40,41 @@ Exit codes:
   70  other error (corrupt store)
   77  permission denied: the store is root-only, run with sudo";
 
+const PLAN_EXIT: &str = "\
+Exit codes:
+  0   replayed, and all of these hold (whatever the replay would deny):
+      - at least two coverage reports span the window, all at tier T2,
+        with no gap and no degraded store, none with tamper or with a
+        failed hook of a deny rule's class, and no rise in a counter that
+        can stand for a lost match (kernel_drops policy_match, seq_gap,
+        scratch_miss, tgid_map_full, argv_truncated; userspace_drops
+        alerts, and telemetry less detection.unevaluated);
+      - each report lists the signature of every deny rule of the policy:
+        the policy then in force had a rule with the same tags or decoy
+        paths, suffix_only and except_openers, on a class with the same
+        hooks and suffixes, and the same id, paths and exclusions for
+        every class (with the same [web] roots and policy version);
+      - every stored record was read and placed in the policy;
+      - every except_openers entry names a file today, and wherever one
+        could change an answer, the recorded opener is the file its
+        executable's path names today.
+      Not checked, so exit 0 does not cover them: the files the paths
+      matched then, what an except_openers name resolved to then, the
+      daemon's own files, the second hook or second name (link, rename)
+      of an operation, of which a record holds one, a catalogue change
+      in the window (it changes who is tagged, so earlier opens left no
+      record), files below the kernel's directory walk bound
+      (dir_walk_truncated, not counted), and an inode in two classes
+      neither of which had a deny rule then
+  1   replayed, but one of those does not hold (the output says which);
+      also the result of any change to any class or to [web] roots a
+      class uses, and on a store written before coverage reports carried
+      these signatures
+  2   the candidate policy is invalid, or --since is not a duration
+  4   no data: the store does not exist
+  70  other error (corrupt store)
+  77  permission denied: the store is root-only, run with sudo";
+
 #[derive(Parser)]
 #[command(name = "trueroot", version, about = "Lineage-aware Linux desktop EDR")]
 struct Cli {
@@ -44,50 +89,83 @@ enum Cmd {
         #[arg(long, default_value = config::DEFAULT_PATH)]
         config: PathBuf,
         /// VM tests only: load a program the verifier rejects for this hook.
+        #[cfg(feature = "vm-tests")]
         #[arg(long, hide = true, value_parser = clap::builder::PossibleValuesParser::new(trueroot::loader::TEST_REJECT_HOOKS))]
         test_reject_program: Option<String>,
         /// VM tests only: the ring-buffer reader sleeps this long before it
         /// drains, so the kernel counts drops.
+        #[cfg(feature = "vm-tests")]
         #[arg(long, hide = true, default_value_t = 0)]
         test_pause_consumer_ms: u64,
         /// VM tests only: exec and exit records are swallowed in the decoder,
         /// no loss counted, standing in for kernel-side blinding (item 8 D).
+        #[cfg(feature = "vm-tests")]
         #[arg(long, hide = true)]
         test_blind_exec: bool,
+        /// VM tests only: the fork program is not attached, as if the kernel
+        /// skipped every run of it.
+        #[cfg(feature = "vm-tests")]
+        #[arg(long, hide = true)]
+        test_no_fork_program: bool,
+        /// VM tests only: the inherit-only program and its twin are not
+        /// attached.
+        #[cfg(feature = "vm-tests")]
+        #[arg(long, hide = true)]
+        test_no_inherit_program: bool,
         /// VM tests only: a few seconds after start, allocate memory until
         /// the cgroup's OOM killer ends the daemon. Never use outside a
         /// memory-limited test unit.
+        #[cfg(feature = "vm-tests")]
         #[arg(long, hide = true)]
         test_alloc_balloon: bool,
         /// VM tests only: the detection thread sleeps this long per exec
         /// event, so its queue overflows and `dropped_input` is counted.
+        #[cfg(feature = "vm-tests")]
         #[arg(long, hide = true, default_value_t = 0)]
         test_sigma_delay_ms: u64,
         /// VM tests only: the scanner crashes its worker on a file that
         /// starts with the test crash marker.
+        #[cfg(feature = "vm-tests")]
         #[arg(long, hide = true)]
         test_av_crash_marker: bool,
         /// VM tests only: treat this optional offset or LSM argument global
         /// as if the kernel lacked it.
+        #[cfg(feature = "vm-tests")]
         #[arg(long, hide = true, value_name = "GLOBAL")]
         test_unresolve_offset: Option<String>,
         /// VM tests only: the launch guard is told `page_offset_base` could
         /// not be read.
+        #[cfg(feature = "vm-tests")]
         #[arg(long, hide = true)]
         test_withhold_page_offset: bool,
         /// VM tests only: the launch guard reads the direct-map base from
         /// the wrong kernel variable, so its self-test fails.
+        #[cfg(feature = "vm-tests")]
         #[arg(long, hide = true)]
         test_corrupt_page_offset: bool,
+        /// VM tests only: the kernel check says `affected`, whatever the
+        /// kernel.
+        #[cfg(feature = "vm-tests")]
+        #[arg(long, hide = true)]
+        test_affected_kernel: bool,
         /// VM tests only: stands in for the boot id.
+        #[cfg(feature = "vm-tests")]
         #[arg(long, hide = true, value_name = "ID")]
         test_boot_id: Option<String>,
         /// VM tests only: a second program on `bprm_check_security`,
         /// attached before or after trueroot's.
+        #[cfg(feature = "vm-tests")]
         #[arg(long, hide = true, value_parser = ["before", "after"])]
         test_extra_bprm: Option<String>,
+        /// VM tests only: the hook-site integrity checks read the kernel's
+        /// views (`proc/kallsyms`, `sys/kernel/tracing/enabled_functions`,
+        /// ...) under this directory instead of `/`.
+        #[cfg(feature = "vm-tests")]
+        #[arg(long, hide = true, value_name = "DIR")]
+        test_integrity_root: Option<PathBuf>,
     },
-    /// Unpin trueroot's links if the daemon is dead and its heartbeat stale.
+    /// Unpin trueroot's links if the daemon is dead and its heartbeat stale;
+    /// report and resume a daemon that is frozen.
     Watchdog {
         /// Run one pass and exit (the systemd timer's mode; the only mode).
         #[arg(long, required = true)]
@@ -100,6 +178,9 @@ enum Cmd {
     Status {
         #[arg(long)]
         json: bool,
+        /// Exit 0 at this tier or better, instead of only at T2.
+        #[arg(long, value_name = "TIER")]
+        expect_tier: Option<ExpectTier>,
         #[arg(long, default_value = config::DEFAULT_PATH)]
         config: PathBuf,
     },
@@ -116,6 +197,22 @@ enum Cmd {
     Explain {
         /// The event id (UUID v7), as in the ECS log's `event.id`.
         event_id: String,
+        #[arg(long, default_value = config::DEFAULT_PATH)]
+        config: PathBuf,
+    },
+    /// Replay recorded policy matches against a policy and list what it
+    /// would have denied (needs root; reads only).
+    #[command(after_help = PLAN_EXIT)]
+    Plan {
+        /// How far back to replay: 90s, 15m, 4h or 7d.
+        #[arg(long, default_value = "7d")]
+        since: String,
+        /// The candidate policy, evaluated as written. Without it: the
+        /// policy in force, with every deny rule promoted to enforce.
+        #[arg(long)]
+        policy: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
         #[arg(long, default_value = config::DEFAULT_PATH)]
         config: PathBuf,
     },
@@ -339,6 +436,27 @@ Exit codes:
   0   the baseline's hash chain verifies
   70  it does not (the break is printed), or it cannot be read
   77  permission denied: the baseline is root-only, run with sudo";
+
+/// The tiers `status --expect-tier` takes. Tx is not one: nothing runs there.
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum ExpectTier {
+    #[value(name = "T0")]
+    T0,
+    #[value(name = "T1")]
+    T1,
+    #[value(name = "T2")]
+    T2,
+}
+
+impl From<ExpectTier> for trueroot::probe::Tier {
+    fn from(t: ExpectTier) -> Self {
+        match t {
+            ExpectTier::T0 => Self::T0,
+            ExpectTier::T1 => Self::T1,
+            ExpectTier::T2 => Self::T2,
+        }
+    }
+}
 
 #[derive(Subcommand)]
 enum FimCmd {
@@ -624,12 +742,30 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.cmd {
         Cmd::GuardSelftest { .. } | Cmd::Canary { .. } => return ExitCode::SUCCESS,
-        Cmd::Status { json, config } => return run_cli(&config, |c| cli::status::run(c, json)),
+        Cmd::Status {
+            json,
+            expect_tier,
+            config,
+        } => {
+            return run_cli(&config, |c| {
+                cli::status::run(c, json, expect_tier.map(Into::into))
+            });
+        }
         Cmd::Coverage { json, config } => {
             return run_cli(&config, |c| cli::coverage::run(c, json));
         }
         Cmd::Explain { event_id, config } => {
             return run_cli(&config, |c| cli::explain::run(c, &event_id));
+        }
+        Cmd::Plan {
+            since,
+            policy,
+            json,
+            config,
+        } => {
+            return run_cli(&config, |c| {
+                cli::plan::run(c, &since, policy.as_deref(), json)
+            });
         }
         // `check` needs no config; it is accepted for symmetry with `apply`.
         Cmd::Sigma {
@@ -792,35 +928,48 @@ fn main() -> ExitCode {
             };
             return response_cli(&config, cmd, None, None, lease, dry_run, json);
         }
+        #[cfg(feature = "vm-tests")]
         Cmd::Daemon {
             config,
             test_reject_program,
             test_pause_consumer_ms,
             test_blind_exec,
+            test_no_fork_program,
+            test_no_inherit_program,
             test_alloc_balloon,
             test_av_crash_marker,
             test_unresolve_offset,
             test_withhold_page_offset,
             test_corrupt_page_offset,
+            test_affected_kernel,
             test_boot_id,
             test_extra_bprm,
             test_sigma_delay_ms,
+            test_integrity_root,
         } => daemon::run(
             &config,
             &trueroot::loader::TestSwitches {
                 reject_program: test_reject_program,
                 pause_consumer_ms: test_pause_consumer_ms,
                 blind_exec: test_blind_exec,
+                no_fork_program: test_no_fork_program,
+                no_inherit_program: test_no_inherit_program,
                 alloc_balloon: test_alloc_balloon,
                 unresolve_offset: test_unresolve_offset,
                 withhold_page_offset: test_withhold_page_offset,
                 corrupt_page_offset: test_corrupt_page_offset,
                 boot_id: test_boot_id,
+                affected_kernel: test_affected_kernel,
                 extra_bprm: test_extra_bprm,
                 sigma_delay_ms: test_sigma_delay_ms,
                 av_crash_marker: test_av_crash_marker,
+                integrity_root: test_integrity_root,
             },
         ),
+        // Without `vm-tests` (a release build) the switches do not parse and
+        // the daemon starts as it does without them.
+        #[cfg(not(feature = "vm-tests"))]
+        Cmd::Daemon { config } => daemon::run(&config, &trueroot::loader::TestSwitches::default()),
         Cmd::Watchdog { once: _, config } => Config::load(&config)
             .map_err(anyhow::Error::from)
             .and_then(|(cfg, _)| Ok(watchdog::run_once(&cfg)?))

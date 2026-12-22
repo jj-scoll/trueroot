@@ -28,6 +28,7 @@ pub mod net_flows;
 pub mod policy;
 pub mod prevention;
 pub mod response;
+pub mod server_profile;
 pub mod sigma;
 pub mod smoke;
 pub mod web;
@@ -39,6 +40,9 @@ pub const LEGS: &[&str] = &[
     "ubuntu2404",
     "ubuntu2404-nolsm",
     "alma9",
+    "ubuntu2604",
+    "al2023",
+    "debian13",
 ];
 
 /// The nixosTest leg (`nix flake check`, `nix/tests/vm.nix`). Not a Lima
@@ -46,9 +50,22 @@ pub const LEGS: &[&str] = &[
 /// there lists `LEGS` as its distros.
 pub const NIXOS: &str = "nixos";
 
-/// Legs with BPF-LSM active (T2): every leg except `ubuntu2404-nolsm`.
+/// Legs with BPF-LSM built in but not active (T1): the stock Ubuntu 24.04
+/// image, whose kernel leaves `bpf` out of its default LSM list.
+pub const T1_LEGS: &[&str] = &["ubuntu2404-nolsm"];
+
+/// Legs with BPF-LSM active (T2): every leg not in [`T1_LEGS`].
 /// NixOS puts `bpf` in `lsm=` by default (`security.lsm`).
-pub const T2_LEGS: &[&str] = &["fedora", "debian12", "ubuntu2404", "alma9", NIXOS];
+pub const T2_LEGS: &[&str] = &[
+    "fedora",
+    "debian12",
+    "ubuntu2404",
+    "alma9",
+    "ubuntu2604",
+    "al2023",
+    "debian13",
+    NIXOS,
+];
 
 #[derive(Clone, Copy)]
 pub struct Scenario {
@@ -86,6 +103,7 @@ pub fn by_module() -> Vec<(&'static str, &'static [Scenario])> {
         ("prevention", prevention::SCENARIOS),
         ("response", response::SCENARIOS),
         ("web", web::SCENARIOS),
+        ("server_profile", server_profile::SCENARIOS),
         ("bench", bench::SCENARIOS),
     ]
 }
@@ -157,6 +175,12 @@ pub const SLOW: &[(&str, u32)] = &[
     ("fim_owned_hooks_attach", 46),
     ("fim_kf1_hook_corpus", 36),
     ("bench_harness_smoke", 29),
+    // Item 8 C: ten readings a second apart to arm, ten more for a
+    // verdict. Estimates.
+    ("cross_hook_balanced", 28),
+    ("cross_hook_fallback_balanced", 28),
+    ("cross_hook_starved_detected", 25),
+    ("cross_hook_trampoline_starved_detected", 25),
     ("policy_swap_no_gap", 27),
     // 242 s at 20,000 execs per arm; 2,000 since, so about a tenth. Estimate.
     ("guard_exec_cost_reported", 25),
@@ -390,14 +414,28 @@ mod tests {
     }
 
     #[test]
-    fn t2_legs_are_every_leg_but_nolsm() {
+    fn every_leg_is_either_t1_or_t2() {
         let expected: Vec<_> = LEGS
             .iter()
             .copied()
             .chain([NIXOS])
-            .filter(|&l| l != "ubuntu2404-nolsm")
+            .filter(|l| !T1_LEGS.contains(l))
             .collect();
         assert_eq!(T2_LEGS, expected);
+        assert_eq!(T1_LEGS, ["ubuntu2404-nolsm"]);
+        assert!(T1_LEGS.iter().all(|l| LEGS.contains(l)));
+    }
+
+    /// A scenario restricted to one tier runs on every leg of that tier, so a
+    /// new leg is not left out of a hand-written list.
+    #[test]
+    fn t1_only_scenarios_run_on_every_t1_leg() {
+        for s in all() {
+            let on = |legs: &[&str]| legs.iter().filter(|l| s.applies_to(l)).count();
+            if on(T2_LEGS) == 0 {
+                assert_eq!(on(T1_LEGS), T1_LEGS.len(), "{}", s.name);
+            }
+        }
     }
 
     #[test]

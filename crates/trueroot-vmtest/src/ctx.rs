@@ -19,7 +19,7 @@ use std::sync::Mutex;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use trueroot::ecs_chunks::{ChunkKey, parse_chunk_name};
 use trueroot_events::{Event, Tag};
 
@@ -148,18 +148,24 @@ impl DaemonGuard {
     /// Sends SIGTERM and waits up to `timeout` for the process to exit, then
     /// reaps it. On timeout the process is SIGKILLed and an error returned.
     pub fn sigterm_and_wait(&mut self, timeout: Duration) -> Result<std::process::ExitStatus> {
-        let Some(mut child) = self.child.take() else {
-            bail!("daemon {} already reaped", self.pid);
-        };
+        ensure!(self.child.is_some(), "daemon {} already reaped", self.pid);
         let pid = i32::try_from(self.pid).context("pid out of range")?;
         // SAFETY: kill(2) with a pid we spawned and have not reaped yet, so
         // the pid cannot have been reused.
         if unsafe { libc::kill(pid, libc::SIGTERM) } != 0 {
             let e = io::Error::last_os_error();
-            let _ = child.kill();
-            let _ = child.wait();
+            self.sigkill();
             bail!("kill(SIGTERM, {pid}): {e}");
         }
+        self.wait_exit(timeout).context("after SIGTERM")
+    }
+
+    /// Waits up to `timeout` for the process to exit without a signal from
+    /// here, then reaps it. On timeout it is SIGKILLed and an error returned.
+    pub fn wait_exit(&mut self, timeout: Duration) -> Result<std::process::ExitStatus> {
+        let Some(mut child) = self.child.take() else {
+            bail!("daemon {} already reaped", self.pid);
+        };
         let deadline = Instant::now() + timeout;
         loop {
             if let Some(status) = child.try_wait()? {
@@ -168,7 +174,7 @@ impl DaemonGuard {
             if Instant::now() >= deadline {
                 let _ = child.kill();
                 let _ = child.wait();
-                bail!("daemon {pid} did not exit within {timeout:?} of SIGTERM");
+                bail!("daemon {} did not exit within {timeout:?}", self.pid);
             }
             sleep(POLL_INTERVAL);
         }
@@ -320,6 +326,31 @@ impl Ctx {
             .stdin(Stdio::null())
             .output()
             .unwrap_or_else(|e| panic!("running {} {args:?}: {e}", self.bin.display()))
+    }
+
+    /// As [`Ctx::trueroot_cli`], but gives the command `limit` to end.
+    /// `None` when it did not; it has then been killed.
+    pub fn trueroot_cli_within(&self, args: &[&str], limit: Duration) -> Option<Output> {
+        let child = Command::new(&self.bin)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap_or_else(|e| panic!("running {} {args:?}: {e}", self.bin.display()));
+        let pid = child.id();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(child.wait_with_output());
+        });
+        if let Ok(out) = rx.recv_timeout(limit) {
+            return Some(out.unwrap_or_else(|e| panic!("waiting for {args:?}: {e}")));
+        }
+        // SAFETY: plain kill of the child just spawned, which the thread
+        // above has not reaped (it is still waiting).
+        unsafe { libc::kill(pid.cast_signed(), libc::SIGKILL) };
+        let _ = rx.recv_timeout(Duration::from_secs(5));
+        None
     }
 
     /// Waits for an exec event whose executable's file name is `name` and
