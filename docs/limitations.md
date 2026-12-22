@@ -880,21 +880,37 @@ have denied".
   (`selfprot_untagged_recorded`). The action goes ahead whatever
   `enforce_enabled` says. The limits:
   - It is an indicator, and it says what was asked for, not that it worked:
-    the kernel can still refuse the load. Some kernels ask the `bpf` hook
-    before they check privileges, so an ordinary user's failed attempt can
-    leave a record too. The record names the process, not the module.
+    the kernel can still refuse the load. Some kernels (6.8 and 7.0, by
+    their source) ask the `bpf` hook before they check privileges, so an
+    ordinary user's failed attempt leaves a record too. There, any user who
+    may call `bpf(2)` can put up to 32 low alerts per 10 s on the alert
+    feed, and turn coverage `degraded` by going over that. The record names
+    the process, not the module.
   - Routine loads are recorded as well: `modprobe` started by udev or the
     kernel, systemd's and container runtimes' cgroup programs, trueroot's
     own programs as it starts. There is no allow list, since a name proves
     nothing. Repeats by one process are collapsed as for refusals, and each
-    hook records at most 32 processes in 10 s for root and 32 for everyone
+    hook leaves at most 32 records in 10 s for root and 32 for everyone
     else. What is over that is counted in `drops.record_only_limited`, and
     coverage reads `degraded` when it rises. A burst of module loads at
     boot can do that.
+  - Root here is effective uid 0 in the initial user namespace, whatever
+    its capabilities. Uid 0 in a container without a user namespace of its
+    own shares root's 32: where the kernel asks the hook first (above) and
+    seccomp lets the container call `bpf(2)`, its failed loads can use
+    them up, and the host's root is then only counted. A `modprobe` the
+    kernel starts for a user (autoload) counts as root's too.
   - The record of a signal that ends the daemon (SIGTERM, SIGKILL) is best
     effort: the daemon may be gone before it reads it. systemd stopping the
     unit sends such a signal. A reload (SIGHUP) is not recorded.
-  - What else untagged root does is, as before, not decided by these hooks.
+  - Nothing else untagged root does is recorded by these hooks. No such
+    record is left by a write to `cgroup.kill` or `cgroup.freeze` of the
+    daemon's cgroup, neither of which passes the signal hook (read in the
+    kernel source at 5.14, 6.8 and 7.0; not tested), by a ptrace of the
+    daemon, by opening its maps, programs or links, or by unmounting the
+    bpffs that holds its pins. The watchdog and the tamper check may still
+    report the effect (a daemon that is dead, traced or hung, a missing
+    link pin), but not who caused it.
 
 - **A hang shows only through the heartbeat.** At tier Tx the daemon has no
   heartbeat, so the watchdog reports it when it is stopped or traced, but not

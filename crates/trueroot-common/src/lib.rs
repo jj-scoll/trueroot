@@ -984,8 +984,11 @@ pub const SELF_SEEN_WINDOW_NS: u64 = 10_000_000_000;
 
 /// How many record-only self-protection records one hook emits per
 /// `SELF_SEEN_WINDOW_NS`, over every process, with root and other callers
-/// counted apart (so a user cannot use up root's). The rest are counted in
-/// [`drop_idx::RECORD_ONLY_LIMITED`].
+/// counted apart, so another user's own calls do not use up root's. Root is
+/// effective uid 0 in the initial user namespace, whatever its
+/// capabilities: uid 0 in a container without a user namespace of its own
+/// shares root's count, and so does a `modprobe` the kernel starts for a
+/// user. The rest are counted in [`drop_idx::RECORD_ONLY_LIMITED`].
 pub const SELF_RECORD_ONLY_BUDGET: u32 = 32;
 
 /// `DIR_CLASS_*` value: the class a directory's contents are in.
