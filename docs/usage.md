@@ -166,11 +166,17 @@ exit code is 0 when all are `ok` and 1 otherwise. Two things are shortened in
 place and do not count as incomplete: a command line over 2 KiB ends in
 `[cut]`, and a socket lists 16 owners and the number of others.
 
+Collecting takes at most 20 s; compressing and writing the archive come on
+top. When writing fails, the file stays, empty: remove it before you use the
+same `--output` again, because an existing file is never replaced.
+
 **Look through a bundle before you share it.** The environment of a process is
 never read, but variables set on a command line are part of it. Passwords,
-tokens and keys are masked where they look like one, but that is pattern
-matching and can miss a secret. Host paths, user
-ids, addresses and command lines are in there as they are.
+tokens and keys are replaced with `[REDACTED]` where they look like one, but
+that is pattern matching and can miss a secret. It can also hide too much: in
+a journal line such as `password=x and more`, the words after the value go
+too. The host's name (in the alerts), host paths, user ids, addresses and
+command lines are in there as they are.
 
 Run it from an ordinary root shell. From an agent's session, self-protection
 reports the reads of the daemon's `/proc` entries, and refuses them when it
