@@ -49,6 +49,36 @@ deliberate trade-off of the Phase 1 design, not a bug. The tag catalogue is
   - PKG_MANAGER, which relaxes policy, is only granted to files whose lookup
     path and target are root-controlled (`~/.nix-profile/bin/dpkg` is
     rejected even though its target is a root-owned store path).
+- **An agent is found only where the catalogue looks.** For root and for
+  each user under `/home` that is `~/.local/bin`, the npm, Nix, bun, pnpm
+  and opencode directories, and the per-version Node directories of nvm,
+  fnm, volta, mise and asdf in their default locations. An agent under a
+  custom `NVM_DIR`, `PNPM_HOME` or npm prefix, installed by mise as its own
+  tool, or in a home outside `/home` runs untagged until its directory is
+  added to `search_paths`.
+- **Files in root's home never get PKG_MANAGER.** They are root-controlled,
+  but a global npm install run by root can create one named `dpkg`, and no
+  system package manager lives there.
+- **Agents that share a name with another tool are tagged only where the
+  file is unmistakable.** `copilot` is also the AWS Copilot CLI, `goose` a
+  database migration tool, `grok` a log-pattern tool and `hermes` a
+  JavaScript engine. GitHub Copilot is found by its npm package, Grok and
+  Hermes by their installers' own directories, and goose only as
+  `npx @aaif/goose` or `goose-tui`. **Untagged: GitHub Copilot and goose
+  from their native installers (`~/.local/bin`, `/usr/local/bin`), Copilot
+  installed with `pnpm add -g` or `bun add -g`, and Grok installed with
+  `npm install -g`** (its command is then a file inside the npm package, not
+  the one in `~/.grok/bin`).
+  The older `q` entry does match by name, so the `q` text-query tool that
+  Debian and Ubuntu package as `python3-q-text-as-data` is tagged AGENT.
+- **The catalogue has limits, so that one user cannot fill or stall it.** The
+  `*`s of one path below a home read at most 1,024 directory entries and give
+  at most 128 directories. One home gets at most 256 files and 2 seconds of
+  each refresh. All files together are at most 2,048 (half the kernel map,
+  because a refresh adds new rows before it removes old ones); root-controlled
+  files are added first. Past a limit the rest are left out with a
+  `catalogue:` warning, so agents in a home on very slow storage can be
+  missed. The time limit is per home: several users can each use theirs.
 - **One class per inode.** `bunx` is a symlink to `bun`, so it shares bun's
   inode and is treated as `node`-class; `bunx <pkg>` is not matched by
   package name.
@@ -177,9 +207,23 @@ deliberate trade-off of the Phase 1 design, not a bug. The tag catalogue is
   `node` would tag a developer's desktop, so an entry names the units the
   file is a runtime in. The shipped catalogue lists Tomcat's JVM in
   `tomcat.service`, `tomcat9.service`, `tomcat10.service` and
-  `tomcat11.service` (from any JDK under `/usr/lib/jvm`); no node entry
+  `tomcat11.service` (from any JDK under `/usr/lib/jvm`), and in the same
+  way Jetty, Solr 10 and later, ActiveMQ, Openfire, Elasticsearch and
+  Grafana in the units their packages install. Solr 8 and 9 are not covered
+  when installed by their own script: it writes an init script that starts
+  Solr through `su -`, which can move it to a login session outside any
+  unit. Python and Perl servers are left out,
+  because `exec.web-deny` lists both interpreters and would record the
+  server's own starts. Jenkins is left out because its builds run git, ssh
+  and compilers in the same unit. TeamCity, Confluence, GeoServer and Nexus
+  have no packaged unit that was confirmed; append an entry. No node entry
   ships, since node apps have no standard unit name, and the catalogue
   shows the line to append. Where it falls short:
+  - Only a root-controlled file counts, found by a root-controlled path. A
+    user who could choose the file could make a shell a runtime and so hide
+    it from the web rules. A server whose `java` or `node` belongs to a
+    service account, or sits in a user's home, is not a runtime; a
+    `catalogue:` warning names the file.
   - The match is on the executable the kernel runs inside the unit, so
     only the server process is a runtime. A server started through a
     wrapper (`ExecStart=npm start`, `yarn start`, a shell script that
@@ -266,6 +310,15 @@ deliberate trade-off of the Phase 1 design, not a bug. The tag catalogue is
   running. The hook is its own BPF-LSM program on `bprm_check_security`
   (`trueroot_xtgt`, with an fentry twin), so a kernel that rejects it
   clamps `exec.web-loader` alone.
+- **On Ubuntu 26.04 `exec.web-deny` matches almost every coreutils
+  command.** Its coreutils (uutils) is one binary, and the commands in
+  `/usr/bin` resolve to hard links of it, so they share one inode; `cp`,
+  `df`, `mv`, `rm` and `true` are separate GNU binaries. The class lists
+  `base64` and `mkfifo` and is compared by inode, so a `cat`, `ls` or
+  `head` run by a web runtime or its shell matches too. In the shipped
+  audit mode that is false `exec.web-deny.spawn` records; with the rule in
+  enforce those commands would be refused. Read from the packages and the
+  policy compiler, not observed on a host.
 - **`web.staged` matches execs from `/tmp`, `/var/tmp` and `/dev/shm`**
   (slice 5): `web.staged.spawn` records `WEB_SPAWN` execing a file there.
   No content filter (ELF or `#!`) is built, so a legitimate helper a web

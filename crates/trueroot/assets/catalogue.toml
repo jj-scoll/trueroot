@@ -11,12 +11,16 @@
 #                    followed to the file the kernel executes
 #   scripts          absolute paths (`*` components allowed)
 #   argv             [{ interp = "node"|"python"|"npx"|"pnpm", value }]
-#   unsafe_flags     AGENT_UNSAFE_LAUNCH flags (at most 30 bytes each)
+#   unsafe_flags     AGENT_UNSAFE_LAUNCH flags (at most 48 bytes each), each
+#                    compared with one whole argument: `--mode=x` can match,
+#                    `--mode x` cannot
 #   basename         exact executable file names, matched wherever they live
 #   units            systemd units (cgroup v2 leaf names) the exe/scripts
 #                    files are WEB_RUNTIME in, and only there; such an entry
 #                    is tags = ["WEB_RUNTIME"] with exe/scripts and nothing
-#                    else. A unit under user.slice never matches.
+#                    else. A unit under user.slice never matches, and only
+#                    files whose lookup path and target are root-controlled
+#                    count
 #
 # PKG_MANAGER relaxes policy (FIM auto-accept), so it is only granted to
 # files whose lookup path and target are root-controlled, only by exe or
@@ -33,7 +37,10 @@
 # a server started through a wrapper (`npm start`), since the wrapper is not
 # a runtime.
 #
-# search_paths defaults to the list below when omitted.
+# search_paths defaults to the list below when omitted. Root's home is searched
+# like a user's, but never for PKG_MANAGER. The shim directories of volta, mise
+# and asdf are left out: volta and mise link every shim to one binary, so a tag
+# on it would reach every tool they start.
 search_paths = [
     "/run/current-system/sw/bin",
     "/etc/profiles/per-user/*/bin",
@@ -41,6 +48,32 @@ search_paths = [
     "/home/*/.npm-global/bin",
     "/home/*/.nix-profile/bin",
     "/home/*/.bun/bin",
+    "/home/*/.opencode/bin",
+    "/home/*/.nvm/versions/node/*/bin",
+    "/home/*/.local/share/fnm/node-versions/*/installation/bin",
+    "/home/*/.fnm/node-versions/*/installation/bin",
+    "/home/*/.volta/tools/image/node/*/bin",
+    "/home/*/.volta/tools/image/packages/*/bin",
+    "/home/*/.volta/tools/image/packages/*/*/bin",
+    "/home/*/.local/share/pnpm",
+    "/home/*/.local/share/pnpm/bin",
+    "/home/*/.local/share/mise/installs/node/*/bin",
+    "/home/*/.asdf/installs/nodejs/*/bin",
+    "/root/.local/bin",
+    "/root/.npm-global/bin",
+    "/root/.nix-profile/bin",
+    "/root/.bun/bin",
+    "/root/.opencode/bin",
+    "/root/.nvm/versions/node/*/bin",
+    "/root/.local/share/fnm/node-versions/*/installation/bin",
+    "/root/.fnm/node-versions/*/installation/bin",
+    "/root/.volta/tools/image/node/*/bin",
+    "/root/.volta/tools/image/packages/*/bin",
+    "/root/.volta/tools/image/packages/*/*/bin",
+    "/root/.local/share/pnpm",
+    "/root/.local/share/pnpm/bin",
+    "/root/.local/share/mise/installs/node/*/bin",
+    "/root/.asdf/installs/nodejs/*/bin",
     "/usr/local/bin",
     "/usr/bin",
     "/usr/sbin",
@@ -85,7 +118,7 @@ argv = [
     { interp = "npx", value = "@anthropic-ai/claude-code" },
     { interp = "pnpm", value = "@anthropic-ai/claude-code" },
 ]
-unsafe_flags = ["--dangerously-skip-permissions", "--yolo", "--trust-all-tools", "--no-interactive"]
+unsafe_flags = ["--dangerously-skip-permissions", "--yolo", "--trust-all-tools", "--no-interactive", "--permission-mode=bypassPermissions"]
 
 [[entry]]
 id = "codex"
@@ -95,7 +128,7 @@ argv = [
     { interp = "npx", value = "@openai/codex" },
     { interp = "pnpm", value = "@openai/codex" },
 ]
-unsafe_flags = ["--dangerously-skip-permissions", "--yolo", "--trust-all-tools", "--no-interactive", "--dangerously-bypass-approvals-and-sandbox"]
+unsafe_flags = ["--dangerously-skip-permissions", "--yolo", "--trust-all-tools", "--no-interactive", "--dangerously-bypass-approvals-and-sandbox", "--sandbox=danger-full-access"]
 
 [[entry]]
 id = "gemini"
@@ -105,7 +138,7 @@ argv = [
     { interp = "npx", value = "@google/gemini-cli" },
     { interp = "pnpm", value = "@google/gemini-cli" },
 ]
-unsafe_flags = ["--dangerously-skip-permissions", "--yolo", "--trust-all-tools", "--no-interactive"]
+unsafe_flags = ["--dangerously-skip-permissions", "--yolo", "--trust-all-tools", "--no-interactive", "-y", "--approval-mode=yolo"]
 
 [[entry]]
 id = "cursor-agent"
@@ -118,7 +151,7 @@ id = "aider"
 tags = ["AGENT"]
 exe = ["aider"]
 argv = [{ interp = "python", value = "aider" }]
-unsafe_flags = ["--dangerously-skip-permissions", "--yolo", "--trust-all-tools", "--no-interactive"]
+unsafe_flags = ["--dangerously-skip-permissions", "--yolo", "--trust-all-tools", "--no-interactive", "--yes-always"]
 
 [[entry]]
 id = "q"
@@ -278,6 +311,191 @@ tags = ["WEB_RUNTIME"]
 exe = ["java"]
 scripts = ["/usr/lib/jvm/*/bin/java"]
 units = ["tomcat.service", "tomcat9.service", "tomcat10.service", "tomcat11.service"]
+
+# More servers with a packaged unit, matched like Tomcat. Servers written in
+# Python or Perl are left out: exec.web-deny lists both interpreters, so such
+# a server would record its own starts. So is Jenkins, whose builds run git,
+# ssh and compilers from the same unit.
+#
+# Jetty: Debian's jetty9 and jetty12, and the unit file Jetty itself ships.
+[[entry]]
+id = "jetty"
+tags = ["WEB_RUNTIME"]
+exe = ["java"]
+scripts = ["/usr/lib/jvm/*/bin/java"]
+units = ["jetty.service", "jetty9.service", "jetty12.service"]
+
+# Solr 10 and later: the unit install_solr_service.sh writes. Before 10 it
+# writes an init script that starts Solr through `su -`, which on a systemd
+# host can move it to a login session, outside any unit.
+[[entry]]
+id = "solr"
+tags = ["WEB_RUNTIME"]
+exe = ["java"]
+scripts = ["/usr/lib/jvm/*/bin/java"]
+units = ["solr.service"]
+
+# ActiveMQ (Debian) and Openfire (upstream .deb) ship init scripts; systemd
+# names the unit after the script.
+[[entry]]
+id = "activemq"
+tags = ["WEB_RUNTIME"]
+exe = ["java"]
+scripts = ["/usr/lib/jvm/*/bin/java"]
+units = ["activemq.service"]
+
+[[entry]]
+id = "openfire"
+tags = ["WEB_RUNTIME"]
+exe = ["java"]
+scripts = ["/usr/lib/jvm/*/bin/java"]
+units = ["openfire.service"]
+
+# Elasticsearch's packages bring their own JDK.
+[[entry]]
+id = "elasticsearch"
+tags = ["WEB_RUNTIME"]
+exe = ["java"]
+scripts = ["/usr/share/elasticsearch/jdk/bin/java", "/usr/lib/jvm/*/bin/java"]
+units = ["elasticsearch.service"]
+
+[[entry]]
+id = "grafana"
+tags = ["WEB_RUNTIME"]
+scripts = ["/usr/share/grafana/bin/grafana"]
+units = ["grafana-server.service"]
+
+# --- AGENT, continued -------------------------------------------------------
+# Appended, because an entry's numeric id is its position.
+#
+# Some agents share a name with another tool, and a bare name would tag that
+# tool. They are matched only by their npm package or by a path nothing else
+# uses:
+#   copilot   the AWS Copilot CLI installs to the same /usr/local/bin/copilot
+#   goose     a database migration tool, also in /usr/local/bin
+#   grok      a log-pattern tool
+#   hermes    a JavaScript engine
+# So a natively installed GitHub Copilot or goose (~/.local/bin,
+# /usr/local/bin), a Copilot installed by pnpm or bun, and a Grok installed
+# by npm are not tagged. See docs/limitations.md.
+
+[[entry]]
+id = "copilot"
+tags = ["AGENT"]
+scripts = [
+    "/usr/lib/node_modules/@github/copilot/npm-loader.js",
+    "/usr/local/lib/node_modules/@github/copilot/npm-loader.js",
+    "/home/*/.npm-global/lib/node_modules/@github/copilot/npm-loader.js",
+    "/root/.npm-global/lib/node_modules/@github/copilot/npm-loader.js",
+    "/home/*/.nvm/versions/node/*/lib/node_modules/@github/copilot/npm-loader.js",
+    "/root/.nvm/versions/node/*/lib/node_modules/@github/copilot/npm-loader.js",
+    "/home/*/.local/share/fnm/node-versions/*/installation/lib/node_modules/@github/copilot/npm-loader.js",
+    "/root/.local/share/fnm/node-versions/*/installation/lib/node_modules/@github/copilot/npm-loader.js",
+    "/home/*/.fnm/node-versions/*/installation/lib/node_modules/@github/copilot/npm-loader.js",
+    "/root/.fnm/node-versions/*/installation/lib/node_modules/@github/copilot/npm-loader.js",
+    "/home/*/.volta/tools/image/packages/@github/copilot/lib/node_modules/@github/copilot/npm-loader.js",
+    "/root/.volta/tools/image/packages/@github/copilot/lib/node_modules/@github/copilot/npm-loader.js",
+    "/home/*/.local/share/mise/installs/node/*/lib/node_modules/@github/copilot/npm-loader.js",
+    "/root/.local/share/mise/installs/node/*/lib/node_modules/@github/copilot/npm-loader.js",
+    "/home/*/.asdf/installs/nodejs/*/lib/node_modules/@github/copilot/npm-loader.js",
+    "/root/.asdf/installs/nodejs/*/lib/node_modules/@github/copilot/npm-loader.js",
+]
+argv = [
+    { interp = "npx", value = "@github/copilot" },
+    { interp = "pnpm", value = "@github/copilot" },
+]
+unsafe_flags = ["--yolo", "--allow-all", "--allow-all-tools", "--allow-all-paths", "--allow-all-urls"]
+
+[[entry]]
+id = "opencode"
+tags = ["AGENT"]
+exe = ["opencode"]
+argv = [
+    { interp = "npx", value = "opencode-ai" },
+    { interp = "pnpm", value = "opencode-ai" },
+    { interp = "npx", value = "@opencode/cli" },
+    { interp = "pnpm", value = "@opencode/cli" },
+]
+unsafe_flags = ["--auto"]
+
+[[entry]]
+id = "antigravity"
+tags = ["AGENT"]
+exe = ["agy"]
+unsafe_flags = ["--dangerously-skip-permissions"]
+
+[[entry]]
+id = "qwen"
+tags = ["AGENT"]
+exe = ["qwen"]
+argv = [
+    { interp = "npx", value = "@qwen-code/qwen-code" },
+    { interp = "pnpm", value = "@qwen-code/qwen-code" },
+]
+unsafe_flags = ["--yolo", "--approval-mode=yolo"]
+
+[[entry]]
+id = "crush"
+tags = ["AGENT"]
+exe = ["crush"]
+argv = [
+    { interp = "npx", value = "@charmland/crush" },
+    { interp = "pnpm", value = "@charmland/crush" },
+]
+unsafe_flags = ["--yolo", "-y", "-yy", "--sysadmin"]
+
+[[entry]]
+id = "droid"
+tags = ["AGENT"]
+exe = ["droid"]
+argv = [
+    { interp = "npx", value = "droid" },
+    { interp = "pnpm", value = "droid" },
+    { interp = "npx", value = "@factory/cli" },
+    { interp = "pnpm", value = "@factory/cli" },
+]
+unsafe_flags = ["--skip-permissions-unsafe"]
+
+[[entry]]
+id = "llxprt"
+tags = ["AGENT"]
+exe = ["llxprt"]
+argv = [
+    { interp = "npx", value = "@vybestack/llxprt-code" },
+    { interp = "pnpm", value = "@vybestack/llxprt-code" },
+]
+unsafe_flags = ["--yolo", "--approval-mode=yolo"]
+
+# The installer's ~/.local/bin/grok is a link to this file.
+[[entry]]
+id = "grok"
+tags = ["AGENT"]
+scripts = ["/home/*/.grok/bin/grok", "/root/.grok/bin/grok"]
+argv = [
+    { interp = "npx", value = "@xai-official/grok" },
+    { interp = "pnpm", value = "@xai-official/grok" },
+]
+unsafe_flags = ["--always-approve", "--yolo", "--dangerously-skip-permissions"]
+
+[[entry]]
+id = "hermes"
+tags = ["AGENT"]
+exe = ["hermes-agent", "hermes-acp"]
+scripts = [
+    "/home/*/.hermes/hermes-agent/.hermes/bin/hermes",
+    "/root/.hermes/hermes-agent/.hermes/bin/hermes",
+]
+unsafe_flags = ["--yolo"]
+
+# No unsafe flag: goose takes its approval mode from GOOSE_MODE.
+[[entry]]
+id = "goose"
+tags = ["AGENT"]
+exe = ["goose-tui"]
+argv = [
+    { interp = "npx", value = "@aaif/goose" },
+    { interp = "pnpm", value = "@aaif/goose" },
+]
 
 # A node app has no standard unit name. Append an entry for yours, and run
 # node itself as the unit's ExecStart (ExecStart=/usr/bin/node server.js):

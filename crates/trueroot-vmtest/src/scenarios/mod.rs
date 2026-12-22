@@ -41,6 +41,9 @@ pub const LEGS: &[&str] = &[
     "ubuntu2404",
     "ubuntu2404-nolsm",
     "alma9",
+    "ubuntu2604",
+    "al2023",
+    "debian13",
 ];
 
 /// The nixosTest leg (`nix flake check`, `nix/tests/vm.nix`). Not a Lima
@@ -48,9 +51,22 @@ pub const LEGS: &[&str] = &[
 /// there lists `LEGS` as its distros.
 pub const NIXOS: &str = "nixos";
 
-/// Legs with BPF-LSM active (T2): every leg except `ubuntu2404-nolsm`.
+/// Legs with BPF-LSM built in but not active (T1): the stock Ubuntu 24.04
+/// image, whose kernel leaves `bpf` out of its default LSM list.
+pub const T1_LEGS: &[&str] = &["ubuntu2404-nolsm"];
+
+/// Legs with BPF-LSM active (T2): every leg not in [`T1_LEGS`].
 /// NixOS puts `bpf` in `lsm=` by default (`security.lsm`).
-pub const T2_LEGS: &[&str] = &["fedora", "debian12", "ubuntu2404", "alma9", NIXOS];
+pub const T2_LEGS: &[&str] = &[
+    "fedora",
+    "debian12",
+    "ubuntu2404",
+    "alma9",
+    "ubuntu2604",
+    "al2023",
+    "debian13",
+    NIXOS,
+];
 
 #[derive(Clone, Copy)]
 pub struct Scenario {
@@ -402,14 +418,28 @@ mod tests {
     }
 
     #[test]
-    fn t2_legs_are_every_leg_but_nolsm() {
+    fn every_leg_is_either_t1_or_t2() {
         let expected: Vec<_> = LEGS
             .iter()
             .copied()
             .chain([NIXOS])
-            .filter(|&l| l != "ubuntu2404-nolsm")
+            .filter(|l| !T1_LEGS.contains(l))
             .collect();
         assert_eq!(T2_LEGS, expected);
+        assert_eq!(T1_LEGS, ["ubuntu2404-nolsm"]);
+        assert!(T1_LEGS.iter().all(|l| LEGS.contains(l)));
+    }
+
+    /// A scenario restricted to one tier runs on every leg of that tier, so a
+    /// new leg is not left out of a hand-written list.
+    #[test]
+    fn t1_only_scenarios_run_on_every_t1_leg() {
+        for s in all() {
+            let on = |legs: &[&str]| legs.iter().filter(|l| s.applies_to(l)).count();
+            if on(T2_LEGS) == 0 {
+                assert_eq!(on(T1_LEGS), T1_LEGS.len(), "{}", s.name);
+            }
+        }
     }
 
     #[test]

@@ -58,6 +58,7 @@ pub const SCENARIOS: &[Scenario] = &[
         "renamed_agent_copy_not_tagged",
         renamed_agent_copy_not_tagged,
     ),
+    s("root_home_agent_tagged", root_home_agent_tagged),
     s("tags_survive_daemon_restart", tags_survive_daemon_restart),
     s("preexisting_tree_seeded", preexisting_tree_seeded),
     s(
@@ -900,6 +901,34 @@ fn renamed_agent_copy_not_tagged(ctx: &Ctx) -> Result<()> {
     let root = entity(&exec_by_pid(ctx, p, "sh")?)?;
     let e = exec_under(ctx, &root, "renamed")?;
     expect_tags(&e, &[])?;
+    end(d)
+}
+
+/// The shipped catalogue finds an agent root installed for itself, directly
+/// and through a Node version manager. A file named `dpkg` beside it is
+/// root-controlled but gets no PKG_MANAGER.
+fn root_home_agent_tagged(ctx: &Ctx) -> Result<()> {
+    const CLAUDE: &str = "/root/.local/bin/claude";
+    const CODEX: &str = "/root/.nvm/versions/node/v0.0.1/bin/codex";
+    const DPKG: &str = "/root/.local/bin/dpkg";
+    fresh()?;
+    for exe in [CLAUDE, CODEX, DPKG] {
+        copy_exe("/bin/true", exe, 0o755)?;
+    }
+    ctx.install_test_catalogue(catalogue::SHIPPED);
+    let (d, _) = start_ready(ctx, "", &[])?;
+    for (exe, name, want) in [
+        (CLAUDE, "claude", &[Tag::Agent][..]),
+        (CODEX, "codex", &[Tag::Agent]),
+        (DPKG, "dpkg", &[]),
+    ] {
+        let p = run(&[exe])?;
+        expect_tags(&exec_by_pid(ctx, p, name)?, want)?;
+    }
+    for exe in [CLAUDE, CODEX, DPKG] {
+        fs::remove_file(exe).with_context(|| format!("removing {exe}"))?;
+    }
+    ctx.install_test_catalogue(CATALOGUE);
     end(d)
 }
 

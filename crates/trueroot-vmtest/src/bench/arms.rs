@@ -24,6 +24,7 @@ use super::result::ArmDef;
 use super::runner::{ArmDriver, Snapshot};
 use super::workloads::nixos;
 use crate::ctx::{Ctx, DaemonGuard};
+use crate::scenarios::T1_LEGS;
 use crate::scenarios::loader::{READY, fresh};
 
 /// `(name, daemon, config, udpout)`. The one place a workstream adds an arm.
@@ -75,7 +76,7 @@ pub fn arm(name: &str) -> Result<ArmDef> {
 
 /// The tier a daemon arm must run at on `distro`.
 pub fn expected_tier(distro: &str) -> &'static str {
-    if distro == "ubuntu2404-nolsm" {
+    if T1_LEGS.contains(&distro) {
         "T1"
     } else {
         "T2"
