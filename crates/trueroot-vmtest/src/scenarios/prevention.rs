@@ -110,6 +110,11 @@ pub const SCENARIOS: &[Scenario] = &[
         run: cred_agent_tokens_by_lineage,
     },
     Scenario {
+        name: "cred_agent_config_dir_by_lineage",
+        distros: T2_LEGS,
+        run: cred_agent_config_dir_by_lineage,
+    },
+    Scenario {
         name: "cred_history_by_lineage",
         distros: T2_LEGS,
         run: cred_history_by_lineage,
@@ -1637,6 +1642,16 @@ fn cred_agent_tokens_by_lineage(ctx: &Ctx) -> Result<()> {
     let p = install_only(
         "/root/.codex/auth.json",
         "{}\n",
+        &[(LT_NPM, "cred.agent-tokens.install")],
+    );
+    prove_class(ctx, &p)
+}
+
+/// The same class through a directory entry, in a fake goose secrets file.
+fn cred_agent_config_dir_by_lineage(ctx: &Ctx) -> Result<()> {
+    let p = install_only(
+        "/root/.config/goose/secrets.yaml",
+        "EXAMPLE: notasecret\n",
         &[(LT_NPM, "cred.agent-tokens.install")],
     );
     prove_class(ctx, &p)

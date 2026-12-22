@@ -661,6 +661,99 @@ mod tests {
         assert_ne!(w.set_for(Path::new("/etc/phpmyadmin/x"), &[]), Some(i));
     }
 
+    /// Gap DET-7: each set with paths it must and must not claim, in the
+    /// Debian and RHEL-family locations, and how it is judged.
+    #[test]
+    fn default_asset_watches_auth_binaries_spools_and_startup_files() {
+        let w = default_watch();
+        let homes = [PathBuf::from("/root"), PathBuf::from("/home/u")];
+        type Row = (
+            &'static str,
+            Judge,
+            &'static [&'static str],
+            &'static [&'static str],
+        );
+        let rows: [Row; 6] = [
+            (
+                "pam-modules",
+                Judge::Truth,
+                &[
+                    "/usr/lib/x86_64-linux-gnu/security/pam_unix.so",
+                    "/usr/lib/aarch64-linux-gnu/security/pam_unix.so",
+                    "/usr/lib64/security/pam_unix.so",
+                    "/usr/lib64/security/pam_filter/upperLOWER",
+                ],
+                &["/usr/lib/x86_64-linux-gnu/libpam.so.0"],
+            ),
+            (
+                "system-bin",
+                Judge::Truth,
+                &[
+                    "/usr/sbin/sshd",
+                    "/usr/lib/openssh/sshd-session",
+                    "/usr/libexec/openssh/sshd-session",
+                    "/usr/bin/sudo",
+                    "/usr/bin/ssh",
+                ],
+                &["/usr/bin/sudoreplay", "/usr/lib/openssh/sftp-server"],
+            ),
+            (
+                "job-spools",
+                Judge::Baseline,
+                &[
+                    "/var/spool/cron/crontabs/root",
+                    "/var/spool/cron/root",
+                    "/var/spool/cron/atjobs/a0000101a2b3c4",
+                    "/var/spool/at/a0000101a2b3c4",
+                ],
+                &[
+                    "/var/spool/cron/atspool/a0000101a2b3c4",
+                    "/var/spool/cron/atjobs/.SEQ",
+                    "/var/spool/at/spool/a0000101a2b3c4",
+                    "/var/spool/at/.SEQ",
+                    "/var/spool/anacron/cron.daily",
+                ],
+            ),
+            (
+                "user-units",
+                Judge::Baseline,
+                &[
+                    "/root/.config/systemd/user/x.service",
+                    "/home/u/.config/systemd/user/default.target.wants/x.service",
+                    "/home/u/.local/share/systemd/user/x.service",
+                ],
+                &["/home/u/.config/systemd/x.conf"],
+            ),
+            (
+                "shell-startup",
+                Judge::Baseline,
+                &[
+                    "/root/.bashrc",
+                    "/root/.profile",
+                    "/home/u/.bash_profile",
+                    "/home/u/.zshenv",
+                ],
+                &["/home/u/.bash_history", "/home/u/.bashrc.swp"],
+            ),
+            (
+                "init",
+                Judge::Truth,
+                &["/etc/zsh/zshenv", "/etc/zshrc"],
+                &["/etc/zsh_command_not_found"],
+            ),
+        ];
+        for (id, judge, inside, outside) in rows {
+            let i = w.index_of(id).unwrap_or_else(|| panic!("no {id} set"));
+            assert_eq!(w.set[i].judge, judge, "{id}");
+            for p in inside {
+                assert_eq!(w.set_for(Path::new(p), &homes), Some(i), "{id}: {p}");
+            }
+            for p in outside {
+                assert_ne!(w.set_for(Path::new(p), &homes), Some(i), "{id}: {p}");
+            }
+        }
+    }
+
     #[test]
     fn default_asset_redacts_shadow_and_private_keys() {
         let w = default_watch();

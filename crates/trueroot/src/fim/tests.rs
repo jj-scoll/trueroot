@@ -997,3 +997,104 @@ fn a_renamed_over_files_key_leaves_the_inode_map() {
     assert!(!fake.holds(Which::Inode, ka), "{:?}", fake.calls());
     assert!(fake.holds(Which::Inode, kb), "the moved file stays watched");
 }
+
+// Gap DET-7: the default `system-bin` and `pam-modules` sets, moved below a
+// temporary root that also holds a dpkg database.
+
+const ABC_MD5: &str = "900150983cd24fb0d6963f7d28e17f72";
+
+/// Replaces `rel` by rename, as dpkg and an attacker both do, with content
+/// `abc` (what the package database records). Gives the change's event.
+fn replaced_by(rel: &str, by_package_manager: bool) -> Event {
+    let fx = Fx::new("");
+    let path = fx.root.join(rel);
+    let dir = path.parent().unwrap();
+    fs::create_dir_all(dir).unwrap();
+    fs::write(&path, "as installed").unwrap();
+    let info = fx.root.join("var/lib/dpkg/info");
+    fs::create_dir_all(&info).unwrap();
+    let recorded = path.to_str().unwrap().trim_start_matches('/');
+    fs::write(info.join("p.md5sums"), format!("{ABC_MD5}  {recorded}\n")).unwrap();
+    let shipped = include_str!("../../assets/fim.toml");
+    fs::write(
+        fx.cfg.fim_dir().join(watch::ACTIVE),
+        shipped.replace("\"/", &format!("\"{}/", fx.root.display())),
+    )
+    .unwrap();
+    let mut w = Worker::new(
+        &fx.cfg,
+        fx.tx.clone(),
+        Arc::new(FakeClock::new("2026-12-01T12:00:00Z".parse().unwrap())),
+        fx.shared.clone(),
+        Options {
+            capture: Capture::Hooks,
+            root: fx.root.clone(),
+            built_ins: false,
+            homes: Vec::new(),
+            close_observer: None,
+        },
+        fx.t0,
+    );
+    w.start(fx.t0);
+    fx.events();
+
+    let new = dir.join("new");
+    fs::write(&new, "abc").unwrap();
+    let object = hasher::lstat_meta(&new).unwrap().key;
+    fs::rename(&new, &path).unwrap();
+    let leaf = path.file_name().unwrap().to_str().unwrap();
+    let mut r = create_in(hasher::lstat_meta(dir).unwrap().key, "new", fim_op::RENAME);
+    r.object = object;
+    r.new_parent = r.parent;
+    r.new_name[..leaf.len()].copy_from_slice(leaf.as_bytes());
+    r.hdr.start_ns = 1234;
+    let (txn, who) = pkg_manager();
+    let writer = by_package_manager.then(|| Box::new(who));
+    w.handle(
+        FimMsg::Change {
+            raw: Box::new(r),
+            writer,
+        },
+        fx.t0,
+    );
+    w.handle(FimMsg::Exit(txn), fx.t0);
+    w.tick(fx.t0 + SETTLE * 2);
+    let mut evs = fx.events();
+    evs.retain(|e| path_of(e) == path.to_str().unwrap());
+    assert_eq!(evs.len(), 1, "{rel}: {evs:#?}");
+    evs.remove(0)
+}
+
+#[test]
+fn a_package_upgrade_of_a_default_watched_binary_is_accepted() {
+    for (rel, set) in [
+        ("usr/sbin/sshd", "system-bin"),
+        (
+            "usr/lib/x86_64-linux-gnu/security/pam_unix.so",
+            "pam-modules",
+        ),
+    ] {
+        let e = replaced_by(rel, true);
+        let f = fim_of(&e);
+        assert_eq!(f.set, set);
+        assert_eq!(f.verdict, FimVerdict::AcceptedPkg, "{rel}");
+        assert_eq!(rule_of(&e), None);
+    }
+}
+
+/// Even with the content the package database records: dpkg's MD5 is a hint.
+#[test]
+fn a_manual_replacement_of_a_default_watched_binary_is_a_finding() {
+    for (rel, set) in [
+        ("usr/sbin/sshd", "system-bin"),
+        (
+            "usr/lib/x86_64-linux-gnu/security/pam_unix.so",
+            "pam-modules",
+        ),
+    ] {
+        let e = replaced_by(rel, false);
+        assert_eq!(fim_of(&e).set, set);
+        assert_eq!(fim_of(&e).verdict, FimVerdict::Finding, "{rel}");
+        assert_eq!(rule_of(&e), Some("fim.unexpected_change"));
+    }
+}

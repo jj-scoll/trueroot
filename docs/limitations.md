@@ -63,7 +63,12 @@ deliberate trade-off of the Phase 1 design, not a bug. The tag catalogue is
   grant, so **PKG_MANAGER is refused for any file on btrfs or bcachefs**
   (the reason is logged). On a btrfs root (Fedora Workstation, openSUSE)
   that means rpm and NixOS's `switch-to-configuration` never get
-  PKG_MANAGER, and FIM sees every package upgrade as a finding there. The
+  PKG_MANAGER, and FIM sees every package upgrade as a finding there,
+  except of a file whose new content matches an rpm digest (in a set with
+  `judge = "truth"`, that is accepted whoever wrote it). For the default
+  sets `pam-modules` and `system-bin` that means: with dpkg on btrfs, each
+  upgrade of PAM, OpenSSH, sudo, bash and the rest is one finding per
+  watched file; with rpm on btrfs it is accepted. The
   real fix, a subvolume id or the inode generation in `InodeKey`, changes
   the kernel contract and is deferred to the plan owner.
 - **A freed catalogued inode stays catalogued until the next refresh.**
@@ -132,10 +137,12 @@ deliberate trade-off of the Phase 1 design, not a bug. The tag catalogue is
   or diff driver into `.git/config` or `~/.gitconfig` leaves code that a
   later agent session, the IDE or git runs. None of these paths is in a
   policy class or a FIM set; per-repository surfaces are left out of the
-  default policy on purpose (`crates/trueroot/assets/policy.toml:437-439`,
-  W1 open item 7). Only the home-level agent settings in
-  `persist.agent-config` (`~/.claude/settings.json`, `~/.mcp.json`,
-  `~/.cursor/**`) record an agent's write, in audit. The reader decides
+  default policy on purpose (the comment on `persist.agent-config` in
+  `crates/trueroot/assets/policy.toml`, W1 open item 7). Only the
+  home-level agent settings in `persist.agent-config`
+  (`~/.claude/settings.json`, `~/.claude/hooks/`, `~/.claude/commands/`,
+  `~/.claude/agents/`, `~/.mcp.json`, `~/.cursor/**`) record an agent's
+  write, in audit. The reader decides
   what to run by interpreting the text, which no hook sees. Phase 3 does
   not close this (design §9): its taint could record who wrote such a
   file, but denying the read would break editing and git, and a reader
@@ -352,6 +359,51 @@ deliberate trade-off of the Phase 1 design, not a bug. The tag catalogue is
   untagged; the FIM set `php` is the witness for its edit. RHEL's
   `/etc/php.ini`, `/etc/php.d` and `/etc/php-fpm.d` are in the FIM set but
   not in `persist.php`.
+- **An agent's use of its own token and settings files is not recorded.**
+  `cred.agent-tokens` has an install rule only, without ORPHAN_OF: an agent
+  whose parent has exited carries that tag, and agents read and rewrite
+  these files all the time. So one agent reading another's token leaves no
+  record in this class. Two more kinds of reader leave none, which the rule
+  recorded while it matched ORPHAN_OF: a detached child of an agent, and a
+  detached payload started from a web shell (WEB_SPAWN with ORPHAN_OF). An
+  install that was orphaned keeps PKG_INSTALL and is recorded. An install
+  that legitimately writes there (an agent's own installer) is recorded too,
+  and would be refused if this rule were set to enforce.
+- **An install that reads `~/.claude/settings.json`, `~/.mcp.json` or a file
+  in `~/.cursor/` is not recorded**, although their `env` blocks and MCP
+  headers can hold keys (`~/.cursor/credentials.json` is the exception).
+  They are in `persist.agent-config`, which has the `write` and `namespace`
+  hooks only. Hooks belong to a class, not to a rule, and a file has one
+  class: with `file_open` there, the class's agent rule would record every
+  read by the agent itself.
+- **`cred.agent-tokens` guards directories that exist at the apply.** An
+  agent first run later is guarded from the next `policy apply` or daemon
+  start. `~/.claude.json` is a file entry in the home itself, guarded only
+  if it exists at the apply: Claude Code replaces it by rename, after which
+  it is not guarded until the next apply. A directory entry would cover
+  every file in the home, and an entry by name costs one `NAMED` row for
+  each home without the file. Tokens an agent keeps in a desktop keyring are
+  not in this class, and the login stores of Cursor and Kiro CLI are not
+  listed: no vendor page or published attack we found names their paths.
+- **A linked file in an agent's directory is guarded only for three names.**
+  The kernel looks at where the file is, so a link in `~/.kiro/` to a file
+  elsewhere is not covered by the directory entry. `~/.codex/auth.json`,
+  `~/.claude/.credentials.json` and `~/.gemini/oauth_creds.json` are also
+  named themselves, which follows the link to a target inside the home; one
+  that leaves the home is dropped with a warning. An agent directory that is
+  itself a link out of the home is not guarded, and a warning says so only
+  if it holds one of those three files.
+- **There is no egress rule for the AGENT tag.** `pkg-install-egress` has
+  no counterpart for agents. An `egress_match` is an alert, one per connect
+  that the allow list does not name, with no deduplication and outside the
+  telemetry rate limit; destination names match exactly, at most 16 per
+  set. An agent fetches documentation, clones and calls APIs on hosts
+  nobody can list, so such a rule would alert on ordinary work. It would
+  also weaken the install rule: the allow sets of every rule that applies
+  to a process are joined, so an install run by an agent could reach
+  whatever the agent rule allows. An agent's connects are still in the
+  event stream as `connect` events with their lineage, for a detection
+  rule to select from.
 - **Not yet guarded for the web tags:** `cred.agent-tokens`, `cred.gpg`,
   `cred.browser`, `persist.login`, `persist.user-units`,
   `persist.agent-config` and `persist.logs` have no `.web` rule (owner
@@ -466,7 +518,12 @@ lines (`lineage.burst`). It never denies.
   (one set, shared), against 512 slots (`NAMED_MAX`, owner ruling
   2026-12-09; `shipped_policy_fits_the_maps_with_many_homes`, on the
   NixOS build host: at most 23 empty homes, or 20 with an empty
-  `~/.aws`). A web server account's home is a home (web-runtime slice 2),
+  `~/.aws`). The agent directories of `cred.agent-tokens` take
+  `DIR_CLASS` rows, not `NAMED` ones; a home that has them empty takes 3
+  more names (`~/.claude/settings.json`, `~/.claude/settings.local.json`,
+  `~/.cursor/credentials.json`;
+  `shipped_policy_fits_the_maps_with_many_agent_homes`). A web server
+  account's home is a home (web-runtime slice 2),
   and each `[web] roots` entry adds up to 9 `web.appcfg` names: with
   `/var/www` and a root with every app layout's directory and no config,
   21 empty homes fit besides it, or 19 with an empty `~/.aws`. Homes with
@@ -477,7 +534,9 @@ lines (`lineage.burst`). It never denies.
 - **The default AGENT rules stay audit.** K3 (`docs/spikes/k3.md`, outcome
   (b)) found 65 legitimate agent opens of these classes in one day, so
   `<class>.agent` rules ship in audit for the records and are not
-  enforce-ready; only `<class>.install` rules are.
+  enforce-ready; only `<class>.install` rules are, except
+  `cred.agent-tokens.install`: it covers whole agent directories, and to
+  enforce it could break an agent's own installer.
 - **`~/.aws/credentials` is readable by agents.** It is in `cred.aws-sso`
   with the AWS SSO config and cache (spec §2 G3), so `tofu`, boto3 and the
   aws CLI keep working under an agent: an `AGENT` lineage's read is neither
@@ -1578,6 +1637,33 @@ File integrity (W3) is off unless `fim_enabled = true`.
   default). A file changed and changed back between two scans is not seen,
   and a finding names no process. `coverage.fim.capture` says so; it does
   not by itself make coverage `degraded`.
+- **What the default sets leave out.** `system-bin` is a short list (`sshd`
+  and its helpers, `ssh`, `sudo`, `su`, `login`, `passwd`, the shells,
+  `systemd`, `unix_chkpwd`, `ps`, `ls`, `ss`, `find`), not every binary: a
+  replaced `cat` or shared library is not seen. PAM modules in
+  `/usr/lib/security` (Arch, 32-bit RHEL packages) are not watched. An
+  `at` or `crontab` job, a user unit and a shell startup file belong to no
+  package, so a person's own edit is a finding too, and each `at` job is
+  one when it is queued and one when it has run.
+- **A package manager's write is trusted when no database knows the file.**
+  A writer that carries only PKG_MANAGER is accepted, with no finding, for a
+  file that no package database lists. Everything dpkg starts carries the
+  tag, maintainer scripts included. So a new module in the PAM directory
+  that no package owns is accepted when it is written under dpkg. The same
+  holds for a file dpkg records under another path: on Ubuntu 24.04
+  `iproute2` lists `/bin/ss`, so the watched `/usr/bin/ss` is not checked
+  against its recorded MD5. In each case the change is still in the event
+  stream, with its writer, as `accepted_generated`. A file listed at its
+  watched path whose content differs is a finding (`fim.truth_mismatch`).
+- **A watched directory that does not exist at the scan is found late.** On
+  a new server `~/.config/systemd/user` is usually missing. When it is
+  created later, no hook reports it; the next scan (a day by default, or
+  `trueroot fim scan`) finds the units in it, and names no process. The
+  policy class `persist.user-units` has the same limit until the next apply.
+- **A dnf, yum or microdnf upgrade is accepted by digest, not by writer.**
+  They write files themselves and carry no PKG_MANAGER tag. In a set with
+  `judge = "truth"` the new file is accepted because it matches the rpm
+  database; a `baseline` set never asks that database.
 - **The first run accepts what is there.** With no baseline, every watched
   file is adopted as it is and reported in one summary event. This is the
   one moment file integrity takes the host's word. The same holds for paths

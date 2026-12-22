@@ -127,6 +127,11 @@ paths = [
     "/etc/profile.d",
     "/etc/bash.bashrc",
     "/etc/bashrc",
+    "/etc/zsh",
+    "/etc/zshrc",
+    "/etc/zshenv",
+    "/etc/zprofile",
+    "/etc/zlogin",
     "/etc/environment",
 ]
 recursive = true
@@ -157,6 +162,74 @@ id = "pam"
 paths = ["/etc/pam.d", "/etc/security"]
 recursive = true
 judge = "truth"
+
+# The modules those files load: Debian and Ubuntu, then the RHEL family.
+[[set]]
+id = "pam-modules"
+paths = ["/usr/lib/*-linux-gnu/security", "/usr/lib64/security"]
+recursive = true
+judge = "truth"
+
+# What a login goes through, and the tools used to look for an intruder. A
+# short list: each name here also makes the kernel report every name created
+# in its directory.
+[[set]]
+id = "system-bin"
+paths = [
+    "/usr/sbin/sshd",
+    "/usr/lib/openssh/sshd-*",
+    "/usr/libexec/openssh/sshd-*",
+    "/usr/sbin/unix_chkpwd",
+    "/usr/lib/systemd/systemd",
+    "/usr/bin/ssh",
+    "/usr/bin/sudo",
+    "/usr/bin/su",
+    "/usr/bin/login",
+    "/usr/bin/passwd",
+    "/usr/bin/sh",
+    "/usr/bin/bash",
+    "/usr/bin/dash",
+    "/usr/bin/ps",
+    "/usr/bin/ls",
+    "/usr/bin/ss",
+    "/usr/bin/find",
+]
+judge = "truth"
+
+# crontab(1) and at(1) jobs: Debian and Ubuntu keep them in subdirectories,
+# the RHEL family directly in /var/spool/cron and /var/spool/at. No package
+# owns a job, so each new or edited one is reported.
+[[set]]
+id = "job-spools"
+paths = [
+    "/var/spool/cron",
+    "/var/spool/cron/crontabs",
+    "/var/spool/cron/atjobs",
+    "/var/spool/at",
+]
+exclude = [".SEQ"]
+
+[[set]]
+id = "user-units"
+paths = ["~/.config/systemd/user", "~/.local/share/systemd/user"]
+recursive = true
+
+# `~/` is /root too. The system-wide startup files are in `init`.
+[[set]]
+id = "shell-startup"
+paths = [
+    "~/.profile",
+    "~/.bashrc",
+    "~/.bash_profile",
+    "~/.bash_login",
+    "~/.bash_logout",
+    "~/.zshenv",
+    "~/.zprofile",
+    "~/.zshrc",
+    "~/.zlogin",
+    "~/.config/fish/config.fish",
+    "~/.config/fish/conf.d",
+]
 
 [[set]]
 id = "udev"
