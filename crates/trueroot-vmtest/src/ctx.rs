@@ -23,6 +23,8 @@ use anyhow::{Context, Result, bail, ensure};
 use trueroot::ecs_chunks::{ChunkKey, parse_chunk_name};
 use trueroot_events::{Event, Tag};
 
+use crate::bench::classify::{Class, TABLE, at};
+
 /// The agent binary; `cargo xtask vmtest` installs it here.
 pub const TRUEROOT_BIN: &str = "/usr/local/bin/trueroot";
 
@@ -445,41 +447,25 @@ impl Ctx {
     }
 }
 
-/// The `status.json` counters of records and events that did not reach the
-/// ECS file, by their path in it.
+/// The `status.json` counters of work the daemon did not do ([`TABLE`]'s
+/// `Loss` entries), by path. Not each one is a lost event: some count a walk
+/// that stopped early, or a loss in another output such as the store.
 fn loss_counters(status: &serde_json::Value) -> BTreeMap<String, u64> {
-    let p = &status["pipeline"];
-    let mut out = BTreeMap::new();
-    for (path, group, only) in [
-        ("drops", &status["drops"], &[][..]),
-        ("pipeline", p, &["queue_drops", "sink_failures"][..]),
-        ("pipeline.decode_drops", &p["decode_drops"], &[][..]),
-        (
-            "pipeline.ecs",
-            &p["ecs"],
-            &[
-                "dropped_rate",
-                "dropped_full",
-                "dropped_closed",
-                "write_errors",
-            ][..],
-        ),
-    ] {
-        for (name, n) in group.as_object().into_iter().flatten() {
-            if let Some(n) = n.as_u64()
-                && (only.is_empty() || only.contains(&name.as_str()))
-            {
-                out.insert(format!("{path}.{name}"), n);
-            }
-        }
-    }
-    out
+    TABLE
+        .iter()
+        .filter(|(_, class)| *class == Class::Loss)
+        .filter_map(|(path, _)| Some(((*path).to_owned(), at(status, path)?.as_u64()?)))
+        .collect()
 }
 
 /// What the daemon lost, for a wait that timed out: each counter above 0 at
 /// the end, with its value at the start. One that did not move is listed
 /// too, since a record can be lost before the wait for it begins. `?` is a
 /// start value that was not read from the same daemon.
+///
+/// Both sides are the last status file written, not the instant the wait
+/// began or ended: the daemon writes it about once a second, and one that
+/// died or hung leaves its last file behind.
 fn losses_text(start: Option<&serde_json::Value>, end: Option<&serde_json::Value>) -> String {
     let Some(end) = end else {
         return "daemon losses unknown: no readable status.json".into();
@@ -928,6 +914,22 @@ mod tests {
             losses_text(Some(&a), Some(&a)),
             "daemon 7 losses, start -> end of the wait: none"
         );
+    }
+
+    #[test]
+    fn losses_text_names_every_loss_counter_of_the_table() {
+        let losses = TABLE.iter().filter(|(_, class)| *class == Class::Loss);
+        let missing: Vec<&str> = losses
+            .map(|(path, _)| *path)
+            .filter(|path| {
+                // A status in which only this counter is above 0.
+                let v = path
+                    .rsplit('.')
+                    .fold(serde_json::json!(5), |v, key| serde_json::json!({ key: v }));
+                !losses_text(None, Some(&v)).ends_with(&format!(": {path} ? -> 5"))
+            })
+            .collect();
+        assert!(missing.is_empty(), "not shown: {missing:#?}");
     }
 
     #[test]
