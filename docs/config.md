@@ -10,7 +10,7 @@ Every timing field is an ordinary key with a production default. A value below i
 | `coverage_interval_s` | s | 60 | 1 | - | How often a `coverage` event is emitted. |
 | `boot_assess_good_after_s` | s | 300 | - | - | Heartbeat time after which a boot is confirmed good. |
 | `kill_lease_s` | s | 60 | 5 | 3600 | Kill-lineage doom-mark lease. A value above `kill_lease_max_s` raises `kill_lease_max_s` to match; it is not lowered to it. |
-| `kill_lease_max_s` | s | 600 | `kill_lease_s` | 3600 | Ceiling for `--for` on a kill lease. |
+| `kill_lease_max_s` | s | 600 | `kill_lease_s` | 3600 | Longest one kill can hold its mark, renewals included, counted from its start. `kill-lineage` has no `--for`. |
 | `kill_deadline_s` | s | 5 | 1 | `kill_lease_s` | How long one kill keeps signalling before it reports `pending`. |
 | `freeze_lease_s` | s | 600 | 5 | `freeze_lease_max_s` | Freeze (hold) lease. No effect yet: `freeze` is not built. |
 | `freeze_lease_max_s` | s | 3600 | 5 | 86400 | Ceiling for `--for` on a freeze lease. No effect yet. |

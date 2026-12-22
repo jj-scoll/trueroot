@@ -76,11 +76,14 @@ options and exit codes.
 `sudo trueroot status` exits 0 when the daemon is healthy at T2 and 3 when it
 is not running. It exits 1 below T2, with a stale heartbeat, or when a part
 that is turned on is not working: the event pipeline, a feed, the Sigma rules
-or the antivirus scanner.
+or the antivirus scanner. A stock Ubuntu 24.04 host starts at T1, so `status`
+exits 1 there until you [turn on BPF-LSM](requirements.md). It exits 70 when
+the status file cannot be read and 77 when you lack permission to read it.
 
 ### Response commands
 
-Only `kill-lineage` can act today. `response_enabled` is `false` by default.
+Of these commands, only `kill-lineage` can act today. `response_enabled` is
+`false` by default. `quarantine` is separate and does not depend on it.
 
 | Command | `response_enabled = false` | `response_enabled = true` |
 |---|---|---|
@@ -96,6 +99,8 @@ build` and exits 1. A dry run exits 0 and prints `completed (audit)`. For
 
 Every response command, dry run or not, is also refused when trueroot has no
 sensor loaded (tier Tx), or when it is run from a process that carries a tag.
+An unknown session, or a kill that does not finish, also exits 1, with its own
+message.
 
 ## Explain an event
 
@@ -144,7 +149,7 @@ Tags
 | What | Default path | Retention |
 |---|---|---|
 | ECS JSON lines | `/var/log/trueroot/ecs/events-YYYY-MM-DD.N.jsonl` | 3 days, 512 MiB cap, 64 MiB chunks |
-| SQLite event store | `/var/lib/trueroot/store/events-YYYY-MM-DD.db` | 30 days, 2 GiB cap |
+| SQLite event store | `/var/lib/trueroot/store/events-YYYY-MM-DD.db` | 30 days or 2 GiB, whichever comes first; today's file is never deleted |
 | Daemon status | `/run/trueroot/status.json` | rewritten every heartbeat |
 
 Each line in the ECS feed is one event. Process events carry `lineage.tags`,
@@ -178,10 +183,11 @@ These parts stay off until you set their key:
 | Antivirus | `av_enabled = true` | [limitations](limitations.md#antivirus) |
 | Sigma rules, and the web burst alert | `sigma_rules_dir = "<directory>"` | [limitations](limitations.md#detection-and-forward-feed) |
 | Alert and coverage feed for a log shipper | `forward_dir = "<directory>"` | [limitations](limitations.md#detection-and-forward-feed) |
-| Blocking | `enforce_enabled = true`, and more | [policy](policy.md) |
+| Blocking by policy rules | `enforce_enabled = true`, and more | [policy](policy.md) |
+| Self-protection refusals | `enforce_enabled = true` (T2 only), whatever mode the rules have | [limitations](limitations.md#self-protection) |
 | `kill-lineage` | `response_enabled = true` | [limitations](limitations.md#response-kill-lineage) |
 
 The shipped policy covers processes started by an AI agent, a package install
 or a web server. Someone who logs in over SSH has none of those tags. Their
-commands and connections are recorded, but no shipped rule matches them, so
-nothing raises an alert.
+commands and connections are recorded, but no policy rule raises an alert,
+unless they start something that gets a tag, such as `npm install`.

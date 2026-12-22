@@ -1349,6 +1349,7 @@ A failed sentinel raises `tamper: trace_view_filtered` or
   `never_learned` (`egress_policy_file_drives_kernel` checks the two
   agree on everything else).
 - **An enforce-mode egress rule denies only while DNS learning is live.**
+  `policy check` rejects such a rule for now, so only the tests reach this.
   With the ingress program refused, or no resolver configured, a would-deny
   reads `dns_unavailable` and the call proceeds, including a CIDR match on
   the wrong port, which reads `dns_unavailable` and not `port`.
