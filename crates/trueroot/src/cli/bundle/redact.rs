@@ -74,12 +74,23 @@ struct Patterns {
     flag_alone: Regex,
     assignment: Regex,
     named_value: Regex,
+    /// A quoted value or one word, from its start.
+    value: Regex,
     named_block: Regex,
+    /// The start of a journal entry, up to its message.
+    entry: Regex,
+    /// A message that can be a line of a list or an object.
+    element: Regex,
+    /// `AUTH_TOKEN=Bearer x`: the shared masker takes the scheme for the
+    /// value.
+    scheme: Regex,
     /// `"--password", "x"`: an argument vector as text.
     listed: Regex,
     cookie: Regex,
     key: Regex,
     key_end: Regex,
+    /// Perhaps a line of a key, anywhere in a line.
+    key_word: Regex,
 }
 
 static PATTERNS: LazyLock<Patterns> = LazyLock::new(|| {
@@ -95,6 +106,8 @@ static PATTERNS: LazyLock<Patterns> = LazyLock::new(|| {
         // The login part of a URL, also with a `/` in the password.
         r#"([A-Za-z][A-Za-z0-9+.-]*://)(?:[^/\s"']*|[^/\s"':]*:[^\s"']*)(@)"#.to_owned(),
         r"(?i)\b(basic\s+)[a-z0-9+/]{12,}={0,2}".to_owned(),
+        // The shared masker wants 16 characters.
+        r"(?i)\b(bearer\s+)[\w.~+/-]*[0-9][\w.~+/-]*=*".to_owned(),
         format!(r"(?i)(--?{NAME}\s+){VALUE}"),
         r#"(?i)([?&](?:(?:x-amz-)?sig(?:nature)?|key|code)=)[^\s&"']+"#.to_owned(),
         // Addresses that are a secret themselves.
@@ -124,8 +137,18 @@ static PATTERNS: LazyLock<Patterns> = LazyLock::new(|| {
         phrase_name: re(PHRASE_NAME),
         flag_alone: re(&format!("(?i)^--?{NAME}$")),
         assignment: re(&format!("(?is)^(-{{0,2}}{NAME}[:=])(.+)$")),
-        named_value: re(&format!(r#"(?i)({NAME})(\\?["']?\s*[:=]\s*)({VALUE})"#)),
+        // Without the value: a pattern that looks past where the next search
+        // starts makes masking quadratic.
+        named_value: re(&format!(r#"(?i)({NAME})(\\?["']?\s*[:=]\s*)"#)),
+        value: re(&format!("^{VALUE}")),
         named_block: re(&format!(r#"(?i){NAME}\\?["']?\s*[:=]\s*("""|'''|\[|\{{)"#)),
+        entry: re(
+            r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]\S* [^\s:]+: (?:(?:TRACE|DEBUG|INFO|WARN|ERROR) +)?",
+        ),
+        element: re(r#"^\s*(?:["'\[\]{}]|[\w.-]+\s*[:=]\s*["'\[{])"#),
+        scheme: re(&format!(
+            r#"(?i)({NAME}\\?["']?\s*[:=]\s*\\?["']?)(?:bearer|basic)\s+[^\s"'\\]+"#
+        )),
         listed: re(&format!(r#"(?i)(["']--?{NAME}\\?["']\s*,\s*){VALUE}"#)),
         // To the closing quote when the whole header is quoted.
         cookie: re(
@@ -135,16 +158,19 @@ static PATTERNS: LazyLock<Patterns> = LazyLock::new(|| {
             "-----BEGIN [A-Z0-9 ]*PRIVATE KEY.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY[A-Z ]*-----|$)",
         ),
         key_end: re(r"(?:[A-Za-z0-9+/=]|\\[nr])*-----END [A-Z0-9 ]*PRIVATE KEY[A-Z ]*-----"),
+        key_word: re(&format!("[A-Za-z0-9+/=]{{{KEY_LINE},}}")),
     }
 });
 
 /// What a line left unfinished.
 #[derive(Clone, Copy)]
 enum Open {
-    /// The body of a private key.
-    Key,
-    /// A quoted text or a list that ends with this.
-    Value(&'static str),
+    /// The body of a private key. After a line that is none of it only
+    /// `long` pieces count, or a key that never ends would hide words.
+    Key { long: bool },
+    /// A quoted text, or a list or object `depth` levels deep, that ends
+    /// with this.
+    Value { end: &'static str, depth: usize },
 }
 
 /// Masks a text line by line, because a key or a value may span lines.
@@ -162,6 +188,8 @@ pub struct Line {
     /// It ends a key that did not begin in this text: [`key_body`] applies
     /// to the lines right before it.
     pub ends_key: bool,
+    /// A value had no end within [`MAX_OPEN`] lines: they are all masked.
+    pub gave_up: bool,
 }
 
 impl Lines {
@@ -188,44 +216,67 @@ impl Lines {
         let done = |text: String| Line {
             text,
             ends_key: false,
+            gave_up: false,
         };
         let open = self.open.take();
         let still = |o: Open| {
             let left = open.map_or(MAX_OPEN, |(_, left)| left) - 1;
             (left > 0).then_some((o, left))
         };
-        let mut line = Cow::Borrowed(line);
-        if let Some((Open::Value(end), _)) = open {
-            let Some(at) = line.rfind(end) else {
-                self.open = still(Open::Value(end));
-                return done(MASK.to_owned());
-            };
-            line = format!("{MASK}{}", &line[at + end.len()..]).into();
-        }
         let p = &*PATTERNS;
+        let mut line = Cow::Borrowed(line);
+        if let Some((Open::Value { end, depth }, _)) = open {
+            let (before, l) = line.split_at(p.entry.find(&line).map_or(0, |m| m.end()));
+            // Another entry is part of the value only when it looks like it:
+            // a value that never ends must not hide what others log.
+            if before.is_empty() || p.element.is_match(l) {
+                let rest = match (unclosed(l, end, depth), l.rfind(end)) {
+                    (None, Some(at)) => &l[at + end.len()..],
+                    (left, _) => {
+                        let depth = left.unwrap_or(depth);
+                        self.open = still(Open::Value { end, depth });
+                        return Line {
+                            gave_up: self.open.is_none(),
+                            ..done(format!("{before}{MASK}"))
+                        };
+                    }
+                };
+                line = format!("{before}{MASK}{rest}").into();
+            }
+        }
         if let Some(m) = p.key.find_iter(&line).last() {
             if !m.as_str().contains("-----END") {
-                self.open = Some((Open::Key, MAX_OPEN));
+                self.open = Some((Open::Key { long: false }, MAX_OPEN));
             }
             line = p.key.replace_all(&line, MASK).into_owned().into();
         } else if p.key_end.is_match(&line) {
             return Line {
-                text: p.key_end.replace_all(&line, MASK).into_owned(),
                 ends_key: true,
+                ..done(p.key_end.replace_all(&line, MASK).into_owned())
             };
-        } else if matches!(open, Some((Open::Key, _))) {
+        } else if let Some((Open::Key { long }, _)) = open {
             // The headers of an encrypted key, and the empty line after them.
             let l = line.trim_end();
             let header = l.contains("Proc-Type: ") || l.contains("DEK-Info: ");
-            let masked = key_body(l, false);
+            let masked = key_body(l, long);
             if header || l.is_empty() || l.ends_with("]:") || masked.is_some() {
-                self.open = still(Open::Key);
+                self.open = still(Open::Key { long });
                 return done(masked.unwrap_or_else(|| l.to_owned()));
             }
+            // With other text after it.
+            let words = p
+                .key_word
+                .replace_all(l, |c: &Captures| match mixed(&c[0]) {
+                    true => MASK.to_owned(),
+                    false => c[0].to_owned(),
+                });
+            let long = long || words == l;
+            line = words.into_owned().into();
+            self.open = still(Open::Key { long });
         } else if self.cut
             && let Some(masked) = key_body(&line, true)
         {
-            self.open = Some((Open::Key, MAX_OPEN));
+            self.open = Some((Open::Key { long: false }, MAX_OPEN));
             return done(masked);
         }
         done(self.values(&line))
@@ -255,10 +306,12 @@ impl Lines {
                 "'''" => "'''",
                 _ => "\"\"\"",
             };
-            at = match line[start.end()..].rfind(end) {
-                Some(n) => start.end() + n + end.len(),
-                None => {
-                    self.open = Some((Open::Value(end), MAX_OPEN));
+            let l = &line[start.end()..];
+            at = match (unclosed(l, end, 1), l.rfind(end)) {
+                (None, Some(n)) => start.end() + n + end.len(),
+                (left, _) => {
+                    let depth = left.unwrap_or(1);
+                    self.open = Some((Open::Value { end, depth }, MAX_OPEN));
                     line.len()
                 }
             };
@@ -267,6 +320,7 @@ impl Lines {
         let out = PATTERNS
             .listed
             .replace_all(&out, format!("${{1}}\"{MASK}\""));
+        let out = PATTERNS.scheme.replace_all(&out, format!("$1{MASK}"));
         PATTERNS
             .cookie
             .replace_all(&out, format!("$1$2$3{MASK}"))
@@ -274,24 +328,68 @@ impl Lines {
     }
 }
 
+/// How deep `text` leaves a list or object that is `depth` deep where it
+/// starts, or `None` when it ends there. What is in quotes does not count.
+fn unclosed(text: &str, end: &str, mut depth: usize) -> Option<usize> {
+    let (open, close) = match end {
+        "]" => (b'[', b']'),
+        "}" => (b'{', b'}'),
+        _ => return (!text.contains(end)).then_some(depth),
+    };
+    let b = text.as_bytes();
+    // A quote that is not closed on this line is an apostrophe.
+    let mut pairs = [true; 2];
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            c if c == open => depth += 1,
+            c if c == close => {
+                depth -= 1;
+                if depth == 0 {
+                    return None;
+                }
+            }
+            q @ (b'"' | b'\'') if pairs[usize::from(q == b'"')] => {
+                let mut n = i + 1;
+                while n < b.len() && b[n] != q {
+                    n += 1 + usize::from(b[n] == b'\\');
+                }
+                match n < b.len() {
+                    true => i = n,
+                    false => pairs[usize::from(q == b'"')] = false,
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    Some(depth)
+}
+
+/// The mix of characters in a key's lines that a hash, a path or a word does
+/// not have.
+fn mixed(s: &str) -> bool {
+    let has = |f: fn(&u8) -> bool| s.as_bytes().iter().any(f);
+    has(u8::is_ascii_digit) && has(u8::is_ascii_uppercase) && has(u8::is_ascii_lowercase)
+}
+
 /// `line` with the piece of a key at its end masked, when it has one: base64
-/// alone or after a prefix. With `long`, only one as long as a key's lines
-/// are, and with the mix of characters that a hash or a path does not have.
+/// alone or after a prefix (`x:`, `INFO`, `-`, a number). With `long`, after
+/// anything, but only one as long as a key's lines are and as [`mixed`].
 fn key_body(line: &str, long: bool) -> Option<String> {
     let line = line.trim_end();
     let (before, last) = line.split_at(line.rfind([' ', '\t']).map_or(0, |n| n + 1));
-    let prefix = before.trim_end();
-    if !long && !(prefix.is_empty() || prefix.ends_with([':', '|', '>'])) {
+    let prefix = before.split_whitespace().next_back().unwrap_or_default();
+    let is_prefix =
+        prefix.ends_with([':', '|', '>']) || !prefix.contains(|c: char| c.is_lowercase());
+    if !long && !is_prefix {
         return None;
     }
     let body = last.trim_matches(['"', '\'', ',']).replace("\\n", "");
-    let has = |f: fn(&u8) -> bool| body.as_bytes().iter().any(f);
     let base64 = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=');
-    let mixed =
-        has(u8::is_ascii_digit) && has(u8::is_ascii_uppercase) && has(u8::is_ascii_lowercase);
     let is_key = !body.is_empty()
         && body.bytes().all(base64)
-        && (!long || (body.len() >= KEY_LINE && mixed));
+        && (!long || (body.len() >= KEY_LINE && mixed(&body)));
     is_key.then(|| format!("{before}{MASK}"))
 }
 
@@ -350,7 +448,11 @@ pub fn redact_args(args: &[String]) -> Vec<String> {
         }
         // Not only the first: `sudo mysql ...`.
         let base = a.rsplit('/').next().unwrap_or(a);
-        programs.extend(PATTERNS.programs.iter().find(|p| p.name.is_match(base)));
+        if let Some(p) = PATTERNS.programs.iter().find(|p| p.name.is_match(base))
+            && !programs.iter().any(|known| std::ptr::eq(*known, p))
+        {
+            programs.push(p);
+        }
         if PATTERNS.flag_alone.is_match(a) {
             mask_next = true;
             continue;
@@ -401,12 +503,16 @@ fn named_values(s: &str, joined: bool) -> String {
     let mut out = String::with_capacity(s.len());
     let mut done = 0;
     while let Some(c) = PATTERNS.named_value.captures_at(s, done) {
-        let (Some(name), Some(sep), Some(value)) = (c.get(1), c.get(2), c.get(3)) else {
+        let (Some(name), Some(sep)) = (c.get(1), c.get(2)) else {
             break;
         };
-        let (from, v) = (value.start(), value.as_str());
+        let from = sep.end();
+        let v = &s[from..];
+        if v.is_empty() {
+            break;
+        }
+        let before = s[..name.start()].chars().next_back();
         let (name, sep) = (name.as_str(), sep.as_str());
-        let before = s[..from - sep.len() - name.len()].chars().next_back();
         // `"DBPASS=two words"`
         let quote = before.filter(|q| matches!(q, '"' | '\'') && !sep.contains(*q));
         let phrase = joined
@@ -414,16 +520,18 @@ fn named_values(s: &str, joined: bool) -> String {
             && !name.starts_with('-')
             // `PASSWORD=x command`: a variable's value is one word.
             && (sep.contains(':') || name.contains(|c: char| c.is_ascii_lowercase()));
-        // Where the shared masker ended a value it knew the quoting.
-        let word_end = match v.starts_with(MASK) {
+        // Each looks no further than the end it returns, or the time is
+        // quadratic in the length of `s`.
+        let quoted = v.starts_with(['"', '\'', '\\']);
+        let word_end = || match v.starts_with(MASK) {
+            // Where the shared masker ended a value it knew the quoting.
             true => from + MASK.len(),
-            false => value.end(),
+            false => from + PATTERNS.value.find(v).map_or(v.len(), |m| m.end()),
         };
         let end = match quote {
-            _ if v.starts_with(['"', '\'', '\\']) => word_end,
-            Some(q) => s[from..].find(q).map_or(s.len(), |n| from + n),
-            None if phrase => phrase_end(s, word_end),
-            None => word_end,
+            Some(q) if !quoted => v.find(q).map_or(s.len(), |n| from + n),
+            None if phrase && !quoted => phrase_end(s, word_end()),
+            _ => word_end(),
         };
         out.push_str(&s[done..from]);
         out.push_str(MASK);
@@ -440,14 +548,13 @@ fn phrase_end(s: &str, mut end: usize) -> usize {
         let after = &s[end..];
         let word = after.trim_start_matches([' ', '\t']);
         let gap = after.len() - word.len();
+        // Before the search for the word's end: see `named_values`.
+        if gap == 0 {
+            return end;
+        }
         let word = word.split([' ', '\t']).next().unwrap_or_default();
         let stop = |c: char| "=|;&<>\"'{}".contains(c);
-        if gap == 0
-            || word.is_empty()
-            || word.starts_with('-')
-            || word.contains("://")
-            || word.contains(stop)
-        {
+        if word.is_empty() || word.starts_with('-') || word.contains("://") || word.contains(stop) {
             return end;
         }
         end += gap + word.len();

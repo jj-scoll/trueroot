@@ -59,6 +59,8 @@ const SECTION_LIMIT: Duration = Duration::from_secs(20);
 /// Time one external tool has, and the search for socket owners; shorter,
 /// so it is stopped rather than left.
 const TOOL_LIMIT: Duration = Duration::from_secs(8);
+/// And for masking arguments: a user chooses their text and number.
+const ARGS_LIMIT: Duration = Duration::from_secs(8);
 
 const KIB: usize = 1 << 10;
 const MIB: usize = 1 << 20;
@@ -95,6 +97,8 @@ struct Ctx {
     journalctl: Vec<String>,
     systemctl: Vec<String>,
     tool_limit: Duration,
+    /// For masking the arguments of all processes.
+    args_limit: Duration,
     programs: fn() -> Result<Programs, String>,
 }
 
@@ -241,6 +245,9 @@ impl Sink {
             c.bytes = c.bytes + new - old;
         }
         drop(c);
+        if line.gave_up {
+            self.gap("a value under a secret name has no end: the lines after it are masked");
+        }
         self.push(sanitize(&line.text))
     }
 
@@ -273,8 +280,9 @@ impl Sink {
     /// Something the reader of this section must know.
     fn note(&self, s: &str) {
         let mut c = self.lock();
-        if !c.closed && c.notes.len() < 20 {
-            c.notes.push(clean(s));
+        let s = clean(s);
+        if !c.closed && c.notes.len() < 20 && !c.notes.contains(&s) {
+            c.notes.push(s);
         }
     }
 
@@ -316,6 +324,14 @@ fn clean_json(v: Value) -> Value {
                     {
                         Value::String(redact::MASK.to_owned())
                     }
+                    // `lineage.burst.sample`: whole command lines.
+                    Value::Array(a) if k == "sample" => a
+                        .into_iter()
+                        .map(|v| match v {
+                            Value::String(s) => Value::String(clean(&s)),
+                            v => clean_json(v),
+                        })
+                        .collect(),
                     v => clean_json(v),
                 };
                 (sanitize(&k), v)
@@ -547,6 +563,7 @@ pub fn run(config: &Path, output: Option<PathBuf>, since: &str) -> u8 {
         journalctl: find_tool("journalctl"),
         systemctl: find_tool("systemctl"),
         tool_limit: TOOL_LIMIT,
+        args_limit: ARGS_LIMIT,
         programs: trueroot_programs,
     });
     let done = collect_all(&ctx, SECTIONS, SECTION_LIMIT);
@@ -998,7 +1015,8 @@ fn processes(
         })
         .unwrap_or(0);
     let pids = pids(ctx)?;
-    let mut shortened = 0;
+    let (mut shortened, mut unmasked) = (0, 0);
+    let masking = Instant::now();
     for (i, &pid) in pids.iter().enumerate() {
         let share = sink.room() / (pids.len() - i);
         let dir = ctx.root.join(format!("proc/{pid}"));
@@ -1040,8 +1058,15 @@ fn processes(
         });
         let text = |v: Value| clean_json(v).to_string();
         let left = share.saturating_sub(text(row.clone()).len() + 1);
-        let (args, cut) = arguments(&dir, left.min(ARGS_CAP));
-        row["args"] = args.into();
+        // Null, because a kernel thread has an empty list.
+        let (args, cut) = if masking.elapsed() < ctx.args_limit {
+            let (args, cut) = arguments(&dir, left.min(ARGS_CAP));
+            (args.into(), cut)
+        } else {
+            unmasked += 1;
+            (Value::Null, false)
+        };
+        row["args"] = args;
         let mut line = text(row);
         let mut short = cut && left < ARGS_CAP;
         for smaller in [
@@ -1059,6 +1084,12 @@ fn processes(
             sink.gap(&format!("{} processes were left out", pids.len() - i));
             break;
         }
+    }
+    if unmasked > 0 {
+        sink.gap(&format!(
+            "{unmasked} processes are listed without arguments (null): \
+             masking those of the others took too long"
+        ));
     }
     if shortened > 0 {
         sink.lock().truncated = true;
