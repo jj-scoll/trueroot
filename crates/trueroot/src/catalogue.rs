@@ -77,6 +77,26 @@ const FLAG_MAX: usize = trueroot_common::FLAG_MAX;
 /// The gate token follows the 4-byte id inside `ArgKey.value`.
 const GATE_MAX: usize = 128 - 4 - 2;
 
+/// Most directories one `*` in a search path or script gives per home. Any
+/// user can create version directories (`~/.nvm/versions/node/*`), and each
+/// one costs a lookup per catalogued name on every refresh.
+pub const GLOB_MAX: usize = 128;
+
+/// Most `CATALOGUE_INODE` rows the files found through one user's home may
+/// take, so that one user cannot fill the map for the others. Also the most
+/// `WEB_UNITS` rows for files in all homes together.
+pub const HOME_ROWS_MAX: usize = 256;
+
+/// Most messages in [`ResolvedCatalogue::rejected`] about files found
+/// through one user's home. Every refresh compares them with the last ones.
+pub const HOME_REJECTS_MAX: usize = 64;
+
+/// Most `CATALOGUE_INODE` rows in all: half the map (`trueroot-ebpf`
+/// `maps.rs`), because [`apply_diff`] adds the new rows before it removes
+/// the old ones. A full map would fail every later refresh.
+pub const INODE_ROWS_MAX: usize = 2048;
+
+/// The shipped catalogue's `search_paths`, for a file that omits them.
 fn default_search_paths() -> Vec<String> {
     [
         "/run/current-system/sw/bin",
@@ -85,6 +105,32 @@ fn default_search_paths() -> Vec<String> {
         "/home/*/.npm-global/bin",
         "/home/*/.nix-profile/bin",
         "/home/*/.bun/bin",
+        "/home/*/.opencode/bin",
+        "/home/*/.nvm/versions/node/*/bin",
+        "/home/*/.local/share/fnm/node-versions/*/installation/bin",
+        "/home/*/.fnm/node-versions/*/installation/bin",
+        "/home/*/.volta/tools/image/node/*/bin",
+        "/home/*/.volta/tools/image/packages/*/bin",
+        "/home/*/.volta/tools/image/packages/*/*/bin",
+        "/home/*/.local/share/pnpm",
+        "/home/*/.local/share/pnpm/bin",
+        "/home/*/.local/share/mise/installs/node/*/bin",
+        "/home/*/.asdf/installs/nodejs/*/bin",
+        "/root/.local/bin",
+        "/root/.npm-global/bin",
+        "/root/.nix-profile/bin",
+        "/root/.bun/bin",
+        "/root/.opencode/bin",
+        "/root/.nvm/versions/node/*/bin",
+        "/root/.local/share/fnm/node-versions/*/installation/bin",
+        "/root/.fnm/node-versions/*/installation/bin",
+        "/root/.volta/tools/image/node/*/bin",
+        "/root/.volta/tools/image/packages/*/bin",
+        "/root/.volta/tools/image/packages/*/*/bin",
+        "/root/.local/share/pnpm",
+        "/root/.local/share/pnpm/bin",
+        "/root/.local/share/mise/installs/node/*/bin",
+        "/root/.asdf/installs/nodejs/*/bin",
         "/usr/local/bin",
         "/usr/bin",
         "/usr/sbin",
@@ -590,7 +636,9 @@ pub fn gate_token<'a>(argv: &[&'a [u8]]) -> Option<&'a [u8]> {
 /// A `*` right after a `home` component (`/home/*/.local/bin`) matches a
 /// user's home, and each result carries that home: [`resolve`] drops a file
 /// found there that resolves outside it unless the target is root-controlled.
-fn expand(pattern: &str) -> Vec<(PathBuf, Option<PathBuf>)> {
+/// A later `*` gives at most [`GLOB_MAX`] directories per home; a cut is
+/// added to `rejected`.
+fn expand(pattern: &str, rejected: &mut Vec<String>) -> Vec<(PathBuf, Option<PathBuf>)> {
     let mut out = vec![(PathBuf::from("/"), None)];
     let mut prev = "";
     for comp in pattern.split('/').filter(|c| !c.is_empty()) {
@@ -600,6 +648,9 @@ fn expand(pattern: &str) -> Vec<(PathBuf, Option<PathBuf>)> {
             continue;
         }
         let mut next = Vec::new();
+        // One directory per user, created by root: not capped.
+        let users = matches!(prev, "home" | "per-user");
+        let mut given: BTreeMap<&Option<PathBuf>, usize> = BTreeMap::new();
         for (base, home) in &out {
             let rd = match fs::read_dir(base) {
                 Ok(rd) => rd,
@@ -615,6 +666,18 @@ fn expand(pattern: &str) -> Vec<(PathBuf, Option<PathBuf>)> {
                 .filter(|p| p.is_dir())
                 .collect();
             names.sort();
+            if !users {
+                let n = given.entry(home).or_default();
+                let before = *n;
+                *n += names.len();
+                names.truncate(GLOB_MAX.saturating_sub(before));
+                if before <= GLOB_MAX && *n > GLOB_MAX {
+                    rejected.push(format!(
+                        "{pattern}: more than {GLOB_MAX} directories at {}; the rest are not searched",
+                        base.display()
+                    ));
+                }
+            }
             next.extend(names.into_iter().map(|p| {
                 let home = if prev == "home" {
                     Some(p.clone())
@@ -652,6 +715,14 @@ pub fn trusted_path(path: &Path) -> bool {
     })
 }
 
+/// True for root's home and everything in it. Its files pass
+/// [`trusted_path`], but no system package manager lives there, and an
+/// `npm install -g` run by root can put a file named `dpkg` in it, so
+/// [`resolve`] never grants PKG_MANAGER there.
+pub fn in_root_home(path: &Path) -> bool {
+    path.starts_with("/root")
+}
+
 /// One file lookup: a name in a search path (or a `scripts` path) and the
 /// file it resolves to.
 struct Lookup {
@@ -664,6 +735,8 @@ struct Lookup {
     /// `path` and `canon` are both [`trusted_path`]: no unprivileged user
     /// chose this file.
     rooted: bool,
+    /// The user's home the file was found through.
+    home: Option<PathBuf>,
     /// The entry's `units`: the file gets `WEB_UNITS` rows instead of a
     /// `CATALOGUE_INODE` row.
     units: Vec<String>,
@@ -674,6 +747,14 @@ struct Resolver<'a> {
     out: ResolvedCatalogue,
     /// Rows a rooted lookup created. An unrooted lookup never changes them.
     rooted: BTreeSet<InodeKey>,
+    /// Rows made per home, against [`HOME_ROWS_MAX`].
+    home_rows: BTreeMap<PathBuf, usize>,
+    /// `WEB_UNITS` rows for files found through any home.
+    home_units: usize,
+    /// Messages per home, against [`HOME_REJECTS_MAX`].
+    home_rejects: BTreeMap<PathBuf, usize>,
+    /// [`INODE_ROWS_MAX`] was reached and reported.
+    full: bool,
 }
 
 impl Resolver<'_> {
@@ -689,6 +770,11 @@ impl Resolver<'_> {
         entry: CatalogueEntry,
         trust: bool,
     ) -> Option<Lookup> {
+        // Most names are absent from most directories. One lstat finds that
+        // out; canonicalize would read every parent first.
+        if matches!(fs::symlink_metadata(&path), Err(e) if e.kind() == io::ErrorKind::NotFound) {
+            return None;
+        }
         let canon = match fs::canonicalize(&path) {
             Ok(c) => c,
             Err(e) => {
@@ -703,13 +789,14 @@ impl Resolver<'_> {
             && !canon_trusted
             && !fs::canonicalize(home).is_ok_and(|h| canon.starts_with(h))
         {
-            self.out.rejected.push(format!(
+            let msg = format!(
                 "{owner}: {} -> {} resolves outside {} to a file that is not \
                  root-controlled; skipped",
                 path.display(),
                 canon.display(),
                 home.display()
-            ));
+            );
+            self.reject(Some(home), msg);
             return None;
         }
         let rooted = canon_trusted && trusted_path(&path);
@@ -720,6 +807,7 @@ impl Resolver<'_> {
             entry,
             trust,
             rooted,
+            home: home.map(Path::to_owned),
             units: Vec::new(),
         })
     }
@@ -729,23 +817,35 @@ impl Resolver<'_> {
     fn add_file(&mut self, l: &Lookup) {
         let (owner, lookup, canon, entry) = (&l.owner, &l.path, &l.canon, l.entry);
         if l.trust && !l.rooted {
-            self.out.rejected.push(format!(
+            let msg = format!(
                 "{owner}: {} -> {} is on a path a non-root user controls; \
                  PKG_MANAGER is only granted to root-controlled files",
                 lookup.display(),
                 canon.display()
-            ));
+            );
+            self.reject(l.home.as_deref(), msg);
+            return;
+        }
+        if l.trust && (in_root_home(lookup) || in_root_home(canon)) {
+            let msg = format!(
+                "{owner}: {} -> {} is in root's home; PKG_MANAGER is only granted \
+                 to system files",
+                lookup.display(),
+                canon.display()
+            );
+            self.reject(l.home.as_deref(), msg);
             return;
         }
         if l.trust && canon.file_name() != lookup.file_name() {
             // A multicall binary (`nix-daemon -> nix`) shares one inode
             // with every sibling command, so the trust would reach them all.
-            self.out.rejected.push(format!(
+            let msg = format!(
                 "{owner}: {} -> {} looks like a multicall binary; PKG_MANAGER \
                  would reach every command sharing its inode",
                 lookup.display(),
                 canon.display()
-            ));
+            );
+            self.reject(l.home.as_deref(), msg);
             return;
         }
         if l.trust {
@@ -754,12 +854,13 @@ impl Resolver<'_> {
             match fsid::fs_magic(canon) {
                 Ok(m) if fsid::inode_key_is_unique(m) => {}
                 Ok(m) => {
-                    self.out.rejected.push(format!(
+                    let msg = format!(
                         "{owner}: {} is on a filesystem (f_type {m:#x}, btrfs or bcachefs) \
                          whose inode numbers repeat across subvolumes under one device; \
                          PKG_MANAGER needs a unique (device, inode) key",
                         canon.display()
-                    ));
+                    );
+                    self.reject(l.home.as_deref(), msg);
                     return;
                 }
                 Err(e) => {
@@ -786,6 +887,9 @@ impl Resolver<'_> {
         };
         if !l.units.is_empty() {
             self.add_units(l, key);
+            return;
+        }
+        if !self.out.inode.contains_key(&key) && !self.has_room(l) {
             return;
         }
         match self.out.inode.entry(key) {
@@ -816,7 +920,7 @@ impl Resolver<'_> {
                     return;
                 }
                 let cur_name = entry_name(&self.out.entries, cur.id).unwrap_or("interpreter");
-                self.out.rejected.push(if protected {
+                let msg = if protected {
                     format!(
                         "{owner}: {} -> {} is on a path a non-root user controls and \
                          names {cur_name}'s root-controlled file; keeping {cur_name}",
@@ -829,9 +933,47 @@ impl Resolver<'_> {
                         canon.display(),
                         cur_path.display()
                     )
-                });
+                };
+                self.reject(l.home.as_deref(), msg);
             }
         }
+    }
+
+    /// Reports a file that was found but not catalogued, at most
+    /// [`HOME_REJECTS_MAX`] times per home.
+    fn reject(&mut self, home: Option<&Path>, msg: String) {
+        if let Some(home) = home {
+            let n = self.home_rejects.entry(home.to_owned()).or_default();
+            *n += 1;
+            if *n > HOME_REJECTS_MAX {
+                return;
+            }
+        }
+        self.out.rejected.push(msg);
+    }
+
+    /// Counts one more `CATALOGUE_INODE` row for `l`, or reports (once per
+    /// home, once in all) that there is no room for it.
+    fn has_room(&mut self, l: &Lookup) -> bool {
+        if self.out.inode.len() >= INODE_ROWS_MAX {
+            if !self.full {
+                self.full = true;
+                self.out.rejected.push(format!(
+                    "CATALOGUE_INODE: {INODE_ROWS_MAX} files are catalogued; the rest are left out"
+                ));
+            }
+            return false;
+        }
+        let Some(home) = &l.home else { return true };
+        let n = self.home_rows.entry(home.clone()).or_default();
+        *n += 1;
+        if *n == HOME_ROWS_MAX + 1 {
+            self.out.rejected.push(format!(
+                "{}: {HOME_ROWS_MAX} files are catalogued from this home; the rest are left out",
+                home.display()
+            ));
+        }
+        *n <= HOME_ROWS_MAX
     }
 
     /// One `WEB_UNITS` row per unit of `l`'s entry for the file `key`.
@@ -842,7 +984,21 @@ impl Resolver<'_> {
             let Some(k) = WebUnitKey::new(key, u) else {
                 continue;
             };
-            if !self.out.web_units.contains_key(&k) && self.out.web_units.len() >= WEB_UNITS_MAX {
+            let new = !self.out.web_units.contains_key(&k);
+            if new && l.home.is_some() {
+                if self.home_units >= HOME_ROWS_MAX {
+                    let msg = format!(
+                        "WEB_UNITS: {HOME_ROWS_MAX} (exe, unit) rows are for files in homes; \
+                         the rest are left out"
+                    );
+                    if !self.out.rejected.contains(&msg) {
+                        self.out.rejected.push(msg);
+                    }
+                    return;
+                }
+                self.home_units += 1;
+            }
+            if new && self.out.web_units.len() >= WEB_UNITS_MAX {
                 let msg = format!(
                     "{}: WEB_UNITS holds {WEB_UNITS_MAX} (exe, unit) rows; the rest are left out",
                     l.owner
@@ -902,16 +1058,24 @@ impl Resolver<'_> {
 pub fn resolve(file: &CatalogueFile) -> io::Result<ResolvedCatalogue> {
     let mounts = Mounts::read()?;
     let mut seen = BTreeSet::new();
+    let mut cut = Vec::new();
     let dirs: Vec<(PathBuf, Option<PathBuf>)> = file
         .search_paths
         .iter()
-        .flat_map(|p| expand(p))
-        .filter(|(d, _)| seen.insert(d.clone()))
+        .flat_map(|p| expand(p, &mut cut))
+        .filter(|(d, _)| d.is_dir() && seen.insert(d.clone()))
         .collect();
     let mut r = Resolver {
         mounts: &mounts,
-        out: ResolvedCatalogue::default(),
+        out: ResolvedCatalogue {
+            rejected: cut,
+            ..ResolvedCatalogue::default()
+        },
         rooted: BTreeSet::new(),
+        home_rows: BTreeMap::new(),
+        home_units: 0,
+        home_rejects: BTreeMap::new(),
+        full: false,
     };
     let mut lookups = Vec::new();
 
@@ -940,7 +1104,7 @@ pub fn resolve(file: &CatalogueFile) -> io::Result<ResolvedCatalogue> {
             }
         }
         for pattern in &e.scripts {
-            for (p, home) in expand(pattern) {
+            for (p, home) in expand(pattern, &mut r.out.rejected) {
                 lookups.extend(r.lookup(&e.id, p, home.as_deref(), base, trust));
             }
         }

@@ -103,6 +103,17 @@ fn web_units_map_holds_its_cap() {
     );
 }
 
+/// `CATALOGUE_INODE` holds two full catalogues: a refresh adds the new rows
+/// before it removes the old ones, and `resolve` stops at
+/// `INODE_ROWS_MAX`.
+#[test]
+fn catalogue_inode_map_holds_two_catalogues() {
+    let obj = aya_obj::Object::parse(EBPF_OBJ).unwrap();
+    let m = obj.maps.get(maps::CATALOGUE_INODE).expect("map missing");
+    let rows = trueroot::catalogue::INODE_ROWS_MAX;
+    assert!(m.max_entries() as usize >= 2 * rows);
+}
+
 #[test]
 fn object_has_the_task6_programs() {
     let file = object::File::parse(EBPF_OBJ).unwrap();
