@@ -7,8 +7,9 @@
 //! value's end is in doubt, more is masked, not less; `documented_excess` has
 //! examples.
 //!
-//! One pass over the text; every look-ahead is either consumed or done once
-//! per character, so the time is linear in its length.
+//! One pass over the text, or two when it has backticks; every look-ahead is
+//! either consumed or done once per character, so the time is linear in its
+//! length.
 
 use trueroot_events::Event;
 
@@ -320,12 +321,15 @@ enum Want {
     UserPass,
 }
 
+#[derive(Clone, Copy)]
 struct Scan {
     kind: Text,
     /// The shell quote the scan is inside; always `None` in an argument.
     quote: Option<u8>,
     /// The scan is inside backticks, as far as it can tell.
     tick: bool,
+    /// This is the second reading, in which every backtick ends a value.
+    second: bool,
     /// The argument so far is only names and `=`: `--env=DB_PASSWORD=`.
     leading: bool,
     /// Kept from one argument to the next.
@@ -346,11 +350,10 @@ struct Scan {
     count: u64,
 }
 
-/// The text being rewritten: `text[..done]` is already in `out`.
+/// The text being read, and the parts of it to mask.
 struct Out<'a> {
     text: &'a str,
-    out: String,
-    done: usize,
+    masks: Vec<(usize, usize)>,
 }
 
 /// Where a value that is not quoted ends early, by what is before its name.
@@ -421,6 +424,7 @@ impl Scan {
             kind,
             quote: None,
             tick: false,
+            second: false,
             leading: true,
             want: None,
             programs: 0,
@@ -439,15 +443,48 @@ impl Scan {
             self.after_option = false;
             return;
         }
+        let mut o = Out {
+            text,
+            masks: Vec::new(),
+        };
+        let mut other = *self;
+        self.read(&mut o);
+        // Whether a backtick opens or closes a command is a guess. The value
+        // that runs over one may hide the name of the next secret, so the
+        // text is read again as if no value did, and what either reading
+        // finds is masked. Only the first one counts for the next argument.
+        if self.kind != Text::Argument && text.contains('`') {
+            other.second = true;
+            other.read(&mut o);
+        }
+        o.masks.sort_unstable();
+        o.masks.dedup_by(|next, last| {
+            let overlap = next.0 < last.1;
+            if overlap {
+                last.1 = last.1.max(next.1);
+            }
+            overlap
+        });
+        if o.masks.is_empty() {
+            return;
+        }
+        self.count += o.masks.len() as u64;
+        let (mut out, mut done) = (String::new(), 0);
+        for (from, to) in o.masks {
+            out.push_str(&o.text[done..from]);
+            out.push_str(MASK);
+            done = to;
+        }
+        out.push_str(&o.text[done..]);
+        *text = out;
+    }
+
+    /// Finds the parts of one text to mask.
+    fn read(&mut self, o: &mut Out) {
         self.quote = None;
         self.tick = false;
         self.leading = true;
-        let mut o = Out {
-            text,
-            out: String::new(),
-            done: 0,
-        };
-        let b = text.as_bytes();
+        let b = o.text.as_bytes();
         let mut i = 0;
         while i < b.len() {
             self.word(o.text, i);
@@ -473,7 +510,7 @@ impl Scan {
                 && !(want == Want::AfterBearer && is_quote(b[i]))
             {
                 self.want = None;
-                let next = self.wanted(&mut o, i, want);
+                let next = self.wanted(o, i, want);
                 if next > i {
                     i = next;
                     continue;
@@ -482,17 +519,11 @@ impl Scan {
                 self.want = None;
             }
             if is_name(b[i]) {
-                i = self.name(&mut o, i);
+                i = self.name(o, i);
                 continue;
             }
             self.leading &= b[i] == b'=';
             i += self.step(b, i);
-        }
-        if o.done > 0 {
-            let rest = o.text[o.done..].to_owned();
-            let mut out = o.out;
-            out.push_str(&rest);
-            *text = out;
         }
     }
 
@@ -584,16 +615,13 @@ impl Scan {
         1
     }
 
-    /// Replaces `from..to`; an empty value stays empty. Both ends are at an
+    /// Masks `from..to`; an empty value stays empty. Both ends are at an
     /// ASCII character or an end of the text.
     fn mask(&mut self, o: &mut Out, from: usize, to: usize) {
         if from >= to {
             return;
         }
-        o.out.push_str(&o.text[o.done..from]);
-        o.out.push_str(MASK);
-        o.done = to;
-        self.count += 1;
+        o.masks.push((from, to));
         // The option has its value.
         self.after_option = false;
         // `PASS=x;curl -u me:SECRET`: the program is under the mask.
@@ -607,7 +635,7 @@ impl Scan {
     /// part the scan is in when the word ends with it: that quote is not
     /// part of the value, and `self.quote` stays set. `stops` end it too, and
     /// so does the backtick that ends the command the word is in; another one
-    /// runs to the next, as a quote does.
+    /// runs to the next, as a quote does, but for the second reading.
     fn word_end(&mut self, b: &[u8], mut i: usize, stops: &[u8]) -> usize {
         // A quoted part that began inside the word.
         let mut inner = None;
@@ -631,7 +659,7 @@ impl Scan {
                 let hides = quote != Some(b'\'') || b.get(i + 1) != Some(&b'\'');
                 i += usize::from(hides);
             } else if quote.is_none() {
-                if c == b'`' && self.tick && ends {
+                if c == b'`' && (self.second || (self.tick && ends)) {
                     return i;
                 }
                 if is_quote(c) || c == b'`' {
@@ -1747,6 +1775,70 @@ mod tests {
         );
     }
 
+    /// Whether a backtick opens or closes a command is a guess. A wrong one
+    /// may hide the next secret's name, but then not show its value.
+    #[test]
+    fn a_name_after_a_doubtful_backtick_still_counts() {
+        let mut wrong = String::new();
+        let mut hidden = |text: String| {
+            for run in [script, joined] {
+                let (got, _) = run(&text);
+                if got.contains("SEKRET") {
+                    wrong += &format!("\n  in  {text:?}\n  got {got:?}");
+                }
+            }
+        };
+        let nexts = [
+            "\"client_secret\": \"SEKRET\"",
+            "'client_secret': 'SEKRET b SEKRET'",
+            "password: SEKRET",
+            "--password SEKRET",
+            "--token=SEKRET",
+            "Authorization: Bearer SEKRET",
+            "curl -u me:SEKRET",
+            "docker login -p SEKRET",
+        ];
+        for next in nexts {
+            for after in [
+                "", ",", ".", ")", ":", "\"", "'", "]", "}", "s", ", ", ". ", ": ", "s ", " ",
+            ] {
+                hidden(format!("`--token=SEKRET`{after}`{next}`"));
+                hidden(format!("`x --token SEKRET`{after}`{next}`"));
+            }
+            // The guess is wrong from the start.
+            for stray in ["don`t ", "` ", "a`b`c` "] {
+                hidden(format!("{stray}`--token=SEKRET`, `{next}`"));
+                hidden(format!("{stray}--token=SEKRET`, `{next}`"));
+            }
+            hidden(format!("--token=SEKRET`, `{next}"));
+            hidden(format!("\\`x `--token=SEKRET`, `{next}`"));
+            hidden(format!("`--token=a\\`SEKRET`, `{next}`"));
+            hidden(format!("`--token=SEKRET`, \\` `{next}`"));
+        }
+        for text in [
+            "x \"`--token=SEKRET`, `--password SEKRET`\" y",
+            "x \"`--token=SEKRET`\", `--password SEKRET`",
+            // The value begins with the doubtful backtick.
+            "don`t PASS=`echo SEKRET` x",
+            "don`t x --password `echo SEKRET`, `--token SEKRET`",
+            // The program and its login are from before the value.
+            "mysql --password=`a; b` -pSEKRET",
+            "docker --token=`a; b` login -p SEKRET",
+        ] {
+            hidden(text.to_owned());
+        }
+        assert!(wrong.is_empty(), "{wrong}");
+        for run in [script, joined] {
+            table(
+                run,
+                &[(
+                    "`--token=x`, `\"client_secret\": \"SEKRET\"`",
+                    "`--token=[REDACTED] \"[REDACTED]\"`",
+                )],
+            );
+        }
+    }
+
     #[test]
     fn a_quoted_operator_does_not_end_an_option() {
         table(
@@ -2067,6 +2159,8 @@ mod tests {
             "`",
             "token=`a` ",
             "token=a`",
+            "`token=a`, ",
+            "`token=a`'",
             "\\\n",
             "--password \\\n",
             "curl -u a: ",
