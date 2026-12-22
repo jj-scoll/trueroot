@@ -1854,7 +1854,8 @@ File integrity (W3) is off unless `fim_enabled = true`.
   (CentOS Stream 9). Distribution changelogs list the fix in Debian 12
   from 6.1.187-1 (bookworm-security; the kernel in the main archive is
   older and affected) and in Ubuntu 24.04 from 6.8.0-147 (the generic
-  `linux` package; other flavours were not read). All of this is read
+  `linux` package; aws, azure and gcp have their own numbers, listed in
+  `crates/trueroot/src/kernel_fix.rs`). All of this is read
   from the kernel sources and changelogs; it has not been measured on a
   trueroot host. The daemon checks for the fix at start and loads
   nothing on a kernel known to lack it, unless `allow_affected_kernel` is
@@ -1901,15 +1902,15 @@ File integrity (W3) is off unless `fim_enabled = true`.
   (`trueroot_rfork`). The mark is then removed and its counters are
   dropped with it: neither the reply nor the `refused` event reports
   the forks denied or the members killed that way.
-- **An old 6.1 kernel can skip the hook too.** The kernel exempts LSM
+- **A kernel before 6.1.54 can skip the hook too.** The kernel exempts LSM
   programs from that skip in mainline 6.2 and later, in the 6.1 stable
-  series from 6.1.54 (6.1.53 does not have it), and in
-  CentOS Stream 9 (read from the sources; the Debian 12 and AlmaLinux 9
-  kernels the scenarios run on have it). On a kernel without the
+  series from 6.1.54 (6.1.53 does not have it, nor do 5.14, 5.15.217 and
+  6.0.19), and in CentOS Stream 9 (read from the sources; the Debian 12
+  and AlmaLinux 9 kernels the scenarios run on have it). On a kernel without the
   exemption a preempted `resp_task_alloc` (or `inherit_task_alloc`) is
   skipped like any tracing program: that fork is allowed, and the child
-  gets its lineage from the fork program or not at all. At T2 on 6.1.0
-  to 6.1.53 `trueroot status` says so in a reason, where the kernel's
+  gets its lineage from the fork program or not at all. At T2
+  before 6.1.54 `trueroot status` says so in a reason, where the kernel's
   strings carry the upstream version (Debian, Amazon Linux, Fedora,
   NixOS, Arch); on other distributions trueroot does not detect such a
   kernel. It does not count these skips.

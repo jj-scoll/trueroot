@@ -26,9 +26,10 @@ sudo trueroot enable-bpf-lsm --apply   # writes /etc/default/grub.d/99-trueroot-
 
 On other bootloaders it refuses and prints the parameter to add by hand.
 
-At T2 on Linux 6.1.0 to 6.1.53 `trueroot status` adds a reason: those kernels
-can skip an LSM program that is preempted, so a deny can silently not happen
-([limitations](limitations.md)).
+At T2 on an upstream kernel before 6.1.54 `trueroot status` adds a reason:
+those kernels can skip an LSM program that is preempted, so a deny can silently
+not happen ([limitations](limitations.md)). It is not shown where the kernel's
+strings do not carry the upstream version, as on Ubuntu, RHEL and SUSE.
 
 ### Test attach
 
@@ -50,15 +51,17 @@ taken from the distributions' own trackers
 | Result | What the daemon does |
 |---|---|
 | fixed | Loads |
-| affected | Loads no program and stays at `Tx`. One error in the log names the CVE and the first fixed build |
+| affected | Loads no program, removes everything an earlier daemon left pinned, and stays at `Tx`. One error in the log names the CVE and the first fixed build |
 | unknown | Loads, and warns once in the log |
 
 `trueroot status` shows the result as `kernel check`, and `status.json` has it
 as `kernel_check`. `unknown` covers every kernel the table does not list:
 other distributions, Ubuntu flavours other than generic, aws, azure and gcp,
-rebuilt or self-built kernels, and the RHEL 9 family, where Red Hat lists the
-fix as deferred. The RHEL 10 family is `affected` until a release of trueroot
-lists a fixed build.
+rebuilt or self-built kernels, a container whose distribution is not the
+host's, and the RHEL 9 family, where Red Hat lists the fix as deferred. The
+RHEL 10 family is `affected` until a release of trueroot lists a fixed build.
+A live patch does not change the kernel's strings, so a kernel with the fix
+applied that way is still `affected`.
 
 To load on an affected kernel anyway, set this in the config file and restart
 the daemon:
@@ -66,6 +69,9 @@ the daemon:
 ```toml
 allow_affected_kernel = true
 ```
+
+The setting then shows in the log, in the reasons of `trueroot status` and in
+the `tier_reasons` of every coverage event.
 
 ## Checking the tier from a script
 
