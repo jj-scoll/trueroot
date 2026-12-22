@@ -17,18 +17,23 @@ done
 echo "fake gh: no --jq" >&2
 exit 2
 SH
+# aws ec2 describe-instances: the boxes fixture, cut to the attempt asked for.
 cat > "$tmp/bin/aws" <<'SH'
-#!/bin/sh
-cat "$FAKE_STATE/boxes"
+#!/usr/bin/env bash
+attempt=null
+for a in "$@"; do
+  case "$a" in Name=tag:gh-run-attempt,Values=*) attempt=${a##*=} ;; esac
+done
+jq -c --argjson a "$attempt" 'map(select($a == null or .[3] == $a) | .[0:3])' "$FAKE_STATE/boxes"
 SH
 chmod +x "$tmp/bin/"*
 
 SPOT=Server.SpotInstanceTermination
 DONE=Client.InstanceInitiatedShutdown
 
-# job NAME CONCLUSION LABEL and box REASON KEY: one entry of a fixture.
+# job NAME CONCLUSION LABEL and box REASON KEY [ATTEMPT]: one entry of a fixture.
 job() { jq -nc --arg n "$1" --arg c "$2" --arg l "$3" '{name: $n, conclusion: $c, labels: [$l]}'; }
-box() { jq -nc --arg r "$1" --arg k "$2" '[$r, $k, "tr-7-1-\($k)-abc"]'; }
+box() { jq -nc --arg r "$1" --arg k "$2" --argjson a "${3:-1}" '[$r, $k, "tr-7-\($a)-\($k)-abc", $a]'; }
 
 # expect WHAT WANT: run the script on the fixtures; WANT is its labels output.
 expect() {
@@ -77,3 +82,9 @@ expect "a failed launch is not rerun" '{}'
   job ci-ok success ubuntu-latest; } > "$tmp/jobs.l"
 box $SPOT check > "$tmp/boxes.l"
 expect "a reclaim after the job passed is not rerun" '{}'
+
+# ci-reclaimed itself re-run by hand: the boxes of its first try are listed
+# too, but the lost job still waits for its attempt 1 label.
+{ job nixos failure tr-7-1-nixos-abc; job ci-ok failure ubuntu-latest; } > "$tmp/jobs.l"
+{ box $SPOT nixos; box Client.UserInitiatedShutdown nixos 2; } > "$tmp/boxes.l"
+expect "boxes of an earlier relaunch are ignored" '{"nixos":"tr-7-1-nixos-abc"}'

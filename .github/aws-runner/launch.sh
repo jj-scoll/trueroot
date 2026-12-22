@@ -1,8 +1,8 @@
 #!/bin/bash
 # Starts one EC2 box per job key, each running a single-use (JIT) GitHub
 # Actions runner, then waits until every runner is online. Called by the
-# `launch` jobs in .github/workflows/ci.yml and bench.yml, which have already
-# assumed the trueroot-ci-runner role.
+# `launch` jobs in .github/workflows/ci.yml and bench.yml and by
+# ci-reclaimed.yml, which have already assumed the trueroot-ci-runner role.
 #
 # Env: KEYS (space-separated job keys, e.g. "check build vm-debian12"; empty
 # launches nothing), LIFETIME_MIN (minutes after boot at which a box powers

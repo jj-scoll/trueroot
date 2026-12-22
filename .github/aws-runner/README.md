@@ -12,7 +12,9 @@ headers.
 - `reclaimed.sh` (called by `ci-reclaimed.yml` when a `ci` run fails)
   decides whether the run failed only because AWS reclaimed its spot boxes.
   If so, that workflow starts on-demand boxes for the lost jobs and re-runs
-  them, once. `bench.yml` is not covered.
+  them, once. Not covered: `bench.yml`, and a box lost before its job
+  started (a vm box waiting for `build`): that job stays queued, so the run
+  never ends. Cancel it and start a fresh run.
 - `user-data.sh` is what each box runs on first boot.
 - `launch-template.json` is the `LaunchTemplateData` of the default
   version, copied from AWS with the security group id replaced by

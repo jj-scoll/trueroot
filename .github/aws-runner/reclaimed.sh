@@ -16,11 +16,13 @@ set -euo pipefail
 # ci-ok fails whenever another job does, and cleanup tests nothing.
 jobs=$(gh api "repos/$REPO/actions/runs/$RUN_ID/attempts/1/jobs?per_page=100" --paginate \
   --jq '.jobs[] | select(.name != "ci-ok" and .name != "cleanup") | {name, conclusion, label: .labels[0]}')
-# Each box as [state reason, job key, runner label]. AWS lists a terminated
+# Each attempt 1 box as [state reason, job key, runner label]; those are the
+# labels a re-run asks for. AWS lists a terminated
 # box for about an hour.
 # shellcheck disable=SC2016 # the backticks are JMESPath literals
 boxes=$(aws ec2 describe-instances \
   --filters Name=tag:project,Values=trueroot-ci "Name=tag:gh-run-id,Values=$RUN_ID" \
+    Name=tag:gh-run-attempt,Values=1 \
   --query 'Reservations[].Instances[].[StateReason.Code, Tags[?Key==`gh-job`]|[0].Value, Tags[?Key==`Name`]|[0].Value]' \
   --output json)
 
