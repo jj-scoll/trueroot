@@ -4,6 +4,8 @@ Reader: the repo owner, and whoever plans Phase 3 slice 1 and after. Doc type: d
 
 Labels: **[V]** read in this repo at `fd17f20` (file:line given) or in a named doc. **[I]** inferred from verified facts or from general kernel and tool knowledge, not checked here. **[G]** a guess; each is a spike, a kill test or an owner question before code depends on it. The research proposal this answers (`agent-reports-2026-12-09/lineage-vs-agentloupe.md` §3) was treated as unverified; where it was wrong or incomplete, §1.2 says so.
 
+**Status (preparatory slice).** Built, userspace and contract only: §4.1's constants (`tags::HANDOFF`, `ALL = 255`, `Tag::Handoff`, `ORPHAN_TRIGGER`, `ORPHAN_TRACKED`, `SELF_GUARDED`), `match_kind::HANDOFF`/`MatchKind::Handoff` and the `origins()` arm (§4.6), the reserved `drop_idx::HANDOFF_SCRATCH`, the shipped rules and the `check` gate (§4.5), and tests U1, U2, U4, U5, U6, U8. Not built, waiting for Phase 3 slice 1: `ExecScratch.handoff` (U3), the consumer `handoff` column (U7), `taint_bprm`'s write and `on_exec`'s commit (§4.3), `explain`'s `taint_use` join, the `handoff` coverage line (§4.7), and every VM scenario. No kernel program changed beyond the three constants, and nothing sets the bit. Deviation from §4.5 (owner decision, 2026-12-22): `audit.canary` does not name `HANDOFF`; the canary has a separate audit rule, `audit.canary.handoff`. `check` refuses enforce on a rule naming `HANDOFF`, and `audit.canary` has to stay enforceable.
+
 ## 0. Summary
 
 - **Problem.** Phase 3 audits or denies the exec of a tainted file, but the process that results stays untagged. A cron-run payload an agent wrote can then read credentials, reach the network and fork children with no lineage rule seeing it.
