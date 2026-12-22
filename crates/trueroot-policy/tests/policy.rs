@@ -874,8 +874,9 @@ fn class_at(c: &CompiledPolicy, path: &Path) -> Option<u32> {
 }
 
 /// Gap AI-4: every agent's token and config files are in the class whose
-/// only rule is for installs, so an agent that reads and rewrites its own
-/// is not recorded, started from a terminal or left behind by its parent.
+/// rules are for installs and the reserved HANDOFF only, so an agent that
+/// reads and rewrites its own is not recorded, started from a terminal or
+/// left behind by its parent.
 /// Two homes, `/root` standing beside a user's: `~/` covers both.
 #[test]
 fn shipped_cred_agent_tokens_cover_each_agent_and_spare_the_agent() {

@@ -451,8 +451,9 @@ deliberate trade-off of the Phase 1 design, not a bug. The tag catalogue is
   `/etc/php.ini`, `/etc/php.d` and `/etc/php-fpm.d` are in the FIM set but
   not in `persist.php`.
 - **An agent's use of its own token and settings files is not recorded.**
-  `cred.agent-tokens` has an install rule only, without ORPHAN_OF: an agent
-  whose parent has exited carries that tag, and agents read and rewrite
+  `cred.agent-tokens` has an install rule, without ORPHAN_OF, and a
+  `HANDOFF` rule, which matches nothing yet: an agent whose parent has
+  exited carries ORPHAN_OF, and agents read and rewrite
   these files all the time. So one agent reading another's token leaves no
   record in this class. Two more kinds of reader leave none, which the rule
   recorded while it matched ORPHAN_OF: a detached child of an agent, and a
