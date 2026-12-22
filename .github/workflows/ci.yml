@@ -193,6 +193,11 @@ jobs:
         run: nix develop -c cargo xtask sigma-boundary-check
       - name: licenses
         run: nix develop -c cargo deny check licenses sources
+      # A new RustSec advisory can appear without any change here, so it fails
+      # the nightly only. Elsewhere the step shows its error and the job goes on.
+      - name: advisories
+        continue-on-error: ${{ github.event_name != 'schedule' }}
+        run: nix develop -c cargo deny check advisories
 
   # Release builds for both targets, nightly only: PRs and pushes get the x86_64 musl
   # build from `build`, which the vm legs stage.

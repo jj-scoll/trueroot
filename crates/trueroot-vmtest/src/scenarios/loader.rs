@@ -22,7 +22,7 @@ use trueroot_events::Tamper;
 
 use super::coverage::{coverage, is_coverage};
 use super::{LEGS, Scenario, T1_LEGS, T2_LEGS};
-use crate::ctx::{Ctx, DaemonGuard, PIN_ROOT, STATUS_PATH, wait_until};
+use crate::ctx::{CONFIG_PATH, Ctx, DaemonGuard, PIN_ROOT, STATUS_PATH, wait_until};
 
 pub const SCENARIOS: &[Scenario] = &[
     Scenario {
@@ -34,6 +34,11 @@ pub const SCENARIOS: &[Scenario] = &[
         name: "tier_ubuntu_nolsm_is_t1",
         distros: T1_LEGS,
         run: tier_ubuntu_nolsm_is_t1,
+    },
+    Scenario {
+        name: "expect_tier_exit_codes",
+        distros: &[],
+        run: expect_tier_exit_codes,
     },
     Scenario {
         name: "pins_exist_after_start",
@@ -84,6 +89,11 @@ pub const SCENARIOS: &[Scenario] = &[
         name: "core_reject_is_tx_and_unpins_old_links",
         distros: &[],
         run: core_reject_is_tx_and_unpins_old_links,
+    },
+    Scenario {
+        name: "refused_kernel_removes_all_pins",
+        distros: &[],
+        run: refused_kernel_removes_all_pins,
     },
     // By name only (`super::BY_NAME_ONLY`): needs TRUEROOT_VMTEST_PREV_BIN.
     Scenario {
@@ -266,6 +276,43 @@ fn tier_ubuntu_nolsm_is_t1(ctx: &Ctx) -> Result<()> {
         "no reason mentions lsm=: {:?}",
         reasons(&status)
     );
+    drop(d);
+    fresh()
+}
+
+/// `trueroot status --expect-tier`: 0 at the leg's tier and below it, 1 above
+/// it, 3 with no daemon. T2 on the LSM legs, T1 on `ubuntu2404-nolsm`. Also
+/// that the leg's kernel is not one the kernel check refuses.
+fn expect_tier_exit_codes(ctx: &Ctx) -> Result<()> {
+    let code = |want: &str| {
+        let args = ["status", "--config", CONFIG_PATH, "--expect-tier", want];
+        ctx.trueroot_cli(&args).status.code().unwrap_or(-1)
+    };
+    fresh()?;
+    ensure!(
+        code("T0") == 3,
+        "exit {} with no daemon (want 3)",
+        code("T0")
+    );
+    let (d, status) = start_ready(ctx, "", &[])?;
+    print_tier(&status);
+    println!("kernel_check: {}", status["kernel_check"]);
+    let verdict = &status["kernel_check"]["verdict"];
+    ensure!(
+        verdict == "fixed" || verdict == "unknown",
+        "kernel check says {verdict}"
+    );
+    let t2 = T2_LEGS.contains(&ctx.distro.as_str());
+    // The feeds may still be opening at the first heartbeat.
+    wait_until("--expect-tier T0 to exit 0", READY, || code("T0") == 0)?;
+    for (want, exit) in [("T0", 0), ("T1", 0), ("T2", i32::from(!t2))] {
+        let got = code(want);
+        println!("--expect-tier {want}: exit {got}");
+        ensure!(
+            got == exit,
+            "--expect-tier {want}: exit {got} (want {exit})"
+        );
+    }
     drop(d);
     fresh()
 }
@@ -914,6 +961,77 @@ fn core_reject_is_tx_and_unpins_old_links(ctx: &Ctx) -> Result<()> {
     let n = settle(ctx, |n| n == 0);
     ensure!(n == 0, "{n} trueroot programs still loaded at Tx");
     drop(b);
+    fresh()
+}
+
+/// Loaded maps with the name of the task storage map, pinned or not.
+fn task_storage_maps() -> Result<usize> {
+    let mut n = 0;
+    for info in aya::maps::loaded_maps() {
+        match info {
+            Ok(i) => n += usize::from(i.name_as_str() == Some(maps::TASK_LINEAGE)),
+            // Freed between listing and reading.
+            Err(aya::maps::MapError::SyscallError(e))
+                if e.io_error.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).context("listing maps"),
+        }
+    }
+    Ok(n)
+}
+
+/// `--test-affected-kernel` stands in for a kernel without the fix. The
+/// refusal removes every link and map an earlier daemon left pinned, and does
+/// so again when nothing is pinned. With `allow_affected_kernel = true` the
+/// daemon loads, and its coverage events say that the setting is in use.
+fn refused_kernel_removes_all_pins(ctx: &Ctx) -> Result<()> {
+    const AFFECTED: &[&str] = &["--test-affected-kernel"];
+
+    fresh()?;
+    let (mut a, _) = start_ready(ctx, "", &[])?;
+    a.sigterm_and_wait(Duration::from_secs(10))?;
+    ensure!(ctx.trueroot_prog_count() > 0, "no pinned program was left");
+    ensure!(
+        task_storage_maps()? > 0,
+        "no task storage map was left, so this proves nothing"
+    );
+
+    let log = Path::new("/tmp/trueroot-vmtest-refused-kernel.log");
+    for pass in ["over an earlier daemon's pins", "with nothing pinned"] {
+        let (mut b, status) = start_logged(ctx, AFFECTED, log)?;
+        print_tier(&status);
+        print_log(log);
+        ensure!(
+            status["tier"] == "Tx" && status["kernel_check"]["verdict"] == "affected",
+            "{pass}: tier {}, kernel_check {}",
+            status["tier"],
+            status["kernel_check"]
+        );
+        let n = settle(ctx, |n| n == 0);
+        ensure!(n == 0, "{pass}: {n} trueroot programs still loaded");
+        let left: Vec<_> = match fs::read_dir(PIN_ROOT) {
+            Ok(dir) => dir.collect::<io::Result<_>>()?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(e).context("listing the pins"),
+        };
+        ensure!(left.is_empty(), "{pass}: still pinned: {left:?}");
+        wait_until("the task storage map to be freed", SETTLE, || {
+            matches!(task_storage_maps(), Ok(0))
+        })?;
+        b.sigterm_and_wait(Duration::from_secs(10))?;
+    }
+
+    let (d, status) = start_ready(ctx, "allow_affected_kernel = true\n", AFFECTED)?;
+    print_tier(&status);
+    ensure!(status["tier"] != "Tx", "the override did not load");
+    let e = ctx
+        .wait_event(is_coverage, Duration::from_secs(10))
+        .context("no coverage event")?;
+    let why = &coverage(&e).context("no coverage data")?.tier_reasons;
+    ensure!(
+        why.iter().any(|r| r.contains("allow_affected_kernel")),
+        "the coverage event does not name the override: {why:?}"
+    );
+    drop(d);
     fresh()
 }
 

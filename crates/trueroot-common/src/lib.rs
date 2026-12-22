@@ -407,10 +407,6 @@ pub mod maps {
     pub const OPENERS_B: &str = "OPENERS_B";
     /// Per-CPU scratch for the exec program's argv walk (kernel-only value).
     pub const ARGV_WORK: &str = "ARGV_WORK";
-    /// Per-CPU [`NameKey`](super::NameKey) the policy programs' suffix
-    /// scan builds its `NAMED` keys in, off the 512-byte BPF stack
-    /// (web-runtime slice 5).
-    pub const SUFFIX_KEY: &str = "SUFFIX_KEY";
 
     // W1. Names only: the eBPF object does not declare these maps yet, and
     // `ALL` must equal the object's maps (`object_declares_every_contract_map`
@@ -527,7 +523,6 @@ pub mod maps {
         OPENERS_A,
         OPENERS_B,
         ARGV_WORK,
-        SUFFIX_KEY,
         NET_STATS,
         NET_CTL,
         NET_FLOWS,

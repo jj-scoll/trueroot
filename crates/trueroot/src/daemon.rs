@@ -13,7 +13,7 @@
 //! caught and repaired every heartbeat (see [`check_link_pins`]).
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -41,11 +41,12 @@ use crate::fim;
 use crate::forward;
 use crate::heartbeat;
 use crate::integrity;
+use crate::kernel_fix::{self, Verdict};
 use crate::kernel_maps::{BpfCatalogueMaps, DropCounters, RingCounters, RingReader, XCounters};
 use crate::loader::{self, LoadError, Loaded, PinLayout, TestSwitches};
 use crate::pipeline::{CanaryTap, EventSink, ExecTap, Pipeline, Taps};
 use crate::policy_maps::{self, AyaBackend, PolicyNames, PolicyRuntime};
-use crate::probe::{self, ProbeEnv, Tier, TierDecision};
+use crate::probe::{self, ProbeEnv, ProbeResult, Tier, TierDecision};
 use crate::response::skips::ForkSkips;
 use crate::secure;
 use crate::seed::{self, SeedMaps, SeedProc, SeedRecord, SeedStats};
@@ -133,7 +134,14 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
     }
 
     let facts = probe::read_facts(&ProbeEnv { root: "/".into() });
-    let mut decision = probe::select_tier(&facts);
+    let mut check = kernel_fix::check(&facts);
+    if t.affected_kernel {
+        check.verdict = Verdict::Affected;
+        check.detail = "test: this kernel counts as affected".into();
+    }
+    let (mut decision, kernel_check) =
+        kernel_fix::gate(check, cfg.allow_affected_kernel, || probe_tier(&facts));
+    let refused = kernel_check.verdict == Verdict::Affected && !cfg.allow_affected_kernel;
     let last_path = cfg.state_dir.join("last-probe.json");
     let last: Option<LastProbe> = fs::read(&last_path)
         .ok()
@@ -194,10 +202,16 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
             .enforce_enabled
             .then(|| boot_assess::load(&boot_path))
             .flatten(),
+        kernel_check: Some(kernel_check),
         ..Status::default()
     };
     let mut loaded = if decision.tier == Tier::Tx {
-        unpin_stale_links(&pins);
+        if refused {
+            // Remove all pinned state when the kernel is refused.
+            unpin_stale(&pins.dirs());
+        } else {
+            unpin_stale(&pins.link_dirs());
+        }
         None
     } else {
         match load_or_reprobe(&mut decision, &load_cfg, &pins, t) {
@@ -224,7 +238,7 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
                     Some(hook) => vec![hook.to_string()],
                     None => loader::core_hooks(),
                 };
-                unpin_stale_links(&pins);
+                unpin_stale(&pins.link_dirs());
                 None
             }
         }
@@ -877,6 +891,12 @@ fn start_net_drain(
         .context("spawning the trueroot-net thread")
 }
 
+/// The tier the facts give, confirmed by attaching a minimal program of
+/// each kind it needs.
+fn probe_tier(facts: &ProbeResult) -> TierDecision {
+    probe::confirm_tier(probe::select_tier(facts), facts, loader::test_attach)
+}
+
 /// [`loader::load_and_attach_with`] at `decision.tier`. Lockdown (or
 /// another restriction) can tighten after the probe, so a failure above T0
 /// re-probes (context RULING 13): if the tier is now lower, the load is
@@ -892,7 +912,7 @@ fn load_or_reprobe(
     if decision.tier == Tier::T0 {
         return first;
     }
-    let again = probe::select_tier(&probe::read_facts(&ProbeEnv { root: "/".into() }));
+    let again = probe_tier(&probe::read_facts(&ProbeEnv { root: "/".into() }));
     if again.tier == decision.tier || again.tier == Tier::Tx {
         return first;
     }
@@ -1455,23 +1475,13 @@ fn spawn_response(
     }
 }
 
-fn unpin_stale_links(pins: &PinLayout) {
-    let present: Vec<_> = pins
-        .link_dirs()
-        .into_iter()
-        .filter(|d| d.exists())
-        .collect();
-    if present.is_empty() {
-        return;
+/// Removes the pins under `dirs` that a previous daemon left, at Tx.
+fn unpin_stale(dirs: &[PathBuf]) {
+    if loader::remove_pin_dirs(dirs) {
+        log::error!(
+            "trueroot daemon at Tx: removed what a previous daemon left pinned; host UNPROTECTED (fail open)"
+        );
     }
-    for dir in &present {
-        if let Err(e) = loader::remove_dir_if_exists(dir) {
-            log::error!("removing {}: {e}", dir.display());
-        }
-    }
-    log::error!(
-        "trueroot daemon at Tx: removed a previous daemon's pinned links; host UNPROTECTED (fail open)"
-    );
 }
 
 /// Logs the tier at INFO for T2, WARN for T1/T0, ERROR for Tx.

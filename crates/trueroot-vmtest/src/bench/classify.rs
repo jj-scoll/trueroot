@@ -86,6 +86,7 @@ pub const TABLE: &[(&str, Class)] = &[
     ("last_tamper", Class::Health),
     ("heartbeat_ns", Class::Ignore),
     ("reasons", Class::Ignore),
+    ("kernel_check", Class::Ignore),
     ("hooks_attached", Class::Ignore),
     ("hooks_failed", Class::Ignore),
     ("hook_reasons", Class::Ignore),

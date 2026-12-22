@@ -43,7 +43,7 @@ const EFF_STALE: u32 = 2;
 #[inline(always)]
 fn count(idx: u32) {
     if let Some(p) = AV_DROPS.get_ptr_mut(idx) {
-        // SAFETY: a per-CPU slot; nothing else on this CPU runs concurrently.
+        // SAFETY: a per-CPU slot, valid for the program run.
         unsafe { *p += 1 };
     }
 }

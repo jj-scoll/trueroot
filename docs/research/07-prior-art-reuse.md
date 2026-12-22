@@ -10,6 +10,8 @@
 
 ---
 
+> **Note, 2026-12-22.** This report does not cover [ActPlane](https://github.com/eunomia-bpf/ActPlane), [KernelEye](https://github.com/rxhtt/kerneleye) or [agent-lock](https://github.com/yeet-src/agent-lock), which also apply policy to the descendants of a chosen process. See `docs/spec.md` §1. The text below is unchanged.
+
 ## 0. Verdict (TL;DR)
 
 **Build the core from scratch on aya. Do not fork. Borrow code and patterns under their licences (Bombini's loader and CO-RE code and its Lima kernel CI matrix; Tetragon's inherited-bitset design and pinned-link "persistent enforcement"). Make one upstream contribution that unblocks the design: `TaskStorage` support in aya. Use Tetragon as a throwaway prototype rig for kill-tests K1 and K3 before writing kernel code.**
