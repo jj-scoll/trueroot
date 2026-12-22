@@ -7,9 +7,9 @@
 //! value's end is in doubt, more is masked, not less; `documented_excess` has
 //! examples.
 //!
-//! One pass over the text, or two when it has backticks; every look-ahead is
-//! either consumed or done once per character, so the time is linear in its
-//! length.
+//! One pass over the text, or two over a script or joined line that has
+//! backticks; every look-ahead is either consumed or done once per character,
+//! so the time is linear in its length.
 
 use trueroot_events::Event;
 
@@ -762,7 +762,14 @@ impl Scan {
         let b = o.text.as_bytes();
         let colon = until(&b[..to], from, |c| c == b':');
         let password = (colon + 1).min(to);
-        if colon < to && b[password..to].iter().all(|&c| is_quote(c)) {
+        // In the second reading the value ends at a backtick, which may open
+        // the command that gives the password.
+        let opens = self.second
+            && !self.tick
+            && b.get(to) == Some(&b'`')
+            && b.get(to + 1)
+                .is_some_and(|&c| !is_space(c) && !is_operator(c));
+        if colon < to && !opens && b[password..to].iter().all(|&c| is_quote(c)) {
             self.mask(o, from, colon);
         } else {
             self.tokens(o, from, colon);
@@ -1773,6 +1780,34 @@ mod tests {
                 ),
             ],
         );
+    }
+
+    /// A password that a command gives is not empty, so the name is no key.
+    #[test]
+    fn a_user_name_before_a_command_in_backticks_stays() {
+        for run in [script, joined] {
+            table(
+                run,
+                &[
+                    (
+                        "curl -u admin:`cat /run/pw` https://h/api",
+                        "curl -u admin:[REDACTED] https://h/api",
+                    ),
+                    (
+                        "curl --user=admin:`cat /run/pw` u",
+                        "curl --user=admin:[REDACTED] u",
+                    ),
+                    ("curl -uadmin:`cat /run/pw` u", "curl -uadmin:[REDACTED] u"),
+                    // The password is empty: the backtick ends the command.
+                    ("x `curl -u SEKRET:` y", "x `curl -u [REDACTED]:` y"),
+                    // Also after a stray one.
+                    (
+                        "a` `curl -u SEKRET:` y",
+                        "a` `curl -u [REDACTED]:[REDACTED]",
+                    ),
+                ],
+            );
+        }
     }
 
     /// Whether a backtick opens or closes a command is a guess. A wrong one
