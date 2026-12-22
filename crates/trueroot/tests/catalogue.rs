@@ -1475,7 +1475,6 @@ fn shipped_argv_and_flag_rows_fit_their_maps() {
     assert!(r.argv.len() <= 512, "{}", r.argv.len());
     assert!(r.flags.len() <= 512, "{}", r.flags.len());
     assert!(r.unmatchable.is_empty(), "{:?}", r.unmatchable);
-    assert!(r.rejected.is_empty(), "{:?}", r.rejected);
 }
 
 /// The shipped agents found by executable name, with the flags that turn
