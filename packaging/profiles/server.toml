@@ -84,8 +84,9 @@ av_watch_dirs = [
 # keeps an eighth for alerts and holds about 570,000 processes: six days at one
 # process a second, or the full 30 days (`retention_days`, the default) at a
 # fifth of that. History is deleted in whole days. If the current day alone
-# fills it, telemetry stops first and alerts go on (docs/limitations.md, Event
-# store).
+# fills it, telemetry stops first and alerts go on. A long read during heavy
+# writing can make it take almost twice this for a moment (docs/limitations.md,
+# Event store).
 store_max_bytes = 1073741824 # 1 GiB (default 2 GiB)
 
 # The full local feed: every event, for at most three days
