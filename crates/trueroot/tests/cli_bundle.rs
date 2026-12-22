@@ -5,8 +5,7 @@ use std::fs;
 use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-
-const PLANT: &str = "Zq9-planted.Value_77";
+use std::time::{SystemTime, UNIX_EPOCH};
 
 struct Env {
     dir: tempfile::TempDir,
@@ -62,16 +61,25 @@ impl Env {
     }
 }
 
+/// A word no other process has: the bundle lists every process on the host.
+fn marker() -> String {
+    let t = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    format!("Zq{}x{}", std::process::id(), t.as_nanos())
+}
+
 fn json(p: &Path) -> serde_json::Value {
     serde_json::from_slice(&fs::read(p).unwrap()).unwrap()
 }
 
 #[test]
 fn a_bundle_is_made_without_a_daemon_and_holds_no_planted_secret() {
-    let env = Env::new(&format!("av_watch_dirs = [\"https://u:{PLANT}@h/\"]\n"));
+    let mark = marker();
+    // The mark is in every part, so a part that leaks is found too.
+    let secret = format!("{mark}-{mark}.{mark}_{mark}");
+    let env = Env::new(&format!("av_watch_dirs = [\"https://u:{secret}@h/\"]\n"));
     let mut child = Command::new("sh")
-        .args(["-c", "read -r _", "sh", "--password", PLANT])
-        .env("BUNDLE_TEST_ENV", PLANT)
+        .args(["-c", "read -r _", "sh", "--password", &secret])
+        .env("BUNDLE_TEST_ENV", &secret)
         .stdin(Stdio::piped())
         .spawn()
         .unwrap();
@@ -93,7 +101,7 @@ fn a_bundle_is_made_without_a_daemon_and_holds_no_planted_secret() {
     for f in fs::read_dir(&dir).unwrap() {
         let f = f.unwrap().path();
         let s = String::from_utf8(fs::read(&f).unwrap()).unwrap();
-        assert!(!s.contains("planted"), "{} holds the secret", f.display());
+        assert!(!s.contains(&mark), "{} holds the secret", f.display());
     }
     let status = json(&dir.join("status.json"));
     assert_eq!(status["running"], false);
