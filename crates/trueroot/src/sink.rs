@@ -96,7 +96,7 @@ pub struct EcsStats {
     pub dropped_full: AtomicU64,
     pub dropped_closed: AtomicU64,
     pub write_errors: AtomicU64,
-    /// Secrets masked in command lines; see [`EcsSink::redacting`].
+    /// Secrets masked in the lines written; see [`EcsSink::redacting`].
     pub redacted: AtomicU64,
     /// Why the sink is closed, when it is.
     pub error: Mutex<Option<String>>,
@@ -642,10 +642,10 @@ impl EcsSink {
         if !(self.keep)(event) {
             return Ok(());
         }
+        let mut redacted = 0;
         let line = if self.redact {
             let mut masked = event.clone();
-            let n = crate::redact::event(&mut masked);
-            self.stats.redacted.fetch_add(n, Ordering::Relaxed);
+            redacted = crate::redact::event(&mut masked);
             encode_line(&masked)?
         } else {
             encode_line(event)?
@@ -713,6 +713,7 @@ impl EcsSink {
                 self.stats
                     .bytes
                     .fetch_add(line.len() as u64, Ordering::Relaxed);
+                self.stats.redacted.fetch_add(redacted, Ordering::Relaxed);
                 return Ok(());
             }
             Err(e) => e,
@@ -733,6 +734,7 @@ impl EcsSink {
             match r {
                 Ok(()) => {
                     self.stats.last_write_full.store(false, Ordering::Relaxed);
+                    self.stats.redacted.fetch_add(redacted, Ordering::Relaxed);
                 }
                 Err(e) if is_full(&e) => {
                     self.stats.last_write_full.store(true, Ordering::Relaxed);

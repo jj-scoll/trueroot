@@ -1118,3 +1118,23 @@ fn a_redacting_sink_masks_and_counts_and_the_others_do_not() {
     }
     assert_eq!(e, before);
 }
+
+/// The count is of secrets in written lines: a dropped line hid nothing.
+#[test]
+fn a_dropped_line_counts_no_masked_secret() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut e = alert_event(1);
+    e.process.as_mut().unwrap().args = ["x", "--password", "hunter2"].map(str::to_owned).to_vec();
+    let mut l = limits();
+    // The first line drains the bucket; nothing refills it.
+    l.rate_bytes_per_s = 0;
+    l.burst_bytes = 1;
+    let mut sink = EcsSink::new(dir.path(), euid(), clock_at("2026-11-25T12:00:00Z"), l)
+        .with_filters(|_| true, |_| true)
+        .redacting();
+    let stats = sink.stats();
+    sink.write(&e).unwrap();
+    sink.write(&e).unwrap();
+    assert_eq!(stats.dropped_rate.load(Ordering::Relaxed), 1);
+    assert_eq!(stats.redacted.load(Ordering::Relaxed), 1);
+}
