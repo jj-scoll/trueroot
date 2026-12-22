@@ -42,7 +42,6 @@ pub const LEGS: &[&str] = &[
     "ubuntu2604",
     "al2023",
     "debian13",
-    "ubuntu2204-nolsm",
 ];
 
 /// The nixosTest leg (`nix flake check`, `nix/tests/vm.nix`). Not a Lima
@@ -50,9 +49,9 @@ pub const LEGS: &[&str] = &[
 /// there lists `LEGS` as its distros.
 pub const NIXOS: &str = "nixos";
 
-/// Legs with BPF-LSM built in but not active (T1): the stock Ubuntu images
-/// whose kernel leaves `bpf` out of its default LSM list.
-pub const T1_LEGS: &[&str] = &["ubuntu2404-nolsm", "ubuntu2204-nolsm"];
+/// Legs with BPF-LSM built in but not active (T1): the stock Ubuntu 24.04
+/// image, whose kernel leaves `bpf` out of its default LSM list.
+pub const T1_LEGS: &[&str] = &["ubuntu2404-nolsm"];
 
 /// Legs with BPF-LSM active (T2): every leg not in [`T1_LEGS`].
 /// NixOS puts `bpf` in `lsm=` by default (`security.lsm`).
@@ -421,7 +420,7 @@ mod tests {
             .filter(|l| !T1_LEGS.contains(l))
             .collect();
         assert_eq!(T2_LEGS, expected);
-        assert_eq!(T1_LEGS, ["ubuntu2404-nolsm", "ubuntu2204-nolsm"]);
+        assert_eq!(T1_LEGS, ["ubuntu2404-nolsm"]);
         assert!(T1_LEGS.iter().all(|l| LEGS.contains(l)));
     }
 

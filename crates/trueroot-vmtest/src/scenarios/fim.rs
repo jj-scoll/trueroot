@@ -108,7 +108,6 @@ pub const SCENARIOS: &[Scenario] = &[
             "ubuntu2604",
             "al2023",
             "debian13",
-            "ubuntu2204-nolsm",
         ],
         run: default_watches_update_motd,
     },

@@ -33,7 +33,7 @@ const USAGE: &str = "usage:
 
   --distro takes one leg, a comma-separated list (debian12,alma9) or all. Legs:
   fedora, debian12, ubuntu2404, ubuntu2404-nolsm, alma9, ubuntu2604, al2023,
-  debian13, ubuntu2204-nolsm.
+  debian13.
   bench runs one leg at a time on trueroot-bench-<distro>-<tag> instances and
   writes target/bench/<distro>[-<label>].json; it fails when a workload was
   skipped or is invalid, never on an overhead value.

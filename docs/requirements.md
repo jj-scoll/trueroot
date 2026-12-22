@@ -37,11 +37,10 @@ CI runs the VM test suite on these legs (`.github/workflows/ci.yml`,
 | `debian12` | Kernel 6.1 | push to main, nightly |
 | `alma9` | RHEL 9 family | push to main, nightly |
 | `fedora` | | nightly |
-| `ubuntu2404-nolsm` | Same image with BPF-LSM left off: a T1 leg | nightly |
+| `ubuntu2404-nolsm` | Same image with BPF-LSM left off: the T1 leg | nightly |
 | `ubuntu2604` | New, no passing run recorded yet. Kernel 7.0; `bpf` is in the kernel's default LSM list | nightly |
 | `al2023` | New, no passing run recorded yet. Amazon Linux 2023 with kernel 6.1; its 6.12 and 6.18 kernels are not tested | nightly |
 | `debian13` | New, no passing run recorded yet. Kernel 6.12 | nightly |
-| `ubuntu2204-nolsm` | New, no passing run recorded yet. Kernel 5.15 with BPF-LSM left off, as the stock image ships: a T1 leg | nightly |
 | `nixos` | NixOS VM test through `nix flake check`, two shards | nightly |
 
 Builds target x86_64 and aarch64 (musl); the VM legs run x86_64.

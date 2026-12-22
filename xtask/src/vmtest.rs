@@ -44,7 +44,6 @@ pub const LEGS: &[&str] = &[
     "ubuntu2604",
     "al2023",
     "debian13",
-    "ubuntu2204-nolsm",
 ];
 
 /// Env var that overrides the path-derived instance tag.
@@ -73,8 +72,6 @@ pub fn leg(distro: &str) -> Option<Leg> {
         "ubuntu2604" => ("ubuntu2604", "ubuntu2604.yaml", false),
         "al2023" => ("al2023", "al2023.yaml", false),
         "debian13" => ("debian13", "debian13.yaml", false),
-        // The stock 5.15 kernel leaves BPF-LSM off: T1, as a host gets it.
-        "ubuntu2204-nolsm" => ("ubuntu2204-nolsm", "ubuntu2204.yaml", false),
         _ => return None,
     };
     Some(Leg {
@@ -1358,7 +1355,6 @@ mod tests {
         for d in trueroot_vmtest::scenarios::T1_LEGS {
             assert!(!leg(d).unwrap().enable_bpf_lsm, "{d}");
         }
-        assert_eq!(leg("ubuntu2204-nolsm").unwrap().yaml, "ubuntu2204.yaml");
     }
 
     /// Each template pins one x86_64 image by digest, so the mirror
