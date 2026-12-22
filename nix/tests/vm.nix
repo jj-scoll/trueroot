@@ -279,9 +279,9 @@ testPkgs.testers.runNixOSTest {
             " | grep -q 'killing it for a restart'",
             "test -n \"$(ls -A /sys/fs/bpf/trueroot/links)\"",
         )
-        # Active only once ExecStartPost has applied the policy.
-        machine.wait_until_succeeds("systemctl is-active trueroot", timeout=60)
-        machine.succeed("trueroot status | grep -q 'tier: T2'")
+        # The unit is active before the daemon has loaded: ExecStartPost has
+        # nothing to wait for when active.toml already is the policy.
+        machine.wait_until_succeeds("trueroot status | grep -q 'tier: T2'", timeout=60)
         assert_configured_policy_in_force("watchdog restart")
         assert int(machine.succeed(unpins)) == unpins_before, "the links were unpinned"
         print("ok nixos_frozen_daemon_restarted")
