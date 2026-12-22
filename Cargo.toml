@@ -39,7 +39,7 @@ clap = { version = "4", default-features = false, features = ["std", "derive", "
 # W2 antivirus. yara-x is pinned exactly: `av/engine.rs` was written against
 # this version's source. Default features off, so no YARA module (`pe`,
 # `elf`, `hash`, ...) is compiled in.
-yara-x = { version = "=1.24.0", default-features = false }
+yara-x = { version = "=1.25.0", default-features = false }
 sha2 = "0.11.3"
 landlock = "0.4.8"
 seccompiler = "0.5.0"

@@ -135,7 +135,7 @@ watchdog and the CLI.
 ## Try it
 
 There are no prebuilt binaries yet, so you build from source, and the build
-needs [Nix](https://nixos.org). You need a Linux kernel of 5.8 or later
+needs [Nix](https://nixos.org). You need a Linux kernel of 5.13 or later
 with BTF. Blocking also needs BPF-LSM active and kernel 5.14 or later;
 without it trueroot still records
 ([docs/requirements.md](docs/requirements.md)).
