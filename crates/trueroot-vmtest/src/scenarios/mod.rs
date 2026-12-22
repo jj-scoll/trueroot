@@ -104,8 +104,8 @@ pub fn by_module() -> Vec<(&'static str, &'static [Scenario])> {
         ("prevention", prevention::SCENARIOS),
         ("response", response::SCENARIOS),
         ("web", web::SCENARIOS),
-        ("bundle", bundle::SCENARIOS),
         ("server_profile", server_profile::SCENARIOS),
+        ("bundle", bundle::SCENARIOS),
         ("bench", bench::SCENARIOS),
     ]
 }
