@@ -26,6 +26,7 @@ use trueroot_events::{Closure, Event, Mode, Outcome, Phase, Response};
 use super::coverage::{coverage, is_coverage};
 use super::lineage::{AGENT, CATALOGUE, command, install_fixtures};
 use super::loader::{READY, fresh, start_ready};
+use super::policy::remove_dir;
 use super::{Scenario, T1_LEGS, T2_LEGS};
 use crate::bench::arms::alive;
 use crate::ctx::{Ctx, DaemonGuard, PIN_ROOT, TRUEROOT_BIN};
@@ -121,6 +122,8 @@ const fn t2(name: &'static str, run: fn(&Ctx) -> Result<()>) -> Scenario {
 const WAIT: Duration = Duration::from_secs(20);
 /// The sleep the fixtures' members run; `pkill -f` finds them by it.
 const SLEEP: &str = "sleep 3007";
+/// The store below the daemon's default `state_dir`.
+const STORE_DIR: &str = "/var/lib/trueroot/store";
 
 /// Clean slate, fixtures, test catalogue, a daemon with `cfg` that has
 /// beaten once.
@@ -133,10 +136,13 @@ fn begin(ctx: &Ctx, cfg: &str) -> Result<DaemonGuard> {
 }
 
 /// Ends the fixtures' members (each runs [`SLEEP`]), the daemon, and the
-/// state.
+/// state. The store too: 100 fork bombs write about 900 MiB to it, and the
+/// daemon never deletes today's file, so a small disk stays full for the
+/// scenarios that follow.
 fn end(d: DaemonGuard) -> Result<()> {
     let _ = command(&["pkill", "-KILL", "-f", SLEEP]).status();
     drop(d);
+    remove_dir(STORE_DIR)?;
     fresh()
 }
 
