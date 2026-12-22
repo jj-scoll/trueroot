@@ -1393,6 +1393,22 @@ Four configuration keys, all off by default:
 | `forward_max_bytes` | 64 MiB | Cap on the forward feed's chunks. A chunk is an eighth of it; retention follows `ecs_retention_days`. |
 | `forward_rate_bytes_per_s` | 64 KiB/s | Rate of alert lines; the burst is 16 × the rate, at least 64 KiB. |
 
+`packaging/profiles/server.toml` is a config for a small server that turns
+on Sigma detection, the forward feed, file integrity and the antivirus, all
+without blocking anything; its comments explain each value. Copy it to
+`/etc/trueroot/config.toml`, and the rule packs from
+`crates/trueroot/assets/sigma/` (`share/trueroot/sigma/` in the Nix package)
+to `/etc/trueroot/sigma/<pack>/`: real files, root-owned, 0644 in 0755
+directories.
+
+| Pack | Rules | What it looks for |
+|---|---|---|
+| `linpeas` | 8 | Local enumeration and credential search |
+| `web` | 1 | A command batch run by a web server's child |
+| `agent` | 6 | An AI agent (`AGENT`) asking systemd, D-Bus, a container runtime, `at` or `cron` to act for it |
+| `ransomware` | 4 | Snapshots deleted, the firewall flushed, many services stopped at once, rescue mode masked |
+| `linux` | 9 | Reverse shells, a download piped to a shell, programs in shared memory, security tools stopped, logs wiped, a second uid 0, setuid shells, miners |
+
 `trueroot sigma check <dir> [--json]` loads a directory the way the daemon
 does, with the caller in place of root as the required owner, and reports
 each file's class and how many rules the kernel hook could express.
@@ -1409,6 +1425,11 @@ A Wazuh agent can ship the forward feed with this `ossec.conf` block
 
 - **Detection observes; it never denies.** A `sigma_match` is an audit
   alert. The kernel verdicts do not wait for it.
+- **The shipped rules see commands, not actions.** They match names and
+  arguments, so a renamed tool, a syscall made directly, a shell builtin or
+  a redirection is missed, and so is a loop in a script file that stops one
+  service per command. They were tested on written samples, not on recorded
+  attacks.
 - **`Image` is the execve path.** A script started through its shebang shows
   the script as `Image`, not the interpreter. A rule written for
   `Image|endswith: /python3` only sees direct interpreter calls.
@@ -1454,6 +1475,10 @@ A Wazuh agent can ship the forward feed with this `ossec.conf` block
   when they name the same directory, by path or through a symlink.
 
 ## Antivirus
+
+trueroot ships no malware signatures. Until an operator imports a rule set
+(`trueroot sigs add`), the only rule is the scanner's self-check, so an
+enabled scanner that finds nothing says nothing about malware.
 
 The scanner runs in the daemon (`av_enabled`, off by default; `av_mode`
 is `audit` by default). One kernel hook reads its verdicts: `mmap_file`,
