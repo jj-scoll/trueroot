@@ -44,7 +44,8 @@ pub struct Noise {
     /// Sum of the loss counters: `DROPS.exec`, the ring reader's
     /// `queue_drops` and the pipeline's decode failures.
     pub losses: u64,
-    /// The consumer is paused (`--test-pause-consumer-ms`).
+    /// The consumer is paused (`--test-pause-consumer-ms`), or the ring
+    /// reader is still working off the start backlog.
     pub paused: bool,
     /// When the counters were read (`CLOCK_BOOTTIME` ns). The daemon's tick
     /// reads them once a second, so a round is only judged missing on a

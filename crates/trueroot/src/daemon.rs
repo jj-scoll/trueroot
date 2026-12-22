@@ -499,6 +499,8 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
     let ring_fatal = Arc::new(AtomicBool::new(false));
     // EDR item 4: ring records reserved and never delivered.
     let seq_gap = Arc::new(AtomicU64::new(0));
+    // The reader still holds records from before it started.
+    let catching_up = Arc::new(AtomicBool::new(true));
     let ring = match (loaded.as_mut(), &pipeline) {
         (Some(l), Some(p)) => RingReader::start_paused(
             &mut l.ebpf,
@@ -507,7 +509,9 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
                 queue_drops: queue_drops.clone(),
                 seq_gap: seq_gap.clone(),
                 fatal: ring_fatal.clone(),
+                catching_up: catching_up.clone(),
             },
+            usize::try_from(cfg.ringbuf_bytes).unwrap_or(usize::MAX),
             Duration::from_millis(t.pause_consumer_ms),
         )
         .inspect_err(|e| log::error!("ring-buffer reader not started; no events: {e}"))
@@ -655,7 +659,7 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
                         + d.unknown_kind
                         + d.version
                         + d.zero_start,
-                    paused: Instant::now() < paused_until,
+                    paused: Instant::now() < paused_until || catching_up.load(Ordering::Relaxed),
                     sampled_ns,
                 };
                 c.tick(sampled_ns, noise);

@@ -4,6 +4,7 @@
 //! ([`SeqCounters`]) and the ring-buffer reader ([`RingReader`]) that feeds
 //! the event pipeline.
 
+use std::collections::VecDeque;
 use std::io;
 use std::os::fd::AsRawFd;
 use std::sync::Arc;
@@ -211,15 +212,118 @@ impl XCounters {
     }
 }
 
+/// The pipeline is gone: nothing takes records any more.
+#[derive(Debug)]
+struct Disconnected;
+
+/// Hands records to the pipeline queue without ever waiting for room.
+///
+/// The hooks run for seconds before the reader does (the rest of the loader,
+/// the catalogue, the seeding), so the first drain can find more records than
+/// the queue has slots. Until the reader has caught up, what does not fit is
+/// held here, at most `budget` bytes of records, and goes first. It has
+/// caught up the first time the ring is empty and nothing is held; from then
+/// on a full queue drops the record. Every drop counts a `queue_drops`.
+struct Feed {
+    tx: SyncSender<Vec<u8>>,
+    queue_drops: Arc<AtomicU64>,
+    /// Cleared once caught up.
+    catching_up: Arc<AtomicBool>,
+    held: VecDeque<Vec<u8>>,
+    held_bytes: usize,
+    /// 0 once caught up: nothing is held any more.
+    budget: usize,
+}
+
+impl Feed {
+    fn new(
+        tx: SyncSender<Vec<u8>>,
+        queue_drops: Arc<AtomicU64>,
+        catching_up: Arc<AtomicBool>,
+        budget: usize,
+    ) -> Self {
+        Self {
+            tx,
+            queue_drops,
+            catching_up,
+            held: VecDeque::new(),
+            held_bytes: 0,
+            budget,
+        }
+    }
+
+    fn send(&mut self, rec: &[u8]) -> Result<(), Disconnected> {
+        self.flush()?;
+        let rec = if self.held.is_empty() {
+            match self.tx.try_send(rec.to_vec()) {
+                Ok(()) => return Ok(()),
+                Err(TrySendError::Full(rec)) => rec,
+                Err(TrySendError::Disconnected(_)) => return Err(Disconnected),
+            }
+        } else {
+            rec.to_vec()
+        };
+        if self.held_bytes + rec.len() > self.budget {
+            self.queue_drops.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.held_bytes += rec.len();
+            self.held.push_back(rec);
+        }
+        Ok(())
+    }
+
+    /// Moves held records into the queue while it has room.
+    fn flush(&mut self) -> Result<(), Disconnected> {
+        while let Some(rec) = self.held.pop_front() {
+            let len = rec.len();
+            match self.tx.try_send(rec) {
+                Ok(()) => self.held_bytes -= len,
+                Err(TrySendError::Full(rec)) => {
+                    self.held.push_front(rec);
+                    break;
+                }
+                Err(TrySendError::Disconnected(_)) => return Err(Disconnected),
+            }
+        }
+        Ok(())
+    }
+
+    /// Call each time the ring is empty. True while records are held.
+    fn drained(&mut self) -> Result<bool, Disconnected> {
+        self.flush()?;
+        if self.held.is_empty() && self.budget > 0 {
+            self.budget = 0;
+            self.held = VecDeque::new();
+            self.catching_up.store(false, Ordering::Relaxed);
+        }
+        Ok(!self.held.is_empty())
+    }
+
+    /// Hands over what is still held, waiting for room: it is out of the
+    /// ring, so nothing else would deliver or count it.
+    fn finish(self) {
+        for rec in self.held {
+            if self.tx.send(rec).is_err() {
+                return;
+            }
+        }
+    }
+}
+
 /// How long one `poll` on the ring waits before re-checking `stop`.
 const POLL_MS: libc::c_int = 100;
 
+/// The same while records are held: how soon the queue is tried again when
+/// no new record arrives.
+const HELD_POLL_MS: libc::c_int = 5;
+
 /// The thread that drains `EVENTS` into the pipeline.
 ///
-/// It sends each record with `try_send`: a full pipeline queue counts a
-/// `queue_drops` and drops the record rather than stall the ring (which
-/// would make the kernel drop instead, uncounted per kind). A disconnected
-/// pipeline is fatal: the reader sets `fatal` and `stop` and exits.
+/// It never waits for the pipeline: a full queue counts a `queue_drops` and
+/// drops the record rather than stall the ring (which would make the kernel
+/// drop instead, uncounted per kind). Only the backlog found at the start is
+/// held until the queue has room, bounded by the ring's size ([`Feed`]). A
+/// disconnected pipeline is fatal: the reader sets `fatal` and exits.
 ///
 /// Before sending, it checks each record's ring sequence (EDR item 4,
 /// [`crate::ring_seq`]) and keeps the count of records reserved and never
@@ -235,6 +339,9 @@ pub struct RingCounters {
     pub queue_drops: Arc<AtomicU64>,
     pub seq_gap: Arc<AtomicU64>,
     pub fatal: Arc<AtomicBool>,
+    /// Set by the caller, cleared once the start backlog is in the pipeline
+    /// queue.
+    pub catching_up: Arc<AtomicBool>,
 }
 
 impl RingReader {
@@ -242,8 +349,9 @@ impl RingReader {
         ebpf: &mut Ebpf,
         tx: SyncSender<Vec<u8>>,
         counters: RingCounters,
+        ring_bytes: usize,
     ) -> io::Result<Self> {
-        Self::start_paused(ebpf, tx, counters, Duration::ZERO)
+        Self::start_paused(ebpf, tx, counters, ring_bytes, Duration::ZERO)
     }
 
     /// [`Self::start`], but the thread first sleeps `pause` without draining
@@ -253,13 +361,16 @@ impl RingReader {
         ebpf: &mut Ebpf,
         tx: SyncSender<Vec<u8>>,
         counters: RingCounters,
+        ring_bytes: usize,
         pause: Duration,
     ) -> io::Result<Self> {
         let RingCounters {
             queue_drops,
             seq_gap,
             fatal,
+            catching_up,
         } = counters;
+        let mut feed = Feed::new(tx, queue_drops, catching_up, ring_bytes);
         let mut ring =
             RingBuf::try_from(take(ebpf, maps::EVENTS)?).map_err(map_err(maps::EVENTS))?;
         let seq = SeqCounters::take(ebpf)
@@ -287,6 +398,10 @@ impl RingReader {
                         None
                     }
                 });
+                let gone = || {
+                    log::error!("event pipeline disconnected; ring reader stopping");
+                    fatal.store(true, Ordering::Relaxed);
+                };
                 let resume = Instant::now() + pause;
                 while !s.load(Ordering::Relaxed) && Instant::now() < resume {
                     thread::sleep(Duration::from_millis(20));
@@ -296,16 +411,8 @@ impl RingReader {
                         if let (Some(c), Some(q)) = (check.as_mut(), seq_of(&item)) {
                             c.observe(q);
                         }
-                        match tx.try_send(item.to_vec()) {
-                            Ok(()) => {}
-                            Err(TrySendError::Full(_)) => {
-                                queue_drops.fetch_add(1, Ordering::Relaxed);
-                            }
-                            Err(TrySendError::Disconnected(_)) => {
-                                log::error!("event pipeline disconnected; ring reader stopping");
-                                fatal.store(true, Ordering::Relaxed);
-                                return;
-                            }
+                        if feed.send(&item).is_err() {
+                            return gone();
                         }
                     }
                     // Drained: everything committed is consumed.
@@ -313,14 +420,18 @@ impl RingReader {
                         c.drained(Instant::now(), || m.read());
                         seq_gap.store(c.gaps(), Ordering::Relaxed);
                     }
+                    let Ok(held) = feed.drained() else {
+                        return gone();
+                    };
                     let mut pfd = libc::pollfd {
                         fd,
                         events: libc::POLLIN,
                         revents: 0,
                     };
                     // SAFETY: one valid pollfd for the call's duration.
-                    unsafe { libc::poll(&mut pfd, 1, POLL_MS) };
+                    unsafe { libc::poll(&mut pfd, 1, if held { HELD_POLL_MS } else { POLL_MS }) };
                 }
+                feed.finish();
             })?;
         Ok(Self { handle, stop })
     }
@@ -331,5 +442,141 @@ impl RingReader {
         if self.handle.join().is_err() {
             log::error!("ring reader thread panicked");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc::{Receiver, sync_channel};
+
+    struct Rig {
+        feed: Feed,
+        rx: Receiver<Vec<u8>>,
+        drops: Arc<AtomicU64>,
+        catching_up: Arc<AtomicBool>,
+    }
+
+    /// A feed into a queue of `queue` records that may hold `budget` bytes.
+    fn rig(queue: usize, budget: usize) -> Rig {
+        let (tx, rx) = sync_channel(queue);
+        let drops = Arc::new(AtomicU64::new(0));
+        let catching_up = Arc::new(AtomicBool::new(true));
+        Rig {
+            feed: Feed::new(tx, drops.clone(), catching_up.clone(), budget),
+            rx,
+            drops,
+            catching_up,
+        }
+    }
+
+    impl Rig {
+        fn send(&mut self, ids: std::ops::Range<u32>) {
+            for i in ids {
+                self.feed.send(&i.to_le_bytes()).unwrap();
+            }
+        }
+
+        /// Takes what is queued, as the decoder would.
+        fn take(&self) -> Vec<u32> {
+            self.rx
+                .try_iter()
+                .map(|r| u32::from_le_bytes(r.try_into().unwrap()))
+                .collect()
+        }
+
+        /// Empty drains, with the decoder taking records between them,
+        /// until nothing is held.
+        fn settle(&mut self) -> Vec<u32> {
+            let mut got = Vec::new();
+            while self.feed.drained().unwrap() {
+                got.extend(self.take());
+            }
+            got.extend(self.take());
+            got
+        }
+
+        fn drops(&self) -> u64 {
+            self.drops.load(Ordering::Relaxed)
+        }
+
+        fn catching_up(&self) -> bool {
+            self.catching_up.load(Ordering::Relaxed)
+        }
+    }
+
+    /// The defect: the first drain finds more records than the queue has
+    /// slots, and the decoder has not taken one yet.
+    #[test]
+    fn a_start_backlog_larger_than_the_queue_arrives_whole_and_in_order() {
+        let mut r = rig(4, 1024);
+        r.send(0..100);
+        assert_eq!(r.drops(), 0, "records of the start backlog were dropped");
+        assert!(r.catching_up());
+        assert_eq!(r.settle(), (0..100).collect::<Vec<_>>());
+        assert!(!r.catching_up());
+    }
+
+    #[test]
+    fn records_that_arrive_while_catching_up_stay_behind_the_backlog() {
+        let mut r = rig(4, 1024);
+        r.send(0..50);
+        let mut got = r.take();
+        r.send(50..100);
+        got.extend(r.settle());
+        assert_eq!(got, (0..100).collect::<Vec<_>>());
+        assert_eq!(r.drops(), 0);
+    }
+
+    /// Memory is bounded: past the budget a record is dropped and counted,
+    /// and the oldest ones, the backlog, are the ones kept.
+    #[test]
+    fn past_the_budget_the_newest_are_dropped_and_counted() {
+        let mut r = rig(4, 10 * 4);
+        r.send(0..100);
+        assert_eq!(r.drops(), 100 - 4 - 10);
+        assert_eq!(r.settle(), (0..14).collect::<Vec<_>>());
+    }
+
+    /// Steady state is as it was: a full queue drops and counts at once.
+    #[test]
+    fn once_caught_up_a_full_queue_drops_and_counts() {
+        let mut r = rig(4, 1024);
+        r.send(0..10);
+        r.settle();
+        assert!(!r.catching_up());
+        r.send(10..20);
+        assert_eq!(r.drops(), 6);
+        assert!(!r.feed.drained().unwrap(), "nothing may be held any more");
+        assert_eq!(r.take(), vec![10, 11, 12, 13]);
+    }
+
+    #[test]
+    fn an_empty_first_drain_ends_the_catch_up() {
+        let mut r = rig(4, 1024);
+        assert!(!r.feed.drained().unwrap());
+        assert!(!r.catching_up());
+    }
+
+    #[test]
+    fn a_gone_pipeline_is_seen_while_sending_and_while_catching_up() {
+        let mut r = rig(4, 1024);
+        r.send(0..10);
+        drop(r.rx);
+        assert!(r.feed.drained().is_err());
+        assert!(r.feed.send(&[0; 4]).is_err());
+    }
+
+    /// A stop while catching up hands over what is held: it is out of the
+    /// ring, and nothing would count it.
+    #[test]
+    fn a_stop_while_catching_up_hands_over_what_is_held() {
+        let mut r = rig(4, 1024);
+        r.send(0..50);
+        let Rig { feed, rx, .. } = r;
+        let t = thread::spawn(move || feed.finish());
+        let got: Vec<Vec<u8>> = rx.iter().collect();
+        t.join().unwrap();
+        assert_eq!(got.len(), 50);
     }
 }
