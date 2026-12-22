@@ -568,8 +568,11 @@ action = "deny"
 mode = "audit"
 
 # MCP servers, editor tasks and editor hooks. git is excepted: a clone, a
-# checkout or a new worktree writes the copy the repository tracks. The rest
-# of .cursor/ is text for the agent and is left out.
+# checkout or a new worktree writes the copy the repository tracks. Debian and
+# Ubuntu ship git twice, and `git worktree add`, `pull` and `stash` run the
+# copy in /usr/lib/git-core; Fedora's is in /usr/libexec. Only a system git:
+# a user can replace the files of a per-user profile. The rest of .cursor/ is
+# text for the agent and is left out.
 [[object_class]]
 id = "persist.repo-tools"
 hooks = ["file_write", "inode_link", "inode_rename", "inode_symlink"]
@@ -582,7 +585,7 @@ object_class = "persist.repo-tools"
 tags = ["AGENT"]
 action = "deny"
 mode = "audit"
-except_openers = ["git"]
+except_openers = ["git", "/usr/lib/git-core/git", "/usr/libexec/git-core/git"]
 
 [[rule]]
 id = "persist.repo-tools.install"
@@ -590,7 +593,7 @@ object_class = "persist.repo-tools"
 tags = ["PKG_INSTALL", "ORPHAN_OF"]
 action = "deny"
 mode = "audit"
-except_openers = ["git"]
+except_openers = ["git", "/usr/lib/git-core/git", "/usr/libexec/git-core/git"]
 
 # Settings that can name a command to run. git is excepted: one clone writes
 # .git/config 10 times. So an agent's `git config` is not recorded here, only
@@ -609,7 +612,7 @@ object_class = "persist.repo-settings"
 tags = ["AGENT"]
 action = "deny"
 mode = "audit"
-except_openers = ["git"]
+except_openers = ["git", "/usr/lib/git-core/git", "/usr/libexec/git-core/git"]
 
 [[rule]]
 id = "persist.repo-settings.install"
@@ -617,7 +620,7 @@ object_class = "persist.repo-settings"
 tags = ["PKG_INSTALL"]
 action = "deny"
 mode = "audit"
-except_openers = ["git"]
+except_openers = ["git", "/usr/lib/git-core/git", "/usr/libexec/git-core/git"]
 
 # A path a host does not have (/lib/security on NixOS) resolves to nothing
 # and is reported per class, not as an error.

@@ -4913,6 +4913,34 @@ fn shipped_policy_guards_repository_files_by_name() {
     }
 }
 
+/// Debian and Ubuntu ship git's own copy, which `git worktree add`, `pull`
+/// and `stash` run, as a second file; Fedora's is under `/usr/libexec`. All
+/// are excepted for the files git checks out, and none for hooks.
+#[test]
+fn shipped_repo_rules_except_every_system_git() {
+    let gits = [
+        ("git", ik(60)),
+        ("/usr/lib/git-core/git", ik(61)),
+        ("/usr/libexec/git-core/git", ik(62)),
+    ];
+    let r = gits.iter().fold(FakeResolver::default(), |r, (name, key)| {
+        r.exe(name, &[*key])
+    });
+    let c = compile(&parse_ok(SHIPPED), &r).unwrap();
+    for (id, excepted) in [
+        ("persist.repo-hooks", false),
+        ("persist.repo-tools", true),
+        ("persist.repo-settings", true),
+    ] {
+        for tag in [tags::AGENT, tags::PKG_INSTALL] {
+            for (name, key) in gits {
+                let d = evaluate(&c, class_for(&c, id), tag, key);
+                assert_eq!(d == Decision::NoMatch, excepted, "{id} {tag} {name}: {d:?}");
+            }
+        }
+    }
+}
+
 /// The kernel map of `names` rows has a fixed size. Past it the apply would
 /// fail, so `policy check` has to say so.
 #[test]
