@@ -1,0 +1,4 @@
+# The general Linux pack: a few rules chosen for few false alerts over wide
+# cover. The FIM watch set covers persistence by file (cron, units, sshd).
+# Written for trueroot. Audit only: a match is an alert, never a block.
+license = "MIT"

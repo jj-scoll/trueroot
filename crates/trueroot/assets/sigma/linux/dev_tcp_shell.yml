@@ -1,0 +1,26 @@
+title: shell connected to a /dev/tcp socket
+id: trueroot.exec.dev_tcp_shell
+status: experimental
+description: >
+  A command line that opens bash's /dev/tcp or /dev/udp and ties a shell to
+  it. Opening the socket alone does not match: container health checks and
+  start-up waits do that. What an interactive shell opens itself is not on
+  any command line and is not seen.
+author: trueroot
+license: MIT
+logsource:
+  category: process_creation
+  product: linux
+detection:
+  selection_socket:
+    CommandLine|contains:
+      - /dev/tcp/
+      - /dev/udp/
+  selection_shell:
+    CommandLine|contains:
+      - '0>&1'
+      - '0<&1'
+      - 'sh -i'
+      - 'while read'
+  condition: selection_socket and selection_shell
+level: high

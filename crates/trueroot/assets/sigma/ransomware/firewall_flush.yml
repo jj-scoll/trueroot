@@ -1,0 +1,36 @@
+title: firewall flushed or disabled
+id: trueroot.impact.firewall_flush
+status: experimental
+description: >
+  Every rule of the host firewall removed at once: iptables -F with no chain
+  or on INPUT, nft flush ruleset, ufw disable or reset. Flushing a named
+  chain, as Docker, kube-proxy and fail2ban do, does not match.
+  nftables.service runs `nft flush ruleset` when it stops, so a host that
+  uses it can match once per shutdown. ufw flushes the built-in chains itself
+  when MANAGE_BUILTINS=yes. Opening the firewall another way (a policy of
+  ACCEPT, iptables-restore, nft -f) is not seen.
+author: trueroot
+license: MIT
+logsource:
+  category: process_creation
+  product: linux
+detection:
+  selection_iptables:
+    Image|contains:
+      - /iptables
+      - /ip6tables
+    CommandLine|endswith:
+      - ' -F'
+      - ' --flush'
+      - ' -F INPUT'
+      - ' --flush INPUT'
+  selection_nft:
+    Image|endswith: /nft
+    CommandLine|contains: 'flush ruleset'
+  selection_ufw:
+    Image|endswith: /ufw
+    CommandLine|endswith:
+      - ' disable'
+      - ' reset'
+  condition: 1 of selection_*
+level: high

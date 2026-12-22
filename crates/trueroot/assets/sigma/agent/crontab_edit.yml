@@ -1,0 +1,20 @@
+title: AI agent changes a crontab
+id: trueroot.agent.crontab_edit
+status: experimental
+description: >
+  crontab in an agent's tree (AGENT) with anything but -l. cron runs the
+  entries later, outside the agent's lineage.
+author: trueroot
+license: MIT
+logsource:
+  category: process_creation
+  product: linux
+detection:
+  selection_image:
+    Image|endswith: /crontab
+  filter_list:
+    CommandLine|re: '^[^ ]+( -u ?[^ ]+)? -l( -u ?[^ ]+)?$'
+  selection_agent:
+    Tags: AGENT
+  condition: selection_image and not filter_list and selection_agent
+level: medium

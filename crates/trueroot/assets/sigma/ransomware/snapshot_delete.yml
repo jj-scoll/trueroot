@@ -1,0 +1,42 @@
+title: snapshot or logical volume deletion
+id: trueroot.impact.snapshot_delete
+status: experimental
+description: >
+  LVM, Btrfs, Snapper, Timeshift or ZFS snapshots deleted from the command
+  line. Ransomware does this first so nothing can be restored. A host whose
+  snapshot rotation calls these tools from a timer matches on every run,
+  hence the medium level. lvremove matches for any logical volume.
+author: trueroot
+license: MIT
+logsource:
+  category: process_creation
+  product: linux
+detection:
+  selection_lvremove:
+    Image|endswith: /lvremove
+  selection_lvm:
+    Image|endswith: /lvm
+    CommandLine|contains: ' lvremove'
+  selection_btrfs:
+    Image|endswith: /btrfs
+    CommandLine|contains:
+      - ' subvolume del'
+      - ' subvol del'
+      - ' sub del'
+      - ' su del'
+  selection_snapper:
+    Image|endswith: /snapper
+    CommandLine|contains:
+      - ' delete '
+      - ' remove '
+      - ' rm '
+  selection_timeshift:
+    Image|endswith: /timeshift
+    CommandLine|contains: ' --delete'
+  selection_zfs:
+    Image|endswith: /zfs
+    CommandLine|contains|all:
+      - ' destroy '
+      - '@'
+  condition: 1 of selection_*
+level: medium

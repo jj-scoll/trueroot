@@ -1,0 +1,31 @@
+title: download piped into a shell
+id: trueroot.exec.download_pipe_shell
+status: experimental
+description: >
+  A shell command line that pipes curl or wget into a shell. Droppers do
+  this, and so do many vendors' install instructions, hence the medium
+  level. Typed at an interactive prompt the pipe is not on any command line
+  and is not seen. Nor are the forms without a pipe, `sh -c "$(curl ...)"`
+  and `bash <(curl ...)`, or a download saved first and run later.
+author: trueroot
+license: MIT
+logsource:
+  category: process_creation
+  product: linux
+detection:
+  selection_fetch:
+    Image|endswith:
+      - /sh
+      - /bash
+      - /dash
+    CommandLine|contains:
+      - 'curl '
+      - 'wget '
+  # `[^ a-zA-Z0-9_.|;-]` stands for the slash of a path: a slash itself is
+  # not allowed in these regexes.
+  selection_pipe:
+    CommandLine|re:
+      - '[^|][|][&]? *(([^ |;]*[^ a-zA-Z0-9_.|;-])?sudo +(-[^ ]+ +)*)?(([^ |;]*[^ a-zA-Z0-9_.|;-])?env +(-[^ ]+ +)*)?([^ |;]*[^ a-zA-Z0-9_.|;-])?(ba|da|z)?sh[ ;]'
+      - '[^|][|][&]? *(([^ |;]*[^ a-zA-Z0-9_.|;-])?sudo +(-[^ ]+ +)*)?(([^ |;]*[^ a-zA-Z0-9_.|;-])?env +(-[^ ]+ +)*)?([^ |;]*[^ a-zA-Z0-9_.|;-])?(ba|da|z)?sh$'
+  condition: selection_fetch and selection_pipe
+level: medium

@@ -1,0 +1,4 @@
+# The ransomware pack: what an operator does just before encrypting, that is
+# removing snapshots, the firewall, running services and recovery mode.
+# Written for trueroot. Audit only: a match is an alert, never a block.
+license = "MIT"
