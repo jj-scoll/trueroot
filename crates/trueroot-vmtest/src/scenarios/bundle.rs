@@ -56,10 +56,17 @@ fn members(gz: &str) -> Result<BTreeMap<String, String>> {
     Ok(files)
 }
 
+/// Whether the event `id` is among the rows of `alerts.jsonl`. The store
+/// keeps what earlier scenarios matched, so any other alert proves nothing.
+fn holds_alert(rows: &[Value], id: &str) -> bool {
+    rows.iter().any(|a| a["event"]["id"] == id)
+}
+
 /// Makes a bundle, checks what holds with and without a daemon, and returns
 /// its `status.json`. `agent` is a live tagged process with [`PLANT`] in
-/// its arguments and environment; `port` a listener of this process.
-fn bundle(ctx: &Ctx, name: &str, agent: u32, port: u16) -> Result<Value> {
+/// its arguments and environment; `port` a listener of this process; `alert`
+/// the id of an event in the store.
+fn bundle(ctx: &Ctx, name: &str, agent: u32, port: u16, alert: &str) -> Result<Value> {
     let gz = format!("{WORK}/{name}.tar.gz");
     let out = ctx
         .trueroot_cli_within(
@@ -150,10 +157,8 @@ fn bundle(ctx: &Ctx, name: &str, agent: u32, port: u16) -> Result<Value> {
         "pins or programs missing: {bpf}"
     );
     ensure!(
-        rows("alerts.jsonl")?
-            .iter()
-            .any(|a| a["event"]["action"] == "policy_match"),
-        "the canary alert is not in alerts.jsonl"
+        holds_alert(&rows("alerts.jsonl")?, alert),
+        "the canary alert {alert} is not in alerts.jsonl"
     );
     json("status.json")
 }
@@ -181,13 +186,13 @@ fn bundle_daemon_running_then_killed(ctx: &Ctx) -> Result<()> {
         }
     }
 
-    let st = bundle(ctx, "running", agent.id(), port)?;
+    let st = bundle(ctx, "running", agent.id(), port, &alert)?;
     ensure!(
         st["running"] == true && st["status"]["pid"] == d.pid(),
         "with the daemon up: {st}"
     );
     d.sigkill();
-    let st = bundle(ctx, "killed", agent.id(), port)?;
+    let st = bundle(ctx, "killed", agent.id(), port, &alert)?;
     ensure!(
         st["running"] == false && st["last_status"]["pid"] == d.pid(),
         "with the daemon dead: {st}"
@@ -197,4 +202,22 @@ fn bundle_daemon_running_then_killed(ctx: &Ctx) -> Result<()> {
     agent.wait()?;
     remove_dir(WORK)?;
     end(d)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::holds_alert;
+
+    #[test]
+    fn only_the_alert_itself_counts() {
+        let row = |id: &str| json!({"event": {"id": id, "action": "policy_match"}});
+        let (ours, other) = (
+            "01a20d6d-0000-7000-8000-000000000001",
+            "01a20d6d-0000-7000-8000-000000000002",
+        );
+        assert!(!holds_alert(&[row(other)], ours));
+        assert!(holds_alert(&[row(other), row(ours)], ours));
+    }
 }
