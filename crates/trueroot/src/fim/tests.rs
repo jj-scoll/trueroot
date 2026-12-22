@@ -1098,3 +1098,178 @@ fn a_manual_replacement_of_a_default_watched_binary_is_a_finding() {
         assert_eq!(rule_of(&e), Some("fim.unexpected_change"));
     }
 }
+
+// The rename hook runs before the filesystem does the rename, so the worker
+// can read the record while the destination is still the old file.
+
+/// The rename of `object` from `from` to `to`, both directly in `dir`.
+fn rename_in(dir: InodeKey, from: &str, to: &str, object: InodeKey) -> RawFileChange {
+    let mut r = create_in(dir, from, fim_op::RENAME);
+    r.object = object;
+    r.new_parent = dir;
+    r.new_name[..to.len()].copy_from_slice(to.as_bytes());
+    r
+}
+
+fn seen(evs: &[Event]) -> Vec<(&str, FimOp, FimVerdict)> {
+    evs.iter()
+        .map(|e| (path_of(e), fim_of(e).op, fim_of(e).verdict))
+        .collect()
+}
+
+#[test]
+fn a_rename_read_before_it_lands_reports_the_replaced_file() {
+    let fx = Fx::new("");
+    let a = fx.put("a", "one");
+    let b = fx.put("b", "two");
+    let fake = FakeMaps::new(100, 100);
+    let mut w = fx.worker_with(Capture::Hooks, &fake);
+    w.start(fx.t0);
+    fx.events();
+    let dir = w.index.key_of(&fx.root).unwrap();
+    let (ka, kb) = (w.index.key_of(&a).unwrap(), w.index.key_of(&b).unwrap());
+    w.handle(change(rename_in(dir, "b", "a", kb)), fx.t0);
+    w.tick(fx.t0);
+    assert!(fx.events().is_empty(), "nothing has changed yet");
+    fs::rename(&b, &a).unwrap();
+    w.tick(fx.t0 + POLL);
+    let evs = fx.events();
+    assert_eq!(
+        seen(&evs),
+        [
+            (a.to_str().unwrap(), FimOp::Rename, FimVerdict::Finding),
+            (b.to_str().unwrap(), FimOp::Rename, FimVerdict::Finding),
+        ],
+        "{evs:#?}"
+    );
+    assert_eq!(w.index.key_of(&a), Some(kb));
+    assert!(!fake.holds(Which::Inode, ka), "{:?}", fake.calls());
+    assert!(fake.holds(Which::Inode, kb), "{:?}", fake.calls());
+    let st = w.status(fx.t0);
+    assert_eq!((st.scans, st.lost.len()), (1, 0), "no scan, no loss");
+}
+
+/// The source's directory is not watched, so only the new name says whether
+/// the rename has landed.
+#[test]
+fn a_rename_from_an_unwatched_directory_read_before_it_lands_is_reported() {
+    let fx = Fx::new("");
+    let a = fx.put("a", "one");
+    let fake = FakeMaps::new(100, 100);
+    let mut w = fx.worker_with(Capture::Hooks, &fake);
+    w.start(fx.t0);
+    fx.events();
+    let dir = w.index.key_of(&fx.root).unwrap();
+    let src = fx.cfg.state_dir.join("src");
+    fs::write(&src, "replaced").unwrap();
+    let mut r = rename_in(dir, "src", "a", hasher::lstat_meta(&src).unwrap().key);
+    r.parent = hasher::lstat_meta(&fx.cfg.state_dir).unwrap().key;
+    w.handle(change(r), fx.t0);
+    w.tick(fx.t0);
+    fs::rename(&src, &a).unwrap();
+    w.tick(fx.t0 + POLL);
+    let evs = fx.events();
+    let want = (a.to_str().unwrap(), FimOp::Rename, FimVerdict::Finding);
+    assert_eq!(seen(&evs), [want], "{evs:#?}");
+}
+
+#[test]
+fn a_rename_out_of_the_watch_set_read_before_it_lands_is_reported() {
+    let fx = Fx::new("");
+    let mut w = fx.adopted(Capture::Hooks);
+    let a = fx.root.join("a");
+    let dir = w.index.key_of(&fx.root).unwrap();
+    let mut r = rename_in(dir, "a", "out", w.index.key_of(&a).unwrap());
+    r.new_parent = hasher::lstat_meta(&fx.cfg.state_dir).unwrap().key;
+    w.handle(change(r), fx.t0);
+    w.tick(fx.t0);
+    fs::rename(&a, fx.cfg.state_dir.join("out")).unwrap();
+    w.tick(fx.t0 + POLL);
+    let evs = fx.events();
+    let want = (a.to_str().unwrap(), FimOp::Rename, FimVerdict::Finding);
+    assert_eq!(seen(&evs), [want], "{evs:#?}");
+}
+
+/// A rename the filesystem refuses after the hook (here a directory over
+/// one that is not empty) changes nothing: the record stops waiting, and
+/// what is below the directory keeps its path.
+#[test]
+fn a_rename_that_fails_is_dropped_and_changes_nothing() {
+    let fx = Fx::new("");
+    for d in ["d", "e"] {
+        fs::create_dir(fx.root.join(d)).unwrap();
+        fx.put(&format!("{d}/x"), d);
+    }
+    let fake = FakeMaps::new(100, 100);
+    let mut w = fx.worker_with(Capture::Hooks, &fake);
+    w.start(fx.t0);
+    fx.events();
+    let paths = ["d", "e", "d/x", "e/x"].map(|p| fx.root.join(p));
+    let keys = paths.clone().map(|p| w.index.key_of(&p).unwrap());
+    let dir = w.index.key_of(&fx.root).unwrap();
+    w.handle(change(rename_in(dir, "d", "e", keys[0])), fx.t0);
+    assert!(fs::rename(&paths[0], &paths[1]).is_err());
+    w.tick(fx.t0);
+    assert_eq!(w.unmade.len(), 1, "it may still land");
+    w.tick(fx.t0 + UNMADE_WAIT);
+    assert!(w.unmade.is_empty(), "the wait has an end");
+    for t in 1..=3 {
+        w.tick(fx.t0 + RETRY * t);
+    }
+    let evs = fx.events();
+    assert!(evs.is_empty(), "{evs:#?}");
+    assert_eq!(paths.map(|p| w.index.key_of(&p).unwrap()), keys);
+    for k in &keys[2..] {
+        assert!(fake.holds(Which::Inode, *k), "{:?}", fake.calls());
+    }
+    let st = w.status(fx.t0);
+    assert_eq!((st.scans, st.lost.len()), (1, 0), "no scan, no loss");
+}
+
+/// The package manager exits before the worker looks again: its rename is
+/// not held for a transaction that has already ended.
+#[test]
+fn a_waiting_rename_is_taken_before_its_writers_exit() {
+    let fx = Fx::new("");
+    let mut w = fx.adopted(Capture::Hooks);
+    let (a, b) = (fx.root.join("a"), fx.root.join("b"));
+    let dir = w.index.key_of(&fx.root).unwrap();
+    let mut r = rename_in(dir, "b", "a", w.index.key_of(&b).unwrap());
+    r.hdr.start_ns = 1234;
+    let (txn, who) = pkg_manager();
+    let msg = FimMsg::Change {
+        raw: Box::new(r),
+        writer: Some(Box::new(who)),
+    };
+    w.handle(msg, fx.t0);
+    fs::rename(&b, &a).unwrap();
+    w.handle(FimMsg::Exit(txn), fx.t0);
+    w.tick(fx.t0 + POLL);
+    let evs = fx.events();
+    assert!(
+        evs.iter().any(|e| path_of(e) == a.to_str().unwrap()),
+        "{evs:#?}"
+    );
+}
+
+/// With no room to wait, the scan finds what the rename did.
+#[test]
+fn an_early_rename_with_no_room_to_wait_is_left_to_the_scan() {
+    let fx = Fx::new("");
+    let mut w = fx.adopted(Capture::Hooks);
+    let (a, b) = (fx.root.join("a"), fx.root.join("b"));
+    let dir = w.index.key_of(&fx.root).unwrap();
+    for i in 0..UNMADE_CAP {
+        let r = create_in(dir, &format!("p{i}"), fim_op::CREATE);
+        w.handle(change(r), fx.t0);
+    }
+    let r = rename_in(dir, "b", "a", w.index.key_of(&b).unwrap());
+    w.handle(change(r), fx.t0);
+    fs::rename(&b, &a).unwrap();
+    w.tick(fx.t0 + RETRY);
+    let evs = fx.events();
+    assert!(
+        evs.iter().any(|e| path_of(e) == a.to_str().unwrap()),
+        "{evs:#?}"
+    );
+}

@@ -1915,6 +1915,11 @@ File integrity (W3) is off unless `fim_enabled = true`.
   5.14.0-687) boots with `kernel.io_uring_disabled = 2`, the kernel's own
   default (no sysctl file sets it), so there `io_uring_setup` gives
   `EPERM` to every process, root included, until an admin lowers it.
+- **A rename that takes more than a second is found late.** The hook reports
+  a rename before the filesystem does it, so file integrity waits up to a
+  second for it to be done. One that is not done by then is taken as failed.
+  If it is done later, and no other record names the file, the next scan (a
+  day by default, or `trueroot fim scan`) finds it, and names no process.
 - **Only `security.*` extended attributes are tracked.** A file's
   `security.*` attributes (capabilities, SELinux label, IMA and EVM) are
   part of its state, so adding, changing or removing one is a change.

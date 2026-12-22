@@ -70,12 +70,12 @@ const UNWRITTEN_CAP: usize = 4_096;
 const NEW_DIR_CAP: usize = 1_024;
 /// How long the worker waits for a message before it looks at the clock.
 const POLL: Duration = Duration::from_millis(200);
-/// How long a create's record waits for its name to appear (see
-/// [`Unmade`]); past it, a name still not there made nothing that stays,
-/// and the record is dropped.
+/// How long a create's or rename's record waits for its operation to be
+/// done (see [`Unmade`]); past it, a name still not there made nothing that
+/// stays, a rename not done has failed, and the record is dropped.
 const UNMADE_WAIT: Duration = Duration::from_secs(1);
-/// Create records that may wait for their names at once; for more, a name
-/// not there yet is left to the scan.
+/// Records that may wait at once; for more, what is not done yet is left to
+/// the scan.
 const UNMADE_CAP: usize = 256;
 /// The least time between two scans the dirty set asks for, and between
 /// two attempts to write what could not be written.
@@ -529,11 +529,38 @@ fn load_watch(cfg: &Config, built_ins: bool) -> (WatchFile, String, Option<Strin
 /// alma9). Without the new inode's key a directory is never indexed, and
 /// every record for what is made in it names an unknown parent. The record
 /// is taken again before the next record or tick once the name is there.
+///
+/// The `inode_rename` hook runs before the rename too. Read then, the new
+/// name is still the old file, unchanged, and nothing would look again.
 struct Unmade {
     raw: Box<RawFileChange>,
     who: Option<Who>,
-    path: PathBuf,
+    /// The name a rename takes away.
+    from: Option<PathBuf>,
+    /// The name the operation makes; `None` for a rename to a place that is
+    /// not watched.
+    to: Option<PathBuf>,
     since: Instant,
+}
+
+impl Unmade {
+    fn done(&self) -> bool {
+        if self.raw.op == fim_op::RENAME {
+            !rename_ahead(self.raw.object, self.from.as_deref(), self.to.as_deref())
+        } else {
+            self.to
+                .as_ref()
+                .is_some_and(|p| fs::symlink_metadata(p).is_ok())
+        }
+    }
+}
+
+/// Whether the rename of `object` is still to be done: the new name is not
+/// the object, and the old one still is (or is not known). When neither is,
+/// something later moved the object on.
+fn rename_ahead(object: InodeKey, from: Option<&Path>, to: Option<&Path>) -> bool {
+    let is_object = |p: &Path| hasher::lstat_meta(p).is_ok_and(|m| m.key == object);
+    (from.is_some() || to.is_some()) && !to.is_some_and(is_object) && from.is_none_or(is_object)
 }
 
 pub struct Worker {
@@ -551,7 +578,7 @@ pub struct Worker {
     /// The next scan adopts what the rebuilt baseline does not know.
     adopt_after_rebuild: bool,
     index: PathIndex,
-    /// Create records waiting for their names, oldest first.
+    /// Records waiting for their operation to be done, oldest first.
     unmade: Vec<Unmade>,
     settler: Settler,
     side: BTreeMap<InodeKey, Side>,
@@ -1084,22 +1111,22 @@ impl Worker {
         self.apply(raw, who, now, true);
     }
 
-    /// Applies the waiting create records whose names are now there, or
-    /// whose wait is over, in the order they came.
+    /// Applies the waiting records whose operation is now done, or whose
+    /// wait is over, in the order they came.
     fn take_unmade(&mut self, now: Instant) {
         if self.unmade.is_empty() {
             return;
         }
         let (ready, waiting): (Vec<Unmade>, Vec<Unmade>) = std::mem::take(&mut self.unmade)
             .into_iter()
-            .partition(|u| now >= u.since + UNMADE_WAIT || fs::symlink_metadata(&u.path).is_ok());
+            .partition(|u| now >= u.since + UNMADE_WAIT || u.done());
         self.unmade = waiting;
         for u in ready {
             self.apply(&u.raw, u.who, now, false);
         }
     }
 
-    /// One record. With `may_wait`, a create whose name is not there yet
+    /// One record. With `may_wait`, a create or rename that is not done yet
     /// waits for it ([`Unmade`]).
     fn apply(&mut self, raw: &RawFileChange, who: Option<Who>, now: Instant, may_wait: bool) {
         let op = raw.op;
@@ -1120,7 +1147,39 @@ impl Worker {
             fim_op::RENAME | fim_op::LINK => {
                 let new_name = c_bytes(&raw.new_name);
                 let to = self.index.resolve(raw.new_parent, new_name);
-                paths.extend(named.or(known));
+                let from = named.or(known);
+                if op == fim_op::RENAME
+                    && [&from, &to]
+                        .into_iter()
+                        .flatten()
+                        .any(|p| self.watch.set_for(p, &self.opts.homes).is_some())
+                    && rename_ahead(raw.object, from.as_deref(), to.as_deref())
+                {
+                    if may_wait && self.unmade.len() < UNMADE_CAP {
+                        self.unmade.push(Unmade {
+                            raw: Box::new(*raw),
+                            who,
+                            from,
+                            to,
+                            since: now,
+                        });
+                        return;
+                    }
+                    if may_wait {
+                        // It may yet be done, and nothing else reports it.
+                        self.shared.lose(LossReason::Unresolved);
+                        self.mark_dirty(self.root_of(raw));
+                        return;
+                    }
+                    if from.is_some() {
+                        // It failed: both names are what they were.
+                        self.c.noop += 1;
+                        return;
+                    }
+                    // The old name is not known, so this may be a rename
+                    // that was done and then undone: the new name is read.
+                }
+                paths.extend(from);
                 if op == fim_op::RENAME {
                     // The object a rename replaces is gone.
                     let over = to
@@ -1171,7 +1230,8 @@ impl Worker {
                 self.unmade.push(Unmade {
                     raw: Box::new(*raw),
                     who,
-                    path: dest.unwrap_or_default(),
+                    from: None,
+                    to: dest,
                     since: now,
                 });
                 return;
@@ -1534,7 +1594,12 @@ impl Worker {
     pub fn handle(&mut self, msg: FimMsg, now: Instant) -> bool {
         match msg {
             FimMsg::Change { raw, writer } => self.change(&raw, writer.map(|w| *w), now),
-            FimMsg::Exit(entity) => self.settler.exit(&entity, now),
+            FimMsg::Exit(entity) => {
+                // What the process did is done: a record of its that waits
+                // must not be held for an exit that has already come.
+                self.take_unmade(now);
+                self.settler.exit(&entity, now);
+            }
             FimMsg::Lost(why) => self.shared.lose(why),
             FimMsg::Request => self.requests(now),
             FimMsg::Shutdown => return false,
