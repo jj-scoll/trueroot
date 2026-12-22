@@ -218,7 +218,7 @@ pub(super) fn apply(ctx: &Ctx, file: &str) -> Result<u64> {
 // Scenarios
 
 /// Shipped policy: an AGENT-tagged `cat` of the canary is reported, in
-/// audit mode, and succeeds (on ubuntu2404-nolsm via the fentry hook).
+/// audit mode, and succeeds (on `T1_LEGS` via the fentry hook).
 fn trivial_audit_rule_fires(ctx: &Ctx) -> Result<()> {
     let d = begin(ctx, "", None)?;
     let e = agent_opens_canary(ctx)?;

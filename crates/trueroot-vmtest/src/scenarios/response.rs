@@ -1693,10 +1693,11 @@ fn kill_lineage_fork_bomb_inherit_only(ctx: &Ctx) -> Result<()> {
     bombs_without_closure(ctx, INHERIT_ONLY, INHERIT_HOOK, 20)
 }
 
-/// Below T2 the fentry twin on `security_task_alloc` is attached. With the
-/// fork program not attached, a child has its parent's session and 10
-/// kills of a fork bomb leave no survivor; and failed forks leave no task
-/// storage behind without the BPF LSM to free it.
+/// Below T2 the fentry twin on `security_task_alloc` is attached, from Linux
+/// 6.4 on (every leg in [`T1_LEGS`] has that). With the fork program not
+/// attached, a child has its parent's session and 10 kills of a fork bomb
+/// leave no survivor; and failed forks leave no task storage behind without
+/// the BPF LSM to free it.
 fn response_inherit_twin_below_t2(ctx: &Ctx) -> Result<()> {
     const N: u64 = 300_000;
     const NO_FORK: &[&str] = &["--test-no-fork-program"];

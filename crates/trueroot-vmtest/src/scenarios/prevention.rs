@@ -1180,7 +1180,7 @@ mode = "audit"
 /// unlisted file of the same class, a file of another class, the excepted
 /// opener, and an untagged rename or link of the decoy are not recorded; an
 /// install lineage's read is recorded under its tagged rule only. `policy
-/// check` refuses the rule in enforce mode. On `ubuntu2404-nolsm` the
+/// check` refuses the rule in enforce mode. On [`T1_LEGS`] the
 /// `security_file_open` fentry (T1) gives the same records (V6).
 fn untagged_decoy_read_audited(ctx: &Ctx) -> Result<()> {
     let policy = format!("{SHIPPED_POLICY}{DECOY_POLICY}");
@@ -2746,7 +2746,7 @@ fn guard_selftest_fails_disarms(ctx: &Ctx) -> Result<()> {
 /// The guard without a usable `bprm` argv: audit only, from the exec-time
 /// window, and nothing for a flag past that window.
 fn guard_argv_unavailable(ctx: &Ctx) -> Result<()> {
-    // `ubuntu2404-nolsm`: no `bpf` in the LSM list, so the daemon is T1.
+    // `T1_LEGS`: no `bpf` in the LSM list, so the daemon is T1.
     let lsm = fs::read_to_string("/sys/kernel/security/lsm").unwrap_or_default();
     let t1 = !lsm.split(',').any(|l| l.trim() == "bpf");
     let (args, why): (&[&str], &str) = if t1 {
