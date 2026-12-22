@@ -670,7 +670,7 @@ mode = "enforce"
 "#;
 
 /// The shipped default policy, `crates/trueroot/assets/policy.toml`, and
-/// its canary rule: [`ENFORCE_POLICY`] but for the id and the mode.
+/// its canary rule.
 const SHIPPED_POLICY: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../trueroot/assets/policy.toml"
@@ -679,7 +679,7 @@ const SHIPPED_CANARY_RULE: &str = r#"
 [[rule]]
 id = "audit.canary"
 object_class = "trueroot-canary"
-tags = ["AGENT", "PKG_INSTALL", "ORPHAN_OF"]
+tags = ["AGENT", "PKG_INSTALL", "ORPHAN_OF", "HANDOFF"]
 action = "deny"
 mode = "audit"
 "#;
@@ -769,29 +769,35 @@ fn explain_end_to_end(ctx: &Ctx) -> Result<()> {
     end(d)
 }
 
+/// The policy `plan_predicts_enforced_denials` runs and its candidate: the
+/// shipped policy with [`ENFORCE_POLICY`] as its canary rule, in audit under
+/// the shipped id, then as it is. The shipped rule also names HANDOFF, which
+/// `check` refuses in enforce, and a rule's signature covers its tags.
+fn plan_policies() -> (String, String) {
+    let audit = ENFORCE_POLICY
+        .replace("enforce.canary", "audit.canary")
+        .replace("\"enforce\"", "\"audit\"");
+    let with = |rule: &str| SHIPPED_POLICY.replacen(SHIPPED_CANARY_RULE, rule, 1);
+    (with(&audit), with(ENFORCE_POLICY))
+}
+
 /// `trueroot plan` end to end: an audited open is recorded with its
 /// opener, `plan` with an enforcing candidate lists it under the candidate's
 /// rule without touching the policy directory, and applying that candidate
 /// then denies the same open.
 fn plan_predicts_enforced_denials(ctx: &Ctx) -> Result<()> {
-    let d = begin(ctx, "enforce_enabled = true\n", None)?;
+    let (running, enforced) = plan_policies();
+    let d = begin(ctx, "enforce_enabled = true\n", Some(&running))?;
     let e = agent_opens_canary(ctx)?;
     ensure!(
         effective(&e) == Some(Effective::Audit),
-        "the shipped rule audits: {}",
+        "the running rule audits: {}",
         show(&e)
     );
-    // The shipped policy with its canary rule in enforce mode. Every class
+    // The running policy with its canary rule in enforce mode. Every class
     // stays as it is: a rule's signature covers all of them.
     let candidate = format!("{WORK}/candidate.toml");
-    ensure!(
-        SHIPPED_POLICY.contains(SHIPPED_CANARY_RULE),
-        "the shipped policy's canary rule changed"
-    );
-    write(
-        &candidate,
-        &SHIPPED_POLICY.replacen(SHIPPED_CANARY_RULE, ENFORCE_POLICY, 1),
-    )?;
+    write(&candidate, &enforced)?;
 
     // The store is written by the daemon, so the read is retried briefly.
     let args = [
@@ -874,7 +880,7 @@ fn plan_predicts_enforced_denials(ctx: &Ctx) -> Result<()> {
         group["opener_assumed"] == false && report["opener_assumed"] == 0,
         "the opener was not recorded: {group}"
     );
-    // The candidate differs from the shipped policy in the canary rule's
+    // The candidate differs from the running policy in the canary rule's
     // id and mode only, which no signature covers: the daemon's coverage
     // reports list the rule's signature, so `plan` reads it as recorded.
     let watch = &canary(&report["evidence"]["rules"]);
@@ -884,12 +890,14 @@ fn plan_predicts_enforced_denials(ctx: &Ctx) -> Result<()> {
         report["evidence"]
     );
     // `plan` reads: nothing was handed to the daemon.
-    for name in ["active.toml", "pending.toml"] {
-        ensure!(
-            !Path::new(&format!("{POLICY_DIR}/{name}")).exists(),
-            "plan left {POLICY_DIR}/{name}"
-        );
-    }
+    ensure!(
+        fs::read_to_string(format!("{POLICY_DIR}/active.toml"))? == running,
+        "plan changed {POLICY_DIR}/active.toml"
+    );
+    ensure!(
+        !Path::new(&format!("{POLICY_DIR}/pending.toml")).exists(),
+        "plan left {POLICY_DIR}/pending.toml"
+    );
 
     // What `plan` predicted happens once the candidate is in force.
     apply(ctx, &candidate)?;
@@ -956,4 +964,30 @@ fn daemon_has_no_inet_sockets(ctx: &Ctx) -> Result<()> {
         );
     }
     end(d)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::plan_policies;
+
+    /// `plan_predicts_enforced_denials` edits the shipped canary rule by its
+    /// text and needs both policies accepted, and the enforced rule to watch
+    /// what the running one records. A change to the shipped rule that breaks
+    /// this would otherwise show only in the VMs.
+    #[test]
+    fn plan_candidate_is_the_running_policy_enforced() {
+        let (running, enforced) = plan_policies();
+        let signature = |src: &str, rule: &str| {
+            let p = trueroot_policy::parse(src).expect("the policy parses");
+            trueroot_policy::check(&p).expect("`policy check` accepts the policy");
+            trueroot::replay::watch_signatures(&p)
+                .into_iter()
+                .find_map(|(id, sig)| (id == rule).then_some(sig))
+                .unwrap_or_else(|| panic!("no rule {rule}: the shipped canary rule changed"))
+        };
+        assert_eq!(
+            signature(&enforced, "enforce.canary"),
+            signature(&running, "audit.canary")
+        );
+    }
 }
