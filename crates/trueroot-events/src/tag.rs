@@ -13,10 +13,13 @@ pub enum Tag {
     PkgManager,
     WebRuntime,
     WebSpawn,
+    /// Additive (Phase 3 slice H): an unattended exec of a file a tagged
+    /// lineage wrote, and its descendants.
+    Handoff,
 }
 
 impl Tag {
-    pub const ALL: [Tag; 7] = [
+    pub const ALL: [Tag; 8] = [
         Tag::Agent,
         Tag::PkgInstall,
         Tag::AgentUnsafeLaunch,
@@ -24,6 +27,7 @@ impl Tag {
         Tag::PkgManager,
         Tag::WebRuntime,
         Tag::WebSpawn,
+        Tag::Handoff,
     ];
 
     pub fn bit(self) -> u32 {
@@ -35,6 +39,7 @@ impl Tag {
             Tag::PkgManager => tags::PKG_MANAGER,
             Tag::WebRuntime => tags::WEB_RUNTIME,
             Tag::WebSpawn => tags::WEB_SPAWN,
+            Tag::Handoff => tags::HANDOFF,
         }
     }
 
@@ -62,6 +67,10 @@ pub enum MatchKind {
     /// Additive: the web-spawn rule (`tags::web_spawn`) at this exec. It
     /// names `WEB_SPAWN` only, which no catalogue entry sets.
     WebSpawn,
+    /// Additive (Phase 3 slice H): the exec that added `HANDOFF`, an
+    /// unattended exec of a file a tagged lineage wrote. It names
+    /// `HANDOFF` only, which no catalogue entry sets.
+    Handoff,
 }
 
 /// Why `tag` is on a process: which ancestor earned it and by what match.

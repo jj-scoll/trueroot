@@ -2375,6 +2375,63 @@ fn web_spawn_is_a_tag_origin() {
     assert_eq!((&a.entity, a.match_kind), (&me, MatchKind::Exe));
 }
 
+/// `HANDOFF` is derived at exec from the taint of the file exec'd, never
+/// by a catalogue hit. Its origin is the exec that added it, of kind
+/// `handoff`, with no catalogue id: alone (the kernel reports match_kind
+/// HANDOFF), beside a catalogue hit that added another tag, and inherited
+/// by a child.
+#[test]
+fn origin_for_handoff() {
+    let clock = FakeClock::at("2026-11-24T12:00:00Z");
+    let mut c = cache();
+    let handoff = |o: &[TagOrigin]| {
+        o.iter()
+            .find(|o| o.tag == Tag::Handoff)
+            .map(|o| (o.entity.clone(), o.match_kind, o.catalogue_id.clone()))
+    };
+    let mut p = raw_exec(
+        30,
+        1,
+        6_000,
+        tags::HANDOFF,
+        tags::HANDOFF,
+        "/tmp/p",
+        &["/tmp/p"],
+    );
+    p.match_kind = match_kind::HANDOFF;
+    p.catalogue_id = 0;
+    let o = observe(&mut c, p, &*clock).lineage.unwrap().tag_origin;
+    let me = EntityId::new(BOOT, 30, 6_000);
+    assert_eq!(
+        handoff(&o),
+        Some((me.clone(), MatchKind::Handoff, None)),
+        "{o:?}"
+    );
+    // A child of the payload inherits the origin naming the payload.
+    let cat = raw_exec(31, 30, 7_000, tags::HANDOFF, 0, "/usr/bin/cat", &["cat"]);
+    let o = observe(&mut c, cat, &*clock).lineage.unwrap().tag_origin;
+    assert_eq!(handoff(&o), Some((me, MatchKind::Handoff, None)), "{o:?}");
+    // A catalogue hit at the same exec (AGENT, kind exe) names AGENT only.
+    let agent = raw_exec(
+        40,
+        1,
+        8_000,
+        tags::HANDOFF | tags::AGENT,
+        tags::HANDOFF | tags::AGENT,
+        "/usr/bin/claude",
+        &["claude"],
+    );
+    let o = observe(&mut c, agent, &*clock).lineage.unwrap().tag_origin;
+    let me = EntityId::new(BOOT, 40, 8_000);
+    assert_eq!(
+        handoff(&o),
+        Some((me.clone(), MatchKind::Handoff, None)),
+        "{o:?}"
+    );
+    let a = o.iter().find(|o| o.tag == Tag::Agent).unwrap();
+    assert_eq!((&a.entity, a.match_kind), (&me, MatchKind::Exe));
+}
+
 /// A payload detached from a web request (`ORPHAN_OF` of `WEB_RUNTIME |
 /// WEB_SPAWN`) names the runtime in `lineage.orphan_of`, not the shell that
 /// earned `WEB_SPAWN` (`ORPHAN_TRACKED` keeps the web tags for that);
