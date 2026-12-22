@@ -89,7 +89,7 @@ case "$*" in
 	rules=$(sed -n 's/^sigma_rules_dir = "\(.*\)"$/\1/p' "$etc/config.toml" 2>/dev/null)
 	if [ -n "$rules" ]; then
 		rules=$TRUEROOT_INSTALL_ROOT$rules
-		[ -d "$rules" ] && [ -z "$(find "$etc" -perm /022)" ] &&
+		[ -d "$rules" ] && [ -z "$(find "$etc" ! -type l -perm /022)" ] &&
 			! grep -rq FAILS "$rules" || touch "$T/rules-bad"
 	fi
 	if grep -q '^tier=Tx' "$TRUEROOT_INSTALL_ROOT/usr/local/bin/trueroot"; then
@@ -263,10 +263,11 @@ units_are_shipped() {
 }
 # packs_are <archive>: every pack is that archive's, as the daemon wants it:
 # files 0644 in directories 0755.
+MARK=installed-by-trueroot
 packs_are() {
 	for d in "$T/$1"/sigma/*; do
 		to=$R/etc/trueroot/sigma/${d##*/}
-		diff -r "$d" "$to" >&2 || return 1
+		diff -r -x "$MARK" "$d" "$to" >&2 || return 1
 		[ -z "$(find "$to" ! \( -type d -perm 0755 -o -type f -perm 0644 \))" ] || return 1
 	done
 }
@@ -286,13 +287,13 @@ called() { grep -q -x -e "$1" "$T/systemctl.log"; }
 # set_aside_is <dir> <title>: a pack of the user's that made way for a
 # shipped one, where neither script deletes it.
 REPLACED=/etc/trueroot/sigma.replaced
-PACK_LIST=/etc/trueroot/sigma.packs
 set_aside_is() { grep -qx "title: $2" "$R$REPLACED/$1/own.yml"; }
 # own_pack <pack> <title>: a pack of the user's own.
 own_pack() {
 	mkdir -p "$R/etc/trueroot/sigma/$1"
 	echo "title: $2" >"$R/etc/trueroot/sigma/$1/own.yml"
 }
+own_pack_is() { grep -qx "title: $2" "$R/etc/trueroot/sigma/$1/own.yml"; }
 others_kept() { present /etc/systemd/system/other.service && present /usr/local/bin/other; }
 
 # Both scripts name the units one by one; a new unit file must reach them.
@@ -627,27 +628,194 @@ check "the user's pack is gone" grep -qx 'title: mine' "$R/etc/trueroot/sigma/ex
 end
 
 new_root
-begin a_kill_after_a_pack_is_replaced_keeps_it_aside
+begin a_kill_after_a_pack_is_replaced_brings_it_back
 killed_upgrade SIGNAL=KILL
-check "the user's pack is gone" set_aside_is extra mine
-check "did not say where" said "$REPLACED"
+check "the user's pack is not in use" own_pack_is extra mine
 end
 
-# Only root can write the list, but its lines become paths to delete.
+# Ownership goes with the directory: a name alone is not enough.
 new_root
-begin odd_names_in_the_list_of_packs_are_ignored
-run v1 install.sh --config "$T/given.toml"
-echo keep >"$R/etc/foo"
-own_pack a mine
-printf '%s\n' ../../foo ../config.toml ../../systemd/system/other.service 'a b' '*' '' \
-	>>"$R$PACK_LIST"
+begin a_pack_written_after_an_uninstall_is_the_users
+run v1 install.sh
+run v1 uninstall.sh
+rm -rf "${R:?}/etc/trueroot/sigma"
+own_pack linux 'by hand'
+run v2 install.sh
+check "exit $rc" rc_is 0
+check packs packs_are v2
+check "did not say where" said "$REPLACED/linux"
+run edited install.sh
+check "upgrade: exit $rc" rc_is 0
+check "the user's pack is gone" set_aside_is linux 'by hand'
+end
+
+new_root
+begin a_pack_put_in_place_of_a_shipped_one_is_the_users
+run v1 install.sh
+rm -rf "${R:?}/etc/trueroot/sigma/web" "${R:?}/etc/trueroot/sigma/linux"
+own_pack web mine
+# A copy of a shipped pack says the name of that one.
+cp -R "$R/etc/trueroot/sigma/agent" "$R/etc/trueroot/sigma/linux"
+echo 'title: mine too' >"$R/etc/trueroot/sigma/linux/own.yml"
+cp -R "$R/etc/trueroot/sigma/agent" "$R/etc/trueroot/sigma/agent2"
 run fewer install.sh
 check "exit $rc" rc_is 0
 check packs packs_are fewer
-check "/etc/foo" present /etc/foo
-check config present /etc/trueroot/config.toml
-check "a unit" others_kept
-check "the user's pack" present /etc/trueroot/sigma/a/own.yml
+check "a pack the archive has not" own_pack_is web mine
+check "a copy under a shipped name" set_aside_is linux 'mine too'
+check "a copy under another name" present /etc/trueroot/sigma/agent2/ruleset.toml
+end
+
+# v2 with one more pack, `extra`, and another `linux`; bad with the same.
+cp -r "$T/edited/sigma/linux" "$T/linux.edited"
+for a in v2 bad; do
+	cp -r "$T/$a" "$T/$a.extra"
+	cp -r "$T/$a/sigma/web" "$T/$a.extra/sigma/extra"
+	reseal "$a.extra"
+	cp -r "$T/$a.extra" "$T/$a.both"
+	rm -r "$T/$a.both/sigma/linux"
+	cp -r "$T/linux.edited" "$T/$a.both/sigma/linux"
+	reseal "$a.both"
+done
+# little_space <archive>: installs it. From the health gate on there is no
+# space for another copy of a pack.
+little_space() {
+	: >"$T/clock"
+	export FULL="$R/etc/trueroot/sigma.new" FULL_AT=30
+	run "$1" install.sh
+	unset FULL FULL_AT
+}
+
+# beside_extra: v1 runs, and the user has a pack `extra`.
+beside_extra() {
+	new_root
+	run v1 install.sh --config "$T/v1/profiles/server.toml"
+	own_pack extra mine
+}
+
+beside_extra
+begin a_rollback_needs_no_space_for_the_users_pack
+snapshot /etc >"$T/before"
+little_space bad.extra
+rolled_back
+
+beside_extra
+begin a_rollback_brings_back_a_pack_with_a_dangling_symlink
+ln -s /nonexistent "$R/etc/trueroot/sigma/extra/link"
+snapshot /etc >"$T/before"
+run bad.extra install.sh
+check link [ -L "$R/etc/trueroot/sigma/extra/link" ]
+rolled_back
+
+beside_extra
+begin a_rollback_brings_back_a_pack_with_a_fifo
+mkfifo "$R/etc/trueroot/sigma/extra/fifo"
+snapshot /etc >"$T/before"
+run bad.extra install.sh
+check fifo [ -p "$R/etc/trueroot/sigma/extra/fifo" ]
+rolled_back
+
+# Nothing is set aside any more, so the copy in previous/ is all there is.
+beside_extra
+begin a_rollback_uses_the_copy_when_nothing_is_set_aside
+ln -s /nonexistent "$R/etc/trueroot/sigma/extra/link"
+snapshot /etc >"$T/before"
+rm -f "$T/signalled"
+SIGNAL=KILL sh -c 'sh "$1"' sh "$T/bad.extra/install.sh" >"$T/err" 2>&1 || :
+check "it was not killed" present /var/lib/trueroot-install/pending
+rm -rf "${R:?}$REPLACED"
+run bad.extra install.sh
+rolled_back
+
+# beside_older: and an entry of the user's own already has the name that
+# `extra` gets when it is set aside.
+beside_older() {
+	beside_extra
+	mkdir -p "$R$REPLACED/extra"
+	echo 'title: older' >"$R$REPLACED/extra/own.yml"
+	snapshot /etc >"$T/before"
+}
+beside_older
+begin a_rollback_leaves_an_older_pack_set_aside
+little_space bad.extra
+rolled_back
+
+beside_older
+begin a_rollback_after_a_kill_leaves_an_older_pack_set_aside
+rm -f "$T/signalled"
+SIGNAL=KILL sh -c 'sh "$1"' sh "$T/bad.extra/install.sh" >"$T/err" 2>&1 || :
+check "the kill did not leave the new pack" present /etc/trueroot/sigma/extra/ruleset.toml
+check "not set aside" set_aside_is extra.1 mine
+run bad.extra install.sh
+rolled_back
+
+beside_older
+begin a_rollback_does_not_take_an_older_pack_into_use
+rm -r "${R:?}/etc/trueroot/sigma/extra"
+snapshot /etc >"$T/before"
+run bad.extra install.sh
+rolled_back
+
+# No space for the shipped packs of before either.
+beside_extra
+begin packs_that_cannot_be_put_back_do_not_keep_the_bad_version
+little_space bad.both
+check "exit $rc" rc_is 3
+check binary installed_is v1
+check units units_are_shipped
+check "not running" [ -e "$T/active" ]
+check "the user's pack" own_pack_is extra mine
+check "did not say so" said 'Sigma packs could not all be put back'
+check "no pending mark" present /var/lib/trueroot-install/pending
+end
+
+# As after the message of an exit 3: the copy in previous/ is taken and
+# edited.
+begin a_pack_copied_back_and_edited_after_exit_3_is_kept
+rm -rf "${R:?}/etc/trueroot/sigma/extra"
+cp -R "$R/var/lib/trueroot-install/previous/sigma/extra" "$R/etc/trueroot/sigma/extra"
+echo 'title: edited' >"$R/etc/trueroot/sigma/extra/own.yml"
+run v1 install.sh
+check "exit $rc" rc_is 0
+check packs packs_are v1
+check "the user's pack" own_pack_is extra edited
+check leftovers no_leftovers
+end
+
+# The backup is older than the pack: an upgrade ended in exit 3 before.
+new_root
+begin a_pack_newer_than_the_backup_comes_back
+run v1 install.sh --config "$T/v1/profiles/server.toml"
+own_pack mypack FAILS
+run bad install.sh
+check "exit $rc" rc_is 3
+own_pack mypack fixed
+own_pack extra mine
+run bad.extra install.sh
+check "second run: exit $rc" rc_is 1
+check extra own_pack_is extra mine
+check mypack own_pack_is mypack fixed
+check "still set aside" absent "$REPLACED"
+end
+
+new_root
+begin packs_that_cannot_be_put_back_do_not_keep_a_bad_first_install
+run v1 install.sh
+run v1 uninstall.sh
+own_pack extra mine
+little_space bad.both
+check "exit $rc" rc_is 3
+check binary absent /usr/local/bin/trueroot
+check running [ ! -e "$T/active" ]
+check "the user's pack" own_pack_is extra mine
+end
+
+new_root
+begin an_empty_replaced_directory_is_not_mentioned
+mkdir -p "$R$REPLACED"
+run v1 install.sh
+check "exit $rc" rc_is 0
+check "said packs are there" [ -z "$(grep 'packs of yours' "$T/err")" ]
 end
 
 # interrupted <test> <signal> <archive>: installs <archive> over v1 and

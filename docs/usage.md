@@ -48,16 +48,19 @@ comments explain each value:
 The packs go to `/etc/trueroot/sigma/<pack>/` with any config; without
 `sigma_rules_dir` they are not read. Each run replaces the shipped packs as a
 whole, so changes made inside them are lost and a deleted one comes back. Put
-your own rules at the top of `/etc/trueroot/sigma`, or in a pack whose name
-is not a shipped one: the script does not touch those. If an archive has a
-pack with the name of one of yours, yours is moved to
-`/etc/trueroot/sigma.replaced/` and the script logs the path. The daemon does
-not load it from there: rename it and move it back to use it again. Only
-`uninstall.sh --purge` deletes it. `/etc/trueroot/sigma.packs` lists the packs
-the script installed.
+your own rules at the top of `/etc/trueroot/sigma`, or in a pack of your own:
+the script does not touch those. It knows a shipped pack by the file
+`installed-by-trueroot` in it, which holds the pack's name; a pack without it,
+or with another name in it, is yours. If an archive has a pack with the name
+of one of yours, yours is moved to `/etc/trueroot/sigma.replaced/` and the
+script logs the path. The daemon does not load it from there: rename it and
+move it back to use it again. Only `uninstall.sh --purge` deletes it.
 
-If the daemon does not get healthy, it puts the previous version back, packs
-included, or removes a first install. It never overwrites
+If the daemon does not get healthy, it puts the previous version back, with
+its packs and any pack of yours that this upgrade moved, or removes a first
+install. If the disk is too full to copy the shipped packs back, the previous
+binary and units still go back, and the script says so and exits 3: make
+space and run it again. It never overwrites
 `/etc/trueroot/config.toml`. Run it again from a newer archive to upgrade. If
 a run is killed or the host loses power, run it again: until then the new
 version may be in place without having passed the check. The result is also in

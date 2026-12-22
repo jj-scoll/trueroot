@@ -11,11 +11,12 @@
 #
 # The archive's Sigma rule packs go to /etc/trueroot/sigma/<pack>/, whether
 # or not the config uses them. Each is replaced as a whole, and one that a
-# newer archive no longer has is removed. Rules at the top of that directory
-# and packs with other names are the user's and are not touched. A pack of the
-# user's whose name the archive also has is moved to
-# /etc/trueroot/sigma.replaced/, which the daemon does not read and nothing
-# here deletes, except `uninstall.sh --purge`.
+# newer archive no longer has is removed. A pack is this script's own only if
+# the file `installed-by-trueroot` in it says the pack's name. Everything else
+# in that directory is the user's and is not touched. A pack of the user's
+# whose name the archive also has is moved to /etc/trueroot/sigma.replaced/,
+# which the daemon does not read and nothing here deletes, except
+# `uninstall.sh --purge`. A rollback moves it back.
 #
 # The new version must come up healthy within 60 s and stay so for 15 s
 # with no restart. If it does not, the previous binary, units and packs are
@@ -36,7 +37,7 @@
 #   2   refused before changing anything (not root, no systemd, NixOS, a
 #       bad checksum, a binary this host cannot run, no such config file,
 #       no space for the backup, another install.sh running)
-#   3   what was there before could not be put back, or is not healthy
+#   3   what was there before could not all be put back, or is not healthy
 #       either
 #   129, 130, 143   interrupted before changing anything
 #   64  usage
@@ -81,20 +82,22 @@ UNIT_DIR=$ROOT/etc/systemd/system
 UNITS="trueroot.service trueroot-watchdog.service trueroot-watchdog.timer"
 ETC_CONFIG=$ROOT/etc/trueroot/config.toml
 SIGMA_DIR=$ROOT/etc/trueroot/sigma
-# The names of the packs this script put in SIGMA_DIR, one per line. Kept
-# beside them, because an uninstall keeps the packs too.
-PACK_LIST=$SIGMA_DIR.packs
+# In each pack this script installs: the pack's name.
+MARK=installed-by-trueroot
 # The user's packs that made way for shipped ones.
 REPLACED=$SIGMA_DIR.replaced
 # This script's own state:
 #   previous/        the binary, units and Sigma rules before the last change
 #   pending          a change was started and has not passed the health gate
 #   new-config.toml  a copy of the config that change installed
+#   set-aside        the user's packs that change moved, the last one first:
+#                    <name in REPLACED> <pack>
 #   uninstall.sh     the uninstaller, for when the archive is gone
 STATE=$ROOT/var/lib/trueroot-install
 PREV=$STATE/previous
 PENDING=$STATE/pending
 NEW_CONFIG=$STATE/new-config.toml
+SET_ASIDE=$STATE/set-aside
 NEW_SIGMA=$STATE/sigma.new
 
 # 1. Checks that change nothing.
@@ -126,13 +129,12 @@ check_dir() { # <dir> <depth>
 }
 check_dir profiles 1
 check_dir sigma 2 # sigma/<pack>/<file>: the top level is for the user's rules
-PACKS=$(listed sigma 2 | cut -d/ -f2 | uniq)
 (cd "$HERE" && sha256sum --check --strict --quiet SHA256SUMS >&2) || refuse "checksum mismatch"
 
 exec 9>"$ROOT/run/trueroot-install.lock"
 flock -n 9 || refuse "another install.sh is running"
 
-trap 'rm -rf "${BIN:?}.new" "${UNIT_DIR:?}"/trueroot*.new "${ETC_CONFIG:?}.new" "${SIGMA_DIR:?}.new" "${PACK_LIST:?}.new" "${STATE:?}"/*.new' EXIT
+trap 'rm -rf "${BIN:?}.new" "${UNIT_DIR:?}"/trueroot*.new "${ETC_CONFIG:?}.new" "${SIGMA_DIR:?}.new" "${SIGMA_DIR:?}.old" "${STATE:?}"/*.new' EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
@@ -145,27 +147,33 @@ chmod 0700 "$STATE"
 # The packs with the owner and modes they get on the host, whatever those of
 # the unpacked archive are.
 stage_packs() {
-	rm -rf "${NEW_SIGMA:?}" && cp -R "$HERE/sigma" "$NEW_SIGMA" &&
-		chmod -R u=rwX,go=rX "$NEW_SIGMA"
+	rm -rf "${NEW_SIGMA:?}" && cp -R "$HERE/sigma" "$NEW_SIGMA" || return 1
+	for d in "$NEW_SIGMA"/*; do
+		echo "${d##*/}" >"$d/$MARK" || return 1
+	done
+	chmod -R u=rwX,go=rX "$NEW_SIGMA"
 }
 stage_packs || refuse "cannot write to $STATE"
-# The packs that may have to go in, out or back. The names become paths, so
-# odd ones are left out here as they are in `listed`.
-ALL_PACKS=$({
-	echo "$PACKS"
-	grep -x '[A-Za-z0-9_-][A-Za-z0-9._-]*' "$PACK_LIST" 2>/dev/null || :
-} | sort -u)
+
+present() { [ -e "$1" ] || [ -L "$1" ]; }
+# This script installed it. A pack the user made has no mark, and a copy the
+# user made of a shipped one has another name in it.
+ours() { # <pack directory>
+	[ ! -L "$1" ] && [ -f "$1/$MARK" ] && [ "$(cat "$1/$MARK")" = "${1##*/}" ]
+}
 
 # Both are missing, or are the same: contents, types, modes and owners.
 tree() { find "$1" -printf '%P %y %m %U %l\n' 2>/dev/null | LC_ALL=C sort; }
 same() { # <path> <path>
 	[ "$(tree "$1")" = "$(tree "$2")" ] || return 1
-	[ ! -e "$1" ] || diff -r "$1" "$2" >/dev/null 2>&1
+	[ ! -e "$1" ] || diff -r --no-dereference "$1" "$2" >/dev/null 2>&1
 }
 
 # 2. What differs from the host.
 changed=0
-for p in $ALL_PACKS; do
+for d in "$NEW_SIGMA"/* "$SIGMA_DIR"/*; do
+	p=${d##*/}
+	present "$NEW_SIGMA/$p" || ours "$d" || continue
 	same "$NEW_SIGMA/$p" "$SIGMA_DIR/$p" || changed=1
 done
 cmp -s "$BIN.new" "$BIN" || changed=1
@@ -192,54 +200,71 @@ put() { # <mode> <file> <target>
 	return 1
 }
 
-name_packs() { # <names>
-	echo "$1" >"$PACK_LIST.new" && sync "$PACK_LIST.new" &&
-		mv -f "$PACK_LIST.new" "$PACK_LIST"
-}
-ours() { grep -qxF -e "$1" "$PACK_LIST" 2>/dev/null; } # <pack>
-set_aside() { # <pack>
-	to=$REPLACED/$1
-	k=0
-	while [ -e "$to" ] || [ -L "$to" ]; do
-		k=$((k + 1))
-		to=$REPLACED/$1.$k
+# The user's packs whose names the archive has make way. Each move is written
+# down first, so that a rollback, after a kill too, can undo exactly these.
+set_aside() {
+	for d in "$NEW_SIGMA"/*; do
+		p=${d##*/}
+		if ! present "$SIGMA_DIR/$p" || ours "$SIGMA_DIR/$p"; then continue; fi
+		to=$p
+		k=0
+		while present "$REPLACED/$to"; do
+			k=$((k + 1))
+			to=$p.$k
+		done
+		log "/etc/trueroot/sigma/$p is not from this script: moving it to ${REPLACED#"$ROOT"}/$to"
+		{ echo "$to $p" && { [ ! -e "$SET_ASIDE" ] || cat "$SET_ASIDE"; }; } >"$SET_ASIDE.new" &&
+			sync "$SET_ASIDE.new" && mv -f "$SET_ASIDE.new" "$SET_ASIDE" && sync -f "$STATE" &&
+			mkdir -p "$REPLACED" && mv "$SIGMA_DIR/$p" "$REPLACED/$to" || return 1
 	done
-	log "/etc/trueroot/sigma/$1 is not from this script: moving it to ${to#"$ROOT"}"
-	mkdir -p "$REPLACED" && mv "$SIGMA_DIR/$1" "$to"
+}
+# Undoes set_aside. It only renames, so it works on a full disk. A pack that
+# the user has put there since stays.
+move_back() { # all|free: also where a shipped pack is, or only where none is
+	[ -e "$SET_ASIDE" ] || return 0
+	stuck=0
+	while read -r from p; do
+		present "$REPLACED/$from" || continue
+		if ours "$SIGMA_DIR/$p" && [ "$1" = all ]; then
+			drop "$p" || stuck=1
+		fi
+		present "$SIGMA_DIR/$p" || mv "$REPLACED/$from" "$SIGMA_DIR/$p" || stuck=1
+	done <"$SET_ASIDE"
+	[ "$stuck" = 0 ]
 }
 # Said by each run, as one that was killed may have moved them.
 say_replaced() {
+	rmdir "$REPLACED" 2>/dev/null || :
 	[ ! -d "$REPLACED" ] ||
 		log "packs of yours that shipped ones replaced are in ${REPLACED#"$ROOT"}; the daemon does not load them"
 }
 
-# Every pack in ALL_PACKS becomes what it is in <dir>, or is removed if it is
-# not there. As in put, a pack gets its real name only when it is complete.
-# One that is not ours is moved, never deleted, and the name is ours only
-# after that: a kill at any point leaves the user's pack in one of the places.
-put_packs() { # <dir>
-	mkdir -p "$SIGMA_DIR" || return 1
-	for p in $ALL_PACKS; do
-		! same "$1/$p" "$SIGMA_DIR/$p" || continue
-		rm -rf "${SIGMA_DIR:?}.new"
-		if [ -e "$1/$p" ] || [ -L "$1/$p" ]; then
-			if ! cp -pdR "$1/$p" "$SIGMA_DIR.new" ||
-				! same "$1/$p" "$SIGMA_DIR.new" || ! sync -f "$SIGMA_DIR"; then
-				rm -rf "${SIGMA_DIR:?}.new"
-				return 1
-			fi
+# Deletes a pack of ours. Renamed first: one deleted in part could have lost
+# its mark.
+drop() { # <pack>
+	rm -rf "${SIGMA_DIR:?}.old" && mv "$SIGMA_DIR/$1" "$SIGMA_DIR.old" || return 1
+	rm -rf "${SIGMA_DIR:?}.old" || :
+}
+# A pack becomes what it is in <dir>, or is removed if it is not there. As in
+# put, it gets its real name only when it is complete. What is the user's in
+# SIGMA_DIR stays, and so does a gap where a pack of the user's was.
+put_pack() { # <dir> <pack>
+	if present "$SIGMA_DIR/$2"; then
+		ours "$SIGMA_DIR/$2" || return 0
+	else
+		ours "$1/$2" || return 0
+	fi
+	! same "$1/$2" "$SIGMA_DIR/$2" || return 0
+	mkdir -p "$SIGMA_DIR" && rm -rf "${SIGMA_DIR:?}.new" || return 1
+	if present "$1/$2"; then
+		if ! cp -pdR "$1/$2" "$SIGMA_DIR.new" ||
+			! same "$1/$2" "$SIGMA_DIR.new" || ! sync -f "$SIGMA_DIR"; then
+			rm -rf "${SIGMA_DIR:?}.new"
+			return 1
 		fi
-		if ! ours "$p"; then
-			if [ -e "$SIGMA_DIR/$p" ] || [ -L "$SIGMA_DIR/$p" ]; then
-				set_aside "$p" || return 1
-			fi
-			# `|| :` because dash applies `set -e` inside $( ) even here.
-			name_packs "$(cat "$PACK_LIST" 2>/dev/null || :; echo "$p")" || return 1
-		fi
-		rm -rf "${SIGMA_DIR:?}/${p:?}" || return 1
-		[ ! -e "$SIGMA_DIR.new" ] && [ ! -L "$SIGMA_DIR.new" ] ||
-			mv "$SIGMA_DIR.new" "$SIGMA_DIR/$p" || return 1
-	done
+	fi
+	! present "$SIGMA_DIR/$2" || drop "$2" || return 1
+	! present "$SIGMA_DIR.new" || mv "$SIGMA_DIR.new" "$SIGMA_DIR/$2"
 }
 
 # 3. Back up. A killed run leaves PENDING: what is installed is then
@@ -253,8 +278,7 @@ back_up() {
 		done
 	fi
 	[ ! -d "$SIGMA_DIR" ] || cp -pdR "$SIGMA_DIR" "$PREV.new/sigma" || return 1
-	[ ! -e "$PACK_LIST" ] || cp -p "$PACK_LIST" "$PREV.new/packs" || return 1
-	rm -rf "${PREV:?}" "${NEW_CONFIG:?}" && mv "$PREV.new" "$PREV" &&
+	rm -rf "${PREV:?}" "${NEW_CONFIG:?}" "${SET_ASIDE:?}" && mv "$PREV.new" "$PREV" &&
 		touch "$PENDING" && sync -f "$STATE"
 }
 put 0755 "$HERE/uninstall.sh" "$STATE/uninstall.sh" || refuse "cannot write to $STATE"
@@ -282,7 +306,13 @@ replace() {
 		put 0644 "$CONFIG" "$NEW_CONFIG" &&
 			put 0644 "$NEW_CONFIG" "$ETC_CONFIG" || return 1
 	fi
-	put_packs "$NEW_SIGMA" || return 1
+	set_aside || return 1
+	# The new packs first: if one does not fit, none has been removed.
+	for d in "$NEW_SIGMA"/* "$SIGMA_DIR"/*; do
+		put_pack "$NEW_SIGMA" "${d##*/}" || return 1
+	done
+	# Moved by a killed run whose archive had more packs than this one.
+	move_back free || :
 	for u in $UNITS; do
 		put 0644 "$HERE/systemd/$u" "$UNIT_DIR/$u" || return 1
 	done
@@ -360,23 +390,22 @@ wait_healthy() {
 	[ "$(restarts)" = "$n" ]
 }
 
+# The copies in PREV are for shipped packs. The user's come back from where
+# they were moved; a copy of one is used only if it is not there any more.
 put_previous_packs() {
-	put_packs "$PREV/sigma" || return 1
-	[ -d "$PREV/sigma" ] || rmdir "$SIGMA_DIR" 2>/dev/null || :
-	if [ -e "$PREV/packs" ]; then
-		cmp -s "$PREV/packs" "$PACK_LIST" || put 0644 "$PREV/packs" "$PACK_LIST" || return 1
-	else
-		rm -f "${PACK_LIST:?}"
-	fi
-	# The user's packs are back in place: drop the copies set aside.
-	for p in $ALL_PACKS; do
-		! ours "$p" || continue
-		for d in "$REPLACED/$p" "$REPLACED/$p".[0-9]*; do
-			[ ! -e "$d" ] || ! same "$d" "$SIGMA_DIR/$p" || rm -rf "${d:?}"
-		done
+	back=1
+	move_back all && rm -f "${SET_ASIDE:?}" || back=0
+	# One that fails does not stop the others, and is tried again when those
+	# that go have made space.
+	for d in "$SIGMA_DIR"/*; do
+		put_pack "$PREV/sigma" "${d##*/}" || :
 	done
-	rmdir "$REPLACED" 2>/dev/null || :
+	for d in "$SIGMA_DIR"/* "$PREV/sigma"/*; do
+		put_pack "$PREV/sigma" "${d##*/}" || back=0
+	done
+	[ -d "$PREV/sigma" ] || rmdir "$SIGMA_DIR" 2>/dev/null || :
 	say_replaced
+	[ "$back" = 1 ]
 }
 
 # Writes only what differs, so that it works on a full disk when nothing had
@@ -402,7 +431,6 @@ else
 fi
 if [ "$ok" = 1 ]; then
 	trap '' INT TERM # a verdict is a verdict
-	name_packs "$PACKS" || log "cannot write $PACK_LIST"
 	rm -f "${PENDING:?}" "${NEW_CONFIG:?}"
 	say_replaced
 	log "$version is healthy"
@@ -428,13 +456,16 @@ stop=""
 if [ -e "$NEW_CONFIG" ] && cmp -s "$NEW_CONFIG" "$ETC_CONFIG"; then
 	rm -f "${ETC_CONFIG:?}"
 fi
+# Packs that stay behind must not keep the bad version. The daemon starts
+# whatever they are: rules that do not load only show in its status.
+packs=1
 put_previous_packs || {
-	log "the previous Sigma packs could not be put back (full disk?); they are in $PREV/sigma. Make space and run install.sh again"
-	exit 3
+	packs=0
+	log "the Sigma packs could not all be put back (full disk?)"
 }
 if [ ! -e "$PREV/trueroot" ]; then
 	log "there was no previous version: removing trueroot"
-	sh "$HERE/uninstall.sh" --keep-lsm || exit 3
+	sh "$HERE/uninstall.sh" --keep-lsm && [ "$packs" = 1 ] || exit 3
 	exit 1
 fi
 log "putting the previous version back"
@@ -443,6 +474,10 @@ put_previous || {
 	exit 3
 }
 if activate restart && wait_healthy; then
+	if [ "$packs" = 0 ]; then
+		log "the previous version is back and healthy: $("$BIN" --version), but not all its Sigma packs are; copies are in $PREV/sigma. Make space and run install.sh again"
+		exit 3
+	fi
 	rm -f "${PENDING:?}" "${NEW_CONFIG:?}"
 	log "the previous version is back and healthy: $("$BIN" --version)"
 	exit 1
