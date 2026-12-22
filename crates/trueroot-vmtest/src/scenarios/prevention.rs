@@ -21,7 +21,7 @@ use super::loader::{READY, fresh, start_ready};
 use super::policy::{
     LT_PMSH, apply, begin_with, effective, file_path, is_policy, remove_dir, rule_id, sh_in, write,
 };
-use super::{LEGS, NIXOS, Scenario, T2_LEGS};
+use super::{LEGS, Scenario, T1_LEGS, T2_LEGS};
 use crate::bench::workloads::net_storm::{ns_per_run, read_stats_of};
 use crate::ctx::{Ctx, DaemonGuard};
 
@@ -43,7 +43,7 @@ pub const SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         name: "optional_groups_not_attempted_below_t2",
-        distros: &["ubuntu2404-nolsm"],
+        distros: T1_LEGS,
         run: optional_groups_not_attempted_below_t2,
     },
     Scenario {
@@ -68,14 +68,7 @@ pub const SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         name: "untagged_decoy_read_audited",
-        distros: &[
-            "fedora",
-            "debian12",
-            "ubuntu2404",
-            "ubuntu2404-nolsm",
-            "alma9",
-            NIXOS,
-        ],
+        distros: &[],
         run: untagged_decoy_read_audited,
     },
     Scenario {
@@ -160,7 +153,7 @@ pub const SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         name: "w1_twins_audit_below_t2",
-        distros: &["ubuntu2404-nolsm"],
+        distros: T1_LEGS,
         run: w1_twins_audit_below_t2,
     },
     Scenario {
@@ -215,14 +208,7 @@ pub const SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         name: "guard_argv_unavailable",
-        distros: &[
-            "fedora",
-            "debian12",
-            "ubuntu2404",
-            "alma9",
-            NIXOS,
-            "ubuntu2404-nolsm",
-        ],
+        distros: &[],
         run: guard_argv_unavailable,
     },
     Scenario {
@@ -257,7 +243,7 @@ pub const SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         name: "enable_bpf_lsm_dry_run",
-        distros: &["ubuntu2404-nolsm"],
+        distros: T1_LEGS,
         run: enable_bpf_lsm_dry_run,
     },
     Scenario {
@@ -267,7 +253,7 @@ pub const SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         name: "selfprot_below_t2",
-        distros: &["ubuntu2404-nolsm"],
+        distros: T1_LEGS,
         run: selfprot_below_t2,
     },
 ];

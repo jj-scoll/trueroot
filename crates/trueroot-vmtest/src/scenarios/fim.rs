@@ -97,10 +97,19 @@ pub const SCENARIOS: &[Scenario] = &[
         distros: &[],
         run: create_in_watched_dir,
     },
-    // `/etc/update-motd.d` is Debian and Ubuntu only; NixOS has neither path.
+    // `/etc/update-motd.d` is on Debian, Ubuntu and Amazon Linux only; NixOS
+    // has neither path.
     Scenario {
         name: "fim_default_watches_update_motd",
-        distros: &["debian12", "ubuntu2404", "ubuntu2404-nolsm"],
+        distros: &[
+            "debian12",
+            "ubuntu2404",
+            "ubuntu2404-nolsm",
+            "ubuntu2604",
+            "al2023",
+            "debian13",
+            "ubuntu2204-nolsm",
+        ],
         run: default_watches_update_motd,
     },
     Scenario {
@@ -924,7 +933,7 @@ fn alert_mode_fails_unit(ctx: &Ctx) -> Result<()> {
 /// (`trueroot fim truth-check`, hidden).
 fn probe_truth(ctx: &Ctx) -> Result<()> {
     let (path, want) = match ctx.distro.as_str() {
-        "fedora" | "alma9" => ("/usr/bin/rpm", "match rpm strong"),
+        "fedora" | "alma9" | "al2023" => ("/usr/bin/rpm", "match rpm strong"),
         NIXOS => ("/etc/os-release", "match nixos computed"),
         _ => ("/usr/bin/dpkg", "match dpkg weak"),
     };
@@ -1054,7 +1063,7 @@ fn probe_host_facts(ctx: &Ctx) -> Result<()> {
     let release = fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
     println!("uname -r: {}", release.trim());
     match ctx.distro.as_str() {
-        "fedora" | "alma9" => probe_rpm()?,
+        "fedora" | "alma9" | "al2023" => probe_rpm()?,
         NIXOS => probe_nixos()?,
         _ => probe_dpkg()?,
     }

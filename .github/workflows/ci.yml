@@ -4,8 +4,8 @@ on:
   push:
     branches: [main, phase1]
   pull_request:
-  # Nightly full run: fedora, ubuntu2404-nolsm, nixos and dist only run here
-  # (owner ruling, 2026-12-02).
+  # Nightly full run: nixos, dist and every vm leg but ubuntu2404, debian12
+  # and alma9 only run here (owner ruling, 2026-12-02; later legs follow it).
   schedule:
     - cron: '0 8 * * *'
   # `scenarios` (comma-separated names) makes the nixos job and every vm leg
@@ -53,7 +53,7 @@ jobs:
       code: ${{ steps.diff.outputs.code }}
       # The vm legs for this event (a JSON list): vm's matrix and launch's
       # boxes both come from here.
-      distros: ${{ github.event_name == 'pull_request' && '["ubuntu2404"]' || github.event_name == 'push' && '["ubuntu2404","debian12","alma9"]' || '["fedora","debian12","ubuntu2404","ubuntu2404-nolsm","alma9"]' }}
+      distros: ${{ github.event_name == 'pull_request' && '["ubuntu2404"]' || github.event_name == 'push' && '["ubuntu2404","debian12","alma9"]' || '["fedora","debian12","ubuntu2404","ubuntu2404-nolsm","alma9","ubuntu2604","al2023","debian13","ubuntu2204-nolsm"]' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         if: github.event_name == 'pull_request'
@@ -275,7 +275,7 @@ jobs:
           retention-days: 3
 
   # PRs: check, build, the ubuntu2404 leg. Pushes to main add debian12 (6.1)
-  # and alma9 (RHEL verifier). Nightly runs nixos and all five legs. Red is
+  # and alma9 (RHEL verifier). Nightly runs nixos and every leg. Red is
   # fixed forward.
   nixos:
     needs: [changes, launch]

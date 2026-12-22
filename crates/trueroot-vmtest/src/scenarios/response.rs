@@ -26,7 +26,7 @@ use trueroot_events::{Closure, Event, Mode, Outcome, Phase, Response};
 use super::coverage::{coverage, is_coverage};
 use super::lineage::{AGENT, CATALOGUE, command, install_fixtures};
 use super::loader::{READY, fresh, start_ready};
-use super::{Scenario, T2_LEGS};
+use super::{Scenario, T1_LEGS, T2_LEGS};
 use crate::ctx::{Ctx, DaemonGuard, PIN_ROOT, TRUEROOT_BIN};
 
 pub const SCENARIOS: &[Scenario] = &[
@@ -45,7 +45,7 @@ pub const SCENARIOS: &[Scenario] = &[
     ),
     Scenario {
         name: "kill_lineage_below_t2",
-        distros: &["ubuntu2404-nolsm"],
+        distros: T1_LEGS,
         run: kill_lineage_below_t2,
     },
     s(
@@ -92,7 +92,7 @@ pub const SCENARIOS: &[Scenario] = &[
     ),
     Scenario {
         name: "response_inherit_twin_below_t2",
-        distros: &["ubuntu2404-nolsm"],
+        distros: T1_LEGS,
         run: response_inherit_twin_below_t2,
     },
     s(
