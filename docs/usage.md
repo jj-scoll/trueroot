@@ -178,9 +178,9 @@ tokens and keys are replaced with `[REDACTED]` where they look like one, but
 that is pattern matching and can miss a secret. It can also hide too much: in
 a journal line such as `password=x and more`, the words after the value go
 too, and a list or quoted text under a secret name that has no end hides up to
-100 lines of the same journal entry; the section is then `incomplete`. When
-masking arguments takes too long, the remaining processes are listed with
-`"args": null`, and a note says how many. The host's name (in the alerts), host paths, user ids, addresses and
+100 lines of the same journal entry; the section is `incomplete` only when it
+reaches that limit. When masking arguments takes too long, the remaining
+processes are listed with `"args": null`, and a note says how many. The host's name (in the alerts), host paths, user ids, addresses and
 command lines are in there as they are.
 
 Run it from an ordinary root shell. From an agent's session, self-protection
