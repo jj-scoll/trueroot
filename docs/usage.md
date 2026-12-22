@@ -19,7 +19,16 @@ builds both targets.
 
 ## Install and run (systemd)
 
-From a release archive, `install.sh` checks the files against the archive's
+Download a release archive, check where it was built, and unpack it in a
+directory only root can write to (not `/tmp`): whoever can change the
+unpacked files controls what gets installed.
+
+```sh
+gh attestation verify trueroot-*.tar.gz --repo jj-scoll/trueroot
+sudo tar -C /root -xzf trueroot-*.tar.gz
+```
+
+`install.sh` checks the files against the archive's
 `SHA256SUMS`, installs the binary and units, starts them and waits until the
 daemon is healthy:
 
@@ -29,7 +38,10 @@ sudo ./install.sh [--expect-tier T2|T1|T0] [--config FILE]
 
 If the daemon does not get healthy, it puts the previous version back, or
 removes a first install. It never overwrites `/etc/trueroot/config.toml`.
-Run it again from a newer archive to upgrade. `uninstall.sh` (also kept at
+Run it again from a newer archive to upgrade. If a run is killed or the host
+loses power, run it again: until then the new version may be in place without
+having passed the check. The result is also in `journalctl -t
+trueroot-install`. `uninstall.sh` (also kept at
 `/var/lib/trueroot-install/uninstall.sh`) removes trueroot but keeps its
 config and event data; `--purge` deletes those too. The aarch64 archive is
 untested.

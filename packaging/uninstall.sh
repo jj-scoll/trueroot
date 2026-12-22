@@ -16,7 +16,9 @@
 #   64  usage
 set -eu
 
-log() { echo "uninstall: $*" >&2; }
+# Losing the terminal must not stop it half way.
+trap '' HUP PIPE
+log() { echo "uninstall: $*" >&2 || :; }
 
 PURGE=0
 KEEP_LSM=0
@@ -79,7 +81,7 @@ for u in trueroot-watchdog.timer trueroot-watchdog.service trueroot.service; do
 	systemctl disable --now "$u" || log "systemctl disable --now $u failed"
 done
 if systemctl is-active --quiet trueroot.service; then
-	log "trueroot.service is still running; nothing was removed"
+	log "trueroot.service is still running; its units are disabled, but nothing was removed"
 	exit 1
 fi
 
@@ -91,7 +93,12 @@ if [ "$KEEP_LSM" = 0 ] && [ -e "$ROOT$LSM_DROP_IN" ]; then
 	}
 fi
 
-remove /sys/fs/bpf/trueroot || failed=1
+# While pins are left, trueroot is still attached: keep the binary and the
+# watchdog, which can also remove them.
+remove /sys/fs/bpf/trueroot || {
+	log "could not remove trueroot's BPF pins; its units and binary are kept. Run this again"
+	exit 1
+}
 for u in $UNITS; do
 	remove "$UNIT_DIR/$u" || failed=1
 done

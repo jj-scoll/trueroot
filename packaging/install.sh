@@ -11,18 +11,34 @@
 # The new version must come up healthy within 60 s and stay so for 15 s
 # with no restart. If it does not, the previous binary and units are put
 # back; on a first install, trueroot is removed again (event data is kept).
+#
+# Ctrl-C or SIGTERM once files are being replaced also puts the previous
+# version back. A dropped SSH session does not stop the run: it goes on to
+# its verdict, which is in the system log too (`journalctl -t
+# trueroot-install`). SIGKILL or a power loss can leave the new version in
+# place, unverified, with the previous one in
+# /var/lib/trueroot-install/previous. Run install.sh again, from either
+# archive: it installs that version if it gets healthy and otherwise puts
+# the previous one back.
 # Exit codes:
 #   0   trueroot is healthy
-#   1   it is not, and what this run changed was put back; or the run was
-#       interrupted, and the next one finishes or undoes it
+#   1   it is not, or the run was interrupted, and what this run changed
+#       was put back
 #   2   refused before changing anything (not root, no systemd, NixOS, a
-#       bad checksum, a binary this host cannot run, no such config file)
+#       bad checksum, a binary this host cannot run, no such config file,
+#       no space for the backup, another install.sh running)
 #   3   what was there before could not be put back, or is not healthy
 #       either
+#   129, 130, 143   interrupted before changing anything
 #   64  usage
 set -eu
 
-log() { echo "install: $*" >&2; }
+# The terminal may be gone: a failed write must not end the script.
+trap '' PIPE
+log() {
+	echo "install: $*" >&2 || :
+	logger -t trueroot-install -- "$*" 2>/dev/null || :
+}
 refuse() {
 	log "$*; nothing was changed"
 	exit 2
@@ -76,9 +92,15 @@ for f in trueroot uninstall.sh $(printf 'systemd/%s ' $UNITS); do
 done
 (cd "$HERE" && sha256sum --check --strict --quiet SHA256SUMS >&2) || refuse "checksum mismatch"
 
-trap 'rm -f "${BIN:?}.new" "${UNIT_DIR:?}"/trueroot*.new' EXIT
+exec 9>"$ROOT/run/trueroot-install.lock"
+flock -n 9 || refuse "another install.sh is running"
+
+trap 'rm -rf "${BIN:?}.new" "${UNIT_DIR:?}"/trueroot*.new "${ETC_CONFIG:?}.new" "${STATE:?}"/*.new' EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 mkdir -p "$ROOT/usr/local/bin"
-install -m 0755 "$HERE/trueroot" "$BIN.new"
+install -m 0755 "$HERE/trueroot" "$BIN.new" || refuse "cannot write $BIN.new"
 version=$("$BIN.new" --version) || refuse "this host cannot run the binary (wrong architecture?)"
 
 # 2. What differs from the host.
@@ -96,42 +118,61 @@ if [ -n "$CONFIG" ]; then
 	fi
 fi
 
-# 3. Back up. An interrupted run leaves PENDING: what is installed is then
+# <target> gets the content of <file> or stays as it was: a full disk or a
+# power loss must not leave a partial file under its real name.
+put() { # <mode> <file> <target>
+	if install -m "$1" "$2" "$3.new" && cmp -s "$2" "$3.new" &&
+		sync "$3.new" && mv -f "$3.new" "$3"; then
+		return 0
+	fi
+	rm -f "${3:?}.new"
+	return 1
+}
+
+# 3. Back up. A killed run leaves PENDING: what is installed is then
 # unverified, so the backup that run made is the one to keep.
+back_up() {
+	rm -rf "${PREV:?}.new" && mkdir "$PREV.new" || return 1
+	if [ -e "$BIN" ]; then
+		cp -p "$BIN" "$PREV.new/trueroot" || return 1
+		for u in $UNITS; do
+			[ ! -e "$UNIT_DIR/$u" ] || cp -p "$UNIT_DIR/$u" "$PREV.new/$u" || return 1
+		done
+	fi
+	rm -rf "${PREV:?}" "${NEW_CONFIG:?}" && mv "$PREV.new" "$PREV" &&
+		touch "$PENDING" && sync -f "$STATE"
+}
+mkdir -p "$STATE"
+chmod 0700 "$STATE"
+put 0755 "$HERE/uninstall.sh" "$STATE/uninstall.sh" || refuse "cannot write to $STATE"
+
+# From here a signal must not end the script half way. The wait below sees
+# `stop`, and the failure path puts everything back.
+stop=""
+trap '' HUP
+trap 'stop=1' INT TERM
 if [ -e "$PENDING" ]; then
 	log "an earlier install did not finish; keeping its backup"
 	changed=1
 elif [ "$changed" = 1 ]; then
-	rm -rf "${STATE:?}"
-	mkdir -p "$PREV"
-	chmod 0700 "$STATE"
-	if [ -e "$BIN" ]; then
-		cp -p "$BIN" "$PREV/trueroot"
-		for u in $UNITS; do
-			[ ! -e "$UNIT_DIR/$u" ] || cp -p "$UNIT_DIR/$u" "$PREV/$u"
-		done
-	fi
-	touch "$PENDING"
+	back_up || {
+		rm -f "${PENDING:?}"
+		refuse "cannot back up the installed version to $STATE"
+	}
 fi
-mkdir -p "$STATE"
-install -m 0755 "$HERE/uninstall.sh" "$STATE/uninstall.sh"
 
 # The functions below run as conditions, where `set -e` is off: each step
 # is chained or checked.
-put_unit() { # <file> <unit>
-	install -m 0644 "$1" "$UNIT_DIR/$2.new" && mv -f "$UNIT_DIR/$2.new" "$UNIT_DIR/$2"
-}
-
 replace() {
 	mkdir -p "$UNIT_DIR" "$ROOT/etc/trueroot" || return 1
 	if [ -n "$CONFIG" ]; then
-		install -m 0644 "$CONFIG" "$NEW_CONFIG" &&
-			install -m 0644 "$NEW_CONFIG" "$ETC_CONFIG" || return 1
+		put 0644 "$CONFIG" "$NEW_CONFIG" &&
+			put 0644 "$NEW_CONFIG" "$ETC_CONFIG" || return 1
 	fi
 	for u in $UNITS; do
-		put_unit "$HERE/systemd/$u" "$u" || return 1
+		put 0644 "$HERE/systemd/$u" "$UNIT_DIR/$u" || return 1
 	done
-	mv -f "$BIN.new" "$BIN"
+	sync "$BIN.new" && mv -f "$BIN.new" "$BIN"
 }
 
 activate() { # start|restart
@@ -189,27 +230,29 @@ restarts() { systemctl show -p NRestarts --value trueroot.service; }
 
 # One good poll does not catch a daemon that comes up and then crashes.
 wait_healthy() {
-	i=0
+	deadline=$(($(date +%s) + 60))
 	until healthy; do
-		i=$((i + 1))
-		[ $i -lt 60 ] || return 1
+		[ -z "$stop" ] && [ "$(date +%s)" -lt "$deadline" ] || return 1
 		sleep 1
 	done
 	n=$(restarts)
 	i=0
 	while [ $i -lt 15 ]; do
 		sleep 1
-		healthy || return 1
+		[ -z "$stop" ] && healthy || return 1
 		i=$((i + 1))
 	done
 	[ "$(restarts)" = "$n" ]
 }
 
+# Writes only what differs, so that it works on a full disk when nothing had
+# been replaced yet.
 put_previous() {
-	cp -p "$PREV/trueroot" "$BIN.new" && mv -f "$BIN.new" "$BIN" || return 1
+	rm -f "${BIN:?}.new"
+	cmp -s "$PREV/trueroot" "$BIN" || put 0755 "$PREV/trueroot" "$BIN" || return 1
 	for u in $UNITS; do
 		if [ -e "$PREV/$u" ]; then
-			put_unit "$PREV/$u" "$u" || return 1
+			cmp -s "$PREV/$u" "$UNIT_DIR/$u" || put 0644 "$PREV/$u" "$UNIT_DIR/$u" || return 1
 		else
 			rm -f "${UNIT_DIR:?}/${u:?}"
 		fi
@@ -228,16 +271,23 @@ if [ "$ok" = 1 ]; then
 	log "$version is healthy"
 	exit 0
 fi
-log "$version is not healthy at $TIER (60 s to come up, then 15 s with no restart)"
-timeout 10 "$BIN" status --json >&2 || true
-journalctl -u trueroot.service -n 50 --no-pager >&2 || true
+if [ -n "$stop" ]; then
+	log "interrupted before $version was healthy"
+else
+	log "$version is not healthy at $TIER (60 s to come up, then 15 s with no restart)"
+	timeout 10 "$BIN" status --json >&2 || true
+	journalctl -u trueroot.service -n 50 --no-pager >&2 || true
+fi
 if [ "$changed" = 0 ]; then
 	log "this run changed nothing, so there is nothing to put back"
 	exit 1
 fi
 
 # 5. Put back what the host had. The config goes only if this change
-# installed it and nobody has edited it since.
+# installed it and nobody has edited it since. Signals are ignored now, in
+# the commands this starts too.
+trap '' INT TERM
+stop=""
 if [ -e "$NEW_CONFIG" ] && cmp -s "$NEW_CONFIG" "$ETC_CONFIG"; then
 	rm -f "${ETC_CONFIG:?}"
 fi
@@ -247,7 +297,11 @@ if [ ! -e "$PREV/trueroot" ]; then
 	exit 1
 fi
 log "putting the previous version back"
-if put_previous && activate restart && wait_healthy; then
+put_previous || {
+	log "the previous version could not be put back (full disk?); it is in $PREV. Make space and run install.sh again"
+	exit 3
+}
+if activate restart && wait_healthy; then
 	rm -f "${PENDING:?}" "${NEW_CONFIG:?}"
 	log "the previous version is back and healthy: $("$BIN" --version)"
 	exit 1

@@ -1,7 +1,7 @@
 #!/bin/sh
 # Tests for pack.sh, install.sh and uninstall.sh: archives packed around a
-# fake trueroot are installed into a fake root, with systemctl, journalctl,
-# id and sleep stubbed on PATH.
+# fake trueroot are installed into a fake root, with the commands that touch
+# the host, wait or can fail stubbed on PATH.
 # usage: sh packaging/test-install.sh
 set -eu
 
@@ -16,8 +16,51 @@ cat >"$T/bin/id" <<'STUB'
 #!/bin/sh
 echo "${FAKE_UID:-0}"
 STUB
+# Time passes only here. SIGNAL=<name>: the first sleep, which is during the
+# health gate, sends the installer that signal.
 cat >"$T/bin/sleep" <<'STUB'
 #!/bin/sh
+echo x >>"$T/clock"
+if [ -n "${SIGNAL:-}" ] && [ ! -e "$T/signalled" ]; then
+	touch "$T/signalled"
+	kill -s "$SIGNAL" "$PPID"
+fi
+STUB
+cat >"$T/bin/date" <<'STUB'
+#!/bin/sh
+wc -l <"$T/clock"
+STUB
+cat >"$T/bin/logger" <<'STUB'
+#!/bin/sh
+echo "$*" >>"$T/syslog"
+STUB
+cat >"$T/bin/sync" <<'STUB'
+#!/bin/sh
+STUB
+# FULL=<path>: files at or under it cannot be written, as on a full disk:
+# the file is created, empty, and the command fails. FULL_AT=<seconds>: only
+# from then on.
+for c in install cp; do
+	cat >"$T/bin/$c" <<STUB
+#!/bin/sh
+for to; do :; done
+[ "\$(wc -l <"\$T/clock")" -ge "\${FULL_AT:-0}" ] || FULL=""
+case \$to in
+"\${FULL:-/nonexistent}"*)
+	: >"\$to"
+	echo "$c: \$to: No space left on device" >&2
+	exit 1
+	;;
+esac
+exec $(command -v $c) "\$@"
+STUB
+done
+# BUSY=<path>: it cannot be deleted.
+cat >"$T/bin/rm" <<STUB
+#!/bin/sh
+for to; do :; done
+[ "\$to" != "\${BUSY:-}" ] || exit 1
+exec $(command -v rm) "\$@"
 STUB
 cat >"$T/bin/journalctl" <<'STUB'
 #!/bin/sh
@@ -51,9 +94,9 @@ STUB
 chmod +x "$T"/bin/*
 export PATH="$T/bin:$PATH"
 
-# fake_bin <file> <version> <tier> [NO_FLAG] [CRASHES]: a trueroot that is
-# healthy at <tier> while its service runs. NO_FLAG: `status` lacks
-# --expect-tier, as before that option existed.
+# fake_bin <file> <version> <tier> [NO_FLAG] [CRASHES] [HANGS]: a trueroot
+# that is healthy at <tier> while its service runs. NO_FLAG: `status` lacks
+# --expect-tier, as before that option existed. HANGS: `status` takes 10 s.
 fake_bin() {
 	cat >"$1" <<BIN
 #!/bin/sh
@@ -67,6 +110,7 @@ case "$*" in
 "status --help") grep -q '^# .*NO_FLAG' "$0" || echo "  --expect-tier <T>" ;;
 "status --expect-tier "*)
 	! grep -q '^# .*NO_FLAG' "$0" || exit 2
+	! grep -q '^# .*HANGS' "$0" || for i in 1 2 3 4 5 6 7 8 9 10; do echo x >>"$T/clock"; done
 	[ -e "$T/active" ] || exit 3
 	case $3:$tier in T0:T? | T1:T1 | T1:T2 | T2:T2) [ "$tier" != Tx ] ;; *) exit 1 ;; esac
 	;;
@@ -123,6 +167,7 @@ archive bad 3.0.0 Tx
 archive crashes 4.0.0 T1 CRASHES
 archive old 0.9.0 T1 NO_FLAG
 archive oldbad 0.9.1 Tx NO_FLAG
+archive hangs 5.0.0 Tx HANGS
 
 UNITS="trueroot-watchdog.service trueroot-watchdog.timer trueroot.service"
 
@@ -137,6 +182,8 @@ new_root() {
 	rm -f "$T/active" "$T/start-limit-hit"
 	: >"$T/restarts"
 	: >"$T/systemctl.log"
+	: >"$T/clock"
+	: >"$T/syslog"
 }
 
 # run <archive> <script> [args]: sets rc; the log is in $T/err.
@@ -300,6 +347,133 @@ check running [ ! -e "$T/active" ]
 check others others_kept
 end
 
+# interrupted <test> <signal> <archive>: installs <archive> over v1 and
+# signals the installer during the health gate. `env` undoes a SIGINT that is
+# ignored because the tests run in the background.
+interrupted() {
+	begin "$1"
+	new_root
+	run v1 install.sh
+	rm -f "$T/signalled"
+	export SIGNAL="$2"
+	rc=0
+	env --default-signal=INT,TERM,HUP sh "$T/$3/install.sh" >"$T/err" 2>&1 || rc=$?
+	unset SIGNAL
+	check "no signal was sent" [ -e "$T/signalled" ]
+	check leftovers no_leftovers
+	check "not running" [ -e "$T/active" ]
+}
+for sig in INT TERM; do
+	interrupted "sig${sig}_during_the_gate_rolls_back" "$sig" v2
+	check "exit $rc" rc_is 1
+	check binary installed_is v1
+	check "did not say so" said 'interrupted'
+	end
+done
+# A dropped SSH session: nobody is left to run it again, so it goes on to a
+# verdict and leaves that in the system log.
+interrupted hangup_does_not_stop_a_good_upgrade HUP v2
+check "exit $rc" rc_is 0
+check binary installed_is v2
+check "not in the system log" grep -q 'is healthy' "$T/syslog"
+end
+interrupted hangup_does_not_stop_a_rollback HUP bad
+check "exit $rc" rc_is 1
+check binary installed_is v1
+check "not in the system log" grep -q 'previous version is back' "$T/syslog"
+end
+
+new_root
+run v1 install.sh
+begin rollback_survives_a_dead_terminal
+rc=0
+sh "$T/bad/install.sh" >/dev/full 2>&1 || rc=$?
+check "exit $rc" rc_is 1
+check binary installed_is v1
+check leftovers no_leftovers
+end
+
+begin rerun_after_a_kill_undoes_a_bad_upgrade
+# SIGKILL in the gate: the new version is in place, nothing cleaned up.
+rm -f "$T/signalled"
+SIGNAL=KILL sh -c 'sh "$1"' sh "$T/bad/install.sh" >"$T/err" 2>&1 || :
+check "the kill did not leave the new version" installed_is bad
+check "no pending mark" present /var/lib/trueroot-install/pending
+run bad install.sh
+check "exit $rc" rc_is 1
+check binary installed_is v1
+check leftovers no_leftovers
+end
+
+begin a_hanging_status_does_not_stretch_the_gate
+: >"$T/clock"
+run hangs install.sh
+check "exit $rc" rc_is 1
+check binary installed_is v1
+spent=$(wc -l <"$T/clock")
+check "took $spent s" [ "$spent" -lt 100 ]
+end
+
+begin a_second_installer_is_refused
+flock "$R/run/trueroot-install.lock" sh "$T/v2/install.sh" >"$T/err" 2>&1 && rc=0 || rc=$?
+check "exit $rc" rc_is 2
+check binary installed_is v1
+check "did not say so" said 'another install'
+end
+
+# Full disks. Each leaves what was there, or nothing, never an empty file.
+new_root
+begin full_etc_leaves_no_empty_config
+export FULL="$R/etc/trueroot/"
+run v1 install.sh --config "$T/given.toml"
+unset FULL
+check "exit $rc" rc_is 1
+check "left a config" absent /etc/trueroot/config.toml
+check binary absent /usr/local/bin/trueroot
+run v1 install.sh --config "$T/given.toml"
+check "second run: exit $rc" rc_is 0
+check "second run: config" cmp -s "$T/given.toml" "$R/etc/trueroot/config.toml"
+check leftovers no_leftovers
+end
+
+begin full_var_changes_nothing
+export FULL="$R/var/lib/trueroot-install/"
+: >"$T/systemctl.log"
+run v2 install.sh
+check "exit $rc" rc_is 2
+check binary installed_is v1
+check "called systemctl" [ ! -s "$T/systemctl.log" ]
+check "an empty uninstaller" cmp -s "$T/v1/uninstall.sh" "$R/var/lib/trueroot-install/uninstall.sh"
+check "pending" absent /var/lib/trueroot-install/pending
+unset FULL
+end
+
+begin full_unit_dir_keeps_the_units
+echo '# older unit' >"$R/etc/systemd/system/trueroot.service"
+export FULL="$R/etc/systemd/system/"
+run v2 install.sh
+unset FULL
+check "exit $rc" rc_is 1
+check binary installed_is v1
+check unit grep -qx '# older unit' "$R/etc/systemd/system/trueroot.service"
+check "not running" [ -e "$T/active" ]
+end
+
+begin a_rollback_on_a_full_disk_can_be_repeated
+: >"$T/clock"
+export FULL="$R/usr/local/bin/" FULL_AT=30
+run bad install.sh
+unset FULL FULL_AT
+check "exit $rc" rc_is 3
+check "wrong cause" said 'could not be put back'
+check "an empty binary" installed_is bad
+run bad install.sh
+check "second run: exit $rc" rc_is 1
+check "second run: binary" installed_is v1
+check leftovers no_leftovers
+end
+
+new_root
 begin config_is_installed_when_there_is_none
 run v1 install.sh --config "$T/given.toml"
 check "exit $rc" rc_is 0
@@ -439,6 +613,24 @@ check pins present /sys/fs/bpf/trueroot/links/file_open
 check config present /etc/trueroot/config.toml
 end
 
+populate
+begin uninstall_stops_if_the_pins_stay
+export BUSY="$R/sys/fs/bpf/trueroot"
+run v1 uninstall.sh
+unset BUSY
+check "exit $rc" rc_is 1
+check binary present /usr/local/bin/trueroot
+check watchdog present /etc/systemd/system/trueroot-watchdog.timer
+end
+
+begin uninstall_survives_a_dead_terminal
+rc=0
+sh "$T/v1/uninstall.sh" >/dev/full 2>&1 || rc=$?
+check "exit $rc" rc_is 0
+check program program_gone
+end
+
+populate
 # remove() is the only thing that deletes; call it with other paths.
 begin uninstall_refuses_other_paths
 sed -n '/^log()/p; /^remove() {$/,/^}$/p' "$HERE/uninstall.sh" >"$T/remove.sh"
