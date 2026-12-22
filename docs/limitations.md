@@ -397,10 +397,10 @@ lines (`lineage.burst`). It never denies.
   a minute and fewer than 5 marker batches in 15 minutes stays under it.
   After an alert a session is quiet for one window per trigger, then
   alerts again if the rate holds.
-- **Command lines leave the host as typed.** The alert holds the full last
-  command line and up to 32 samples, each cut at 128 bytes. A secret on a
-  spawned command line is in the alert, as it already is in the exec
-  event.
+- **Command lines are in the alert.** It holds the first and last command
+  line and up to 32 samples, each cut at 128 bytes. The store and `ecs_dir`
+  keep them as typed. In the forward feed known secrets are masked, best
+  effort: see "Secrets in the forward feed".
 - **Memory is bounded.** At most 1,024 sessions, each with 64 (hash,
   time, line ≤ 128 bytes) entries and 5 marker times: about 10 MiB in the
   worst case, a few KiB per active session in practice.
@@ -1382,6 +1382,48 @@ A failed sentinel raises `tamper: trace_view_filtered` or
   the feed is closed the store, the hooks and the heartbeat keep running,
   and `status` keeps exiting 1 until a write succeeds again.
 
+## Host, agent and severity fields
+
+Every event carries `host.name`, `host.id`, `agent.type` (`trueroot`) and
+`agent.version`; a coverage event also carries `host.os.kernel`,
+`host.architecture` and, in `lineage.coverage.resources`, what the daemon
+itself uses. Events written by an older version lack these fields and still
+read.
+
+- **`host.id` is not the machine id.** `/etc/machine-id` is confidential
+  (machine-id(5)), so the field is derived from it the way
+  sd_id128_get_machine_app_specific(3) does. On the host,
+  `systemd-id128 machine-id --app-specific=21e8766ce13844d2a64c2c3f665079c1`
+  prints the same value.
+- **Cloned machines share a `host.id`** when they share `/etc/machine-id`.
+  Empty that file in the image before it is cloned (`: > /etc/machine-id`,
+  so systemd writes a new one at first boot), and delete
+  `/var/lib/dbus/machine-id` if it is a copy and not a link, since systemd
+  would take the id from there. To repair a clone, do the same on it, run
+  `systemd-machine-id-setup`, and reboot; its `host.id` then changes.
+- **A host without a valid machine id** gets a random `host.id`, kept in
+  `host-id` in the state directory, and the daemon logs a warning. Deleting
+  the state directory changes it, and a clone that includes the file shares
+  it. A valid machine id that appears later takes over at the next start.
+- **`host.name` is the kernel's host name when the event is written**, not a
+  fully qualified name. A change shows from the next event on. A host with no
+  name uses its `host.id`.
+- **A log shipper may set `host` and `agent` itself** and overwrite these.
+  Configure it to keep the fields that are there.
+- **`event.severity` is a scale of 1, 21, 47, 73 and 99** (informational,
+  low, medium, high, critical). A Sigma match takes it from the rule's
+  `level`, and has none when the level is missing or unknown. For the rest it
+  is a default: an allow match is 1; an audit match 47; a denied one, or one
+  let through on a stale heartbeat, 73; a self-protection record 73 (21 when
+  it has the shape of a feature probe); a connection that could not be judged
+  because names were unavailable 21; a web burst or an antivirus match 73; a
+  file change that alerts 47; a response action 21, or 47 when it failed.
+- **`threat.technique.id` comes only from a Sigma rule's `attack.t...` tags.**
+  A tag that is not a technique id gives no field. The rules shipped today
+  have no such tags, so their alerts have no `threat`.
+- **`resources` counts the daemon process only**, not the antivirus workers
+  it starts. `cpu_time_ms` is the total since the daemon started.
+
 ## Detection and forward feed
 
 Four configuration keys, all off by default:
@@ -1450,6 +1492,22 @@ A Wazuh agent can ship the forward feed with this `ossec.conf` block
   ancestors and every file must be root-owned and not writable by group or
   other; a refused reload keeps the previous rule set and sets
   `load_error`.
+- **Secrets in the forward feed are masked on a best-effort basis.** The
+  list is in `crates/trueroot/src/redact.rs`. A value is replaced with
+  `[REDACTED]` when its name says it is a secret (`--password x`,
+  `--token=x`, `DB_PASS=x`, `"client_secret": "x"`, `X-Api-Key: x`), in an
+  `Authorization` header, as the password of a URL, as the option of a few
+  programs (`curl -u`, `mysql -p`, `sshpass -p`, `redis-cli -a`), or when it
+  starts like a well-known token (GitHub, GitLab, Slack, a JSON Web Token
+  and others). `pipeline.forward.redacted` in `status.json` counts them.
+  **Do not rely on it to keep secrets out of a log store.** It misses a
+  secret under a name it does not know, a bare positional one, an encoded
+  one, and a token cut short by the 512-byte argument buffer or the 128-byte
+  burst sample. It can also mask a value that is not a secret. Only process
+  arguments and burst command lines are masked, not file paths.
+- **The store and `ecs_dir` are not masked.** They are root-only and stay on
+  the host, and `trueroot explain` shows the command line as typed. If you
+  ship `ecs_dir` off the host, secrets go with it: ship `forward_dir`.
 - **`forward_dir` must not be `ecs_dir`.** The daemon refuses to start
   when they name the same directory, by path or through a symlink.
 
