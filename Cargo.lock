@@ -2022,6 +2022,7 @@ dependencies = [
  "anyhow",
  "aya",
  "aya-obj",
+ "flate2",
  "jiff",
  "libc",
  "serde",

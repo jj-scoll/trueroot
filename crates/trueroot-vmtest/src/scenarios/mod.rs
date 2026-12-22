@@ -14,6 +14,7 @@ use crate::ctx::Ctx;
 
 pub mod av;
 pub mod bench;
+pub mod bundle;
 pub mod claims;
 pub mod coverage;
 pub mod ecs;
@@ -86,6 +87,7 @@ pub fn by_module() -> Vec<(&'static str, &'static [Scenario])> {
         ("prevention", prevention::SCENARIOS),
         ("response", response::SCENARIOS),
         ("web", web::SCENARIOS),
+        ("bundle", bundle::SCENARIOS),
         ("bench", bench::SCENARIOS),
     ]
 }
