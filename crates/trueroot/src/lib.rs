@@ -42,3 +42,9 @@ pub mod watchdog;
 pub mod xcheck;
 
 pub mod av;
+
+/// This build's version: the workspace version, with the git commit it was
+/// built from as semver build metadata (`0.1.0+1c6c922b2122`). Without the
+/// commit when the build was not from a git checkout of this repository
+/// (the Nix package, a source tarball).
+pub const VERSION: &str = env!("TRUEROOT_VERSION");
