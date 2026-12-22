@@ -29,12 +29,12 @@ gh attestation verify trueroot-*.tar.gz --repo jj-scoll/trueroot
 sudo tar -C /root -xzf trueroot-*.tar.gz
 ```
 
-In the unpacked directory, `install.sh` checks the files against the
-archive's `SHA256SUMS`, installs the binary, the units and the Sigma rule
-packs, starts the daemon and waits until it is healthy:
+Run `install.sh` as root (`sudo -i`) in the unpacked directory. It checks the
+files against the archive's `SHA256SUMS`, installs the binary, the units and
+the Sigma rule packs, starts the daemon and waits until it is healthy:
 
 ```sh
-sudo ./install.sh [--expect-tier T2|T1|T0] [--config FILE]
+./install.sh [--expect-tier T2|T1|T0] [--config FILE]
 ```
 
 For a server, use the profile in the archive. It turns on Sigma detection,
@@ -42,14 +42,19 @@ file integrity, the antivirus and the forward feed, and blocks nothing; its
 comments explain each value:
 
 ```sh
-sudo ./install.sh --config profiles/server.toml
+./install.sh --config profiles/server.toml
 ```
 
 The packs go to `/etc/trueroot/sigma/<pack>/` with any config; without
 `sigma_rules_dir` they are not read. Each run replaces the shipped packs as a
 whole, so changes made inside them are lost and a deleted one comes back. Put
 your own rules at the top of `/etc/trueroot/sigma`, or in a pack whose name
-is not a shipped one: the script does not touch those.
+is not a shipped one: the script does not touch those. If an archive has a
+pack with the name of one of yours, yours is moved to
+`/etc/trueroot/sigma.replaced/` and the script logs the path. The daemon does
+not load it from there: rename it and move it back to use it again. Only
+`uninstall.sh --purge` deletes it. `/etc/trueroot/sigma.packs` lists the packs
+the script installed.
 
 If the daemon does not get healthy, it puts the previous version back, packs
 included, or removes a first install. It never overwrites

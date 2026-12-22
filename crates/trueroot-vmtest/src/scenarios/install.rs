@@ -39,6 +39,8 @@ const WORK: &str = "/var/tmp/trueroot-install-test";
 
 /// `sigma_rules_dir` in the server profile.
 const SIGMA_DIR: &str = "/etc/trueroot/sigma";
+/// The packs `install.sh` put there.
+const PACK_LIST: &str = "/etc/trueroot/sigma.packs";
 /// What a daemon with the server profile leaves behind and other scenarios
 /// expect not to find.
 const LEFT_BY_PROFILE: &[&str] = &[
@@ -91,6 +93,7 @@ impl Drop for Harness {
             eprintln!("restoring {TRUEROOT_BIN}: {e}");
         }
         let _ = fs::remove_file(CONFIG_PATH);
+        let _ = fs::remove_file(PACK_LIST);
         for dir in LEFT_BY_PROFILE {
             let _ = fs::remove_dir_all(dir);
         }

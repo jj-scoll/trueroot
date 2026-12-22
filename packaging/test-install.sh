@@ -42,11 +42,12 @@ cat >"$T/bin/sync" <<'STUB'
 STUB
 # FULL=<path>: files at or under it cannot be written, as on a full disk:
 # the file is created, empty, and the command fails. FULL_AT=<seconds>: only
-# from then on.
+# from then on. KILL_ON=<path>: the installer gets SIGKILL before it is written.
 for c in install cp; do
 	cat >"$T/bin/$c" <<STUB
 #!/bin/sh
 for to; do :; done
+[ "\$to" != "\${KILL_ON:-}" ] || kill -s KILL "\$PPID"
 [ "\$(wc -l <"\$T/clock")" -ge "\${FULL_AT:-0}" ] || FULL=""
 case \$to in
 "\${FULL:-/nonexistent}"*)
@@ -58,11 +59,13 @@ esac
 exec $(command -v $c) "\$@"
 STUB
 done
-# BUSY=<path>: it cannot be deleted.
+# BUSY=<path>: it cannot be deleted. CTRL_C_ON=<path>: Ctrl-C while it is
+# being deleted, which reaches the installer and this command.
 cat >"$T/bin/rm" <<STUB
 #!/bin/sh
 for to; do :; done
 [ "\$to" != "\${BUSY:-}" ] || exit 1
+[ "\$to" != "\${CTRL_C_ON:-}" ] || kill -s INT "\$PPID" "\$\$"
 exec $(command -v rm) "\$@"
 STUB
 cat >"$T/bin/journalctl" <<'STUB'
@@ -280,6 +283,16 @@ user_rules_kept() {
 no_leftovers() { [ -z "$(find "$R" -name '*.new' -o -name pending -o -name new-config.toml)" ]; }
 said() { grep -q -e "$1" "$T/err"; }
 called() { grep -q -x -e "$1" "$T/systemctl.log"; }
+# set_aside_is <dir> <title>: a pack of the user's that made way for a
+# shipped one, where neither script deletes it.
+REPLACED=/etc/trueroot/sigma.replaced
+PACK_LIST=/etc/trueroot/sigma.packs
+set_aside_is() { grep -qx "title: $2" "$R$REPLACED/$1/own.yml"; }
+# own_pack <pack> <title>: a pack of the user's own.
+own_pack() {
+	mkdir -p "$R/etc/trueroot/sigma/$1"
+	echo "title: $2" >"$R/etc/trueroot/sigma/$1/own.yml"
+}
 others_kept() { present /etc/systemd/system/other.service && present /usr/local/bin/other; }
 
 # Both scripts name the units one by one; a new unit file must reach them.
@@ -390,6 +403,15 @@ begin unhealthy_previous_version_exits_3
 run bad install.sh --expect-tier T2
 check "exit $rc" rc_is 3
 check binary installed_is v2
+check "no hint about the user's rules" said 'trueroot sigma check /etc/trueroot/sigma'
+end
+
+begin ctrl_c_after_the_verdict_changes_nothing
+export CTRL_C_ON="$R/var/lib/trueroot-install/new-config.toml"
+rc=0
+env --default-signal=INT sh "$T/v2/install.sh" >"$T/err" 2>&1 || rc=$?
+unset CTRL_C_ON
+check "exit $rc" rc_is 0
 end
 
 new_root
@@ -518,6 +540,114 @@ check "the user's rules" user_rules_kept
 check "the pack from before" grep -qx 'title: by hand' "$R/etc/trueroot/sigma/linux/old.yml"
 check "a shipped rule is left" absent /etc/trueroot/sigma/linux/miner.yml
 check "a shipped pack is left" absent /etc/trueroot/sigma/web
+check "a second copy is left" absent "$REPLACED"
+end
+
+# A pack of the user's with a shipped name: its only copy must outlive the
+# backup, which the next upgrade and an uninstall delete.
+new_root
+begin a_users_pack_with_a_shipped_name_is_set_aside
+own_pack linux 'by hand'
+run v1 install.sh --config "$T/v1/profiles/server.toml"
+check "exit $rc" rc_is 0
+check packs packs_are v1
+check "not set aside" set_aside_is linux 'by hand'
+check "did not say where" said "$REPLACED/linux"
+check leftovers no_leftovers
+run edited install.sh
+check "upgrade: exit $rc" rc_is 0
+check "upgrade: packs" packs_are edited
+check "upgrade: lost" set_aside_is linux 'by hand'
+check "upgrade: a shipped pack was set aside" absent "$REPLACED/linux.1"
+end
+
+begin a_pack_set_aside_earlier_is_not_overwritten
+own_pack extra 'second'
+mkdir -p "$R$REPLACED/extra"
+echo 'title: first' >"$R$REPLACED/extra/own.yml"
+cp -r "$T/v2" "$T/added"
+cp -r "$T/v2/sigma/web" "$T/added/sigma/extra"
+reseal added
+run added install.sh
+check "exit $rc" rc_is 0
+check packs packs_are added
+check first set_aside_is extra first
+check second set_aside_is extra.1 second
+end
+
+begin a_rollback_leaves_no_second_copy_of_a_pack
+own_pack web2 mine
+cp -r "$T/bad" "$T/badadded"
+cp -r "$T/v2/sigma/web" "$T/badadded/sigma/web2"
+reseal badadded
+snapshot /etc >"$T/before"
+run badadded install.sh
+snapshot /etc >"$T/after"
+check "exit $rc" rc_is 1
+check "files changed" cmp -s "$T/before" "$T/after"
+end
+
+begin uninstall_keeps_the_packs_set_aside
+run v1 uninstall.sh
+check "exit $rc" rc_is 0
+check linux set_aside_is linux 'by hand'
+check extra set_aside_is extra.1 second
+end
+
+# The next archive drops a pack that was installed before the uninstall.
+new_root
+begin install_after_an_uninstall_knows_its_packs
+run v1 install.sh
+run v1 uninstall.sh
+run fewer install.sh
+check "exit $rc" rc_is 0
+check packs packs_are fewer
+check "a dropped pack is left" absent /etc/trueroot/sigma/web
+check "a shipped pack was set aside" absent "$REPLACED"
+end
+
+# killed_upgrade <env assignment>: installs v1 beside the user's pack
+# `extra`, kills the upgrade to badrule, which has a pack of that name, and
+# runs v1, which has none.
+killed_upgrade() {
+	run v1 install.sh
+	own_pack extra mine
+	rm -f "$T/signalled"
+	sh -c 'env "$1" sh "$2"' sh "$1" "$T/badrule/install.sh" >"$T/err" 2>&1 || :
+	check "it was not killed" present /var/lib/trueroot-install/pending
+	run v1 install.sh
+	check "exit $rc" rc_is 0
+	check packs packs_are v1
+	check leftovers no_leftovers
+}
+new_root
+begin a_kill_before_a_pack_is_replaced_leaves_it
+killed_upgrade "KILL_ON=$R/etc/trueroot/sigma.new"
+check "the user's pack is gone" grep -qx 'title: mine' "$R/etc/trueroot/sigma/extra/own.yml"
+end
+
+new_root
+begin a_kill_after_a_pack_is_replaced_keeps_it_aside
+killed_upgrade SIGNAL=KILL
+check "the user's pack is gone" set_aside_is extra mine
+check "did not say where" said "$REPLACED"
+end
+
+# Only root can write the list, but its lines become paths to delete.
+new_root
+begin odd_names_in_the_list_of_packs_are_ignored
+run v1 install.sh --config "$T/given.toml"
+echo keep >"$R/etc/foo"
+own_pack a mine
+printf '%s\n' ../../foo ../config.toml ../../systemd/system/other.service 'a b' '*' '' \
+	>>"$R$PACK_LIST"
+run fewer install.sh
+check "exit $rc" rc_is 0
+check packs packs_are fewer
+check "/etc/foo" present /etc/foo
+check config present /etc/trueroot/config.toml
+check "a unit" others_kept
+check "the user's pack" present /etc/trueroot/sigma/a/own.yml
 end
 
 # interrupted <test> <signal> <archive>: installs <archive> over v1 and
@@ -685,6 +815,11 @@ cp -r "$T/v2" "$T/flatrule"
 echo 'title: flat' >"$T/flatrule/sigma/mine.yml"
 reseal flatrule
 refused rule_outside_a_pack_changes_nothing flatrule 'does not match the files in sigma'
+# The daemon does not load a rule that is a symlink.
+cp -r "$T/v2" "$T/linkedrule"
+mv "$T/linkedrule/sigma/linux/miner.yml" "$T/miner.yml"
+ln -s "$T/miner.yml" "$T/linkedrule/sigma/linux/miner.yml"
+refused symlinked_rule_changes_nothing linkedrule 'not a regular file'
 for d in sigma profiles; do
 	cp -r "$T/v2" "$T/no$d"
 	rm -r "$T/no$d/$d"
