@@ -1,57 +1,85 @@
 //! Masks secrets in text before it enters a bundle.
 //!
-//! Matching is by pattern: a secret-looking name next to a value, the login
-//! part of a URL, an authorization header, a few programs' password flags,
-//! and well-known token formats. A secret that looks like none of these is
-//! not found, which is why the command tells the operator to look through
-//! the bundle. It masks too much rather than too little.
+//! The daemon's masker ([`crate::redact`]) does command lines: options,
+//! assignments, authorization headers, well-known tokens. This module adds
+//! what a bundle has besides: private keys and values that span lines,
+//! config text (`password = "x"`, lists), cookies, webhook addresses, the
+//! login part of a URL, and a wider set of names and programs.
 //!
-//! [`redact`] is the one place text is judged; replace its body when the
-//! workspace has a shared redactor.
+//! All of it is by pattern. A secret that looks like none of these is not
+//! found, which is why the command tells the operator to look through the
+//! bundle. Where the end of a value is in doubt, more is masked, not less.
 
 use std::borrow::Cow;
 use std::sync::LazyLock;
 
 use regex::{Captures, Regex};
 
+use crate::redact as shared;
 /// What a secret is replaced with.
-pub const MASK: &str = "[redacted]";
+pub use crate::redact::MASK;
 
-/// A name whose value is a secret: one of these words anywhere in it, or
-/// `auth` or `pass` as its last word.
-const NAME: &str = r"(?:[\w.-]*(?:passw(?:or)?d|passphrase|pwd|secret|token|credential|cookie|api[_-]?key|(?:access|account|private|client|auth|encryption|session|shared|signing|license)[_-]?key|luks[\w.]*key)[\w.-]*|(?:[\w.-]*[_-])?(?:auth|pass))";
+/// A name whose value is a secret: one of these words anywhere in it, `auth`
+/// or `pass` as its last word, or a variable such as `DBPASS` or
+/// `DJANGO_KEY`.
+const NAME: &str = r"(?:[\w.-]*(?:passw(?:or)?d|passphrase|pwd|secret|token|credential|cookie|api[_-]?key|(?:access|account|private|client|auth|encryption|session|shared|signing|license)[_-]?key|luks[\w.]*key)[\w.-]*|(?:[\w.-]*[_-])?(?:auth|pass)|(?-i:[A-Z0-9_]*(?:PASS|_KEY)))";
+
+/// The end of a name after which an unquoted value may be several words.
+const PHRASE_NAME: &str = r"(?i)(?:passw(?:or)?d|passphrase|pwd|pass|secret|token|key|auth)$";
 
 /// A value: quoted (also with escaped quotes, and also when the closing
 /// quote was cut off), or up to the next space.
 const VALUE: &str =
     r#"(?:"(?:[^"\\]|\\.)*(?:"|\z)|'[^']*(?:'|\z)|\\"(?:[^"\\]|\\[^"])*(?:\\"|\z)|\S+)"#;
 
-/// Programs whose short flags take a password or `user:password`.
-const PROGRAMS: &[(&str, &[&str])] = &[
-    (r"mysql\w*|mariadb[\w-]*|sshpass|7z\w*", &["-p"]),
-    ("curl", &["-u", "-U", "--user", "--proxy-user"]),
-    ("redis-cli", &["-a"]),
-    (r"ldap\w+", &["-w"]),
-    ("zip|unzip", &["-P"]),
+/// Programs with an option that takes a secret, where the shared masker does
+/// not know the program or that form of it: the program, the letters that
+/// may be joined before the option's (`-sb x`), and the option's.
+const PROGRAMS: &[(&str, &str, &str)] = &[
+    // `-pSECRET` is the shared masker's; `-p SECRET` is a common mistake.
+    (r"mysql\w*|mariadb[\w-]*", "", r"p\b"),
+    (r"7z\w*", "", "p"),
+    ("curl", "[0-9sSfLkvigGINjnqOJ#]*", "b"),
+    (r"ldap\w+", "[xZvnMcC]*", "w"),
+    ("zip|unzip", "[A-Za-z0-9]*", "P"),
+    ("sqlcmd", "", "P"),
+    (r"mosquitto_\w+", "", "P"),
+    ("smbclient|rpcclient", "", "U"),
+    ("openssl", "", r"k\b"),
 ];
+
+/// Base64 this long at the end of a journal line is taken for a line of a
+/// key: they have 64 characters, or 70.
+const KEY_LINE: usize = 40;
+/// The most lines one unfinished key or value may take with it.
+const MAX_OPEN: usize = 100;
 
 struct Program {
     /// The program's file name, alone.
     name: Regex,
     /// The program and the rest of its line.
     line: Regex,
-    /// One of its flags and the value.
-    flag: Regex,
-    flags: &'static [&'static str],
+    /// Its option and the value.
+    option: Regex,
+    /// The option as one argument, and what is joined to it.
+    argument: Regex,
 }
 
 struct Patterns {
-    /// Each with what a match becomes.
-    general: Vec<(Regex, &'static str)>,
+    /// A match is masked but for its groups 1 and 2, its start and end.
+    general: Vec<Regex>,
     programs: Vec<Program>,
     name: Regex,
+    phrase_name: Regex,
     flag_alone: Regex,
     assignment: Regex,
+    named_value: Regex,
+    named_block: Regex,
+    /// `"--password", "x"`: an argument vector as text.
+    listed: Regex,
+    cookie: Regex,
+    key: Regex,
+    key_end: Regex,
 }
 
 static PATTERNS: LazyLock<Patterns> = LazyLock::new(|| {
@@ -64,75 +92,290 @@ static PATTERNS: LazyLock<Patterns> = LazyLock::new(|| {
         Regex::new(&s).expect("a constant pattern")
     };
     let general = [
-        // A private key, also one cut short.
-        (
-            r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY[A-Z ]*-----|\z)".to_owned(),
-            MASK,
-        ),
-        // The login part of a URL.
-        (
-            r"([A-Za-z][A-Za-z0-9+.-]*://)[^/\s]*@".to_owned(),
-            "$1[redacted]@",
-        ),
-        // An authorization header, with or without a scheme.
-        (
-            format!(r#"(?i)(authorization\\?["']?\s*[:=]\s*\\?["']?(?:[a-z]\w*\s+)?){VALUE}"#),
-            "$1[redacted]",
-        ),
-        (format!(r"(?i)\b(bearer\s+){VALUE}"), "$1[redacted]"),
-        (r"(?i)\b(basic\s+)[a-z0-9+/]{12,}={0,2}".to_owned(), "$1[redacted]"),
-        // `--password x`, `password=x`, `"password": "x"`.
-        (format!(r"(?i)(--?{NAME}\s+){VALUE}"), "$1[redacted]"),
-        (format!(r#"(?i)({NAME}\\?["']?\s*[:=]\s*){VALUE}"#), "$1[redacted]"),
-        (r"(?i)([?&](?:x-amz-)?sig(?:nature)?=)[^\s&]+".to_owned(), "$1[redacted]"),
-        // Token formats that name themselves.
-        (
-            [
-                r"(?:AKIA|ASIA)[A-Z0-9]{12,}",
-                r"gh[a-z]_\w{10,}",
-                r"github_pat_\w{10,}",
-                r"glpat-[\w-]{10,}",
-                r"xox[a-z]-[\w-]{8,}",
-                r"\bsk-[\w-]{16,}",
-                r"\b[rps]k_(?:live|test)_\w{8,}",
-                r"AIza[\w-]{20,}",
-                r"npm_\w{20,}",
-                r"hf_\w{20,}",
-                r"pypi-[\w-]{20,}",
-                r"dop_v1_\w{16,}",
-                r"hvs\.[\w-]{10,}",
-                r"SG\.[\w-]{10,}\.[\w-]{10,}",
-                r"ya29\.[\w-]{10,}",
-                r"eyJ[\w-]{6,}\.[\w-]{6,}(?:\.[\w-]*)?",
-                r"AGE-SECRET-KEY-\w+",
-            ]
-            .join("|"),
-            MASK,
-        ),
+        // The login part of a URL, also with a `/` in the password.
+        r#"([A-Za-z][A-Za-z0-9+.-]*://)(?:[^/\s"']*|[^/\s"':]*:[^\s"']*)(@)"#.to_owned(),
+        r"(?i)\b(basic\s+)[a-z0-9+/]{12,}={0,2}".to_owned(),
+        format!(r"(?i)(--?{NAME}\s+){VALUE}"),
+        r#"(?i)([?&](?:(?:x-amz-)?sig(?:nature)?|key|code)=)[^\s&"']+"#.to_owned(),
+        // Addresses that are a secret themselves.
+        r#"(?i)(hooks\.slack\.com/[a-z]+/|discord(?:app)?\.com/api/(?:v[0-9]+/)?webhooks/|api\.telegram\.org/(?:file/)?bot)[^\s"']+"#.to_owned(),
+        // Token formats the shared masker does not have.
+        [
+            r"(?:AKIA|ASIA)[A-Z0-9]{12,}",
+            r"\brk_test_\w{8,}",
+            r"AGE-SECRET-KEY-\w+",
+            r"whsec_[\w+/=-]{8,}",
+            r"dckr_pat_[\w-]{8,}",
+        ]
+        .join("|"),
     ];
     Patterns {
-        general: general
-            .into_iter()
-            .map(|(p, with)| (re(&p), with))
-            .collect(),
+        general: general.iter().map(|p| re(p)).collect(),
         programs: PROGRAMS
             .iter()
-            .map(|&(name, flags)| Program {
+            .map(|(name, joined, option)| Program {
                 name: re(&format!("^(?:{name})$")),
-                line: re(&format!(r"\b(?:{name})\b[^\n]*")),
-                flag: re(&format!(r"(\s(?:{})[\s=]*){VALUE}", flags.join("|"))),
-                flags,
+                line: re(&format!(r"\b(?:{name})\b.*")),
+                option: re(&format!(r"(\s-{joined}{option}[\s=]*){VALUE}")),
+                argument: re(&format!("(?s)^(-{joined}{option})(.*)$")),
             })
             .collect(),
         name: re(&format!("(?i)^{NAME}$")),
+        phrase_name: re(PHRASE_NAME),
         flag_alone: re(&format!("(?i)^--?{NAME}$")),
-        assignment: re(&format!("(?is)^(-{{0,2}}{NAME}[:=]).+$")),
+        assignment: re(&format!("(?is)^(-{{0,2}}{NAME}[:=])(.+)$")),
+        named_value: re(&format!(r#"(?i)({NAME})(\\?["']?\s*[:=]\s*)({VALUE})"#)),
+        named_block: re(&format!(r#"(?i){NAME}\\?["']?\s*[:=]\s*("""|'''|\[|\{{)"#)),
+        listed: re(&format!(r#"(?i)(["']--?{NAME}\\?["']\s*,\s*){VALUE}"#)),
+        // To the closing quote when the whole header is quoted.
+        cookie: re(
+            r#"(?i)("(?:set-)?cookie:\s*)(?:[^"\\]|\\.)+|('(?:set-)?cookie:\s*)[^']+|(\b(?:set-)?cookie:\s*).+"#,
+        ),
+        key: re(
+            "-----BEGIN [A-Z0-9 ]*PRIVATE KEY.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY[A-Z ]*-----|$)",
+        ),
+        key_end: re(r"(?:[A-Za-z0-9+/=]|\\[nr])*-----END [A-Z0-9 ]*PRIVATE KEY[A-Z ]*-----"),
     }
 });
 
+/// What a line left unfinished.
+#[derive(Clone, Copy)]
+enum Open {
+    /// The body of a private key.
+    Key,
+    /// A quoted text or a list that ends with this.
+    Value(&'static str),
+}
+
+/// Masks a text line by line, because a key or a value may span lines.
+#[derive(Default)]
+pub struct Lines {
+    /// And how many more lines it may take.
+    open: Option<(Open, usize)>,
+    /// The text may start inside a key.
+    cut: bool,
+}
+
+/// One line, masked.
+pub struct Line {
+    pub text: String,
+    /// It ends a key that did not begin in this text: [`key_body`] applies
+    /// to the lines right before it.
+    pub ends_key: bool,
+}
+
+impl Lines {
+    /// For a text of which only the end may have been captured.
+    pub fn cut() -> Self {
+        Self {
+            open: None,
+            cut: true,
+        }
+    }
+
+    /// `line` has no line end: the shared masker would carry an unpaired
+    /// quote over it.
+    pub fn line(&mut self, line: &str) -> Line {
+        let mut l = self.blocks(line);
+        shared::line(&mut l.text);
+        l.text = rest(&l.text, true);
+        l
+    }
+
+    /// Masks what may span lines, and what the shared masker would take
+    /// apart.
+    fn blocks(&mut self, line: &str) -> Line {
+        let done = |text: String| Line {
+            text,
+            ends_key: false,
+        };
+        let open = self.open.take();
+        let still = |o: Open| {
+            let left = open.map_or(MAX_OPEN, |(_, left)| left) - 1;
+            (left > 0).then_some((o, left))
+        };
+        let mut line = Cow::Borrowed(line);
+        if let Some((Open::Value(end), _)) = open {
+            let Some(at) = line.rfind(end) else {
+                self.open = still(Open::Value(end));
+                return done(MASK.to_owned());
+            };
+            line = format!("{MASK}{}", &line[at + end.len()..]).into();
+        }
+        let p = &*PATTERNS;
+        if let Some(m) = p.key.find_iter(&line).last() {
+            if !m.as_str().contains("-----END") {
+                self.open = Some((Open::Key, MAX_OPEN));
+            }
+            line = p.key.replace_all(&line, MASK).into_owned().into();
+        } else if p.key_end.is_match(&line) {
+            return Line {
+                text: p.key_end.replace_all(&line, MASK).into_owned(),
+                ends_key: true,
+            };
+        } else if matches!(open, Some((Open::Key, _))) {
+            // The headers of an encrypted key, and the empty line after them.
+            let l = line.trim_end();
+            let header = l.contains("Proc-Type: ") || l.contains("DEK-Info: ");
+            let masked = key_body(l, false);
+            if header || l.is_empty() || l.ends_with("]:") || masked.is_some() {
+                self.open = still(Open::Key);
+                return done(masked.unwrap_or_else(|| l.to_owned()));
+            }
+        } else if self.cut
+            && let Some(masked) = key_body(&line, true)
+        {
+            self.open = Some((Open::Key, MAX_OPEN));
+            return done(masked);
+        }
+        done(self.values(&line))
+    }
+
+    /// Lists, objects and `"""` texts under a secret name, and cookies.
+    fn values(&mut self, line: &str) -> String {
+        let mut out = String::with_capacity(line.len());
+        let mut at = 0;
+        while let Some(start) = PATTERNS
+            .named_block
+            .captures_at(line, at)
+            .and_then(|c| c.get(1))
+        {
+            let from = start.start();
+            out.push_str(&line[at..from]);
+            if line[from..].starts_with(MASK) {
+                out.push_str(MASK);
+                at = from + MASK.len();
+                continue;
+            }
+            // In quotes, so what is left still reads as a value.
+            out.push_str(&format!("\"{MASK}\""));
+            let end = match start.as_str() {
+                "[" => "]",
+                "{" => "}",
+                "'''" => "'''",
+                _ => "\"\"\"",
+            };
+            at = match line[start.end()..].rfind(end) {
+                Some(n) => start.end() + n + end.len(),
+                None => {
+                    self.open = Some((Open::Value(end), MAX_OPEN));
+                    line.len()
+                }
+            };
+        }
+        out.push_str(&line[at..]);
+        let out = PATTERNS
+            .listed
+            .replace_all(&out, format!("${{1}}\"{MASK}\""));
+        PATTERNS
+            .cookie
+            .replace_all(&out, format!("$1$2$3{MASK}"))
+            .into_owned()
+    }
+}
+
+/// `line` with the piece of a key at its end masked, when it has one: base64
+/// alone or after a prefix. With `long`, only one as long as a key's lines
+/// are, and with the mix of characters that a hash or a path does not have.
+fn key_body(line: &str, long: bool) -> Option<String> {
+    let line = line.trim_end();
+    let (before, last) = line.split_at(line.rfind([' ', '\t']).map_or(0, |n| n + 1));
+    let prefix = before.trim_end();
+    if !long && !(prefix.is_empty() || prefix.ends_with([':', '|', '>'])) {
+        return None;
+    }
+    let body = last.trim_matches(['"', '\'', ',']).replace("\\n", "");
+    let has = |f: fn(&u8) -> bool| body.as_bytes().iter().any(f);
+    let base64 = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=');
+    let mixed =
+        has(u8::is_ascii_digit) && has(u8::is_ascii_uppercase) && has(u8::is_ascii_lowercase);
+    let is_key = !body.is_empty()
+        && body.bytes().all(base64)
+        && (!long || (body.len() >= KEY_LINE && mixed));
+    is_key.then(|| format!("{before}{MASK}"))
+}
+
+/// Masks the pieces of a key in `lines`, given newest first, up to one that
+/// is none. Returns how many bytes shorter and longer they became.
+pub fn mask_key_before<'a>(lines: impl Iterator<Item = &'a mut String>) -> (usize, usize) {
+    let (mut old, mut new) = (0, 0);
+    for l in lines.take(MAX_OPEN) {
+        let Some(masked) = key_body(l, false) else {
+            break;
+        };
+        old += l.len();
+        new += masked.len();
+        *l = masked;
+    }
+    (old, new)
+}
+
 /// `s` with every secret it recognises replaced by [`MASK`].
 pub fn redact(s: &str) -> String {
-    let mut s = Cow::Borrowed(s);
+    let mut lines = Lines::default();
+    let mut out: Vec<String> = Vec::new();
+    for l in s.split('\n') {
+        let l = lines.line(l);
+        if l.ends_key {
+            mask_key_before(out.iter_mut().rev());
+        }
+        out.push(l.text);
+    }
+    out.join("\n")
+}
+
+/// [`redact`] for an argument vector, where an option and its value are
+/// separate strings.
+pub fn redact_args(args: &[String]) -> Vec<String> {
+    let by_line = |a: &str, f: &mut dyn FnMut(&str) -> String| {
+        let lines: Vec<String> = a.split('\n').map(f).collect();
+        lines.join("\n")
+    };
+    let mut args: Vec<String> = args
+        .iter()
+        .map(|a| {
+            let mut lines = Lines::default();
+            by_line(a, &mut |l| lines.blocks(l).text)
+        })
+        .collect();
+    shared::args(&mut args);
+    let mut programs: Vec<&Program> = Vec::new();
+    let (mut mask_next, mut script_next) = (false, false);
+    for a in &mut args {
+        // In a script (`sh -c`) a value ends before the command does.
+        let script = std::mem::take(&mut script_next);
+        if std::mem::take(&mut mask_next) {
+            *a = MASK.to_owned();
+            continue;
+        }
+        // Not only the first: `sudo mysql ...`.
+        let base = a.rsplit('/').next().unwrap_or(a);
+        programs.extend(PATTERNS.programs.iter().find(|p| p.name.is_match(base)));
+        if PATTERNS.flag_alone.is_match(a) {
+            mask_next = true;
+            continue;
+        }
+        if let Some(c) = programs.iter().find_map(|p| p.argument.captures(a)) {
+            mask_next = c[2].is_empty();
+            if !mask_next {
+                *a = format!("{}{MASK}", &c[1]);
+            }
+            continue;
+        }
+        script_next = a.starts_with('-') && !a.starts_with("--") && a.ends_with('c');
+        let assigned = PATTERNS.assignment.captures(a).filter(|_| !script);
+        *a = match assigned.filter(|c| !c[2].starts_with(MASK)) {
+            Some(c) => format!("{}{MASK}", &c[1]),
+            None => by_line(a, &mut |l| rest(l, false)),
+        };
+    }
+    args
+}
+
+/// One line, after the shared masker: the names, programs and formats it
+/// does not know. `joined`: where an argument ended is lost.
+fn rest(line: &str, joined: bool) -> String {
+    let mut s = Cow::Borrowed(line);
     let mut replace = |re: &Regex, f: &dyn Fn(&Captures) -> String| {
         if let Cow::Owned(new) = re.replace_all(&s, f) {
             s = Cow::Owned(new);
@@ -140,51 +383,75 @@ pub fn redact(s: &str) -> String {
     };
     for p in &PATTERNS.programs {
         replace(&p.line, &|c| {
-            let masked = p.flag.replace_all(&c[0], format!("${{1}}{MASK}"));
+            let masked = p.option.replace_all(&c[0], format!("${{1}}{MASK}"));
             masked.into_owned()
         });
     }
-    for (re, with) in &PATTERNS.general {
+    for re in &PATTERNS.general {
         replace(re, &|c| {
-            let mut out = String::new();
-            c.expand(with, &mut out);
-            out
+            let group = |n| c.get(n).map_or("", |m| m.as_str());
+            format!("{}{MASK}{}", group(1), group(2))
         });
     }
-    s.into_owned()
+    named_values(&s, joined)
 }
 
-/// [`redact`] for an argument vector, where a flag and its value are
-/// separate strings.
-pub fn redact_args(args: &[String]) -> Vec<String> {
-    let mut flags: &[&str] = &[];
-    let mut mask_next = false;
-    args.iter()
-        .map(|a| {
-            if std::mem::take(&mut mask_next) {
-                return MASK.to_owned();
-            }
-            // Not only the first: `sudo mysql ...`.
-            let base = a.rsplit('/').next().unwrap_or(a);
-            if let Some(p) = PATTERNS.programs.iter().find(|p| p.name.is_match(base)) {
-                flags = p.flags;
-            }
-            if PATTERNS.flag_alone.is_match(a) || flags.contains(&a.as_str()) {
-                mask_next = true;
-                return a.clone();
-            }
-            if let Some(c) = PATTERNS.assignment.captures(a) {
-                return format!("{}{MASK}", &c[1]);
-            }
-            let attached = |f: &&&str| {
-                a.starts_with(**f) && (!f.starts_with("--") || a[f.len()..].starts_with('='))
-            };
-            if let Some(f) = flags.iter().find(attached) {
-                return format!("{f}{}{MASK}", if f.starts_with("--") { "=" } else { "" });
-            }
-            redact(a)
-        })
-        .collect()
+/// Masks `password=x` and `"password": "x"`.
+fn named_values(s: &str, joined: bool) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut done = 0;
+    while let Some(c) = PATTERNS.named_value.captures_at(s, done) {
+        let (Some(name), Some(sep), Some(value)) = (c.get(1), c.get(2), c.get(3)) else {
+            break;
+        };
+        let (from, v) = (value.start(), value.as_str());
+        let (name, sep) = (name.as_str(), sep.as_str());
+        let before = s[..from - sep.len() - name.len()].chars().next_back();
+        // `"DBPASS=two words"`
+        let quote = before.filter(|q| matches!(q, '"' | '\'') && !sep.contains(*q));
+        let phrase = joined
+            && PATTERNS.phrase_name.is_match(name)
+            && !name.starts_with('-')
+            // `PASSWORD=x command`: a variable's value is one word.
+            && (sep.contains(':') || name.contains(|c: char| c.is_ascii_lowercase()));
+        // Where the shared masker ended a value it knew the quoting.
+        let word_end = match v.starts_with(MASK) {
+            true => from + MASK.len(),
+            false => value.end(),
+        };
+        let end = match quote {
+            _ if v.starts_with(['"', '\'', '\\']) => word_end,
+            Some(q) => s[from..].find(q).map_or(s.len(), |n| from + n),
+            None if phrase => phrase_end(s, word_end),
+            None => word_end,
+        };
+        out.push_str(&s[done..from]);
+        out.push_str(MASK);
+        done = end;
+    }
+    out.push_str(&s[done..]);
+    out
+}
+
+/// Where a value of several words that reaches `end` ends: before an
+/// option, another `name=`, a URL, an operator or a quote.
+fn phrase_end(s: &str, mut end: usize) -> usize {
+    loop {
+        let after = &s[end..];
+        let word = after.trim_start_matches([' ', '\t']);
+        let gap = after.len() - word.len();
+        let word = word.split([' ', '\t']).next().unwrap_or_default();
+        let stop = |c: char| "=|;&<>\"'{}".contains(c);
+        if gap == 0
+            || word.is_empty()
+            || word.starts_with('-')
+            || word.contains("://")
+            || word.contains(stop)
+        {
+            return end;
+        }
+        end += gap + word.len();
+    }
 }
 
 /// Whether a key names a secret, so its value is masked whatever it is.
@@ -308,8 +575,12 @@ mod tests {
         let begin = ["-----BEGIN OPENSSH PRIV", "ATE KEY-----"].concat();
         let end = ["-----END OPENSSH PRIV", "ATE KEY-----"].concat();
         let r = redact(&format!("a {begin}\nplanted\nplanted\n{end} b"));
-        assert_eq!(r, format!("a {MASK} b"));
-        assert_eq!(redact(&format!("{begin}\nplanted")), MASK);
+        // Line by line, so a journal keeps its shape.
+        assert_eq!(r, format!("a {MASK}\n{MASK}\n{MASK}\n{MASK} b"));
+        assert_eq!(
+            redact(&format!("{begin}\nplanted")),
+            format!("{MASK}\n{MASK}")
+        );
     }
 
     #[test]

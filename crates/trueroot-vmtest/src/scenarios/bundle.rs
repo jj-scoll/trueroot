@@ -124,7 +124,7 @@ fn bundle(ctx: &Ctx, name: &str, agent: u32, port: u16) -> Result<Value> {
         .context("the agent is not listed")?;
     ensure!(p["lineage"]["tags"][0] == "AGENT", "no AGENT tag: {p}");
     ensure!(
-        p["args"].to_string().contains("[redacted]"),
+        p["args"].to_string().contains("[REDACTED]"),
         "the argument was not read: {p}"
     );
     let sockets = rows("sockets.jsonl")?;

@@ -530,7 +530,7 @@ fn block<'a>(src: &'a str, start: &str) -> &'a str {
 /// Words in the constructors of `Event` that are neither a known alert nor
 /// known to be something else.
 fn unknown_actions(ecs: &str, response: &str) -> Vec<String> {
-    // `event.kind`, `category`, `type`, `outcome`, hook names, and the
+    // `event.kind`, `category`, `type`, `outcome`, `level`, hook names, and the
     // actions of events that are not alerts.
     const OTHER: &[&str] = &[
         "event",
@@ -555,6 +555,7 @@ fn unknown_actions(ecs: &str, response: &str) -> Vec<String> {
         "success",
         "failure",
         "unknown",
+        "high",
         "bpf",
         "kernel_",
         "sb_umount",
@@ -777,7 +778,7 @@ fn journal_and_units_come_from_the_tools() {
 fn a_failing_absent_or_hanging_tool_is_recorded() {
     let f = Fixture::new();
     let mut c = f.ctx();
-    c.journalctl = f.script("j", "echo 'secret=planted no access' >&2; exit 3");
+    c.journalctl = f.script("j", "echo 'no access, secret=planted' >&2; exit 3");
     let e = one(c, "journal").error.unwrap();
     assert!(e.contains("no access") && !e.contains("planted"), "{e}");
 
@@ -1027,4 +1028,312 @@ fn the_output_is_private_and_never_replaces_anything() {
     fs::write(&target, "keep").unwrap();
     assert!(create(&link).is_err());
     assert_eq!(fs::metadata(&target).unwrap().size(), 4);
+}
+
+/// Joined at run time, so no secret scanner takes this file for a leak.
+fn glue(parts: &[&str]) -> String {
+    parts.concat()
+}
+
+/// `lines` as the journal, through the whole section.
+fn journal_of(lines: &str) -> String {
+    let f = Fixture::new();
+    f.write("journal.in", lines);
+    let mut c = f.ctx();
+    c.journalctl = f.script("j", &format!("cat {}", f.path("journal.in").display()));
+    let d = one(c, "journal");
+    assert_eq!(d.status, "ok", "{:?} {:?}", d.error, d.notes);
+    String::from_utf8(d.data).unwrap()
+}
+
+/// Forms a review found half masked or not masked, as one line of text.
+/// `SEKRET` is the secret, or the part of it that was left.
+fn forms_in_text() -> Vec<String> {
+    let mut v: Vec<String> = [
+        "Cookie: a=1; sessionid=SEKRET",
+        "Set-Cookie: a=\"1\"; sessionid=SEKRET; Path=/",
+        "curl -H \"Cookie: a=1; sessionid=SEKRET\" https://h",
+        "curl -H 'cookie: a=\"1\"; sessionid=SEKRET' https://h",
+        "Authorization: Digest username=\"u\", nonce=\"n\", response=\"SEKRET\"",
+        "curl -H 'Authorization: Digest username=\"u\", nonce=\"n\", response=\"SEKRET\"' https://h",
+        "Authorization: ApiKey-v1 SEKRET",
+        "password=first SEKRET",
+        "password: first SEKRET",
+        "PASSWORD=a\\ SEKRET",
+        "env \"DBPASS=two SEKRET\"",
+        "Environment=\"DB_PASSWORD=a SEKRET\"",
+        "{\"passwords\": [\"a\", \"SEKRET\"], \"n\": 1}",
+        "passwords = [\"a\", \"SEKRET\"]",
+        "\"secret\": {\"a\": \"b\", \"c\": \"SEKRET\"}",
+        "password = \"\"\"a SEKRET\"\"\"",
+        "password = \"SEKRET\"",
+        "password = 'two SEKRET'",
+        "[\"tool\", \"--password\", \"SEKRET\"]",
+        "curl -su me:SEKRET https://h",
+        "curl -sSu me:SEKRET https://h",
+        "ldapsearch -xw SEKRET -b dc=x",
+        "curl -b sid=SEKRET https://h",
+        "curl -sb sid=SEKRET https://h",
+        "docker login -p SEKRET registry",
+        "mongo -p SEKRET db",
+        "sqlcmd -S h -P SEKRET",
+        "mosquitto_pub -u me -P SEKRET -t x",
+        "smbclient -U u%SEKRET //h/share",
+        "openssl enc -aes-256-cbc -k SEKRET -in f",
+        "DJANGO_KEY=SEKRET",
+        "tool --pw SEKRET",
+        "https://h/x?key=SEKRET",
+        "https://h/x?a=1&code=SEKRET&b=2",
+        "postgres://u:SEC/SEKRET@h/db",
+    ]
+    .map(str::to_owned)
+    .into();
+    v.push(glue(&["https://hooks.sl", "ack.com/services/T0/B0/SEKRET"]));
+    v.push(glue(&["https://disc", "ord.com/api/webhooks/123/SEKRET"]));
+    v.push(glue(&[
+        "https://api.tele",
+        "gram.org/bot123:SEKRET/sendMessage",
+    ]));
+    v.push(glue(&["got wh", "sec_SEKRETx7x7x7x7x7x7x7"]));
+    v.push(glue(&["got dckr", "_pat_SEKRETx7x7x7x7x7x7"]));
+    v
+}
+
+#[test]
+fn reviewed_secret_forms_are_masked_in_every_kind_of_section() {
+    // In a script, what follows `password=first` is a command.
+    const COMMANDS: [&str; 2] = ["password=first SEKRET", "password: first SEKRET"];
+    let forms = forms_in_text();
+    let mut leaks = Vec::new();
+
+    // A journal, one form a line, bare and behind a journal prefix.
+    for prefix in ["", "2026-12-20T11:00:00+0000 trueroot[7]: "] {
+        let text: String = forms.iter().map(|s| format!("{prefix}{s}\n")).collect();
+        let out = journal_of(&text);
+        assert_eq!(out.lines().count(), forms.len());
+        for (s, got) in forms.iter().zip(out.lines()) {
+            if got.contains("SEKRET") || !got.contains(redact::MASK) {
+                leaks.push(format!("journal: {s} -> {got}"));
+            }
+        }
+    }
+
+    // JSON: a plain string, a script, and one argument.
+    let f = Fixture::new();
+    f.write(
+        "run/status.json",
+        serde_json::json!({ "pid": 4_194_999, "x": forms.iter().map(|s| json!({"y": s})).collect::<Vec<_>>() })
+            .to_string(),
+    );
+    for (pid, s) in (100..).zip(&forms) {
+        f.process(pid, "sh", 1, &["sh", "-c", s]);
+        f.process(pid + 100, "tool", 1, &["/bin/tool", s]);
+    }
+    let status = json(&one(f.ctx(), "status"));
+    let rows = lines(&one(f.ctx(), "processes"));
+    let args_of = |pid: usize| {
+        let row = rows.iter().find(|r| r["pid"] == pid).unwrap();
+        row["args"].to_string()
+    };
+    for (i, s) in forms.iter().enumerate() {
+        for (what, got) in [
+            ("script", args_of(100 + i)),
+            ("string", status["last_status"]["x"][i]["y"].to_string()),
+            ("argument", args_of(200 + i)),
+        ] {
+            if what == "script" && COMMANDS.contains(&s.as_str()) {
+                continue;
+            }
+            if got.contains("SEKRET") || !got.contains(redact::MASK) {
+                leaks.push(format!("{what}: {s} -> {got}"));
+            }
+        }
+    }
+    assert!(
+        leaks.is_empty(),
+        "{} leaks:\n{}",
+        leaks.len(),
+        leaks.join("\n")
+    );
+}
+
+#[test]
+fn reviewed_secret_forms_are_masked_in_an_argument_vector() {
+    let mut leaks = Vec::new();
+    for v in [
+        &["curl", "-H", "Cookie: a=1; sessionid=SEKRET"][..],
+        &[
+            "curl",
+            "-H",
+            "Authorization: Digest username=\"u\", response=\"SEKRET\"",
+        ],
+        &["curl", "-H", "Authorization: ApiKey-v1 SEKRET"],
+        &["tool", "password=first SEKRET"],
+        &["env", "DBPASS=two SEKRET"],
+        &["curl", "-su", "me:SEKRET"],
+        &["curl", "-sSu", "me:SEKRET"],
+        &["ldapsearch", "-xw", "SEKRET"],
+        &["curl", "-b", "sid=SEKRET"],
+        &["curl", "-sb", "sid=SEKRET"],
+        &["curl", "-bsid=SEKRET"],
+        &["docker", "login", "-p", "SEKRET"],
+        &["mongo", "-p", "SEKRET"],
+        &["/opt/x/sqlcmd", "-P", "two SEKRET"],
+        &["mosquitto_pub", "-P", "SEKRET"],
+        &["smbclient", "-U", "u%SEKRET"],
+        &["sudo", "openssl", "enc", "-k", "two SEKRET"],
+        &["tool", "--pw", "SEKRET"],
+        &["env", "DJANGO_KEY=two SEKRET"],
+        &["tool", "--config", "[\"--password\",\"SEKRET\"]"],
+    ] {
+        let f = Fixture::new();
+        f.process(42, "x", 1, v);
+        f.alert("2026-12-20T11:00:00Z", v, Effective::Audit);
+        for section in ["processes", "alerts"] {
+            let got = String::from_utf8(one(f.ctx(), section).data).unwrap();
+            if got.contains("SEKRET") || !got.contains(redact::MASK) {
+                leaks.push(format!("{section}: {v:?} -> {got}"));
+            }
+        }
+    }
+    assert!(
+        leaks.is_empty(),
+        "{} leaks:\n{}",
+        leaks.len(),
+        leaks.join("\n")
+    );
+}
+
+/// A made-up private key: its first line, body and last line.
+fn key() -> Vec<String> {
+    let mut v = vec![glue(&["-----BEGIN OPENSSH PRIV", "ATE KEY-----"])];
+    v.extend(vec![format!("{}K", "Kp7".repeat(21)); 5]);
+    v.push("Kp7Kp7+/Kp7=".to_owned());
+    v.push(glue(&["-----END OPENSSH PRIV", "ATE KEY-----"]));
+    v
+}
+
+#[test]
+fn a_private_key_across_journal_lines_is_masked_wherever_it_is_cut() {
+    const PREFIX: &str = "2026-12-20T11:00:00+0000 trueroot[7]: ";
+    let key = key();
+    let whole = 0..key.len();
+    let mut leaks = Vec::new();
+    for (what, part) in [
+        ("whole", whole.clone()),
+        ("start cut", 2..key.len()),
+        ("only the end", key.len() - 2..key.len()),
+        ("end cut", 0..4),
+        ("both cut", 2..4),
+    ] {
+        // Bare, every line with a prefix, and as journalctl prints one
+        // entry of many lines.
+        let indent = " ".repeat(PREFIX.len());
+        for (first, next) in [("", ""), (PREFIX, PREFIX), (PREFIX, indent.as_str())] {
+            // Nothing is before a key cut at its start.
+            let mut text = String::new();
+            if part.start == 0 {
+                text.push_str(&format!("{PREFIX}before the key\n"));
+            }
+            for (i, l) in key[part.clone()].iter().enumerate() {
+                text.push_str(if i == 0 { first } else { next });
+                text.push_str(l);
+                text.push('\n');
+            }
+            if part.end == key.len() {
+                text.push_str(&format!("{PREFIX}after the key\n"));
+            }
+            let out = journal_of(&text);
+            if out.contains("Kp7") {
+                leaks.push(format!("{what} {first:?} {next:?}:\n{out}"));
+            }
+            assert_eq!(out.contains("before the key"), part.start == 0, "{out}");
+            assert_eq!(
+                out.contains("after the key"),
+                part.end == key.len(),
+                "{out}"
+            );
+        }
+    }
+    assert!(
+        leaks.is_empty(),
+        "{} leaks:\n{}",
+        leaks.len(),
+        leaks.join("\n")
+    );
+}
+
+/// Nor may a key that never ends take the rest of the journal with it.
+#[test]
+fn an_unfinished_key_or_value_does_not_hide_the_lines_after_it() {
+    for open in [
+        glue(&["x -----BEGIN RSA PRIV", "ATE KEY-----"]),
+        "password = \"\"\"first".to_owned(),
+        "\"passwords\": [".to_owned(),
+    ] {
+        let mut text = format!("{open}\n");
+        for i in 0..200 {
+            text.push_str(&format!(
+                "2026-12-20T11:00:00+0000 trueroot[7]: event {i} seen\n"
+            ));
+        }
+        let out = journal_of(&text);
+        assert!(out.contains("event 199 seen"), "{open}");
+    }
+}
+
+#[test]
+fn a_secret_value_over_several_journal_lines_is_masked() {
+    let out = journal_of(
+        "password = \"\"\"first\nSEKRET one\nSEKRET two\"\"\"\nkept 1\n\
+         \"passwords\": [\n  \"SEKRET a\",\n  \"SEKRET b\"\n],\nkept 2\n",
+    );
+    assert!(!out.contains("SEKRET"), "{out}");
+    assert!(out.contains("kept 1") && out.contains("kept 2"), "{out}");
+}
+
+#[test]
+fn a_private_key_inside_an_argument_is_masked() {
+    let f = Fixture::new();
+    let key = key().join("\n");
+    f.process(
+        42,
+        "sh",
+        1,
+        &["sh", "-c", &format!("echo '{key}' > /k; id")],
+    );
+    f.process(43, "tool", 1, &["tool", &key.replace('\n', "\\n")]);
+    let d = one(f.ctx(), "processes");
+    let s = String::from_utf8(d.data).unwrap();
+    assert!(!s.contains("Kp7"), "{s}");
+    assert!(s.contains("/k; id"), "what follows the key is kept: {s}");
+}
+
+/// A command must not vanish from the triage list behind a masked variable.
+#[test]
+fn a_command_after_a_masked_variable_is_still_shown() {
+    let f = Fixture::new();
+    f.process(
+        42,
+        "sh",
+        1,
+        &["sh", "-c", "TOKEN=SEKRET /tmp/dropper --now"],
+    );
+    let v = lines(&one(f.ctx(), "processes"));
+    let script = v[1]["args"][2].as_str().unwrap();
+    assert!(!script.contains("SEKRET"), "{script}");
+    assert!(script.contains("/tmp/dropper --now"), "{script}");
+}
+
+#[test]
+fn an_ordinary_journal_is_left_as_it_was() {
+    let text = "\
+2026-12-20T11:00:00+0000 trueroot[7]: INFO started tier=T2 enforce=false
+2026-12-20T11:00:00+0000 trueroot[7]: 3 names except nothing: \"gh\", \"uv\" (rules cred.agent-tokens)
+2026-12-20T11:00:00+0000 trueroot[7]: password authentication failed for user \"bob\"
+2026-12-20T11:00:00+0000 trueroot[7]: loaded
+                                      9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
+                                      /var/lib/trueroot/store/events-2026-12-20.db
+";
+    assert_eq!(journal_of(text), text);
 }

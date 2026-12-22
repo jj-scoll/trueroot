@@ -104,7 +104,7 @@ fn a_bundle_is_made_without_a_daemon_and_holds_no_planted_secret() {
         .find(|p| p["pid"] == pid)
         .expect("our own child is listed");
     assert_eq!(ours["args"][4], "--password");
-    assert_eq!(ours["args"][5], "[redacted]");
+    assert_eq!(ours["args"][5], "[REDACTED]");
 }
 
 #[test]

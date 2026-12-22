@@ -165,6 +165,8 @@ struct Sink {
 #[derive(Default)]
 struct Content {
     lines: VecDeque<String>,
+    /// Plain text is masked with the lines before it in mind.
+    masker: redact::Lines,
     bytes: usize,
     truncated: bool,
     /// Something could not be read or did not fit; a note says what.
@@ -190,7 +192,10 @@ impl Sink {
         Self {
             cap,
             keep,
-            inner: Mutex::default(),
+            inner: Mutex::new(Content {
+                masker: redact::Lines::cut(),
+                ..Content::default()
+            }),
         }
     }
 
@@ -229,7 +234,14 @@ impl Sink {
 
     /// One line of plain text.
     fn text(&self, s: &str) -> bool {
-        self.push(clean(s))
+        let mut c = self.lock();
+        let line = c.masker.line(s);
+        if line.ends_key {
+            let (old, new) = redact::mask_key_before(c.lines.iter_mut().rev());
+            c.bytes = c.bytes + new - old;
+        }
+        drop(c);
+        self.push(sanitize(&line.text))
     }
 
     /// One JSON value on a line.
