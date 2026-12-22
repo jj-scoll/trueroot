@@ -183,6 +183,8 @@ jobs:
         run: sh deploy/dogfood/test-setup.sh
       - name: runner launch retries a failed listing
         run: bash .github/aws-runner/test-launch.sh
+      - name: only jobs lost to a spot reclaim are re-run
+        run: bash .github/aws-runner/test-reclaimed.sh
       - name: ci-ok gate verdicts
         run: bash .github/scripts/test-ci-gate.sh
       - name: test
