@@ -1,0 +1,20 @@
+title: AI agent starts a unit with systemd-run
+id: trueroot.agent.systemd_run
+status: experimental
+description: >
+  systemd-run in an agent's tree (AGENT). systemd starts the command, so
+  what runs next is no longer a descendant of the agent and loses its
+  lineage tag. With --scope the command stays in the agent's tree; the rule
+  fires anyway.
+author: trueroot
+license: MIT
+logsource:
+  category: process_creation
+  product: linux
+detection:
+  selection_image:
+    Image|endswith: /systemd-run
+  selection_agent:
+    Tags: AGENT
+  condition: selection_image and selection_agent
+level: medium

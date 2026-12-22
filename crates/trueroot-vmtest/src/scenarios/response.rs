@@ -26,7 +26,7 @@ use trueroot_events::{Closure, Event, Mode, Outcome, Phase, Response};
 use super::coverage::{coverage, is_coverage};
 use super::lineage::{AGENT, CATALOGUE, command, install_fixtures};
 use super::loader::{READY, fresh, start_ready};
-use super::{Scenario, T2_LEGS};
+use super::{Scenario, T1_LEGS, T2_LEGS};
 use crate::bench::arms::alive;
 use crate::ctx::{Ctx, DaemonGuard, PIN_ROOT, TRUEROOT_BIN};
 
@@ -46,7 +46,7 @@ pub const SCENARIOS: &[Scenario] = &[
     ),
     Scenario {
         name: "kill_lineage_below_t2",
-        distros: &["ubuntu2404-nolsm"],
+        distros: T1_LEGS,
         run: kill_lineage_below_t2,
     },
     s(
@@ -93,7 +93,7 @@ pub const SCENARIOS: &[Scenario] = &[
     ),
     Scenario {
         name: "response_inherit_twin_below_t2",
-        distros: &["ubuntu2404-nolsm"],
+        distros: T1_LEGS,
         run: response_inherit_twin_below_t2,
     },
     s(
@@ -1683,10 +1683,11 @@ fn kill_lineage_fork_bomb_inherit_only(ctx: &Ctx) -> Result<()> {
     bombs_without_closure(ctx, INHERIT_ONLY, INHERIT_HOOK, 20)
 }
 
-/// Below T2 the fentry twin on `security_task_alloc` is attached. With the
-/// fork program not attached, a child has its parent's session and 10
-/// kills of a fork bomb leave no survivor; and failed forks leave no task
-/// storage behind without the BPF LSM to free it.
+/// Below T2 the fentry twin on `security_task_alloc` is attached, from Linux
+/// 6.4 on (every leg in [`T1_LEGS`] has that). With the fork program not
+/// attached, a child has its parent's session and 10 kills of a fork bomb
+/// leave no survivor; and failed forks leave no task storage behind without
+/// the BPF LSM to free it.
 fn response_inherit_twin_below_t2(ctx: &Ctx) -> Result<()> {
     const N: u64 = 300_000;
     const NO_FORK: &[&str] = &["--test-no-fork-program"];

@@ -1,0 +1,38 @@
+# trueroot vmtest leg `al2023` (instance trueroot-al2023): the Amazon Linux
+# 2023 KVM image, kernel 6.1, SELinux permissive, BPF-LSM active by default.
+# AWS publishes this image with kernel 6.1 only; the 6.12 and 6.18 kernels
+# AL2023 also offers are not tested by this leg.
+# The kernel panics on an oops and reboots after 5 s, so a kernel bug shows
+# here as a lost ssh connection, not as a failed scenario.
+# cloud-init reads Lima's `cidata` disk through NoCloud, as AWS documents for
+# KVM; Lima creates its own user, so the image's `ec2-user` is never made.
+# Digest from the official checksum file:
+#   https://cdn.amazonlinux.com/al2023/os-images/2023.12.20261219.0/kvm/SHA256SUMS
+minimumLimaVersion: 2.0.0
+vmType: qemu
+images:
+- location: "https://cdn.amazonlinux.com/al2023/os-images/2023.12.20261219.0/kvm/al2023-kvm-2023.12.20261219.0-kernel-6.1-x86_64.xfs.gpt.qcow2"
+  arch: x86_64
+  digest: "sha256:b6cecd47f1f5c4012c490d6a975fa6135e71eb603b73793d8be6c7163ebd02ff"
+cpus: 4
+memory: 4GiB
+# Mask 5-level paging: the launch guard's page walk is 4-level only, and a
+# guest that lists `la57` is refused the guard (audit, "5-level paging").
+# A GitHub runner's CPU passed `la57` through to the fedora guest
+# (CI run 46824142669), so every leg masks it to always test enforce.
+vmOpts:
+  qemu:
+    cpuType:
+      x86_64: "host,-la57"
+# No host mounts and no containerd: binaries are copied in with `limactl copy`.
+mounts: []
+containerd:
+  system: false
+  user: false
+# Forward no guest ports to the host (0.0.0.0 with guestIPMustBeZero false
+# matches every bound address, so Lima's 127.0.0.1 fallback never applies).
+portForwards:
+- guestIP: 0.0.0.0
+  guestIPMustBeZero: false
+  proto: any
+  ignore: true

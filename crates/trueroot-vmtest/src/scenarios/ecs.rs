@@ -102,7 +102,7 @@ fn status_cli(ctx: &Ctx) -> (i32, String) {
 }
 
 /// The exit code of `trueroot status` for a healthy pipeline: 0 at T2, 1 on
-/// a leg below T2 (`ubuntu2404-nolsm`), which exits 1 regardless.
+/// a leg below T2 (`T1_LEGS`), which exits 1 regardless.
 fn healthy_code(ctx: &Ctx) -> Result<i32> {
     Ok(i32::from(ctx.status_json()?["tier"] != "T2"))
 }

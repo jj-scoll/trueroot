@@ -32,6 +32,8 @@ pub mod engine;
 #[cfg(test)]
 mod linpeas_pack;
 pub mod load;
+#[cfg(test)]
+mod server_packs;
 pub mod view;
 #[cfg(test)]
 mod web_pack;

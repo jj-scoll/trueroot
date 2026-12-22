@@ -24,14 +24,16 @@ use anyhow::{Context, Result, bail};
 const USAGE: &str = "usage:
   cargo xtask dist [--target x86_64-unknown-linux-musl|aarch64-unknown-linux-musl]
   cargo xtask size [--target x86_64-unknown-linux-musl|aarch64-unknown-linux-musl]
-  cargo xtask vmtest --distro <fedora|debian12|ubuntu2404|ubuntu2404-nolsm|alma9|all> [--scenario <name|all>] [--jobs N] [--shards N] [--changed [<base>]] [--keep] [--prebuilt <dir>]
+  cargo xtask vmtest --distro <leg|list|all> [--scenario <name|all>] [--jobs N] [--shards N] [--changed [<base>]] [--keep] [--prebuilt <dir>]
   cargo xtask bench --distro <leg|list|all> [--workload <name|all|p7|calibration>] [--arms off,audit] [--reps N] [--label <name>] [--keep]
   cargo xtask dogfood-report --host <user@host> [--since 7d] [--ssh-config <path>]
   cargo xtask failure-table-check
   cargo xtask sigma-boundary-check
   cargo xtask test-switch-check <binary>
 
-  --distro takes one leg, a comma-separated list (debian12,alma9) or all.
+  --distro takes one leg, a comma-separated list (debian12,alma9) or all. Legs:
+  fedora, debian12, ubuntu2404, ubuntu2404-nolsm, alma9, ubuntu2604, al2023,
+  debian13.
   bench runs one leg at a time on trueroot-bench-<distro>-<tag> instances and
   writes target/bench/<distro>[-<label>].json; it fails when a workload was
   skipped or is invalid, never on an overhead value.
