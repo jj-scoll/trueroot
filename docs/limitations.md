@@ -49,6 +49,31 @@ deliberate trade-off of the Phase 1 design, not a bug. The tag catalogue is
   - PKG_MANAGER, which relaxes policy, is only granted to files whose lookup
     path and target are root-controlled (`~/.nix-profile/bin/dpkg` is
     rejected even though its target is a root-owned store path).
+- **An agent is found only where the catalogue looks.** For root and for
+  each user under `/home` that is `~/.local/bin`, the npm, Nix, bun, pnpm
+  and opencode directories, and the per-version Node directories of nvm,
+  fnm, volta, mise and asdf in their default locations. An agent under a
+  custom `NVM_DIR`, `PNPM_HOME` or npm prefix, installed by mise as its own
+  tool, or in a home outside `/home` runs untagged until its directory is
+  added to `search_paths`.
+- **Files in root's home never get PKG_MANAGER.** They are root-controlled,
+  but a global npm install run by root can create one named `dpkg`, and no
+  system package manager lives there.
+- **Agents that share a name with another tool are tagged only where the
+  file is unmistakable.** `copilot` is also the AWS Copilot CLI, `goose` a
+  database migration tool, `grok` a log-pattern tool and `hermes` a
+  JavaScript engine. GitHub Copilot is found by its npm package, Grok and
+  Hermes by their installers' own directories, and goose only as
+  `npx @aaif/goose` or `goose-tui`. **GitHub Copilot and goose installed by
+  their native installers (`~/.local/bin`, `/usr/local/bin`) run untagged.**
+  The older `q` entry does match by name, so the `q` text-query tool that
+  Debian and Ubuntu package as `python3-q-text-as-data` is tagged AGENT.
+- **The catalogue has limits, so that one user cannot fill it.** A `*` below
+  a home gives at most 128 directories, one home at most 256 files, and all
+  files together at most 2,048 (half the kernel map, because a refresh adds
+  new rows before it removes old ones). Files in homes take at most 256 of
+  the 1,024 (file, unit) rows. Root-controlled files are added first. Past a
+  limit the rest are left out with a `catalogue:` warning.
 - **One class per inode.** `bunx` is a symlink to `bun`, so it shares bun's
   inode and is treated as `node`-class; `bunx <pkg>` is not matched by
   package name.
@@ -170,7 +195,13 @@ deliberate trade-off of the Phase 1 design, not a bug. The tag catalogue is
   `node` would tag a developer's desktop, so an entry names the units the
   file is a runtime in. The shipped catalogue lists Tomcat's JVM in
   `tomcat.service`, `tomcat9.service`, `tomcat10.service` and
-  `tomcat11.service` (from any JDK under `/usr/lib/jvm`); no node entry
+  `tomcat11.service` (from any JDK under `/usr/lib/jvm`), and in the same
+  way Jetty, Solr, ActiveMQ, Openfire, Elasticsearch and Grafana in the
+  units their packages install. Python and Perl servers are left out,
+  because `exec.web-deny` lists both interpreters and would record the
+  server's own starts. Jenkins is left out because its builds run git, ssh
+  and compilers in the same unit. TeamCity, Confluence, GeoServer and Nexus
+  have no packaged unit that was confirmed; append an entry. No node entry
   ships, since node apps have no standard unit name, and the catalogue
   shows the line to append. Where it falls short:
   - The match is on the executable the kernel runs inside the unit, so
