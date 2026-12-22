@@ -18,7 +18,9 @@ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 const STATUS_EXIT: &str = "\
 Exit codes:
   0   daemon alive at tier T2 with a fresh heartbeat
-  1   daemon alive but below T2, or its heartbeat is older than heartbeat_timeout_s
+      (with --expect-tier: at that tier or better)
+  1   daemon alive but below T2 (with --expect-tier: below that tier, or before
+      its first heartbeat), or its heartbeat is older than heartbeat_timeout_s
   3   daemon not running (no status file, or its pid is dead)
   70  other error (unreadable or corrupt status file)
   77  permission denied reading the status file";
@@ -153,6 +155,11 @@ enum Cmd {
         #[cfg(feature = "vm-tests")]
         #[arg(long, hide = true)]
         test_corrupt_page_offset: bool,
+        /// VM tests only: the kernel check says `affected`, whatever the
+        /// kernel.
+        #[cfg(feature = "vm-tests")]
+        #[arg(long, hide = true)]
+        test_affected_kernel: bool,
         /// VM tests only: stands in for the boot id.
         #[cfg(feature = "vm-tests")]
         #[arg(long, hide = true, value_name = "ID")]
@@ -182,6 +189,9 @@ enum Cmd {
     Status {
         #[arg(long)]
         json: bool,
+        /// Exit 0 at this tier or better, instead of only at T2.
+        #[arg(long, value_name = "TIER")]
+        expect_tier: Option<ExpectTier>,
         #[arg(long, default_value = config::DEFAULT_PATH)]
         config: PathBuf,
     },
@@ -452,6 +462,27 @@ Exit codes:
   0   the baseline's hash chain verifies
   70  it does not (the break is printed), or it cannot be read
   77  permission denied: the baseline is root-only, run with sudo";
+
+/// The tiers `status --expect-tier` takes. Tx is not one: nothing runs there.
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum ExpectTier {
+    #[value(name = "T0")]
+    T0,
+    #[value(name = "T1")]
+    T1,
+    #[value(name = "T2")]
+    T2,
+}
+
+impl From<ExpectTier> for trueroot::probe::Tier {
+    fn from(t: ExpectTier) -> Self {
+        match t {
+            ExpectTier::T0 => Self::T0,
+            ExpectTier::T1 => Self::T1,
+            ExpectTier::T2 => Self::T2,
+        }
+    }
+}
 
 #[derive(Subcommand)]
 enum FimCmd {
@@ -737,7 +768,15 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.cmd {
         Cmd::GuardSelftest { .. } | Cmd::Canary { .. } => return ExitCode::SUCCESS,
-        Cmd::Status { json, config } => return run_cli(&config, |c| cli::status::run(c, json)),
+        Cmd::Status {
+            json,
+            expect_tier,
+            config,
+        } => {
+            return run_cli(&config, |c| {
+                cli::status::run(c, json, expect_tier.map(Into::into))
+            });
+        }
         Cmd::Coverage { json, config } => {
             return run_cli(&config, |c| cli::coverage::run(c, json));
         }
@@ -934,6 +973,7 @@ fn main() -> ExitCode {
             test_unresolve_offset,
             test_withhold_page_offset,
             test_corrupt_page_offset,
+            test_affected_kernel,
             test_boot_id,
             test_extra_bprm,
             test_sigma_delay_ms,
@@ -951,6 +991,7 @@ fn main() -> ExitCode {
                 withhold_page_offset: test_withhold_page_offset,
                 corrupt_page_offset: test_corrupt_page_offset,
                 boot_id: test_boot_id,
+                affected_kernel: test_affected_kernel,
                 extra_bprm: test_extra_bprm,
                 sigma_delay_ms: test_sigma_delay_ms,
                 av_crash_marker: test_av_crash_marker,

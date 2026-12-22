@@ -4,8 +4,8 @@ use std::path::Path;
 use aya_obj::btf::{Btf, BtfType, Func, FuncLinkage, FuncProto, Int, IntEncoding};
 use tempfile::TempDir;
 use trueroot::probe::{
-    self, ProbeEnv, ProbeResult, Tier, TierDecision, kernel_changed, kernel_changed_reason,
-    read_facts, select_tier,
+    self, AttachKind, ProbeEnv, ProbeResult, Tier, TierDecision, confirm_tier, kernel_changed,
+    kernel_changed_reason, read_facts, select_tier,
 };
 
 const LSM_FUNC: &str = "bpf_lsm_bprm_check_security";
@@ -83,6 +83,10 @@ fn base() -> ProbeResult {
         lockdown: Some("integrity".into()),
         privileged: true,
         kernel_release: "6.8.0-147-generic".into(),
+        kernel_version: "#147-Ubuntu SMP PREEMPT_DYNAMIC".into(),
+        os_id: "ubuntu".into(),
+        os_version_id: "24.04".into(),
+        arch: "x86_64".into(),
     }
 }
 
@@ -129,7 +133,7 @@ fn t1_when_built_not_active_mentions_lsm_edit() {
 #[test]
 fn t1_when_active_below_floor() {
     let mut p = base();
-    p.kernel = (5, 10, 0);
+    p.kernel = (5, 13, 0);
     let d = select_tier(&p);
     assert_eq!(d.tier, Tier::T1);
     assert!(
@@ -159,12 +163,12 @@ fn tx_without_btf_says_prevention_unavailable() {
 }
 
 #[test]
-fn tx_below_5_8() {
+fn tx_below_5_13() {
     let mut p = base();
     p.kernel = (5, 4, 0);
     let d = select_tier(&p);
     assert_eq!(d.tier, Tier::Tx);
-    assert!(has_reason(&d, "no ring buffer"), "{:?}", d.reasons);
+    assert!(has_reason(&d, "below 5.13"), "{:?}", d.reasons);
 }
 
 #[test]
@@ -256,7 +260,7 @@ fn kernel_garbage_is_zero_and_lands_in_tx() {
     p.kernel = (0, 0, 0);
     let d = select_tier(&p);
     assert_eq!(d.tier, Tier::Tx);
-    assert!(has_reason(&d, "no ring buffer"), "{:?}", d.reasons);
+    assert!(has_reason(&d, "below 5.13"), "{:?}", d.reasons);
 }
 
 // ---------- other facts ----------
@@ -392,7 +396,7 @@ fn empty_tree_never_panics_and_lands_in_tx_with_reasons() {
     let dec = select_tier(&f);
     assert_eq!(dec.tier, Tier::Tx);
     assert!(has_reason(&dec, "prevention unavailable"));
-    assert!(has_reason(&dec, "no ring buffer"));
+    assert!(has_reason(&dec, "below 5.13"));
     assert!(has_reason(&dec, "privilege"));
 }
 
@@ -430,13 +434,13 @@ fn t2_floor_is_exactly_5_14() {
 }
 
 #[test]
-fn ring_buffer_floor_is_exactly_5_8() {
+fn kernel_floor_is_exactly_5_13() {
     let mut p = base();
-    p.kernel = (5, 8, 0);
+    p.kernel = (5, 13, 0);
     p.lsm_list = lsm_without_bpf();
     p.bpf_lsm_built = false;
     assert_eq!(select_tier(&p).tier, Tier::T0);
-    p.kernel = (5, 7, 19);
+    p.kernel = (5, 12, 19);
     assert_eq!(select_tier(&p).tier, Tier::Tx);
 }
 
@@ -460,7 +464,7 @@ fn every_tier_decision_has_a_reason() {
     c.bpf_lsm_built = false;
     cases.push(c);
     let mut c = base();
-    c.kernel = (5, 10, 0);
+    c.kernel = (5, 13, 0);
     cases.push(c);
     cases.push(ProbeResult::default());
     for p in cases {
@@ -564,14 +568,15 @@ fn status_line_t0_is_degraded_and_t2_is_not() {
     assert!(!line.contains("DEGRADED"), "{line}");
 }
 
-// ---------- demotion (the owner's ruling, 2026-11-25) ----------
+// ---------- lockdown and cgroup2 ----------
 
 #[test]
-fn t0_when_lockdown_confidentiality() {
+fn tx_when_lockdown_confidentiality() {
     let mut p = base();
     p.lockdown = Some("confidentiality".into());
     let d = select_tier(&p);
-    assert_eq!(d.tier, Tier::T0, "{:?}", d.reasons);
+    assert_eq!(d.tier, Tier::Tx, "{:?}", d.reasons);
+    assert!(has_reason(&d, "prevention unavailable"), "{:?}", d.reasons);
     assert!(
         has_reason(&d, "lockdown=confidentiality"),
         "{:?}",
@@ -604,28 +609,26 @@ fn t0_when_no_cgroup2() {
     assert!(has_reason(&d, "egress"), "{:?}", d.reasons);
 }
 
+/// Lockdown keeps every program from loading, so it wins over the cgroup2
+/// demotion and over the T1 conditions, and is listed with the other Tx ones.
 #[test]
-fn both_demotions_listed() {
-    let mut p = base();
-    p.cgroup2 = false;
-    p.lockdown = Some("confidentiality".into());
-    let d = select_tier(&p);
-    assert_eq!(d.tier, Tier::T0);
-    assert!(
-        has_reason(&d, "lockdown=confidentiality"),
-        "{:?}",
-        d.reasons
-    );
-    assert!(has_reason(&d, "cgroup2"), "{:?}", d.reasons);
-    assert_eq!(d.reasons.len(), 2, "{:?}", d.reasons);
+fn lockdown_wins_over_the_lower_tiers() {
+    let mut inactive = base();
+    inactive.lsm_list = lsm_without_bpf();
+    let mut no_cgroup2 = base();
+    no_cgroup2.cgroup2 = false;
+    for mut p in [base(), inactive, no_cgroup2] {
+        p.lockdown = Some("confidentiality".into());
+        assert_eq!(select_tier(&p).tier, Tier::Tx);
+        p.btf = false;
+        let d = select_tier(&p);
+        assert_eq!(d.reasons.len(), 2, "{:?}", d.reasons);
+    }
 }
 
-// ---------- demotion ordering (Tx -> demote -> T2 -> T1 -> T0) ----------
-
 #[test]
-fn tx_wins_over_demote() {
+fn tx_wins_over_the_cgroup2_demotion() {
     let mut p = base();
-    p.lockdown = Some("confidentiality".into());
     p.cgroup2 = false;
     p.btf = false;
     assert_eq!(select_tier(&p).tier, Tier::Tx);
@@ -635,25 +638,153 @@ fn tx_wins_over_demote() {
 }
 
 #[test]
-fn demote_wins_over_t1() {
+fn the_cgroup2_demotion_wins_over_t1() {
     let mut inactive = base();
     inactive.lsm_list = lsm_without_bpf();
     let mut below_floor = base();
-    below_floor.kernel = (5, 10, 0);
-    for p in [inactive, below_floor] {
-        let mut a = p.clone();
-        a.cgroup2 = false;
-        let d = select_tier(&a);
+    below_floor.kernel = (5, 13, 0);
+    for mut p in [inactive, below_floor] {
+        p.cgroup2 = false;
+        let d = select_tier(&p);
         assert_eq!(d.tier, Tier::T0, "{:?}", d.reasons);
         assert!(has_reason(&d, "cgroup2"), "{:?}", d.reasons);
-        let mut b = p;
-        b.lockdown = Some("confidentiality".into());
-        let d = select_tier(&b);
-        assert_eq!(d.tier, Tier::T0, "{:?}", d.reasons);
-        assert!(
-            has_reason(&d, "lockdown=confidentiality"),
-            "{:?}",
-            d.reasons
-        );
     }
+}
+
+// ---------- 6.1 before 6.1.54 can skip LSM programs ----------
+
+#[test]
+fn kernels_before_6_1_54_report_that_lsm_programs_can_be_skipped() {
+    let at = |id: &str, kernel: (u32, u32, u32), version: &str| {
+        let mut p = base();
+        p.os_id = id.into();
+        p.kernel = kernel;
+        p.kernel_version = version.into();
+        let d = select_tier(&p);
+        assert_eq!(d.tier, Tier::T2, "{:?}", d.reasons);
+        has_reason(&d, "can skip an LSM program")
+    };
+    assert!(at("nixos", (5, 14, 0), "#1-NixOS SMP"));
+    assert!(at("nixos", (5, 15, 217), "#1-NixOS SMP"));
+    assert!(at("nixos", (6, 0, 19), "#1-NixOS SMP"));
+    assert!(at("nixos", (6, 1, 0), "#1-NixOS SMP"));
+    assert!(at("nixos", (6, 1, 53), "#1-NixOS SMP"));
+    assert!(!at("nixos", (6, 1, 54), "#1-NixOS SMP"));
+    assert!(!at("nixos", (6, 2, 0), "#1-NixOS SMP"));
+    // Debian's release string reads 6.1.0 on every 6.1 kernel.
+    assert!(at(
+        "debian",
+        (6, 1, 0),
+        "#1 SMP Debian 6.1.52-1 (2023-09-07)"
+    ));
+    assert!(!at(
+        "debian",
+        (6, 1, 0),
+        "#1 SMP Debian 6.1.190-1 (2026-10-01)"
+    ));
+}
+
+// ---------- test attach ----------
+
+fn on_arch(arch: &str, kernel: (u32, u32, u32)) -> ProbeResult {
+    let mut p = base();
+    p.arch = arch.into();
+    p.kernel = kernel;
+    p
+}
+
+/// ENOTSUPP, the kernel's own number: what `register_fentry` returns on
+/// arm64 without ftrace direct calls.
+fn enotsupp() -> std::io::Error {
+    std::io::Error::from_raw_os_error(524)
+}
+
+#[test]
+fn aarch64_that_cannot_attach_is_tx_with_the_reason() {
+    for (kernel, hint) in [((6, 1, 0), true), ((6, 12, 0), false)] {
+        for active in [true, false] {
+            let mut p = on_arch("aarch64", kernel);
+            if !active {
+                p.lsm_list = lsm_without_bpf();
+            }
+            let d = confirm_tier(select_tier(&p), &p, |_| Err(enotsupp()));
+            assert_eq!(d.tier, Tier::Tx, "{:?}", d.reasons);
+            assert_eq!(d.reasons.len(), 1, "{:?}", d.reasons);
+            assert!(has_reason(&d, "test attach"), "{:?}", d.reasons);
+            assert!(has_reason(&d, "aarch64"), "{:?}", d.reasons);
+            assert!(has_reason(&d, "524"), "{:?}", d.reasons);
+            assert!(has_reason(&d, "prevention unavailable"), "{:?}", d.reasons);
+            assert_eq!(has_reason(&d, "6.4"), hint, "{:?}", d.reasons);
+        }
+    }
+}
+
+#[test]
+fn a_successful_test_attach_keeps_the_decision() {
+    for arch in ["aarch64", "x86_64"] {
+        for kernel in [(6, 1, 0), (6, 12, 0)] {
+            let p = on_arch(arch, kernel);
+            let want = select_tier(&p);
+            assert_eq!(want.tier, Tier::T2);
+            assert_eq!(confirm_tier(want.clone(), &p, |_| Ok(())), want);
+        }
+    }
+}
+
+/// T1 needs only fentry, so a kernel that refuses just the LSM program is T1.
+#[test]
+fn an_lsm_program_that_cannot_attach_is_t1() {
+    let p = base();
+    let d = confirm_tier(select_tier(&p), &p, |k| match k {
+        AttachKind::Fentry => Ok(()),
+        AttachKind::Lsm => Err(enotsupp()),
+    });
+    assert_eq!(d.tier, Tier::T1, "{:?}", d.reasons);
+    assert!(has_reason(&d, "test attach"), "{:?}", d.reasons);
+}
+
+#[test]
+fn only_the_kinds_the_tier_needs_are_attached() {
+    let kinds = |p: &ProbeResult| {
+        let seen = std::cell::RefCell::new(Vec::new());
+        confirm_tier(select_tier(p), p, |k| {
+            seen.borrow_mut().push(k);
+            Ok(())
+        });
+        seen.into_inner()
+    };
+    assert_eq!(kinds(&base()), [AttachKind::Fentry, AttachKind::Lsm]);
+    let mut t1 = base();
+    t1.lsm_list = lsm_without_bpf();
+    assert_eq!(kinds(&t1), [AttachKind::Fentry]);
+    let mut tx = base();
+    tx.btf = false;
+    assert_eq!(kinds(&tx), []);
+}
+
+// ---------- distribution facts ----------
+
+#[test]
+fn read_facts_reads_the_distribution_and_the_version_string() {
+    let d = full_tree();
+    write(d.path(), "proc/sys/kernel/version", "#147-Ubuntu SMP\n");
+    write(
+        d.path(),
+        "etc/os-release",
+        "NAME=\"Ubuntu\"\nVERSION_ID=\"24.04\"\nID=ubuntu\nID_LIKE=debian\n",
+    );
+    let f = read_facts(&env(&d));
+    assert_eq!(f.kernel_version, "#147-Ubuntu SMP");
+    assert_eq!(
+        (f.os_id.as_str(), f.os_version_id.as_str()),
+        ("ubuntu", "24.04")
+    );
+    assert_eq!(f.arch, std::env::consts::ARCH);
+}
+
+#[test]
+fn a_missing_os_release_is_empty() {
+    let f = read_facts(&env(&full_tree()));
+    assert_eq!((f.os_id.as_str(), f.os_version_id.as_str()), ("", ""));
+    assert_eq!(f.kernel_version, "");
 }

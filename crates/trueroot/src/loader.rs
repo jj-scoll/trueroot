@@ -45,7 +45,7 @@ use crate::config::Config;
 use crate::ebpf_obj::EBPF_OBJ;
 use crate::heartbeat::Heartbeat;
 use crate::integrity;
-use crate::probe::Tier;
+use crate::probe::{AttachKind, Tier};
 use crate::seed;
 use crate::status::{GuardStatus, SelfProtStatus};
 
@@ -179,6 +179,12 @@ impl PinLayout {
     /// containing `.` with EPERM, even for `lstat` (seen on Fedora 7.2).
     pub fn link_dirs(&self) -> [PathBuf; 3] {
         [self.links(), self.links_new(), self.links_old()]
+    }
+
+    /// Every directory that can hold a pin: the links, then the maps.
+    pub fn dirs(&self) -> [PathBuf; 4] {
+        let [links, new, old] = self.link_dirs();
+        [links, new, old, self.maps()]
     }
 }
 
@@ -422,6 +428,8 @@ pub struct TestSwitches {
     pub corrupt_page_offset: bool,
     /// Stands in for the boot id.
     pub boot_id: Option<String>,
+    /// The kernel check says `affected`, whatever the kernel.
+    pub affected_kernel: bool,
     /// `before` or `after`: a second program on `bprm_check_security`.
     pub extra_bprm: Option<String>,
     /// The detection thread sleeps this long per exec event (W6).
@@ -1558,9 +1566,11 @@ impl Loaded {
     }
 }
 
+const BPF_PROG_LOAD: libc::c_long = 5;
 const BPF_OBJ_PIN: libc::c_long = 6;
 const BPF_OBJ_GET: libc::c_long = 7;
 const BPF_OBJ_GET_INFO_BY_FD: libc::c_long = 15;
+const BPF_RAW_TRACEPOINT_OPEN: libc::c_long = 17;
 const BPF_LINK_GET_FD_BY_ID: libc::c_long = 30;
 
 /// `union bpf_attr` as `BPF_OBJ_GET_INFO_BY_FD` reads it.
@@ -1587,6 +1597,40 @@ struct ObjPinAttr {
     file_flags: u32,
 }
 
+/// `union bpf_attr` as `BPF_PROG_LOAD` reads it, up to `attach_btf_id`.
+#[repr(C)]
+#[derive(Default)]
+struct ProgLoadAttr {
+    prog_type: u32,
+    insn_cnt: u32,
+    insns: u64,
+    license: u64,
+    log_level: u32,
+    log_size: u32,
+    log_buf: u64,
+    kern_version: u32,
+    prog_flags: u32,
+    prog_name: [u8; 16],
+    prog_ifindex: u32,
+    expected_attach_type: u32,
+    prog_btf_fd: u32,
+    func_info_rec_size: u32,
+    func_info: u64,
+    func_info_cnt: u32,
+    line_info_rec_size: u32,
+    line_info: u64,
+    line_info_cnt: u32,
+    attach_btf_id: u32,
+}
+
+/// `union bpf_attr` as `BPF_RAW_TRACEPOINT_OPEN` reads it.
+#[repr(C)]
+struct RawTracepointAttr {
+    name: u64,
+    prog_fd: u32,
+    pad: u32,
+}
+
 fn bpf<T>(cmd: libc::c_long, attr: &T) -> io::Result<libc::c_long> {
     // SAFETY: `attr` is a live `bpf_attr` prefix for this command; the size
     // passed is its own, and the kernel requires the rest to be zero.
@@ -1595,6 +1639,71 @@ fn bpf<T>(cmd: libc::c_long, attr: &T) -> io::Result<libc::c_long> {
         return Err(io::Error::last_os_error());
     }
     Ok(r)
+}
+
+/// Runs `load` again, up to 5 times in all, while it fails with `EAGAIN`:
+/// a signal that arrives during verification ends `BPF_PROG_LOAD` that way.
+/// aya's loader does the same.
+fn retry_eagain<T>(mut load: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    for _ in 1..5 {
+        match load() {
+            Err(e) if e.raw_os_error() == Some(libc::EAGAIN) => {}
+            r => return r,
+        }
+    }
+    load()
+}
+
+/// Attaches a program of `kind` that only returns 0, and detaches it again
+/// (`probe::confirm_tier`). It sits for an instant on the exec check, a
+/// function trueroot hooks anyway and few tasks run; 0 lets the exec go on.
+pub fn test_attach(kind: AttachKind) -> io::Result<()> {
+    use aya_obj::generated::{bpf_attach_type, bpf_prog_type};
+
+    let (func, prog_type, attach_type) = match kind {
+        AttachKind::Fentry => (
+            "security_bprm_check",
+            bpf_prog_type::BPF_PROG_TYPE_TRACING,
+            bpf_attach_type::BPF_TRACE_FENTRY,
+        ),
+        AttachKind::Lsm => (
+            "bpf_lsm_bprm_check_security",
+            bpf_prog_type::BPF_PROG_TYPE_LSM,
+            bpf_attach_type::BPF_LSM_MAC,
+        ),
+    };
+    let attach_btf_id = Btf::from_sys_fs()
+        .and_then(|b| b.id_by_type_name_kind(func, aya_obj::btf::BtfKind::Func))
+        .map_err(io::Error::other)?;
+    // `r0 = 0; exit`.
+    let insns: [[u8; 8]; 2] = [[0xb7, 0, 0, 0, 0, 0, 0, 0], [0x95, 0, 0, 0, 0, 0, 0, 0]];
+    // Not `trueroot_*`: that prefix counts the sensor's own programs.
+    let mut prog_name = [0; 16];
+    prog_name[..13].copy_from_slice(b"test_trueroot");
+    let attr = ProgLoadAttr {
+        prog_type: prog_type as u32,
+        insn_cnt: insns.len() as u32,
+        insns: insns.as_ptr() as u64,
+        license: c"GPL".as_ptr() as u64,
+        prog_name,
+        expected_attach_type: attach_type as u32,
+        attach_btf_id,
+        ..ProgLoadAttr::default()
+    };
+    let prog = retry_eagain(|| bpf(BPF_PROG_LOAD, &attr))?;
+    // SAFETY: the kernel returned a new fd that nothing else owns.
+    let prog = unsafe { OwnedFd::from_raw_fd(prog as RawFd) };
+    let link = bpf(
+        BPF_RAW_TRACEPOINT_OPEN,
+        &RawTracepointAttr {
+            name: 0,
+            prog_fd: prog.as_raw_fd() as u32,
+            pad: 0,
+        },
+    )?;
+    // SAFETY: as above. Closing the only fd of the link detaches it.
+    drop(unsafe { OwnedFd::from_raw_fd(link as RawFd) });
+    Ok(())
 }
 
 /// Pins `link` at `path` through a second fd, reopened by link id.
@@ -2343,6 +2452,19 @@ pub fn adopt_or_replace(pins: &PinLayout, new: &mut Loaded) -> io::Result<()> {
     remove_dir_if_exists(&old)
 }
 
+/// Removes the pin directories in `dirs`, in order, and logs each one it
+/// cannot remove. Whether any was there.
+pub(crate) fn remove_pin_dirs(dirs: &[PathBuf]) -> bool {
+    let mut any = false;
+    for dir in dirs.iter().filter(|d| d.exists()) {
+        any = true;
+        if let Err(e) = remove_dir_if_exists(dir) {
+            log::error!("removing {}: {e}", dir.display());
+        }
+    }
+    any
+}
+
 pub(crate) fn remove_dir_if_exists(dir: &Path) -> io::Result<()> {
     match fs::remove_dir_all(dir) {
         Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
@@ -2720,6 +2842,63 @@ mod tests {
         fs::create_dir(t.path().join("elsewhere")).unwrap();
         std::os::unix::fs::symlink(t.path().join("elsewhere"), &dir).unwrap();
         assert_eq!(classify_link_pins(&dir, HELD, fake_pinned_id), all);
+    }
+
+    #[test]
+    fn remove_pin_dirs_takes_all_and_can_run_again() {
+        let t = tempfile::tempdir().unwrap();
+        let p = PinLayout {
+            root: t.path().join("trueroot"),
+        };
+        assert!(!remove_pin_dirs(&p.dirs()), "nothing was pinned");
+
+        let pin_all = || {
+            for d in p.dirs() {
+                fs::create_dir_all(&d).unwrap();
+                fs::write(d.join("pin"), "").unwrap();
+            }
+        };
+        pin_all();
+        assert!(remove_pin_dirs(&p.dirs()));
+        assert_eq!(fs::read_dir(&p.root).unwrap().count(), 0);
+        assert!(!remove_pin_dirs(&p.dirs()), "removed twice");
+
+        // Only the maps left, as after a watchdog pass.
+        fs::create_dir_all(p.maps()).unwrap();
+        assert!(remove_pin_dirs(&p.dirs()));
+        assert!(!p.maps().exists());
+
+        // One that cannot be removed does not keep the others.
+        pin_all();
+        fs::remove_dir_all(p.links()).unwrap();
+        fs::write(p.links(), "not a directory").unwrap();
+        assert!(remove_pin_dirs(&p.dirs()));
+        assert!(!p.maps().exists());
+
+        // At any other Tx the maps stay.
+        fs::remove_file(p.links()).unwrap();
+        pin_all();
+        assert!(remove_pin_dirs(&p.link_dirs()));
+        assert!(p.maps().join("pin").exists() && !p.links().exists());
+    }
+
+    #[test]
+    fn an_interrupted_program_load_is_retried() {
+        let run = |errors: &[i32]| {
+            let mut calls = 0;
+            let r = retry_eagain(|| {
+                calls += 1;
+                match errors.get(calls - 1) {
+                    Some(&e) => Err(io::Error::from_raw_os_error(e)),
+                    None => Ok(()),
+                }
+            });
+            (r.map_err(|e| e.raw_os_error().unwrap()), calls)
+        };
+        assert_eq!(run(&[]), (Ok(()), 1));
+        assert_eq!(run(&[libc::EAGAIN; 4]), (Ok(()), 5));
+        assert_eq!(run(&[libc::EAGAIN; 9]), (Err(libc::EAGAIN), 5));
+        assert_eq!(run(&[libc::EPERM]), (Err(libc::EPERM), 1));
     }
 
     #[test]
