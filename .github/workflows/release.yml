@@ -1,6 +1,10 @@
 # A `v<version>` tag builds the static binaries, packs one archive per
 # target, attests where they were built, and leaves a DRAFT GitHub release:
 # a person reads it, then publishes it.
+#
+# The `gate` job catches a tag on the wrong commit. It cannot stop someone who
+# may push tags and means harm: a tag runs the workflow file of its own
+# commit. A tag ruleset in the repository settings does that.
 name: release
 
 on:
@@ -16,7 +20,25 @@ concurrency:
 # No cache is restored here: other workflows write those caches, and what
 # they hold would end up in a release.
 jobs:
+  # On main, passed CI, and tagged with its own version.
+  gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: release gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/release-gate.sh
+
   build:
+    needs: gate
     runs-on: ubuntu-latest
     timeout-minutes: 180
     permissions:
@@ -35,16 +57,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
-      - name: the tag is the workspace version
-        run: |
-          version=$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' Cargo.toml)
-          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
-            echo "tag $GITHUB_REF_NAME, but Cargo.toml has version $version" >&2
-            exit 1
-          fi
       - uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
         with:
           source-tag: v3.24.5
+      # `xtask dist` would rewrite a stale Cargo.lock.
+      - name: Cargo.lock is up to date
+        run: nix develop -c cargo metadata --locked --format-version 1 >/dev/null
       # Fails if the trueroot it built names a daemon `--test-*` switch.
       - name: build
         run: nix develop -c cargo xtask dist --target "$TARGET"
@@ -58,7 +76,7 @@ jobs:
           esac
       # The aarch64 binary does not run here, so look for the string.
       - name: the binary names this version and commit
-        run: grep -aqF "${GITHUB_REF_NAME#v}+${GITHUB_SHA::12}" "target/$TARGET/release/trueroot"
+        run: grep -aqF "${GITHUB_REF_NAME#v}+$(git rev-parse --short=12 HEAD)" "target/$TARGET/release/trueroot"
       - name: pack
         run: sh packaging/pack.sh "target/$TARGET/release/trueroot" "trueroot-${GITHUB_REF_NAME#v}-$TARGET" dist
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -129,6 +147,8 @@ jobs:
           NOTES
       - name: draft release
         run: |
-          gh release create "$GITHUB_REF_NAME" --draft --verify-tag \
+          prerelease=false
+          case $GITHUB_REF_NAME in *-*) prerelease=true ;; esac
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag --prerelease="$prerelease" \
             --title "trueroot ${GITHUB_REF_NAME#v}" --notes-file notes.md \
             dist/*.tar.gz dist/SHA256SUMS
