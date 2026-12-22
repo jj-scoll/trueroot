@@ -6,10 +6,10 @@ an install script.**
 [![ci](https://github.com/jj-scoll/trueroot/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/jj-scoll/trueroot/actions/workflows/ci.yml)
 
 trueroot is a security agent for Linux. It marks a process when it starts as
-an AI coding agent (`claude`, `codex`, `gemini`, `cursor-agent`) or as a
-package install script (npm, pip, cargo and others). Everything that process
-starts carries the mark too. When a marked process touches your credentials
-or your startup files, trueroot records it, and can block it.
+an AI coding agent (`claude`, `codex`, `gemini`, `cursor-agent` and others)
+or as a package install script (npm, pip, cargo and others). Everything that
+process starts carries the mark too. When a marked process touches your
+credentials or your startup files, trueroot records it, and can block it.
 
 ```mermaid
 flowchart LR
@@ -75,15 +75,26 @@ agent's read of `~/.aws/credentials` is not recorded, so that the aws CLI
 keeps working under an agent. Read
 [docs/limitations.md](docs/limitations.md) before you rely on a rule.
 
+**At the defaults, an intruder who logs in over SSH is barely watched.** The
+shipped rules cover agents, install scripts, web servers and what those
+start. A login shell has none of these tags: trueroot records the programs
+it runs and the addresses it connects to, but no shipped rule matches them.
+File integrity, antivirus, Sigma rules and the alert feed for a log shipper
+are built in but off until you turn them on
+([docs/usage.md](docs/usage.md#off-by-default)).
+
 ## Will it break my machine?
 
 - **Nothing is blocked unless you turn it on.** All shipped rules record
-  only. Blocking takes four separate switches
+  only. Blocking needs four conditions to hold at once
   ([docs/policy.md](docs/policy.md)).
 - **If trueroot dies, it lets go.** A watchdog runs every 10 seconds and
   detaches trueroot from the kernel when the daemon is dead.
-- **The response commands are dry runs** (`kill-lineage`, `freeze`,
-  `isolate`) until the config sets `response_enabled = true`.
+- **Only one response command acts, and it is off by default.**
+  `kill-lineage` is a dry run until the config sets
+  `response_enabled = true`. `freeze`, `thaw` and `isolate` are planned:
+  today they change nothing, whatever the config says
+  ([docs/usage.md](docs/usage.md#response-commands)).
 - **Nothing phones home.** It works with no network or backend. Events go
   to local files.
 - **Its cost is not measured yet.** The benchmark runs so far are within
@@ -91,16 +102,23 @@ keeps working under an agent. Read
   ([docs/benchmarks.md](docs/benchmarks.md)).
 
 [docs/failure-table.md](docs/failure-table.md) lists what happens when each
-part fails, with the VM test that proves each row.
+part fails, with the VM test that proves each row. Two rows, for quarantine
+and network isolation, have no test yet.
 
 ## How it differs
 
 Falco, Tetragon and Tracee already collect events with eBPF, and Tetragon,
-owLSM and Bombini already block with BPF-LSM. Tetragon can already say
-"descendants of binary X can't open Y". What the research behind trueroot
-did not find in any of them is a tag decided when a process starts, from
-the script it runs, its arguments or whether a person is at a terminal,
-then inherited by every descendant and used as the subject of policy
+owLSM and Bombini already block with BPF-LSM. Applying policy to every
+descendant of a process is not new either. Tetragon does it for a binary
+path, [ActPlane](https://github.com/eunomia-bpf/ActPlane) for an executable
+name or path, [KernelEye](https://github.com/rxhtt/kerneleye) for a process
+you name or launch with it, and
+[agent-lock](https://github.com/yeet-src/agent-lock) for a process name.
+
+trueroot also decides the tag from the script a process runs, its arguments
+and whether a person is at a terminal, and uses the same tags for agents,
+package installs, orphaned processes and web servers. We did not find that
+combination in the projects we read, which does not prove that nobody has it
 ([docs/spec.md](docs/spec.md) §1,
 [prior art](docs/research/07-prior-art-reuse.md)).
 
@@ -115,8 +133,12 @@ There are no prebuilt binaries yet, so you build from source, and the build
 needs [Nix](https://nixos.org). You need a Linux kernel of 5.8 or later
 with BTF. Blocking also needs BPF-LSM active and kernel 5.14 or later;
 without it trueroot still records
-([docs/requirements.md](docs/requirements.md)). CI tests x86_64; aarch64
-builds but is not tested.
+([docs/requirements.md](docs/requirements.md)).
+
+CI tests x86_64 only. ARM64 (aarch64) builds exist, but they have never been
+run in a test. Serverless container platforms such as AWS Fargate cannot be
+covered: trueroot has to load programs into the host's kernel, and they do
+not allow that.
 
 ```sh
 nix develop -c cargo xtask dist --target x86_64-unknown-linux-musl
