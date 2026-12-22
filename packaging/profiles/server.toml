@@ -1,6 +1,7 @@
 # trueroot server profile: a small Linux server, watched but never blocked.
 #
-# Install (as root; trueroot refuses rule files that anyone else could
+# From a release archive: ./install.sh --config profiles/server.toml
+# By hand (as root; trueroot refuses rule files that anyone else could
 # change):
 #   install -D -m 0644 -o root -g root server.toml /etc/trueroot/config.toml
 #   the Sigma packs (crates/trueroot/assets/sigma/ in the source tree) to

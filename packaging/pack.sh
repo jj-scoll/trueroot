@@ -1,8 +1,9 @@
 #!/bin/sh
 # Pack a trueroot binary, the systemd units, the config profiles, the Sigma
-# rule packs, the install scripts and the licences into <outdir>/<name>.tar.gz. The archive holds one directory,
-# <name>, whose SHA256SUMS lists every other file in it; install.sh checks
-# that list before it changes a host.
+# rule packs, the install scripts and the licences into
+# <outdir>/<name>.tar.gz. The archive holds one directory, <name>, whose
+# SHA256SUMS lists every other file in it; install.sh checks that list before
+# it changes a host.
 #
 # usage: pack.sh <binary> <name> <outdir>
 set -eu
