@@ -15,6 +15,7 @@ use crate::av::cache::SkipReason;
 use crate::av::manager::ScannerSnapshot;
 use crate::config::{AvMode, AvStrict, Config};
 use crate::detect::SigmaStats;
+use crate::kernel_fix::KernelCheck;
 use crate::sink::EcsStats;
 
 pub const FILE_NAME: &str = "status.json";
@@ -488,6 +489,10 @@ pub struct Status {
     /// `Tier`'s `Display`: `"T2"`, `"T1"`, `"T0"` or `"Tx"`.
     pub tier: String,
     pub reasons: Vec<String>,
+    /// Whether the kernel has the fix for the task storage bug. Absent in
+    /// files written by an older daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel_check: Option<KernelCheck>,
     /// `CLOCK_BOOTTIME` ns of the last heartbeat; 0 before the first.
     pub heartbeat_ns: u64,
     pub hooks_attached: Vec<String>,
