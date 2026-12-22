@@ -24,20 +24,29 @@ pub mod tags {
     /// runtime (`php-fpm -> sh`), and its descendants. Derived at exec
     /// ([`web_spawn`]), never set by a catalogue.
     pub const WEB_SPAWN: u32 = 64;
-    pub const ALL: u32 = 127;
+    /// The process came from an unattended exec of a file a tagged lineage
+    /// wrote, and so do its descendants. Derived at exec, never set by a
+    /// catalogue. Reserved: nothing sets it until the Phase 3 `taint`
+    /// group exists (docs/superpowers/specs/2026-12-09-handoff-tag-addendum.md).
+    pub const HANDOFF: u32 = 128;
+    pub const ALL: u32 = 255;
 
     /// Tags self-protection guards (the self class's rule and the
     /// `selfprot` hooks): every tag of the Phase 0 set but `PKG_MANAGER`,
     /// which upgrades trueroot itself. The web tags are left out on purpose
-    /// in the web-runtime slice 1 (audit only, no new deny).
-    pub const SELF_GUARDED: u32 = AGENT | PKG_INSTALL | AGENT_UNSAFE_LAUNCH | ORPHAN_OF;
+    /// in the web-runtime slice 1 (audit only, no new deny). `HANDOFF` is
+    /// guarded (owner answer 5, 2026-12-10): a root cron payload a tagged
+    /// lineage wrote must not be able to stop trueroot.
+    pub const SELF_GUARDED: u32 = AGENT | PKG_INSTALL | AGENT_UNSAFE_LAUNCH | ORPHAN_OF | HANDOFF;
 
     /// Tags whose holder becomes `ORPHAN_OF` when it is reparented: every
     /// tag but `WEB_RUNTIME`, since a web server that daemonises (a double
-    /// fork at start, as apache2 and nginx do) is reparented by design.
-    /// A process holding only `PKG_MANAGER` still triggers it (owner
-    /// ruling 2026-12-04: unchanged).
-    pub const ORPHAN_TRIGGER: u32 = ALL & !WEB_RUNTIME;
+    /// fork at start, as apache2 and nginx do) is reparented by design,
+    /// and `HANDOFF`, since a forking service does the same and its
+    /// detached children keep `HANDOFF` by inheritance (owner answer 4,
+    /// 2026-12-10). A process holding only `PKG_MANAGER` still triggers it
+    /// (owner ruling 2026-12-04: unchanged).
+    pub const ORPHAN_TRIGGER: u32 = ALL & !(WEB_RUNTIME | HANDOFF);
 
     /// The web-spawn rule, shared by the kernel (`exec.rs` phase 6) and the
     /// seed: the bits an exec adds when the task already holds `tags` and
@@ -65,6 +74,9 @@ pub mod match_kind {
     /// A `WEB_UNITS` row: the executable inside a listed systemd unit
     /// (web-runtime slice 4).
     pub const UNIT: u32 = 7;
+    /// The exec added `HANDOFF` and no catalogue entry hit (Phase 3 slice
+    /// H). Reserved: no program writes it yet.
+    pub const HANDOFF: u32 = 8;
 }
 
 pub mod interp {
@@ -361,11 +373,15 @@ pub mod drop_idx {
     pub const DIR_WALK_TRUNCATED: u32 = 10;
     /// W3: a file-change record the ring buffer had no room for.
     pub const FILE_CHANGE: u32 = 11;
+    /// Phase 3 slice H: the taint program found no exec scratch to pass a
+    /// handoff hit through. Reserved: no program counts into it yet (12
+    /// is left for Phase 3's `TAINT`).
+    pub const HANDOFF_SCRATCH: u32 = 13;
     /// Self-protection: a record of an unguarded lineage's module, kexec or
     /// BPF load, or signal to the daemon ([`crate::self_flag::RECORD_ONLY`]),
     /// that was over [`crate::SELF_RECORD_ONLY_BUDGET`].
-    pub const RECORD_ONLY_LIMITED: u32 = 12;
-    // 13..=15 are free.
+    pub const RECORD_ONLY_LIMITED: u32 = 14;
+    // 12 and 15 are free.
     pub const LEN: u32 = 16;
 }
 

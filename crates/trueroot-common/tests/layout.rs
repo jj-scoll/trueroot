@@ -15,6 +15,7 @@ fn tag_bits_are_distinct_powers_of_two_and_or_to_all() {
         tags::PKG_MANAGER,
         tags::WEB_RUNTIME,
         tags::WEB_SPAWN,
+        tags::HANDOFF,
     ];
     let mut acc = 0u32;
     for t in all {
@@ -23,7 +24,8 @@ fn tag_bits_are_distinct_powers_of_two_and_or_to_all() {
         acc |= t;
     }
     assert_eq!(acc, tags::ALL);
-    assert_eq!(tags::ALL, 127);
+    assert_eq!(tags::HANDOFF, 128);
+    assert_eq!(tags::ALL, 255);
 }
 
 /// Web-runtime slice 1: the self class still guards the Phase 0 tags
@@ -32,13 +34,35 @@ fn tag_bits_are_distinct_powers_of_two_and_or_to_all() {
 #[test]
 fn self_guard_and_orphan_trigger_masks() {
     assert_eq!(
-        tags::SELF_GUARDED,
+        tags::SELF_GUARDED & !tags::HANDOFF,
         tags::AGENT | tags::PKG_INSTALL | tags::AGENT_UNSAFE_LAUNCH | tags::ORPHAN_OF
     );
-    assert_eq!(tags::SELF_GUARDED, 31 & !tags::PKG_MANAGER);
+    assert_eq!(tags::SELF_GUARDED & !tags::HANDOFF, 31 & !tags::PKG_MANAGER);
     assert_ne!(tags::ORPHAN_TRIGGER & tags::PKG_MANAGER, 0);
     assert_ne!(tags::ORPHAN_TRIGGER & tags::WEB_SPAWN, 0);
     assert_eq!(tags::ORPHAN_TRIGGER & tags::WEB_RUNTIME, 0);
+}
+
+/// Phase 3 slice H (owner answers 4 and 5, 2026-12-10): a reparented
+/// process holding only HANDOFF does not become ORPHAN_OF (a forking
+/// service daemonises by design), and the self class guards HANDOFF.
+#[test]
+fn orphan_trigger_excludes_handoff() {
+    assert_eq!(tags::ORPHAN_TRIGGER & tags::HANDOFF, 0);
+    assert_eq!(
+        tags::ORPHAN_TRIGGER,
+        tags::ALL & !(tags::WEB_RUNTIME | tags::HANDOFF)
+    );
+}
+
+#[test]
+fn self_guarded_includes_handoff() {
+    assert_ne!(tags::SELF_GUARDED & tags::HANDOFF, 0);
+    assert_eq!(tags::SELF_GUARDED & tags::PKG_MANAGER, 0);
+    assert_eq!(
+        tags::SELF_GUARDED & (tags::WEB_RUNTIME | tags::WEB_SPAWN),
+        0
+    );
 }
 
 #[test]
@@ -434,7 +458,10 @@ fn phase2_reserved_slots_are_pinned() {
         ],
         [7, 8, 9, 10, 11]
     );
+    // Phase 3 slice H reserves 13 (12 is left for Phase 3's `TAINT`).
+    assert_eq!(drop_idx::HANDOFF_SCRATCH, 13);
     assert_eq!(drop_idx::LEN, 16);
+    assert_eq!(trueroot_common::match_kind::HANDOFF, 8);
 
     assert_eq!(config_idx::POLICY_GEN_B, 4);
     assert_eq!(config_idx::FIM_ENABLED, 5);
@@ -601,6 +628,7 @@ fn self_protection_never_refuses_an_unguarded_lineage() {
     }
     assert!(!self_refuses(0, 1));
     assert!(!self_refuses(tags::PKG_MANAGER, 1));
+    assert!(self_refuses(tags::HANDOFF, 1));
     // A bit no tag has yet is not a guarded one either.
     assert!(!self_refuses(!tags::SELF_GUARDED, 1));
 }
@@ -629,6 +657,35 @@ fn record_only_constants_are_pinned() {
     assert_eq!(self_flag::RECORD_ONLY, 2);
     assert_eq!(self_flag::RECORD_ONLY & self_flag::PROBE_SHAPED, 0);
     assert_eq!(SELF_RECORD_ONLY_BUDGET, 32);
-    assert_eq!(drop_idx::RECORD_ONLY_LIMITED, 12);
+    assert_eq!(drop_idx::RECORD_ONLY_LIMITED, 14);
     assert!(drop_idx::RECORD_ONLY_LIMITED < drop_idx::LEN);
+}
+
+/// Two counters in one slot would add up as one. Read from the source, so a
+/// counter that no test names is checked too.
+#[test]
+fn every_drop_counter_has_a_slot_of_its_own() {
+    use trueroot_common::drop_idx;
+    let src = include_str!("../src/lib.rs");
+    let (_, body) = src.split_once("\npub mod drop_idx {").unwrap();
+    let (body, _) = body.split_once("\n}").unwrap();
+    let mut slots = std::collections::BTreeMap::new();
+    for line in body.lines().map(str::trim) {
+        let Some(def) = line.strip_prefix("pub const ") else {
+            continue;
+        };
+        let (name, slot) = def.trim_end_matches(';').split_once(": u32 = ").unwrap();
+        if name == "LEN" {
+            continue;
+        }
+        let slot: u32 = slot.parse().unwrap();
+        assert!(slot < drop_idx::LEN, "{name} is past LEN");
+        if let Some(other) = slots.insert(slot, name) {
+            panic!("{name} and {other} share slot {slot}");
+        }
+    }
+    assert_eq!(
+        slots.get(&drop_idx::RECORD_ONLY_LIMITED),
+        Some(&"RECORD_ONLY_LIMITED")
+    );
 }

@@ -698,10 +698,12 @@ impl EntityCache {
                 continue;
             }
             if tags_added & bit != 0 {
-                // WEB_SPAWN comes from the web-spawn rule, never from a
-                // catalogue hit, so `own_kind` says nothing about it.
+                // WEB_SPAWN comes from the web-spawn rule and HANDOFF from
+                // the taint of the file exec'd, never from a catalogue hit,
+                // so `own_kind` says nothing about them.
                 let named = match tag {
                     Tag::WebSpawn => Some((MatchKind::WebSpawn, None)),
+                    Tag::Handoff => Some((MatchKind::Handoff, None)),
                     _ => kind_of(own_kind).map(|mk| (mk, self.catalogue_name(own_catalogue))),
                 };
                 if let Some((match_kind, catalogue_id)) = named {
