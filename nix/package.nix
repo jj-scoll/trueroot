@@ -72,6 +72,8 @@ rustPlatform.buildRustPackage {
       ../Cargo.lock
       ../.cargo
       ../crates
+      # trueroot-vmtest embeds the server profile.
+      ../packaging/profiles
       ../xtask
     ];
   };
