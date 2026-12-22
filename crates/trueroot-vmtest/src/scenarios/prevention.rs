@@ -512,7 +512,7 @@ const VMTEST: &str = "/usr/local/bin/trueroot-vmtest";
 /// `except_openers` executable on btrfs (Fedora's root). Named `head`:
 /// nixpkgs coreutils is one multicall binary that dispatches on argv[0]
 /// ("unknown program 'lt-head'"); its own directory keeps it off `PATH`.
-const LT_HEAD: &str = "/run/lt-pm/opener/head";
+pub(super) const LT_HEAD: &str = "/run/lt-pm/opener/head";
 const EACCES: i32 = libc::EACCES;
 
 /// `MODE` is the rules' mode. `w1-cred` also guards moving or linking its

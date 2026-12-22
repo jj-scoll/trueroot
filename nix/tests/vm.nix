@@ -165,7 +165,7 @@ testPkgs.testers.runNixOSTest {
         "L+ /usr/bin/modinfo - - - - /run/current-system/sw/bin/modinfo"
         "L+ /usr/bin/modprobe - - - - /run/current-system/sw/bin/modprobe"
         # The policy scenarios tell openers apart by inode (/usr/bin/cat vs
-        # an `except_openers = ["/usr/bin/head"]`). nixpkgs coreutils is one
+        # an `except_openers` copy of /usr/bin/head). nixpkgs coreutils is one
         # multicall binary, so copies (dispatching on argv[0]), not links.
         "C /usr/bin/cat - - - - ${pkgs.coreutils}/bin/coreutils"
         "C /usr/bin/head - - - - ${pkgs.coreutils}/bin/coreutils"
