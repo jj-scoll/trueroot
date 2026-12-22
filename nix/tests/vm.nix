@@ -179,29 +179,40 @@ testPkgs.testers.runNixOSTest {
     import json
     import re
 
-    def assert_configured_policy_in_force(phase):
+    def assert_configured_policy_in_force(phase, already_active=False):
         # The daemon loads active.toml (else the shipped policy) at start;
-        # the module must then apply services.trueroot.policy. Generations
-        # survive restarts (pinned maps), so "past the start value" is
-        # measured against this invocation's own start load.
+        # the module must then apply services.trueroot.policy, unless that
+        # already is active.toml (already_active). Generations survive
+        # restarts (pinned maps), so "past the start value" is measured
+        # against this invocation's own start load.
         inv = machine.succeed("systemctl show -p InvocationID --value trueroot").strip()
         log = machine.succeed(f"journalctl -b _SYSTEMD_INVOCATION_ID={inv} -o cat")
         applied = [int(g) for g in re.findall(r"applied: generation (\d+)", log)]
         assert applied, f"{phase}: no policy load logged:\n{log}"
         st = json.loads(machine.succeed("trueroot status --json"))["status"]["policy"]
         assert st["last_error"] is None, f"{phase}: policy error: {st['last_error']}"
-        assert st["generation"] > applied[0], (
-            f"{phase}: generation {st['generation']} is still the start load's "
-            f"{applied[0]}: services.trueroot.policy was not applied"
-        )
+        if already_active:
+            assert "/active.toml applied: generation" in log, (
+                f"{phase}: the start load did not take active.toml:\n{log}"
+            )
+            assert applied == [st["generation"]], (
+                f"{phase}: generation {st['generation']}, but the loads were {applied}"
+            )
+        else:
+            assert st["generation"] > applied[0], (
+                f"{phase}: generation {st['generation']} is still the start load's "
+                f"{applied[0]}: services.trueroot.policy was not applied"
+            )
         machine.succeed("cmp ${policy} /var/lib/trueroot/policy/active.toml")
-        # The extra rule is live: an AGENT open of its object is reported.
-        machine.succeed("lt-agent -c 'cat /var/lib/trueroot-fixture/secret >/dev/null'")
-        machine.wait_until_succeeds(
-            "grep -h policy_match /var/log/trueroot/ecs/events-*.jsonl"
-            " | grep -q audit.nixos-fixture",
-            timeout=15,
+        # The extra rule is live: an AGENT open of its object is reported,
+        # and not only by a daemon that ran before.
+        matches = (
+            "cat /var/log/trueroot/ecs/events-*.jsonl"
+            " | grep policy_match | grep -c audit.nixos-fixture || true"
         )
+        before = int(machine.succeed(matches))
+        machine.succeed("lt-agent -c 'cat /var/lib/trueroot-fixture/secret >/dev/null'")
+        machine.wait_until_succeeds(f"test $({matches}) -gt {before}", timeout=15)
 
     machine.wait_for_unit("trueroot")
     machine.wait_until_succeeds("trueroot status | grep -q 'tier: T2'", timeout=60)
@@ -282,7 +293,7 @@ testPkgs.testers.runNixOSTest {
         # The unit is active before the daemon has loaded: ExecStartPost has
         # nothing to wait for when active.toml already is the policy.
         machine.wait_until_succeeds("trueroot status | grep -q 'tier: T2'", timeout=60)
-        assert_configured_policy_in_force("watchdog restart")
+        assert_configured_policy_in_force("watchdog restart", already_active=True)
         assert int(machine.succeed(unpins)) == unpins_before, "the links were unpinned"
         print("ok nixos_frozen_daemon_restarted")
 
