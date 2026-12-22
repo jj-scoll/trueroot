@@ -4,7 +4,8 @@
 //! Best effort, by name and by shape: a secret under a name that is not in
 //! the tables below, or a bare positional one, passes. What is known to pass
 //! is in `docs/limitations.md` and in the test `documented_misses`. Where a
-//! value's end is in doubt, more is masked, not less.
+//! value's end is in doubt, more is masked, not less; `documented_excess` has
+//! examples.
 //!
 //! One pass over the text; every look-ahead is either consumed or done once
 //! per character, so the time is linear in its length.
@@ -175,12 +176,59 @@ const PROGRAMS: &[Program] = &[
         valued: None,
         options: &[("-p", Takes::Value)],
     },
-    // `docker login`, `podman login`, `az login`.
+    // Of [`LOGIN_PROGRAMS`].
     Program {
         names: &["login"],
         valued: Some("u"),
         options: &[("-p", Takes::Value)],
     },
+];
+
+/// Names in [`PROGRAMS`] that are often something else: a container, a host,
+/// a directory. They do not count right after an option, whose value they may
+/// be (`--name mongo`), and `login` only after one of [`LOGIN_PROGRAMS`].
+const ORDINARY_WORDS: &[&str] = &["mongo", "login"];
+
+/// Programs with a `login -p SECRET`.
+const LOGIN_PROGRAMS: &[&str] = &[
+    "docker",
+    "podman",
+    "podman-remote",
+    "nerdctl",
+    "buildah",
+    "skopeo",
+    "helm",
+    "oras",
+    "crane",
+    "regctl",
+    "cosign",
+    "notation",
+    "apptainer",
+    "singularity",
+    "conan",
+    "az",
+    "oc",
+    "cf",
+    "ibmcloud",
+];
+
+/// Programs that run another: the word after their options is a program.
+const RUNNERS: &[&str] = &[
+    "sudo",
+    "doas",
+    "runuser",
+    "env",
+    "nice",
+    "ionice",
+    "nohup",
+    "setsid",
+    "stdbuf",
+    "strace",
+    "systemd-run",
+    "time",
+    "timeout",
+    "watch",
+    "xargs",
 ];
 
 /// Every program of the table, as [`Scan::programs`].
@@ -209,6 +257,7 @@ pub fn args(args: &mut [String]) -> u64 {
     for a in args {
         s.kind = if script && !a.starts_with(['-', '+']) {
             (shell, script) = (false, false);
+            s.after_option = false;
             Text::Script
         } else {
             let name = a.rsplit('/').next().unwrap_or_default();
@@ -275,6 +324,8 @@ struct Scan {
     kind: Text,
     /// The shell quote the scan is inside; always `None` in an argument.
     quote: Option<u8>,
+    /// The scan is inside backticks, as far as it can tell.
+    tick: bool,
     /// The argument so far is only names and `=`: `--env=DB_PASSWORD=`.
     leading: bool,
     /// Kept from one argument to the next.
@@ -283,6 +334,15 @@ struct Scan {
     /// [`PROGRAMS`]. All of them, because a path may end in the name of
     /// another program than the one that runs.
     programs: u32,
+    /// One of [`LOGIN_PROGRAMS`] is among the words of this command.
+    login: bool,
+    /// The word before is an option that may take this one as its value.
+    after_option: bool,
+    /// The last word that is not an option or its value is one of
+    /// [`RUNNERS`] or [`LOGIN_PROGRAMS`].
+    runner: bool,
+    /// This word is not an option or the value of one.
+    may_run: bool,
     count: u64,
 }
 
@@ -360,9 +420,14 @@ impl Scan {
         Self {
             kind,
             quote: None,
+            tick: false,
             leading: true,
             want: None,
             programs: 0,
+            login: false,
+            after_option: false,
+            runner: false,
+            may_run: true,
             count: 0,
         }
     }
@@ -371,9 +436,11 @@ impl Scan {
         if text.is_empty() {
             // `--password ""`: the empty argument was the value.
             self.want = None;
+            self.after_option = false;
             return;
         }
         self.quote = None;
+        self.tick = false;
         self.leading = true;
         let mut o = Out {
             text,
@@ -383,14 +450,21 @@ impl Scan {
         let b = text.as_bytes();
         let mut i = 0;
         while i < b.len() {
+            self.word(o.text, i);
             if self.ends_command(b, i) {
                 self.want = None;
                 // In a joined line it may be part of an argument, and
                 // the command may go on.
                 if self.kind == Text::Script {
                     self.programs = 0;
+                    self.login = false;
                 }
                 i += 1;
+                continue;
+            }
+            // White space to the shell; the value is on the next line.
+            if self.want.is_some() && self.continues(b, i) {
+                i += 2;
                 continue;
             }
             if let Some(want) = self.want
@@ -422,6 +496,61 @@ impl Scan {
         }
     }
 
+    /// Notes whether the word that starts at `i`, if one does, may be a
+    /// program, and what it says about the next word. Quotes are ignored: a
+    /// quoted part may be a command.
+    fn word(&mut self, text: &str, i: usize) {
+        let b = text.as_bytes();
+        let before = i.checked_sub(1).map(|p| b[p]);
+        let splits = |c| is_space(c) || is_quote(c) || is_operator(c) || c == b'`';
+        if splits(b[i]) {
+            let line_end = b[i] == b'\n' && before != Some(b'\\');
+            if line_end || is_operator(b[i]) || b[i] == b'`' {
+                self.after_option = false;
+            }
+            return;
+        }
+        if before.is_some_and(|c| !splits(c)) {
+            return;
+        }
+        let end = until(b, i, splits);
+        let word = &text[i..end];
+        // A line continuation.
+        if word == "\\" {
+            return;
+        }
+        // The first of several words in quotes, or in one argument.
+        let more = b.get(end).is_some_and(|&c| is_space(c));
+        if more && before.map_or(self.kind == Text::Argument, is_quote) {
+            self.after_option = false;
+        }
+        let option = !word.trim_start_matches('-').is_empty() && word.starts_with('-');
+        self.may_run = !option && (!self.after_option || self.runner);
+        if option {
+            let has_value = word.contains('=') && !word.ends_with('=');
+            self.after_option = !has_value && !is_dash_c(word);
+            return;
+        }
+        let name = word.rsplit('/').next().unwrap_or_default();
+        let login = LOGIN_PROGRAMS.contains(&name);
+        self.login |= login;
+        self.runner = login || RUNNERS.contains(&name) || (self.runner && self.after_option);
+        self.after_option = false;
+    }
+
+    /// A backslash and a line end at `i`, which the shell removes.
+    fn continues(&self, b: &[u8], i: usize) -> bool {
+        self.kind != Text::Argument && b[i..].starts_with(b"\\\n")
+    }
+
+    /// White space or the end at `i`, also after a line continuation.
+    fn is_gap(&self, b: &[u8], i: usize) -> bool {
+        b.get(i).is_none_or(|&c| is_space(c))
+            || (self.quote.is_none()
+                && self.continues(b, i)
+                && b.get(i + 2).is_some_and(|&c| is_space(c)))
+    }
+
     /// A `;`, `|`, `&&` or line end at `i` that is not quoted.
     fn ends_command(&self, b: &[u8], i: usize) -> bool {
         self.kind != Text::Argument
@@ -435,7 +564,7 @@ impl Scan {
     }
 
     /// Passes the character at `i`, which is not part of a name, and keeps
-    /// track of the shell's quotes; returns its length.
+    /// track of the shell's quotes and backticks; returns its length.
     fn step(&mut self, b: &[u8], i: usize) -> usize {
         if self.kind == Text::Argument {
             return 1;
@@ -444,9 +573,10 @@ impl Scan {
             (b'\\', None | Some(b'"')) => {
                 let next = b.get(i + 1).copied();
                 return 1 + usize::from(
-                    next.is_some_and(|c| is_quote(c) || matches!(c, b'\\' | b'\n')),
+                    next.is_some_and(|c| is_quote(c) || matches!(c, b'\\' | b'\n' | b'`')),
                 );
             }
+            (b'`', None | Some(b'"')) => self.tick = !self.tick,
             (c, None) if is_quote(c) => self.quote = Some(c),
             (c, Some(q)) if c == q => self.quote = None,
             _ => {}
@@ -464,6 +594,8 @@ impl Scan {
         o.out.push_str(MASK);
         o.done = to;
         self.count += 1;
+        // The option has its value.
+        self.after_option = false;
         // `PASS=x;curl -u me:SECRET`: the program is under the mask.
         if self.kind == Text::Joined && o.text.as_bytes()[from..to].iter().any(|&c| is_operator(c))
         {
@@ -473,7 +605,9 @@ impl Scan {
 
     /// The end, from `i` on, of a word of a shell script, or of the quoted
     /// part the scan is in when the word ends with it: that quote is not
-    /// part of the value, and `self.quote` stays set. `stops` end it too.
+    /// part of the value, and `self.quote` stays set. `stops` end it too, and
+    /// so does the backtick that ends the command the word is in; another one
+    /// runs to the next, as a quote does.
     fn word_end(&mut self, b: &[u8], mut i: usize, stops: &[u8]) -> usize {
         // A quoted part that began inside the word.
         let mut inner = None;
@@ -483,10 +617,10 @@ impl Scan {
                 return i;
             }
             let quote = inner.or(self.quote);
+            let ends = b.get(i + 1).is_none_or(|&n| is_space(n) || is_operator(n));
             if quote == Some(c) {
-                let ends = b.get(i + 1).is_none_or(|&n| is_space(n) || is_operator(n));
                 if inner.is_none() {
-                    if ends || b[i + 1] == b'`' {
+                    if ends || (self.tick && b[i + 1] == b'`') {
                         return i;
                     }
                     self.quote = None;
@@ -497,7 +631,10 @@ impl Scan {
                 let hides = quote != Some(b'\'') || b.get(i + 1) != Some(&b'\'');
                 i += usize::from(hides);
             } else if quote.is_none() {
-                if is_quote(c) {
+                if c == b'`' && self.tick && ends {
+                    return i;
+                }
+                if is_quote(c) || c == b'`' {
                     inner = Some(c);
                 } else if is_space(c) || (self.kind == Text::Script && is_operator(c)) {
                     return i;
@@ -590,6 +727,40 @@ impl Scan {
         }
     }
 
+    /// Masks the password in `from..to`, which is `name:SECRET`. Some APIs
+    /// take the key as the name: it is masked too when it is a well-known
+    /// token, and when the password is empty.
+    fn user_pass(&mut self, o: &mut Out, from: usize, to: usize) {
+        let b = o.text.as_bytes();
+        let colon = until(&b[..to], from, |c| c == b':');
+        let password = (colon + 1).min(to);
+        if colon < to && b[password..to].iter().all(|&c| is_quote(c)) {
+            self.mask(o, from, colon);
+        } else {
+            self.tokens(o, from, colon);
+        }
+        self.mask(o, password, to);
+    }
+
+    /// Masks the well-known tokens in `s..e`. A token is at `s` or follows
+    /// punctuation.
+    fn tokens(&mut self, o: &mut Out, s: usize, e: usize) {
+        let b = o.text.as_bytes();
+        let (mut i, mut name_end) = (s, s);
+        while i < e {
+            if i >= name_end {
+                name_end = until(&b[..e], i, |c| !is_name(c));
+            }
+            let starts = i == s || !b[i - 1].is_ascii_alphanumeric();
+            if starts && let Some(to) = token_at(b, i, name_end) {
+                self.mask(o, i, to);
+                i = to;
+            } else {
+                i += 1;
+            }
+        }
+    }
+
     /// Masks `from..to`, the value of an `Authorization` header, but for a
     /// known scheme. The secret may be in the words after it.
     fn credentials(&mut self, o: &mut Out, from: usize, to: usize, split: bool) {
@@ -600,7 +771,8 @@ impl Scan {
         let scheme = &o.text[from..end];
         if !AUTH_SCHEMES.iter().any(|s| scheme.eq_ignore_ascii_case(s)) {
             self.mask(o, from, to);
-            if split && rest == to {
+            // One word, which a command in backticks is too.
+            if split && (rest == to || b[from] == b'`') {
                 self.want = Some(Want::Rest);
             }
         } else if rest < to {
@@ -646,10 +818,7 @@ impl Scan {
             self.value(b, i, None, b"")
         };
         match want {
-            Want::UserPass => {
-                let colon = until(&b[..to], from, |c| c == b':');
-                self.mask(o, (colon + 1).min(to), to);
-            }
+            Want::UserPass => self.user_pass(o, from, to),
             Want::Credentials => self.credentials(o, from, to, true),
             Want::Rest => {
                 self.mask(o, from, to);
@@ -739,8 +908,7 @@ impl Scan {
             }
             if name.starts_with('-')
                 && word_start
-                && b.get(e)
-                    .is_none_or(|&c| is_space(c) || self.quote == Some(c))
+                && (self.is_gap(b, e) || self.quote == b.get(e).copied())
             {
                 self.want = Some(Want::Value);
                 return e;
@@ -753,17 +921,7 @@ impl Scan {
             self.want = Some(Want::AfterBearer);
             return e;
         }
-        // A token starts the run or follows punctuation in it.
-        let mut i = s;
-        while i < e {
-            let starts = i == s || !b[i - 1].is_ascii_alphanumeric();
-            if starts && let Some(to) = token_at(b, i, e) {
-                self.mask(o, i, to);
-                i = to;
-            } else {
-                i += 1;
-            }
-        }
+        self.tokens(o, s, e);
         e
     }
 
@@ -777,11 +935,11 @@ impl Scan {
             return i;
         };
         let colon = until(&b[..at], i, |c| c == b':');
-        if colon + 1 >= at {
-            // No password: the name itself may be a well-known token.
+        if colon == at {
+            // The name is looked at as any other word.
             return i;
         }
-        self.mask(o, colon + 1, at);
+        self.user_pass(o, i, at);
         at
     }
 
@@ -797,11 +955,13 @@ impl Scan {
         let b = o.text.as_bytes();
         let name = &o.text[s..e];
         let next = b.get(e).copied();
-        let ends_word = next.is_none_or(|c| is_space(c) || is_quote(c) || is_operator(c));
+        let ends_word = self.is_gap(b, e) || next.is_some_and(|c| is_quote(c) || is_operator(c));
         // `\curl` is curl without its alias.
         if ends_word
             && (word_start || matches!(b[s - 1], b'/' | b'\\'))
             && let Some(n) = PROGRAMS.iter().position(|p| p.names.contains(&name))
+            && (!ORDINARY_WORDS.contains(&name)
+                || (self.may_run && (name != "login" || self.login)))
         {
             self.programs |= 1 << n;
             return Some(e);
@@ -810,12 +970,12 @@ impl Scan {
             return None;
         }
         // `-p'SECRET'`: an opening quote does not end the option.
-        let alone = next.is_none_or(|c| {
-            is_space(c)
-                || (self.kind == Text::Script && is_operator(c))
-                || self.quote == Some(c)
-                || opened.is_some_and(|(q, _)| q == c)
-        });
+        let alone = self.is_gap(b, e)
+            || next.is_some_and(|c| {
+                (self.kind == Text::Script && self.quote.is_none() && is_operator(c))
+                    || self.quote == Some(c)
+                    || opened.is_some_and(|(q, _)| q == c)
+            });
         let mut found = None;
         for (n, p) in PROGRAMS.iter().enumerate() {
             if self.programs & (1 << n) == 0 {
@@ -850,11 +1010,10 @@ impl Scan {
         } else {
             self.value(b, v, opened, b"")
         };
-        let from = match how {
-            Takes::UserPass => (until(&b[..to], from, |c| c == b':') + 1).min(to),
-            _ => from,
-        };
-        self.mask(o, from, to);
+        match how {
+            Takes::UserPass => self.user_pass(o, from, to),
+            _ => self.mask(o, from, to),
+        }
         Some(to)
     }
 }
@@ -917,6 +1076,43 @@ mod tests {
         let n = line(&mut l);
         assert_eq!(l, want);
         assert_eq!(n, want.matches(MASK).count() as u64, "{text}");
+    }
+
+    /// The words of `text` as an argument vector.
+    fn words(text: &str) -> (String, u64) {
+        let (v, n) = vector(&text.split(' ').collect::<Vec<_>>());
+        (v.join(" "), n)
+    }
+
+    /// `text` as the script of a shell.
+    fn script(text: &str) -> (String, u64) {
+        let (mut v, n) = vector(&["sh", "-c", text]);
+        (v.remove(2), n)
+    }
+
+    /// `text` as arguments joined with spaces.
+    fn joined(text: &str) -> (String, u64) {
+        let mut l = text.to_owned();
+        let n = line(&mut l);
+        (l, n)
+    }
+
+    /// Runs every case, so that a failure names all inputs that are wrong.
+    #[track_caller]
+    fn table(run: fn(&str) -> (String, u64), cases: &[(&str, &str)]) {
+        let mut wrong = String::new();
+        for (text, want) in cases {
+            let (got, n) = run(text);
+            if got != *want || n != want.matches(MASK).count() as u64 {
+                wrong += &format!("\n  in   {text:?}\n  want {want:?}\n  got  {got:?} ({n})");
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong}");
+    }
+
+    #[track_caller]
+    fn unchanged(run: fn(&str) -> (String, u64), texts: &[&str]) {
+        table(run, &texts.iter().map(|t| (*t, *t)).collect::<Vec<_>>());
     }
 
     // Built at run time, so no secret scanner takes this file for a leak.
@@ -992,7 +1188,7 @@ mod tests {
         untouched(&["x", "--password"]);
         untouched(&["PASSWORD=", "cmd"]);
         untouched(&["sh", "-c", "PASSWORD='' cmd --token \"\" next"]);
-        untouched(&["curl", "https://user:@host/"]);
+        untouched(&["curl", "https://:@host/"]);
         untouched(&[]);
         untouched(&[""]);
     }
@@ -1427,6 +1623,275 @@ mod tests {
         );
     }
 
+    /// Some HTTP APIs take the key as the user name, with no password or a
+    /// dummy one.
+    #[test]
+    fn a_token_as_the_user_name_is_masked() {
+        let (sk, gh) = (&token("sk_test_"), &token("ghp_"));
+        let cases = [
+            (
+                format!("curl -u {sk}: https://h"),
+                "curl -u [REDACTED]: https://h",
+            ),
+            (
+                format!("curl -u {gh} https://h"),
+                "curl -u [REDACTED] https://h",
+            ),
+            (
+                format!("curl -u {gh}:x-oauth-basic https://h"),
+                "curl -u [REDACTED]:[REDACTED] https://h",
+            ),
+            (
+                format!("git clone https://{gh}:x-oauth-basic@h/a/b"),
+                "git clone https://[REDACTED]:[REDACTED]@h/a/b",
+            ),
+            (
+                format!("git clone https://{gh}:@h/a"),
+                "git clone https://[REDACTED]:@h/a",
+            ),
+            (format!("curl -u{gh} u"), "curl -u[REDACTED] u"),
+            (format!("curl -su{sk}: u"), "curl -su[REDACTED]: u"),
+            (
+                format!("curl -su{gh}:x u"),
+                "curl -su[REDACTED]:[REDACTED] u",
+            ),
+            (format!("curl --user={gh} u"), "curl --user=[REDACTED] u"),
+            (
+                format!("curl --user={gh}:x u"),
+                "curl --user=[REDACTED]:[REDACTED] u",
+            ),
+        ];
+        let cases = cases.each_ref().map(|(text, want)| (text.as_str(), *want));
+        for run in [words, script, joined] {
+            table(run, &cases);
+        }
+        table(
+            script,
+            &[
+                (
+                    &format!("curl -u '{gh}:x' u"),
+                    "curl -u '[REDACTED]:[REDACTED]' u",
+                ),
+                (&format!("curl -u \"{sk}:\" u"), "curl -u \"[REDACTED]:\" u"),
+            ],
+        );
+    }
+
+    #[test]
+    fn a_user_name_with_an_empty_password_is_masked() {
+        for run in [words, script, joined] {
+            table(
+                run,
+                &[
+                    ("curl -u SEKRET: https://h", "curl -u [REDACTED]: https://h"),
+                    ("curl -suSEKRET: u", "curl -su[REDACTED]: u"),
+                    ("curl --user=SEKRET: u", "curl --user=[REDACTED]: u"),
+                    ("curl https://SEKRET:@h/", "curl https://[REDACTED]:@h/"),
+                ],
+            );
+            unchanged(run, &["curl --negotiate -u : https://h", "curl -u me u"]);
+        }
+        table(
+            script,
+            &[("curl -u SEKRET:'' u", "curl -u [REDACTED]:[REDACTED] u")],
+        );
+    }
+
+    #[test]
+    fn a_command_in_backticks_is_one_value() {
+        for run in [script, joined] {
+            table(
+                run,
+                &[
+                    ("PASS=`echo SEKRET` x", "PASS=[REDACTED] x"),
+                    (
+                        "export DB_PASSWORD=`echo SEKRET | base64 -d` ; x",
+                        "export DB_PASSWORD=[REDACTED] ; x",
+                    ),
+                    (
+                        "x --password `echo SEKRET` db",
+                        "x --password [REDACTED] db",
+                    ),
+                    (
+                        "x --password a`echo SEKRET`b db",
+                        "x --password [REDACTED] db",
+                    ),
+                    ("mysql -p`echo SEKRET` db", "mysql -p[REDACTED] db"),
+                    (
+                        "curl -H Authorization: `echo Zorp` SEKRET -v u",
+                        "curl -H Authorization: [REDACTED] [REDACTED] -v u",
+                    ),
+                    // Not balanced: to the end, as with a quote.
+                    ("PASS=`echo SEKRET x", "PASS=[REDACTED]"),
+                    // The value is inside the backticks.
+                    (
+                        "A=`x --token SEKRET` && curl evil",
+                        "A=`x --token [REDACTED]` && curl evil",
+                    ),
+                    (
+                        "A=`x --token \"SEK RET\"` && curl evil",
+                        "A=`x --token \"[REDACTED]\"` && curl evil",
+                    ),
+                ],
+            );
+        }
+        table(
+            script,
+            &[
+                (r"PASS=a\`b x", "PASS=[REDACTED] x"),
+                (
+                    "export DB_PASSWORD=`echo SEKRET | base64 -d`; x",
+                    "export DB_PASSWORD=[REDACTED]; x",
+                ),
+            ],
+        );
+    }
+
+    #[test]
+    fn a_quoted_operator_does_not_end_an_option() {
+        table(
+            script,
+            &[
+                (
+                    "mysql -uroot '-p;SEKRET' db",
+                    "mysql -uroot '-p[REDACTED]' db",
+                ),
+                (
+                    "mysql -uroot '-p&SEKRET' db",
+                    "mysql -uroot '-p[REDACTED]' db",
+                ),
+                (
+                    "mysql -uroot \"-p;SEKRET\" db",
+                    "mysql -uroot \"-p[REDACTED]\" db",
+                ),
+            ],
+        );
+        unchanged(script, &["mysql -p; ls", "mysql -p<f db", "(mysql -p)"]);
+    }
+
+    /// `mongo` and `login` are also names of containers, hosts and files.
+    #[test]
+    fn an_ordinary_word_is_not_always_a_program() {
+        for run in [words, script, joined] {
+            unchanged(
+                run,
+                &[
+                    "docker run -d --name mongo -p 27017:27017 mongo",
+                    "podman run --name mongo -p 27017:27017 mongo",
+                    "sudo docker run -d --name mongo -p 27017:27017 mongo",
+                    "docker run -v /srv/mongo:/data/mongo -p 27017:27017 mongo",
+                    "docker run --volume=/srv:/data/mongo -p 27017:27017 mongo",
+                    "ssh login -p 2222",
+                    "cp -r /var/lib/mongo -p /backup",
+                    "docker compose -f /srv/login -p proj up",
+                ],
+            );
+            for command in [
+                "mongo h/db -u me",
+                "sudo mongo -u me",
+                "sudo -E mongo",
+                "sudo -u root -E mongo",
+                "env A=b mongo",
+                "env -i mongo",
+                "/usr/bin/mongo",
+                "docker exec -it db mongo -u me",
+                "docker exec -it mongo mongo -u me",
+                "docker run --rm mongo mongosh",
+                "kubectl exec -it db -- mongo",
+                "timeout 5 mongo",
+                "sh -c mongo",
+                "docker login -u me",
+                "sudo docker login",
+                "env A=b docker login",
+                "/usr/bin/docker login",
+                "docker --config /x login",
+                "docker --debug login",
+                "podman login",
+                "az login -u me",
+                "az acr login -n r",
+                "helm registry login h",
+                "cosign login -u me",
+                "notation login",
+                "conan remote login r me",
+                "apptainer registry login",
+                "singularity remote login",
+                "podman-remote login",
+            ] {
+                table(
+                    run,
+                    &[(
+                        &format!("{command} -p SEKRET h"),
+                        &format!("{command} -p [REDACTED] h"),
+                    )],
+                );
+            }
+        }
+        table(
+            script,
+            &[
+                (
+                    "ssh -t \"mongo -p SEKRET\" h",
+                    "ssh -t \"mongo -p [REDACTED]\" h",
+                ),
+                (
+                    "x --token=\"a b\" mongo -p SEKRET",
+                    "x --token=\"[REDACTED]\" mongo -p [REDACTED]",
+                ),
+                ("ls -l;mongo -p SEKRET", "ls -l;mongo -p [REDACTED]"),
+                ("ls -l\nmongo -p SEKRET", "ls -l\nmongo -p [REDACTED]"),
+                ("x -a `mongo -p SEKRET`", "x -a `mongo -p [REDACTED]`"),
+                (
+                    "docker run --name \\\n  mongo \\\n  -p 1:1 mongo",
+                    "docker run --name \\\n  mongo \\\n  -p 1:1 mongo",
+                ),
+            ],
+        );
+        // The empty argument was the option's value.
+        masked(
+            &["x", "-a", "", "mongo", "-p", "SEKRET"],
+            &["x", "-a", "", "mongo", "-p", "[REDACTED]"],
+        );
+        masked(
+            &["tmux", "new", "-d", "mongo -p SEKRET"],
+            &["tmux", "new", "-d", "mongo -p [REDACTED]"],
+        );
+    }
+
+    #[test]
+    fn a_line_continuation_is_white_space_before_a_value() {
+        for run in [script, joined] {
+            table(
+                run,
+                &[
+                    (
+                        "docker login --password \\\n  SEKRET h",
+                        "docker login --password \\\n  [REDACTED] h",
+                    ),
+                    (
+                        "curl -u \\\n  me:SEKRET http://h",
+                        "curl -u \\\n  me:[REDACTED] http://h",
+                    ),
+                    (
+                        "x --password \\\n \\\n'SEK RET' h",
+                        "x --password \\\n \\\n'[REDACTED]' h",
+                    ),
+                    (
+                        "x --password\\\n  SEKRET h",
+                        "x --password\\\n  [REDACTED] h",
+                    ),
+                    ("curl -u\\\n  me:SEKRET u", "curl -u\\\n  me:[REDACTED] u"),
+                    (
+                        "curl -H Authorization: \\\n Bearer \\\n SEKRET u",
+                        "curl -H Authorization: \\\n Bearer \\\n [REDACTED] u",
+                    ),
+                    ("mysql -p\\\nSEKRET db", "mysql -p[REDACTED] db"),
+                    ("curl\\\n  -u me:SEKRET u", "curl\\\n  -u me:[REDACTED] u"),
+                ],
+            );
+            unchanged(run, &["x --password \\\n --verbose", "mysql -p \\\n db"]);
+        }
+    }
+
     /// What `docs/limitations.md` says still passes. A change here is a
     /// change to that list.
     #[test]
@@ -1447,6 +1912,21 @@ mod tests {
         untouched(&["x", r#"["--password","SEKRET"]"#]);
         untouched(&["tool", "--credentials", "SEKRET"]);
         untouched(&["curl", "--cert", "file:SEKRET"]);
+        untouched(&["curl", "-u", "SEKRET", "https://SEKRET@h/"]);
+        untouched(&[
+            "docker",
+            "run",
+            "--entrypoint",
+            "mongo",
+            "x",
+            "-p",
+            "SEKRET",
+        ]);
+        untouched(&["tool", "login", "-p", "SEKRET"]);
+        masked(
+            &["sh", "-c", r"x --password $'a\'b SEKRET' y"],
+            &["sh", "-c", "x --password [REDACTED] SEKRET' y"],
+        );
         masked(
             &["sh", "-c", "x --password $(echo SEKRET)"],
             &["sh", "-c", "x --password [REDACTED](echo SEKRET)"],
@@ -1454,6 +1934,25 @@ mod tests {
         masked(
             &["Server=h;Password=a;SEKRET"],
             &["Server=h;Password=[REDACTED];SEKRET"],
+        );
+    }
+
+    /// What `docs/limitations.md` says is masked too much.
+    #[test]
+    fn documented_excess() {
+        masked(&["watch", "TOKEN=x cmd"], &["watch", "TOKEN=[REDACTED]"]);
+        masked(&["password: reset"], &["password: [REDACTED]"]);
+        masked(
+            &["grep", "-r", "Authorization:", "/home", "/root/.config"],
+            &["grep", "-r", "Authorization:", MASK, MASK],
+        );
+        masked(
+            &["ssh", "mongo", "-p", "2222"],
+            &["ssh", "mongo", "-p", MASK],
+        );
+        masked(
+            &["curl", "-u", "me:", "u"],
+            &["curl", "-u", "[REDACTED]:", "u"],
         );
     }
 
@@ -1565,6 +2064,15 @@ mod tests {
             "; ",
             ";",
             "PASS=x;",
+            "`",
+            "token=`a` ",
+            "token=a`",
+            "\\\n",
+            "--password \\\n",
+            "curl -u a: ",
+            "sudo -x ",
+            "-x mongo ",
+            "docker login -p ",
             &t,
             &format!("{t}-"),
             &format!("{t} "),
@@ -1618,6 +2126,8 @@ mod tests {
                 &["curl", "-sume:@"],
                 &["mysql", "-uroot", "-p@"],
                 &["sshpass", "-p", "@"],
+                &["sudo", "-E", "mongo", "-p", "@"],
+                &["docker", "login", "-u", "me", "-p", "@"],
             ] {
                 let mut v: Vec<String> = form.iter().map(|a| a.replace('@', &secret)).collect();
                 args(&mut v);
@@ -1705,6 +2215,12 @@ mod tests {
             "-p'",
             "{\"",
             "\\\\",
+            "\\\n",
+            "\\`",
+            "docker ",
+            "login ",
+            "mongo ",
+            "sudo ",
             "(",
             "SSWS ",
             "sk-",

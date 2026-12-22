@@ -1681,7 +1681,9 @@ A Wazuh agent can ship the forward feed with this `ossec.conf` block
   the password of a URL, as the option of some programs (`curl -u`,
   `mysql -p`, `sshpass -p`, `redis-cli -a`, `ldapsearch -w`, `mongodump -p`,
   `docker login -p`), or when it starts like a well-known token (GitHub,
-  GitLab, Slack, a JSON Web Token and others).
+  GitLab, Slack, a JSON Web Token and others). In `name:x`, for `curl -u`
+  and in a URL, the name is masked too when it is such a token or when the
+  password is empty, because some APIs take the key there.
   `pipeline.forward.redacted` in `status.json` counts them, in the lines
   that were written. Only process arguments and burst command lines are
   masked, not file paths. **Do not rely on it to keep secrets out of a log
@@ -1690,6 +1692,12 @@ A Wazuh agent can ship the forward feed with this `ossec.conf` block
   - A secret under a name it does not know (`--credentials x`,
     `Cookie: session=x`), a bare positional one, or an option that is not in
     its table (`curl --cert file:x`).
+  - A key as the user name with no colon after it (`curl -u x`,
+    `https://x@host`), unless it is a well-known token.
+  - `mongo -p x` where `mongo` comes right after an option, whose value it
+    may be (`--entrypoint mongo`), except an option of `sudo`, `env` and the
+    like; and `login -p x` without `docker`, `podman`, `az` or another
+    program of the list before it.
   - A name and value written another way: `password = x`, SQL
     (`PASSWORD 'x'`), a JSON array (`["--password","x"]`), and encoded text
     (`%3D`, base64).
@@ -1708,14 +1716,19 @@ A Wazuh agent can ship the forward feed with this `ossec.conf` block
   known, and a value goes to the end of its argument, spaces and quotes
   included. It is less certain in two places:
   - A script (`sh -c '...'`) is read with the shell's quoting rules, but not
-    parsed: a secret inside `$(...)`, a here-document, or after quotes that
-    do not pair up (an apostrophe in a comment) can pass.
+    parsed: a secret inside `$(...)`, a here-document, after an escaped
+    quote in `$'...'`, or after quotes or backticks that do not pair up (an
+    apostrophe in a comment) can pass.
   - Burst command lines were joined with spaces, so
     `PGPASSWORD=two words` forwards `words`. Only quotes that are still in
     the text keep such a value together.
 - **Masking can hide too much.** When the end of a value is in doubt the
   rest of the argument goes, so `watch 'TOKEN=x cmd'` hides `cmd`, and text
-  such as `password: reset` is masked. The store has the original.
+  such as `password: reset` is masked. After `Authorization:` on its own
+  every word goes up to an option or a URL, so
+  `grep -r Authorization: /home /root` hides both paths. `-p` after a host or
+  file named `mongo` hides a port (`ssh mongo -p 2222`), and `curl -u me:`
+  hides `me`. The store has the original.
 - **The store and `ecs_dir` are not masked.** They are root-only and stay on
   the host, and `trueroot explain` shows the command line as typed. If you
   ship `ecs_dir` off the host, secrets go with it: ship `forward_dir`.
