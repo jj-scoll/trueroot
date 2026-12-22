@@ -97,5 +97,13 @@ CI runs the VM test suite on these legs (`.github/workflows/ci.yml`,
 | `ubuntu2404-nolsm` | Same image with BPF-LSM left off: the T1 leg | nightly |
 | `nixos` | NixOS VM test through `nix flake check`, two shards | nightly |
 
-Builds target x86_64 and aarch64 (musl); the VM legs run x86_64, so
-nothing here has been tested on aarch64.
+Builds target x86_64 and ARM64 (aarch64), both musl. Every VM leg runs
+x86_64: the ARM64 build has never been run in a test.
+
+## Platforms that cannot be covered
+
+Serverless container platforms, such as AWS Fargate, cannot be covered.
+trueroot loads eBPF programs into the host's kernel, which needs the
+privileges listed for `Tx` above. Fargate allows neither privileged
+containers nor `CAP_SYS_ADMIN`, and gives no access to the host
+([AWS documentation](https://docs.aws.amazon.com/AmazonECS/latest/developerguide/fargate-security-considerations.html)).

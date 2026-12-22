@@ -1408,6 +1408,7 @@ A failed sentinel raises `tamper: trace_view_filtered` or
   `never_learned` (`egress_policy_file_drives_kernel` checks the two
   agree on everything else).
 - **An enforce-mode egress rule denies only while DNS learning is live.**
+  `policy check` rejects such a rule for now, so only the tests reach this.
   With the ingress program refused, or no resolver configured, a would-deny
   reads `dns_unavailable` and the call proceeds, including a CIDR match on
   the wrong port, which reads `dns_unavailable` and not `port`.
@@ -1809,7 +1810,8 @@ File integrity (W3) is off unless `fim_enabled = true`.
   `trueroot freeze` is refused ("not implemented in this build"); in audit
   it lists the members and changes nothing. The kernel program already
   denies forks for a hold mark (without the SIGKILL), but nothing writes a
-  hold mark yet.
+  hold mark yet. `thaw` and every form of `isolate` (`--renew` and
+  `--release` too) are refused the same way.
 - **A mark outlives the daemon until its lease, the watchdog, or the next
   start.** The fork deny does not check the heartbeat or the enforce
   switch: a daemon that dies in the middle of a kill leaves the session

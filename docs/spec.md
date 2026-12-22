@@ -18,12 +18,15 @@ The owner wants a **free, open-source** Linux endpoint-security tool that *preve
 What the research found:
 - Open eBPF *collection* is solved (report 02).
 - Open BPF-LSM *blocking* exists: owLSM, Bombini, Tetragon.
-- **No project keys policy on inherited process lineage.** Report 07 checked this in source:
-  - Bombini rules see only self and parent.
-  - owLSM sees self and parent, plus the grandparent's PID.
-  - Tetragon matches the interpreter, not the script.
-  - Leash works per container.
-- No project offers replay-before-enforce for a blocking policy, or a tested failure table.
+- **Policy on inherited process lineage exists, but starts from a narrower choice of process.** (Corrected 2026-12-22; this said that no project does it.)
+  - [Tetragon](https://tetragon.io/docs/concepts/tracing-policy/selectors/) applies a rule to the descendants of a binary path (`followChildren`). For a script it matches the interpreter, not the script. It can filter on the current process's arguments (`matchCmdArgs`), but descendants do not inherit that condition.
+  - [ActPlane](https://github.com/eunomia-bpf/ActPlane/blob/master/docs/rule-language.md) labels a process by its executable's name or path, passes the label on at fork and blocks through BPF-LSM. Its labels also flow through files.
+  - [KernelEye](https://github.com/rxhtt/kerneleye) fences a PID it is given, or a command it launches, and all descendants.
+  - [agent-lock](https://github.com/yeet-src/agent-lock) limits a process, matched by name, and its descendants to one directory.
+  - [Elastic's detection rules](https://github.com/elastic/detection-rules/blob/main/rules/cross-platform/initial_access_elastic_defend_alert_genai_utility_descendant.toml) pick out Elastic Defend alerts from descendants of AI tools. This is detection on recorded events, not a kernel verdict.
+  - Bombini rules see only self and parent. owLSM sees self and parent, plus the grandparent's PID. Leash works per container (report 07, checked in source).
+- **What we did not find in these projects** is the combination: one host-wide tag set decided from the script, its arguments and whether a person is at a terminal, which also covers package installs, orphans and web-server children. Not finding it does not prove that nobody has it.
+- The research found no project with replay-before-enforce for a blocking policy, or a tested failure table.
 
 So the product is a full desktop EDR whose **differentiator is lineage**. The kernel knows which process trees belong to an AI-agent session, a package install or freshly arrived code. It applies prevention, scanning strictness, egress and response to those trees, without ever being able to freeze or brick the machine.
 
@@ -102,11 +105,12 @@ The owner already owns two assets that feed this:
   - IMA and fs-verity are opportunistic inputs, never dependencies. This NixOS kernel has no IMA appraisal and no EVM.
   - *Builder's call:* findings fail a `trueroot-fim-alert` oneshot, so the existing `notify-failure@` path keeps working. `~/.local/bin` and `~/.cargo/bin` are recorded only, with no baseline.
 - **G8. Network telemetry and egress by lineage. Source: report 10.**
-  - **Hooks:** `cgroup/connect4/6` and `cgroup/sendmsg4/6` on the root cgroup are the attribution and enforcement point **at every tier**, with a tgid-keyed lineage map below T2. LSM `socket_*` hooks are the richer T2 path.
+  - **Hooks:** `cgroup/connect4/6` and `cgroup/sendmsg4/6` on the root cgroup are the attribution and enforcement point **at every tier** (audit only for now, see the egress allowlist below), with a tgid-keyed lineage map below T2. LSM `socket_*` hooks are the richer T2 path.
   - **DNS:** parsed passively from `cgroup_skb` ingress.
-  - **Egress allowlist:** (lineage × learned IP × port), with IPs learned from observed DNS answers. Audit first. Example: install scripts may reach only their registries.
+  - **Egress allowlist:** (lineage × learned IP × port), with IPs learned from observed DNS answers. Audit only for now: `policy check` rejects an enforce-mode egress rule until kill-tests K-EG-1 and K-EG-2 pass. Example: install scripts may reach only their registries.
   - **Honesty clause:** shared CDN IPs make this weak against deliberate exfiltration. `pypi.org` and `files.pythonhosted.org` resolve to the same 4 IPs (verified). No NFQUEUE-to-userspace verdicts (P1).
 - **G9. Response. Source: report 10.**
+  - *Built so far:* kill and quarantine. Freeze, thaw and host isolation are planned: the commands exist, but they are dry runs or refused (`docs/usage.md`).
   - **Kill a lineage:** mark it doomed, deny fork/exec in the LSM, then pidfd-SIGKILL until a BPF task iterator finds no members. `cgroup.kill` only when the target really is a cgroup.
   - **Freeze:** a short, lease-bound hold. *Builder's call:* **kill when the lease expires.**
   - **Host isolation:** a pinned `cgroup_skb` program plus an LSM deny on raw/packet sockets. The lease expiry is checked inside the program, and the management/Wazuh channel is kept open. It survives an agent crash and ends by itself. *Builder's call:* **not restored across a reboot.** Known gaps: forwarded VM/bridge traffic and some VPN paths.
@@ -176,10 +180,10 @@ The owner already owns two assets that feed this:
 
 | Approach | Trade-off | Verdict |
 |---|---|---|
-| **1. Own Rust agent on aya, lineage as the policy subject, full desktop EDR modules** | Unoccupied differentiator plus quality properties. Biggest build | **Chosen** |
+| **1. Own Rust agent on aya, lineage as the policy subject, full desktop EDR modules** | Lineage tags no other project was found to combine (§1), plus quality properties. Biggest build | **Chosen** |
 | 2. Fork Bombini (Rust, aya, Apache-2.0) | Right stack, but the parts `trueroot` exists for differ: an 8192-slot process cache that fails open, unpinned links, restart-to-change-policy (its issues #357/#360), self+parent only. One active human committer (report 07) | Rejected. Borrow patterns and CI |
 | 3. Build on owLSM | GPL-2.0 C, vendor roadmap, parent-only context | Rejected. Later interop look |
-| 4. Tetragon policies | Can do "descendants of binary X can't open Y" today. Can't express argv, script or TTY tags; Go/K8s-first | Rejected as the product. **Used as a throwaway rig for K1 and K3** |
+| 4. Tetragon policies | Can do "descendants of binary X can't open Y" today. Can't express inherited argv, script or TTY tags; Go/K8s-first | Rejected as the product. **Used as a throwaway rig for K1 and K3** |
 
 Enforcement uses a **small typed policy** (object class × lineage tag × action, plus an opener-exe dimension for G3) compiled to BPF maps. Sigma stays the detection language. `plan` checks that a policy does what its audit-mode counterpart predicted.
 
@@ -192,7 +196,7 @@ Enforcement uses a **small typed policy** (object class × lineage tag × action
    file_open ─ credential firewall (AV verdict/strict mode: planned, not built)
    mmap_file ─ AV deny table on executable file mappings, attached only while av_enabled (strict mode: planned, not built)
    inode_* / file_release ─ persistence firewall + FIM change events (W1: inode_* only, no path_*)
-   cgroup connect/sendmsg/skb ─ net telemetry, DNS learn, egress, isolation lease
+   cgroup connect/sendmsg/skb ─ net telemetry, DNS learn, egress audit (egress enforcement: refused by `policy check` for now; isolation lease: planned, not built)
    iterator ─ kill-lineage member listing
    task_alloc ─ fork deny for a session being killed, lineage for the new task (exec deny, freeze: planned, not built)
    bpf / task_kill / ptrace / kernel_read_file / kernel_load_data /
@@ -210,14 +214,14 @@ Enforcement uses a **small typed policy** (object class × lineage tag × action
 ```
 
 **Tiers** (probed at start and re-probed after a kernel change):
-- **T2:** BPF-LSM plus BTF → full enforcement.
-- **T1:** BPF-LSM built but inactive → network enforcement and isolation via cgroup hooks; everything else detect-only; offer `enable-bpf-lsm`.
-- **T0:** no BPF-LSM → cgroup network enforcement plus tracepoint detection.
+- **T2:** BPF-LSM plus BTF → full enforcement, except egress (audit only for now).
+- **T1:** BPF-LSM built but inactive → network telemetry and egress audit via cgroup hooks (egress enforcement: refused by `policy check` for now; isolation: planned, not built); everything else detect-only; offer `enable-bpf-lsm`.
+- **T0:** no BPF-LSM → cgroup network telemetry and egress audit (enforcement as for T1), plus tracepoint detection.
 - **Tx:** nothing usable → "prevention unavailable".
 
 **Failure defaults:**
 - Pinned links keep enforcing if userspace dies.
-- The watchdog unpins after T seconds without a heartbeat (fail open, loud). Isolation and freeze leases expire on their own.
+- The watchdog unpins after T seconds without a heartbeat (fail open, loud). Isolation and freeze leases expire on their own (planned, not built).
 - Policy load is an atomic map swap, gated by `policy check`.
 - A scanner-worker crash means "unscanned", not "clean".
 
