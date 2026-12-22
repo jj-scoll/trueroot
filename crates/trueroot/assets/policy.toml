@@ -52,7 +52,7 @@
 # from a systemd unit or CI (owner ruling, 2026-12-04): a deploy hook run
 # by the web server is recorded like an attacker.
 #
-# Handoff (design addendum 2026-12-09): `<class>.handoff` rules match
+# Handoff (design addendum 2026-12-09): the `.handoff` rules match
 # HANDOFF, a process started by an unattended exec of a file a tagged
 # lineage wrote, and its descendants. They are audit only, and `check`
 # refuses mode = "enforce" on a rule naming HANDOFF. Nothing sets HANDOFF
@@ -72,7 +72,14 @@ paths = ["/var/lib/trueroot/canary"]
 [[rule]]
 id = "audit.canary"
 object_class = "trueroot-canary"
-tags = ["AGENT", "PKG_INSTALL", "ORPHAN_OF", "HANDOFF"]
+tags = ["AGENT", "PKG_INSTALL", "ORPHAN_OF"]
+action = "deny"
+mode = "audit"
+
+[[rule]]
+id = "audit.canary.handoff"
+object_class = "trueroot-canary"
+tags = ["HANDOFF"]
 action = "deny"
 mode = "audit"
 
