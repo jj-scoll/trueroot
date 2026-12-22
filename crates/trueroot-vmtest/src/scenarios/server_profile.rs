@@ -217,7 +217,7 @@ fn alerts_once_each(ctx: &Ctx) -> Result<()> {
         .status()
         .context("running cat as nobody")?;
     let e = one_alert("cat /etc/shadow", |v| {
-        v["rule"]["id"] == "trueroot.cred.shadow_read_tool"
+        v["rule"]["id"] == "trueroot.cred.shadow_read_tool" && v["user"]["id"] == "65534"
     })?;
     println!("{e}");
     ensure!(
