@@ -597,8 +597,11 @@ fn upstream_builds() {
             (id, "", "7.1.5-200.fc44.x86_64", "#1 SMP", Fixed),
             (id, "", "7.2.0-300.fc45.x86_64", "#1 SMP", Fixed),
             (id, "", "7.4.0-rc3", "#1 SMP", Fixed),
+            // "arch" is not an rc.
+            (id, "", "7.2.0-arch1-1", "#1 SMP", Fixed),
             // The fix is in 7.2-rc2: 7.2-rc1 does not have it.
             (id, "", "7.2.0-rc1", "#1 SMP", Unknown),
+            (id, "", "7.2.0-0.rc1.17.fc45.x86_64", "#1 SMP", Unknown),
             // Series that ended without the fix, whatever the patch level.
             (id, "", "6.17.99", "#1 SMP", Affected),
             (id, "", "6.19.14", "#1 SMP", Affected),
@@ -676,8 +679,9 @@ fn malformed_strings_are_unknown() {
             ("6.8.0-147-", "Debian"),
         ] {
             let got = kernel_fix::check(&host(id, "24.04", release, version));
-            // `6.8.0...` reads as a plain 6.8.0 where the number is upstream's.
-            if matches!(id, "fedora" | "nixos") && release.starts_with("6.8.0") {
+            // `6.8.0...` reads as a plain 6.8.0 where the number is upstream's
+            // and the version string is not another distribution's.
+            if matches!(id, "fedora" | "nixos") && release == "6.8.0-147-" {
                 assert_eq!(got.verdict, Affected, "{id} {release:?} {version:?}");
             } else {
                 assert_eq!(got.verdict, Unknown, "{id} {release:?} {version:?}");
@@ -748,6 +752,8 @@ fn the_override_loads_and_says_so() {
         "{}",
         check.detail
     );
+    // Coverage events carry the tier's reasons.
+    assert_eq!(d.reasons, ["probed".to_owned(), check.detail]);
 }
 
 #[test]
@@ -766,6 +772,26 @@ fn unknown_and_fixed_kernels_load() {
 #[test]
 fn the_override_is_off_by_default() {
     assert!(!trueroot::config::Config::default().allow_affected_kernel);
+}
+
+/// os-release names a container's distribution, the kernel's strings the
+/// host's: upstream's version numbers do not order the host's build.
+#[test]
+fn a_container_on_another_distribution_is_unknown() {
+    let hosts = [
+        ("6.8.0-200-generic", "#200-Ubuntu SMP PREEMPT_DYNAMIC"),
+        ("6.8.0-200-generic", "#200~22.04.1-Ubuntu SMP"),
+        ("6.1.0-54-amd64", "#1 SMP Debian 6.1.190-1 (2026-10-01)"),
+        ("5.14.0-611.el9.x86_64", "#1 SMP PREEMPT_DYNAMIC"),
+        ("6.1.190-1.2.amzn2023.x86_64", "#1 SMP"),
+    ];
+    for id in ["fedora", "nixos", "arch"] {
+        for (release, version) in hosts {
+            check_all(&[(id, "", release, version, Unknown)]);
+            let p = host(id, "", release, version);
+            assert_eq!(kernel_fix::upstream_version(&p), None, "{id} {release}");
+        }
+    }
 }
 
 /// The patch level upstream's changelogs use, where the strings carry one.

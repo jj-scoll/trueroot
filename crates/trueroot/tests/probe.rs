@@ -654,7 +654,7 @@ fn the_cgroup2_demotion_wins_over_t1() {
 // ---------- 6.1 before 6.1.54 can skip LSM programs ----------
 
 #[test]
-fn early_6_1_reports_that_lsm_programs_can_be_skipped() {
+fn kernels_before_6_1_54_report_that_lsm_programs_can_be_skipped() {
     let at = |id: &str, kernel: (u32, u32, u32), version: &str| {
         let mut p = base();
         p.os_id = id.into();
@@ -664,11 +664,13 @@ fn early_6_1_reports_that_lsm_programs_can_be_skipped() {
         assert_eq!(d.tier, Tier::T2, "{:?}", d.reasons);
         has_reason(&d, "can skip an LSM program")
     };
+    assert!(at("nixos", (5, 14, 0), "#1-NixOS SMP"));
+    assert!(at("nixos", (5, 15, 217), "#1-NixOS SMP"));
+    assert!(at("nixos", (6, 0, 19), "#1-NixOS SMP"));
     assert!(at("nixos", (6, 1, 0), "#1-NixOS SMP"));
     assert!(at("nixos", (6, 1, 53), "#1-NixOS SMP"));
     assert!(!at("nixos", (6, 1, 54), "#1-NixOS SMP"));
     assert!(!at("nixos", (6, 2, 0), "#1-NixOS SMP"));
-    assert!(!at("nixos", (6, 0, 19), "#1-NixOS SMP"));
     // Debian's release string reads 6.1.0 on every 6.1 kernel.
     assert!(at(
         "debian",

@@ -105,9 +105,11 @@ use crate::kernel_fix;
 const KERNEL_FLOOR: (u32, u32, u32) = (5, 13, 0);
 /// Lowest kernel on which BPF-LSM enforcement is supported.
 const ENFORCE_FLOOR: (u32, u32, u32) = (5, 14, 0);
-/// First 6.1 release that exempts LSM programs from the recursion check
-/// (`docs/limitations.md`). Mainline has the exemption from 6.2.
-const LSM_NO_SKIP_6_1: (u32, u32, u32) = (6, 1, 54);
+/// First upstream release that exempts LSM programs from the recursion check
+/// (`docs/limitations.md`): mainline has the exemption from 6.2, and of the
+/// older series only 6.1 got it (kernel/bpf/trampoline.c read at v5.14,
+/// v5.15.217, v5.16, v5.19.17, v6.0.19, v6.1.53, v6.1.54 and v6.2).
+const LSM_NO_SKIP: (u32, u32, u32) = (6, 1, 54);
 /// First arm64 kernel with ftrace direct calls.
 const ARM64_DIRECT_CALLS: (u32, u32, u32) = (6, 4, 0);
 /// BTF FUNC that exists only when the kernel was built with `CONFIG_BPF_LSM`.
@@ -368,11 +370,11 @@ pub fn select_tier(p: &ProbeResult) -> TierDecision {
             fmt_kernel(p.kernel)
         )];
         if let Some(k) = kernel_fix::upstream_version(p)
-            && ((6, 1, 0)..LSM_NO_SKIP_6_1).contains(&k)
+            && k < LSM_NO_SKIP
         {
             reasons.push(format!(
                 "kernel {} can skip an LSM program that is preempted, so a deny can silently \
-                 not happen; fixed in 6.1.54",
+                 not happen; upstream fixed this in 6.1.54 and 6.2",
                 fmt_kernel(k)
             ));
         }

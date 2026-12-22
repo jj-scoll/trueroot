@@ -251,7 +251,7 @@ pub fn gate(
     allow: bool,
     probe: impl FnOnce() -> TierDecision,
 ) -> (TierDecision, KernelCheck) {
-    match check.verdict {
+    let allowed = match check.verdict {
         Verdict::Affected if !allow => {
             // `log_tier` logs the reason, once, as the error.
             let refused = TierDecision {
@@ -269,11 +269,18 @@ pub fn gate(
                 .detail
                 .push_str("; loading because allow_affected_kernel = true");
             log::warn!("{}", check.detail);
+            Some(check.detail.clone())
         }
-        Verdict::Unknown => log::warn!("{}", check.detail),
-        Verdict::Fixed => {}
-    }
-    (probe(), check)
+        Verdict::Unknown => {
+            log::warn!("{}", check.detail);
+            None
+        }
+        Verdict::Fixed => None,
+    };
+    let mut decision = probe();
+    // The reasons reach the coverage events.
+    decision.reasons.extend(allowed);
+    (decision, check)
 }
 
 /// Upstream's version triple, where the strings carry one. Debian's release
@@ -287,7 +294,19 @@ pub fn upstream_version(p: &ProbeResult) -> Option<(u32, u32, u32)> {
             _ => None,
         };
     }
-    (UPSTREAM.contains(&id) || AMAZON.contains(&id)).then_some(p.kernel)
+    let own = AMAZON.contains(&id) || (UPSTREAM.contains(&id) && !other_build(p));
+    own.then_some(p.kernel)
+}
+
+/// Whether the kernel's strings are those of a distribution with its own
+/// numbering: the host's kernel, seen from a container of another one.
+fn other_build(p: &ProbeResult) -> bool {
+    let word = p.kernel_version.split_whitespace().next();
+    word.is_some_and(|w| w.ends_with("-Ubuntu"))
+        || p.kernel_version.contains(" Debian ")
+        || [".el", ".amzn"]
+            .iter()
+            .any(|s| p.kernel_release.contains(s))
 }
 
 /// The kernel's flavour (empty where the distribution has one numbering for
@@ -324,9 +343,9 @@ fn build(p: &ProbeResult) -> Option<(&str, Vec<u32>)> {
     } else if SUSE.contains(&id) {
         let (n, flavour) = release.rsplit_once('-')?;
         Some((flavour, numbers(n)?))
-    } else if UPSTREAM.contains(&id) && p.kernel != (0, 0, 0) {
+    } else if UPSTREAM.contains(&id) && p.kernel != (0, 0, 0) && !other_build(p) {
         // The fix went into 7.2-rc2; the string of an rc does not order.
-        if p.kernel == (7, 2, 0) && release.contains("rc") {
+        if p.kernel == (7, 2, 0) && [".rc", "-rc"].iter().any(|rc| release.contains(rc)) {
             return None;
         }
         let (major, minor, patch) = p.kernel;
