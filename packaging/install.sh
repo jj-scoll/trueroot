@@ -254,8 +254,9 @@ replace() {
 }
 
 activate() { # start|restart
-	# A daemon that keeps failing uses up the unit's start limit, and
-	# systemd would refuse to start the version put back.
+	# A daemon that keeps failing uses up the start limit of a unit without
+	# StartLimitIntervalSec=0, such as an older one, and systemd would refuse
+	# to start the version put back.
 	systemctl reset-failed trueroot.service 2>/dev/null || true
 	systemctl daemon-reload &&
 		systemctl enable trueroot.service trueroot-watchdog.timer &&
