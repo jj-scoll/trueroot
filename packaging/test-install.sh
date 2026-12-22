@@ -26,6 +26,7 @@ cat >"$T/bin/sleep" <<'STUB'
 echo x >>"$T/clock"
 if [ -n "${SIGNAL:-}" ] && [ ! -e "$T/signalled" ]; then
 	touch "$T/signalled"
+	exec 9>&- # the installer's lock, which must go with it
 	kill -s "$SIGNAL" "$PPID"
 fi
 STUB
@@ -42,12 +43,18 @@ cat >"$T/bin/sync" <<'STUB'
 STUB
 # FULL=<path>: files at or under it cannot be written, as on a full disk:
 # the file is created, empty, and the command fails. FULL_AT=<seconds>: only
-# from then on. KILL_ON=<path>: the installer gets SIGKILL before it is written.
+# from then on. KILL_ON=<path>: the installer gets SIGKILL before
+# it is written. The command gives up the installer's lock first and ends
+# there, so that the next run finds neither the lock nor a writer.
 for c in install cp; do
 	cat >"$T/bin/$c" <<STUB
 #!/bin/sh
 for to; do :; done
-[ "\$to" != "\${KILL_ON:-}" ] || kill -s KILL "\$PPID"
+if [ "\$to" = "\${KILL_ON:-}" ]; then
+	exec 9>&-
+	kill -s KILL "\$PPID"
+	exit 1
+fi
 [ "\$(wc -l <"\$T/clock")" -ge "\${FULL_AT:-0}" ] || FULL=""
 case \$to in
 "\${FULL:-/nonexistent}"*)
