@@ -1,6 +1,10 @@
-<!-- Wazuh 4.x: one alert for each trueroot alert. Add it to
-     /var/ossec/etc/rules/local_rules.xml on the manager. 4.x decodes the feed
-     by itself. Checked by hand on 4.14.12; test-delivery.sh covers 5.0. -->
+<!-- Wazuh 4.x: one alert in the manager's alerts.json for each trueroot alert.
+     Add it to /var/ossec/etc/rules/local_rules.xml on the manager and restart
+     the manager. 4.x decodes the feed by itself. Checked by hand on 4.14.12,
+     without an indexer; test-delivery.sh covers 5.0.
+     Alerts with a file object (file_change, av_match, policy_match and others)
+     probably do not reach the indexer: the 4.14.12 index template maps
+     data.file as a keyword. See docs/limitations.md. -->
 <group name="trueroot,">
   <rule id="100200" level="10">
     <decoded_as>json</decoded_as>

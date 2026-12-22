@@ -67,6 +67,15 @@ os() {
 }
 get() { os GET "$1" </dev/null; }
 
+# search <index>: its documents. Fails if the request does or if the answer is
+# incomplete (it holds 10000 at most), so a failure never looks like "none".
+search() {
+	get "/$1/_search?size=10000" >"$T/search" || return
+	jq -nc 'input | if (.timed_out | not) and ._shards.failed == 0
+			and .hits.total == {value: (.hits.hits | length), relation: "eq"}
+		then .hits.hits[]._source else error("the search left events out") end' "$T/search"
+}
+
 # enrollment_token: one from the manager's API.
 enrollment_token() {
 	docker exec "$N-manager" bash -c '
@@ -90,11 +99,11 @@ feed() {
 # copies, which it takes before any decoder runs.
 sent() { grep -hFf "$T/$1" "$T"/feed/events-*.jsonl | sort; }
 arrived() {
-	get '/wazuh-events-raw-v5/_search?size=10000' |
-		jq -r '.hits.hits[]._source.event.original
+	search wazuh-events-raw-v5 |
+		jq -r '.event.original // empty
 			| select(contains("\"type\":\"trueroot\"")) | sub("^[^{]*"; "")' |
-		sort >"$T/arrived"
-	grep -Ff "$T/$1" "$T/arrived" || true
+		sort >"$T/arrived" || return
+	grep -Ff "$T/$1" "$T/arrived" || [ $? -eq 1 ] # 1: no such line
 }
 all_arrived() { cmp -s <(sent "$1") <(arrived "$1"); }
 count() { "$1" "$2" | wc -l; }
@@ -108,6 +117,7 @@ expect_all() {
 	fi
 }
 # expect_none <what> <name>: call it once later lines are known to be through.
+# A failed search ends the script here.
 expect_none() {
 	local n
 	n=$(count arrived "$2")
@@ -116,9 +126,9 @@ expect_none() {
 
 # decoded <index> <name>: the events with those ids in a wazuh-*-v5-security index.
 decoded() {
-	get "/wazuh-$1-v5-security/_search?size=10000" |
+	search "wazuh-$1-v5-security" |
 		jq -c --rawfile ids "$T/$2" '($ids | split("\n")) as $ids
-			| .hits.hits[]._source | select(.event.id as $i | $ids | index($i))'
+			| select(.event.id as $i | $ids | index($i))'
 }
 have() { [ "$(decoded "$1" "$2" | wc -l)" -ge "$3" ]; }
 
@@ -219,7 +229,7 @@ feed no_block
 sleep 90 # the agent looks for new files every 64 s
 # A line in a log the packaged agent does read shows that the way is open.
 docker exec "$N-agent" sh -c 'echo feed-test-marker >>/var/ossec/logs/active-responses.log'
-marker() { get '/wazuh-events-raw-v5/_search?size=10000' | grep -F feed-test-marker; }
+marker() { search wazuh-events-raw-v5 | grep -F feed-test-marker; }
 wait_for 300 "event from the agent" marker
 expect_none "without the <localfile> block nothing arrives" no_block
 
@@ -238,11 +248,16 @@ sleep 20
 
 feed plain
 expect_all "with the block each line arrives once, unchanged" plain
-feed_events() { get '/wazuh-events-v5-*/_search?size=10000' | grep -F '\"type\":\"trueroot\"'; }
-if feed_events >/dev/null; then
-	fail "Wazuh decodes the feed by itself: the decoder may no longer be needed"
-else
+feed_events() {
+	search 'wazuh-events-v5-*' >"$T/feed_events" || return
+	grep -F '\"type\":\"trueroot\"' "$T/feed_events" || [ $? -eq 1 ]
+}
+sleep 10 # an event shows in its index some seconds after the raw copy
+n=$(feed_events | wc -l) # a failed search ends the script here
+if [ "$n" -eq 0 ]; then
 	pass "without our decoder no line becomes an event"
+else
+	fail "Wazuh decodes the feed by itself: the decoder may no longer be needed"
 fi
 
 # --- decoders, rule, detector
@@ -259,6 +274,7 @@ decoder() {
 		sed 's/^/  /' "$HERE/$2"
 	} | os POST "$CM/decoders" yaml | new_id
 }
+# promote <space>: everything in that space, not only what this script made.
 promote() {
 	get "$CM/promote?space=$1" |
 		jq --arg s "$1" '{space: $s, changes: (.changes | map_values(map({id, operation})))}' |
@@ -270,6 +286,8 @@ root_decoder=$(decoder "$root" decoder-root.yml)
 decoder "$ours" decoder-trueroot.yml >/dev/null
 rule=$(jq --arg i "$ours" '{integration: $i, resource: .}' "$HERE/rule-trueroot.json" |
 	os POST "$CM/rules" | new_id)
+# Only for a custom space with nothing else in it: this replaces the root
+# decoder, title, author and description of the policy that is there.
 get /wazuh-threatintel-policies-a/_search |
 	jq --arg r "$root_decoder" '.hits.hits[]._source | select(.space.name == "draft").document
 		| {resource: {root_decoder: $r, integrations, filters, enrichments, enabled,
@@ -287,7 +305,7 @@ feed decoded
 expect_all "the feed still arrives with our decoder" decoded
 wait_for 180 "decoded events" have events decoded 12 || true
 decoded events decoded >"$T/events"
-if feed_events >/dev/null && [ "$(jq -r .event.id "$T/events" | sort)" = "$(sort "$T/decoded")" ]; then
+if [ "$(feed_events | wc -l)" -gt 0 ] && [ "$(jq -r .event.id "$T/events" | sort)" = "$(sort "$T/decoded")" ]; then
 	pass "every line decodes, once"
 else
 	fail "sent 12 lines, decoded $(wc -l <"$T/events")"
