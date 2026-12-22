@@ -231,10 +231,14 @@ action = "deny"
 mode = "audit"
 
 # Coding agents' login tokens and the configuration beside them, which can
-# hold keys too (an `env` block, an MCP server's headers). Directories, since
+# hold keys too (an `env` block, an MCP server's headers). Claude Code's
+# settings.json, ~/.mcp.json and Cursor's files are the exception: they are in
+# persist.agent-config, which records writes and not reads. Directories, since
 # agents save by writing a new file and renaming it over the old one: an entry
 # naming the file would stop guarding it at the first save. `dir/` covers the
-# files directly inside, so sessions, logs and caches stay out.
+# files directly inside, so sessions, logs and caches stay out. A directory
+# does not cover a file that is a link to somewhere else, so three login files
+# are named as well; the `*` keeps an absent one from taking a NAMED row.
 # No agent rule, and no ORPHAN_OF: an agent reads and rewrites these all the
 # time, also after the shell that started it has exited. An orphaned install
 # still carries PKG_INSTALL.
@@ -245,11 +249,14 @@ id = "cred.agent-tokens"
 hooks = ["file_open", "write", "namespace"]
 paths = [
     "~/.claude/",
+    "~/.claude/.credentials.json*",
     "~/.claude/plugins/",
     "~/.claude/skills/**",
     "~/.claude.json*",
     "~/.codex/",
+    "~/.codex/auth.json*",
     "~/.gemini/",
+    "~/.gemini/oauth_creds.json*",
     "~/.gemini/antigravity-cli/",
     "~/.gemini/config/",
     "~/.qwen/",
@@ -265,6 +272,12 @@ paths = [
     "~/.kiro/",
     "~/.kiro/settings/",
     "~/.openclaw/",
+    "~/.openclaw/state/",
+    "~/.openclaw/credentials/**",
+    "~/.openclaw/agents/*/agent/",
+    "~/.openclaw/agents/*/agent/codex-home/**",
+    "~/.openclaw/openclaw-id/",
+    "~/.openclaw/node-openclaw-id/**",
     "~/.cursor/credentials.json",
     "~/.openai/",
     "~/.anthropic/",

@@ -331,6 +331,12 @@ const HOME_FIXTURE: &[&str] = &[
     ".kiro/secrets.json",
     ".kiro/settings/mcp.json",
     ".openclaw/openclaw.json",
+    ".openclaw/state/openclaw.sqlite",
+    ".openclaw/credentials/whatsapp/a/creds.json",
+    ".openclaw/agents/main/agent/openclaw-agent.sqlite",
+    ".openclaw/agents/main/agent/codex-home/auth.json",
+    ".openclaw/openclaw-id/gateway-v2.key",
+    ".openclaw/node-openclaw-id/x.key",
     ".cursor/credentials.json",
     ".openai/auth.json",
     ".anthropic/auth.json",
@@ -723,6 +729,8 @@ fn shipped_cred_classes_guard_rename_and_link() {
 /// What the kernel's `class_at` finds for `path`: its inode, its name in
 /// the directory, then up to four directories above, nearest first.
 fn class_at(c: &CompiledPolicy, path: &Path) -> Option<u32> {
+    // The kernel walks up from where the file is, not from the link to it.
+    let path = &std::fs::canonicalize(path).unwrap_or_else(|_| path.into());
     if let Ok(key) = fsid::inode_key_for(path)
         && let Some(id) = obj_class_of(c, key)
     {
@@ -781,6 +789,12 @@ fn shipped_cred_agent_tokens_cover_each_agent_and_spare_the_agent() {
             ".kiro/secrets.json",
             ".kiro/settings/mcp.json",
             ".openclaw/openclaw.json",
+            ".openclaw/state/openclaw.sqlite",
+            ".openclaw/credentials/whatsapp/a/creds.json",
+            ".openclaw/agents/main/agent/openclaw-agent.sqlite",
+            ".openclaw/agents/main/agent/codex-home/auth.json",
+            ".openclaw/openclaw-id/gateway-v2.key",
+            ".openclaw/node-openclaw-id/x.key",
             ".cursor/credentials.json",
             ".openai/auth.json",
             ".anthropic/auth.json",
@@ -793,6 +807,7 @@ fn shipped_cred_agent_tokens_cover_each_agent_and_spare_the_agent() {
             ".claude/plugins/cache/m/p/index.js",
             ".codex/sessions/x.jsonl",
             ".copilot/session-state/x",
+            ".openclaw/agents/main/sessions/x.jsonl",
             ".config/other/auth.json",
             ".claude-notes",
         ] {
@@ -817,6 +832,45 @@ fn shipped_cred_agent_tokens_cover_each_agent_and_spare_the_agent() {
                 rule: rule_for(&c, "cred.agent-tokens.install"),
                 mode: Mode::Audit,
             }
+        );
+    }
+}
+
+/// A token kept elsewhere in the home and linked into the agent's directory
+/// (dotfile managers do this) is guarded by its target. An agent directory
+/// linked out of the home is not guarded, and the apply says so.
+#[test]
+fn shipped_cred_agent_tokens_follow_a_linked_token() {
+    use std::os::unix::fs::symlink;
+    for (dir, name) in [
+        (".codex", "auth.json"),
+        (".claude", ".credentials.json"),
+        (".gemini", "oauth_creds.json"),
+    ] {
+        let home = tempfile::tempdir().unwrap();
+        let h = home.path();
+        std::fs::create_dir(h.join(dir)).unwrap();
+        std::fs::create_dir(h.join("dotfiles")).unwrap();
+        std::fs::write(h.join("dotfiles/token"), "x\n").unwrap();
+        symlink("../dotfiles/token", h.join(dir).join(name)).unwrap();
+        let r = FsResolver::new(vec![h.into()]).unwrap();
+        let c = compile(&parse_ok(SHIPPED), &r).unwrap();
+        let cls = class_for(&c, "cred.agent-tokens");
+        assert_eq!(class_at(&c, &h.join(dir).join(name)), Some(cls), "{dir}");
+
+        let away = tempfile::tempdir().unwrap();
+        std::fs::write(away.path().join(name), "x\n").unwrap();
+        std::fs::remove_dir_all(h.join(dir)).unwrap();
+        symlink(away.path(), h.join(dir)).unwrap();
+        let r = FsResolver::new(vec![h.into()]).unwrap();
+        let c = compile(&parse_ok(SHIPPED), &r).unwrap();
+        assert!(
+            c.warnings.iter().any(|w| matches!(
+                w,
+                Warning::SymlinkEscapesHome { class, .. } if class == "cred.agent-tokens"
+            )),
+            "{dir}: {:?}",
+            c.warnings
         );
     }
 }
