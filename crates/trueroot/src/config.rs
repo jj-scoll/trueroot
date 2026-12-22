@@ -9,13 +9,13 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use trueroot_events::FimMode;
 
 /// Path both `trueroot daemon` and `trueroot watchdog` read by default.
 pub const DEFAULT_PATH: &str = "/etc/trueroot/config.toml";
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Config {
     /// In-kernel enforcement falls open, and the watchdog may unpin, once the
@@ -137,7 +137,7 @@ pub struct Config {
 
 /// One `[[isolation_allow]]` entry. `proto` is `tcp` or `udp`; it is
 /// checked when the entry is resolved into the kernel's allow list.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct IsoAllowCfg {
     /// A cgroup path below `/sys/fs/cgroup`; absent means any cgroup.
     pub cgroup: Option<String>,
@@ -156,7 +156,7 @@ const FREEZE_LEASE_CAP_S: u64 = 86400;
 const ISOLATION_LEASE_CAP_S: u64 = 604800;
 
 /// What a match does: `audit` reports it, `enforce` also responds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AvMode {
     Audit,
@@ -164,7 +164,7 @@ pub enum AvMode {
 }
 
 /// Whether an unscanned file may run from a watched directory.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AvStrict {
     Off,
