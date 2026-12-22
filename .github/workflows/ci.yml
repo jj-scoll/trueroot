@@ -176,7 +176,7 @@ jobs:
       - name: clippy
         run: nix develop -c cargo clippy --workspace -- -D warnings
       - name: shellcheck
-        run: nix develop -c shellcheck deploy/dogfood/*.sh .github/aws-runner/*.sh .github/scripts/*.sh
+        run: nix develop -c shellcheck deploy/dogfood/*.sh deploy/wazuh/*.sh .github/aws-runner/*.sh .github/scripts/*.sh
       - name: dogfood post-boot check
         run: sh deploy/dogfood/test-postboot.sh
       - name: dogfood setup

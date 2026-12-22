@@ -1,0 +1,11 @@
+<!-- Wazuh 4.x: one alert for each trueroot alert. Add it to
+     /var/ossec/etc/rules/local_rules.xml on the manager. 4.x decodes the feed
+     by itself. Checked by hand on 4.14.12; test-delivery.sh covers 5.0. -->
+<group name="trueroot,">
+  <rule id="100200" level="10">
+    <decoded_as>json</decoded_as>
+    <field name="agent.type">^trueroot$</field>
+    <field name="event.kind">^alert$</field>
+    <description>trueroot: $(lineage.reason)</description>
+  </rule>
+</group>
