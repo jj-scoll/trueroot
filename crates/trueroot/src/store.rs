@@ -20,9 +20,30 @@
 //!
 //! # Retention
 //!
-//! [`Store::retention_sweep`] deletes whole day files, oldest first. It never
-//! touches a file whose day is today or later (by the injected clock), so a
-//! size cap smaller than one day's data cannot delete live data.
+//! [`Store::retention_sweep`] deletes whole day files, oldest first: those past
+//! `retention_days`, then as many as the size limit asks for. Today's file is
+//! never deleted.
+//!
+//! # Size limit
+//!
+//! `max_bytes` covers every day file with its WAL and index, today's included.
+//!
+//! - **Telemetry** stops an eighth of the limit below it (at most 256 MiB),
+//!   once no older day file is left to delete. The store is then degraded and
+//!   counts what it refuses. What is already stored stays.
+//! - **Alerts and coverage** may use that reserve. At the limit itself, telemetry
+//!   rows of the open day are deleted to make room, newest first and counted as
+//!   dropped. SQLite reuses the freed pages, so the file stops growing; it does
+//!   not shrink. With no telemetry left, new alerts are dropped and counted.
+//!
+//! Sizes are checked before a batch is written, so the total can pass the
+//! limit by [`WAL_SLACK`] and one batch. While a reader keeps a WAL of that
+//! size from being reset at the limit, alerts are dropped (and counted) even
+//! if telemetry is left: deleting it would only make the WAL grow.
+//!
+//! Telemetry resumes when a sweep finds the total an eighth below the point
+//! where it stopped, which the next UTC day's first sweep brings about by
+//! deleting the full day.
 
 use std::{
     collections::VecDeque,
@@ -54,6 +75,20 @@ pub const PRIORITY_QUEUE: usize = 10_000;
 const BATCH: usize = 1_024;
 /// How often the writer re-runs the retention sweep while the daemon is up.
 const SWEEP_EVERY: Duration = Duration::from_secs(300);
+/// The most of `max_bytes` kept free of telemetry, for alerts.
+const MAX_RESERVE: u64 = 256 << 20;
+/// Alerts are not refused for size below this, whatever `max_bytes` says: an
+/// empty store already takes some 100 KiB.
+const MIN_ALERT_LIMIT: u64 = 1 << 20;
+/// At the size limit, a WAL this large that cannot be reset (a reader holds
+/// it) stops alert writes too: deleting rows only makes it grow.
+const WAL_SLACK: u64 = 16 << 20;
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+/// Telemetry rows deleted per transaction when alerts need room.
+const PURGE_ROWS: usize = 512;
+/// Disk space one event can take beyond its JSON: a partly used overflow page
+/// and its share of the table and index pages.
+const ROW_OVERHEAD: u64 = 6 << 10;
 
 #[derive(Clone, Debug)]
 pub struct StoreConfig {
@@ -61,7 +96,7 @@ pub struct StoreConfig {
     /// Day files older than this many days before today are deleted (today
     /// plus this many previous days are kept).
     pub retention_days: u32,
-    /// Total size cap over all day files (db + wal + shm).
+    /// Size limit over all day files (db + wal + shm), today's included.
     pub max_bytes: u64,
 }
 
@@ -97,11 +132,14 @@ fn wait<'a, T>(cv: &Condvar, g: MutexGuard<'a, T>) -> MutexGuard<'a, T> {
     cv.wait(g).unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Event kinds that are always telemetry; see [`is_telemetry`].
+const TELEMETRY_KINDS: [&str; 4] = ["exec", "exit", "net_flow", "connect"];
+
 /// What may be dropped when the store is under pressure: process
 /// telemetry, and file changes that are not findings.
 pub(crate) fn is_telemetry(e: &Event) -> bool {
     match e.event.action.as_str() {
-        "exec" | "exit" | "net_flow" | "connect" => true,
+        a if TELEMETRY_KINDS.contains(&a) => true,
         "file_change" => !e
             .lineage
             .as_ref()
@@ -138,19 +176,22 @@ fn is_disk_full(e: &rusqlite::Error, fs_full: impl FnOnce() -> bool) -> bool {
     }
 }
 
-/// True when `dir`'s filesystem has no blocks available to non-root.
-fn fs_full(dir: &Path) -> bool {
+/// Bytes `dir`'s filesystem has available to non-root.
+fn fs_free(dir: &Path) -> Option<u64> {
     use std::os::unix::ffi::OsStrExt;
-    let Ok(c) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else {
-        return false;
-    };
+    let c = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
     let mut st = std::mem::MaybeUninit::<libc::statvfs>::zeroed();
     // SAFETY: `c` is a valid NUL-terminated path and `st` is writable.
     if unsafe { libc::statvfs(c.as_ptr(), st.as_mut_ptr()) } != 0 {
-        return false;
+        return None;
     }
     // SAFETY: statvfs returned 0, so it filled `st`.
-    unsafe { st.assume_init() }.f_bavail == 0
+    let st = unsafe { st.assume_init() };
+    Some(st.f_bavail.saturating_mul(st.f_frsize))
+}
+
+fn fs_full(dir: &Path) -> bool {
+    fs_free(dir) == Some(0)
 }
 
 /// The file a day's events are written to: the id's day clamped to
@@ -195,7 +236,49 @@ struct Inner {
     shared: Arc<Shared>,
     /// The writer's open day file. Shared with the sweep so a file is closed
     /// before it is deleted.
-    conn: Mutex<Option<(Date, Connection)>>,
+    open: Mutex<Open>,
+}
+
+struct Open {
+    file: Option<(Date, Connection)>,
+    /// Bytes of every other day file, as of the last [`Open::recount`].
+    closed: u64,
+    /// Event ids from here up hold no telemetry in the open file, so the next
+    /// [`purge_telemetry`] starts below. `None`: not known.
+    purged_to: Option<String>,
+}
+
+impl Open {
+    fn day(&self) -> Option<Date> {
+        self.file.as_ref().map(|(d, _)| *d)
+    }
+
+    /// Size of the whole store.
+    fn bytes(&self, dir: &Path) -> u64 {
+        self.closed + self.day().map_or(0, |d| day_bytes(dir, d))
+    }
+
+    /// Re-reads the sizes of the files that are not open.
+    fn recount(&mut self, dir: &Path) {
+        let open = self.day();
+        self.closed = list_days(dir)
+            .iter()
+            .filter(|(d, _)| Some(*d) != open)
+            .map(|(_, b)| b)
+            .sum();
+    }
+
+    /// Checkpoints the open file and empties its WAL, unless a reader is
+    /// using it: that is not waited for.
+    fn truncate_wal(&self) {
+        let Some((_, conn)) = &self.file else { return };
+        let r = conn
+            .busy_timeout(Duration::ZERO)
+            .and_then(|()| conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())));
+        if let Err(e) = r.and(conn.busy_timeout(BUSY_TIMEOUT)) {
+            log::debug!("store: WAL checkpoint: {e}");
+        }
+    }
 }
 
 /// Cheap handle producers use to enqueue events.
@@ -248,9 +331,7 @@ impl StoreHandle {
         self.shared.dropped_alerts.load(Ordering::Relaxed)
     }
 
-    /// True after ENOSPC (see `Store::store_degraded`). Note: if today's file
-    /// alone fills the disk, nothing older can be swept, so this stays set
-    /// until the next UTC day.
+    /// See `Store::store_degraded`.
     pub fn store_degraded(&self) -> bool {
         self.shared.degraded.load(Ordering::Relaxed)
     }
@@ -315,11 +396,17 @@ impl Store {
             degraded: AtomicBool::new(false),
             writer_failures: AtomicU64::new(0),
         });
+        let mut open = Open {
+            file: Some((today, conn)),
+            closed: 0,
+            purged_to: None,
+        };
+        open.recount(&cfg.dir);
         let inner = Arc::new(Inner {
             cfg,
             clock,
             shared,
-            conn: Mutex::new(Some((today, conn))),
+            open: Mutex::new(open),
         });
         let w = inner.clone();
         let writer = std::thread::Builder::new()
@@ -346,8 +433,9 @@ impl Store {
         self.handle().dropped_alerts()
     }
 
-    /// True after ENOSPC: telemetry writes are stopped until a retention sweep
-    /// frees a file. The daemon keeps running.
+    /// True while telemetry writes are stopped, by the size limit or a full
+    /// disk. A sweep clears it once the store is below the limit with room to
+    /// spare and the disk has as much free; the daemon keeps running.
     pub fn store_degraded(&self) -> bool {
         self.handle().store_degraded()
     }
@@ -411,8 +499,10 @@ impl Store {
     }
 
     /// Deletes whole day files, oldest first, while the oldest is more than
-    /// `retention_days` old or the total size exceeds `max_bytes`. Today's
-    /// file is never deleted. Returns the day-file paths removed.
+    /// `retention_days` old or the total is over the size at which telemetry
+    /// stops (see the module's "Size limit"). Today's file is never deleted;
+    /// the writer keeps that one within the limit. Returns the day-file paths
+    /// removed.
     pub fn retention_sweep(&self) -> Result<Vec<PathBuf>> {
         self.inner.sweep()
     }
@@ -743,6 +833,16 @@ fn day_path(dir: &Path, day: Date) -> PathBuf {
     dir.join(format!("events-{day}.db"))
 }
 
+/// Bytes of one day's db + wal + shm.
+fn day_bytes(dir: &Path, day: Date) -> u64 {
+    let db = day_path(dir, day);
+    ["", "-wal", "-shm"]
+        .iter()
+        .filter_map(|sfx| fs::metadata(format!("{}{sfx}", db.display())).ok())
+        .map(|m| m.len())
+        .sum()
+}
+
 /// `(day, bytes of db + wal + shm)` for every `events-YYYY-MM-DD.db` in `dir`.
 fn list_days(dir: &Path) -> Vec<(Date, u64)> {
     let Ok(rd) = fs::read_dir(dir) else {
@@ -756,14 +856,7 @@ fn list_days(dir: &Path) -> Vec<(Date, u64)> {
                 .strip_suffix(".db")?
                 .parse()
                 .ok()?;
-            let bytes = ["", "-wal", "-shm"]
-                .iter()
-                .filter_map(|sfx| {
-                    fs::metadata(format!("{}{sfx}", day_path(dir, day).display())).ok()
-                })
-                .map(|m| m.len())
-                .sum();
-            Some((day, bytes))
+            Some((day, day_bytes(dir, day)))
         })
         .collect();
     out.sort_unstable();
@@ -787,7 +880,7 @@ fn open_day(dir: &Path, day: Date) -> Result<Connection> {
         OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )
     .with_context(|| format!("opening {}", path.display()))?;
-    conn.busy_timeout(Duration::from_secs(5))?;
+    conn.busy_timeout(BUSY_TIMEOUT)?;
     conn.execute_batch(SCHEMA)
         .with_context(|| format!("applying schema to {}", path.display()))?;
     Ok(conn)
@@ -886,12 +979,15 @@ impl Inner {
     }
 
     fn write_group(&self, day: Date, group: &[Event], opened_new: &mut bool) {
-        let mut guard = lock(&self.conn);
-        if guard.as_ref().map(|(d, _)| *d) != Some(day) {
-            *guard = None; // close (and checkpoint) the previous file
+        let mut guard = lock(&self.open);
+        let open = &mut *guard;
+        if open.day() != Some(day) {
+            open.file = None; // close (and checkpoint) the previous file
             match open_day(&self.cfg.dir, day) {
                 Ok(c) => {
-                    *guard = Some((day, c));
+                    open.file = Some((day, c));
+                    open.purged_to = None;
+                    open.recount(&self.cfg.dir);
                     *opened_new = true;
                 }
                 Err(e) => {
@@ -901,21 +997,31 @@ impl Inner {
                 }
             }
         }
-        let Some((_, conn)) = guard.as_mut() else {
-            return;
-        };
 
-        let degraded = self.shared.degraded.load(Ordering::Relaxed);
         let (tele, alerts): (Vec<&Event>, Vec<&Event>) =
             group.iter().partition(|e| is_telemetry(e));
-        let mut to_write: Vec<&Event> = alerts;
-        if degraded {
-            self.shared
-                .dropped_telemetry
-                .fetch_add(tele.len() as u64, Ordering::Relaxed);
-        } else {
-            to_write.extend(tele);
+        let mut to_write: Vec<&Event> = Vec::with_capacity(group.len());
+        if !alerts.is_empty() {
+            if self.room_for_alerts(open, &alerts) {
+                to_write.extend(alerts);
+            } else {
+                self.degrade("size limit reached with no telemetry left to delete");
+                self.account_lost(alerts.into_iter());
+            }
         }
+        if !tele.is_empty() {
+            let degraded = self.shared.degraded.load(Ordering::Relaxed);
+            if !degraded && self.room_for_telemetry(open) {
+                to_write.extend(tele);
+                open.purged_to = None;
+            } else {
+                self.degrade("size limit reached");
+                self.account_lost(tele.into_iter());
+            }
+        }
+        let Some((_, conn)) = open.file.as_mut() else {
+            return;
+        };
         if to_write.is_empty() {
             return;
         }
@@ -957,38 +1063,212 @@ impl Inner {
         }
     }
 
-    fn sweep(&self) -> Result<Vec<PathBuf>> {
-        let today = day_of(self.clock.now_utc());
-        let files = list_days(&self.cfg.dir);
-        let mut total: u64 = files.iter().map(|(_, b)| b).sum();
-        let mut deleted = Vec::new();
-        let mut guard = lock(&self.conn);
-        for (day, bytes) in files {
-            // Sorted ascending: everything after this is younger. Today (and
-            // any future-dated file from clock skew) is never deleted.
-            if day >= today {
-                break;
-            }
-            let age_days = i64::from(today.since(day)?.get_days());
-            if age_days <= i64::from(self.cfg.retention_days) && total <= self.cfg.max_bytes {
-                break;
-            }
-            if guard.as_ref().is_some_and(|(d, _)| *d == day) {
-                *guard = None;
-            }
-            let db = day_path(&self.cfg.dir, day);
-            for sfx in ["-wal", "-shm"] {
-                remove_if_present(Path::new(&format!("{}{sfx}", db.display())))?;
-            }
-            remove_if_present(&db)?;
-            total = total.saturating_sub(bytes);
-            deleted.push(db);
+    /// Stops telemetry writes; a sweep resumes them.
+    fn degrade(&self, why: &str) {
+        if !self.shared.degraded.swap(true, Ordering::Relaxed) {
+            log::error!("store: {why}; telemetry writes stopped, store_degraded");
         }
-        if !deleted.is_empty() {
-            self.shared.degraded.store(false, Ordering::Relaxed);
+    }
+
+    /// The part of the limit telemetry leaves to alerts.
+    fn reserve(&self) -> u64 {
+        (self.cfg.max_bytes / 8).min(MAX_RESERVE)
+    }
+
+    /// The store size at which telemetry stops.
+    fn telemetry_limit(&self) -> u64 {
+        self.cfg.max_bytes - self.reserve()
+    }
+
+    fn room_for_telemetry(&self, open: &mut Open) -> bool {
+        let limit = self.telemetry_limit();
+        if open.bytes(&self.cfg.dir) >= limit {
+            self.evict_or_log(open, limit);
+        }
+        open.bytes(&self.cfg.dir) < limit
+    }
+
+    /// Whether `alerts` can be written within the limit, after deleting older
+    /// day files and then as much of the open file's telemetry as it takes.
+    fn room_for_alerts(&self, open: &mut Open, alerts: &[&Event]) -> bool {
+        let dir = &self.cfg.dir;
+        let limit = self.cfg.max_bytes.max(MIN_ALERT_LIMIT);
+        if open.bytes(dir) < limit {
+            return true;
+        }
+        self.evict_or_log(open, limit);
+        let need: u64 = alerts
+            .iter()
+            .map(|e| ROW_OVERHEAD + serde_json::to_string(e).map_or(0, |j| j.len() as u64))
+            .sum();
+        while open.bytes(dir) >= limit {
+            if wal_bytes(dir, open.day()) >= WAL_SLACK {
+                open.truncate_wal();
+                if wal_bytes(dir, open.day()) >= WAL_SLACK {
+                    return false;
+                }
+            }
+            let Some((_, conn)) = open.file.as_mut() else {
+                return false;
+            };
+            match free_bytes(conn) {
+                Ok(free) if free >= need => return true,
+                Ok(_) => {}
+                Err(e) => {
+                    log::error!("store: reading the free page count: {e}");
+                    return false;
+                }
+            }
+            match purge_telemetry(conn, &mut open.purged_to) {
+                Ok(Some(n)) => {
+                    self.shared
+                        .dropped_telemetry
+                        .fetch_add(n, Ordering::Relaxed);
+                }
+                Ok(None) => {
+                    open.truncate_wal();
+                    return open.bytes(dir) < limit;
+                }
+                Err(e) => {
+                    log::error!("store: deleting telemetry to make room for alerts: {e}");
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Deletes whole day files other than today's and the open one until the
+    /// store is smaller than `limit`: past days first, oldest first, then
+    /// future-dated ones (left by a clock that was set back).
+    fn evict(&self, open: &mut Open, limit: u64) -> Result<Vec<PathBuf>> {
+        let today = day_of(self.clock.now_utc());
+        let mut days = list_days(&self.cfg.dir);
+        days.retain(|(d, _)| *d != today && Some(*d) != open.day());
+        days.sort_unstable_by_key(|(d, _)| (*d > today, *d));
+        let mut deleted = Vec::new();
+        for (day, bytes) in days {
+            if open.bytes(&self.cfg.dir) < limit {
+                break;
+            }
+            deleted.push(remove_day(&self.cfg.dir, day)?);
+            open.recount(&self.cfg.dir);
+            log::warn!("store: size limit: deleted {day} ({bytes} bytes), alerts included");
         }
         Ok(deleted)
     }
+
+    fn evict_or_log(&self, open: &mut Open, limit: u64) {
+        if let Err(e) = self.evict(open, limit) {
+            log::warn!("store: making room: {e:#}");
+        }
+    }
+
+    fn sweep(&self) -> Result<Vec<PathBuf>> {
+        let dir = &self.cfg.dir;
+        let today = day_of(self.clock.now_utc());
+        let mut guard = lock(&self.open);
+        let open = &mut *guard;
+        if open.day() != Some(today) {
+            open.file = None;
+        }
+        let mut deleted = Vec::new();
+        for (day, _) in list_days(dir) {
+            // Sorted ascending: everything after this is younger.
+            if day >= today
+                || i64::from(today.since(day)?.get_days()) <= i64::from(self.cfg.retention_days)
+            {
+                break;
+            }
+            deleted.push(remove_day(dir, day)?);
+        }
+        open.recount(dir);
+        if !self.shared.degraded.load(Ordering::Relaxed) {
+            deleted.extend(self.evict(open, self.telemetry_limit())?);
+            return Ok(deleted);
+        }
+        // Resume well below the point where telemetry stops, and on a disk
+        // with room, so that the flag does not flap.
+        let resume = self.telemetry_limit() - self.reserve();
+        open.truncate_wal();
+        deleted.extend(self.evict(open, resume)?);
+        if open.bytes(dir) < resume && fs_free(dir).is_some_and(|f| f >= self.reserve()) {
+            self.shared.degraded.store(false, Ordering::Relaxed);
+            log::info!("store: there is room again; telemetry writes resume");
+        }
+        Ok(deleted)
+    }
+}
+
+fn wal_bytes(dir: &Path, day: Option<Date>) -> u64 {
+    day.and_then(|d| fs::metadata(format!("{}-wal", day_path(dir, d).display())).ok())
+        .map_or(0, |m| m.len())
+}
+
+/// Bytes of the pages SQLite has free for new rows without growing the file.
+fn free_bytes(conn: &Connection) -> rusqlite::Result<u64> {
+    let pragma = |name| conn.pragma_query_value(None, name, |r| r.get::<_, i64>(0));
+    Ok((pragma("freelist_count")? * pragma("page_size")?) as u64)
+}
+
+/// Deletes up to [`PURGE_ROWS`] telemetry events, newest first, and the
+/// process rows no remaining event refers to. Returns how many events went,
+/// or `None` when no telemetry is left. `purged_to` carries the position
+/// between calls, so that alerts already passed are not read again.
+fn purge_telemetry(
+    conn: &mut Connection,
+    purged_to: &mut Option<String>,
+) -> rusqlite::Result<Option<u64>> {
+    let tx = conn.transaction()?;
+    // "~" sorts after every UUID.
+    let rows = tx
+        .prepare(&format!(
+            "SELECT event_id, entity_id, CASE kind WHEN 'file_change' THEN json END \
+             FROM events WHERE event_id < ?1 AND kind IN ('{}', 'file_change') \
+             ORDER BY event_id DESC LIMIT {PURGE_ROWS}",
+            TELEMETRY_KINDS.join("', '")
+        ))?
+        .query_map([purged_to.as_deref().unwrap_or("~")], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?
+        .collect::<rusqlite::Result<Vec<(String, Option<String>, Option<String>)>>>()?;
+    let Some(last) = rows.last().map(|(id, ..)| id.clone()) else {
+        *purged_to = Some(String::new()); // nothing sorts below: no more scans
+        return Ok(None);
+    };
+    let mut n = 0;
+    {
+        let mut del_event = tx.prepare("DELETE FROM events WHERE event_id = ?1")?;
+        let mut del_proc = tx.prepare(
+            "DELETE FROM processes WHERE entity_id = ?1 \
+             AND NOT EXISTS (SELECT 1 FROM events WHERE entity_id = ?1)",
+        )?;
+        for (id, entity, file_change) in &rows {
+            // A finding is an alert; one that does not parse is kept too.
+            if file_change
+                .as_ref()
+                .is_some_and(|j| !serde_json::from_str(j).is_ok_and(|e| is_telemetry(&e)))
+            {
+                continue;
+            }
+            n += del_event.execute([id])? as u64;
+            if let Some(entity) = entity {
+                del_proc.execute([entity])?;
+            }
+        }
+    }
+    tx.commit()?;
+    *purged_to = Some(last);
+    Ok(Some(n))
+}
+
+fn remove_day(dir: &Path, day: Date) -> Result<PathBuf> {
+    let db = day_path(dir, day);
+    for sfx in ["-wal", "-shm"] {
+        remove_if_present(Path::new(&format!("{}{sfx}", db.display())))?;
+    }
+    remove_if_present(&db)?;
+    Ok(db)
 }
 
 fn remove_if_present(p: &Path) -> Result<()> {
@@ -1170,8 +1450,8 @@ mod tests {
         // Cap the database a few pages above its current size: a stand-in for
         // a full disk that raises the same SQLITE_FULL.
         {
-            let mut g = lock(&store.inner.conn);
-            let (_, conn) = g.as_mut().unwrap();
+            let g = lock(&store.inner.open);
+            let (_, conn) = g.file.as_ref().unwrap();
             let pages: i64 = conn
                 .query_row("PRAGMA page_count", [], |r| r.get(0))
                 .unwrap();
@@ -1196,38 +1476,110 @@ mod tests {
         drop(open_day(dir.path(), day_of(old)).unwrap());
         assert_eq!(store.retention_sweep().unwrap().len(), 1);
         assert!(!store.store_degraded());
+
+        // So does one that has nothing to delete, once the disk has room.
+        store.inner.degrade("test");
+        assert!(store.retention_sweep().unwrap().is_empty());
+        assert!(!store.store_degraded());
+    }
+
+    fn open_store(dir: &Path, at: Timestamp, max_bytes: u64) -> Store {
+        let cfg = StoreConfig {
+            dir: dir.to_path_buf(),
+            retention_days: 30,
+            max_bytes,
+        };
+        Store::open(cfg, Arc::new(FakeClock::new(at))).unwrap()
+    }
+
+    #[test]
+    fn a_store_exactly_at_a_limit_is_full() {
+        let at: Timestamp = "2026-11-24T10:00:00Z".parse().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_store(dir.path(), at, 8 << 20);
+        let mut open = lock(&store.inner.open);
+        open.truncate_wal();
+        let file = day_bytes(dir.path(), day_of(at));
+        let alert = exec(at, 1, 1);
+        for (total, telemetry, alerts) in [
+            ((7 << 20) - 1, true, true),
+            (7 << 20, false, true),
+            ((8 << 20) - 1, false, true),
+            (8 << 20, false, false),
+        ] {
+            open.closed = total - file;
+            assert_eq!(store.inner.room_for_telemetry(&mut open), telemetry);
+            assert_eq!(store.inner.room_for_alerts(&mut open, &[&alert]), alerts);
+        }
+    }
+
+    /// Of two processes only the one with an event left keeps its row, and a
+    /// file change that is a finding is not telemetry.
+    #[test]
+    fn purge_takes_telemetry_only_and_keeps_the_processes_of_alerts() {
+        let at: Timestamp = "2026-11-24T10:00:00Z".parse().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = open_day(dir.path(), day_of(at)).unwrap();
+        let mut alert = exec(at, 1, 1);
+        alert.event.action = "policy_match".into();
+        let (finding, recorded) = (
+            file_change(at, trueroot_events::FimVerdict::Finding),
+            file_change(at, trueroot_events::FimVerdict::Recorded),
+        );
+        let (one, two) = (exec(at, 1, 1), exec(at, 2, 1));
+        insert_events(&mut conn, &[&alert, &finding, &one, &two, &recorded]).unwrap();
+
+        let mut to = None;
+        assert_eq!(purge_telemetry(&mut conn, &mut to).unwrap(), Some(3));
+        assert_eq!(purge_telemetry(&mut conn, &mut to).unwrap(), None);
+        let left = |sql: &str| -> Vec<String> {
+            let mut st = conn.prepare(sql).unwrap();
+            let rows = st.query_map([], |r| r.get(0)).unwrap();
+            rows.collect::<rusqlite::Result<_>>().unwrap()
+        };
+        assert_eq!(
+            left("SELECT kind FROM events ORDER BY kind"),
+            ["file_change", "policy_match"]
+        );
+        assert_eq!(
+            left("SELECT entity_id FROM processes"),
+            [alert.process.unwrap().entity_id.as_str()]
+        );
+    }
+
+    fn file_change(at: Timestamp, verdict: trueroot_events::FimVerdict) -> Event {
+        use trueroot_events::{File, Fim, FimMode, FimOp};
+        let fim = Fim {
+            op: FimOp::CloseWrite,
+            set: "accounts".into(),
+            verdict,
+            mode: FimMode::Audit,
+            previous: None,
+            truth: None,
+            txn: None,
+            baseline_seq: None,
+            redacted: false,
+            skipped_by_size: false,
+            adopted: None,
+        };
+        Event::file_change(
+            at,
+            EventId::new_at(at),
+            None,
+            File::default(),
+            fim,
+            None,
+            None,
+        )
     }
 
     /// Under pressure the store drops telemetry first: a file change is
     /// telemetry unless it is a finding.
     #[test]
     fn file_change_is_telemetry_unless_finding() {
-        use trueroot_events::{File, Fim, FimMode, FimOp, FimVerdict};
+        use trueroot_events::FimVerdict;
         let at: Timestamp = "2026-12-01T12:00:00Z".parse().unwrap();
-        let change = |verdict| {
-            let fim = Fim {
-                op: FimOp::CloseWrite,
-                set: "accounts".into(),
-                verdict,
-                mode: FimMode::Audit,
-                previous: None,
-                truth: None,
-                txn: None,
-                baseline_seq: None,
-                redacted: false,
-                skipped_by_size: false,
-                adopted: None,
-            };
-            Event::file_change(
-                at,
-                EventId::new_at(at),
-                None,
-                File::default(),
-                fim,
-                None,
-                None,
-            )
-        };
+        let change = |verdict| file_change(at, verdict);
         assert!(is_telemetry(&change(FimVerdict::AcceptedPkg)));
         assert!(is_telemetry(&change(FimVerdict::AdoptedInitial)));
         assert!(is_telemetry(&change(FimVerdict::Recorded)));

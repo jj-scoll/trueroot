@@ -4,10 +4,10 @@
 //! when the tier, a drop counter, a hook failure, the policy generation or
 //! detection's rule failures change, or a tamper is newly detected.
 //!
-//! Known limit (Task 10 review M-5): `store_degraded` is set on ENOSPC and
-//! may stay set until the next UTC day when today's file alone fills the
-//! disk, because nothing older can be swept. Coverage reports it for as long
-//! as the store does, so a full disk reads `degraded` until midnight UTC.
+//! Known limit (Task 10 review M-5): `store_degraded` is set at the store's
+//! size limit and on ENOSPC, and stays set until a store sweep finds room
+//! again: after the size limit usually on the next UTC day, on a disk that
+//! stays full for longer. Coverage reports it for as long as the store does.
 
 use std::sync::Arc;
 use std::sync::mpsc::{SyncSender, TrySendError};
