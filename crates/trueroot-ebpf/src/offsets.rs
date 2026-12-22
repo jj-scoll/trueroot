@@ -13,13 +13,14 @@
 //! An offset only optional LSM groups read may not resolve on some kernel
 //! (`trueroot::btf::Need::Optional`). Its global is then `u64::MAX`
 //! (`trueroot::btf::UNRESOLVED`), and the loader does not load any program of
-//! a group that requires it, so no program reads through that value.
+//! a group that requires it, so no program reads through that value. The
+//! exception is `Need::Checked`: [`login_of`] compares with it first.
 //!
 //! Every kernel read goes through `bpf_probe_read_kernel`: a wrong offset
 //! yields garbage or a failed read, never a verifier rejection or an oops.
 
 use aya_ebpf::helpers::bpf_probe_read_kernel;
-use trueroot_common::InodeKey;
+use trueroot_common::{AUDIT_UNSET, InodeKey};
 
 macro_rules! offsets {
     ($($(#[$m:meta])* $name:ident),* $(,)?) => {
@@ -40,6 +41,10 @@ offsets! {
     OFF_TASK_SIGNAL,
     OFF_TASK_MM,
     OFF_TASK_CRED,
+    /// `task_struct.loginuid` (`kuid_t`) and `.sessionid`, under
+    /// `CONFIG_AUDIT`: may be unresolved, so read by [`login_of`] only.
+    OFF_TASK_LOGINUID,
+    OFF_TASK_SESSIONID,
     OFF_TASK_EXIT_CODE,
     /// `signal_struct.live` (`atomic_t`; its `counter` is at offset 0).
     OFF_SIGNAL_LIVE,
@@ -144,6 +149,19 @@ pub fn rd<T>(base: u64, field: &'static u64) -> Option<T> {
     }
     // SAFETY: bpf_probe_read_kernel validates the address; a bad one fails.
     unsafe { bpf_probe_read_kernel((base + off(field)) as *const T).ok() }
+}
+
+/// The audit `(loginuid, sessionid)` of `task`; `AUDIT_UNSET` for a field
+/// the kernel does not have or that cannot be read.
+#[inline(always)]
+pub fn login_of(task: u64) -> (u32, u32) {
+    let field = |f: &'static u64| {
+        if off(f) == u64::MAX {
+            return AUDIT_UNSET;
+        }
+        rd::<u32>(task, f).unwrap_or(AUDIT_UNSET)
+    };
+    (field(&OFF_TASK_LOGINUID), field(&OFF_TASK_SESSIONID))
 }
 
 /// `task->tgid`.

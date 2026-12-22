@@ -898,7 +898,9 @@ have denied".
 
 - **Freezing the daemon is reported and undone, not prevented.** Untagged
   root can SIGSTOP the daemon. Until the watchdog's next pass (every 10 s)
-  nothing is recorded, and events beyond what the ring buffers hold are lost.
+  nothing is written, and events beyond what the ring buffers hold are lost.
+  At T2 the signal itself is one of those records (next item): the daemon
+  writes it if it runs again, not if it is killed first.
   Every pass that finds it stopped says so in the journal, and the feeds get
   an event about once a minute, but the daemon is restarted at most once an
   hour. Each pass is a sample of a few seconds at most: a freeze that falls
@@ -907,6 +909,47 @@ have denied".
   too. The watchdog's event goes to the ECS and forward feeds, not to the
   store, so `trueroot coverage` does not show it; it carries `tier`,
   `tier_reasons` and `tamper`, and its counters are zero because it has none.
+
+- **Untagged root is recorded in four places, never refused.** At T2, a
+  process outside every guarded lineage (no `AGENT`, `PKG_INSTALL`,
+  `AGENT_UNSAFE_LAUNCH`, `ORPHAN_OF` or `HANDOFF` tag) that loads a kernel
+  module, a kexec image or a BPF program of the types below, or sends the
+  daemon a signal that stops it, leaves a `self_protection` record with
+  `record_only: true`, mode audit, severity low
+  (`selfprot_untagged_recorded`). The action goes ahead whatever
+  `enforce_enabled` says. The limits:
+  - It is an indicator, and it says what was asked for, not that it worked:
+    the kernel can still refuse the load. Some kernels (6.8 and 7.0, by
+    their source) ask the `bpf` hook before they check privileges, so an
+    ordinary user's failed attempt leaves a record too. There, any user who
+    may call `bpf(2)` can put up to 32 low alerts per 10 s on the alert
+    feed, and turn coverage `degraded` by going over that. The record names
+    the process, not the module.
+  - Routine loads are recorded as well: `modprobe` started by udev or the
+    kernel, systemd's and container runtimes' cgroup programs, trueroot's
+    own programs as it starts. There is no allow list, since a name proves
+    nothing. Repeats by one process are collapsed as for refusals, and each
+    hook leaves at most 32 records in 10 s for root and 32 for everyone
+    else. What is over that is counted in `drops.record_only_limited`, and
+    coverage reads `degraded` when it rises. A burst of module loads at
+    boot can do that.
+  - Root here is effective uid 0 in the initial user namespace, whatever
+    its capabilities. Uid 0 in a container without a user namespace of its
+    own shares root's 32: where the kernel asks the hook first (above) and
+    seccomp lets the container call `bpf(2)`, its failed loads can use
+    them up, and the host's root is then only counted. A `modprobe` the
+    kernel starts for a user (autoload) counts as root's too.
+  - The record of a signal that ends the daemon (SIGTERM, SIGKILL) is best
+    effort: the daemon may be gone before it reads it. systemd stopping the
+    unit sends such a signal. A reload (SIGHUP) is not recorded.
+  - Nothing else untagged root does is recorded by these hooks. No such
+    record is left by a write to `cgroup.kill` or `cgroup.freeze` of the
+    daemon's cgroup, neither of which passes the signal hook (read in the
+    kernel source at 5.14, 6.8 and 7.0; not tested), by a ptrace of the
+    daemon, by opening its maps, programs or links, or by unmounting the
+    bpffs that holds its pins. The watchdog and the tamper check may still
+    report the effect (a daemon that is dead, traced or hung, a missing
+    link pin), but not who caused it.
 
 - **A hang shows only through the heartbeat.** At tier Tx the daemon has no
   heartbeat, so the watchdog reports it when it is stopped or traced, but not
@@ -950,7 +993,8 @@ have denied".
   - Firmware, IMA policy and certificate reads pass (ids 1, 5, 6).
   - Lockdown requests (`locked_down`) are not decided. tracefs probe
     events and the pins' bpffs are, below.
-  - Untagged root is not decided at all (the threat model trusts it).
+  - Untagged root is never refused (the threat model trusts it); its loads
+    are recorded, above.
   False denies: a tagged `bpftrace` or `perf` with BPF, and tagged tc or
   XDP tooling (`tc ... bpf`, `ip link ... xdp`), are refused, which is
   wrong for an agent that legitimately traces or shapes traffic. Tagged
@@ -1132,7 +1176,7 @@ have denied".
 ## Ring-buffer loss detection (EDR item 4)
 
 Every record the kernel reserves in `EVENTS` carries a per-CPU sequence in
-`EventHeader.seq` (`RAW_VERSION` 4): `(cpu << 22) | counter`, from that
+`EventHeader.seq` (since `RAW_VERSION` 4): `(cpu << 22) | counter`, from that
 CPU's `SEQ` slot, taken only after the reserve succeeded. The ring reader
 counts a sequence that never arrives in `drops.seq_gap` and raises
 `tamper: ring_gap` on the tick it rises (`ring_gap_detected`). It is
@@ -1587,6 +1631,24 @@ A failed sentinel raises `tamper: trace_view_filtered` or
   `dropped_full`. Drop counters alone never change the exit code. While
   the feed is closed the store, the hooks and the heartbeat keep running,
   and `status` keeps exiting 1 until a write succeeds again.
+
+## Login user (`user.audit`)
+
+An exec event carries the kernel's audit login uid (`user.audit.id`) and
+audit session (`user.audit.session_id`), so a command run after `sudo -i`
+still names who logged in (`exec_names_login_user`).
+
+- **It can be changed.** PAM sets it at login. After that, root with
+  `CAP_AUDIT_CONTROL` can set it to anything, and a process in no login yet
+  can set it once without privilege, unless audit rules make it immutable
+  (`auditctl --loginuid-immutable`). Read it as attribution, not proof.
+- **Absent is normal.** A service, a timer and anything else no login
+  started has none, and neither does a login whose PAM stack lacks
+  `pam_loginuid`. On a kernel without `CONFIG_AUDIT` it is always absent; the
+  daemon logs the unresolved offset once at start and loses nothing else.
+- **Numeric, and on exec events only.** The name is not looked up, and exit,
+  policy, network and self-protection events do not carry it: join on
+  `process.entity_id`. Where the login came from is not recorded.
 
 ## Host, agent and severity fields
 

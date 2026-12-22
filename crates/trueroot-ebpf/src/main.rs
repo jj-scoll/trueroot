@@ -75,7 +75,7 @@ const _: () = {
     assert!(offset_of!(SessionMark, tag_filter) == 4);
     // EDR item 4: the ring sequence in the header's former spare word.
     assert!(offset_of!(EventHeader, seq) == 36);
-    assert!(RAW_VERSION == 4);
+    assert!(RAW_VERSION == 5);
 };
 
 /// Licence string the kernel reads from the object's `license` section.

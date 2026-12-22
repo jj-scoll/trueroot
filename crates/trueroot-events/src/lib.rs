@@ -22,8 +22,8 @@ pub use coverage::{
 pub use ecs::FileHash;
 pub use ecs::{Agent, Host, HostOs, Subtechnique, Technique, Threat, severity};
 pub use ecs::{
-    ArgvSource, BurstTrigger, Ecs, Effective, EffectiveUser, Event, EventMeta, File, GuardInfo,
-    Lineage, Mode, Opener, Parent, Process, Rule, SelfProtInfo, User, WebBurst,
+    ArgvSource, AuditUser, BurstTrigger, Ecs, Effective, EffectiveUser, Event, EventMeta, File,
+    GuardInfo, Lineage, Mode, Opener, Parent, Process, Rule, SelfProtInfo, User, WebBurst,
 };
 pub use ecs::{AvAction, Scan};
 pub use fim::{

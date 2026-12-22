@@ -1,0 +1,63 @@
+{
+  "@timestamp": "2026-11-24T12:00:00.123Z",
+  "ecs": {
+    "version": "9.5.0"
+  },
+  "event": {
+    "id": "01a20d6d-5a7b-7000-8000-000000000006",
+    "kind": "alert",
+    "severity": 21,
+    "category": [
+      "driver"
+    ],
+    "type": [
+      "info"
+    ],
+    "action": "self_protection",
+    "outcome": "success"
+  },
+  "host": {
+    "name": "host-a",
+    "id": "00112233445546778899aabbccddeeff"
+  },
+  "agent": {
+    "type": "trueroot",
+    "version": "0.0.0"
+  },
+  "process": {
+    "entity_id": "01234567-4242-1000000000",
+    "pid": 4242,
+    "executable": "/usr/bin/example",
+    "parent": {
+      "entity_id": "01234567-4200-900000000",
+      "pid": 4200
+    }
+  },
+  "user": {
+    "id": "1000",
+    "effective": {
+      "id": "1000"
+    }
+  },
+  "rule": {
+    "id": "self.protect",
+    "name": "self.protect"
+  },
+  "lineage": {
+    "schema_version": 2,
+    "tags": [],
+    "chain": [
+      "01234567-4200-900000000",
+      "01234567-4242-1000000000"
+    ],
+    "object_class": "trueroot.self",
+    "mode": "audit",
+    "effective": "audit",
+    "self_protection": {
+      "hook": "kernel_read_file",
+      "target": "kernel module file",
+      "record_only": true
+    },
+    "reason": "recorded kernel_read_file on kernel module file by rule self.protect on class trueroot.self; no guarded tag, never refused"
+  }
+}
