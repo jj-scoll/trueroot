@@ -15,6 +15,14 @@
     "action": "av_skip",
     "outcome": "success"
   },
+  "host": {
+    "name": "host-a",
+    "id": "00112233445546778899aabbccddeeff"
+  },
+  "agent": {
+    "type": "trueroot",
+    "version": "0.0.0"
+  },
   "file": {
     "path": "/home/user/Downloads/example",
     "inode": "131077",

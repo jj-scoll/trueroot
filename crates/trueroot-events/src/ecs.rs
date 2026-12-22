@@ -52,6 +52,11 @@ pub struct Ecs {
 pub struct EventMeta {
     pub id: EventId,
     pub kind: String,
+    /// ECS `event.severity`: one of the [`severity`] values. Additive: on
+    /// alerts only, and absent from a Sigma match whose rule has no level
+    /// Sigma defines.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub severity: Option<u32>,
     pub category: Vec<String>,
     #[serde(rename = "type")]
     pub types: Vec<String>,
@@ -64,6 +69,127 @@ pub struct EventMeta {
     pub start: Option<Timestamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end: Option<Timestamp>,
+}
+
+/// The `event.severity` values: the four Elastic Security gives low, medium,
+/// high and critical, and 1 for what needs no attention.
+pub mod severity {
+    pub const INFORMATIONAL: u32 = 1;
+    pub const LOW: u32 = 21;
+    pub const MEDIUM: u32 = 47;
+    pub const HIGH: u32 = 73;
+    pub const CRITICAL: u32 = 99;
+
+    /// A rule's decision has no level of its own, so it follows what
+    /// happened: high for a denial, or one that failed open on a stale
+    /// heartbeat; low for a miss that says nothing (DNS learning was off);
+    /// medium for the rest. The daemon lowers an allow to informational.
+    pub(super) fn of_effective(effective: Option<super::Effective>) -> u32 {
+        use super::Effective::*;
+        match effective {
+            Some(Denied | AuditStaleHeartbeat) => HIGH,
+            Some(DnsUnavailable) => LOW,
+            Some(Audit) | None => MEDIUM,
+        }
+    }
+
+    /// The severity of a Sigma `level`; `None` for one Sigma does not define.
+    pub fn of_sigma_level(level: &str) -> Option<u32> {
+        match level {
+            "informational" => Some(INFORMATIONAL),
+            "low" => Some(LOW),
+            "medium" => Some(MEDIUM),
+            "high" => Some(HIGH),
+            "critical" => Some(CRITICAL),
+            _ => None,
+        }
+    }
+}
+
+/// ECS `host`: the machine the event is about. Additive: the daemon sets it
+/// on every event it writes; absent from older stored events.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Host {
+    /// The host name when the event was written.
+    pub name: String,
+    /// Derived from the machine id, which it does not reveal; the same
+    /// across restarts and host name changes.
+    pub id: String,
+    /// On coverage events only, as is `os`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub architecture: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os: Option<HostOs>,
+}
+
+/// ECS `host.os`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostOs {
+    /// The kernel release (`uname -r`).
+    pub kernel: String,
+}
+
+/// ECS `agent`: the program that wrote the event. Additive, as [`Host`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Agent {
+    pub r#type: String,
+    pub version: String,
+}
+
+/// ECS `threat`: the MITRE ATT&CK techniques a Sigma rule names. Additive:
+/// on `sigma_match` alerts whose rule has valid technique tags.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Threat {
+    pub technique: Technique,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Technique {
+    /// `T1059`; a sub-technique's parent is listed too.
+    pub id: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtechnique: Option<Subtechnique>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Subtechnique {
+    /// `T1059.004`.
+    pub id: Vec<String>,
+}
+
+impl Threat {
+    /// The techniques among a Sigma rule's `tags` (`attack.t1059`,
+    /// `attack.t1059.004`), in order and without repeats. A tag of any other
+    /// form is skipped; `None` when none is left.
+    pub fn from_sigma_tags<S: AsRef<str>>(tags: &[S]) -> Option<Self> {
+        let digits = |s: &str, n: usize| s.len() == n && s.bytes().all(|b| b.is_ascii_digit());
+        let add = |list: &mut Vec<String>, id: String| {
+            if !list.contains(&id) {
+                list.push(id);
+            }
+        };
+        let (mut techniques, mut subs) = (Vec::new(), Vec::new());
+        for tag in tags {
+            let tag = tag.as_ref().to_ascii_lowercase();
+            let Some(id) = tag.strip_prefix("attack.t") else {
+                continue;
+            };
+            match id.split_once('.') {
+                None if digits(id, 4) => add(&mut techniques, format!("T{id}")),
+                Some((t, sub)) if digits(t, 4) && digits(sub, 3) => {
+                    add(&mut techniques, format!("T{t}"));
+                    add(&mut subs, format!("T{id}"));
+                }
+                _ => {}
+            }
+        }
+        (!techniques.is_empty()).then(|| Self {
+            technique: Technique {
+                id: techniques,
+                subtechnique: (!subs.is_empty()).then_some(Subtechnique { id: subs }),
+            },
+        })
+    }
 }
 
 /// ECS `destination`. Additive (W4): on network events only.
@@ -505,6 +631,12 @@ pub struct Event {
     pub ecs: Ecs,
     pub event: EventMeta,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<Host>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<Agent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub threat: Option<Threat>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub process: Option<Process>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user: Option<User>,
@@ -539,6 +671,7 @@ impl Event {
             event: EventMeta {
                 id,
                 kind: kind.to_owned(),
+                severity: None,
                 category: vec![category.to_owned()],
                 types: vec![ty.to_owned()],
                 action: action.to_owned(),
@@ -546,6 +679,9 @@ impl Event {
                 start: None,
                 end: None,
             },
+            host: None,
+            agent: None,
+            threat: None,
             process: None,
             user: None,
             file: None,
@@ -614,6 +750,7 @@ impl Event {
             "policy_match",
             Some(outcome),
         );
+        e.event.severity = Some(severity::of_effective(Some(effective)));
         e.process = Some(process);
         e.user = user;
         e.file = Some(file);
@@ -623,9 +760,11 @@ impl Event {
     }
 
     /// An audit alert that a Sigma rule matched `exec`. Process, user and
-    /// lineage are the exec's; the Sigma level travels in `lineage.reason`
-    /// (`sigma <level>: <rule name>`). Fields only a policy decision sets
-    /// are cleared, so a future exec field cannot leak into an alert.
+    /// lineage are the exec's; the Sigma level is `event.severity` (none for
+    /// a level Sigma does not define) and, as written, in `lineage.reason`
+    /// (`sigma <level>: <rule name>`). The caller sets `threat`. Fields only
+    /// a policy decision sets are cleared, so a future exec field cannot leak
+    /// into an alert.
     pub fn sigma_match(
         timestamp: Timestamp,
         id: EventId,
@@ -642,6 +781,7 @@ impl Event {
             "sigma_match",
             None,
         );
+        e.event.severity = severity::of_sigma_level(level);
         e.process = exec.process.clone();
         e.user = exec.user.clone();
         let mut lineage = exec.lineage.clone().unwrap_or_else(|| Lineage::new(vec![]));
@@ -668,7 +808,7 @@ impl Event {
         rule: Rule,
         burst: WebBurst,
     ) -> Self {
-        let mut e = Self::sigma_match(timestamp, id, exec, rule, "");
+        let mut e = Self::sigma_match(timestamp, id, exec, rule, "high");
         e.event.action = "web_burst".to_owned();
         let what = match burst.trigger {
             BurstTrigger::DistinctCommands => "distinct command lines",
@@ -708,6 +848,7 @@ impl Event {
             ("info", "success")
         };
         let mut e = Self::base(timestamp, id, "alert", category, ty, action, Some(outcome));
+        e.event.severity = Some(severity::of_effective(lineage.effective));
         e.process = Some(process);
         e.user = user;
         e.rule = Some(rule);
@@ -751,7 +892,14 @@ impl Event {
         lineage: Lineage,
         rule: Rule,
     ) -> Self {
-        let hook = lineage.self_protection.as_ref().map(|s| s.hook.as_str());
+        let info = lineage.self_protection.as_ref();
+        // Someone acting on the sensor is high whether or not it was
+        // denied; a libbpf feature probe only looks like that.
+        let severity = match info {
+            Some(s) if s.probe_shaped => severity::LOW,
+            _ => severity::HIGH,
+        };
+        let hook = info.map(|s| s.hook.as_str());
         let category = match hook {
             Some(h) if h.starts_with("bpf") => "configuration",
             // The bpffs that holds the sensor's pins.
@@ -759,7 +907,7 @@ impl Event {
             Some(h) if h.starts_with("kernel_") => "driver",
             _ => "process",
         };
-        Self::decision(
+        let mut e = Self::decision(
             timestamp,
             id,
             category,
@@ -768,7 +916,9 @@ impl Event {
             user,
             lineage,
             rule,
-        )
+        );
+        e.event.severity = Some(severity);
+        e
     }
 
     /// A response action's request, completion, expiry, refusal or
@@ -790,6 +940,11 @@ impl Event {
             action.as_str(),
             response.event_outcome(),
         );
+        e.event.severity = Some(if e.event.outcome.as_deref() == Some("failure") {
+            severity::MEDIUM
+        } else {
+            severity::LOW
+        });
         e.lineage = Some(Lineage {
             response: Some(response),
             ..Lineage::empty()
@@ -828,6 +983,7 @@ impl Event {
             }
         };
         let mut e = Self::base(timestamp, id, kind, "file", ty, "file_change", None);
+        e.event.severity = (kind == "alert").then_some(severity::MEDIUM);
         let mut lineage = match writer {
             Some((process, user, lineage)) => {
                 e.process = Some(process);
@@ -1002,6 +1158,11 @@ impl Event {
             action.as_str(),
             Some(outcome),
         );
+        e.event.severity = match action {
+            AvAction::Match | AvAction::Hit | AvAction::Quarantine => Some(severity::HIGH),
+            AvAction::Restore | AvAction::Purge => Some(severity::LOW),
+            AvAction::Skip => None,
+        };
         e.process = process;
         e.user = user;
         e.file = Some(file);

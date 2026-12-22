@@ -115,6 +115,7 @@ options and exit codes.
 | `status` | Show the running daemon's tier and counters |
 | `coverage` | Show the latest coverage report from the event store |
 | `explain` | Explain one event: its rule, lineage chain and tags |
+| `bundle` | Collect a support and triage bundle, also when the daemon is dead |
 | `plan` | Replay recorded policy matches against a policy and list what it would have denied |
 | `policy` | Validate (`check`) or load (`apply`) a policy file |
 | `enforce` | Boot assessment of enforcement; `rearm` clears the observe-only latch |
@@ -197,6 +198,47 @@ Lineage chain (root to self)
 Tags
   AGENT
 ```
+
+## Collect a support bundle
+
+For a bug report, or a first look at a suspicious host:
+
+```sh
+sudo trueroot bundle --since 4h
+```
+
+This creates `trueroot-bundle-<UTC time>.tar.gz` in the current directory
+(`--output` names another file), readable by root only. It sends nothing and
+works when the daemon is dead or hung. The archive holds the daemon's status
+and latest coverage report, probe results, the effective config, which policy
+is loaded, trueroot's programs and pins, processes with their lineage tags,
+listening and established sockets with their owners, enabled units and timers,
+and the journal lines and alerts of the window (`--since`, default 24h).
+`manifest.json` gives each section's status: `ok`, `incomplete` (cut to its
+size limit, or a note says what could not be read), `failed` or `timeout`. The
+exit code is 0 when all are `ok` and 1 otherwise. Two things are shortened in
+place and do not count as incomplete: a command line over 2 KiB ends in
+`[cut]`, and a socket lists 16 owners and the number of others.
+
+Collecting takes at most 20 s; compressing and writing the archive come on
+top. When writing fails, the file stays, empty: remove it before you use the
+same `--output` again, because an existing file is never replaced.
+
+**Look through a bundle before you share it.** The environment of a process is
+never read, but variables set on a command line are part of it. Passwords,
+tokens and keys are replaced with `[REDACTED]` where they look like one, but
+that is pattern matching and can miss a secret. It can also hide too much: in
+a journal line such as `password=x and more`, the words after the value go
+too, and a list or quoted text under a secret name that has no end hides up to
+100 lines of the same journal entry; the section is `incomplete` only when it
+reaches that limit. When masking arguments takes too long, the remaining
+processes are listed with `"args": null`, and a note says how many. The host's name (in the alerts), host paths, user ids, addresses and
+command lines are in there as they are.
+
+Run it from an ordinary root shell. From an agent's session, self-protection
+reports the reads of the daemon's `/proc` entries, and refuses them when it
+enforces. Sockets are those of the host's network namespace, not of
+containers.
 
 ## Where events land
 

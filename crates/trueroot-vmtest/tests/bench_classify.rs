@@ -349,6 +349,7 @@ fn status_structs_are_destructured_exhaustively() {
         dropped_full: _,
         dropped_closed: _,
         write_errors: _,
+        redacted: _,
     } = EcsStatus::default();
     let PipelineStatus {
         started: _,

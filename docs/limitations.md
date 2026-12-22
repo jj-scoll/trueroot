@@ -194,6 +194,44 @@ deliberate trade-off of the Phase 1 design, not a bug. The tag catalogue is
   rejected (§6.3), and an untagged in-place `O_TRUNC` rewrite clears the
   taint (§14, owner decision 3). It is not planned to be closed.
 
+## Handoff (reserved, audit only)
+
+- **`HANDOFF` is never set.** The tag, its policy spelling, its
+  `tag_origin` kind (`handoff`) and the shipped rules exist
+  (`<class>.handoff` on ten `cred.*` and six `persist.*` classes,
+  `audit.canary.handoff` and `handoff-egress`), but no kernel
+  program sets the bit: that needs the Phase 3 taint programs
+  (`taint_bprm` and inode storage, design
+  `docs/superpowers/specs/2026-12-09-phase3-trust-handoff-design.md` §12
+  slice 1), which are not built. Until then every rule naming `HANDOFF`
+  matches nothing, at every tier, and nothing in `coverage` says so. "An
+  agent can plant a script that an untagged cron job, unit or shell runs
+  later" (under Agent identity) stays fully open.
+- **A rule naming `HANDOFF` cannot be enforce.** `policy check` refuses
+  it, so a rule that lists `HANDOFF` beside other tags is refused in
+  enforce as a whole; give the other tags their own rule. The exception
+  is self-protection: its mask holds `HANDOFF` and the self class is
+  enforce, so once the tag is set, a `HANDOFF` process is refused what an
+  agent is refused there. An agent-written admin script that cron runs to
+  restart trueroot will then fail.
+- **By design, once it is set** (handoff-tag addendum §5; none of this is
+  built or tested):
+  - *False positives.* "Unattended" is the launch guard's test, no
+    terminal on the task or its 16 nearest ancestors, so an IDE run
+    button, a file-manager double-click or a `.desktop` launcher on
+    agent-built code, and `ssh host cmd` without `-t`, Ansible or a CI
+    runner, are all tagged. A git hook an agent wrote is tagged even at a
+    terminal.
+  - *Interpreter reads are missed.* Cron runs each job through `sh -c`.
+    A crontab line `bash /tmp/x.sh` or `python3 x.py` reads the tainted
+    file; it does not exec it, so nothing is tagged. This is the largest
+    gap, left to detection (owner decision 3, 2026-12-10).
+  - *A terminal nobody sits at reads as attended*, as for
+    `AGENT_UNSAFE_LAUNCH` ("A terminal on any of 16 ancestors counts as a
+    person present").
+  - *Processes that predate the daemon are not tagged.* The seed has no
+    taint and no exec-time terminal state to derive `HANDOFF` from.
+
 ## Web runtimes (slices 1, 2, 4 and 5, audit only)
 
 - **A web runtime is matched by its executable, not its name.** The
@@ -413,8 +451,9 @@ deliberate trade-off of the Phase 1 design, not a bug. The tag catalogue is
   `/etc/php.ini`, `/etc/php.d` and `/etc/php-fpm.d` are in the FIM set but
   not in `persist.php`.
 - **An agent's use of its own token and settings files is not recorded.**
-  `cred.agent-tokens` has an install rule only, without ORPHAN_OF: an agent
-  whose parent has exited carries that tag, and agents read and rewrite
+  `cred.agent-tokens` has an install rule, without ORPHAN_OF, and a
+  `HANDOFF` rule, which matches nothing yet: an agent whose parent has
+  exited carries ORPHAN_OF, and agents read and rewrite
   these files all the time. So one agent reading another's token leaves no
   record in this class. Two more kinds of reader leave none, which the rule
   recorded while it matched ORPHAN_OF: a detached child of an agent, and a
@@ -502,10 +541,10 @@ lines (`lineage.burst`). It never denies.
   a minute and fewer than 5 marker batches in 15 minutes stays under it.
   After an alert a session is quiet for one window per trigger, then
   alerts again if the rate holds.
-- **Command lines leave the host as typed.** The alert holds the full last
-  command line and up to 32 samples, each cut at 128 bytes. A secret on a
-  spawned command line is in the alert, as it already is in the exec
-  event.
+- **Command lines are in the alert.** It holds the first and last command
+  line and up to 32 samples, each cut at 128 bytes. The store and `ecs_dir`
+  keep them as typed. In the forward feed known secrets are masked, best
+  effort: see "Secrets in the forward feed".
 - **Memory is bounded.** At most 1,024 sessions, each with 64 (hash,
   time, line ≤ 128 bytes) entries and 5 marker times: about 10 MiB in the
   worst case, a few KiB per active session in practice.
@@ -1523,6 +1562,49 @@ A failed sentinel raises `tamper: trace_view_filtered` or
   the feed is closed the store, the hooks and the heartbeat keep running,
   and `status` keeps exiting 1 until a write succeeds again.
 
+## Host, agent and severity fields
+
+Every event carries `host.name`, `host.id`, `agent.type` (`trueroot`) and
+`agent.version`; a coverage event also carries `host.os.kernel`,
+`host.architecture` and, in `lineage.coverage.resources`, what the daemon
+itself uses. Events written by an older version lack these fields and still
+read.
+
+- **`host.id` is not the machine id.** `/etc/machine-id` is confidential
+  (machine-id(5)), so the field is derived from it the way
+  sd_id128_get_machine_app_specific(3) does. On the host,
+  `systemd-id128 machine-id --app-specific=21e8766ce13844d2a64c2c3f665079c1`
+  prints the same value.
+- **Cloned machines share a `host.id`** when they share `/etc/machine-id`.
+  Empty that file in the image before it is cloned (`: > /etc/machine-id`,
+  so systemd writes a new one at first boot), and delete
+  `/var/lib/dbus/machine-id` if it is a copy and not a link, since systemd
+  would take the id from there. To repair a clone, do the same on it, run
+  `systemd-machine-id-setup`, and reboot; its `host.id` then changes.
+- **A host without a valid machine id** gets a random `host.id`, kept in
+  `host-id` in the state directory, and the daemon logs a warning. Deleting
+  the state directory changes it, and a clone that includes the file shares
+  it. A valid machine id that appears later takes over at the next start.
+- **`host.name` is the kernel's host name when the event is written**, as it
+  was set on the host: often a short name, and fully qualified only where the
+  host name was set that way. A change shows from the next event on. A host
+  with no name uses its `host.id`.
+- **A log shipper may set `host` and `agent` itself** and overwrite these.
+  Configure it to keep the fields that are there.
+- **`event.severity` is a scale of 1, 21, 47, 73 and 99** (informational,
+  low, medium, high, critical). A Sigma match takes it from the rule's
+  `level`, and has none when the level is missing or unknown. For the rest it
+  is a default: an allow match is 1; an audit match 47; a denied one, or one
+  let through on a stale heartbeat, 73; a self-protection record 73 (21 when
+  it has the shape of a feature probe); a connection that could not be judged
+  because names were unavailable 21; a web burst or an antivirus match 73; a
+  file change that alerts 47; a response action 21, or 47 when it failed.
+- **`threat.technique.id` comes only from a Sigma rule's `attack.t...` tags.**
+  A tag that is not a technique id gives no field. The rules shipped today
+  have no such tags, so their alerts have no `threat`.
+- **`resources` counts the daemon process only**, not the antivirus workers
+  it starts. `cpu_time_ms` is the total since the daemon started.
+
 ## Detection and forward feed
 
 Four configuration keys, all off by default:
@@ -1631,6 +1713,68 @@ A Wazuh agent can ship the forward feed with this `ossec.conf` block
   ancestors and every file must be root-owned and not writable by group or
   other; a refused reload keeps the previous rule set and sets
   `load_error`.
+- **Secrets in the forward feed are masked on a best-effort basis.** The
+  list is in `crates/trueroot/src/redact.rs`. A value is replaced with
+  `[REDACTED]` when its name says it is a secret (`--password x`,
+  `--token=x`, `DB_PASS=x`, `"client_secret": "x"`, `X-Api-Key: x`), in an
+  `Authorization` header (a scheme that is not known is masked with it), as
+  the password of a URL, as the option of some programs (`curl -u`,
+  `mysql -p`, `sshpass -p`, `redis-cli -a`, `ldapsearch -w`, `mongodump -p`,
+  `docker login -p`), or when it starts like a well-known token (GitHub,
+  GitLab, Slack, a JSON Web Token and others). In `name:x`, for `curl -u`
+  and in a URL, the name is masked too when it is such a token or when the
+  password is empty, because some APIs take the key there. When the password
+  is a command in backticks and it is in doubt where the backticks open, or
+  the command starts with a space or an operator (``admin:`</run/pw` ``), it
+  can count as empty.
+  `pipeline.forward.redacted` in `status.json` counts them, in the lines
+  that were written. Only process arguments and burst command lines are
+  masked, not file paths. **Do not rely on it to keep secrets out of a log
+  store.** The next two entries list the known misses; there will be others.
+- **Masking misses these wherever they are.**
+  - A secret under a name it does not know (`--credentials x`,
+    `Cookie: session=x`), a bare positional one, or an option that is not in
+    its table (`curl --cert file:x`).
+  - A key as the user name with no colon after it (`curl -u x`,
+    `https://x@host`), unless it is a well-known token.
+  - `mongo -p x` where `mongo` comes right after an option, whose value it
+    may be (`--entrypoint mongo`), except an option of `sudo`, `env` and the
+    like; and `login -p x` without `docker`, `podman`, `az` or another
+    program of the list before it.
+  - A name and value written another way: `password = x`, SQL
+    (`PASSWORD 'x'`), a JSON array (`["--password","x"]`), and encoded text
+    (`%3D`, base64).
+  - A value in the next word that starts with `-` (`--password -x`), which
+    reads as another option.
+  - A URL password with a `/`, `?`, `#`, space or quote that is not
+    percent-encoded, and `user:x@host` without `scheme://`.
+  - The next argument after a header name on its own (`X-Api-Key:` `x`),
+    except for `Authorization:`; and after `Authorization:` on its own, a
+    word that starts with `-` or is a URL, and what follows it.
+  - In a list of fields (`a=1,password=x,b=2`, a connection string, a URL
+    query), what follows a separator that is part of the secret.
+  - A well-known token without such a name, when it was cut short by the
+    512-byte argument buffer or the 128-byte burst sample.
+- **Masking depends on where an argument ends.** In `process.args` that is
+  known, and a value goes to the end of its argument, spaces and quotes
+  included. It is less certain in two places:
+  - A script (`sh -c '...'`) is read with the shell's quoting rules, but not
+    parsed: a secret inside `$(...)`, a here-document, after an escaped
+    quote in `$'...'`, or after quotes or backticks that do not pair up (an
+    apostrophe in a comment) can pass.
+  - Burst command lines were joined with spaces, so
+    `PGPASSWORD=two words` forwards `words`. Only quotes that are still in
+    the text keep such a value together.
+- **Masking can hide too much.** When the end of a value is in doubt the
+  rest of the argument goes, so `watch 'TOKEN=x cmd'` hides `cmd`, and text
+  such as `password: reset` is masked. After `Authorization:` on its own
+  every word goes up to an option or a URL, so
+  `grep -r Authorization: /home /root` hides both paths. `-p` after a host or
+  file named `mongo` hides a port (`ssh mongo -p 2222`), and `curl -u me:`
+  hides `me`. The store has the original.
+- **The store and `ecs_dir` are not masked.** They are root-only and stay on
+  the host, and `trueroot explain` shows the command line as typed. If you
+  ship `ecs_dir` off the host, secrets go with it: ship `forward_dir`.
 - **`forward_dir` must not be `ecs_dir`.** The daemon refuses to start
   when they name the same directory, by path or through a symlink.
 

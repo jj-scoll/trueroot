@@ -157,11 +157,23 @@ pub const CLAIMS: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "bundle",
+        &[
+            "crates/trueroot-vmtest/src/scenarios/bundle.rs",
+            "crates/trueroot/src/cli/bundle.rs",
+            "crates/trueroot/src/cli/bundle/",
+        ],
+    ),
+    (
         "bench",
         &[
             "crates/trueroot-vmtest/src/scenarios/bench.rs",
             "crates/trueroot-vmtest/src/bench/",
         ],
+    ),
+    (
+        "memory",
+        &["crates/trueroot-vmtest/src/scenarios/memory.rs"],
     ),
 ];
 
@@ -197,6 +209,7 @@ pub const RUN_ALL: &[&str] = &[
     "crates/trueroot/src/entity.rs",
     "crates/trueroot/src/forward.rs",
     "crates/trueroot/src/heartbeat.rs",
+    "crates/trueroot/src/identity.rs",
     "crates/trueroot/src/integrity.rs",
     "crates/trueroot/src/kallsyms.rs",
     "crates/trueroot/src/kernel_fix.rs",
@@ -209,6 +222,8 @@ pub const RUN_ALL: &[&str] = &[
     "crates/trueroot/src/pipeline.rs",
     "crates/trueroot/src/policy_maps.rs",
     "crates/trueroot/src/probe.rs",
+    "crates/trueroot/src/redact.rs",
+    "crates/trueroot/src/resources.rs",
     "crates/trueroot/src/ring_seq.rs",
     "crates/trueroot/src/secure.rs",
     "crates/trueroot/src/seed.rs",

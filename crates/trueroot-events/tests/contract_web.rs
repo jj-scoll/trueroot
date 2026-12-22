@@ -2,6 +2,9 @@
 //! under `SCHEMA_VERSION = 1`: the goldens that existed before stay
 //! byte-identical and never mention the field.
 
+mod common;
+
+use common::stamped;
 use jiff::Timestamp;
 use trueroot_events::{
     BurstTrigger, EntityId, Event, EventId, Lineage, MatchKind, Mode, Parent, Process, Rule, Tag,
@@ -90,7 +93,7 @@ fn pretty(e: &Event) -> String {
 #[test]
 fn golden_web_burst_byte_exact() {
     assert_eq!(
-        pretty(&burst_event()),
+        pretty(&stamped(burst_event())),
         include_str!("golden/web_burst.json")
     );
 }

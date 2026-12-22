@@ -28,7 +28,7 @@ use trueroot_common::{
 };
 use trueroot_events::{
     ArgvSource, AvAction, Effective, EntityId, Event, EventId, File, GuardInfo, Lineage, MatchKind,
-    Mode, Opener, Parent, Process, Rule, Scan, SelfProtInfo, Tag, TagOrigin, User,
+    Mode, Opener, Parent, Process, Rule, Scan, SelfProtInfo, Tag, TagOrigin, User, severity,
 };
 use trueroot_policy::{SELF_CLASS, SELF_RULE};
 // W4 (network).
@@ -688,10 +688,12 @@ impl EntityCache {
                 continue;
             }
             if tags_added & bit != 0 {
-                // WEB_SPAWN comes from the web-spawn rule, never from a
-                // catalogue hit, so `own_kind` says nothing about it.
+                // WEB_SPAWN comes from the web-spawn rule and HANDOFF from
+                // the taint of the file exec'd, never from a catalogue hit,
+                // so `own_kind` says nothing about them.
                 let named = match tag {
                     Tag::WebSpawn => Some((MatchKind::WebSpawn, None)),
+                    Tag::Handoff => Some((MatchKind::Handoff, None)),
                     _ => kind_of(own_kind).map(|mk| (mk, self.catalogue_name(own_catalogue))),
                 };
                 if let Some((match_kind, catalogue_id)) = named {
@@ -1050,7 +1052,7 @@ impl EntityCache {
             }
         });
         let ts = self.stamp(clock, h.ts_boot_ns);
-        Event::policy_match(
+        let mut event = Event::policy_match(
             ts,
             EventId::new_at(ts),
             process,
@@ -1073,7 +1075,11 @@ impl EntityCache {
             },
             effective.unwrap_or(Effective::Audit),
             lineage,
-        )
+        );
+        if m.action == trueroot_common::action::ALLOW {
+            event.event.severity = Some(severity::INFORMATIONAL);
+        }
+        event
     }
 
     /// The path compile recorded for `key` in generation `policy_gen`, or the
@@ -1179,16 +1185,22 @@ impl EntityCache {
                  from {argv}; mode {mode}"
             )
         });
+        let allowed = effective.is_some_and(|e| e != Effective::Denied)
+            && (info.interactive || info.allowed_parent.is_some() || info.allowed_unit.is_some());
         lineage.launch_guard = Some(info);
         let ts = self.stamp(clock, h.ts_boot_ns);
-        Event::launch_guard(
+        let mut event = Event::launch_guard(
             ts,
             EventId::new_at(ts),
             process,
             Some(Self::user(h)),
             lineage,
             fixed_rule(GUARD_RULE),
-        )
+        );
+        if allowed {
+            event.event.severity = Some(severity::INFORMATIONAL);
+        }
+        event
     }
 
     /// An access to a file in the antivirus deny table (W2). `None` for a
