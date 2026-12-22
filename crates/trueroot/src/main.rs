@@ -176,7 +176,8 @@ enum Cmd {
         #[arg(long, hide = true, value_name = "DIR")]
         test_integrity_root: Option<PathBuf>,
     },
-    /// Unpin trueroot's links if the daemon is dead and its heartbeat stale.
+    /// Unpin trueroot's links if the daemon is dead and its heartbeat stale;
+    /// report and resume a daemon that is frozen.
     Watchdog {
         /// Run one pass and exit (the systemd timer's mode; the only mode).
         #[arg(long, required = true)]

@@ -32,4 +32,4 @@ Retention keys are counted in days and have no minimum: `retention_days` (30), `
 
 The AV fields are clamped when `av_limits()` is read rather than in `parse`, so they apply to the daemon's scanner and not to a raw `Config` value. Defaults are unchanged by the minimums: a shorter value is opt-in, typically for tests (for example `heartbeat_timeout_s = 3`, `fim_settle_ms = 200`).
 
-Hard-coded timings are not configurable: `policy_maps::GRACE` (`policy_maps.rs`), the heartbeat `INTERVAL` (`heartbeat.rs`), `BALLOON_DELAY` (`daemon.rs`), the fim `RETRY` (`fim/mod.rs`) and the catalogue `REFRESH_INTERVAL` (`catalogue.rs`).
+Hard-coded timings are not configurable: `policy_maps::GRACE` (`policy_maps.rs`), the heartbeat `INTERVAL` (`heartbeat.rs`), the frozen-daemon limits (`watchdog.rs`), `BALLOON_DELAY` (`daemon.rs`), the fim `RETRY` (`fim/mod.rs`) and the catalogue `REFRESH_INTERVAL` (`catalogue.rs`).

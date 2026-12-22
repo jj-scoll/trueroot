@@ -914,6 +914,15 @@ fn tamper_integrity_names() {
     }
 }
 
+#[test]
+fn tamper_daemon_frozen_serialises() {
+    let t = Tamper::DaemonFrozen;
+    assert_eq!(t.as_str(), "daemon_frozen");
+    let json = serde_json::to_string(&t).unwrap();
+    assert_eq!(json, "\"daemon_frozen\"");
+    assert_eq!(serde_json::from_str::<Tamper>(&json).unwrap(), t);
+}
+
 /// `coverage.integrity` is additive: omitted while absent (so the golden,
 /// which predates it, is still written byte for byte), written and read
 /// back when set.
