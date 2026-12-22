@@ -1143,6 +1143,31 @@ the in-flight allowance.
   object from before the bump, still attached across an upgrade) decode
   and are not checked.
 
+## Records that wait in the ring at start
+
+The hooks record from the moment they are attached, and the ring reader
+starts only once every program is loaded: seconds later, longer on a busy
+host. What is recorded in between waits in `EVENTS` (`ringbuf_bytes`,
+8 MiB). The reader holds what the pipeline queue has no room for until it
+has caught up once, so a backlog that fits in the ring arrives whole
+(`start_backlog_reaches_the_pipeline`). Still lost at start:
+
+- **What the ring has no room for.** The kernel refuses the record and
+  counts it in `drops.*` by kind. 8 MiB is about 65,000 exits or 6,500
+  execs. A larger `ringbuf_bytes` raises this.
+- **What arrives while the reader holds a full ring's worth.** At most
+  `ringbuf_bytes` of records are held; past that the newest are dropped and
+  counted in `pipeline.queue_drops`, as in an overload at any other time.
+- **What the stages after the queue have no room for**, as at any other
+  time: a large backlog comes out in seconds, which is a burst to them. The
+  ECS file's rate limit counts it in `pipeline.ecs.dropped_rate`, the store
+  in `store.dropped_telemetry`, the detection rules in their own counts.
+- **What ran before the hooks were attached** is not recorded at all; the
+  processes still running are read from `/proc`.
+
+The canary does not raise `canary_missing` for a round issued before the
+pipeline has taken this backlog: it is judged `late` instead.
+
 ## Exec canary (EDR item 8 D)
 
 Every `canary_interval_s` (30 s) the daemon execs `/proc/self/exe canary
@@ -1150,8 +1175,9 @@ Every `canary_interval_s` (30 s) the daemon execs `/proc/self/exe canary
 own inode, the round's pid, the nonce) and its exit record, and drops both
 before the entity cache and the sinks. A round with neither back after
 `canary_deadline_ms` (5 s), while no exec, exit, ring-gap, queue or
-decode loss moved and the consumer was not paused, is `missing` and raises
-`tamper: canary_missing` until a round comes back. An exec without its
+decode loss moved, the consumer was not paused and the backlog from the
+start was taken, is `missing` and raises `tamper: canary_missing` until a
+round comes back. An exec without its
 exit is `exit_missing`; two in a row are `missing`. The round state is in
 `status.json` `canary`.
 

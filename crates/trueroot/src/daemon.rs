@@ -419,9 +419,12 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
         None => (None, None),
     };
     let identity = Identity::load(Path::new("/"), &cfg.state_dir);
+    // The pipeline still has records from before the ring reader started.
+    let catching_up = Arc::new(AtomicBool::new(true));
     let taps = Taps {
         exec: cfg.av_enabled.then(|| exec_tap(av_jobs.clone())),
         canary: canary_tap,
+        catching_up: Some(catching_up.clone()),
         identity: Some(identity.clone()),
     };
     let fim_chan = cfg.fim_enabled.then(|| fim::channel(fim::FIM_QUEUE));
@@ -499,8 +502,6 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
     let ring_fatal = Arc::new(AtomicBool::new(false));
     // EDR item 4: ring records reserved and never delivered.
     let seq_gap = Arc::new(AtomicU64::new(0));
-    // The reader still holds records from before it started.
-    let catching_up = Arc::new(AtomicBool::new(true));
     let ring = match (loaded.as_mut(), &pipeline) {
         (Some(l), Some(p)) => RingReader::start_paused(
             &mut l.ebpf,
@@ -509,7 +510,6 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
                 queue_drops: queue_drops.clone(),
                 seq_gap: seq_gap.clone(),
                 fatal: ring_fatal.clone(),
-                catching_up: catching_up.clone(),
             },
             usize::try_from(cfg.ringbuf_bytes).unwrap_or(usize::MAX),
             Duration::from_millis(t.pause_consumer_ms),

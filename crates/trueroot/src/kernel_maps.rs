@@ -21,6 +21,7 @@ use trueroot_common::{
 
 use crate::catalogue::{CatalogueKeys, CatalogueMaps};
 use crate::decode::seq_of;
+use crate::pipeline::START_DONE;
 use crate::ring_seq::{CHECK_EVERY, SeqCheck};
 use crate::status::Drops;
 
@@ -222,33 +223,29 @@ struct Disconnected;
 /// the catalogue, the seeding), so the first drain can find more records than
 /// the queue has slots. Until the reader has caught up, what does not fit is
 /// held here, at most `budget` bytes of records, and goes first. It has
-/// caught up the first time the ring is empty and nothing is held; from then
-/// on a full queue drops the record. Every drop counts a `queue_drops`.
+/// caught up the first time the ring is empty and nothing is held: it then
+/// sends [`START_DONE`] behind the backlog, and from then on a full queue
+/// drops the record. Every drop counts a `queue_drops`.
 struct Feed {
     tx: SyncSender<Vec<u8>>,
     queue_drops: Arc<AtomicU64>,
-    /// Cleared once caught up.
-    catching_up: Arc<AtomicBool>,
     held: VecDeque<Vec<u8>>,
     held_bytes: usize,
     /// 0 once caught up: nothing is held any more.
     budget: usize,
+    /// [`START_DONE`] is sent, or held.
+    done: bool,
 }
 
 impl Feed {
-    fn new(
-        tx: SyncSender<Vec<u8>>,
-        queue_drops: Arc<AtomicU64>,
-        catching_up: Arc<AtomicBool>,
-        budget: usize,
-    ) -> Self {
+    fn new(tx: SyncSender<Vec<u8>>, queue_drops: Arc<AtomicU64>, budget: usize) -> Self {
         Self {
             tx,
             queue_drops,
-            catching_up,
             held: VecDeque::new(),
             held_bytes: 0,
             budget,
+            done: false,
         }
     }
 
@@ -291,10 +288,14 @@ impl Feed {
     /// Call each time the ring is empty. True while records are held.
     fn drained(&mut self) -> Result<bool, Disconnected> {
         self.flush()?;
+        if self.held.is_empty() && !self.done {
+            self.done = true;
+            self.held.push_back(START_DONE);
+            self.flush()?;
+        }
         if self.held.is_empty() && self.budget > 0 {
             self.budget = 0;
             self.held = VecDeque::new();
-            self.catching_up.store(false, Ordering::Relaxed);
         }
         Ok(!self.held.is_empty())
     }
@@ -339,9 +340,6 @@ pub struct RingCounters {
     pub queue_drops: Arc<AtomicU64>,
     pub seq_gap: Arc<AtomicU64>,
     pub fatal: Arc<AtomicBool>,
-    /// Set by the caller, cleared once the start backlog is in the pipeline
-    /// queue.
-    pub catching_up: Arc<AtomicBool>,
 }
 
 impl RingReader {
@@ -368,9 +366,8 @@ impl RingReader {
             queue_drops,
             seq_gap,
             fatal,
-            catching_up,
         } = counters;
-        let mut feed = Feed::new(tx, queue_drops, catching_up, ring_bytes);
+        let mut feed = Feed::new(tx, queue_drops, ring_bytes);
         let mut ring =
             RingBuf::try_from(take(ebpf, maps::EVENTS)?).map_err(map_err(maps::EVENTS))?;
         let seq = SeqCounters::take(ebpf)
@@ -454,19 +451,19 @@ mod tests {
         feed: Feed,
         rx: Receiver<Vec<u8>>,
         drops: Arc<AtomicU64>,
-        catching_up: Arc<AtomicBool>,
+        /// [`START_DONE`] was not taken yet.
+        catching_up: bool,
     }
 
     /// A feed into a queue of `queue` records that may hold `budget` bytes.
     fn rig(queue: usize, budget: usize) -> Rig {
         let (tx, rx) = sync_channel(queue);
         let drops = Arc::new(AtomicU64::new(0));
-        let catching_up = Arc::new(AtomicBool::new(true));
         Rig {
-            feed: Feed::new(tx, drops.clone(), catching_up.clone(), budget),
+            feed: Feed::new(tx, drops.clone(), budget),
             rx,
             drops,
-            catching_up,
+            catching_up: true,
         }
     }
 
@@ -478,11 +475,17 @@ mod tests {
         }
 
         /// Takes what is queued, as the decoder would.
-        fn take(&self) -> Vec<u32> {
-            self.rx
-                .try_iter()
-                .map(|r| u32::from_le_bytes(r.try_into().unwrap()))
-                .collect()
+        fn take(&mut self) -> Vec<u32> {
+            let mut got = Vec::new();
+            for r in self.rx.try_iter() {
+                if r == START_DONE {
+                    assert!(self.catching_up, "sent twice");
+                    self.catching_up = false;
+                } else {
+                    got.push(u32::from_le_bytes(r.try_into().unwrap()));
+                }
+            }
+            got
         }
 
         /// Empty drains, with the decoder taking records between them,
@@ -499,10 +502,6 @@ mod tests {
         fn drops(&self) -> u64 {
             self.drops.load(Ordering::Relaxed)
         }
-
-        fn catching_up(&self) -> bool {
-            self.catching_up.load(Ordering::Relaxed)
-        }
     }
 
     /// The defect: the first drain finds more records than the queue has
@@ -512,9 +511,9 @@ mod tests {
         let mut r = rig(4, 1024);
         r.send(0..100);
         assert_eq!(r.drops(), 0, "records of the start backlog were dropped");
-        assert!(r.catching_up());
+        assert!(r.catching_up);
         assert_eq!(r.settle(), (0..100).collect::<Vec<_>>());
-        assert!(!r.catching_up());
+        assert!(!r.catching_up);
     }
 
     #[test]
@@ -544,7 +543,7 @@ mod tests {
         let mut r = rig(4, 1024);
         r.send(0..10);
         r.settle();
-        assert!(!r.catching_up());
+        assert!(!r.catching_up);
         r.send(10..20);
         assert_eq!(r.drops(), 6);
         assert!(!r.feed.drained().unwrap(), "nothing may be held any more");
@@ -555,7 +554,20 @@ mod tests {
     fn an_empty_first_drain_ends_the_catch_up() {
         let mut r = rig(4, 1024);
         assert!(!r.feed.drained().unwrap());
-        assert!(!r.catching_up());
+        assert!(r.take().is_empty());
+        assert!(!r.catching_up);
+    }
+
+    /// The exec canary has no excuse once this ends, and a round issued now
+    /// waits behind every queued record: queued is not caught up, taken is.
+    #[test]
+    fn the_catch_up_lasts_until_the_decoder_took_the_backlog() {
+        let mut r = rig(4, 1024);
+        r.send(0..4);
+        r.feed.drained().unwrap();
+        assert!(r.catching_up, "the backlog is still queued");
+        r.settle();
+        assert!(!r.catching_up);
     }
 
     #[test]
