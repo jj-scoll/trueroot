@@ -3884,8 +3884,9 @@ fn untagged_records(ctx: &Ctx, pid: u32, want: usize) -> Result<Vec<Event>> {
 }
 
 /// An untagged root shell with enforcement on: a module load, a kprobe
-/// program load and a stop signal to the daemon all succeed, and each
-/// leaves one `record_only` record. A signal that does not stop the daemon
+/// program load and a stop signal to the daemon all succeed, a kexec load
+/// of a text file fails as it would without trueroot, and each leaves one
+/// `record_only` record. A signal that does not stop the daemon
 /// leaves none. A flood of loads is never refused either: what is over the
 /// budget is counted, and records and count add up to the loads.
 fn selfprot_untagged_recorded(ctx: &Ctx) -> Result<()> {
@@ -3931,6 +3932,29 @@ fn selfprot_untagged_recorded(ctx: &Ctx) -> Result<()> {
     };
     report("module_load", module());
     autoload_reset()?;
+
+    // A text file: read, recorded, then refused as no kernel. No image is
+    // ever loaded.
+    let kexec = || -> Result<()> {
+        let (pid, got) = helper_in("/bin/sh", "kexec-not-an-image /etc/passwd")?;
+        let off = fs::read_to_string("/proc/sys/kernel/kexec_load_disabled")
+            .is_ok_and(|v| v.trim() == "1");
+        if off || got == format!("errno {}", libc::ENOSYS) {
+            println!("kexec: not run, the kernel has it off ({got})");
+            return Ok(());
+        }
+        ensure!(got == "ok", "want ok, got {got}");
+        let recs = untagged_records(ctx, pid, 1)?;
+        ensure!(
+            self_info(&recs[0])
+                .is_some_and(|i| i.hook == "kernel_read_file" && i.target == "kexec image file"),
+            "{}",
+            show(&recs[0])
+        );
+        println!("kexec: {}", show(&recs[0]));
+        Ok(())
+    };
+    report("kexec_load", kexec());
 
     let prog = || -> Result<()> {
         let (pid, got) = helper_in("/bin/sh", "bpf-prog-load kprobe-16")?;
@@ -4010,13 +4034,14 @@ fn selfprot_untagged_recorded(ctx: &Ctx) -> Result<()> {
                 })
                 .len() as u64;
             let over = limited()? - before;
-            if n + over == FLOOD && over > 0 {
+            // Another program's load over the budget only adds to `over`.
+            if n + over >= FLOOD && over > 0 {
                 println!("flood: {FLOOD} loads in {took:?}: {n} records, {over} counted");
                 return Ok(());
             }
             ensure!(
                 Instant::now() < deadline,
-                "{FLOOD} loads in {took:?}: {n} records and {over} counted; want {FLOOD} in all \
+                "{FLOOD} loads in {took:?}: {n} records and {over} counted; want {FLOOD} or more in all \
                  and some counted"
             );
             std::thread::sleep(std::time::Duration::from_millis(200));

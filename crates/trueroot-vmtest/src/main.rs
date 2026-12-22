@@ -100,6 +100,7 @@ const USAGE: &str = "usage: trueroot-vmtest run <scenario|all> --distro <leg> [-
                      trueroot-vmtest helper finit-module <path>\n       \
                      trueroot-vmtest helper finit-module-compressed <path>\n       \
                      trueroot-vmtest helper init-module\n       \
+                     trueroot-vmtest helper kexec-not-an-image <path>\n       \
                      trueroot-vmtest helper umount-expire <mountpoint>\n       \
                      trueroot-vmtest helper move-mount-under <mountpoint> <dir>\n       \
                      trueroot-vmtest helper mount-move-onto <dir>\n       \
@@ -193,6 +194,9 @@ fn main() -> ExitCode {
             report(finit_module_compressed(path))
         }
         [helper, kind] if helper == "helper" && kind == "init-module" => report(init_module()),
+        [helper, kind, path] if helper == "helper" && kind == "kexec-not-an-image" => {
+            report(kexec_not_an_image(path))
+        }
         [helper, kind, path] if helper == "helper" && kind == "umount-expire" => {
             report(umount_expire(path))
         }
@@ -609,6 +613,27 @@ fn init_module() -> std::io::Result<()> {
     // SAFETY: `buf` is valid for its length; the parameter string is
     // NUL-terminated.
     let r = unsafe { libc::syscall(libc::SYS_init_module, buf.as_ptr(), buf.len(), c"".as_ptr()) };
+    not_a_module(r)
+}
+
+/// `kexec_file_load(2)` of `path`, which must not be a kernel: the kernel
+/// reads the file (where the LSM decides) and then refuses it (`ENOEXEC`)
+/// before it builds an image, so nothing is loaded and nothing can boot.
+fn kexec_not_an_image(path: &str) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    const KEXEC_FILE_NO_INITRAMFS: libc::c_long = 4;
+    let f = std::fs::File::open(path)?;
+    // SAFETY: a valid fd, no initramfs and an empty command line.
+    let r = unsafe {
+        libc::syscall(
+            libc::SYS_kexec_file_load,
+            f.as_raw_fd(),
+            -1,
+            0usize,
+            std::ptr::null::<libc::c_char>(),
+            KEXEC_FILE_NO_INITRAMFS,
+        )
+    };
     not_a_module(r)
 }
 
