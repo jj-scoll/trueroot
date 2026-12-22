@@ -45,6 +45,10 @@ pub struct Drops {
     pub dir_walk_truncated: u64,
     #[serde(default)]
     pub file_change: u64,
+    /// Record-only self-protection records over their budget. Absent in
+    /// files written by an older daemon.
+    #[serde(default)]
+    pub record_only_limited: u64,
     /// EDR item 4: ring records reserved and never delivered, counted by
     /// the ring reader from their sequence (`ring_seq`), not read from
     /// `DROPS`. A rise is `tamper: ring_gap`. Absent in older files.

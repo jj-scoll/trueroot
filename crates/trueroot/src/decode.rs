@@ -8,9 +8,10 @@
 //! - A buffer shorter than the record it claims to be, a header whose `len`
 //!   is smaller than the record struct or larger than the buffer, and a
 //!   buffer too short for a header are all [`DecodeError::Truncated`].
-//! - An unknown `kind` is [`DecodeError::UnknownKind`]; a `version` other
-//!   than [`RAW_VERSION`] or [`SAME_LAYOUT`] is [`DecodeError::Version`].
-//!   Both are dropped, not guessed at, because the layout is unknown.
+//! - An unknown `kind` is [`DecodeError::UnknownKind`]; a `version` that is
+//!   neither [`RAW_VERSION`] nor one of [`OLDER`] is
+//!   [`DecodeError::Version`]. Both are dropped, not guessed at, because the
+//!   layout is unknown.
 //! - A buffer longer than the record is accepted (ring-buffer records are
 //!   8-byte aligned, so trailing padding is normal); the extra bytes are
 //!   ignored.
@@ -25,9 +26,9 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use trueroot_common::{
-    EventHeader, KIND_AV_HIT, KIND_EXEC, KIND_EXIT, KIND_FILE_CHANGE, KIND_FORK, KIND_LAUNCH_GUARD,
-    KIND_POLICY_MATCH, KIND_SELF_PROTECTION, RAW_VERSION, RawAvHit, RawExec, RawExit,
-    RawFileChange, RawFork, RawLaunchGuard, RawPolicyMatch, RawSelfProtection, fim_op,
+    AUDIT_UNSET, EventHeader, KIND_AV_HIT, KIND_EXEC, KIND_EXIT, KIND_FILE_CHANGE, KIND_FORK,
+    KIND_LAUNCH_GUARD, KIND_POLICY_MATCH, KIND_SELF_PROTECTION, RAW_VERSION, RawAvHit, RawExec,
+    RawExit, RawFileChange, RawFork, RawLaunchGuard, RawPolicyMatch, RawSelfProtection, fim_op,
 };
 use trueroot_common::{
     KIND_DNS_LEARN, KIND_NET_CONN,
@@ -70,13 +71,14 @@ pub enum DecodeError {
 /// `kind: u16`, `version: u16`, `len: u32`.
 const PREFIX: usize = 8;
 
-/// The version before [`RAW_VERSION`] 4, whose layout is the same: only
-/// the header's spare word became `seq` (see [`seq_of`]). A program from
-/// before the bump may still be attached across an upgrade.
-pub const SAME_LAYOUT: u16 = 3;
+/// The versions before [`RAW_VERSION`] that still decode: a program from
+/// before a bump may still be attached across an upgrade. 3 is 4 without a
+/// ring sequence (see [`seq_of`]); 4 is 5 with a shorter exec record (see
+/// [`read_exec`]).
+pub const OLDER: [u16; 2] = [3, 4];
 
 fn readable(version: u16) -> bool {
-    version == RAW_VERSION || version == SAME_LAYOUT
+    version == RAW_VERSION || OLDER.contains(&version)
 }
 
 /// Reads one `T` from the front of `buf`.
@@ -91,6 +93,24 @@ fn read<T: aya::Pod>(buf: &[u8], hdr_len: u32) -> Result<T, DecodeError> {
     // SAFETY: `buf` has at least `size_of::<T>()` readable bytes, and `T:
     // Pod` means every bit pattern is a valid `T`.
     Ok(unsafe { std::ptr::read_unaligned(buf.as_ptr().cast::<T>()) })
+}
+
+/// An exec record of `version`. Before 5 it ended at `args`: the login
+/// reads as unset, whatever follows it in the ring buffer.
+fn read_exec(buf: &[u8], hdr_len: u32, version: u16) -> Result<RawExec, DecodeError> {
+    const OLD: usize = std::mem::offset_of!(RawExec, loginuid);
+    if version == RAW_VERSION {
+        return read(buf, hdr_len);
+    }
+    if buf.len() < OLD || (hdr_len as usize) < OLD || hdr_len as usize > buf.len() {
+        return Err(DecodeError::Truncated);
+    }
+    let mut full = [0u8; size_of::<RawExec>()];
+    full[..OLD].copy_from_slice(&buf[..OLD]);
+    let mut e: RawExec = read(&full, full.len() as u32)?;
+    e.loginuid = AUDIT_UNSET;
+    e.sessionid = AUDIT_UNSET;
+    Ok(e)
 }
 
 /// Decodes one record that becomes an ECS event. A fork record is not one
@@ -120,7 +140,7 @@ pub fn decode(buf: &[u8]) -> Result<RawEvent, DecodeError> {
         return Err(DecodeError::Version(version));
     }
     let ev = match kind {
-        KIND_EXEC => RawEvent::Exec(read(buf, len)?),
+        KIND_EXEC => RawEvent::Exec(read_exec(buf, len, version)?),
         KIND_EXIT => RawEvent::Exit(read(buf, len)?),
         KIND_LAUNCH_GUARD => RawEvent::LaunchGuard(read(buf, len)?),
         KIND_SELF_PROTECTION => RawEvent::SelfProtection(read(buf, len)?),
@@ -233,14 +253,13 @@ pub fn decode_record(buf: &[u8]) -> Result<Record, DecodeError> {
 
 /// The ring sequence ([`trueroot_common::seq`]) of a record straight from
 /// the ring buffer: `None` for a buffer too short to hold it, a record of
-/// another version (3 has the same layout and no sequence), and a DNS
-/// answer, which the kernel does not stamp (`dns.rs`). Never panics.
+/// a version without one (3), and a DNS answer, which the kernel does not stamp (`dns.rs`). Never panics.
 pub fn seq_of(buf: &[u8]) -> Option<u32> {
     const AT: usize = std::mem::offset_of!(EventHeader, seq);
     let word = buf.get(AT..AT + 4)?;
     let kind = u16::from_ne_bytes([buf[0], buf[1]]);
     let version = u16::from_ne_bytes([buf[2], buf[3]]);
-    (version == RAW_VERSION && kind != KIND_DNS_LEARN)
+    (matches!(version, 4 | RAW_VERSION) && kind != KIND_DNS_LEARN)
         .then(|| u32::from_ne_bytes([word[0], word[1], word[2], word[3]]))
 }
 

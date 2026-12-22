@@ -317,6 +317,7 @@ fn status_structs_are_destructured_exhaustively() {
         ancestor_walk_truncated: _,
         dir_walk_truncated: _,
         file_change: _,
+        record_only_limited: _,
         seq_gap: _,
     } = Drops::default();
     let CatalogueStatus {

@@ -28,13 +28,18 @@ pub enum Need {
     /// global is set to [`UNRESOLVED`] and the loader does not attach a
     /// group that requires it.
     Optional,
+    /// Read by a program that always loads, through a helper that checks for
+    /// [`UNRESOLVED`] first: unresolved, the field it fills reads as unset
+    /// and nothing else changes.
+    Checked,
 }
 
-/// What an unresolved [`Need::Optional`] global is set to. No struct is
+/// What an unresolved global that is not [`Need::Core`] is set to. No struct is
 /// this large, so it cannot be taken for an offset; the object's own default
 /// (0) could. It is a marker, not a guard: pointer + `u64::MAX` wraps to one
 /// byte before the struct, so a program must never read through it. The
-/// loader keeps every program that would from attaching.
+/// loader keeps every program that would from attaching; a
+/// [`Need::Checked`] one is compared with it before the read.
 pub const UNRESOLVED: u64 = u64::MAX;
 
 /// Each eBPF offset global, who needs it and the member paths that can hold
@@ -69,6 +74,16 @@ pub const OFFSETS: &[(&str, Need, &[MemberPath])] = &[
     ),
     ("OFF_TASK_MM", Need::Core, &[&[("task_struct", "mm")]]),
     ("OFF_TASK_CRED", Need::Core, &[&[("task_struct", "cred")]]),
+    (
+        "OFF_TASK_LOGINUID",
+        Need::Checked,
+        &[&[("task_struct", "loginuid")]],
+    ),
+    (
+        "OFF_TASK_SESSIONID",
+        Need::Checked,
+        &[&[("task_struct", "sessionid")]],
+    ),
     (
         "OFF_TASK_EXIT_CODE",
         Need::Core,
@@ -674,7 +689,7 @@ pub struct Offsets {
     /// Every [`OFFSETS`] global, in order, with its value for this kernel;
     /// [`UNRESOLVED`] for each one in `unresolved`.
     pub values: Vec<(&'static str, u64)>,
-    /// The [`Need::Optional`] globals nothing resolved, each with why (the
+    /// The globals nothing resolved, none [`Need::Core`], each with why (the
     /// global and every alternate tried).
     pub unresolved: Vec<(&'static str, String)>,
 }
@@ -1157,6 +1172,28 @@ mod tests {
                 "{global}"
             );
         }
+    }
+
+    /// The login fields are under `CONFIG_AUDIT`. A kernel without them
+    /// still loads every program: the exec program checks for the marker
+    /// ([`Need::Checked`]).
+    #[test]
+    fn login_offsets_are_checked_and_never_fail_the_load() {
+        let login = ["OFF_TASK_LOGINUID", "OFF_TASK_SESSIONID"];
+        for (global, member) in login.into_iter().zip(["loginuid", "sessionid"]) {
+            assert!(
+                OFFSETS.iter().any(|(g, need, a)| *g == global
+                    && *need == Need::Checked
+                    && *a == [&[("task_struct", member)][..]]),
+                "{global}"
+            );
+        }
+        let got = resolve_offsets(&btf_with(|g| !login.contains(&g))).unwrap();
+        for global in login {
+            assert!(got.values.contains(&(global, UNRESOLVED)), "{global}");
+            assert!(got.unresolved.iter().any(|(g, _)| *g == global));
+        }
+        assert_eq!(got.unresolved.len(), 2, "{:?}", got.unresolved);
     }
 
     /// `struct iattr` as 6.x has it: `ia_uid` and `ia_gid` each inside an
