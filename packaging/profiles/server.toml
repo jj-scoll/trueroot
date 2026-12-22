@@ -81,9 +81,11 @@ av_watch_dirs = [
 # 1.5 KB.
 
 # Local history, which `trueroot explain`, `coverage` and `plan` read. 1 GiB
-# holds about 650,000 processes: a week at one process a second, or the full 30
-# days (`retention_days`, the default) at a quarter of that. History is deleted
-# in whole days and never the current day, so one very busy day can go over.
+# keeps an eighth for alerts and holds about 570,000 processes: six days at one
+# process a second, or the full 30 days (`retention_days`, the default) at a
+# fifth of that. History is deleted in whole days. If the current day alone
+# fills it, telemetry stops first and alerts go on (docs/limitations.md, Event
+# store).
 store_max_bytes = 1073741824 # 1 GiB (default 2 GiB)
 
 # The full local feed: every event, for at most three days

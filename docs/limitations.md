@@ -1500,6 +1500,32 @@ A failed sentinel raises `tamper: trace_view_filtered` or
   reported as an `egress_match` and goes ahead
   (`egress_shipped_rule_audits_pkg_install`).
 
+## Event store
+
+- **At `store_max_bytes` (2 GiB) events are lost, telemetry first.** The
+  limit covers all day files, today's included. An eighth of it (at most
+  256 MiB) is kept for alerts: when the rest is full, the oldest day files are
+  deleted first, with the alerts in them, and that loss is logged but not
+  counted. When only today's file is left, telemetry stops: new telemetry is
+  dropped and counted (`store.dropped_telemetry`, coverage `store_degraded`),
+  and what was stored before a flood stays. Alerts and coverage use the rest.
+  After that, today's telemetry is deleted to make room for them, newest first
+  and counted; with none left, new alerts are dropped and counted
+  (`store.dropped_alerts`). An alert's ancestors can then read
+  `(process not in store)` in `explain`.
+- **The limit can be passed for a moment** by a write-ahead log of 16 MiB and
+  one batch of at most 1,024 events (13 MB in all in a test with 1 KiB command
+  lines). If a reader such as `trueroot plan` holds the current file open at
+  the limit until that log is full, alerts are dropped and counted until it
+  closes. A file that is already over the limit, because the limit was
+  lowered, does not grow but does not shrink either; it goes when its day is
+  over.
+- **Telemetry resumes at the first sweep that finds room:** after the size
+  limit usually just after midnight UTC, when the full day's file is deleted.
+  After a full disk it needs an eighth of the limit (at most 256 MiB) free on
+  the disk. A disk that stays full below the limit keeps telemetry off, past
+  midnight too.
+
 ## ECS feed
 
 - **The ECS JSON-lines feed is lossy by design.** Process start and exit

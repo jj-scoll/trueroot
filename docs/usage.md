@@ -151,7 +151,7 @@ Tags
 | What | Default path | Retention |
 |---|---|---|
 | ECS JSON lines | `/var/log/trueroot/ecs/events-YYYY-MM-DD.N.jsonl` | 3 days, 512 MiB cap, 64 MiB chunks |
-| SQLite event store | `/var/lib/trueroot/store/events-YYYY-MM-DD.db` | 30 days or 2 GiB, whichever comes first; today's file is never deleted |
+| SQLite event store | `/var/lib/trueroot/store/events-YYYY-MM-DD.db` | 30 days or 2 GiB, whichever comes first; the limit covers today's file too ([what is lost at the limit](limitations.md#event-store)) |
 | Daemon status | `/run/trueroot/status.json` | rewritten every heartbeat |
 
 Each line in the ECS feed is one event. Process events carry `lineage.tags`,
