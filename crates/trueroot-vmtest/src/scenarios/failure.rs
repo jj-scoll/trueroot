@@ -28,6 +28,11 @@ pub const SCENARIOS: &[Scenario] = &[
         run: agent_oom_same_as_crash,
     },
     Scenario {
+        name: "crash_loop_backs_off",
+        distros: &[],
+        run: crash_loop_backs_off,
+    },
+    Scenario {
         name: "root_tamper_unpin_detected",
         distros: &[],
         run: root_tamper_unpin_detected,
@@ -239,6 +244,94 @@ fn agent_oom_same_as_crash(ctx: &Ctx) -> Result<()> {
         after == 0,
         "{after} programs still loaded after removing every pin"
     );
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// crash_loop_backs_off
+
+const LOOP_UNIT: &str = "trueroot-vmtest-loop.service";
+const SHIPPED_UNIT: &str = include_str!("../../../../packaging/systemd/trueroot.service");
+/// Past the default start limit (5 starts in 10 s).
+const LOOP_RESTARTS: u32 = 6;
+
+/// Without a growing delay the restarts take about 1 s each; with it, about
+/// 25 s together.
+const LOOP_SLOWER_THAN: Duration = Duration::from_secs(20);
+
+/// Removes the unit file when dropped, which must be after its [`Unit`].
+struct UnitFile<'a>(&'a Path);
+
+impl Drop for UnitFile<'_> {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(self.0);
+        let _ = run("systemctl", &["daemon-reload"]);
+    }
+}
+
+/// The shipped unit, with a main process that fails at once, is still being
+/// restarted after more failures than systemd's default start limit allows,
+/// more and more slowly where systemd knows `RestartSteps=` (254).
+/// `MemoryMax=` and `CPUWeight=` are in force as shipped.
+fn crash_loop_backs_off(_ctx: &Ctx) -> Result<()> {
+    let exec = SHIPPED_UNIT
+        .lines()
+        .find(|l| l.starts_with("ExecStart="))
+        .context("the shipped unit has no ExecStart=")?;
+    let path = Path::new("/run/systemd/system").join(LOOP_UNIT);
+    let file = UnitFile(&path);
+    Unit::clear(LOOP_UNIT);
+    // An unknown option is refused before anything is loaded.
+    let failing = format!("ExecStart={TRUEROOT_BIN} daemon --no-such-option");
+    write_file(&path, &SHIPPED_UNIT.replace(exec, &failing))?;
+    run("systemctl", &["daemon-reload"])?;
+    let unit = Unit(LOOP_UNIT);
+    run("systemctl", &["start", LOOP_UNIT])?;
+
+    let version = run("systemctl", &["--version"])?;
+    let version: u32 = version
+        .split_whitespace()
+        .nth(1)
+        .and_then(|v| v.split(|c: char| !c.is_ascii_digit()).next())
+        .and_then(|v| v.parse().ok())
+        .with_context(|| format!("no systemd version in {version:?}"))?;
+    // 1 s, then up to 15 s in 6 steps: 6 restarts take about 25 s.
+    let start = Instant::now();
+    let deadline = start + Duration::from_secs(120);
+    let restarts = loop {
+        let state = unit.property("ActiveState")?;
+        ensure!(
+            state != "failed",
+            "the unit gave up: {state}\n{}",
+            unit.journal()
+        );
+        let n: u32 = unit.property("NRestarts")?.parse()?;
+        if n >= LOOP_RESTARTS {
+            break n;
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "only {n} restarts\n{}",
+            unit.journal()
+        );
+        sleep(Duration::from_millis(200));
+    };
+    let took = start.elapsed();
+    let (memory, weight) = (unit.property("MemoryMax")?, unit.property("CPUWeight")?);
+    println!(
+        "systemd {version}: {restarts} restarts in {took:?}, \
+         MemoryMax {memory}, CPUWeight {weight}"
+    );
+    ensure!(
+        version < 254 || took > LOOP_SLOWER_THAN,
+        "{restarts} restarts in only {took:?}: the delay does not grow"
+    );
+    ensure!(
+        memory == (1u64 << 30).to_string() && weight == "200",
+        "limits not in force"
+    );
+    drop(unit);
+    drop(file);
     Ok(())
 }
 

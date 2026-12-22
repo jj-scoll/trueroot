@@ -117,6 +117,10 @@ pub enum Tamper {
     /// something filters the symbol view by keyword, as a rootkit that
     /// hides its hook and taint symbols does.
     SymbolViewFiltered,
+    /// The daemon was stopped by a signal or held by a tracer. The watchdog
+    /// writes this event, not the daemon; its `tier_reasons` say what the
+    /// watchdog did.
+    DaemonFrozen,
 }
 
 impl Tamper {
@@ -131,6 +135,7 @@ impl Tamper {
             Self::TrampolineStarved => "trampoline_starved",
             Self::TraceViewFiltered => "trace_view_filtered",
             Self::SymbolViewFiltered => "symbol_view_filtered",
+            Self::DaemonFrozen => "daemon_frozen",
         }
     }
 }

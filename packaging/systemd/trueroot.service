@@ -3,13 +3,35 @@
 # expects the unit there (crates/trueroot/src/policy_maps.rs).
 [Unit]
 Description=trueroot lineage-aware EDR daemon
+# Never give up: past the default start limit a crash loop ends in `failed`,
+# and the host stays unprotected until someone notices.
+StartLimitIntervalSec=0
 
 [Service]
 ExecStart=/usr/local/bin/trueroot daemon --config /etc/trueroot/config.toml
 # SIGHUP re-resolves the catalogue (and reloads the policy).
 ExecReload=/bin/kill -HUP $MAINPID
+# After a crash 1 s, then longer after each further one, up to 15 s: that and
+# the daemon's own start stay below the default heartbeat_timeout_s (30 s),
+# past which the host fails open.
+# systemd before 254 ignores the last two keys with a warning and waits 1 s
+# every time.
 Restart=always
 RestartSec=1
+RestartSteps=6
+RestartMaxDelaySec=15
+# Provisional until a 7-day soak. It counts page cache too, which the kernel
+# reclaims before it kills anything; about 200 MB of the daemon's own memory
+# and 360 MB of cache were seen after 2.5 days, and scan workers and the file
+# integrity baseline add spikes. No MemoryHigh: it slows the daemon down, and
+# a late heartbeat stops enforcement. At the cap the kernel's OOM killer ends
+# the largest process: a scan worker is replaced; the daemon is restarted, as
+# after a crash (docs/failure-table.md).
+MemoryMax=1G
+OOMPolicy=continue
+# Twice the default share when the CPU is contended, so that a busy host does
+# not make the heartbeat late. Provisional, like the memory cap.
+CPUWeight=200
 
 [Install]
 WantedBy=multi-user.target
