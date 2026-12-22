@@ -187,7 +187,8 @@ stopped:
 
 - untagged root, which is the root tamper row above. Its module, kexec and
   kernel-type BPF program loads and its signals that stop the daemon go
-  ahead and are recorded (`record_only`, `selfprot_untagged_recorded`);
+  ahead and are recorded (`record_only`, `selfprot_untagged_recorded`), at
+  low severity, or medium for a signal not sent by PID 1 or the watchdog;
   records over the budget are counted in `drops.record_only_limited`;
 - a tagged process asking PID 1 to stop the unit (`systemctl stop
   trueroot`): systemd, not the tagged process, sends the signal;

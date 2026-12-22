@@ -915,7 +915,8 @@ have denied".
   `AGENT_UNSAFE_LAUNCH`, `ORPHAN_OF` or `HANDOFF` tag) that loads a kernel
   module, a kexec image or a BPF program of the types below, or sends the
   daemon a signal that stops it, leaves a `self_protection` record with
-  `record_only: true`, mode audit, severity low
+  `record_only: true`, mode audit, severity low, or medium for a signal that
+  neither systemd nor the watchdog sent
   (`selfprot_untagged_recorded`). The action goes ahead whatever
   `enforce_enabled` says. The limits:
   - It is an indicator, and it says what was asked for, not that it worked:
@@ -942,6 +943,23 @@ have denied".
   - The record of a signal that ends the daemon (SIGTERM, SIGKILL) is best
     effort: the daemon may be gone before it reads it. systemd stopping the
     unit sends such a signal. A reload (SIGHUP) is not recorded.
+  - The signals that count as stopping the daemon are all but 0, SIGHUP,
+    SIGPIPE, SIGCHLD, SIGCONT, SIGURG and SIGWINCH. A few of them do not
+    always: SIGTSTP, SIGTTIN and SIGTTOU freeze a daemon started from a
+    shell but not one that systemd started, and SIGBUS and SIGSEGV end it
+    only when sent twice. They are medium all the same, since nothing sends
+    them to it in normal work.
+  - Low for a signal means that the sender was PID 1 of the host (a
+    container's PID 1 has another pid there) or the watchdog: the daemon's
+    own executable, by inode, run as `trueroot watchdog`. It does not mean
+    that nobody asked for it. `systemctl stop`, `restart` or `kill` by an
+    admin has systemd send the signal, so it comes from PID 1 and stays
+    low; the record does not say who ran it. Root can also make either of
+    the two send one.
+  - The watchdog's own SIGKILL reads as medium when the daemon that reads
+    the record did not see the watchdog start: its exec record was lost, or
+    read by the daemon that was killed. The same holds between replacing the
+    executable and restarting the daemon.
   - Nothing else untagged root does is recorded by these hooks. No such
     record is left by a write to `cgroup.kill` or `cgroup.freeze` of the
     daemon's cgroup, neither of which passes the signal hook (read in the
@@ -1658,7 +1676,9 @@ read.
   `level`, and has none when the level is missing or unknown. For the rest it
   is a default: an allow match is 1; an audit match 47; a denied one, or one
   let through on a stale heartbeat, 73; a self-protection record 73 (21 when
-  it has the shape of a feature probe); a connection that could not be judged
+  it has the shape of a feature probe or is `record_only`, but 47 for a
+  `record_only` signal that stops the daemon and that neither systemd nor the
+  watchdog sent); a connection that could not be judged
   because names were unavailable 21; a web burst or an antivirus match 73; a
   file change that alerts 47; a response action 21, or 47 when it failed.
 - **`threat.technique.id` comes only from a Sigma rule's `attack.t...` tags.**

@@ -1173,6 +1173,10 @@ fn start_pipeline(
     cache.set_catalogue(resolved);
     cache.add_seeded(seeded, seed::ns_per_tick());
     cache.set_policy_names(policy_names);
+    let own_exe = trueroot_common::fsid::inode_key_for(Path::new("/proc/self/exe"))
+        .inspect_err(|e| log::warn!("own executable: {e}; the watchdog is not recognised"))
+        .ok();
+    cache.set_own_exe(own_exe);
     cache.set_net(NameTable::new(entity::NET_NAMES_CAP), net_user);
     let skipped = cache.add_seeded_procs(seeded_procs, seed::ns_per_tick());
     if skipped > 0 {
