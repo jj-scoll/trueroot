@@ -1153,7 +1153,7 @@ has caught up once, so a backlog that fits in the ring arrives whole
 (`start_backlog_reaches_the_pipeline`). Still lost at start:
 
 - **What the ring has no room for.** The kernel refuses the record and
-  counts it in `drops.*` by kind. 8 MiB is about 65,000 exits or 6,500
+  counts it in `drops.*` by kind. 8 MiB is about 65,000 exits or 7,000
   execs. A larger `ringbuf_bytes` raises this.
 - **What arrives while the reader holds a full ring's worth.** At most
   `ringbuf_bytes` of records are held; past that the newest are dropped and
