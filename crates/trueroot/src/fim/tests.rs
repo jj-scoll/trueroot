@@ -1191,10 +1191,11 @@ fn a_rename_out_of_the_watch_set_read_before_it_lands_is_reported() {
 }
 
 /// A rename the filesystem refuses after the hook (here a directory over
-/// one that is not empty) changes nothing: the record stops waiting, and
-/// what is below the directory keeps its path.
+/// one that is not empty) changes nothing: the record stops waiting, what
+/// is below the directory keeps its path, and the one scan that makes sure
+/// reports nothing.
 #[test]
-fn a_rename_that_fails_is_dropped_and_changes_nothing() {
+fn a_rename_that_fails_gives_no_event_and_one_scan() {
     let fx = Fx::new("");
     for d in ["d", "e"] {
         fs::create_dir(fx.root.join(d)).unwrap();
@@ -1213,17 +1214,170 @@ fn a_rename_that_fails_is_dropped_and_changes_nothing() {
     assert_eq!(w.unmade.len(), 1, "it may still land");
     w.tick(fx.t0 + UNMADE_WAIT);
     assert!(w.unmade.is_empty(), "the wait has an end");
-    for t in 1..=3 {
-        w.tick(fx.t0 + RETRY * t);
-    }
-    let evs = fx.events();
-    assert!(evs.is_empty(), "{evs:#?}");
     assert_eq!(paths.map(|p| w.index.key_of(&p).unwrap()), keys);
     for k in &keys[2..] {
         assert!(fake.holds(Which::Inode, *k), "{:?}", fake.calls());
     }
+    for t in 1..=5 {
+        w.tick(fx.t0 + UNMADE_WAIT + LATE_SCAN * t);
+    }
+    let evs = fx.events();
+    assert!(evs.is_empty(), "{evs:#?}");
     let st = w.status(fx.t0);
-    assert_eq!((st.scans, st.lost.len()), (1, 0), "no scan, no loss");
+    assert_eq!((st.scans, st.lost_events()), (2, 1));
+    assert_eq!(st.state, "covered");
+}
+
+/// The source is not watched: the new name is read, and both the index and
+/// the kernel's watch map end as they were.
+#[test]
+fn a_failed_rename_from_an_unwatched_directory_changes_nothing() {
+    let fx = Fx::new("");
+    let a = fx.put("a", "one");
+    let fake = FakeMaps::new(100, 100);
+    let mut w = fx.worker_with(Capture::Hooks, &fake);
+    w.start(fx.t0);
+    fx.events();
+    let ka = w.index.key_of(&a).unwrap();
+    let dir = w.index.key_of(&fx.root).unwrap();
+    let src = fx.cfg.state_dir.join("src");
+    fs::write(&src, "never moved").unwrap();
+    let mut r = rename_in(dir, "src", "a", hasher::lstat_meta(&src).unwrap().key);
+    r.parent = hasher::lstat_meta(&fx.cfg.state_dir).unwrap().key;
+    w.handle(change(r), fx.t0);
+    w.tick(fx.t0 + UNMADE_WAIT);
+    assert_eq!(w.index.key_of(&a), Some(ka));
+    assert!(fake.holds(Which::Inode, ka), "{:?}", fake.calls());
+    w.tick(fx.t0 + UNMADE_WAIT + LATE_SCAN);
+    let evs = fx.events();
+    assert!(evs.is_empty(), "{evs:#?}");
+}
+
+/// When the wait ends, a rename that still runs looks like one that failed:
+/// it is counted, and a scan reports what it did, from a watched directory
+/// or not.
+#[test]
+fn a_rename_done_after_its_wait_is_counted_and_found_by_a_scan() {
+    for watched in [true, false] {
+        let fx = Fx::new("");
+        let mut w = fx.adopted(Capture::Hooks);
+        let a = fx.root.join("a");
+        let dir = w.index.key_of(&fx.root).unwrap();
+        let from = if watched { &fx.root } else { &fx.cfg.state_dir };
+        let src = from.join("b");
+        fs::write(&src, "replaced").unwrap();
+        let mut r = rename_in(dir, "b", "a", hasher::lstat_meta(&src).unwrap().key);
+        r.parent = hasher::lstat_meta(from).unwrap().key;
+        w.handle(change(r), fx.t0);
+        let ended = fx.t0 + UNMADE_WAIT;
+        w.tick(ended);
+        let st = w.status(ended);
+        assert_eq!(st.lost.get("rename_unfinished"), Some(&1), "{watched}");
+        assert_eq!((st.state.as_str(), st.scans), ("dirty", 1), "{watched}");
+        w.tick(ended + RETRY);
+        fs::rename(&src, &a).unwrap();
+        w.tick(ended + LATE_SCAN);
+        let evs = fx.events();
+        assert!(
+            evs.iter().any(|e| path_of(e) == a.to_str().unwrap()),
+            "{watched}: {evs:#?}"
+        );
+        let st = w.status(ended + LATE_SCAN);
+        assert_eq!((st.state.as_str(), st.scans), ("covered", 2), "{watched}");
+    }
+}
+
+/// A rename whose wait ends just before a scan another one asked for still
+/// gets a scan a full [`LATE_SCAN`] later.
+#[test]
+fn each_late_rename_gets_a_scan_long_enough_after_its_wait() {
+    let fx = Fx::new("");
+    let mut w = fx.adopted(Capture::Hooks);
+    let (a, b) = (fx.root.join("a"), fx.root.join("b"));
+    let dir = w.index.key_of(&fx.root).unwrap();
+    let r = rename_in(dir, "b", "a", w.index.key_of(&b).unwrap());
+    let first = fx.t0 + UNMADE_WAIT;
+    w.handle(change(r), fx.t0);
+    w.tick(first);
+    let second = first + LATE_SCAN - POLL;
+    w.handle(change(r), second - UNMADE_WAIT);
+    w.tick(second);
+    w.tick(first + LATE_SCAN);
+    assert_eq!(w.status(second).scans, 2, "the first one's scan");
+    fs::rename(&b, &a).unwrap();
+    w.tick(second + LATE_SCAN);
+    let evs = fx.events();
+    assert!(
+        evs.iter().any(|e| path_of(e) == a.to_str().unwrap()),
+        "{evs:#?}"
+    );
+}
+
+/// Failed renames that never stop, more at once than may wait, cause a scan
+/// each [`LATE_SCAN`] and no more, and none once they stop.
+#[test]
+fn a_flood_of_failed_renames_does_not_cause_a_flood_of_scans() {
+    let fx = Fx::new("");
+    let mut w = fx.adopted(Capture::Hooks);
+    let dir = w.index.key_of(&fx.root).unwrap();
+    let r = rename_in(dir, "b", "a", w.index.key_of(&fx.root.join("b")).unwrap());
+    let waits = 5;
+    let secs = LATE_SCAN.as_secs() as u32 * waits;
+    for s in 0..secs {
+        let now = fx.t0 + Duration::from_secs(1) * s;
+        let n = if s % 20 == 0 { UNMADE_CAP + 5 } else { 1 };
+        for _ in 0..n {
+            w.handle(change(r), now);
+        }
+        w.tick(now);
+    }
+    let scans = w.status(fx.t0).scans - 1;
+    assert!((1..=u64::from(waits)).contains(&scans), "{scans} scans");
+    let end = fx.t0 + Duration::from_secs(1) * secs;
+    for t in 1..=10 {
+        w.tick(end + LATE_SCAN * t);
+    }
+    let st = w.status(end);
+    assert!(st.scans - 1 <= scans + 2, "{} scans", st.scans);
+    assert_eq!(st.state, "covered");
+    let evs = fx.events();
+    assert!(evs.is_empty(), "{evs:#?}");
+}
+
+/// `RENAME_EXCHANGE`, read before it is done: both names are reported.
+#[test]
+fn an_exchange_read_before_it_is_done_reports_both_names() {
+    let fx = Fx::new("");
+    let mut w = fx.adopted(Capture::Hooks);
+    let (a, b) = (fx.root.join("a"), fx.root.join("b"));
+    let dir = w.index.key_of(&fx.root).unwrap();
+    let r = rename_in(dir, "b", "a", w.index.key_of(&b).unwrap());
+    w.handle(change(r), fx.t0);
+    w.tick(fx.t0);
+    let c = |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes()).unwrap();
+    let (ca, cb) = (c(&a), c(&b));
+    // SAFETY: both paths are NUL-terminated and outlive the call.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            cb.as_ptr(),
+            libc::AT_FDCWD,
+            ca.as_ptr(),
+            libc::RENAME_EXCHANGE,
+        )
+    };
+    assert_eq!(rc, 0, "{}", io::Error::last_os_error());
+    w.tick(fx.t0 + POLL);
+    let evs = fx.events();
+    assert_eq!(
+        seen(&evs),
+        [
+            (a.to_str().unwrap(), FimOp::Rename, FimVerdict::Finding),
+            (b.to_str().unwrap(), FimOp::Rename, FimVerdict::Finding),
+        ],
+        "{evs:#?}"
+    );
 }
 
 /// The package manager exits before the worker looks again: its rename is
@@ -1252,7 +1406,8 @@ fn a_waiting_rename_is_taken_before_its_writers_exit() {
     );
 }
 
-/// With no room to wait, the scan finds what the rename did.
+/// With no room to wait, a scan finds what the rename did, also when it is
+/// done only after the next tick.
 #[test]
 fn an_early_rename_with_no_room_to_wait_is_left_to_the_scan() {
     let fx = Fx::new("");
@@ -1265,8 +1420,9 @@ fn an_early_rename_with_no_room_to_wait_is_left_to_the_scan() {
     }
     let r = rename_in(dir, "b", "a", w.index.key_of(&b).unwrap());
     w.handle(change(r), fx.t0);
-    fs::rename(&b, &a).unwrap();
     w.tick(fx.t0 + RETRY);
+    fs::rename(&b, &a).unwrap();
+    w.tick(fx.t0 + LATE_SCAN);
     let evs = fx.events();
     assert!(
         evs.iter().any(|e| path_of(e) == a.to_str().unwrap()),

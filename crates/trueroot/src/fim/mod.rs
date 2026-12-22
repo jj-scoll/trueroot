@@ -72,11 +72,16 @@ const NEW_DIR_CAP: usize = 1_024;
 const POLL: Duration = Duration::from_millis(200);
 /// How long a create's or rename's record waits for its operation to be
 /// done (see [`Unmade`]); past it, a name still not there made nothing that
-/// stays, a rename not done has failed, and the record is dropped.
+/// stays and is dropped, and a rename not done has failed or still runs: a
+/// later scan tells ([`LATE_SCAN`]).
 const UNMADE_WAIT: Duration = Duration::from_secs(1);
 /// Records that may wait at once; for more, what is not done yet is left to
-/// the scan.
+/// a scan.
 const UNMADE_CAP: usize = 256;
+/// How long after a rename's wait ended undecided the scan that looks for
+/// it runs: long enough for a slow one to be done. However many are left,
+/// no more than two such scans run in this time.
+const LATE_SCAN: Duration = Duration::from_secs(60);
 /// The least time between two scans the dirty set asks for, and between
 /// two attempts to write what could not be written.
 const RETRY: Duration = Duration::from_secs(5);
@@ -110,10 +115,13 @@ pub enum LossReason {
     MountOver,
     /// The kernel's watch maps were full.
     WatchOverflow,
+    /// A rename was not done when its record's wait ended, or could not
+    /// wait: it failed, or it is done later.
+    RenameUnfinished,
 }
 
 impl LossReason {
-    pub const ALL: [LossReason; 8] = [
+    pub const ALL: [LossReason; 9] = [
         Self::RingDrop,
         Self::ChannelFull,
         Self::Undecodable,
@@ -122,6 +130,7 @@ impl LossReason {
         Self::ChangedWhileHashing,
         Self::MountOver,
         Self::WatchOverflow,
+        Self::RenameUnfinished,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -134,6 +143,7 @@ impl LossReason {
             Self::ChangedWhileHashing => "changed_while_hashing",
             Self::MountOver => "mount_over",
             Self::WatchOverflow => "watch_overflow",
+            Self::RenameUnfinished => "rename_unfinished",
         }
     }
 }
@@ -254,8 +264,13 @@ pub struct FimShared {
 impl FimShared {
     /// Counts one loss: everything is scanned again.
     fn lose(&self, why: LossReason) {
-        let n = self.lost[why as usize].fetch_add(1, Ordering::Relaxed) + 1;
         self.dirty_all.store(true, Ordering::Relaxed);
+        self.count(why);
+    }
+
+    /// Counts one loss; the caller sees to the scan.
+    fn count(&self, why: LossReason) {
+        let n = self.lost[why as usize].fetch_add(1, Ordering::Relaxed) + 1;
         // The first and then every 1024th, not every one.
         if n % 1024 == 1 {
             log::warn!(
@@ -559,7 +574,7 @@ impl Unmade {
 /// the object, and the old one still is (or is not known). When neither is,
 /// something later moved the object on.
 fn rename_ahead(object: InodeKey, from: Option<&Path>, to: Option<&Path>) -> bool {
-    let is_object = |p: &Path| hasher::lstat_meta(p).is_ok_and(|m| m.key == object);
+    let is_object = |p: &Path| hasher::lstat_key(p).is_ok_and(|k| k == object);
     (from.is_some() || to.is_some()) && !to.is_some_and(is_object) && from.is_none_or(is_object)
 }
 
@@ -580,6 +595,9 @@ pub struct Worker {
     index: PathIndex,
     /// Records waiting for their operation to be done, oldest first.
     unmade: Vec<Unmade>,
+    /// When the scan for renames left undecided is due, and when the last
+    /// of them was left ([`Worker::leave_to_late_scan`]).
+    late: Option<(Instant, Instant)>,
     settler: Settler,
     side: BTreeMap<InodeKey, Side>,
     journal: Journal,
@@ -641,6 +659,7 @@ impl Worker {
             adopt_after_rebuild: false,
             index: PathIndex::default(),
             unmade: Vec::new(),
+            late: None,
             settler: Settler::new(settle, Duration::from_secs(cfg.fim_txn_max_s), SETTLE_CAP),
             side: BTreeMap::new(),
             journal: Journal::new(&dir),
@@ -1111,6 +1130,27 @@ impl Worker {
         self.apply(raw, who, now, true);
     }
 
+    /// A rename that failed or still runs. A scan now could be too early
+    /// again, and a scan for each would let failed renames keep the worker
+    /// scanning: one [`LATE_SCAN`] from now looks for all left until then.
+    fn leave_to_late_scan(&mut self, now: Instant) {
+        self.shared.count(LossReason::RenameUnfinished);
+        let due = self.late.map_or(now + LATE_SCAN, |(due, _)| due);
+        self.late = Some((due, now));
+    }
+
+    /// Asks for the late scan when it is due, and for another when a rename
+    /// was left too recently for this one.
+    fn take_late(&mut self, now: Instant) {
+        if let Some((due, last)) = self.late
+            && now >= due
+        {
+            let next = last + LATE_SCAN;
+            self.late = (next > now).then_some((next, last));
+            self.mark_dirty(None);
+        }
+    }
+
     /// Applies the waiting records whose operation is now done, or whose
     /// wait is over, in the order they came.
     fn take_unmade(&mut self, now: Instant) {
@@ -1165,15 +1205,9 @@ impl Worker {
                         });
                         return;
                     }
-                    if may_wait {
-                        // It may yet be done, and nothing else reports it.
-                        self.shared.lose(LossReason::Unresolved);
-                        self.mark_dirty(self.root_of(raw));
-                        return;
-                    }
-                    if from.is_some() {
-                        // It failed: both names are what they were.
-                        self.c.noop += 1;
+                    self.leave_to_late_scan(now);
+                    if may_wait || from.is_some() {
+                        // Both names are still what they were.
                         return;
                     }
                     // The old name is not known, so this may be a rename
@@ -1614,6 +1648,7 @@ impl Worker {
             self.mark_dirty(None);
         }
         self.take_unmade(now);
+        self.take_late(now);
         self.settle(now);
         let dirty = !self.dirty.is_clean() && now >= self.next_retry;
         // Hooks see a directory only within `DIR_WALK_DEPTH` of its root:
@@ -1753,6 +1788,7 @@ impl Worker {
             "reconciling"
         } else if !self.dirty.is_clean()
             || self.shared.dirty_all.load(Ordering::Relaxed)
+            || self.late.is_some()
             // What was seen is not in the baseline on disk: after a
             // crash only a scan would find it again.
             || !self.unwritten.is_empty()
