@@ -43,7 +43,7 @@ use crate::fim::fim_observe;
 use crate::lineage::{EMPTY, lineage_get};
 use crate::maps::{
     DIR_CLASS_A, DIR_CLASS_B, NAMED_A, NAMED_B, OBJ_CLASS_A, OBJ_CLASS_B, OPENERS_A, OPENERS_B,
-    POLICY_SEL, RULES_A, RULES_B, SUFFIX_KEY, UNTAGGED_OBJ_A, UNTAGGED_OBJ_B, config, enforcing,
+    POLICY_SEL, RULES_A, RULES_B, UNTAGGED_OBJ_A, UNTAGGED_OBJ_B, config, enforcing,
 };
 use crate::offsets::{
     NO_INODE, OFF_DENTRY_NAME, OFF_DENTRY_PARENT, OFF_FILE_DENTRY, OFF_FILE_FLAGS, OFF_FILE_MODE,
@@ -330,20 +330,20 @@ unsafe fn suffix_hit(sel: u32, dentry: u64, word: u32) -> bool {
         _pad: 0,
         name: rd::<u64>(dentry, &OFF_DENTRY_NAME).unwrap_or(0),
     };
-    let Some(key) = SUFFIX_KEY.get_ptr_mut(0) else {
-        return false;
+    // On the stack, never per-CPU: a hook can be preempted, and another
+    // task's scan on this CPU would then replace the key before its lookup.
+    // The name bytes past the longest read stay zero.
+    let mut key = NameKey {
+        dir: InodeKey {
+            dev: SUFFIX_DEV,
+            ino: u64::from(word >> suffix::SET_SHIFT),
+        },
+        name: [0; 32],
     };
-    // SAFETY: `key` is this CPU's `SUFFIX_KEY` value. Its name bytes past
-    // the longest read stay zero.
-    unsafe {
-        key.write(NameKey {
-            dir: InodeKey {
-                dev: SUFFIX_DEV,
-                ino: u64::from(word >> suffix::SET_SHIFT),
-            },
-            name: [0; 32],
-        })
-    };
+    // Unknown to the verifier from here, as a map value's bytes are: a
+    // length read and a length skipped then leave the same state.
+    // SAFETY: `key` is on this stack.
+    unsafe { launder(&raw mut key) };
     for l in 1..=SUFFIX_MAX_LEN as u32 {
         // SAFETY: `s` is on this stack.
         unsafe { launder(&raw mut s) };
@@ -353,18 +353,17 @@ unsafe fn suffix_hit(sel: u32, dentry: u64, word: u32) -> bool {
             // read zeroes them: a key that matches nothing.
             unsafe {
                 bpf_probe_read_kernel(
-                    (&raw mut (*key).name).cast(),
+                    (&raw mut key.name).cast(),
                     l,
                     (s.name + u64::from(s.len - l)) as *const _,
                 )
             };
-            // SAFETY: plain map lookups keyed by this CPU's `SUFFIX_KEY`
-            // value; the value is not read.
+            // SAFETY: plain map lookups; the value is not read.
             let found = unsafe {
                 if sel == 0 {
-                    NAMED_A.get(&*key).is_some()
+                    NAMED_A.get(&key).is_some()
                 } else {
-                    NAMED_B.get(&*key).is_some()
+                    NAMED_B.get(&key).is_some()
                 }
             };
             if found {
@@ -551,16 +550,18 @@ pub unsafe fn policy_hook(a: &HookArgs, lsm: bool) -> i32 {
     unsafe { fim_observe(a) };
     // SAFETY: no arguments; LSM and tracing programs may call it (5.11+).
     let task: *mut task_struct = unsafe { bpf_get_current_task_btf() };
-    // SAFETY: a `bpf_get_current_task_btf` pointer, as `lineage_get` needs.
-    let lp = unsafe { lineage_get(task) };
-    // SAFETY: a non-null lineage pointer is valid for this program run.
-    let l = lp.map_or(EMPTY, |p| unsafe { *p });
+    // Only the tags: the record looks the rest up again. A copy of the whole
+    // lineage held across the walk leaves no room for `suffix_hit`'s key
+    // (512-byte stack limit).
+    // SAFETY: a `bpf_get_current_task_btf` pointer, as `lineage_get` needs;
+    // a non-null lineage pointer is valid for this program run.
+    let tags = unsafe { lineage_get(task).map_or(0, |p| (*p).tags) };
     let sel = POLICY_SEL.get(0).copied().unwrap_or(0) & 1;
     // `check` forbids tagged rules with empty tags: an untagged opener
     // matches only an untagged rule's decoy, on `file_open`, and only when
     // the set in force has one. `hook` is a constant in every program, so
     // the others keep only `return 0` here.
-    if l.tags == 0 && (hook != hook_bit::FILE_OPEN || config(config_idx::UNTAGGED_N_A + sel) == 0) {
+    if tags == 0 && (hook != hook_bit::FILE_OPEN || config(config_idx::UNTAGGED_N_A + sel) == 0) {
         return 0;
     }
     let opener = file_inode_key(
@@ -581,7 +582,7 @@ pub unsafe fn policy_hook(a: &HookArgs, lsm: bool) -> i32 {
         dir: NO_INODE,
         dentry: 0,
     };
-    if l.tags == 0 {
+    if tags == 0 {
         // SAFETY: `hook` is `file_open` here, so `a` is its arguments.
         if !unsafe { untagged_pick(sel, a, opener, &mut best) } {
             return 0;
@@ -599,7 +600,7 @@ pub unsafe fn policy_hook(a: &HookArgs, lsm: bool) -> i32 {
             sel,
             hook: a.hook,
             on,
-            tags: l.tags,
+            tags,
             opener,
         };
         // Straight-line, not a two-step loop: 6.1's CFG check rejects the
@@ -655,6 +656,10 @@ pub unsafe fn policy_hook(a: &HookArgs, lsm: bool) -> i32 {
 
     if let Some(mut ev) = reserve::<RawPolicyMatch>(drop_idx::POLICY_MATCH) {
         let r = ev.as_mut_ptr();
+        // SAFETY: as for `tags` above.
+        let mut l = unsafe { lineage_get(task).map_or(EMPTY, |p| *p) };
+        // The tags the rule was picked by, whatever the lineage holds now.
+        l.tags = tags;
         // SAFETY: `r` is the zeroed reservation.
         unsafe {
             fill_header(

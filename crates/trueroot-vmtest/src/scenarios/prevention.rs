@@ -22,6 +22,7 @@ use super::policy::{
     LT_PMSH, apply, begin_with, effective, file_path, is_policy, remove_dir, rule_id, sh_in, write,
 };
 use super::{LEGS, NIXOS, Scenario, T2_LEGS};
+use crate::bench::arms::alive;
 use crate::bench::workloads::net_storm::{ns_per_run, read_stats_of};
 use crate::ctx::{Ctx, DaemonGuard};
 
@@ -229,6 +230,11 @@ pub const SCENARIOS: &[Scenario] = &[
         name: "selfprot_tagged_denied",
         distros: T2_LEGS,
         run: selfprot_tagged_denied,
+    },
+    Scenario {
+        name: "suffix_rule_survives_preemption",
+        distros: T2_LEGS,
+        run: suffix_rule_survives_preemption,
     },
     Scenario {
         name: "selfprot_stale_tgid_expires",
@@ -3600,19 +3606,12 @@ fn selfprot_stale_tgid_expires(ctx: &Ctx) -> Result<()> {
         out.status,
         String::from_utf8_lossy(&out.stderr).trim()
     );
-    let alive = || {
-        fs::read_to_string(format!("/proc/{old}/stat")).is_ok_and(|s| {
-            s.rsplit(')')
-                .next()
-                .is_some_and(|t| !t.trim_start().starts_with('Z'))
-        })
-    };
     let (_, got) = helper_in(AGENT, &format!("kill TERM {old}"))?;
     let at = killed.elapsed();
     println!("tagged SIGTERM {at:?} after the crash: {got}");
     ensure!(at < std::time::Duration::from_secs(2), "too slow: {at:?}");
     ensure!(got == "EPERM", "tagged SIGTERM to the old pid: {got}");
-    ensure!(alive(), "the sleeper died");
+    ensure!(alive(old), "the sleeper died");
     let (_, got) = helper_in(AGENT, &format!("kill 0 {old}"))?;
     ensure!(got == "ok", "tagged kill -0: {got}");
 
@@ -3623,10 +3622,13 @@ fn selfprot_stale_tgid_expires(ctx: &Ctx) -> Result<()> {
         killed.elapsed()
     );
     let deadline = Instant::now() + std::time::Duration::from_secs(2);
-    while alive() && Instant::now() < deadline {
+    // `gone` is the answer that ended the wait: the process is reaped by
+    // someone else, so a second look sees a later state.
+    let mut gone = !alive(old);
+    while !gone && Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(50));
+        gone = !alive(old);
     }
-    let gone = !alive();
     // What held the pid when the SIGTERM did not take: a pending or ignored
     // signal, a kernel wait, or a different process on a reused pid.
     let mut why = String::new();
@@ -3893,6 +3895,145 @@ fn selfprot_below_t2(ctx: &Ctx) -> Result<()> {
     );
     ensure!(failed.is_empty(), "cases failed: {failed:?}");
     sp_end(d)
+}
+
+// ---------------------------------------------------------------------
+// The suffix scan under preemption.
+
+const SFX: &str = "/var/tmp/trueroot-sfx";
+
+/// One suffix of every length: the longest scan, so the widest window. Only
+/// the 15-byte one ends a name `helper suffix-race` uses; the 16-byte one
+/// makes a scan of any name read a byte more than that key has.
+const SFX_POLICY: &str = r#"version = 2
+
+[[object_class]]
+id = "sfx"
+hooks = ["file_open", "inode_create"]
+paths = ["/var/tmp/trueroot-sfx/**"]
+suffixes = [
+    "%", "%%", "%%%", "%%%%", "%%%%%", "%%%%%%", "%%%%%%%", "%%%%%%%%", "%%%%%%%%%",
+    "%%%%%%%%%%", "%%%%%%%%%%%", "%%%%%%%%%%%%", "%%%%%%%%%%%%%", "%%%%%%%%%%%%%%",
+    ".suffix-race-15", "%%%%%%%%%%%%%%%%",
+]
+
+[[rule]]
+id = "sfx.deny"
+object_class = "sfx"
+tags = ["AGENT"]
+action = "deny"
+mode = "enforce"
+suffix_only = true
+"#;
+
+/// The kernel's preemption mode, set to `full` where it can be chosen at
+/// run time and put back on drop.
+struct FullPreemption(Option<String>);
+
+impl FullPreemption {
+    const FILE: &str = "/sys/kernel/debug/sched/preempt";
+
+    /// The mode in parentheses: `none voluntary (full)`.
+    fn mode() -> Option<String> {
+        let all = fs::read_to_string(Self::FILE).ok()?;
+        Some(all.split_once('(')?.1.split_once(')')?.0.to_string())
+    }
+
+    fn set() -> Self {
+        let before = Self::mode();
+        if before.is_some()
+            && let Err(e) = fs::write(Self::FILE, "full")
+        {
+            println!("{} not written: {e}", Self::FILE);
+        }
+        Self(before)
+    }
+}
+
+impl Drop for FullPreemption {
+    fn drop(&mut self) {
+        if let Some(mode) = &self.0 {
+            let _ = fs::write(Self::FILE, mode);
+        }
+    }
+}
+
+/// How often the kernel skipped a `file_open` program because the same
+/// program was already running on that CPU.
+fn file_open_skips() -> Result<u64> {
+    use std::os::fd::{AsFd, AsRawFd};
+    let mut n = 0;
+    for info in aya::programs::loaded_programs().filter_map(Result::ok) {
+        if matches!(info.name(), b"trueroot_fopen" | b"trueroot_fopenf") {
+            let fd = info.fd().context("opening a file_open program")?;
+            let at = format!("/proc/self/fdinfo/{}", fd.as_fd().as_raw_fd());
+            let text = fs::read_to_string(&at).with_context(|| format!("reading {at}"))?;
+            n += text
+                .lines()
+                .find_map(|l| {
+                    l.strip_prefix("recursion_misses:")?
+                        .trim()
+                        .parse::<u64>()
+                        .ok()
+                })
+                .with_context(|| format!("no recursion_misses in {text:?}"))?;
+        }
+    }
+    Ok(n)
+}
+
+/// Two tagged processes on one CPU, one preempting the other inside its
+/// opens, both with names a suffix rule scans: every verdict is the name's
+/// own. With the scan's key in a per-CPU map, the preempting scan replaced
+/// the other's key, and a refused name could open.
+///
+/// It proves that only where a hook can be preempted. Without full
+/// preemption, a real-time second process and enough preemptions the
+/// verdicts are still checked, and the case is reported as skipped.
+fn suffix_rule_survives_preemption(ctx: &Ctx) -> Result<()> {
+    remove_dir(SFX)?;
+    fs::create_dir_all(SFX).with_context(|| format!("creating {SFX}"))?;
+    for name in ["main.suffix-race-15", "main-a-plain-name.txt"] {
+        write(&format!("{SFX}/{name}"), "x\n")?;
+    }
+    let d = begin_with(ctx, "enforce_enabled = true\n", Some(SFX_POLICY), &[])?;
+    let preemption = FullPreemption::set();
+    let mode = FullPreemption::mode().unwrap_or("not readable".into());
+    println!(
+        "preemption mode: {mode}; kernel {}",
+        fs::read_to_string("/proc/sys/kernel/version")
+            .unwrap_or_default()
+            .trim()
+    );
+    let skips = file_open_skips()?;
+    let (_, out) = helper_in(AGENT, &format!("suffix-race {SFX} 20000"))?;
+    let skips = file_open_skips()? - skips;
+    drop(preemption);
+    println!("{out}; file_open runs skipped: {skips}");
+    let r: serde_json::Value =
+        serde_json::from_str(&out).with_context(|| format!("suffix-race printed {out:?}"))?;
+    let n = |key: &str| r[key].as_u64().with_context(|| format!("no {key} in {r}"));
+    ensure!(n("side_wakes")? >= 100, "the second process hardly ran");
+    // Runs the kernel skipped are not this scan's doing.
+    ensure!(
+        n("let_through")? <= skips,
+        "a refused name opened {} times; skipped runs: {skips}",
+        n("let_through")?
+    );
+    for key in ["refused", "side_let_through", "side_refused"] {
+        ensure!(n(key)? == 0, "{key}: {}", n(key)?);
+    }
+    let (errno, preempted) = (n("side_sched_errno")?, n("preempted")?);
+    if mode == "full" && errno == 0 && preempted >= 100 {
+        println!("case preempted_scan: ok");
+    } else {
+        println!(
+            "case preempted_scan: skipped (preemption mode {mode}, real-time errno {errno}, \
+             preempted {preempted} times): this pass is no proof against the race"
+        );
+    }
+    super::policy::end(d)?;
+    remove_dir(SFX)
 }
 
 // ---------------------------------------------------------------------

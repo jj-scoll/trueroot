@@ -27,6 +27,7 @@ use super::coverage::{coverage, is_coverage};
 use super::lineage::{AGENT, CATALOGUE, command, install_fixtures};
 use super::loader::{READY, fresh, start_ready};
 use super::{Scenario, T2_LEGS};
+use crate::bench::arms::alive;
 use crate::ctx::{Ctx, DaemonGuard, PIN_ROOT, TRUEROOT_BIN};
 
 pub const SCENARIOS: &[Scenario] = &[
@@ -164,17 +165,6 @@ pub(super) fn tagged_session(ctx: &Ctx, script: &str) -> Result<(Child, String)>
         .context("no agent_session")?;
     println!("session {session} (lt-agent pid {pid})");
     Ok((child, session))
-}
-
-/// True while `pid` exists and is not a zombie.
-pub(super) fn alive(pid: u32) -> bool {
-    fs::read_to_string(format!("/proc/{pid}/stat"))
-        .ok()
-        .and_then(|s| {
-            let rest = &s[s.rfind(')')? + 1..];
-            rest.split_ascii_whitespace().next().map(|st| st != "Z")
-        })
-        .unwrap_or(false)
 }
 
 /// The pids whose command line is exactly [`SLEEP`].
