@@ -362,18 +362,37 @@ deliberate trade-off of the Phase 1 design, not a bug. The tag catalogue is
 - **An agent's use of its own token and settings files is not recorded.**
   `cred.agent-tokens` has an install rule only, without ORPHAN_OF: an agent
   whose parent has exited carries that tag, and agents read and rewrite
-  these files all the time. So one agent reading another's token, and a
-  process that is only ORPHAN_OF, leave no record in this class. An install
-  that was orphaned keeps PKG_INSTALL and is recorded. An install that
-  legitimately writes there (an agent's own installer) is recorded too.
+  these files all the time. So one agent reading another's token leaves no
+  record in this class. Two more kinds of reader leave none, which the rule
+  recorded while it matched ORPHAN_OF: a detached child of an agent, and a
+  detached payload started from a web shell (WEB_SPAWN with ORPHAN_OF). An
+  install that was orphaned keeps PKG_INSTALL and is recorded. An install
+  that legitimately writes there (an agent's own installer) is recorded too,
+  and would be refused if this rule were set to enforce.
+- **An install that reads `~/.claude/settings.json`, `~/.mcp.json` or a file
+  in `~/.cursor/` is not recorded**, although their `env` blocks and MCP
+  headers can hold keys (`~/.cursor/credentials.json` is the exception).
+  They are in `persist.agent-config`, which has the `write` and `namespace`
+  hooks only. Hooks belong to a class, not to a rule, and a file has one
+  class: with `file_open` there, the class's agent rule would record every
+  read by the agent itself.
 - **`cred.agent-tokens` guards directories that exist at the apply.** An
   agent first run later is guarded from the next `policy apply` or daemon
-  start. `~/.claude.json` is a file entry in the home itself: Claude Code
-  replaces it by rename, after which it is not guarded until the next
-  apply. A home needs a directory entry for this, which would cover every
-  file in it. Tokens an agent keeps in a desktop keyring are not in this
-  class, and Cursor's own login file is not listed: no vendor page or
-  published attack names its path.
+  start. `~/.claude.json` is a file entry in the home itself, guarded only
+  if it exists at the apply: Claude Code replaces it by rename, after which
+  it is not guarded until the next apply. A directory entry would cover
+  every file in the home, and an entry by name costs one `NAMED` row for
+  each home without the file. Tokens an agent keeps in a desktop keyring are
+  not in this class, and the login stores of Cursor and Kiro CLI are not
+  listed: no vendor page or published attack we found names their paths.
+- **A linked file in an agent's directory is guarded only for three names.**
+  The kernel looks at where the file is, so a link in `~/.kiro/` to a file
+  elsewhere is not covered by the directory entry. `~/.codex/auth.json`,
+  `~/.claude/.credentials.json` and `~/.gemini/oauth_creds.json` are also
+  named themselves, which follows the link to a target inside the home; one
+  that leaves the home is dropped with a warning. An agent directory that is
+  itself a link out of the home is not guarded, and a warning says so only
+  if it holds one of those three files.
 - **There is no egress rule for the AGENT tag.** `pkg-install-egress` has
   no counterpart for agents. An `egress_match` is an alert, one per connect
   that the allow list does not name, with no deduplication and outside the
@@ -515,7 +534,9 @@ lines (`lineage.burst`). It never denies.
 - **The default AGENT rules stay audit.** K3 (`docs/spikes/k3.md`, outcome
   (b)) found 65 legitimate agent opens of these classes in one day, so
   `<class>.agent` rules ship in audit for the records and are not
-  enforce-ready; only `<class>.install` rules are.
+  enforce-ready; only `<class>.install` rules are, except
+  `cred.agent-tokens.install`: it covers whole agent directories, and to
+  enforce it could break an agent's own installer.
 - **`~/.aws/credentials` is readable by agents.** It is in `cred.aws-sso`
   with the AWS SSO config and cache (spec §2 G3), so `tofu`, boto3 and the
   aws CLI keep working under an agent: an `AGENT` lineage's read is neither
@@ -1624,6 +1645,16 @@ File integrity (W3) is off unless `fim_enabled = true`.
   `at` or `crontab` job, a user unit and a shell startup file belong to no
   package, so a person's own edit is a finding too, and each `at` job is
   one when it is queued and one when it has run.
+- **A package manager's write is trusted when no database knows the file.**
+  A writer that carries only PKG_MANAGER is accepted, with no finding, for a
+  file that no package database lists. Everything dpkg starts carries the
+  tag, maintainer scripts included. So a new module in the PAM directory
+  that no package owns is accepted when it is written under dpkg. The same
+  holds for a file dpkg records under another path: on Ubuntu 24.04
+  `iproute2` lists `/bin/ss`, so the watched `/usr/bin/ss` is not checked
+  against its recorded MD5. In each case the change is still in the event
+  stream, with its writer, as `accepted_generated`. A file listed at its
+  watched path whose content differs is a finding (`fim.truth_mismatch`).
 - **A watched directory that does not exist at the scan is found late.** On
   a new server `~/.config/systemd/user` is usually missing. When it is
   created later, no hook reports it; the next scan (a day by default, or
