@@ -232,6 +232,11 @@ pub const SCENARIOS: &[Scenario] = &[
         run: selfprot_tagged_denied,
     },
     Scenario {
+        name: "suffix_rule_survives_preemption",
+        distros: T2_LEGS,
+        run: suffix_rule_survives_preemption,
+    },
+    Scenario {
         name: "selfprot_stale_tgid_expires",
         distros: T2_LEGS,
         run: selfprot_stale_tgid_expires,
@@ -3890,6 +3895,135 @@ fn selfprot_below_t2(ctx: &Ctx) -> Result<()> {
     );
     ensure!(failed.is_empty(), "cases failed: {failed:?}");
     sp_end(d)
+}
+
+// ---------------------------------------------------------------------
+// The suffix scan under preemption.
+
+const SFX: &str = "/var/tmp/trueroot-sfx";
+
+/// One suffix of every length: the longest scan, so the widest window. Only
+/// the 15-byte one ends a name `helper suffix-race` uses; the 16-byte one
+/// makes a scan of any name read a byte more than that key has.
+const SFX_POLICY: &str = r#"version = 2
+
+[[object_class]]
+id = "sfx"
+hooks = ["file_open", "inode_create"]
+paths = ["/var/tmp/trueroot-sfx/**"]
+suffixes = [
+    "%", "%%", "%%%", "%%%%", "%%%%%", "%%%%%%", "%%%%%%%", "%%%%%%%%", "%%%%%%%%%",
+    "%%%%%%%%%%", "%%%%%%%%%%%", "%%%%%%%%%%%%", "%%%%%%%%%%%%%", "%%%%%%%%%%%%%%",
+    ".suffix-race-15", "%%%%%%%%%%%%%%%%",
+]
+
+[[rule]]
+id = "sfx.deny"
+object_class = "sfx"
+tags = ["AGENT"]
+action = "deny"
+mode = "enforce"
+suffix_only = true
+"#;
+
+/// The kernel's preemption mode, set to `full` where it can be chosen at
+/// run time and put back on drop.
+struct FullPreemption(Option<String>);
+
+impl FullPreemption {
+    const FILE: &str = "/sys/kernel/debug/sched/preempt";
+
+    /// The mode in parentheses: `none voluntary (full)`.
+    fn mode() -> Option<String> {
+        let all = fs::read_to_string(Self::FILE).ok()?;
+        Some(all.split_once('(')?.1.split_once(')')?.0.to_string())
+    }
+
+    fn set() -> Self {
+        let before = Self::mode();
+        if before.is_some()
+            && let Err(e) = fs::write(Self::FILE, "full")
+        {
+            println!("{} not written: {e}", Self::FILE);
+        }
+        Self(before)
+    }
+}
+
+impl Drop for FullPreemption {
+    fn drop(&mut self) {
+        if let Some(mode) = &self.0 {
+            let _ = fs::write(Self::FILE, mode);
+        }
+    }
+}
+
+/// How often the kernel skipped a `file_open` program because the same
+/// program was already running on that CPU.
+fn file_open_skips() -> Result<u64> {
+    use std::os::fd::{AsFd, AsRawFd};
+    let mut n = 0;
+    for info in aya::programs::loaded_programs().filter_map(Result::ok) {
+        if matches!(info.name(), b"trueroot_fopen" | b"trueroot_fopenf") {
+            let fd = info.fd().context("opening a file_open program")?;
+            let at = format!("/proc/self/fdinfo/{}", fd.as_fd().as_raw_fd());
+            let text = fs::read_to_string(&at).with_context(|| format!("reading {at}"))?;
+            n += text
+                .lines()
+                .find_map(|l| {
+                    l.strip_prefix("recursion_misses:")?
+                        .trim()
+                        .parse::<u64>()
+                        .ok()
+                })
+                .with_context(|| format!("no recursion_misses in {text:?}"))?;
+        }
+    }
+    Ok(n)
+}
+
+/// Two tagged processes on one CPU, one preempting the other inside its
+/// opens, both with names a suffix rule scans: every verdict is the name's
+/// own. With the scan's key in a per-CPU map, the preempting scan replaced
+/// the other's key, and a refused name could open.
+///
+/// It proves that only where a hook can be preempted; the mode is printed.
+fn suffix_rule_survives_preemption(ctx: &Ctx) -> Result<()> {
+    remove_dir(SFX)?;
+    fs::create_dir_all(SFX).with_context(|| format!("creating {SFX}"))?;
+    for name in ["main.suffix-race-15", "main-a-plain-name.txt"] {
+        write(&format!("{SFX}/{name}"), "x\n")?;
+    }
+    let d = begin_with(ctx, "enforce_enabled = true\n", Some(SFX_POLICY), &[])?;
+    let preemption = FullPreemption::set();
+    println!(
+        "preemption mode: {}; kernel {}",
+        FullPreemption::mode().as_deref().unwrap_or("not readable"),
+        fs::read_to_string("/proc/sys/kernel/version")
+            .unwrap_or_default()
+            .trim()
+    );
+    let skips = file_open_skips()?;
+    let (_, out) = helper_in(AGENT, &format!("suffix-race {SFX} 20000"))?;
+    let skips = file_open_skips()? - skips;
+    drop(preemption);
+    println!("{out}; file_open runs skipped: {skips}");
+    let r: serde_json::Value =
+        serde_json::from_str(&out).with_context(|| format!("suffix-race printed {out:?}"))?;
+    let n = |key: &str| r[key].as_u64().with_context(|| format!("no {key} in {r}"));
+    ensure!(n("side_wakes")? >= 100, "the second process hardly ran");
+    // A run the kernel skipped returns no verdict, so its open succeeds;
+    // that is not this scan's doing.
+    ensure!(
+        n("let_through")? <= skips,
+        "a refused name opened {} times, {skips} of them skipped runs",
+        n("let_through")?
+    );
+    for key in ["refused", "side_let_through", "side_refused"] {
+        ensure!(n(key)? == 0, "{key}: {}", n(key)?);
+    }
+    super::policy::end(d)?;
+    remove_dir(SFX)
 }
 
 // ---------------------------------------------------------------------

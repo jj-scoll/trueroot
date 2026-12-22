@@ -115,6 +115,7 @@ pub const CLAIMS: &[(&str, &[&str])] = &[
         "prevention",
         &[
             "crates/trueroot-vmtest/src/scenarios/prevention.rs",
+            "crates/trueroot-vmtest/src/suffix_race.rs",
             // `alive`, which `response.rs` uses too.
             "crates/trueroot-vmtest/src/bench/arms.rs",
         ],
