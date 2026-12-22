@@ -1,0 +1,39 @@
+title: AI agent starts a container with access to the host
+id: trueroot.agent.container_host_access
+status: experimental
+description: >
+  docker, podman or nerdctl in an agent's tree (AGENT) with a flag that
+  hands the container the host: --privileged, the host's process namespace,
+  the root directory or the runtime's socket as a mount, or CAP_SYS_ADMIN.
+  That is root on the host for whoever may talk to the runtime.
+author: trueroot
+license: MIT
+logsource:
+  category: process_creation
+  product: linux
+detection:
+  selection_image:
+    Image|endswith:
+      - /docker
+      - /podman
+      - /nerdctl
+  selection_flag:
+    CommandLine|contains:
+      - ' --privileged'
+      - ' --pid=host'
+      - ' --pid host'
+      - ' -v /:/'
+      - ' -v=/:/'
+      - ' --volume /:/'
+      - ' --volume=/:/'
+      - 'source=/,'
+      - 'src=/,'
+      - '/docker.sock:'
+      - '/podman.sock:'
+      - ' --cap-add=ALL'
+      - ' --cap-add ALL'
+      - 'SYS_ADMIN'
+  selection_agent:
+    Tags: AGENT
+  condition: selection_image and selection_flag and selection_agent
+level: high

@@ -1,0 +1,35 @@
+title: many services stopped, disabled or masked at once
+id: trueroot.impact.mass_service_stop
+status: experimental
+description: >
+  One systemctl command that stops, disables, masks or kills five or more
+  units, or a shell command line that does so in a loop. Ransomware stops
+  databases and backup agents to unlock their files. Sigma cannot count
+  separate commands, so a script that runs systemctl once per unit is not
+  seen.
+author: trueroot
+license: MIT
+logsource:
+  category: process_creation
+  product: linux
+detection:
+  selection_many:
+    Image|endswith: /systemctl
+    CommandLine|re: 'systemctl ([^ ]+ )*(stop|disable|mask|kill)( -[^ ]+)*( [^ -][^ ]*){5,}'
+  selection_shell:
+    Image|endswith:
+      - /sh
+      - /bash
+      - /dash
+    CommandLine|contains|all:
+      - 'for '
+      - ' do '
+      - 'systemctl '
+  selection_verb:
+    CommandLine|contains:
+      - ' stop '
+      - ' disable '
+      - ' mask '
+      - ' kill '
+  condition: selection_many or (selection_shell and selection_verb)
+level: high

@@ -1,0 +1,30 @@
+title: AI agent starts or enters a container
+id: trueroot.agent.container_start
+status: experimental
+description: >
+  docker, podman or nerdctl starting or entering a container in an agent's
+  tree (AGENT). The runtime's daemon starts the process, so it is not a
+  descendant of the agent. Common in development, hence the low level;
+  container_host_access covers the forms that reach the host.
+author: trueroot
+license: MIT
+logsource:
+  category: process_creation
+  product: linux
+detection:
+  selection_image:
+    Image|endswith:
+      - /docker
+      - /podman
+      - /nerdctl
+  selection_verb:
+    CommandLine|contains:
+      - ' run '
+      - ' exec '
+      - ' create '
+      - ' start '
+      - ' compose up'
+  selection_agent:
+    Tags: AGENT
+  condition: selection_image and selection_verb and selection_agent
+level: low

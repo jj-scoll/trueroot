@@ -1,0 +1,25 @@
+title: program run from shared memory or a hidden temporary directory
+id: trueroot.exec.shared_memory_exec
+status: experimental
+description: >
+  A program whose path is under /dev/shm or /run/shm, or in a dot-directory
+  or dot-file of /tmp or /var/tmp. AppImages mount themselves on
+  /tmp/.mount_*, which is left out, so a payload that takes that name is
+  missed. The path is the one given to execve: a relative one (./x) does not
+  match.
+author: trueroot
+license: MIT
+logsource:
+  category: process_creation
+  product: linux
+detection:
+  selection_path:
+    Image|startswith:
+      - /dev/shm/
+      - /run/shm/
+      - /tmp/.
+      - /var/tmp/.
+  filter_appimage:
+    Image|startswith: /tmp/.mount_
+  condition: selection_path and not filter_appimage
+level: high

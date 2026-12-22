@@ -1,0 +1,25 @@
+title: AI agent queues an at job
+id: trueroot.agent.at_job
+status: experimental
+description: >
+  at in an agent's tree (AGENT). atd runs the job later, outside the agent's
+  lineage. Listing, printing and removing jobs (-l, -c, -r, -d) do not
+  match. `batch` runs at, so it matches too.
+author: trueroot
+license: MIT
+logsource:
+  category: process_creation
+  product: linux
+detection:
+  selection_image:
+    Image|endswith: /at
+  filter_read:
+    CommandLine|contains:
+      - ' -l'
+      - ' -c '
+      - ' -r '
+      - ' -d '
+  selection_agent:
+    Tags: AGENT
+  condition: selection_image and not filter_read and selection_agent
+level: medium

@@ -1,0 +1,29 @@
+title: setuid bit on a shell or in a temporary directory
+id: trueroot.persist.setuid_shell
+status: experimental
+description: >
+  chmod setting the setuid bit on a shell, or on a file under /tmp, /var/tmp
+  or /dev/shm. Whoever runs that file later is root.
+author: trueroot
+license: MIT
+logsource:
+  category: process_creation
+  product: linux
+detection:
+  selection_chmod:
+    Image|endswith: /chmod
+    CommandLine|re: ' (0?[4-7][0-7][0-7][0-7]|[ugoa]*[+=][rwxt]*s[rwxst]*) '
+  selection_shell:
+    CommandLine|endswith:
+      - /sh
+      - /bash
+      - /dash
+      - /zsh
+      - /ksh
+  selection_tmp:
+    CommandLine|contains:
+      - ' /tmp/'
+      - ' /var/tmp/'
+      - ' /dev/shm/'
+  condition: selection_chmod and (selection_shell or selection_tmp)
+level: high

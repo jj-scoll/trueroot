@@ -1,0 +1,5 @@
+# The agent pack: an AI agent (the AGENT tag) asking another process to act
+# for it. systemd, a container runtime, atd or cron then runs the command, so
+# it leaves the agent's lineage; these rules mark the moment it does.
+# Written for trueroot. Audit only: a match is an alert, never a block.
+license = "MIT"

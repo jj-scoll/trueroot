@@ -1,0 +1,25 @@
+title: cryptocurrency miner
+id: trueroot.impact.miner
+status: experimental
+description: >
+  A mining pool's stratum address on a command line, or a program named
+  after a common miner.
+author: trueroot
+license: MIT
+logsource:
+  category: process_creation
+  product: linux
+detection:
+  selection_pool:
+    CommandLine|contains:
+      - 'stratum+tcp://'
+      - 'stratum+ssl://'
+      - 'stratum2+tcp://'
+  selection_name:
+    Image|endswith:
+      - /xmrig
+      - /minerd
+      - /kinsing
+      - /kdevtmpfsi
+  condition: 1 of selection_*
+level: high

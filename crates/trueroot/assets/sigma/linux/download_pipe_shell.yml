@@ -1,0 +1,28 @@
+title: download piped into a shell
+id: trueroot.exec.download_pipe_shell
+status: experimental
+description: >
+  A shell command line that pipes curl or wget into a shell. Droppers do
+  this, and so do many vendors' install instructions, hence the medium
+  level. Typed at an interactive prompt the pipe is not on any command line
+  and is not seen.
+author: trueroot
+license: MIT
+logsource:
+  category: process_creation
+  product: linux
+detection:
+  selection_fetch:
+    Image|endswith:
+      - /sh
+      - /bash
+      - /dash
+    CommandLine|contains:
+      - 'curl '
+      - 'wget '
+  selection_pipe:
+    CommandLine|re:
+      - '[|] *(sudo +(-[^ ]+ +)*)?(ba|da|z)?sh[ ;]'
+      - '[|] *(sudo +(-[^ ]+ +)*)?(ba|da|z)?sh$'
+  condition: selection_fetch and selection_pipe
+level: medium
