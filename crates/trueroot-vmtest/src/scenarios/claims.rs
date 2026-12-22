@@ -163,6 +163,10 @@ pub const CLAIMS: &[(&str, &[&str])] = &[
             "crates/trueroot-vmtest/src/bench/",
         ],
     ),
+    (
+        "memory",
+        &["crates/trueroot-vmtest/src/scenarios/memory.rs"],
+    ),
 ];
 
 /// Paths whose change runs every scenario: code every scenario starts (the
