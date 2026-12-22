@@ -263,7 +263,6 @@ const WEB_TREE_CLASSES: &[&str] = &["web.docroot", "web.uploads"];
 /// Shipped classes with an install rule and no agent rule: their readers
 /// are normal agent work and cannot be named in `except_openers`.
 const INSTALL_ONLY: &[&str] = &[
-    "persist.repo-settings",
     "cred.aws-sso",
     "cred.cloud",
     "cred.dev-tokens",
@@ -662,8 +661,8 @@ fn shipped_policy_has_the_expected_rule_ids() {
         assert_eq!(r.object_class, class, "{}", r.id);
         let tags = match kind {
             "agent" => vec![Tag::Agent],
-            // An agent whose parent exited carries ORPHAN_OF and uses these
-            // files all the time.
+            // An agent whose parent exited carries ORPHAN_OF: it uses the
+            // first all the time, and the agent rule has it for the second.
             "install"
                 if ["cred.agent-tokens.install", "persist.repo-settings.install"]
                     .contains(&r.id.as_str()) =>
@@ -4894,26 +4893,22 @@ fn shipped_policy_guards_repository_files_by_name() {
     ] {
         assert_eq!(class(path), want, "{path}");
     }
-    let agent = |id: &str| evaluate(&c, class_for(&c, id), tags::AGENT, ik(9)) != Decision::NoMatch;
-    assert!(agent("persist.repo-hooks") && agent("persist.repo-tools"));
-    assert!(!agent("persist.repo-settings"), "over the noise limit");
-    assert!(c.any_dir.len() <= trueroot_common::ANY_DIR_MAX);
     for id in [
         "persist.repo-hooks",
         "persist.repo-tools",
         "persist.repo-settings",
     ] {
         let cls = class_for(&c, id);
-        assert!(
-            matches!(
-                evaluate(&c, cls, tags::PKG_INSTALL, ik(9)),
+        for (tag, who) in [(tags::AGENT, "agent"), (tags::PKG_INSTALL, "install")] {
+            assert_eq!(
+                evaluate(&c, cls, tag, ik(9)),
                 Decision::Deny {
-                    mode: Mode::Audit,
-                    ..
-                }
-            ),
-            "{id}"
-        );
+                    rule: rule_for(&c, &format!("{id}.{who}")),
+                    mode: Mode::Audit
+                },
+                "{id}"
+            );
+        }
         assert_eq!(evaluate(&c, cls, 0, ik(9)), Decision::NoMatch, "{id}");
     }
 }

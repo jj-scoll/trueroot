@@ -43,7 +43,6 @@ pub const PERMANENT_GAPS: &[&str] = &[
     "Secret Service keyring (gh token, Docker credentials)",
     "per-repository persistence outside the persist.repo-* names or through git \
      (core.hooksPath, .husky/, the rest of .cursor/)",
-    "an agent's own writes to .git/config and a project's .claude/settings.json",
     "/proc/<pid>/mem and environ of processes other than the daemon",
     "interpreter-run consumers of except_openers",
     "a bind mount over a guarded directory",

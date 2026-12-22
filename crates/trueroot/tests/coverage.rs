@@ -164,8 +164,6 @@ fn permanent_gaps_name_the_w1_gaps() {
     let has = |needle: &str| PERMANENT_GAPS.iter().any(|g| g.contains(needle));
     for needle in [
         "core.hooksPath",
-        ".git/config",
-        ".claude/settings.json",
         ".cursor/",
         "/proc/<pid>/mem",
         "environ",
@@ -179,7 +177,7 @@ fn permanent_gaps_name_the_w1_gaps() {
         );
     }
     // Recorded since the persist.repo-* classes.
-    for covered in [".git/hooks", ".mcp.json"] {
+    for covered in [".git/hooks", ".mcp.json", ".git/config", ".claude/settings"] {
         assert!(!has(covered), "{covered:?}: {PERMANENT_GAPS:?}");
     }
 }

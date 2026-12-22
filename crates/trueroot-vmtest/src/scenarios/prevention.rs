@@ -1769,24 +1769,26 @@ fn persist_path_by_lineage(ctx: &Ctx) -> Result<()> {
 
 const REPOS: &str = "/root/trueroot-repos";
 
+/// A record of a `persist.repo-*` class.
+fn on_repo_file(e: &Event) -> bool {
+    is_policy(e)
+        && e.lineage
+            .as_ref()
+            .and_then(|l| l.object_class.as_deref())
+            .is_some_and(|c| c.starts_with("persist.repo-"))
+}
+
 /// `persist.repo-*`: files guarded by name in any directory. An agent and an
 /// install each write a git hook, rename a file over it, hard-link another
 /// into place and write `.mcp.json`, in a repository the policy names
-/// nowhere; each leaves one record. An install's write of `.git/config` and
-/// the project's `.claude/settings.json` leaves one, an agent's none. The
-/// same work untagged, and the near misses, leave none.
+/// nowhere, and `.git/config` and the project's `.claude/settings.json`;
+/// each leaves one record. The same work untagged, and the near misses,
+/// leave none.
 fn persist_repo_files_by_lineage(ctx: &Ctx) -> Result<()> {
     ensure!(
         fs::symlink_metadata(REPOS).is_err(),
         "{REPOS} exists on this leg; not overwriting it"
     );
-    let ours = |e: &Event| {
-        is_policy(e)
-            && e.lineage
-                .as_ref()
-                .and_then(|l| l.object_class.as_deref())
-                .is_some_and(|c| c.starts_with("persist.repo-"))
-    };
     let row = |e: &Event| {
         (
             rule_id(e).unwrap_or_default().to_owned(),
@@ -1822,7 +1824,7 @@ fn persist_repo_files_by_lineage(ctx: &Ctx) -> Result<()> {
             ensure!(code == 0, "{l} -c {script:?}: exited {code}: {err}");
         }
         super::policy::agent_opens_canary(ctx)?; // everything before it is in the file now
-        let all = ctx.events_matching(ours);
+        let all = ctx.events_matching(on_repo_file);
         for e in &all {
             println!("{}", show(e));
             ensure!(
@@ -1834,19 +1836,16 @@ fn persist_repo_files_by_lineage(ctx: &Ctx) -> Result<()> {
         let mut got: Vec<_> = all.iter().map(row).collect();
         got.sort();
         let mut want = Vec::new();
-        for (who, settings) in [("agent", false), ("install", true)] {
+        for who in ["agent", "install"] {
             for (class, hook, name) in [
                 ("hooks", "file_write", "pre-commit"),
                 ("hooks", "inode_rename", "pre-commit"),
                 ("hooks", "inode_link", "post-merge"),
                 ("tools", "file_write", ".mcp.json"),
+                ("settings", "file_write", "config"),
+                ("settings", "file_write", "settings.json"),
             ] {
                 want.push((format!("persist.repo-{class}.{who}"), hook, name));
-            }
-            if settings {
-                for name in ["config", "settings.json"] {
-                    want.push((format!("persist.repo-settings.{who}"), "file_write", name));
-                }
             }
         }
         let mut want: Vec<_> = want

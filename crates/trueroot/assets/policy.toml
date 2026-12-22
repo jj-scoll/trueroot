@@ -518,10 +518,12 @@ mode = "audit"
 
 # Files in a repository that a tool runs commands from (W1 open item 7).
 # Repositories cannot be listed when the policy is applied, so these match by
-# name in any directory. An unpacked package or a test fixture with such a
-# file matches too. Four hooks and not "write" and "namespace": a file
-# written, linked or renamed into place then leaves one record, where those
-# would add one for the create, the chmod and the removal.
+# name in any directory (`names`, with `paths = []`). An `exclude` here also
+# takes the name out of other classes' `dir/sub/` entries. An unpacked
+# package or a test fixture with such a file matches too. Four hooks and not
+# "write" and "namespace": a file written, linked or renamed into place then
+# leaves one record, where those would add one for the create, the chmod and
+# the removal.
 #
 # Recorded for an agent as well as an install, as persist.agent-config, where
 # an agent's normal work stays under about 20 records a day.
@@ -590,15 +592,24 @@ action = "deny"
 mode = "audit"
 except_openers = ["git"]
 
-# No agent rule: an agent's work writes these too often. One clone rewrites
-# .git/config 10 times, and tests of agent tooling write settings files by the
-# hundred. No ORPHAN_OF, as in cred.agent-tokens: an agent whose parent exited
-# carries it. An agent's `git config` is still in its exec record.
+# Settings that can name a command to run. git is excepted: one clone writes
+# .git/config 10 times. So an agent's `git config` is not recorded here, only
+# in its exec record. A program with git built in is recorded: cargo writes
+# .git/config about 10 times for a git dependency. No ORPHAN_OF: an agent or
+# an install whose parent exited keeps its own tag.
 [[object_class]]
 id = "persist.repo-settings"
 hooks = ["file_write", "inode_link", "inode_rename", "inode_symlink"]
 paths = []
 names = [".git/config", ".claude/settings.json", ".claude/settings.local.json"]
+
+[[rule]]
+id = "persist.repo-settings.agent"
+object_class = "persist.repo-settings"
+tags = ["AGENT"]
+action = "deny"
+mode = "audit"
+except_openers = ["git"]
 
 [[rule]]
 id = "persist.repo-settings.install"
