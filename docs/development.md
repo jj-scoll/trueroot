@@ -14,6 +14,13 @@ nix develop -c cargo xtask failure-table-check
 nix develop -c cargo xtask sigma-boundary-check
 ```
 
+CI also runs `cargo deny check advisories`, which reports dependencies with a
+published RustSec advisory. It fails only the nightly run: an advisory can be
+published at any time and must not block an unrelated PR. On a PR the step
+shows its error without failing the job, so read it when you change
+`Cargo.lock`. Fix an advisory by updating the crate. An `ignore` entry in
+`deny.toml` needs a reason and the condition for removing it.
+
 The kernel-facing behaviour is tested in VMs. The Lima legs need `limactl`,
 which the dev shell provides:
 
