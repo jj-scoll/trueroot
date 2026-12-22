@@ -193,6 +193,11 @@ archive old 0.9.0 T1 NO_FLAG
 archive oldbad 0.9.1 Tx NO_FLAG
 archive hangs 5.0.0 Tx HANGS
 
+# One this host cannot run.
+printf '#!/nonexistent\n' >"$T/alien.bin"
+sh "$HERE/pack.sh" "$T/alien.bin" alien "$T/out" >/dev/null
+tar -C "$T" -xzf "$T/out/alien.tar.gz"
+
 # reseal <name>: SHA256SUMS again, after an edit of the unpacked archive.
 reseal() {
 	(cd "$T/$1" && find . -type f ! -name SHA256SUMS | LC_ALL=C sort | xargs sha256sum >"$T/sums" &&
@@ -288,7 +293,7 @@ user_rules_kept() {
 	grep -qx 'title: mine' "$R/etc/trueroot/sigma/mine.yml" &&
 		grep -qx 'title: mine too' "$R/etc/trueroot/sigma/mypack/rule.yml"
 }
-no_leftovers() { [ -z "$(find "$R" -name '*.new' -o -name pending -o -name new-config.toml)" ]; }
+no_leftovers() { [ -z "$(find "$R" -name '*.new' -o -name '.trueroot-install*' -o -name pending -o -name new-config.toml)" ]; }
 said() { grep -q -e "$1" "$T/err"; }
 called() { grep -q -x -e "$1" "$T/systemctl.log"; }
 # set_aside_is <dir> <title>: a pack of the user's that made way for a
@@ -630,7 +635,7 @@ killed_upgrade() {
 }
 new_root
 begin a_kill_before_a_pack_is_replaced_leaves_it
-killed_upgrade "KILL_ON=$R/etc/trueroot/sigma.new"
+killed_upgrade "KILL_ON=$R/etc/trueroot/.trueroot-install.new"
 check "the user's pack is gone" grep -qx 'title: mine' "$R/etc/trueroot/sigma/extra/own.yml"
 end
 
@@ -688,7 +693,7 @@ done
 # space for another copy of a pack.
 little_space() {
 	: >"$T/clock"
-	export FULL="$R/etc/trueroot/sigma.new" FULL_AT=30
+	export FULL="$R/etc/trueroot/.trueroot-install.new" FULL_AT=30
 	run "$1" install.sh
 	unset FULL FULL_AT
 }
@@ -823,6 +828,101 @@ mkdir -p "$R$REPLACED"
 run v1 install.sh
 check "exit $rc" rc_is 0
 check "said packs are there" [ -z "$(grep 'packs of yours' "$T/err")" ]
+end
+
+# Names next to the installed files that a person, or another tool, may use for
+# a copy. No run may touch them.
+NEIGHBOURS="/etc/trueroot/sigma.old /etc/trueroot/sigma.new /etc/trueroot/config.toml.new
+/etc/trueroot/config.toml.old /usr/local/bin/trueroot.new /etc/systemd/system/trueroot.service.new
+/etc/systemd/system/trueroot-mine.service.new"
+beside_neighbours() {
+	new_root
+	run v1 install.sh --config "$T/v1/profiles/server.toml"
+	for p in $NEIGHBOURS; do
+		case $p in
+		*/sigma.*) mkdir -p "$R$p/mypack" && echo "$p" >"$R$p/mypack/rule.yml" ;;
+		*) echo "$p" >"$R$p" ;;
+		esac
+	done
+	snapshot >"$T/neighbours"
+}
+neighbours_kept() {
+	for p in $NEIGHBOURS; do
+		f=$R$p
+		[ ! -d "$f" ] || f=$f/mypack/rule.yml
+		check "$p is gone" grep -qsx "$p" "$f"
+	done
+}
+beside_neighbours
+begin an_upgrade_keeps_the_users_neighbours
+run edited install.sh
+check "exit $rc" rc_is 0
+check packs packs_are edited
+neighbours_kept
+end
+
+begin a_rerun_keeps_the_users_neighbours
+run edited install.sh
+check "exit $rc" rc_is 0
+neighbours_kept
+end
+
+beside_neighbours
+begin a_refused_run_keeps_the_users_neighbours
+run alien install.sh
+check "exit $rc" rc_is 2
+neighbours_kept
+snapshot >"$T/after"
+check "files changed" cmp -s "$T/neighbours" "$T/after"
+end
+
+beside_neighbours
+begin a_rollback_keeps_the_users_neighbours
+run bad.both install.sh
+check "exit $rc" rc_is 1
+check binary installed_is v1
+check packs packs_are v1
+neighbours_kept
+end
+
+beside_neighbours
+begin an_uninstall_keeps_the_users_neighbours
+run v1 uninstall.sh
+check "exit $rc" rc_is 0
+neighbours_kept
+end
+
+# A kill during a copy can leave a directory where the next run needs a file.
+beside_neighbours
+begin a_run_recovers_from_its_own_leftovers
+for p in /etc/trueroot /usr/local/bin /etc/systemd/system /var/lib/trueroot-install; do
+	mkdir -p "$R$p/.trueroot-install.new/linux"
+	echo half >"$R$p/.trueroot-install.new/linux/rule.yml"
+done
+mkdir -p "$R/etc/trueroot/.trueroot-install.old/linux"
+rm "$R/etc/trueroot/config.toml"
+run edited install.sh --config "$T/given.toml"
+check "exit $rc" rc_is 0
+check binary installed_is edited
+check units units_are_shipped
+check packs packs_are edited
+check config cmp -s "$T/given.toml" "$R/etc/trueroot/config.toml"
+check "a leftover" [ -z "$(find "$R" -name '.trueroot-install*')" ]
+neighbours_kept
+end
+
+# An empty sigma.replaced/ goes in a rollback only if that change made it.
+beside_extra
+begin a_users_empty_replaced_directory_is_kept
+mkdir "$R$REPLACED"
+snapshot /etc >"$T/before"
+run bad.extra install.sh
+rolled_back
+
+begin a_good_run_keeps_the_users_empty_replaced_directory
+run edited install.sh
+check "exit $rc" rc_is 0
+check "it is gone" present "$REPLACED"
 end
 
 # interrupted <test> <signal> <archive>: installs <archive> over v1 and
@@ -1004,9 +1104,6 @@ done
 cp -r "$T/v2" "$T/nosums"
 rm "$T/nosums/SHA256SUMS"
 refused missing_checksums_change_nothing nosums 'SHA256SUMS is missing'
-printf '#!/nonexistent\n' >"$T/alien.bin"
-sh "$HERE/pack.sh" "$T/alien.bin" alien "$T/out" >/dev/null
-tar -C "$T" -xzf "$T/out/alien.tar.gz"
 refused binary_that_cannot_run_changes_nothing alien 'cannot run the binary'
 refused missing_config_file_changes_nothing v2 'no config file' --config "$T/nope.toml"
 mv "$R/etc/trueroot/sigma" "$R/srv"

@@ -92,13 +92,22 @@ REPLACED=$SIGMA_DIR.replaced
 #   new-config.toml  a copy of the config that change installed
 #   set-aside        the user's packs that change moved, the last one first:
 #                    <name in REPLACED> <pack>
+#   made-replaced    that change made REPLACED
 #   uninstall.sh     the uninstaller, for when the archive is gone
 STATE=$ROOT/var/lib/trueroot-install
 PREV=$STATE/previous
 PENDING=$STATE/pending
 NEW_CONFIG=$STATE/new-config.toml
 SET_ASIDE=$STATE/set-aside
+MADE_REPLACED=$STATE/made-replaced
 NEW_SIGMA=$STATE/sigma.new
+# A file or pack is written under this name, in the directory it is for, before
+# it gets its real one. Each run deletes these, so no other name will do: a
+# `sigma.old` can be a backup somebody made.
+SCRATCH=.trueroot-install.new
+NEW_BIN=${BIN%/*}/$SCRATCH
+NEW_PACK=$ROOT/etc/trueroot/$SCRATCH
+OLD_PACK=$ROOT/etc/trueroot/.trueroot-install.old
 
 # 1. Checks that change nothing.
 [ "$(id -u)" = 0 ] || refuse "run as root"
@@ -134,13 +143,18 @@ check_dir sigma 2 # sigma/<pack>/<file>: the top level is for the user's rules
 exec 9>"$ROOT/run/trueroot-install.lock"
 flock -n 9 || refuse "another install.sh is running"
 
-trap 'rm -rf "${BIN:?}.new" "${UNIT_DIR:?}"/trueroot*.new "${ETC_CONFIG:?}.new" "${SIGMA_DIR:?}.new" "${SIGMA_DIR:?}.old" "${STATE:?}"/*.new' EXIT
+clean_up() {
+	rm -rf "${NEW_BIN:?}" "${UNIT_DIR:?}/$SCRATCH" "${NEW_PACK:?}" "${OLD_PACK:?}" \
+		"${STATE:?}/$SCRATCH" "${STATE:?}"/*.new
+}
+trap clean_up EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
+clean_up || refuse "cannot remove what an earlier run left"
 mkdir -p "$ROOT/usr/local/bin"
-install -m 0755 "$HERE/trueroot" "$BIN.new" || refuse "cannot write $BIN.new"
-version=$("$BIN.new" --version) || refuse "this host cannot run the binary (wrong architecture?)"
+install -m 0755 "$HERE/trueroot" "$NEW_BIN" || refuse "cannot write $NEW_BIN"
+version=$("$NEW_BIN" --version) || refuse "this host cannot run the binary (wrong architecture?)"
 
 mkdir -p "$STATE"
 chmod 0700 "$STATE"
@@ -176,7 +190,7 @@ for d in "$NEW_SIGMA"/* "$SIGMA_DIR"/*; do
 	present "$NEW_SIGMA/$p" || ours "$d" || continue
 	same "$NEW_SIGMA/$p" "$SIGMA_DIR/$p" || changed=1
 done
-cmp -s "$BIN.new" "$BIN" || changed=1
+cmp -s "$NEW_BIN" "$BIN" || changed=1
 for u in $UNITS; do
 	cmp -s "$HERE/systemd/$u" "$UNIT_DIR/$u" || changed=1
 done
@@ -192,11 +206,12 @@ fi
 # <target> gets the content of <file> or stays as it was: a full disk or a
 # power loss must not leave a partial file under its real name.
 put() { # <mode> <file> <target>
-	if install -m "$1" "$2" "$3.new" && cmp -s "$2" "$3.new" &&
-		sync "$3.new" && mv -f "$3.new" "$3"; then
+	new=${3%/*}/$SCRATCH
+	if install -m "$1" "$2" "$new" && cmp -s "$2" "$new" &&
+		sync "$new" && mv -f "$new" "$3"; then
 		return 0
 	fi
-	rm -f "${3:?}.new"
+	rm -f "${new:?}"
 	return 1
 }
 
@@ -214,7 +229,8 @@ set_aside() {
 		done
 		log "/etc/trueroot/sigma/$p is not from this script: moving it to ${REPLACED#"$ROOT"}/$to"
 		{ echo "$to $p" && { [ ! -e "$SET_ASIDE" ] || cat "$SET_ASIDE"; }; } >"$SET_ASIDE.new" &&
-			sync "$SET_ASIDE.new" && mv -f "$SET_ASIDE.new" "$SET_ASIDE" && sync -f "$STATE" &&
+			sync "$SET_ASIDE.new" && mv -f "$SET_ASIDE.new" "$SET_ASIDE" &&
+			{ [ -d "$REPLACED" ] || touch "$MADE_REPLACED"; } && sync -f "$STATE" &&
 			mkdir -p "$REPLACED" && mv "$SIGMA_DIR/$p" "$REPLACED/$to" || return 1
 	done
 }
@@ -234,16 +250,15 @@ move_back() { # all|free: also where a shipped pack is, or only where none is
 }
 # Said by each run, as one that was killed may have moved them.
 say_replaced() {
-	rmdir "$REPLACED" 2>/dev/null || :
-	[ ! -d "$REPLACED" ] ||
+	[ -z "$(ls -A "$REPLACED/" 2>/dev/null)" ] ||
 		log "packs of yours that shipped ones replaced are in ${REPLACED#"$ROOT"}; the daemon does not load them"
 }
 
 # Deletes a pack of ours. Renamed first: one deleted in part could have lost
 # its mark.
 drop() { # <pack>
-	rm -rf "${SIGMA_DIR:?}.old" && mv "$SIGMA_DIR/$1" "$SIGMA_DIR.old" || return 1
-	rm -rf "${SIGMA_DIR:?}.old" || :
+	rm -rf "${OLD_PACK:?}" && mv "$SIGMA_DIR/$1" "$OLD_PACK" || return 1
+	rm -rf "${OLD_PACK:?}" || :
 }
 # A pack becomes what it is in <dir>, or is removed if it is not there. As in
 # put, it gets its real name only when it is complete. What is the user's in
@@ -255,16 +270,16 @@ put_pack() { # <dir> <pack>
 		ours "$1/$2" || return 0
 	fi
 	! same "$1/$2" "$SIGMA_DIR/$2" || return 0
-	mkdir -p "$SIGMA_DIR" && rm -rf "${SIGMA_DIR:?}.new" || return 1
+	mkdir -p "$SIGMA_DIR" && rm -rf "${NEW_PACK:?}" || return 1
 	if present "$1/$2"; then
-		if ! cp -pdR "$1/$2" "$SIGMA_DIR.new" ||
-			! same "$1/$2" "$SIGMA_DIR.new" || ! sync -f "$SIGMA_DIR"; then
-			rm -rf "${SIGMA_DIR:?}.new"
+		if ! cp -pdR "$1/$2" "$NEW_PACK" ||
+			! same "$1/$2" "$NEW_PACK" || ! sync -f "$SIGMA_DIR"; then
+			rm -rf "${NEW_PACK:?}"
 			return 1
 		fi
 	fi
 	! present "$SIGMA_DIR/$2" || drop "$2" || return 1
-	! present "$SIGMA_DIR.new" || mv "$SIGMA_DIR.new" "$SIGMA_DIR/$2"
+	! present "$NEW_PACK" || mv "$NEW_PACK" "$SIGMA_DIR/$2"
 }
 
 # 3. Back up. A killed run leaves PENDING: what is installed is then
@@ -278,7 +293,7 @@ back_up() {
 		done
 	fi
 	[ ! -d "$SIGMA_DIR" ] || cp -pdR "$SIGMA_DIR" "$PREV.new/sigma" || return 1
-	rm -rf "${PREV:?}" "${NEW_CONFIG:?}" "${SET_ASIDE:?}" && mv "$PREV.new" "$PREV" &&
+	rm -rf "${PREV:?}" "${NEW_CONFIG:?}" "${SET_ASIDE:?}" "${MADE_REPLACED:?}" && mv "$PREV.new" "$PREV" &&
 		touch "$PENDING" && sync -f "$STATE"
 }
 put 0755 "$HERE/uninstall.sh" "$STATE/uninstall.sh" || refuse "cannot write to $STATE"
@@ -316,7 +331,7 @@ replace() {
 	for u in $UNITS; do
 		put 0644 "$HERE/systemd/$u" "$UNIT_DIR/$u" || return 1
 	done
-	sync "$BIN.new" && mv -f "$BIN.new" "$BIN"
+	sync "$NEW_BIN" && mv -f "$NEW_BIN" "$BIN"
 }
 
 activate() { # start|restart
@@ -404,6 +419,7 @@ put_previous_packs() {
 		put_pack "$PREV/sigma" "${d##*/}" || back=0
 	done
 	[ -d "$PREV/sigma" ] || rmdir "$SIGMA_DIR" 2>/dev/null || :
+	[ ! -e "$MADE_REPLACED" ] || rmdir "$REPLACED" 2>/dev/null || :
 	say_replaced
 	[ "$back" = 1 ]
 }
@@ -411,7 +427,7 @@ put_previous_packs() {
 # Writes only what differs, so that it works on a full disk when nothing had
 # been replaced yet.
 put_previous() {
-	rm -f "${BIN:?}.new"
+	rm -f "${NEW_BIN:?}"
 	cmp -s "$PREV/trueroot" "$BIN" || put 0755 "$PREV/trueroot" "$BIN" || return 1
 	for u in $UNITS; do
 		if [ -e "$PREV/$u" ]; then
