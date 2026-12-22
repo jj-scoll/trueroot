@@ -43,40 +43,43 @@ fn watchdog_decides_every_combination() {
 }
 
 /// A beat during the look proves the daemon runs, whatever the clocks say:
-/// a paused VM or a clock jump makes a beat old, not absent.
+/// a paused VM or a clock jump makes a beat old, not absent. A daemon that
+/// is stopped at both ends of the look is stopped, beat or not.
 #[test]
-fn watchdog_leaves_a_beating_daemon_alone() {
-    for daemon in [
-        DaemonState::Running,
-        DaemonState::Stopped,
-        DaemonState::Traced,
+fn watchdog_leaves_a_beating_daemon_alone_unless_stopped() {
+    use WatchdogAction::*;
+    let worst = Recent {
+        thaws: 99,
+        stalled_passes: 99,
+        restarted: false,
+    };
+    for (daemon, first, again) in [
+        (DaemonState::Running, Nothing, Nothing),
+        (DaemonState::Traced, Nothing, Nothing),
+        (DaemonState::Stopped, Resume, Restart),
     ] {
         let l = Look {
             beating: true,
             ..look(daemon, true, false)
         };
-        let worst = Recent {
-            thaws: 99,
-            stalled_passes: 99,
-            restarted: false,
-        };
-        assert_eq!(decide(&l, TIMEOUT, &worst), WatchdogAction::Nothing);
+        assert_eq!(decide(&l, TIMEOUT, &Recent::default()), first, "{l:?}");
+        assert_eq!(decide(&l, TIMEOUT, &worst), again, "{l:?}");
     }
 }
 
-/// Without links, or with an unreadable heartbeat, only a stopped daemon is
-/// certain to be frozen: at tier Tx a healthy one never beats.
+/// Without links, or with an unreadable heartbeat, a silent daemon may be
+/// healthy (at tier Tx none beats), but a stopped or traced one is frozen.
 #[test]
-fn watchdog_without_a_heartbeat_acts_only_on_stopped_or_dead() {
+fn watchdog_without_a_heartbeat_goes_by_the_process_state() {
     use DaemonState::*;
     use WatchdogAction::*;
     for (links, daemon, want) in [
         (false, Running, Nothing),
-        (false, Traced, Nothing),
+        (false, Traced, Alert),
         (false, Stopped, Resume),
         (false, Dead, Nothing),
         (true, Running, Nothing),
-        (true, Traced, Nothing),
+        (true, Traced, Alert),
         (true, Stopped, Resume),
         (true, Dead, Unpin),
     ] {

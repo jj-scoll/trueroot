@@ -748,20 +748,30 @@ have denied".
 - **Freezing the daemon is reported and undone, not prevented.** Untagged
   root can SIGSTOP the daemon. Until the watchdog's next pass (every 10 s)
   nothing is recorded, and events beyond what the ring buffers hold are lost.
-  A process that keeps stopping it is reported at least once a minute, but
-  the daemon is restarted at most once an hour, and one stopped only between
-  heartbeats is not noticed. Whoever can stop the daemon can also stop the
-  watchdog timer: alert on missing coverage events off the host too. The
-  watchdog's event goes to the ECS and forward feeds, not to the store, so
-  `trueroot coverage` does not show it; it carries `tier`, `tier_reasons` and
-  `tamper`, and its counters are zero because it has none.
+  Every pass that finds it stopped says so in the journal, and the feeds get
+  an event about once a minute, but the daemon is restarted at most once an
+  hour. Each pass is a sample of a few seconds at most: a freeze that falls
+  between two passes is not reported. Whoever can stop the daemon can also
+  stop the watchdog timer: alert on missing coverage events off the host
+  too. The watchdog's event goes to the ECS and forward feeds, not to the
+  store, so `trueroot coverage` does not show it; it carries `tier`,
+  `tier_reasons` and `tamper`, and its counters are zero because it has none.
+
+- **A hang shows only through the heartbeat.** At tier Tx the daemon has no
+  heartbeat, so the watchdog reports it when it is stopped or traced, but not
+  when it hangs. The same holds while the pinned links are missing; if only
+  the heartbeat map cannot be read, every pass logs a warning.
 
 - **The memory cap and CPU weight are provisional.** `MemoryMax=1G` rests on
   2.5 days on one host, not on a soak of a week or on servers of several
-  kinds. systemd's restart delay counts every restart since the unit was last
-  started by hand, so after six in its lifetime each further one waits 60 s,
-  longer than the default `heartbeat_timeout_s`, and the host fails open
-  meanwhile; `systemctl restart trueroot` resets the count.
+  kinds.
+
+- **The restart delay does not shrink again by itself.** systemd counts every
+  restart since the unit was last started by hand, so after six in its
+  lifetime each further one waits 15 s. That is shorter than the default
+  `heartbeat_timeout_s` of 30 s, but the daemon's own start comes on top: the
+  host fails open if the two together take longer. `systemctl reset-failed
+  trueroot` clears the count without restarting the daemon.
 
 - **The twelve self-protection hooks report nothing below T2.** They are LSM
   programs with no fentry twin; at T1 and T0 `self_protection.state` is

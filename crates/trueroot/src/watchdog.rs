@@ -58,7 +58,7 @@ pub enum WatchdogAction {
     Unpin,
     /// SIGCONT a stopped daemon, and report it.
     Resume,
-    /// Report a silent daemon and leave it be.
+    /// Report a daemon that is silent or cannot be watched, and leave it be.
     Alert,
     /// SIGKILL the daemon, for its service manager to start again, and
     /// report it.
@@ -94,7 +94,7 @@ pub struct Look {
     /// The state, the same at both ends of the look.
     pub daemon: DaemonState,
     /// Time since the last beat (for a live daemon, since its start if that
-    /// is later); `None` when the heartbeat cannot be read.
+    /// is later); `None` when there is no heartbeat to read.
     pub silent: Option<Duration>,
     /// The heartbeat moved while looking.
     pub beating: bool,
@@ -117,23 +117,19 @@ pub struct Recent {
 ///
 /// - A dead daemon is unpinned once its last beat is older than `timeout`,
 ///   whether or not the system slept.
-/// - A beating daemon is left alone, and so is a live one on the first pass
-///   after a suspend.
+/// - A live daemon is left alone on the first pass after a suspend.
 /// - A stopped daemon is resumed whatever its heartbeat says: waiting for
-///   `timeout` would let each resume buy the next stop another `timeout`.
+///   `timeout` would let each resume buy the next stop another `timeout`,
+///   and a beat during the look only shows that it ran in between.
+/// - Any other beating daemon is left alone.
 /// - A silent daemon that is not stopped may only be slow, so it is
-///   reported for [`MAX_STALLED_PASSES`] before it is restarted.
+///   reported for [`MAX_STALLED_PASSES`] before it is restarted. Without a
+///   heartbeat to read, only a traced one counts as silent.
 pub fn decide(look: &Look, timeout: Duration, recent: &Recent) -> WatchdogAction {
     use WatchdogAction::*;
-    if look.beating {
-        return Nothing;
-    }
     if look.daemon.is_dead() {
-        return if look.links && look.silent.is_none_or(|s| s > timeout) {
-            Unpin
-        } else {
-            Nothing
-        };
+        let stale = !look.beating && look.silent.is_none_or(|s| s > timeout);
+        return if look.links && stale { Unpin } else { Nothing };
     }
     if look.resumed {
         return Nothing;
@@ -145,7 +141,10 @@ pub fn decide(look: &Look, timeout: Duration, recent: &Recent) -> WatchdogAction
             Resume
         };
     }
-    if look.silent.is_none_or(|s| s <= timeout) {
+    let silent = look
+        .silent
+        .map_or(look.daemon == DaemonState::Traced, |s| s > timeout);
+    if look.beating || !silent {
         return Nothing;
     }
     if recent.stalled_passes >= MAX_STALLED_PASSES && !recent.restarted {
@@ -164,6 +163,8 @@ struct History {
     suspended_ns: Option<u64>,
     thaws: Vec<u64>,
     stalled_passes: u32,
+    /// Consecutive passes that found the lock held by an unknown process.
+    unknown_passes: u32,
     restarted: Option<u64>,
     event: Option<u64>,
 }
@@ -212,9 +213,26 @@ impl History {
         }
     }
 
+    /// Records a pass that found the lock held, but no live daemon in the pid
+    /// file; true after more than [`MAX_STALLED_PASSES`] of them.
+    fn unknown(&mut self) -> bool {
+        self.unknown_passes = self.unknown_passes.saturating_add(1);
+        self.unknown_passes > MAX_STALLED_PASSES
+    }
+
+    /// True when a feed event is due, which is then on record.
+    fn event_due(&mut self, now: u64) -> bool {
+        let due = !within(self.event, now, EVENT_EVERY);
+        if due {
+            self.event = Some(now);
+        }
+        due
+    }
+
     /// Records `action`; true when a feed event is due with it.
     fn note(&mut self, action: WatchdogAction, stopped: bool, now: u64) -> bool {
         self.thaws.retain(|&t| within(Some(t), now, THAW_WINDOW));
+        self.unknown_passes = 0;
         match action {
             WatchdogAction::Nothing | WatchdogAction::Unpin => {
                 self.stalled_passes = 0;
@@ -225,6 +243,7 @@ impl History {
             WatchdogAction::Restart => {
                 self.thaws.clear();
                 self.restarted = Some(now);
+                self.event = None;
             }
         }
         self.stalled_passes = if stopped || action == WatchdogAction::Restart {
@@ -232,11 +251,7 @@ impl History {
         } else {
             self.stalled_passes.saturating_add(1)
         };
-        let due = action == WatchdogAction::Restart || !within(self.event, now, EVENT_EVERY);
-        if due {
-            self.event = Some(now);
-        }
-        due
+        self.event_due(now)
     }
 }
 
@@ -261,9 +276,13 @@ pub fn run_once(cfg: &Config) -> io::Result<WatchdogAction> {
     let pins = PinLayout::default();
     let links = pins.link_dirs().iter().any(|d| d.exists());
     let pid_path = cfg.pid_path();
-    if !links && !daemon_alive(&pid_path) {
+    let no_links = || {
         log::info!("trueroot watchdog: no pinned links");
-        return Ok(WatchdogAction::Nothing);
+        Ok(WatchdogAction::Nothing)
+    };
+    // No lock file: no daemon has run since the boot.
+    if !links && !cfg.lock_path().exists() && !daemon_alive(&pid_path) {
+        return no_links();
     }
 
     secure::ensure_dir(&cfg.run_dir, secure::ROOT_UID)?;
@@ -272,6 +291,9 @@ pub fn run_once(cfg: &Config) -> io::Result<WatchdogAction> {
         Ok(()) => {
             let daemon = Daemon::open(&pid_path).map_or(DaemonState::Dead, |d| d.state());
             if daemon.is_dead() {
+                if !links {
+                    return no_links();
+                }
                 return check_dead(cfg, &pins, links, daemon);
             }
             drop(lock);
@@ -329,17 +351,18 @@ fn check_dead(
 /// first glance is suspicious.
 fn check_live(cfg: &Config, pins: &PinLayout, links: bool) -> io::Result<WatchdogAction> {
     let Some(daemon) = Daemon::open(&cfg.pid_path()) else {
-        // Taking over from a daemon that just died.
-        log::info!("trueroot watchdog: a daemon is starting");
-        return Ok(WatchdogAction::Nothing);
+        return Ok(check_unknown(cfg));
     };
     let timeout = Duration::from_secs(cfg.heartbeat_timeout_s);
     // Without links (tier Tx) nothing beats, and a map left by an earlier
     // daemon says nothing about this one.
     let beat = || {
-        links
-            .then(|| read_heartbeat(&pins.maps().join(maps::HEARTBEAT)).ok())
-            .flatten()
+        if !links {
+            return None;
+        }
+        read_heartbeat(&pins.maps().join(maps::HEARTBEAT))
+            .inspect_err(|e| log::warn!("trueroot watchdog: reading {}: {e}", maps::HEARTBEAT))
+            .ok()
     };
     let started = daemon.started_ns();
     let silent = |beat: Option<u64>| -> io::Result<Option<Duration>> {
@@ -359,7 +382,11 @@ fn check_live(cfg: &Config, pins: &PinLayout, links: bool) -> io::Result<Watchdo
         beating: false,
         resumed: false,
     };
-    if look.daemon == DaemonState::Stopped || look.silent.is_some_and(|s| s > timeout) {
+    let suspicious = match (look.daemon, look.silent) {
+        (DaemonState::Stopped, _) | (DaemonState::Traced, None) => true,
+        (_, silent) => silent.is_some_and(|s| s > timeout),
+    };
+    if suspicious {
         std::thread::sleep(LOOK);
         let last = beat();
         let then = daemon.state();
@@ -368,13 +395,13 @@ fn check_live(cfg: &Config, pins: &PinLayout, links: bool) -> io::Result<Watchdo
         } else {
             look.daemon = then;
         }
-        look.beating = last != first;
+        // A pin that came or went in between is not a beat.
+        look.beating = first.is_some() && last.is_some() && last != first;
         look.silent = silent(last)?;
     }
     if look.daemon.is_dead() {
         // Unpinning needs the lock: the next pass's business.
-        log::info!("trueroot watchdog: the daemon has just exited");
-        return Ok(WatchdogAction::Nothing);
+        return Ok(check_unknown(cfg));
     }
     look.resumed = history.slept(suspended_ns()?);
 
@@ -395,22 +422,21 @@ fn check_live(cfg: &Config, pins: &PinLayout, links: bool) -> io::Result<Watchdo
             };
         }
     }
-    let seconds = look.silent.map_or(0, |s| s.as_secs());
     if action == WatchdogAction::Nothing {
         log::info!(
-            "trueroot watchdog: daemon {:?}, heartbeat age {seconds}s, timeout {}s: {action:?}",
+            "trueroot watchdog: daemon {:?}, {}, timeout {}s: {action:?}",
             look.daemon,
+            last_beat(look.silent),
             timeout.as_secs()
         );
         return Ok(action);
     }
 
-    let what = report(look.daemon, action, seconds);
+    let what = report(look.daemon, action, look.silent);
     log::error!("trueroot watchdog: {what}");
     let signal = match action {
         WatchdogAction::Resume => Some(libc::SIGCONT),
-        // Not SIGTERM: a stopped or hung daemon does not handle it, and a
-        // clean stop would unpin the links the next daemon adopts.
+        // Not SIGTERM: a stopped or hung daemon does not handle it.
         WatchdogAction::Restart => Some(libc::SIGKILL),
         _ => None,
     };
@@ -429,8 +455,41 @@ fn check_live(cfg: &Config, pins: &PinLayout, links: bool) -> io::Result<Watchdo
     Ok(action)
 }
 
+/// The lock is held, but the pid file names no live daemon: one is starting
+/// or has just exited. That takes a pass or two; if it lasts, the daemon
+/// cannot be watched, and that is reported.
+fn check_unknown(cfg: &Config) -> WatchdogAction {
+    let what = "the lock is held, but trueroot.pid names no running daemon";
+    let path = History::path(cfg);
+    let mut history = History::load(&path);
+    let report = history.unknown();
+    let event_due = report && boottime_ns().is_ok_and(|now| history.event_due(now));
+    if let Err(e) = history.save(&path) {
+        log::warn!("trueroot watchdog: writing {}: {e}", path.display());
+    }
+    if !report {
+        log::info!("trueroot watchdog: {what}: starting or just exited");
+        return WatchdogAction::Nothing;
+    }
+    let what = format!(
+        "{what} for {} passes; it cannot be watched",
+        history.unknown_passes
+    );
+    log::error!("trueroot watchdog: {what}");
+    if event_due {
+        publish(cfg, what, Vec::new());
+    }
+    WatchdogAction::Alert
+}
+
+fn last_beat(silent: Option<Duration>) -> String {
+    silent.map_or("no heartbeat to read".into(), |s| {
+        format!("last heartbeat {}s ago", s.as_secs())
+    })
+}
+
 /// What the journal and the feed event say.
-fn report(daemon: DaemonState, action: WatchdogAction, silent_s: u64) -> String {
+fn report(daemon: DaemonState, action: WatchdogAction, silent: Option<Duration>) -> String {
     let what = match daemon {
         DaemonState::Stopped => "daemon frozen (stopped by a signal)",
         DaemonState::Traced => "daemon frozen (held by a tracer)",
@@ -441,7 +500,7 @@ fn report(daemon: DaemonState, action: WatchdogAction, silent_s: u64) -> String 
         WatchdogAction::Restart => "killing it for a restart",
         _ => "leaving it to recover",
     };
-    format!("{what}; last heartbeat {silent_s}s ago; {then}")
+    format!("{what}; {}; {then}", last_beat(silent))
 }
 
 /// Appends a coverage event to the ECS feed and, when it is configured, the
@@ -720,6 +779,20 @@ mod tests {
         let stat = "42 (a b) c) S 1 42 42 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 1 0 98765 0 0";
         assert_eq!(parse_stat(stat), Some(('S', 98765)));
         assert_eq!(parse_stat("42 (x"), None);
+    }
+
+    /// The lock is held and the pid file names nobody: a daemon starting, for
+    /// a while. A pass that finds the daemon starts the count again.
+    #[test]
+    fn a_daemon_that_stays_unknown_is_reported() {
+        let mut h = History::default();
+        for n in 1..=MAX_STALLED_PASSES {
+            assert!(!h.unknown(), "pass {n}");
+        }
+        assert!(h.unknown(), "past the limit");
+        assert!(h.unknown(), "and on every pass after it");
+        h.note(WatchdogAction::Nothing, false, 0);
+        assert!(!h.unknown(), "the daemon was seen in between");
     }
 
     /// Kills and reaps the child however the test ends.

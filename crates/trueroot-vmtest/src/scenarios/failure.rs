@@ -255,8 +255,8 @@ const SHIPPED_UNIT: &str = include_str!("../../../../packaging/systemd/trueroot.
 /// Past the default start limit (5 starts in 10 s).
 const LOOP_RESTARTS: u32 = 6;
 
-/// Without a growing delay the restarts take about 1 s each; with it, 30 s
-/// or more together.
+/// Without a growing delay the restarts take about 1 s each; with it, about
+/// 25 s together.
 const LOOP_SLOWER_THAN: Duration = Duration::from_secs(20);
 
 /// Removes the unit file when dropped, which must be after its [`Unit`].
@@ -295,7 +295,7 @@ fn crash_loop_backs_off(_ctx: &Ctx) -> Result<()> {
         .and_then(|v| v.split(|c: char| !c.is_ascii_digit()).next())
         .and_then(|v| v.parse().ok())
         .with_context(|| format!("no systemd version in {version:?}"))?;
-    // 1 s, then up to 60 s in 6 steps: 6 restarts take about 60 s.
+    // 1 s, then up to 15 s in 6 steps: 6 restarts take about 25 s.
     let start = Instant::now();
     let deadline = start + Duration::from_secs(120);
     let restarts = loop {

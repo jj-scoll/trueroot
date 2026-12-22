@@ -11,7 +11,7 @@ outlive its test. Only the rows for later work packages (W2, W5) may say
 | Agent crash (`kill -9`) | Pinned links keep enforcing until `heartbeat_timeout_s`. In-kernel fail-open follows, then the watchdog unpins (loud ERR) | `k1_denials_continue_after_sigkill` |
 | Agent OOM | Same as a crash | `agent_oom_same_as_crash` |
 | Daemon frozen (SIGSTOP, or held by a tracer) | Pinned links keep enforcing until `heartbeat_timeout_s`, then in-kernel fail-open, as after a crash; the daemon is alive, so the watchdog does not unpin. A stopped daemon: the next watchdog pass logs an ERROR, writes a coverage event with `tamper: daemon_frozen` to the ECS and forward feeds, and sends SIGCONT; stopped again after 3 resumes in 10 minutes, it is killed for a restart, at most once an hour. A traced or hung one is slower (see Notes) | `watchdog_resumes_frozen_daemon` |
-| Daemon crash loop | Restarted for ever, never `failed`: after 1 s at first, up to 60 s between tries (1 s every time before systemd 254). While it is down for longer than `heartbeat_timeout_s`, the crash row | `crash_loop_backs_off` |
+| Daemon crash loop | Restarted for ever, never `failed`: after 1 s at first, up to 15 s between tries (1 s every time before systemd 254). While it is down for longer than `heartbeat_timeout_s`, the crash row | `crash_loop_backs_off` |
 | Ring-buffer overflow | Verdicts unaffected; drops counted; coverage event within one tick | `ringbuf_overflow_emits_coverage` |
 | Ring records reserved and never delivered (a hook on `bpf_ringbuf_submit` discards them) | Counted in `drops.seq_gap` from the per-CPU ring sequence within about two `SEQ` checks (2 s each); `tamper: ring_gap`; coverage degraded at once | `ring_gap_detected` |
 | Exec telemetry delayed while the canary waits: consumer paused, ring overflow | Canary round `late` (inconclusive), `canary.late` counted; never `tamper: canary_missing` | `canary_late_under_consumer_pause`, `canary_quiet_under_ring_flood` |
@@ -78,17 +78,22 @@ it again. On a host with `vm.panic_on_oom=2`, reaching the cap panics the
 kernel; do not combine the two.
 
 **Frozen daemon.** The watchdog runs every 10 s. It judges a live daemon only
-after watching it for 3 s, and one heartbeat in that time clears it, so an
-old heartbeat after a suspend, a paused VM or a clock jump is not taken for a
-freeze. It also leaves a live daemon alone on the first pass after a suspend.
+after watching it for 3 s, and one heartbeat in that time clears it unless it
+is stopped, so an old heartbeat after a suspend, a paused VM or a clock jump is
+not taken for a freeze. It also leaves a live daemon alone on the first pass
+after a suspend.
 
-- *Stopped* (`T`): resumed on the first pass, however fresh its heartbeat.
+- *Stopped* (`T`) at both ends of those 3 s: resumed on the first pass,
+  however fresh its heartbeat.
 - *Traced, hung or starved of CPU*, with a heartbeat older than
-  `heartbeat_timeout_s`: an ERROR on every pass and a coverage event at most
-  once a minute (`tamper: daemon_frozen` only when traced). After 30 such
-  passes in a row, about 5 minutes, it is killed for a restart, at most once
-  an hour. A cgroup freeze looks like a hang. Only the unit tests of the
+  `heartbeat_timeout_s` (a traced one also when there is no heartbeat to
+  read): an ERROR on every pass and a coverage event at most once a minute
+  (`tamper: daemon_frozen` only when traced). After 30 such passes in a row,
+  about 5 minutes, it is killed for a restart, at most once an hour. A cgroup freeze looks like a hang. Only the unit tests of the
   decision cover this case, not a VM scenario.
+- *Unknown*: the daemon's lock is held, but its pid file names no running
+  process. Normal for a pass or two around a start or an exit; after 30
+  passes in a row it is reported like a hang, and nothing is killed.
 - *Dead*: unpinned as before; none of the above delays it.
 
 The kill is a SIGKILL, so the links stay pinned for the next daemon to adopt.

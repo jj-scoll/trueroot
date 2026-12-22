@@ -150,7 +150,7 @@ in
         Restart = "always";
         RestartSec = 1;
         RestartSteps = 6;
-        RestartMaxDelaySec = 60;
+        RestartMaxDelaySec = 15;
         MemoryMax = "1G";
         OOMPolicy = "continue";
         CPUWeight = 200;

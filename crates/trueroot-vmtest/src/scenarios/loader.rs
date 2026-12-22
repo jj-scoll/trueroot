@@ -8,6 +8,7 @@
 
 use std::fs;
 use std::io;
+use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
@@ -439,6 +440,10 @@ fn watchdog_resumes_frozen_daemon(ctx: &Ctx) -> Result<()> {
         // reaped.
         let rc = unsafe { libc::kill(pid.cast_signed(), libc::SIGSTOP) };
         ensure!(rc == 0, "SIGSTOP: {}", io::Error::last_os_error());
+        wait_until("the daemon to stop", SETTLE, || {
+            fs::read_to_string(format!("/proc/{pid}/stat"))
+                .is_ok_and(|s| s.rsplit_once(") ").is_some_and(|(_, f)| f.starts_with('T')))
+        })?;
         Ok(())
     };
     // One watchdog pass: its stdout and stderr.
@@ -496,8 +501,16 @@ fn watchdog_resumes_frozen_daemon(ctx: &Ctx) -> Result<()> {
             "stop {n}: want {want}, got {stdout:?}"
         );
     }
-    // Reaps it: the watchdog's SIGKILL is already on its way.
-    d.sigkill();
+    // The kill is the watchdog's own, and leaves the links to the next daemon.
+    let status = d.wait_exit(SETTLE)?;
+    ensure!(
+        status.signal() == Some(libc::SIGKILL),
+        "the daemon ended with {status}, want SIGKILL from the watchdog"
+    );
+    ensure!(
+        !entries(&links_dir())?.is_empty(),
+        "the restart unpinned the links"
+    );
     let limit = 3 * Duration::from_secs(HEARTBEAT_TIMEOUT_S);
     wait_until("the dead daemon's links to go", limit, || {
         ctx.trueroot_cli(&["watchdog", "--once"]);

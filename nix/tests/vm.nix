@@ -244,7 +244,7 @@ testPkgs.testers.runNixOSTest {
             "CPUWeight=200",
             "MemoryMax=1073741824",
             "OOMPolicy=continue",
-            "RestartMaxDelayUSec=1min",
+            "RestartMaxDelayUSec=15s",
         ], limits
         pid = machine.succeed("systemctl show -p MainPID --value trueroot").strip()
         machine.succeed(f"kill -STOP {pid}")
@@ -260,6 +260,31 @@ testPkgs.testers.runNixOSTest {
         now = machine.succeed("systemctl show -p MainPID --value trueroot").strip()
         assert now == pid, f"trueroot restarted: {pid} -> {now}"
         print("ok nixos_frozen_daemon_resumed")
+
+    with subtest("nixos_frozen_daemon_restarted"):
+        # Stopped again after every resume, the daemon is killed by the
+        # watchdog and started by systemd, on links that stayed pinned.
+        unpins = "journalctl -b -u trueroot-watchdog -o cat | grep -c 'links unpinned' || true"
+        unpins_before = int(machine.succeed(unpins))
+        for _ in range(90):
+            now = machine.succeed("systemctl show -p MainPID --value trueroot").strip()
+            if now not in ("0", pid):
+                break
+            machine.execute(f"kill -STOP {pid}")
+            machine.sleep(1)
+        else:
+            raise Exception("the watchdog did not get the daemon restarted")
+        machine.succeed(
+            "journalctl -b -u trueroot-watchdog -p err -o cat"
+            " | grep -q 'killing it for a restart'",
+            "test -n \"$(ls -A /sys/fs/bpf/trueroot/links)\"",
+        )
+        # Active only once ExecStartPost has applied the policy.
+        machine.wait_until_succeeds("systemctl is-active trueroot", timeout=60)
+        machine.succeed("trueroot status | grep -q 'tier: T2'")
+        assert_configured_policy_in_force("watchdog restart")
+        assert int(machine.succeed(unpins)) == unpins_before, "the links were unpinned"
+        print("ok nixos_frozen_daemon_restarted")
 
     with subtest("nixos_switch_refreshes_catalogue"):
         # Baseline: the v1 agent is tagged. Its children are bash, never sh,
