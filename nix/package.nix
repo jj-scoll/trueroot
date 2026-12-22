@@ -127,9 +127,8 @@ rustPlatform.buildRustPackage {
     runHook preInstall
     install -Dm755 target/${target}/release/trueroot $out/bin/trueroot
     install -Dm755 target/${target}/release/trueroot-vmtest $vmtest/bin/trueroot-vmtest
-    mkdir -p $out/share/trueroot/sigma
-    cp -r crates/trueroot/assets/sigma/linpeas $out/share/trueroot/sigma/linpeas
-    cp -r crates/trueroot/assets/sigma/web $out/share/trueroot/sigma/web
+    mkdir -p $out/share/trueroot
+    cp -r crates/trueroot/assets/sigma $out/share/trueroot/sigma
     runHook postInstall
   '';
 
