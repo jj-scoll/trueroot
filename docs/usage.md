@@ -59,6 +59,7 @@ options and exit codes.
 | `status` | Show the running daemon's tier and counters |
 | `coverage` | Show the latest coverage report from the event store |
 | `explain` | Explain one event: its rule, lineage chain and tags |
+| `bundle` | Collect a support and triage bundle, also when the daemon is dead |
 | `plan` | Replay recorded policy matches against a policy and list what it would have denied |
 | `policy` | Validate (`check`) or load (`apply`) a policy file |
 | `enforce` | Boot assessment of enforcement; `rearm` clears the observe-only latch |
@@ -117,6 +118,34 @@ Lineage chain (root to self)
 Tags
   AGENT
 ```
+
+## Collect a support bundle
+
+For a bug report, or a first look at a suspicious host:
+
+```sh
+sudo trueroot bundle --since 4h
+```
+
+This creates `trueroot-bundle-<UTC time>.tar.gz` in the current directory
+(`--output` names another file), readable by root only. It sends nothing and
+works when the daemon is dead or hung. The archive holds the daemon's status
+and latest coverage report, probe results, the effective config, which policy
+is loaded, trueroot's programs and pins, processes with their lineage tags,
+listening and established sockets with their owners, enabled units and timers,
+and the journal lines and alerts of the window (`--since`, default 24h).
+`manifest.json` says which sections failed, ran out of time or were cut to
+their size limit.
+
+**Look through a bundle before you share it.** Environment variables are never
+collected, and passwords, tokens and keys are masked where they look like
+one, but that is pattern matching and can miss a secret. Host paths, user
+ids, addresses and command lines are in there as they are.
+
+Run it from an ordinary root shell. From an agent's session, self-protection
+reports the reads of the daemon's `/proc` entries, and refuses them when it
+enforces. Sockets are those of the host's network namespace, not of
+containers.
 
 ## Where events land
 
