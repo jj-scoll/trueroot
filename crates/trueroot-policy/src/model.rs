@@ -143,7 +143,9 @@ pub struct ObjectClass {
     /// `dir/sub/` every name directly in a `sub` that is in a `dir`, and
     /// `sub` itself when it is renamed or linked into place. Literal and
     /// case-sensitive. A path any class guards by `paths` stays in that
-    /// class. Excludes `paths`; `exclude` then holds plain file names.
+    /// class. `paths` must then be there and empty (`paths = []`), and
+    /// `exclude` holds plain file names, left out of the `dir/sub/` entries
+    /// of every class.
     #[serde(default)]
     pub names: Vec<String>,
 }

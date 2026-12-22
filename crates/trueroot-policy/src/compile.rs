@@ -9,9 +9,9 @@ use std::path::{Path, PathBuf};
 use glob::{MatchOptions, Pattern};
 use trueroot_common::fsid::{self, Mounts};
 use trueroot_common::{
-    ANY_DIR_CHILD_DEV, ANY_DIR_DEV, CLASS_EXCLUDED, DIR_WALK_DEPTH, DirClass, InodeKey,
-    LAUNCH_PARENTS_MAX, LaunchCfg, MAX_RULES_PER_CLASS, NameKey, OpenerKey, RuleEntry, RuleSet,
-    SUFFIX_DEV, UntaggedEntry, dir_word, suffix, tags,
+    ANY_DIR_CHILD_DEV, ANY_DIR_DEV, ANY_DIR_MAX, CLASS_EXCLUDED, DIR_WALK_DEPTH, DirClass,
+    InodeKey, LAUNCH_PARENTS_MAX, LaunchCfg, MAX_RULES_PER_CLASS, NameKey, OpenerKey, RuleEntry,
+    RuleSet, SUFFIX_DEV, UntaggedEntry, dir_word, suffix, tags,
 };
 use trueroot_events::Mode;
 
@@ -1092,6 +1092,13 @@ pub fn compile_with(
         }
     }
     any_dir.sort_unstable();
+    any_dir.dedup();
+    if any_dir.len() > ANY_DIR_MAX {
+        return Err(PolicyError::Check(vec![CheckError::TooManyNameRows {
+            count: any_dir.len(),
+            max: ANY_DIR_MAX,
+        }]));
+    }
 
     let (mut untagged_obj, mut untagged_paths) = (Vec::new(), Vec::new());
     for (key, (id, path)) in untagged {

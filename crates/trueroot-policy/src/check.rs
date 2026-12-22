@@ -93,6 +93,12 @@ pub enum CheckError {
     /// From `compile`: distinct suffix lists, each a set the kernel keys.
     #[error("{count} distinct suffix lists; the rule sets hold at most {max}")]
     TooManySuffixSets { count: usize, max: usize },
+    /// From `compile`: the rows of all classes' `names` and exclusions.
+    #[error(
+        "names and their exclusions take {count} map rows (dir/sub/ takes two); \
+         the kernel map holds {max}"
+    )]
+    TooManyNameRows { count: usize, max: usize },
     #[error("class {class}: names entry {name:?} {why}")]
     NameInvalid {
         class: String,

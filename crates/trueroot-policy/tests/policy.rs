@@ -4918,6 +4918,30 @@ fn shipped_policy_guards_repository_files_by_name() {
     }
 }
 
+/// The kernel map of `names` rows has a fixed size. Past it the apply would
+/// fail, so `policy check` has to say so.
+#[test]
+fn more_names_than_the_kernel_map_holds_is_an_error() {
+    use trueroot_common::ANY_DIR_MAX;
+    // `d/s/` takes two rows and an exclusion one.
+    let src = |files: usize| {
+        let names: String = (0..files).map(|i| format!("\"f{i}\", ")).collect();
+        format!(
+            "version = 2\n[[object_class]]\nid = \"c\"\nhooks = [\"file_write\"]\npaths = []\n\
+             names = [{names}\"d/s/\"]\nexclude = [\"x\"]\n"
+        )
+    };
+    let full = compile(&parse_ok(&src(ANY_DIR_MAX - 3)), &FakeResolver::default()).unwrap();
+    assert_eq!(full.any_dir.len(), ANY_DIR_MAX);
+    match compile(&parse_ok(&src(ANY_DIR_MAX - 2)), &FakeResolver::default()) {
+        Err(e @ PolicyError::Check(_)) => {
+            let msg = e.to_string();
+            assert!(msg.contains("65") && msg.contains("64"), "{msg}");
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
 // ------------------------------------------------- shipped docroot classes
 // Web-runtime slice 5 (design §5.3), audit only (owner ruling D1).
 
