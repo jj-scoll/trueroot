@@ -21,12 +21,14 @@ use crate::maps::{LINEAGE_BY_TGID, TASK_LINEAGE};
 use crate::offsets::{parent_tgid_of, tgid_of};
 
 /// Tags an orphaned process keeps a record of in `orphan_of`. The web tags
-/// are kept so a detached payload names the runtime it came from.
+/// are kept so a detached payload names the runtime it came from, and
+/// `HANDOFF` so an orphan whose parent held it with another tag names it.
 pub const ORPHAN_TRACKED: u32 = tags::AGENT
     | tags::PKG_INSTALL
     | tags::AGENT_UNSAFE_LAUNCH
     | tags::WEB_RUNTIME
-    | tags::WEB_SPAWN;
+    | tags::WEB_SPAWN
+    | tags::HANDOFF;
 
 /// `BPF_LOCAL_STORAGE_GET_F_CREATE`.
 const F_CREATE: u64 = 1;
