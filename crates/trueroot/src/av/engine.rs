@@ -1,10 +1,10 @@
 //! The YARA-X engine. The only file that names a `yara_x` item.
 //!
-//! Read in `yara-x-1.24.0/src` (not recalled):
+//! Read in `yara-x-1.25.0/src` (not recalled):
 //! - `Compiler::new_namespace(&str)` then `Compiler::add_source(&str)` puts
-//!   the rules of that source in the namespace (`compiler/mod.rs:795`, `:628`);
-//!   `Compiler::build()` gives `Rules` (`:825`).
-//! - `Scanner::scan(&[u8])` scans a slice in place (`scanner/mod.rs:342`,
+//!   the rules of that source in the namespace (`compiler/mod.rs:805`, `:638`);
+//!   `Compiler::build()` gives `Rules` (`:835`).
+//! - `Scanner::scan(&[u8])` scans a slice in place (`scanner/mod.rs:378`,
 //!   `ScannedData::Slice`); `use_mmap` only concerns `scan_file` (`:295`),
 //!   which this file never calls, so a scan here never maps a file.
 //! - `Scanner::set_timeout(Duration)` (`:214`) rounds up to whole seconds
@@ -14,7 +14,7 @@
 //! - `ScanResults::matching_rules()` yields `Rule`s with `identifier()`,
 //!   `namespace()` and `metadata()`, an iterator of `(&str, MetaValue)`
 //!   (`models.rs:34`, `:39`, `:44`, `:194`). Private rules are left out.
-//! - `Rules::iter()` yields every rule in compile order (`compiler/rules.rs:502`).
+//! - `Rules::iter()` yields every rule in compile order (`compiler/rules.rs:501`).
 
 use std::collections::HashMap;
 use std::time::Duration;
