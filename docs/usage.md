@@ -47,20 +47,23 @@ comments explain each value:
 
 The packs go to `/etc/trueroot/sigma/<pack>/` with any config; without
 `sigma_rules_dir` they are not read. Each run replaces the shipped packs as a
-whole, so changes made inside them are lost and a deleted one comes back. Put
-your own rules at the top of `/etc/trueroot/sigma`, or in a pack of your own:
-the script does not touch those. It knows a shipped pack by the file
-`installed-by-trueroot` in it, which holds the pack's name; a pack without it,
-or with another name in it, is yours. If an archive has a pack with the name
-of one of yours, yours is moved to `/etc/trueroot/sigma.replaced/` and the
-script logs the path. The daemon does not load it from there: rename it and
-move it back to use it again. Only `uninstall.sh --purge` deletes it.
+whole, so changes made inside them are lost (the script logs which packs were
+edited) and a deleted one comes back. Put your own rules at the top of
+`/etc/trueroot/sigma`, or in a pack of your own: the script does not touch
+those. It knows a shipped pack by the file `installed-by-trueroot` in it, whose
+first line is the pack's name; a pack without it, or with another name in it,
+is yours. Copying a pack over a shipped one with `cp -r` leaves that file in
+place, so the result still counts as shipped and the next run replaces it:
+delete the shipped one first. If an archive has a pack with the name of one of
+yours, yours is moved to `/etc/trueroot/sigma.replaced/` and the script logs
+the path. The daemon does not load it from there: rename it and move it back to
+use it again. Only `uninstall.sh --purge` deletes it.
 
 If the daemon does not get healthy, it puts the previous version back, with
 its packs and any pack of yours that this upgrade moved, or removes a first
-install. If the disk is too full to copy the shipped packs back, the previous
-binary and units still go back, and the script says so and exits 3: make
-space and run it again. It never overwrites
+install. If the disk is too full to put a shipped pack or a unit file back, the
+previous binary still goes back and is started, and the script says so and
+exits 3: make space and run it again. It never overwrites
 `/etc/trueroot/config.toml`. Run it again from a newer archive to upgrade. If
 a run is killed or the host loses power, run it again: until then the new
 version may be in place without having passed the check. The result is also in
