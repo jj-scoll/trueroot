@@ -14,6 +14,7 @@ use trueroot_vmtest::bench::classify::{Class, class_of, delta, leaves};
 /// parts populated, so their leaves are visible to the walk.
 fn full_status() -> Value {
     let mut v = serde_json::to_value(Status::default()).unwrap();
+    v["kernel_check"] = json!({"verdict": "fixed", "detail": ""});
     v["pipeline"]["ecs"] = serde_json::to_value(EcsStatus::default()).unwrap();
     v["launch_guard"] = serde_json::to_value(trueroot::status::GuardStatus {
         state: "audit".into(),
@@ -114,6 +115,7 @@ fn status_structs_are_destructured_exhaustively() {
         pid: _,
         tier: _,
         reasons: _,
+        kernel_check: _,
         heartbeat_ns: _,
         hooks_attached: _,
         hooks_failed: _,

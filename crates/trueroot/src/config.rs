@@ -42,6 +42,9 @@ pub struct Config {
     pub ecs_burst_bytes: u64,
     pub run_dir: PathBuf,
     pub enforce_enabled: bool,
+    /// Load the kernel programs on a kernel known to lack the fix for
+    /// CVE-2026-72110 (`kernel_fix`). Off: the daemon refuses, at Tx.
+    pub allow_affected_kernel: bool,
     /// Boots in a row that never confirmed healthy after which configured
     /// enforcement latches to observe-only (`trueroot enforce rearm`).
     pub boot_assess_max_failed: u32,
@@ -186,6 +189,7 @@ impl Default for Config {
             ecs_burst_bytes: 16 << 20,
             run_dir: "/run/trueroot".into(),
             enforce_enabled: false,
+            allow_affected_kernel: false,
             boot_assess_max_failed: 3,
             boot_assess_good_after_s: 300,
             sigma_rules_dir: None,

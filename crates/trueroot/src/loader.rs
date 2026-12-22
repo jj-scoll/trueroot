@@ -45,7 +45,7 @@ use crate::config::Config;
 use crate::ebpf_obj::EBPF_OBJ;
 use crate::heartbeat::Heartbeat;
 use crate::integrity;
-use crate::probe::Tier;
+use crate::probe::{AttachKind, Tier};
 use crate::seed;
 use crate::status::{GuardStatus, SelfProtStatus};
 
@@ -1558,9 +1558,11 @@ impl Loaded {
     }
 }
 
+const BPF_PROG_LOAD: libc::c_long = 5;
 const BPF_OBJ_PIN: libc::c_long = 6;
 const BPF_OBJ_GET: libc::c_long = 7;
 const BPF_OBJ_GET_INFO_BY_FD: libc::c_long = 15;
+const BPF_RAW_TRACEPOINT_OPEN: libc::c_long = 17;
 const BPF_LINK_GET_FD_BY_ID: libc::c_long = 30;
 
 /// `union bpf_attr` as `BPF_OBJ_GET_INFO_BY_FD` reads it.
@@ -1587,6 +1589,40 @@ struct ObjPinAttr {
     file_flags: u32,
 }
 
+/// `union bpf_attr` as `BPF_PROG_LOAD` reads it, up to `attach_btf_id`.
+#[repr(C)]
+#[derive(Default)]
+struct ProgLoadAttr {
+    prog_type: u32,
+    insn_cnt: u32,
+    insns: u64,
+    license: u64,
+    log_level: u32,
+    log_size: u32,
+    log_buf: u64,
+    kern_version: u32,
+    prog_flags: u32,
+    prog_name: [u8; 16],
+    prog_ifindex: u32,
+    expected_attach_type: u32,
+    prog_btf_fd: u32,
+    func_info_rec_size: u32,
+    func_info: u64,
+    func_info_cnt: u32,
+    line_info_rec_size: u32,
+    line_info: u64,
+    line_info_cnt: u32,
+    attach_btf_id: u32,
+}
+
+/// `union bpf_attr` as `BPF_RAW_TRACEPOINT_OPEN` reads it.
+#[repr(C)]
+struct RawTracepointAttr {
+    name: u64,
+    prog_fd: u32,
+    pad: u32,
+}
+
 fn bpf<T>(cmd: libc::c_long, attr: &T) -> io::Result<libc::c_long> {
     // SAFETY: `attr` is a live `bpf_attr` prefix for this command; the size
     // passed is its own, and the kernel requires the rest to be zero.
@@ -1595,6 +1631,60 @@ fn bpf<T>(cmd: libc::c_long, attr: &T) -> io::Result<libc::c_long> {
         return Err(io::Error::last_os_error());
     }
     Ok(r)
+}
+
+/// Attaches a program of `kind` that only returns 0, and detaches it again
+/// (`probe::confirm_tier`). It sits for an instant on the exec check, a
+/// function trueroot hooks anyway and few tasks run; 0 lets the exec go on.
+pub fn test_attach(kind: AttachKind) -> io::Result<()> {
+    use aya_obj::generated::{bpf_attach_type, bpf_prog_type};
+
+    let (func, prog_type, attach_type) = match kind {
+        AttachKind::Fentry => (
+            "security_bprm_check",
+            bpf_prog_type::BPF_PROG_TYPE_TRACING,
+            bpf_attach_type::BPF_TRACE_FENTRY,
+        ),
+        AttachKind::Lsm => (
+            "bpf_lsm_bprm_check_security",
+            bpf_prog_type::BPF_PROG_TYPE_LSM,
+            bpf_attach_type::BPF_LSM_MAC,
+        ),
+    };
+    let attach_btf_id = Btf::from_sys_fs()
+        .and_then(|b| b.id_by_type_name_kind(func, aya_obj::btf::BtfKind::Func))
+        .map_err(io::Error::other)?;
+    // `r0 = 0; exit`.
+    let insns: [[u8; 8]; 2] = [[0xb7, 0, 0, 0, 0, 0, 0, 0], [0x95, 0, 0, 0, 0, 0, 0, 0]];
+    // Not `trueroot_*`: that prefix counts the sensor's own programs.
+    let mut prog_name = [0; 16];
+    prog_name[..13].copy_from_slice(b"test_trueroot");
+    let prog = bpf(
+        BPF_PROG_LOAD,
+        &ProgLoadAttr {
+            prog_type: prog_type as u32,
+            insn_cnt: insns.len() as u32,
+            insns: insns.as_ptr() as u64,
+            license: c"GPL".as_ptr() as u64,
+            prog_name,
+            expected_attach_type: attach_type as u32,
+            attach_btf_id,
+            ..ProgLoadAttr::default()
+        },
+    )?;
+    // SAFETY: the kernel returned a new fd that nothing else owns.
+    let prog = unsafe { OwnedFd::from_raw_fd(prog as RawFd) };
+    let link = bpf(
+        BPF_RAW_TRACEPOINT_OPEN,
+        &RawTracepointAttr {
+            name: 0,
+            prog_fd: prog.as_raw_fd() as u32,
+            pad: 0,
+        },
+    )?;
+    // SAFETY: as above. Closing the only fd of the link detaches it.
+    drop(unsafe { OwnedFd::from_raw_fd(link as RawFd) });
+    Ok(())
 }
 
 /// Pins `link` at `path` through a second fd, reopened by link id.
