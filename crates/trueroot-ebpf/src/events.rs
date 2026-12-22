@@ -25,7 +25,7 @@ use crate::offsets::{
 #[inline(always)]
 pub fn count_drop(idx: u32) {
     if let Some(p) = DROPS.get_ptr_mut(idx) {
-        // SAFETY: a per-CPU slot; nothing else on this CPU runs concurrently.
+        // SAFETY: a per-CPU slot, valid for the program run.
         unsafe { *p += 1 };
     }
 }

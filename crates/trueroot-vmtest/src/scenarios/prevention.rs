@@ -3987,7 +3987,9 @@ fn file_open_skips() -> Result<u64> {
 /// own. With the scan's key in a per-CPU map, the preempting scan replaced
 /// the other's key, and a refused name could open.
 ///
-/// It proves that only where a hook can be preempted; the mode is printed.
+/// It proves that only where a hook can be preempted. Without full
+/// preemption, a real-time second process and enough preemptions the
+/// verdicts are still checked, and the case is reported as skipped.
 fn suffix_rule_survives_preemption(ctx: &Ctx) -> Result<()> {
     remove_dir(SFX)?;
     fs::create_dir_all(SFX).with_context(|| format!("creating {SFX}"))?;
@@ -3996,9 +3998,9 @@ fn suffix_rule_survives_preemption(ctx: &Ctx) -> Result<()> {
     }
     let d = begin_with(ctx, "enforce_enabled = true\n", Some(SFX_POLICY), &[])?;
     let preemption = FullPreemption::set();
+    let mode = FullPreemption::mode().unwrap_or("not readable".into());
     println!(
-        "preemption mode: {}; kernel {}",
-        FullPreemption::mode().as_deref().unwrap_or("not readable"),
+        "preemption mode: {mode}; kernel {}",
         fs::read_to_string("/proc/sys/kernel/version")
             .unwrap_or_default()
             .trim()
@@ -4012,15 +4014,23 @@ fn suffix_rule_survives_preemption(ctx: &Ctx) -> Result<()> {
         serde_json::from_str(&out).with_context(|| format!("suffix-race printed {out:?}"))?;
     let n = |key: &str| r[key].as_u64().with_context(|| format!("no {key} in {r}"));
     ensure!(n("side_wakes")? >= 100, "the second process hardly ran");
-    // A run the kernel skipped returns no verdict, so its open succeeds;
-    // that is not this scan's doing.
+    // Runs the kernel skipped are not this scan's doing.
     ensure!(
         n("let_through")? <= skips,
-        "a refused name opened {} times, {skips} of them skipped runs",
+        "a refused name opened {} times; skipped runs: {skips}",
         n("let_through")?
     );
     for key in ["refused", "side_let_through", "side_refused"] {
         ensure!(n(key)? == 0, "{key}: {}", n(key)?);
+    }
+    let (errno, preempted) = (n("side_sched_errno")?, n("preempted")?);
+    if mode == "full" && errno == 0 && preempted >= 100 {
+        println!("case preempted_scan: ok");
+    } else {
+        println!(
+            "case preempted_scan: skipped (preemption mode {mode}, real-time errno {errno}, \
+             preempted {preempted} times): this pass is no proof against the race"
+        );
     }
     super::policy::end(d)?;
     remove_dir(SFX)
