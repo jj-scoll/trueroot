@@ -1405,9 +1405,10 @@ read.
   `host-id` in the state directory, and the daemon logs a warning. Deleting
   the state directory changes it, and a clone that includes the file shares
   it. A valid machine id that appears later takes over at the next start.
-- **`host.name` is the kernel's host name when the event is written**, not a
-  fully qualified name. A change shows from the next event on. A host with no
-  name uses its `host.id`.
+- **`host.name` is the kernel's host name when the event is written**, as it
+  was set on the host: often a short name, and fully qualified only where the
+  host name was set that way. A change shows from the next event on. A host
+  with no name uses its `host.id`.
 - **A log shipper may set `host` and `agent` itself** and overwrite these.
   Configure it to keep the fields that are there.
 - **`event.severity` is a scale of 1, 21, 47, 73 and 99** (informational,
@@ -1496,15 +1497,45 @@ A Wazuh agent can ship the forward feed with this `ossec.conf` block
   list is in `crates/trueroot/src/redact.rs`. A value is replaced with
   `[REDACTED]` when its name says it is a secret (`--password x`,
   `--token=x`, `DB_PASS=x`, `"client_secret": "x"`, `X-Api-Key: x`), in an
-  `Authorization` header, as the password of a URL, as the option of a few
-  programs (`curl -u`, `mysql -p`, `sshpass -p`, `redis-cli -a`), or when it
-  starts like a well-known token (GitHub, GitLab, Slack, a JSON Web Token
-  and others). `pipeline.forward.redacted` in `status.json` counts them.
-  **Do not rely on it to keep secrets out of a log store.** It misses a
-  secret under a name it does not know, a bare positional one, an encoded
-  one, and a token cut short by the 512-byte argument buffer or the 128-byte
-  burst sample. It can also mask a value that is not a secret. Only process
-  arguments and burst command lines are masked, not file paths.
+  `Authorization` header (a scheme that is not known is masked with it), as
+  the password of a URL, as the option of some programs (`curl -u`,
+  `mysql -p`, `sshpass -p`, `redis-cli -a`, `ldapsearch -w`, `mongodump -p`,
+  `docker login -p`), or when it starts like a well-known token (GitHub,
+  GitLab, Slack, a JSON Web Token and others).
+  `pipeline.forward.redacted` in `status.json` counts them, in the lines
+  that were written. Only process arguments and burst command lines are
+  masked, not file paths. **Do not rely on it to keep secrets out of a log
+  store.** The next two entries list the known misses; there will be others.
+- **Masking misses these wherever they are.**
+  - A secret under a name it does not know (`--credentials x`,
+    `Cookie: session=x`), a bare positional one, or an option that is not in
+    its table (`curl --cert file:x`).
+  - A name and value written another way: `password = x`, SQL
+    (`PASSWORD 'x'`), a JSON array (`["--password","x"]`), and encoded text
+    (`%3D`, base64).
+  - A value in the next word that starts with `-` (`--password -x`), which
+    reads as another option.
+  - A URL password with a `/`, `?`, `#`, space or quote that is not
+    percent-encoded, and `user:x@host` without `scheme://`.
+  - The next argument after a header name on its own (`X-Api-Key:` `x`),
+    except for `Authorization:`; and after `Authorization:` on its own, a
+    word that starts with `-` or is a URL, and what follows it.
+  - In a list of fields (`a=1,password=x,b=2`, a connection string, a URL
+    query), what follows a separator that is part of the secret.
+  - A well-known token without such a name, when it was cut short by the
+    512-byte argument buffer or the 128-byte burst sample.
+- **Masking depends on where an argument ends.** In `process.args` that is
+  known, and a value goes to the end of its argument, spaces and quotes
+  included. It is less certain in two places:
+  - A script (`sh -c '...'`) is read with the shell's quoting rules, but not
+    parsed: a secret inside `$(...)`, a here-document, or after quotes that
+    do not pair up (an apostrophe in a comment) can pass.
+  - Burst command lines were joined with spaces, so
+    `PGPASSWORD=two words` forwards `words`. Only quotes that are still in
+    the text keep such a value together.
+- **Masking can hide too much.** When the end of a value is in doubt the
+  rest of the argument goes, so `watch 'TOKEN=x cmd'` hides `cmd`, and text
+  such as `password: reset` is masked. The store has the original.
 - **The store and `ecs_dir` are not masked.** They are root-only and stay on
   the host, and `trueroot explain` shows the command line as typed. If you
   ship `ecs_dir` off the host, secrets go with it: ship `forward_dir`.
