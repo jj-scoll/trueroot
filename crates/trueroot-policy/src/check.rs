@@ -13,7 +13,7 @@ use trueroot_common::{
 use trueroot_events::Mode;
 
 use crate::compile::{SELF_CLASS, SELF_RULE};
-use crate::model::{Action, Hook, Policy, Rule, WEB_PREFIX};
+use crate::model::{Action, AnyDirName, Hook, ObjectClass, Policy, Rule, WEB_PREFIX, parse_name};
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum CheckError {
@@ -93,6 +93,21 @@ pub enum CheckError {
     /// From `compile`: distinct suffix lists, each a set the kernel keys.
     #[error("{count} distinct suffix lists; the rule sets hold at most {max}")]
     TooManySuffixSets { count: usize, max: usize },
+    #[error("class {class}: names entry {name:?} {why}")]
+    NameInvalid {
+        class: String,
+        name: String,
+        why: &'static str,
+    },
+    #[error("class {class} has names and {what}")]
+    NamesWith { class: String, what: String },
+    /// A `names` entry, or a name excluded from one, that two classes list.
+    #[error("names entry {name:?} is in class {first} and in class {second}")]
+    NameInTwoClasses {
+        name: String,
+        first: String,
+        second: String,
+    },
     #[error("rule {rule:?} is suffix_only, and its class {class:?} lists no suffixes")]
     SuffixOnlyWithoutSuffixes { rule: String, class: String },
     #[error("duplicate object_class id {0:?}")]
@@ -354,6 +369,7 @@ pub fn check(p: &Policy) -> Result<Vec<Warning>, Vec<CheckError>> {
     }
 
     let mut classes = BTreeSet::new();
+    let mut names = BTreeMap::new();
     for class in &p.object_class {
         if !classes.insert(class.id.as_str()) {
             errs.push(CheckError::DuplicateClassId(class.id.clone()));
@@ -424,6 +440,10 @@ pub fn check(p: &Policy) -> Result<Vec<Warning>, Vec<CheckError>> {
                 suffix: s.clone(),
                 why,
             });
+        }
+        if !class.names.is_empty() {
+            check_names(class, v1, &mut names, &mut errs);
+            continue;
         }
         for pattern in &class.paths {
             if !anchored(pattern) {
@@ -704,6 +724,73 @@ fn bad_web_root(root: &str) -> Option<&'static str> {
     glob::Pattern::new(root)
         .err()
         .map(|_| "is not a valid glob")
+}
+
+/// A class with `names` (guarded in any directory). `seen` holds the
+/// entries of the classes before it, with their class.
+fn check_names<'a>(
+    class: &'a ObjectClass,
+    v1: bool,
+    seen: &mut BTreeMap<&'a str, &'a str>,
+    errs: &mut Vec<CheckError>,
+) {
+    if v1 {
+        errs.push(CheckError::NeedsVersion2 {
+            class: class.id.clone(),
+            what: "names".into(),
+        });
+    }
+    let mut with = |what: &str| {
+        errs.push(CheckError::NamesWith {
+            class: class.id.clone(),
+            what: what.into(),
+        });
+    };
+    if !class.paths.is_empty() {
+        with("paths; use one");
+    }
+    // The kernel looks names up only for a write or a change of names: a
+    // lookup on every open of a tagged task would cost too much.
+    for hook in class.hook_set() {
+        if matches!(hook, Hook::FileOpen | Hook::FileExec | Hook::ExecTarget) {
+            with(&format!("hook {}, which does not see them", hook.name()));
+        }
+    }
+    let bad = |name: &str, why| CheckError::NameInvalid {
+        class: class.id.clone(),
+        name: name.into(),
+        why,
+    };
+    for name in &class.names {
+        if let Err(why) = parse_name(name) {
+            errs.push(bad(name, why));
+        }
+    }
+    for name in &class.exclude {
+        match parse_name(name) {
+            Ok(AnyDirName::File(_)) if class.names.contains(name) => {
+                errs.push(bad(name, "is excluded as well"));
+            }
+            Ok(AnyDirName::File(_)) => {}
+            Ok(_) => errs.push(bad(name, "in exclude is not a plain file name")),
+            Err(why) => errs.push(bad(name, why)),
+        }
+    }
+    let mut own = BTreeSet::new();
+    for name in class.names.iter().chain(&class.exclude) {
+        // `dir/sub/` also makes the row of `dir/sub`.
+        let row = name.trim_end_matches('/');
+        if !own.insert(row) {
+            continue;
+        }
+        if let Some(first) = seen.insert(row, &class.id) {
+            errs.push(CheckError::NameInTwoClasses {
+                name: name.clone(),
+                first: first.into(),
+                second: class.id.clone(),
+            });
+        }
+    }
 }
 
 fn check_glob(class: &str, pattern: &str, errs: &mut Vec<CheckError>) {

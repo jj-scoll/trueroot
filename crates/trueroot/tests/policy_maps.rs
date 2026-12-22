@@ -64,6 +64,7 @@ fn compiled() -> CompiledPolicy {
         class_ids: vec!["a".into()],
         warnings: vec![],
         egress: CompiledEgress::default(),
+        any_dir: vec![],
         untagged_obj: vec![],
         untagged_paths: vec![],
     }
@@ -341,6 +342,37 @@ fn coverage_ignores_suffix_rows() {
     };
     let cov = object_coverage(&p, &c);
     assert_eq!(cov[0].state, ObjectState::Uncovered, "{cov:?}");
+}
+
+/// A class of `names` guards files on every host, whether or not one exists
+/// yet; its rows go live with the rest of the set, and the next apply without
+/// them empties that map.
+#[test]
+fn any_dir_rows_are_covered_and_applied() {
+    let src = "version = 2\n\
+        [[object_class]]\nid = \"repo\"\nhooks = [\"file_write\"]\npaths = []\nnames = [\".mcp.json\"]\n\
+        [[rule]]\nid = \"r.repo\"\nobject_class = \"repo\"\ntags = [\"AGENT\"]\naction = \"deny\"\n";
+    let row = InodeKey {
+        dev: trueroot_common::ANY_DIR_DEV,
+        ino: 0,
+    };
+    let c = CompiledPolicy {
+        obj_class: vec![],
+        obj_paths: vec![],
+        any_dir: vec![(name_key(row, ".mcp.json"), 1)],
+        rule_ids: vec!["r.repo".into()],
+        class_ids: vec!["repo".into()],
+        ..compiled()
+    };
+    let cov = object_coverage(&parse(src).unwrap(), &c);
+    assert_eq!(cov[0].state, ObjectState::Audit, "{cov:?}");
+
+    let mut maps = PolicyMaps::new(MemBackend::default());
+    maps.apply(&c).unwrap();
+    assert_eq!(maps.backend().sets[1].any_dir.len(), 1);
+    maps.apply(&compiled()).unwrap();
+    maps.apply(&compiled()).unwrap();
+    assert!(maps.backend().sets[1].any_dir.is_empty());
 }
 
 /// Issue #83 (B2): the decoys go into the inactive set's `UNTAGGED_OBJ`,
