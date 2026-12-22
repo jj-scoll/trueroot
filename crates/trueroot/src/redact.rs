@@ -191,8 +191,25 @@ const ORDINARY_WORDS: &[&str] = &["mongo", "login"];
 
 /// Programs with a `login -p SECRET`.
 const LOGIN_PROGRAMS: &[&str] = &[
-    "docker", "podman", "nerdctl", "buildah", "skopeo", "helm", "oras", "crane", "regctl", "az",
-    "oc", "cf", "ibmcloud",
+    "docker",
+    "podman",
+    "podman-remote",
+    "nerdctl",
+    "buildah",
+    "skopeo",
+    "helm",
+    "oras",
+    "crane",
+    "regctl",
+    "cosign",
+    "notation",
+    "apptainer",
+    "singularity",
+    "conan",
+    "az",
+    "oc",
+    "cf",
+    "ibmcloud",
 ];
 
 /// Programs that run another: the word after their options is a program.
@@ -1793,6 +1810,12 @@ mod tests {
                 "az login -u me",
                 "az acr login -n r",
                 "helm registry login h",
+                "cosign login -u me",
+                "notation login",
+                "conan remote login r me",
+                "apptainer registry login",
+                "singularity remote login",
+                "podman-remote login",
             ] {
                 table(
                     run,
