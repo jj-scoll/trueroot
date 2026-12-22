@@ -721,6 +721,20 @@ fn alerts_outlast_telemetry_at_the_size_limit() {
     assert!(f.store.get_event(&next.event.id).is_some());
 }
 
+/// Alerts alone can fill the store. Deleting telemetry for them is a loss, so
+/// the store reads degraded even if no new telemetry was refused.
+#[test]
+fn telemetry_deleted_for_alerts_degrades_the_store() {
+    let f = fixture_with(AT, 30, 16 * MIB);
+    flood(&f, 500);
+    while f.store.dropped_telemetry() == 0 {
+        assert!(!f.store.store_degraded());
+        assert_eq!(f.store.dropped_alerts(), 0, "telemetry goes first");
+        alerts(&f, 200);
+    }
+    assert!(f.store.store_degraded());
+}
+
 #[test]
 fn older_day_files_go_before_todays_telemetry_is_refused() {
     let f = fixture_with(AT, 30, 32 * MIB);
