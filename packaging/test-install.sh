@@ -6,10 +6,13 @@
 set -eu
 
 HERE=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+SIGMA_SRC=$HERE/../crates/trueroot/assets/sigma
+umask 022
 T=$(mktemp -d)
 trap 'rm -rf "${T:?}"' EXIT
 fails=0
 export T
+: >"$T/clock"
 
 mkdir "$T/bin"
 cat >"$T/bin/id" <<'STUB'
@@ -68,7 +71,9 @@ STUB
 # `active` exists while the fake service runs. A binary whose text says
 # CRASHES restarts once more every time NRestarts is read. One that never
 # comes up (tier Tx) uses up systemd's start limit: every later start is
-# refused until reset-failed.
+# refused until reset-failed. Like the daemon, it loads the rules once, at the
+# start: `rules-bad` is there when the config names a rules directory that is
+# missing, that group or others can write to, or that has a rule saying FAILS.
 cat >"$T/bin/systemctl" <<'STUB'
 #!/bin/sh
 echo "$*" >>"$T/systemctl.log"
@@ -76,6 +81,14 @@ case "$*" in
 "restart trueroot.service "* | "start trueroot.service "*)
 	[ ! -e "$T/start-limit-hit" ] || exit 1
 	touch "$T/active"
+	rm -f "$T/rules-bad"
+	etc=$TRUEROOT_INSTALL_ROOT/etc/trueroot
+	rules=$(sed -n 's/^sigma_rules_dir = "\(.*\)"$/\1/p' "$etc/config.toml" 2>/dev/null)
+	if [ -n "$rules" ]; then
+		rules=$TRUEROOT_INSTALL_ROOT$rules
+		[ -d "$rules" ] && [ -z "$(find "$etc" -perm /022)" ] &&
+			! grep -rq FAILS "$rules" || touch "$T/rules-bad"
+	fi
 	if grep -q '^tier=Tx' "$TRUEROOT_INSTALL_ROOT/usr/local/bin/trueroot"; then
 		touch "$T/start-limit-hit"
 	fi
@@ -112,6 +125,7 @@ case "$*" in
 	! grep -q '^# .*NO_FLAG' "$0" || exit 2
 	! grep -q '^# .*HANGS' "$0" || for i in 1 2 3 4 5 6 7 8 9 10; do echo x >>"$T/clock"; done
 	[ -e "$T/active" ] || exit 3
+	[ ! -e "$T/rules-bad" ] || exit 1
 	case $3:$tier in T0:T? | T1:T1 | T1:T2 | T2:T2) [ "$tier" != Tx ] ;; *) exit 1 ;; esac
 	;;
 "status --json")
@@ -169,6 +183,21 @@ archive old 0.9.0 T1 NO_FLAG
 archive oldbad 0.9.1 Tx NO_FLAG
 archive hangs 5.0.0 Tx HANGS
 
+# reseal <name>: SHA256SUMS again, after an edit of the unpacked archive.
+reseal() {
+	(cd "$T/$1" && find . -type f ! -name SHA256SUMS | LC_ALL=C sort | xargs sha256sum >"$T/sums" &&
+		mv "$T/sums" SHA256SUMS)
+}
+# v2 with one rule and one pack fewer.
+cp -r "$T/v2" "$T/fewer"
+rm -rf "$T/fewer/sigma/linux/miner.yml" "$T/fewer/sigma/web"
+reseal fewer
+# v2 with a rule that does not load, a new pack and one pack fewer.
+cp -r "$T/v2" "$T/badrule"
+echo '# FAILS' >>"$T/badrule/sigma/linux/miner.yml"
+mv "$T/badrule/sigma/web" "$T/badrule/sigma/extra"
+reseal badrule
+
 UNITS="trueroot-watchdog.service trueroot-watchdog.timer trueroot.service"
 
 # new_root: an empty host.
@@ -179,7 +208,7 @@ new_root() {
 	mkdir -p "$R/run/systemd/system" "$R/etc/systemd/system" "$R/var/log" "$R/usr/local/bin"
 	echo keep >"$R/etc/systemd/system/other.service"
 	echo keep >"$R/usr/local/bin/other"
-	rm -f "$T/active" "$T/start-limit-hit"
+	rm -f "$T/active" "$T/start-limit-hit" "$T/rules-bad"
 	: >"$T/restarts"
 	: >"$T/systemctl.log"
 	: >"$T/clock"
@@ -195,9 +224,10 @@ run() {
 	sh "$T/$dir/$script" "$@" >"$T/err" 2>&1 || rc=$?
 }
 
-# snapshot: every path of the fake root with its contents' hash.
+# snapshot [dir]: every path of the fake root, or of one directory in it,
+# with its contents' hash.
 snapshot() {
-	(cd "$R" && find . | LC_ALL=C sort | while read -r p; do
+	(cd "$R${1:-}" && find . | LC_ALL=C sort | while read -r p; do
 		if [ -f "$p" ]; then sha256sum "$p"; else echo "$p"; fi
 	done)
 }
@@ -228,6 +258,25 @@ installed_is() { cmp -s "$T/$1/trueroot" "$R/usr/local/bin/trueroot"; }
 units_are_shipped() {
 	for u in $UNITS; do cmp -s "$HERE/systemd/$u" "$R/etc/systemd/system/$u" || return 1; done
 }
+# packs_are <archive>: every pack is that archive's, as the daemon wants it:
+# files 0644 in directories 0755.
+packs_are() {
+	for d in "$T/$1"/sigma/*; do
+		to=$R/etc/trueroot/sigma/${d##*/}
+		diff -r "$d" "$to" >&2 || return 1
+		[ -z "$(find "$to" ! \( -type d -perm 0755 -o -type f -perm 0644 \))" ] || return 1
+	done
+}
+# A rule at the top of the rules directory, and a pack of the user's own.
+add_user_rules() {
+	mkdir -p "$R/etc/trueroot/sigma/mypack"
+	echo 'title: mine' >"$R/etc/trueroot/sigma/mine.yml"
+	echo 'title: mine too' >"$R/etc/trueroot/sigma/mypack/rule.yml"
+}
+user_rules_kept() {
+	grep -qx 'title: mine' "$R/etc/trueroot/sigma/mine.yml" &&
+		grep -qx 'title: mine too' "$R/etc/trueroot/sigma/mypack/rule.yml"
+}
 no_leftovers() { [ -z "$(find "$R" -name '*.new' -o -name pending -o -name new-config.toml)" ]; }
 said() { grep -q -e "$1" "$T/err"; }
 called() { grep -q -x -e "$1" "$T/systemctl.log"; }
@@ -241,6 +290,18 @@ for s in install.sh uninstall.sh; do
 	named=$(sed -n 's/^UNITS="\(.*\)"$/\1/p' "$HERE/$s" | xargs -n1 | LC_ALL=C sort | xargs)
 	check "$s names '$named', packaging/systemd has '$shipped'" [ "$named" = "$shipped" ]
 done
+end
+
+# The daemon reads the packs where the profile says.
+begin packs_go_where_the_profile_looks
+want=$(sed -n 's/^sigma_rules_dir = "\(.*\)"$/\1/p' "$HERE/profiles/server.toml")
+got=$(sed -n 's/^SIGMA_DIR=[$]ROOT//p' "$HERE/install.sh")
+check "install.sh has '$got', server.toml '$want'" [ "$got" = "${want:-none}" ]
+end
+
+begin pack_ships_every_profile_and_rule
+diff -r "$HERE/profiles" "$T/v1/profiles" >"$T/err" 2>&1 || bad="; profiles differ"
+diff -r "$SIGMA_SRC" "$T/v1/sigma" >>"$T/err" 2>&1 || bad="$bad; packs differ"
 end
 
 begin pack_is_complete_and_reproducible
@@ -259,6 +320,7 @@ check "exit $rc" rc_is 0
 check binary installed_is v1
 check units units_are_shipped
 check "wrote a config" absent /etc/trueroot/config.toml
+check packs packs_are v1
 check enable called "enable trueroot.service trueroot-watchdog.timer"
 check restart called "restart trueroot.service trueroot-watchdog.timer"
 check leftovers no_leftovers
@@ -345,6 +407,117 @@ check "event data" present /var/lib/trueroot/store
 check "boot parameter" present /etc/default/grub.d/99-trueroot-lsm.cfg
 check running [ ! -e "$T/active" ]
 check others others_kept
+end
+
+# The server profile and the Sigma packs it needs, from an archive that was
+# unpacked with other modes.
+cp -r "$T/v1" "$T/loose"
+chmod -R g+w,o= "$T/loose"
+for mask in 022 002 077; do
+	new_root
+	begin "server_profile_on_a_fresh_host_umask_$mask"
+	rmdir "$R/etc/trueroot" 2>/dev/null || :
+	old=$(umask)
+	umask "$mask"
+	run loose install.sh --config "$T/loose/profiles/server.toml"
+	umask "$old"
+	check "exit $rc" rc_is 0
+	check config cmp -s "$HERE/profiles/server.toml" "$R/etc/trueroot/config.toml"
+	check packs packs_are v1
+	check leftovers no_leftovers
+	end
+done
+
+begin upgrade_drops_a_rule_and_keeps_the_users
+add_user_rules
+run fewer install.sh
+check "exit $rc" rc_is 0
+check packs packs_are fewer
+check "a dropped rule is left" absent /etc/trueroot/sigma/linux/miner.yml
+check "a dropped pack is left" absent /etc/trueroot/sigma/web
+check "the user's rules" user_rules_kept
+check "no backup" present /var/lib/trueroot-install/previous/sigma/linux/miner.yml
+check leftovers no_leftovers
+end
+
+begin a_changed_rule_alone_is_an_upgrade
+cp -r "$T/fewer" "$T/edited"
+echo '# edited' >>"$T/edited/sigma/linux/log_wipe.yml"
+reseal edited
+: >"$T/systemctl.log"
+run edited install.sh
+check "exit $rc" rc_is 0
+check packs packs_are edited
+check restart called "restart trueroot.service trueroot-watchdog.timer"
+end
+
+begin a_rule_with_wrong_modes_is_put_right
+check "no rule" chmod 0666 "$R/etc/trueroot/sigma/linux/log_wipe.yml"
+run edited install.sh
+check "exit $rc" rc_is 0
+check packs packs_are edited
+end
+
+new_root
+run v1 install.sh --config "$T/v1/profiles/server.toml"
+add_user_rules
+snapshot /etc >"$T/before"
+# rolled_back: /etc is as it was, and v1 runs.
+rolled_back() {
+	check "exit $rc" rc_is 1
+	snapshot /etc >"$T/after"
+	check "files changed" cmp -s "$T/before" "$T/after"
+	check packs packs_are v1
+	check binary installed_is v1
+	check "not running" [ -e "$T/active" ]
+	check leftovers no_leftovers
+	end
+}
+begin a_rule_that_does_not_load_rolls_the_packs_back
+run badrule install.sh
+rolled_back
+
+begin a_full_etc_keeps_the_packs
+export FULL="$R/etc/trueroot/"
+run badrule install.sh
+unset FULL
+rolled_back
+
+begin a_full_var_keeps_the_packs
+export FULL="$R/var/lib/trueroot-install/"
+run badrule install.sh
+unset FULL
+check "exit $rc" rc_is 2
+rc=1
+rolled_back
+
+# Killed in the gate, then run from another archive, which does not know the
+# pack that the first one added.
+begin rerun_after_a_kill_puts_the_packs_back
+rm -f "$T/signalled"
+SIGNAL=KILL sh -c 'sh "$1"' sh "$T/badrule/install.sh" >"$T/err" 2>&1 || :
+check "the kill did not leave the new packs" present /etc/trueroot/sigma/extra
+run bad install.sh
+rolled_back
+
+new_root
+begin failed_first_install_removes_its_packs
+run bad install.sh --config "$T/v1/profiles/server.toml"
+check "exit $rc" rc_is 1
+check binary absent /usr/local/bin/trueroot
+check packs absent /etc/trueroot/sigma
+end
+
+begin failed_first_install_puts_the_users_packs_back
+add_user_rules
+mkdir -p "$R/etc/trueroot/sigma/linux"
+echo 'title: by hand' >"$R/etc/trueroot/sigma/linux/old.yml"
+run bad install.sh
+check "exit $rc" rc_is 1
+check "the user's rules" user_rules_kept
+check "the pack from before" grep -qx 'title: by hand' "$R/etc/trueroot/sigma/linux/old.yml"
+check "a shipped rule is left" absent /etc/trueroot/sigma/linux/miner.yml
+check "a shipped pack is left" absent /etc/trueroot/sigma/web
 end
 
 # interrupted <test> <signal> <archive>: installs <archive> over v1 and
@@ -504,6 +677,20 @@ refused bad_checksum_changes_nothing flipped 'checksum mismatch'
 cp -r "$T/v2" "$T/unlisted"
 grep -v '  ./trueroot$' "$T/v2/SHA256SUMS" >"$T/unlisted/SHA256SUMS"
 refused unlisted_binary_changes_nothing unlisted 'does not list trueroot'
+cp -r "$T/v2" "$T/unlistedrule"
+echo 'title: planted' >"$T/unlistedrule/sigma/linux/planted.yml"
+refused unlisted_rule_changes_nothing unlistedrule 'does not match the files in sigma'
+# The top level belongs to the user's rules.
+cp -r "$T/v2" "$T/flatrule"
+echo 'title: flat' >"$T/flatrule/sigma/mine.yml"
+reseal flatrule
+refused rule_outside_a_pack_changes_nothing flatrule 'does not match the files in sigma'
+for d in sigma profiles; do
+	cp -r "$T/v2" "$T/no$d"
+	rm -r "$T/no$d/$d"
+	reseal "no$d"
+	refused "archive_without_${d}_changes_nothing" "no$d" "lists no files in $d"
+done
 cp -r "$T/v2" "$T/nosums"
 rm "$T/nosums/SHA256SUMS"
 refused missing_checksums_change_nothing nosums 'SHA256SUMS is missing'
@@ -512,6 +699,9 @@ sh "$HERE/pack.sh" "$T/alien.bin" alien "$T/out" >/dev/null
 tar -C "$T" -xzf "$T/out/alien.tar.gz"
 refused binary_that_cannot_run_changes_nothing alien 'cannot run the binary'
 refused missing_config_file_changes_nothing v2 'no config file' --config "$T/nope.toml"
+mv "$R/etc/trueroot/sigma" "$R/srv"
+ln -s "$R/srv" "$R/etc/trueroot/sigma"
+refused symlinked_rules_dir_changes_nothing v2 'is not a directory'
 export FAKE_UID=1000
 refused not_root_changes_nothing v2 'run as root'
 unset FAKE_UID
@@ -577,6 +767,7 @@ run v1 uninstall.sh
 check "exit $rc" rc_is 0
 check program program_gone
 check config present /etc/trueroot/config.toml
+check packs packs_are v1
 check store present /var/lib/trueroot/store
 check log present /var/log/trueroot/events
 check others others_kept

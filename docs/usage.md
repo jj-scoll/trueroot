@@ -29,23 +29,37 @@ gh attestation verify trueroot-*.tar.gz --repo jj-scoll/trueroot
 sudo tar -C /root -xzf trueroot-*.tar.gz
 ```
 
-`install.sh` checks the files against the archive's
-`SHA256SUMS`, installs the binary and units, starts them and waits until the
-daemon is healthy:
+In the unpacked directory, `install.sh` checks the files against the
+archive's `SHA256SUMS`, installs the binary, the units and the Sigma rule
+packs, starts the daemon and waits until it is healthy:
 
 ```sh
 sudo ./install.sh [--expect-tier T2|T1|T0] [--config FILE]
 ```
 
-If the daemon does not get healthy, it puts the previous version back, or
-removes a first install. It never overwrites `/etc/trueroot/config.toml`.
-Run it again from a newer archive to upgrade. If a run is killed or the host
-loses power, run it again: until then the new version may be in place without
-having passed the check. The result is also in `journalctl -t
-trueroot-install`. `uninstall.sh` (also kept at
-`/var/lib/trueroot-install/uninstall.sh`) removes trueroot but keeps its
-config and event data; `--purge` deletes those too. The aarch64 archive is
-untested.
+For a server, use the profile in the archive. It turns on Sigma detection,
+file integrity, the antivirus and the forward feed, and blocks nothing; its
+comments explain each value:
+
+```sh
+sudo ./install.sh --config profiles/server.toml
+```
+
+The packs go to `/etc/trueroot/sigma/<pack>/` with any config; without
+`sigma_rules_dir` they are not read. Each run replaces the shipped packs as a
+whole, so changes made inside them are lost and a deleted one comes back. Put
+your own rules at the top of `/etc/trueroot/sigma`, or in a pack whose name
+is not a shipped one: the script does not touch those.
+
+If the daemon does not get healthy, it puts the previous version back, packs
+included, or removes a first install. It never overwrites
+`/etc/trueroot/config.toml`. Run it again from a newer archive to upgrade. If
+a run is killed or the host loses power, run it again: until then the new
+version may be in place without having passed the check. The result is also in
+`journalctl -t trueroot-install`. `uninstall.sh` (also kept at
+`/var/lib/trueroot-install/uninstall.sh`) removes trueroot but keeps
+`/etc/trueroot` (config and rules) and its event data; `--purge` deletes
+those too. The aarch64 archive is untested.
 
 By hand, from a source build: the units in `packaging/systemd/` expect the
 binary at `/usr/local/bin/trueroot`. The daemon unit must sit at exactly

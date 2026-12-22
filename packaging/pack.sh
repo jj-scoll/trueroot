@@ -1,6 +1,6 @@
 #!/bin/sh
-# Pack a trueroot binary, the systemd units, the install scripts and the
-# licences into <outdir>/<name>.tar.gz. The archive holds one directory,
+# Pack a trueroot binary, the systemd units, the config profiles, the Sigma
+# rule packs, the install scripts and the licences into <outdir>/<name>.tar.gz. The archive holds one directory,
 # <name>, whose SHA256SUMS lists every other file in it; install.sh checks
 # that list before it changes a host.
 #
@@ -24,6 +24,9 @@ mkdir -p "$top/systemd" "$outdir"
 install -m 0755 "$bin" "$top/trueroot"
 install -m 0755 "$HERE/install.sh" "$HERE/uninstall.sh" "$top/"
 install -m 0644 "$HERE"/systemd/* "$top/systemd/"
+# Whole directories, so a new profile, pack or rule needs no change here.
+cp -R "$HERE/profiles" "$REPO/crates/trueroot/assets/sigma" "$top/"
+chmod -R u=rwX,go=rX "$top/profiles" "$top/sigma"
 install -m 0644 "$REPO/LICENSE-MIT" "$REPO/NOTICE" \
 	"$REPO/crates/trueroot-ebpf/LICENSE-GPL-2.0" "$top/"
 # shellcheck disable=SC2094 # find leaves SHA256SUMS out

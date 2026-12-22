@@ -6,11 +6,17 @@
 # usage: install.sh [--expect-tier T2|T1|T0] [--config FILE]
 #   --expect-tier  the lowest tier that counts as healthy (default T1)
 #   --config       install FILE as /etc/trueroot/config.toml, unless the
-#                  host has one: an existing config is never overwritten
+#                  host has one: an existing config is never overwritten.
+#                  profiles/ in the archive has some
+#
+# The archive's Sigma rule packs go to /etc/trueroot/sigma/<pack>/, whether
+# or not the config uses them. Each is replaced as a whole, and one that a
+# newer archive no longer has is removed. Rules at the top of that directory
+# and packs with other names are the user's and are not touched.
 #
 # The new version must come up healthy within 60 s and stay so for 15 s
-# with no restart. If it does not, the previous binary and units are put
-# back; on a first install, trueroot is removed again (event data is kept).
+# with no restart. If it does not, the previous binary, units and packs are
+# put back; on a first install, trueroot is removed again (event data is kept).
 #
 # Ctrl-C or SIGTERM once files are being replaced also puts the previous
 # version back. A dropped SSH session does not stop the run: it goes on to
@@ -32,6 +38,8 @@
 #   129, 130, 143   interrupted before changing anything
 #   64  usage
 set -eu
+# The daemon refuses rules that group or others can write to.
+umask 022
 
 # The terminal may be gone: a failed write must not end the script.
 trap '' PIPE
@@ -69,8 +77,10 @@ BIN=$ROOT/usr/local/bin/trueroot
 UNIT_DIR=$ROOT/etc/systemd/system
 UNITS="trueroot.service trueroot-watchdog.service trueroot-watchdog.timer"
 ETC_CONFIG=$ROOT/etc/trueroot/config.toml
+SIGMA_DIR=$ROOT/etc/trueroot/sigma
 # This script's own state:
-#   previous/        the binary and units before the last change
+#   previous/        the binary, units and Sigma rules before the last change
+#   packs            the names of the packs this script put in SIGMA_DIR
 #   pending          a change was started and has not passed the health gate
 #   new-config.toml  a copy of the config that change installed
 #   uninstall.sh     the uninstaller, for when the archive is gone
@@ -78,24 +88,42 @@ STATE=$ROOT/var/lib/trueroot-install
 PREV=$STATE/previous
 PENDING=$STATE/pending
 NEW_CONFIG=$STATE/new-config.toml
+NEW_SIGMA=$STATE/sigma.new
 
 # 1. Checks that change nothing.
 [ "$(id -u)" = 0 ] || refuse "run as root"
 [ -d "$ROOT/run/systemd/system" ] || refuse "systemd is not running this host"
 [ ! -e "$ROOT/etc/NIXOS" ] || refuse "on NixOS use the flake's module (docs/usage.md)"
 [ -z "$CONFIG" ] || [ -f "$CONFIG" ] || refuse "no config file $CONFIG"
+if [ -L "$SIGMA_DIR" ] || { [ -e "$SIGMA_DIR" ] && [ ! -d "$SIGMA_DIR" ]; }; then
+	refuse "/etc/trueroot/sigma is not a directory"
+fi
 [ -f "$HERE/SHA256SUMS" ] || refuse "$HERE/SHA256SUMS is missing; run install.sh from the unpacked release archive"
 # `sha256sum --check` reads only the files the list names.
 # shellcheck disable=SC2086 # $UNITS is a list
 for f in trueroot uninstall.sh $(printf 'systemd/%s ' $UNITS); do
 	grep -q "^[0-9a-f]\{64\}  \./$f\$" "$HERE/SHA256SUMS" || refuse "SHA256SUMS does not list $f"
 done
+# The files SHA256SUMS lists <depth> or more levels down in <dir>. Others are
+# not listed, and so refused, and so are odd names: they become paths below.
+listed() { # <dir> <depth>
+	sed -n "s|^[0-9a-f]\{64\}  \./\($1\(/[A-Za-z0-9_-][A-Za-z0-9._-]*\)\{$2,\}\)\$|\1|p" "$HERE/SHA256SUMS" | LC_ALL=C sort
+}
+check_dir() { # <dir> <depth>
+	files=$(listed "$1" "$2")
+	[ -n "$files" ] || refuse "SHA256SUMS lists no files in $1/"
+	[ "$files" = "$(cd "$HERE" && find "$1" ! -type d | LC_ALL=C sort)" ] ||
+		refuse "SHA256SUMS does not match the files in $1/"
+}
+check_dir profiles 1
+check_dir sigma 2 # sigma/<pack>/<file>: the top level is for the user's rules
+PACKS=$(listed sigma 2 | cut -d/ -f2 | uniq)
 (cd "$HERE" && sha256sum --check --strict --quiet SHA256SUMS >&2) || refuse "checksum mismatch"
 
 exec 9>"$ROOT/run/trueroot-install.lock"
 flock -n 9 || refuse "another install.sh is running"
 
-trap 'rm -rf "${BIN:?}.new" "${UNIT_DIR:?}"/trueroot*.new "${ETC_CONFIG:?}.new" "${STATE:?}"/*.new' EXIT
+trap 'rm -rf "${BIN:?}.new" "${UNIT_DIR:?}"/trueroot*.new "${ETC_CONFIG:?}.new" "${SIGMA_DIR:?}.new" "${STATE:?}"/*.new' EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
@@ -103,8 +131,33 @@ mkdir -p "$ROOT/usr/local/bin"
 install -m 0755 "$HERE/trueroot" "$BIN.new" || refuse "cannot write $BIN.new"
 version=$("$BIN.new" --version) || refuse "this host cannot run the binary (wrong architecture?)"
 
+mkdir -p "$STATE"
+chmod 0700 "$STATE"
+# The packs with the owner and modes they get on the host, whatever those of
+# the unpacked archive are.
+stage_packs() {
+	rm -rf "${NEW_SIGMA:?}" && cp -R "$HERE/sigma" "$NEW_SIGMA" &&
+		chmod -R u=rwX,go=rX "$NEW_SIGMA"
+}
+stage_packs || refuse "cannot write to $STATE"
+# The packs that may have to go in, out or back.
+ALL_PACKS=$({
+	echo "$PACKS"
+	cat "$STATE/packs" 2>/dev/null || :
+} | sort -u)
+
+# Both are missing, or are the same: contents, types, modes and owners.
+tree() { find "$1" -printf '%P %y %m %U %l\n' 2>/dev/null | LC_ALL=C sort; }
+same() { # <path> <path>
+	[ "$(tree "$1")" = "$(tree "$2")" ] || return 1
+	[ ! -e "$1" ] || diff -r "$1" "$2" >/dev/null 2>&1
+}
+
 # 2. What differs from the host.
 changed=0
+for p in $ALL_PACKS; do
+	same "$NEW_SIGMA/$p" "$SIGMA_DIR/$p" || changed=1
+done
 cmp -s "$BIN.new" "$BIN" || changed=1
 for u in $UNITS; do
 	cmp -s "$HERE/systemd/$u" "$UNIT_DIR/$u" || changed=1
@@ -129,6 +182,30 @@ put() { # <mode> <file> <target>
 	return 1
 }
 
+# Every pack in ALL_PACKS becomes what it is in <dir>, or is removed if it is
+# not there. As in put, a pack gets its real name only when it is complete.
+put_packs() { # <dir>
+	mkdir -p "$SIGMA_DIR" || return 1
+	for p in $ALL_PACKS; do
+		! same "$1/$p" "$SIGMA_DIR/$p" || continue
+		rm -rf "${SIGMA_DIR:?}.new"
+		if [ -e "$1/$p" ] || [ -L "$1/$p" ]; then
+			if ! cp -pdR "$1/$p" "$SIGMA_DIR.new" ||
+				! same "$1/$p" "$SIGMA_DIR.new" || ! sync -f "$SIGMA_DIR"; then
+				rm -rf "${SIGMA_DIR:?}.new"
+				return 1
+			fi
+		fi
+		rm -rf "${SIGMA_DIR:?}/${p:?}" || return 1
+		[ ! -e "$SIGMA_DIR.new" ] && [ ! -L "$SIGMA_DIR.new" ] ||
+			mv "$SIGMA_DIR.new" "$SIGMA_DIR/$p" || return 1
+	done
+}
+name_packs() { # <names>
+	echo "$1" >"$STATE/packs.new" && sync "$STATE/packs.new" &&
+		mv -f "$STATE/packs.new" "$STATE/packs"
+}
+
 # 3. Back up. A killed run leaves PENDING: what is installed is then
 # unverified, so the backup that run made is the one to keep.
 back_up() {
@@ -139,11 +216,11 @@ back_up() {
 			[ ! -e "$UNIT_DIR/$u" ] || cp -p "$UNIT_DIR/$u" "$PREV.new/$u" || return 1
 		done
 	fi
+	[ ! -d "$SIGMA_DIR" ] || cp -pdR "$SIGMA_DIR" "$PREV.new/sigma" || return 1
+	[ ! -e "$STATE/packs" ] || cp -p "$STATE/packs" "$PREV.new/packs" || return 1
 	rm -rf "${PREV:?}" "${NEW_CONFIG:?}" && mv "$PREV.new" "$PREV" &&
 		touch "$PENDING" && sync -f "$STATE"
 }
-mkdir -p "$STATE"
-chmod 0700 "$STATE"
 put 0755 "$HERE/uninstall.sh" "$STATE/uninstall.sh" || refuse "cannot write to $STATE"
 
 # From here a signal must not end the script half way. The wait below sees
@@ -169,6 +246,7 @@ replace() {
 		put 0644 "$CONFIG" "$NEW_CONFIG" &&
 			put 0644 "$NEW_CONFIG" "$ETC_CONFIG" || return 1
 	fi
+	name_packs "$ALL_PACKS" && put_packs "$NEW_SIGMA" || return 1
 	for u in $UNITS; do
 		put 0644 "$HERE/systemd/$u" "$UNIT_DIR/$u" || return 1
 	done
@@ -245,6 +323,16 @@ wait_healthy() {
 	[ "$(restarts)" = "$n" ]
 }
 
+put_previous_packs() {
+	put_packs "$PREV/sigma" || return 1
+	[ -d "$PREV/sigma" ] || rmdir "$SIGMA_DIR" 2>/dev/null || :
+	if [ -e "$PREV/packs" ]; then
+		cmp -s "$PREV/packs" "$STATE/packs" || put 0644 "$PREV/packs" "$STATE/packs"
+	else
+		rm -f "${STATE:?}/packs"
+	fi
+}
+
 # Writes only what differs, so that it works on a full disk when nothing had
 # been replaced yet.
 put_previous() {
@@ -267,6 +355,7 @@ else
 	activate start && wait_healthy && ok=1 || ok=0
 fi
 if [ "$ok" = 1 ]; then
+	name_packs "$PACKS" || log "cannot write $STATE/packs"
 	rm -f "${PENDING:?}" "${NEW_CONFIG:?}"
 	log "$version is healthy"
 	exit 0
@@ -291,6 +380,10 @@ stop=""
 if [ -e "$NEW_CONFIG" ] && cmp -s "$NEW_CONFIG" "$ETC_CONFIG"; then
 	rm -f "${ETC_CONFIG:?}"
 fi
+put_previous_packs || {
+	log "the previous Sigma packs could not be put back (full disk?); they are in $PREV/sigma. Make space and run install.sh again"
+	exit 3
+}
 if [ ! -e "$PREV/trueroot" ]; then
 	log "there was no previous version: removing trueroot"
 	sh "$HERE/uninstall.sh" --keep-lsm || exit 3
