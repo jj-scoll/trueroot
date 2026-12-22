@@ -6,11 +6,11 @@ mod common;
 use common::stamped;
 use jiff::Timestamp;
 use trueroot_events::{
-    ArgvSource, Closure, Coverage, CoverageStatus, ECS_VERSION, Effective, EnforcementCoverage,
-    EntityId, Enumeration, Event, EventId, File, FreezerReport, GuardCoverage, GuardInfo,
-    HookFailure, IntegrityCheck, IntegrityCoverage, IsolationReport, KernelDrops, Lineage,
-    MarkCounters, MatchKind, Member, Mode, ObjectCoverage, ObjectState, Outcome, Parent, Phase,
-    Process, Requester, Response, ResponseAction, Rule, SCHEMA_VERSION, SelfProtCoverage,
+    ArgvSource, AuditUser, Closure, Coverage, CoverageStatus, ECS_VERSION, Effective,
+    EnforcementCoverage, EntityId, Enumeration, Event, EventId, File, FreezerReport, GuardCoverage,
+    GuardInfo, HookFailure, IntegrityCheck, IntegrityCoverage, IsolationReport, KernelDrops,
+    Lineage, MarkCounters, MatchKind, Member, Mode, ObjectCoverage, ObjectState, Outcome, Parent,
+    Phase, Process, Requester, Response, ResponseAction, Rule, SCHEMA_VERSION, SelfProtCoverage,
     SelfProtInfo, Tag, TagOrigin, Tamper, TamperRecord, User, UserspaceDrops,
 };
 use trueroot_events::{AvAction, FileHash, Resources, Scan, Threat};
@@ -69,6 +69,19 @@ fn exec_event() -> Event {
         },
     ];
     Event::process_exec(ts(), id(1), process, Some(user()), l)
+}
+
+/// The same exec by root, in the login session of uid 1000 (`sudo -i`).
+fn exec_login_event() -> Event {
+    let mut e = exec_event();
+    e.user = Some(User {
+        audit: Some(AuditUser {
+            id: "1000".into(),
+            session_id: Some("7".into()),
+        }),
+        ..User::new("0", "0")
+    });
+    e
 }
 
 fn exit_event() -> Event {
@@ -532,6 +545,11 @@ golden_byte_exact!(
     exec_event()
 );
 golden_byte_exact!(
+    golden_process_exec_login_byte_exact,
+    "process_exec_login.json",
+    exec_login_event()
+);
+golden_byte_exact!(
     golden_process_exit_byte_exact,
     "process_exit.json",
     exit_event()
@@ -601,10 +619,14 @@ golden_byte_exact!(
 /// The goldens from before W5 (and W6's `sigma_match`, and the
 /// self-protection relief's `self_protection_probe`); none may mention
 /// `response`.
-const PRE_W5_GOLDENS: usize = 9;
+const PRE_W5_GOLDENS: usize = 10;
 
-const GOLDENS: [(&str, &str); 14] = [
+const GOLDENS: [(&str, &str); 15] = [
     ("process_exec", include_str!("golden/process_exec.json")),
+    (
+        "process_exec_login",
+        include_str!("golden/process_exec_login.json"),
+    ),
     ("process_exit", include_str!("golden/process_exit.json")),
     ("policy_match", include_str!("golden/policy_match.json")),
     ("coverage", include_str!("golden/coverage.json")),

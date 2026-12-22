@@ -597,7 +597,9 @@ pub const KIND_DNS_LEARN: u16 = 10;
 /// slice 4: `TaskLineage.web_session` grows every record's header by 16.
 /// 4 since EDR item 4: `EventHeader.seq` (the former `_pad`) carries the
 /// ring sequence. The layout is that of 3, whose `seq` is padding.
-pub const RAW_VERSION: u16 = 4;
+/// 5 since `RawExec` ends in `loginuid` and `sessionid`; every other record
+/// is that of 4.
+pub const RAW_VERSION: u16 = 5;
 
 /// The per-CPU ring sequence in `EventHeader.seq` (EDR item 4):
 /// `(cpu << CTR_BITS) | (counter mod 2^CTR_BITS)`. The counter is the
@@ -838,7 +840,15 @@ pub struct RawExec {
     pub path: [u8; 256],
     pub script_path: [u8; 256],
     pub args: [u8; 512],
+    /// The kernel's audit login uid: who logged in, whatever the uid is
+    /// now. [`AUDIT_UNSET`] when no login set it, or the kernel has none.
+    pub loginuid: u32,
+    /// The audit session of that login, or [`AUDIT_UNSET`].
+    pub sessionid: u32,
 }
+
+/// `INVALID_UID` and `AUDIT_SID_UNSET`: 0 is root's login, not "none".
+pub const AUDIT_UNSET: u32 = u32::MAX;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]

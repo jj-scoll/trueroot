@@ -1121,7 +1121,7 @@ have denied".
 ## Ring-buffer loss detection (EDR item 4)
 
 Every record the kernel reserves in `EVENTS` carries a per-CPU sequence in
-`EventHeader.seq` (`RAW_VERSION` 4): `(cpu << 22) | counter`, from that
+`EventHeader.seq` (since `RAW_VERSION` 4): `(cpu << 22) | counter`, from that
 CPU's `SEQ` slot, taken only after the reserve succeeded. The ring reader
 counts a sequence that never arrives in `drops.seq_gap` and raises
 `tamper: ring_gap` on the tick it rises (`ring_gap_detected`). It is
@@ -1550,6 +1550,24 @@ A failed sentinel raises `tamper: trace_view_filtered` or
   `dropped_full`. Drop counters alone never change the exit code. While
   the feed is closed the store, the hooks and the heartbeat keep running,
   and `status` keeps exiting 1 until a write succeeds again.
+
+## Login user (`user.audit`)
+
+An exec event carries the kernel's audit login uid (`user.audit.id`) and
+audit session (`user.audit.session_id`), so a command run after `sudo -i`
+still names who logged in (`exec_names_login_user`).
+
+- **It can be changed.** PAM sets it at login. After that, root with
+  `CAP_AUDIT_CONTROL` can set it to anything, and a process in no login yet
+  can set it once without privilege, unless audit rules make it immutable
+  (`auditctl --loginuid-immutable`). Read it as attribution, not proof.
+- **Absent is normal.** A service, a timer and anything else no login
+  started has none, and neither does a login whose PAM stack lacks
+  `pam_loginuid`. On a kernel without `CONFIG_AUDIT` it is always absent; the
+  daemon logs the unresolved offset once at start and loses nothing else.
+- **Numeric, and on exec events only.** The name is not looked up, and exit,
+  policy, network and self-protection events do not carry it: join on
+  `process.entity_id`. Where the login came from is not recorded.
 
 ## Host, agent and severity fields
 

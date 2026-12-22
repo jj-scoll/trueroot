@@ -22,13 +22,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use trueroot_common::{
-    EventHeader, InodeKey, RawAvHit, RawExec, RawExit, RawFork, RawLaunchGuard, RawPolicyMatch,
-    RawSelfProtection, SessionRef, av_hit_kind, guard_flag, hook_bit, match_kind, self_flag,
-    self_hook, self_proc, tags as tagbits,
+    AUDIT_UNSET, EventHeader, InodeKey, RawAvHit, RawExec, RawExit, RawFork, RawLaunchGuard,
+    RawPolicyMatch, RawSelfProtection, SessionRef, av_hit_kind, guard_flag, hook_bit, match_kind,
+    self_flag, self_hook, self_proc, tags as tagbits,
 };
 use trueroot_events::{
-    ArgvSource, AvAction, Effective, EntityId, Event, EventId, File, GuardInfo, Lineage, MatchKind,
-    Mode, Opener, Parent, Process, Rule, Scan, SelfProtInfo, Tag, TagOrigin, User, severity,
+    ArgvSource, AuditUser, AvAction, Effective, EntityId, Event, EventId, File, GuardInfo, Lineage,
+    MatchKind, Mode, Opener, Parent, Process, Rule, Scan, SelfProtInfo, Tag, TagOrigin, User,
+    severity,
 };
 use trueroot_policy::{SELF_CLASS, SELF_RULE};
 // W4 (network).
@@ -175,6 +176,15 @@ fn exit_code(status: i32) -> i32 {
 /// test drives that formatter through each decision to keep the two tied.
 pub fn policy_match_is_allow(reason: &str) -> bool {
     reason.starts_with("allow by rule ")
+}
+
+/// Who logged in, by the kernel's audit login uid; `None` in no login.
+fn login(raw: &RawExec) -> Option<AuditUser> {
+    let set = |v: u32| (v != AUDIT_UNSET).then(|| v.to_string());
+    Some(AuditUser {
+        id: set(raw.loginuid)?,
+        session_id: set(raw.sessionid),
+    })
 }
 
 fn cstr(bytes: &[u8]) -> String {
@@ -844,7 +854,10 @@ impl EntityCache {
                 parent: parent.map(|(entity_id, pid)| Parent { entity_id, pid }),
                 exit_code: None,
             },
-            Some(Self::user(h)),
+            Some(User {
+                audit: login(raw),
+                ..Self::user(h)
+            }),
             self.lineage(h, chain, origins, path_relative),
         )
     }

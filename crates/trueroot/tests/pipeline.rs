@@ -19,9 +19,10 @@ use trueroot::policy_maps::{GenNames, PolicyNames};
 use trueroot::seed::{SeedOrigin, SeedProc, SeedRecord};
 use trueroot::sink::EcsSink;
 use trueroot_common::{
-    EventHeader, InodeKey, KIND_EXEC, KIND_EXIT, KIND_FORK, KIND_LAUNCH_GUARD, KIND_POLICY_MATCH,
-    KIND_SELF_PROTECTION, RAW_VERSION, RawExec, RawExit, RawFork, RawLaunchGuard, RawPolicyMatch,
-    RawSelfProtection, TaskLineage, guard_flag, hook_bit, match_kind, self_flag, self_hook, tags,
+    AUDIT_UNSET, EventHeader, InodeKey, KIND_EXEC, KIND_EXIT, KIND_FORK, KIND_LAUNCH_GUARD,
+    KIND_POLICY_MATCH, KIND_SELF_PROTECTION, RAW_VERSION, RawExec, RawExit, RawFork,
+    RawLaunchGuard, RawPolicyMatch, RawSelfProtection, TaskLineage, guard_flag, hook_bit,
+    match_kind, self_flag, self_hook, tags,
 };
 use trueroot_events::{
     ArgvSource, EntityId, Event, GuardInfo, MatchKind, Mode, SelfProtInfo, Tag, TagOrigin,
@@ -118,6 +119,8 @@ fn raw_exec(
     put(&mut e.path, path);
     let joined: Vec<u8> = argv.iter().flat_map(|a| a.bytes().chain([0])).collect();
     e.args[..joined.len()].copy_from_slice(&joined);
+    e.loginuid = AUDIT_UNSET;
+    e.sessionid = AUDIT_UNSET;
     e
 }
 
@@ -948,7 +951,7 @@ fn record_only_self_protection_reads_as_a_record_not_a_denial() {
 /// is refused by its version, never read with the new header's layout.
 #[test]
 fn version_2_records_are_refused() {
-    assert_eq!(RAW_VERSION, 4);
+    assert_eq!(RAW_VERSION, 5);
     let mut old = raw_exec(1, 0, 1, 0, 0, "/a", &["a"]);
     old.hdr.version = 2;
     old.hdr.len = 1168;
@@ -965,7 +968,7 @@ fn version_2_records_are_refused() {
 /// EDR item 4 bumped `RAW_VERSION` to 4 to put the ring sequence in the
 /// header's spare word; the layout did not change. A version 3 record (a
 /// program from before the bump still attached across an upgrade) still
-/// decodes, and carries no sequence; version 5 is refused.
+/// decodes, and carries no sequence; one from a later program is refused.
 #[test]
 fn version_3_records_still_decode_without_a_sequence() {
     use trueroot::decode::seq_of;
@@ -981,12 +984,70 @@ fn version_3_records_still_decode_without_a_sequence() {
         seq_of(&bytes_of(&v4)),
         Some(trueroot_common::seq::pack(2, 9))
     );
-    let mut v5 = v3;
-    v5.hdr.version = 5;
+    let mut v6 = v3;
+    v6.hdr.version = 6;
     assert!(matches!(
-        decode(&bytes_of(&v5)),
-        Err(DecodeError::Version(5))
+        decode(&bytes_of(&v6)),
+        Err(DecodeError::Version(6))
     ));
+}
+
+/// Version 5 appended the login to the exec record. A program from before
+/// it, still attached across an upgrade, writes the first 1184 bytes: the
+/// exec is kept, with no login. It must not read as uid 0, root's.
+#[test]
+fn version_3_and_4_execs_decode_without_a_login() {
+    const OLD: usize = 1184;
+    for version in [3, 4] {
+        let mut old = raw_exec(1, 0, 1, 0, 0, "/a", &["a", "b"]);
+        old.hdr.version = version;
+        old.hdr.len = OLD as u32;
+        let bytes = bytes_of(&old);
+        let Ok(RawEvent::Exec(got)) = decode(&bytes[..OLD]) else {
+            panic!("version {version}: {:?}", decode(&bytes[..OLD]));
+        };
+        assert_eq!(got, old, "version {version}");
+        let ev = observe(&mut cache(), got, &*FakeClock::at("2026-11-24T12:00:00Z"));
+        assert_eq!(ev.user.unwrap().audit, None, "version {version}");
+        // What follows an old record in its slot is not a login.
+        let mut padded = bytes[..OLD].to_vec();
+        padded.resize(OLD + 8, 0);
+        let Ok(RawEvent::Exec(got)) = decode(&padded) else {
+            panic!("version {version}, padded");
+        };
+        assert_eq!((got.loginuid, got.sessionid), (AUDIT_UNSET, AUDIT_UNSET));
+        assert_eq!(decode(&bytes[..OLD - 1]), Err(DecodeError::Truncated));
+    }
+    // A current record of the old length is cut, not old.
+    let mut cut = raw_exec(1, 0, 1, 0, 0, "/a", &["a"]);
+    cut.hdr.len = OLD as u32;
+    assert_eq!(decode(&bytes_of(&cut)[..OLD]), Err(DecodeError::Truncated));
+}
+
+/// A root shell from `sudo -i` still names who logged in. No login at all
+/// (a service) is absent; root's own login is uid 0, not absent.
+#[test]
+fn an_exec_names_the_login_user() {
+    let exec = |loginuid, sessionid| {
+        let mut e = raw_exec(1, 0, 1, 0, 0, "/bin/id", &["id"]);
+        e.hdr.uid = 0;
+        e.loginuid = loginuid;
+        e.sessionid = sessionid;
+        let user = observe(&mut cache(), e, &*FakeClock::at("2026-11-24T12:00:00Z"))
+            .user
+            .unwrap();
+        (user.id, user.audit.map(|a| (a.id, a.session_id)))
+    };
+    let root = |audit: Option<(&str, Option<&str>)>| {
+        (
+            "0".to_string(),
+            audit.map(|(id, s)| (id.to_string(), s.map(str::to_string))),
+        )
+    };
+    assert_eq!(exec(1000, 7), root(Some(("1000", Some("7")))));
+    assert_eq!(exec(0, 1), root(Some(("0", Some("1")))));
+    assert_eq!(exec(1000, AUDIT_UNSET), root(Some(("1000", None))));
+    assert_eq!(exec(AUDIT_UNSET, AUDIT_UNSET), root(None));
 }
 
 #[test]

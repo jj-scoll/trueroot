@@ -81,7 +81,7 @@ fn task_lineage_carries_web_session() {
 fn event_header_carries_the_ring_sequence() {
     use core::mem::offset_of;
     use trueroot_common::{RAW_VERSION, seq};
-    assert_eq!(RAW_VERSION, 4);
+    assert_eq!(RAW_VERSION, 5);
     assert_eq!(offset_of!(EventHeader, seq), 36);
     assert_eq!(size_of::<EventHeader>(), 112);
     assert_eq!(seq::CTR_BITS, 22);
@@ -122,7 +122,10 @@ fn layouts_are_pinned() {
     assert_eq!(size_of::<TaskLineage>(), 64);
     assert_eq!(size_of::<InodeKey>(), 16);
     assert_eq!(size_of::<EventHeader>(), 112);
-    assert_eq!(size_of::<RawExec>(), 1184);
+    assert_eq!(size_of::<RawExec>(), 1192);
+    // Appended (version 5): a version 4 record is its first 1184 bytes.
+    assert_eq!(core::mem::offset_of!(RawExec, loginuid), 1184);
+    assert_eq!(core::mem::offset_of!(RawExec, sessionid), 1188);
     assert_eq!(size_of::<RawFork>(), 112);
     assert_eq!(align_of::<EventHeader>(), 8);
 
@@ -417,8 +420,8 @@ fn phase2_reserved_slots_are_pinned() {
         [5, 6, 7, 8, 9, 10]
     );
     // 3 since web-runtime slice 4 (`TaskLineage.web_session`); 4 since EDR
-    // item 4 (`EventHeader.seq`).
-    assert_eq!(RAW_VERSION, 4);
+    // item 4 (`EventHeader.seq`); 5 since `RawExec.loginuid`.
+    assert_eq!(RAW_VERSION, 5);
 
     assert_eq!(drop_idx::ARGV_TRUNCATED, 6);
     assert_eq!(

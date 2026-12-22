@@ -292,6 +292,22 @@ pub struct User {
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effective: Option<EffectiveUser>,
+    /// Additive: on `exec` events, who logged in, by the kernel's audit
+    /// login uid. Absent when no login set it (a service), when the kernel
+    /// has no audit, and from older events.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit: Option<AuditUser>,
+}
+
+/// The login a process descends from. It outlives `su` and `sudo`; root
+/// with `CAP_AUDIT_CONTROL` can change it. Not ECS: `user.audit.id` is the
+/// name Auditbeat uses.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditUser {
+    pub id: String,
+    /// The kernel's audit session number of that login.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
 }
 
 impl User {
@@ -301,6 +317,7 @@ impl User {
             effective: Some(EffectiveUser {
                 id: effective_id.into(),
             }),
+            audit: None,
         }
     }
 }
