@@ -1,61 +1,267 @@
 //! The out-of-process watchdog layer: `trueroot watchdog --once`, run from a
-//! systemd timer, unpins trueroot's links once the daemon is confirmed dead.
+//! systemd timer. It unpins trueroot's links once the daemon is confirmed
+//! dead, and gets a daemon that is alive but frozen running again.
 //!
 //! Pinned links keep every program attached across `kill -9` (K1), so
 //! without this layer a crashed daemon would leave its hooks attached
 //! indefinitely. The in-kernel layer (`enforcing()` checks the heartbeat)
 //! already stops enforcement after `heartbeat_timeout_s`; this layer then
 //! removes the hooks entirely. Both fail open.
+//!
+//! A frozen daemon (SIGSTOP, a tracer, a hang) sends nothing and is not
+//! dead, so it is reported from here: the journal at ERR on every pass, and
+//! a coverage event in the feeds. A stopped daemon is resumed. A restart
+//! detaches and reattaches the programs, so it is the last resort and
+//! limited to one per [`RESTART_EVERY`].
 
-use std::fs;
-use std::io;
+use std::fs::{self, File};
+use std::io::{self, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::path::Path;
+use std::os::unix::fs::FileExt;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use aya::maps::{Array, Map, MapData};
+use jiff::Timestamp;
+use jiff::tz::TimeZone;
+use serde::{Deserialize, Serialize};
 use trueroot_common::maps;
+use trueroot_events::{Coverage, CoverageStatus, Event, EventId, Tamper};
 
 use crate::clock::boottime_ns;
 use crate::config::Config;
+use crate::ecs_chunks::{ChunkKey, list_chunks};
 use crate::loader::{PinLayout, remove_dir_if_exists};
-use crate::secure;
+use crate::{heartbeat, secure, sink, status};
+
+/// How long a suspicious daemon is watched before the verdict. A running one
+/// beats in this time, however old its last beat looks after a suspend, a
+/// paused VM or a clock jump.
+const LOOK: Duration = Duration::from_secs(3 * heartbeat::INTERVAL.as_secs());
+/// Resumes within [`THAW_WINDOW`] before a stopped daemon is restarted
+/// instead: something keeps stopping it.
+const MAX_THAWS: usize = 3;
+const THAW_WINDOW: Duration = Duration::from_secs(600);
+/// Consecutive passes that find a daemon silent but not stopped before it is
+/// restarted: about 5 minutes on the 10 s timer. Passes, not elapsed time,
+/// so a clock jump cannot use them up. A daemon starved of CPU for a minute
+/// is well inside it.
+const MAX_STALLED_PASSES: u32 = 30;
+const RESTART_EVERY: Duration = Duration::from_secs(3600);
+/// At most one feed event per this long; the journal gets every pass.
+const EVENT_EVERY: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WatchdogAction {
     Nothing,
+    /// Remove the link pins of a dead daemon.
     Unpin,
+    /// SIGCONT a stopped daemon, and report it.
+    Resume,
+    /// Report a silent daemon and leave it be.
+    Alert,
+    /// SIGKILL the daemon, for its service manager to start again, and
+    /// report it.
+    Restart,
 }
 
-/// Unpin only when the heartbeat is older than `timeout`, the daemon is not
-/// alive, and a second heartbeat read (taken after the liveness check) is
-/// still stale, so a daemon that started in between is never unpinned.
-pub fn decide(
-    heartbeat_age: Duration,
-    timeout: Duration,
-    daemon_alive: bool,
-    second_read_stale: bool,
-) -> WatchdogAction {
-    if heartbeat_age > timeout && !daemon_alive && second_read_stale {
-        WatchdogAction::Unpin
-    } else {
-        WatchdogAction::Nothing
+/// What `/proc/<pid>/stat` says of the recorded daemon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DaemonState {
+    /// Any state not below. A daemon in a frozen cgroup reads so too.
+    Running,
+    /// `T`: stopped by a signal.
+    Stopped,
+    /// `t`: held by a tracer.
+    Traced,
+    /// Exited and not yet reaped.
+    Zombie,
+    /// No such process, or its pid now names another one.
+    Dead,
+}
+
+impl DaemonState {
+    fn is_dead(self) -> bool {
+        matches!(self, Self::Zombie | Self::Dead)
     }
+}
+
+/// What one pass saw.
+#[derive(Debug, Clone, Copy)]
+pub struct Look {
+    /// A link directory is pinned.
+    pub links: bool,
+    /// The state, the same at both ends of the look.
+    pub daemon: DaemonState,
+    /// Time since the last beat (for a live daemon, since its start if that
+    /// is later); `None` when the heartbeat cannot be read.
+    pub silent: Option<Duration>,
+    /// The heartbeat moved while looking.
+    pub beating: bool,
+    /// The system slept since the last pass.
+    pub resumed: bool,
+}
+
+/// What earlier passes did and saw.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Recent {
+    /// Resumes within [`THAW_WINDOW`].
+    pub thaws: usize,
+    /// Consecutive passes before this one that found the daemon silent.
+    pub stalled_passes: u32,
+    /// A restart within [`RESTART_EVERY`].
+    pub restarted: bool,
+}
+
+/// The verdict on one look; see `docs/failure-table.md`.
+///
+/// - A dead daemon is unpinned once its last beat is older than `timeout`,
+///   whether or not the system slept.
+/// - A beating daemon is left alone, and so is a live one on the first pass
+///   after a suspend.
+/// - A stopped daemon is resumed whatever its heartbeat says: waiting for
+///   `timeout` would let each resume buy the next stop another `timeout`.
+/// - A silent daemon that is not stopped may only be slow, so it is
+///   reported for [`MAX_STALLED_PASSES`] before it is restarted.
+pub fn decide(look: &Look, timeout: Duration, recent: &Recent) -> WatchdogAction {
+    use WatchdogAction::*;
+    if look.beating {
+        return Nothing;
+    }
+    if look.daemon.is_dead() {
+        return if look.links && look.silent.is_none_or(|s| s > timeout) {
+            Unpin
+        } else {
+            Nothing
+        };
+    }
+    if look.resumed {
+        return Nothing;
+    }
+    if look.daemon == DaemonState::Stopped {
+        return if recent.thaws >= MAX_THAWS && !recent.restarted {
+            Restart
+        } else {
+            Resume
+        };
+    }
+    if look.silent.is_none_or(|s| s <= timeout) {
+        return Nothing;
+    }
+    if recent.stalled_passes >= MAX_STALLED_PASSES && !recent.restarted {
+        Restart
+    } else {
+        Alert
+    }
+}
+
+/// `run_dir/watchdog.json`: what a pass leaves for the next. Times are
+/// `CLOCK_BOOTTIME` ns; the run directory does not outlive the boot.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct History {
+    /// Total time the system had been suspended.
+    suspended_ns: Option<u64>,
+    thaws: Vec<u64>,
+    stalled_passes: u32,
+    restarted: Option<u64>,
+    event: Option<u64>,
+}
+
+impl History {
+    fn path(cfg: &Config) -> PathBuf {
+        cfg.run_dir.join("watchdog.json")
+    }
+
+    /// An absent or unreadable file is an empty history.
+    fn load(path: &Path) -> Self {
+        match fs::read(path) {
+            Ok(raw) => serde_json::from_slice(&raw).unwrap_or_else(|e| {
+                log::warn!("trueroot watchdog: {}: {e}; starting over", path.display());
+                Self::default()
+            }),
+            Err(_) => Self::default(),
+        }
+    }
+
+    fn save(&self, path: &Path) -> io::Result<()> {
+        secure::write_atomic(path, &serde_json::to_vec(self).map_err(io::Error::other)?)
+    }
+
+    /// Records the suspended time; true when it grew since the last pass.
+    /// The two clocks are read one after the other, so less than a second
+    /// is noise.
+    fn slept(&mut self, suspended_ns: u64) -> bool {
+        let last = *self.suspended_ns.get_or_insert(suspended_ns);
+        let slept = suspended_ns.saturating_sub(last) > 1_000_000_000;
+        if slept {
+            self.suspended_ns = Some(suspended_ns);
+        }
+        slept
+    }
+
+    fn recent(&self, now: u64) -> Recent {
+        Recent {
+            thaws: self
+                .thaws
+                .iter()
+                .filter(|&&t| within(Some(t), now, THAW_WINDOW))
+                .count(),
+            stalled_passes: self.stalled_passes,
+            restarted: within(self.restarted, now, RESTART_EVERY),
+        }
+    }
+
+    /// Records `action`; true when a feed event is due with it.
+    fn note(&mut self, action: WatchdogAction, stopped: bool, now: u64) -> bool {
+        self.thaws.retain(|&t| within(Some(t), now, THAW_WINDOW));
+        match action {
+            WatchdogAction::Nothing | WatchdogAction::Unpin => {
+                self.stalled_passes = 0;
+                return false;
+            }
+            WatchdogAction::Resume => self.thaws.push(now),
+            WatchdogAction::Alert => {}
+            WatchdogAction::Restart => {
+                self.thaws.clear();
+                self.restarted = Some(now);
+            }
+        }
+        self.stalled_passes = if stopped || action == WatchdogAction::Restart {
+            0
+        } else {
+            self.stalled_passes.saturating_add(1)
+        };
+        let due = action == WatchdogAction::Restart || !within(self.event, now, EVENT_EVERY);
+        if due {
+            self.event = Some(now);
+        }
+        due
+    }
+}
+
+/// `then` is at most `window` before `now`. A time in the future is not.
+fn within(then: Option<u64>, now: u64, window: Duration) -> bool {
+    then.and_then(|t| now.checked_sub(t))
+        .is_some_and(|age| u128::from(age) <= window.as_nanos())
 }
 
 /// One watchdog pass over the default [`PinLayout`].
 ///
-/// Holds `run_dir/lock` while it decides and unpins, so a daemon cannot
-/// start (and adopt links) in the middle; if the lock is held, the daemon
-/// is alive and nothing happens. Liveness is `pidfd_open` on the pid in
+/// Holds `run_dir/lock` while it decides on a dead daemon and unpins, so a
+/// daemon cannot start (and adopt links) in the middle. A running daemon
+/// holds the lock, and a starting one waits for it only so long, so a live
+/// daemon is looked at without it. Liveness is `pidfd_open` on the pid in
 /// `run_dir/trueroot.pid`, whose recorded starttime must match the process
-/// (see [`daemon_alive`]).
+/// (see [`Daemon`]).
 ///
 /// On unpin it removes every link directory and logs at ERR
 /// `trueroot watchdog: daemon dead for {N}s; links unpinned; host UNPROTECTED (fail open)`.
 pub fn run_once(cfg: &Config) -> io::Result<WatchdogAction> {
     let pins = PinLayout::default();
-    if !pins.link_dirs().iter().any(|d| d.exists()) {
+    let links = pins.link_dirs().iter().any(|d| d.exists());
+    let pid_path = cfg.pid_path();
+    if !links && !daemon_alive(&pid_path) {
         log::info!("trueroot watchdog: no pinned links");
         return Ok(WatchdogAction::Nothing);
     }
@@ -63,25 +269,48 @@ pub fn run_once(cfg: &Config) -> io::Result<WatchdogAction> {
     secure::ensure_dir(&cfg.run_dir, secure::ROOT_UID)?;
     let lock = secure::open_lock(&cfg.lock_path(), secure::ROOT_UID)?;
     match lock.try_lock() {
-        Ok(()) => {}
-        Err(fs::TryLockError::WouldBlock) => {
-            log::info!(
-                "trueroot watchdog: daemon holds {}",
-                cfg.lock_path().display()
-            );
-            return Ok(WatchdogAction::Nothing);
+        Ok(()) => {
+            let daemon = Daemon::open(&pid_path).map_or(DaemonState::Dead, |d| d.state());
+            if daemon.is_dead() {
+                return check_dead(cfg, &pins, links, daemon);
+            }
+            drop(lock);
         }
+        Err(fs::TryLockError::WouldBlock) => {}
         Err(fs::TryLockError::Error(e)) => return Err(e),
     }
+    check_live(cfg, &pins, links)
+}
 
+/// The caller holds `run_dir/lock`.
+fn check_dead(
+    cfg: &Config,
+    pins: &PinLayout,
+    links: bool,
+    daemon: DaemonState,
+) -> io::Result<WatchdogAction> {
     let timeout = Duration::from_secs(cfg.heartbeat_timeout_s);
-    let age = heartbeat_age(&pins)?;
-    let alive = daemon_alive(&cfg.pid_path());
-    let second_read_stale = heartbeat_age(&pins)? > timeout;
-    let action = decide(age, timeout, alive, second_read_stale);
+    // An unreadable map reads as "never beat": silent since boot.
+    let read = || {
+        read_heartbeat(&pins.maps().join(maps::HEARTBEAT)).unwrap_or_else(|e| {
+            log::warn!("trueroot watchdog: reading {}: {e}", maps::HEARTBEAT);
+            0
+        })
+    };
+    let first = read();
+    let beat = read();
+    let silent = Duration::from_nanos(boottime_ns()?.saturating_sub(beat));
+    let look = Look {
+        links,
+        daemon,
+        silent: Some(silent),
+        beating: beat != first,
+        resumed: false,
+    };
+    let action = decide(&look, timeout, &Recent::default());
     log::info!(
-        "trueroot watchdog: heartbeat age {}s, timeout {}s, daemon alive {alive}: {action:?}",
-        age.as_secs(),
+        "trueroot watchdog: heartbeat age {}s, timeout {}s, daemon {daemon:?}: {action:?}",
+        silent.as_secs(),
         timeout.as_secs()
     );
     if action == WatchdogAction::Unpin {
@@ -90,20 +319,201 @@ pub fn run_once(cfg: &Config) -> io::Result<WatchdogAction> {
         }
         log::error!(
             "trueroot watchdog: daemon dead for {}s; links unpinned; host UNPROTECTED (fail open)",
-            age.as_secs()
+            silent.as_secs()
         );
     }
     Ok(action)
 }
 
-/// Age of `HEARTBEAT[0]`. A missing or unreadable map, or a beat of 0,
-/// reads as "never beat" (age = time since boot).
-fn heartbeat_age(pins: &PinLayout) -> io::Result<Duration> {
-    let beat = read_heartbeat(&pins.maps().join(maps::HEARTBEAT)).unwrap_or_else(|e| {
-        log::warn!("trueroot watchdog: reading {}: {e}", maps::HEARTBEAT);
-        0
-    });
-    Ok(Duration::from_nanos(boottime_ns()?.saturating_sub(beat)))
+/// A daemon that is alive: is it frozen? Sleeps for [`LOOK`] only when the
+/// first glance is suspicious.
+fn check_live(cfg: &Config, pins: &PinLayout, links: bool) -> io::Result<WatchdogAction> {
+    let Some(daemon) = Daemon::open(&cfg.pid_path()) else {
+        // Taking over from a daemon that just died.
+        log::info!("trueroot watchdog: a daemon is starting");
+        return Ok(WatchdogAction::Nothing);
+    };
+    let timeout = Duration::from_secs(cfg.heartbeat_timeout_s);
+    // Without links (tier Tx) nothing beats, and a map left by an earlier
+    // daemon says nothing about this one.
+    let beat = || {
+        links
+            .then(|| read_heartbeat(&pins.maps().join(maps::HEARTBEAT)).ok())
+            .flatten()
+    };
+    let started = daemon.started_ns();
+    let silent = |beat: Option<u64>| -> io::Result<Option<Duration>> {
+        let now = boottime_ns()?;
+        Ok(beat.map(|b| Duration::from_nanos(now.saturating_sub(b.max(started)))))
+    };
+
+    let path = History::path(cfg);
+    let before = History::load(&path);
+    let mut history = before.clone();
+
+    let first = beat();
+    let mut look = Look {
+        links,
+        daemon: daemon.state(),
+        silent: silent(first)?,
+        beating: false,
+        resumed: false,
+    };
+    if look.daemon == DaemonState::Stopped || look.silent.is_some_and(|s| s > timeout) {
+        std::thread::sleep(LOOK);
+        let last = beat();
+        let then = daemon.state();
+        if then != look.daemon && !then.is_dead() {
+            look.daemon = DaemonState::Running;
+        } else {
+            look.daemon = then;
+        }
+        look.beating = last != first;
+        look.silent = silent(last)?;
+    }
+    if look.daemon.is_dead() {
+        // Unpinning needs the lock: the next pass's business.
+        log::info!("trueroot watchdog: the daemon has just exited");
+        return Ok(WatchdogAction::Nothing);
+    }
+    look.resumed = history.slept(suspended_ns()?);
+
+    let now = boottime_ns()?;
+    let mut action = decide(&look, timeout, &history.recent(now));
+    let stopped = look.daemon == DaemonState::Stopped;
+    let event_due = history.note(action, stopped, now);
+    if history != before
+        && let Err(e) = history.save(&path)
+    {
+        log::warn!("trueroot watchdog: writing {}: {e}", path.display());
+        // A restart that is not on record would be repeated on every pass.
+        if action == WatchdogAction::Restart {
+            action = if stopped {
+                WatchdogAction::Resume
+            } else {
+                WatchdogAction::Alert
+            };
+        }
+    }
+    let seconds = look.silent.map_or(0, |s| s.as_secs());
+    if action == WatchdogAction::Nothing {
+        log::info!(
+            "trueroot watchdog: daemon {:?}, heartbeat age {seconds}s, timeout {}s: {action:?}",
+            look.daemon,
+            timeout.as_secs()
+        );
+        return Ok(action);
+    }
+
+    let what = report(look.daemon, action, seconds);
+    log::error!("trueroot watchdog: {what}");
+    let signal = match action {
+        WatchdogAction::Resume => Some(libc::SIGCONT),
+        // Not SIGTERM: a stopped or hung daemon does not handle it, and a
+        // clean stop would unpin the links the next daemon adopts.
+        WatchdogAction::Restart => Some(libc::SIGKILL),
+        _ => None,
+    };
+    if let Some(sig) = signal
+        && let Err(e) = daemon.signal(sig)
+    {
+        log::error!("trueroot watchdog: signal {sig} to the daemon failed: {e}");
+    }
+    if event_due {
+        let tamper = match look.daemon {
+            DaemonState::Stopped | DaemonState::Traced => vec![Tamper::DaemonFrozen],
+            _ => Vec::new(),
+        };
+        publish(cfg, what, tamper);
+    }
+    Ok(action)
+}
+
+/// What the journal and the feed event say.
+fn report(daemon: DaemonState, action: WatchdogAction, silent_s: u64) -> String {
+    let what = match daemon {
+        DaemonState::Stopped => "daemon frozen (stopped by a signal)",
+        DaemonState::Traced => "daemon frozen (held by a tracer)",
+        _ => "daemon stalled (running or waiting, but not beating)",
+    };
+    let then = match action {
+        WatchdogAction::Resume => "resuming it",
+        WatchdogAction::Restart => "killing it for a restart",
+        _ => "leaving it to recover",
+    };
+    format!("{what}; last heartbeat {silent_s}s ago; {then}")
+}
+
+/// Appends a coverage event to the ECS feed and, when it is configured, the
+/// forward feed. The daemon may be writing them: every line is one
+/// `O_APPEND` write, there as here.
+fn publish(cfg: &Config, reason: String, tamper: Vec<Tamper>) {
+    let tier = fs::read(cfg.run_dir.join(status::FILE_NAME))
+        .ok()
+        .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok())
+        .and_then(|s| s["tier"].as_str().map(String::from))
+        .unwrap_or_default();
+    let now = Timestamp::now();
+    let event = Event::coverage(
+        now,
+        EventId::new_at(now),
+        Coverage {
+            status: CoverageStatus::Degraded,
+            tier,
+            tier_reasons: vec![reason],
+            tamper,
+            ..Coverage::default()
+        },
+    );
+    for dir in std::iter::once(&cfg.ecs_dir).chain(&cfg.forward_dir) {
+        if let Err(e) = append_event(dir, &event) {
+            log::warn!(
+                "trueroot watchdog: no event written to {}: {e}",
+                dir.display()
+            );
+        }
+    }
+}
+
+/// Appends `event` to the newest chunk of its (UTC) day in `dir`, which the
+/// daemon created. Starts a new line first when a full disk cut the last one
+/// short.
+fn append_event(dir: &Path, event: &Event) -> io::Result<()> {
+    let day = TimeZone::UTC.to_datetime(event.timestamp).date();
+    let n = list_chunks(dir)?
+        .iter()
+        .filter(|c| c.key.day == day)
+        .map(|c| c.key.n)
+        .max()
+        .unwrap_or(0)
+        .max(0);
+    let key = ChunkKey { day, n };
+    let (mut chunk, len) = sink::open_chunk(dir, key)?;
+    let mut line = sink::encode_line(event)?;
+    if len > 0 {
+        let mut last = [0u8];
+        File::open(dir.join(crate::ecs_chunks::chunk_name(key)))?
+            .read_exact_at(&mut last, len - 1)?;
+        if last[0] != b'\n' {
+            line.insert(0, b'\n');
+        }
+    }
+    chunk.write_all(&line)
+}
+
+/// How long the system has been suspended since boot: the difference between
+/// the clock that counts it and the one that does not.
+fn suspended_ns() -> io::Result<u64> {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `ts` is a valid, writable timespec for the duration of the call.
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let awake = (ts.tv_sec as u64) * 1_000_000_000 + ts.tv_nsec as u64;
+    Ok(boottime_ns()?.saturating_sub(awake))
 }
 
 fn read_heartbeat(pin: &Path) -> Result<u64, Box<dyn std::error::Error>> {
@@ -120,62 +530,144 @@ pub fn pid_record(pid: u32) -> io::Result<String> {
     Ok(format!("{pid} {start}\n"))
 }
 
-/// Field 22 (`starttime`) of `/proc/<pid>/stat`. The fields are counted
-/// after the last `)`, since `comm` may contain spaces and parentheses.
-fn proc_starttime(pid: u32) -> io::Result<u64> {
+/// `/proc/<pid>/stat`: the state (field 3) and the starttime (field 22).
+fn proc_stat(pid: u32) -> io::Result<(char, u64)> {
     let stat = fs::read_to_string(format!("/proc/{pid}/stat"))?;
-    parse_starttime(&stat).ok_or_else(|| io::Error::other(format!("unparsable /proc/{pid}/stat")))
+    parse_stat(&stat).ok_or_else(|| io::Error::other(format!("unparsable /proc/{pid}/stat")))
 }
 
-fn parse_starttime(stat: &str) -> Option<u64> {
-    stat.rsplit_once(')')
-        .and_then(|(_, rest)| rest.split_whitespace().nth(19))
-        .and_then(|f| f.parse().ok())
+fn proc_starttime(pid: u32) -> io::Result<u64> {
+    Ok(proc_stat(pid)?.1)
+}
+
+/// The fields are counted after the last `)`, since `comm` may contain
+/// spaces and parentheses.
+fn parse_stat(stat: &str) -> Option<(char, u64)> {
+    let (_, rest) = stat.rsplit_once(')')?;
+    let mut fields = rest.split_whitespace();
+    let state = fields.next()?.chars().next()?;
+    Some((state, fields.nth(18)?.parse().ok()?))
+}
+
+/// The process the pid file names. A `pidfd_open` pidfd pins its identity:
+/// `/proc/<pid>/stat` is read while holding it, and if the pidfd then
+/// reports the process still running, what was read belongs to that process;
+/// the starttime must match the recorded one.
+struct Daemon {
+    pid: u32,
+    /// `None` when `pidfd_open` failed other than with "no such process".
+    pidfd: Option<OwnedFd>,
+    /// `None` in a pid file without a starttime.
+    recorded: Option<u64>,
+}
+
+impl Daemon {
+    /// `None` when the file names no process, or one that is gone.
+    fn open(pid_path: &Path) -> Option<Self> {
+        let raw = fs::read_to_string(pid_path).ok()?;
+        let mut fields = raw.split_whitespace();
+        let pid = fields
+            .next()?
+            .parse::<u32>()
+            .ok()
+            .filter(|&p| p > 0 && i32::try_from(p).is_ok())?;
+        let recorded = fields.next().and_then(|s| s.parse().ok());
+
+        // SAFETY: pidfd_open(2) takes a pid and flags and returns a new fd or -1.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) };
+        let pidfd = if fd >= 0 {
+            // SAFETY: `fd` is a fresh pidfd that nothing else owns.
+            Some(unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
+        } else if io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+            return None;
+        } else {
+            None
+        };
+        Some(Self {
+            pid,
+            pidfd,
+            recorded,
+        })
+    }
+
+    fn exited(&self) -> bool {
+        let Some(pidfd) = &self.pidfd else {
+            return false;
+        };
+        let mut pfd = libc::pollfd {
+            fd: pidfd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one valid pollfd, zero timeout. A pidfd polls readable once
+        // the process has exited.
+        let ready = unsafe { libc::poll(&mut pfd, 1, 0) };
+        ready == 1 && pfd.revents & libc::POLLIN != 0
+    }
+
+    /// What cannot be read or compared counts as running, which only defers
+    /// the unpin.
+    fn state(&self) -> DaemonState {
+        let stat = proc_stat(self.pid);
+        if self.exited() {
+            return match stat {
+                Ok(('Z', start)) if self.recorded.is_none_or(|want| want == start) => {
+                    DaemonState::Zombie
+                }
+                _ => DaemonState::Dead,
+            };
+        }
+        match (stat, self.recorded) {
+            (Ok((_, got)), Some(want)) if got != want => DaemonState::Dead,
+            (Ok(('T', _)), _) => DaemonState::Stopped,
+            (Ok(('t', _)), _) => DaemonState::Traced,
+            _ => DaemonState::Running,
+        }
+    }
+
+    /// When the process started, in `CLOCK_BOOTTIME` ns; 0 when unknown.
+    fn started_ns(&self) -> u64 {
+        // SAFETY: sysconf(3) has no preconditions.
+        let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+        match (self.recorded, u64::try_from(hz)) {
+            (Some(ticks), Ok(hz)) if hz > 0 => ticks.saturating_mul(1_000_000_000 / hz),
+            _ => 0,
+        }
+    }
+
+    /// Signals the process only when it is certain to be the daemon.
+    fn signal(&self, sig: libc::c_int) -> io::Result<()> {
+        let pidfd = match &self.pidfd {
+            Some(fd) if self.recorded.is_some() && !self.state().is_dead() => fd,
+            _ => {
+                return Err(io::Error::other(
+                    "the process is not known to be the daemon",
+                ));
+            }
+        };
+        // SAFETY: pidfd_send_signal(2) with a valid pidfd, no siginfo and no
+        // flags.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                pidfd.as_raw_fd(),
+                sig,
+                std::ptr::null::<libc::siginfo_t>(),
+                0,
+            )
+        };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
 }
 
 /// True when the pid file names a live process that is the one that wrote
-/// it. A `pidfd_open` pidfd pins the process identity: `/proc/<pid>/stat`
-/// is read while holding it, and if the pidfd then reports the process
-/// still running, the starttime read belongs to that process; it must
-/// match the recorded one. A pid file without a starttime, or errors other
-/// than "no such process", count as alive, which only defers the unpin.
+/// it.
 pub(crate) fn daemon_alive(pid_path: &Path) -> bool {
-    let Ok(raw) = fs::read_to_string(pid_path) else {
-        return false;
-    };
-    let mut fields = raw.split_whitespace();
-    let Some(pid) = fields
-        .next()
-        .and_then(|p| p.parse::<u32>().ok())
-        .filter(|&p| p > 0 && i32::try_from(p).is_ok())
-    else {
-        return false;
-    };
-    let recorded: Option<u64> = fields.next().and_then(|s| s.parse().ok());
-
-    // SAFETY: pidfd_open(2) takes a pid and flags and returns a new fd or -1.
-    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid as libc::pid_t, 0) };
-    if fd < 0 {
-        return io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH);
-    }
-    // SAFETY: `fd` is a fresh pidfd that nothing else owns.
-    let pidfd = unsafe { OwnedFd::from_raw_fd(fd as RawFd) };
-    let start = proc_starttime(pid);
-    let mut pfd = libc::pollfd {
-        fd: pidfd.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    // SAFETY: one valid pollfd, zero timeout. A pidfd polls readable once
-    // the process has exited.
-    let ready = unsafe { libc::poll(&mut pfd, 1, 0) };
-    if ready == 1 && pfd.revents & libc::POLLIN != 0 {
-        return false;
-    }
-    match (recorded, start) {
-        (Some(want), Ok(got)) => want == got,
-        _ => true,
-    }
+    Daemon::open(pid_path).is_some_and(|d| !d.state().is_dead())
 }
 
 #[cfg(test)]
@@ -226,7 +718,188 @@ mod tests {
     fn starttime_parsing_survives_odd_comm() {
         // comm with spaces and a ')' must not shift the fields.
         let stat = "42 (a b) c) S 1 42 42 0 -1 4194560 0 0 0 0 0 0 0 0 20 0 1 0 98765 0 0";
-        assert_eq!(parse_starttime(stat), Some(98765));
-        assert_eq!(parse_starttime("42 (x"), None);
+        assert_eq!(parse_stat(stat), Some(('S', 98765)));
+        assert_eq!(parse_stat("42 (x"), None);
+    }
+
+    /// Kills and reaps the child however the test ends.
+    struct Child(std::process::Child);
+
+    impl Drop for Child {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn wait_state(d: &Daemon, want: DaemonState) {
+        for _ in 0..500 {
+            if d.state() == want {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("state stayed {:?}, want {want:?}", d.state());
+    }
+
+    #[test]
+    fn a_stopped_process_is_seen_resumed_and_killed() {
+        let sleeper = std::process::Command::new("sleep").arg("60").spawn();
+        let child = Child(sleeper.unwrap());
+        let (_dir, p) = pid_file(&pid_record(child.0.id()).unwrap());
+        let d = Daemon::open(&p).unwrap();
+        wait_state(&d, DaemonState::Running);
+        d.signal(libc::SIGSTOP).unwrap();
+        wait_state(&d, DaemonState::Stopped);
+        assert!(daemon_alive(&p), "a stopped daemon is alive");
+        d.signal(libc::SIGCONT).unwrap();
+        wait_state(&d, DaemonState::Running);
+        d.signal(libc::SIGSTOP).unwrap();
+        wait_state(&d, DaemonState::Stopped);
+        d.signal(libc::SIGKILL).unwrap();
+        wait_state(&d, DaemonState::Zombie);
+        assert!(!daemon_alive(&p), "a zombie is dead");
+        assert!(d.signal(libc::SIGCONT).is_err());
+        drop(child);
+        assert_eq!(d.state(), DaemonState::Dead);
+    }
+
+    #[test]
+    fn only_the_recorded_process_is_signalled() {
+        let me = std::process::id();
+        let start = proc_starttime(me).unwrap();
+        for record in [format!("{me}\n"), format!("{me} {}\n", start + 1)] {
+            let (_dir, p) = pid_file(&record);
+            // Signal 0 only checks, so a failure here is harmless.
+            assert!(Daemon::open(&p).unwrap().signal(0).is_err(), "{record:?}");
+        }
+        let (_dir, p) = pid_file(&pid_record(me).unwrap());
+        let d = Daemon::open(&p).unwrap();
+        d.signal(0).unwrap();
+        let age = boottime_ns().unwrap().checked_sub(d.started_ns()).unwrap();
+        assert!(age < 3_600_000_000_000, "this test started {age} ns ago");
+    }
+
+    const S: u64 = 1_000_000_000;
+
+    #[test]
+    fn history_counts_only_what_is_recent() {
+        use WatchdogAction::*;
+        let mut h = History::default();
+        for t in [100, 110, 120] {
+            h.note(Resume, true, t * S);
+        }
+        assert_eq!(h.recent(121 * S).thaws, 3);
+        assert_eq!(h.recent(715 * S).thaws, 1, "two are over 10 minutes old");
+        assert_eq!(h.recent(50 * S).thaws, 0, "a time in the future is ignored");
+
+        h.note(Restart, true, 130 * S);
+        let r = h.recent(131 * S);
+        assert!(r.restarted && r.thaws == 0, "{r:?}");
+        assert!(!h.recent(130 * S + 3601 * S).restarted);
+
+        let mut h = History::default();
+        for i in 1..=5 {
+            h.note(Alert, false, i * 10 * S);
+            assert_eq!(h.recent(i * 10 * S).stalled_passes, i as u32);
+        }
+        h.note(Nothing, false, 60 * S);
+        assert_eq!(
+            h.recent(60 * S).stalled_passes,
+            0,
+            "one good pass resets it"
+        );
+    }
+
+    #[test]
+    fn events_are_limited_but_a_restart_is_always_reported() {
+        use WatchdogAction::*;
+        let mut h = History::default();
+        assert!(!h.note(Nothing, false, 0));
+        assert!(h.note(Resume, true, 100 * S));
+        assert!(!h.note(Resume, true, 110 * S));
+        assert!(h.note(Restart, true, 120 * S));
+        assert!(!h.note(Alert, false, 130 * S));
+        assert!(h.note(Alert, false, 181 * S));
+    }
+
+    #[test]
+    fn sleep_is_noticed_once() {
+        let mut h = History::default();
+        assert!(!h.slept(500 * S), "the first pass has nothing to compare");
+        assert!(!h.slept(500 * S + 1000), "clock read noise");
+        assert!(h.slept(560 * S));
+        assert!(!h.slept(560 * S));
+    }
+
+    #[test]
+    fn history_survives_a_round_trip_and_a_broken_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("watchdog.json");
+        assert_eq!(History::load(&p), History::default());
+        let mut h = History::default();
+        h.note(WatchdogAction::Resume, true, 7);
+        h.save(&p).unwrap();
+        assert_eq!(History::load(&p), h);
+        fs::write(&p, "{\"thaws\": 3").unwrap();
+        assert_eq!(History::load(&p), History::default());
+    }
+
+    fn feed_cfg(dir: &Path) -> Config {
+        let cfg = Config {
+            run_dir: dir.join("run"),
+            ecs_dir: dir.join("ecs"),
+            forward_dir: Some(dir.join("forward")),
+            ..Config::default()
+        };
+        for d in [
+            &cfg.run_dir,
+            &cfg.ecs_dir,
+            cfg.forward_dir.as_ref().unwrap(),
+        ] {
+            fs::create_dir(d).unwrap();
+        }
+        cfg
+    }
+
+    #[test]
+    fn a_report_reaches_both_feeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = feed_cfg(dir.path());
+        fs::write(cfg.run_dir.join(status::FILE_NAME), r#"{"tier":"T2"}"#).unwrap();
+        publish(&cfg, "why".into(), vec![Tamper::DaemonFrozen]);
+        for d in [&cfg.ecs_dir, cfg.forward_dir.as_ref().unwrap()] {
+            let chunks = list_chunks(d).unwrap();
+            let raw = fs::read_to_string(&chunks[0].path).unwrap();
+            let e: Event = serde_json::from_str(raw.trim_end()).unwrap();
+            let c = e.lineage.unwrap().coverage.unwrap();
+            assert_eq!(c.status, CoverageStatus::Degraded);
+            assert_eq!((c.tier.as_str(), &c.tier_reasons[0][..]), ("T2", "why"));
+            assert_eq!(c.tamper, [Tamper::DaemonFrozen]);
+        }
+    }
+
+    #[test]
+    fn a_report_goes_to_the_newest_chunk_on_a_line_of_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let at: Timestamp = "2001-02-03T04:05:06Z".parse().unwrap();
+        let event = Event::coverage(at, EventId::new_at(at), Coverage::default());
+        for (name, body) in [
+            ("events-2001-02-02.7.jsonl", ""),
+            ("events-2001-02-03.9.jsonl", ""),
+            ("events-2001-02-03.10.jsonl", "{}\n{\"cut\":"),
+        ] {
+            fs::write(dir.path().join(name), body).unwrap();
+        }
+        append_event(dir.path(), &event).unwrap();
+        append_event(dir.path(), &event).unwrap();
+        let raw = fs::read_to_string(dir.path().join("events-2001-02-03.10.jsonl")).unwrap();
+        let lines: Vec<&str> = raw.lines().collect();
+        assert_eq!(lines.len(), 4, "{raw}");
+        assert_eq!(lines[1], "{\"cut\":");
+        for l in &lines[2..] {
+            serde_json::from_str::<Event>(l).unwrap();
+        }
+        assert!(raw.ends_with('\n'));
     }
 }

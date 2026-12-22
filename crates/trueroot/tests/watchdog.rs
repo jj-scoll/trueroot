@@ -2,26 +2,118 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use trueroot::config::{Config, IsoAllowCfg};
-use trueroot::watchdog::{WatchdogAction, decide};
+use trueroot::watchdog::{DaemonState, Look, Recent, WatchdogAction, decide};
 
 const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
 
+const TIMEOUT: Duration = Duration::from_secs(30);
+
+fn look(daemon: DaemonState, stale: bool, resumed: bool) -> Look {
+    Look {
+        links: true,
+        daemon,
+        silent: Some(Duration::from_secs(if stale { 40 } else { 5 })),
+        beating: false,
+        resumed,
+    }
+}
+
+/// Every heartbeat age, process state and recent resume, with no earlier
+/// freeze or restart.
 #[test]
-fn watchdog_unpins_only_when_stale_twice_and_dead() {
-    let s = Duration::from_secs;
-    // (heartbeat_age, timeout, daemon_alive, second_read_stale) -> action
+fn watchdog_decides_every_combination() {
+    use DaemonState::*;
+    use WatchdogAction::*;
+    // daemon -> [fresh, stale, fresh after a resume, stale after a resume]
     let table = [
-        ((s(40), s(30), false, true), WatchdogAction::Unpin),
-        ((s(40), s(30), true, true), WatchdogAction::Nothing),
-        ((s(40), s(30), false, false), WatchdogAction::Nothing),
-        ((s(5), s(30), false, true), WatchdogAction::Nothing),
+        (Running, [Nothing, Alert, Nothing, Nothing]),
+        (Stopped, [Resume, Resume, Nothing, Nothing]),
+        (Traced, [Nothing, Alert, Nothing, Nothing]),
+        // A dead daemon fails open on time, resume or not.
+        (Zombie, [Nothing, Unpin, Nothing, Unpin]),
+        (Dead, [Nothing, Unpin, Nothing, Unpin]),
     ];
-    for ((age, timeout, alive, stale2), want) in table {
+    for (daemon, want) in table {
+        for (i, want) in want.into_iter().enumerate() {
+            let l = look(daemon, i % 2 == 1, i >= 2);
+            assert_eq!(decide(&l, TIMEOUT, &Recent::default()), want, "{l:?}");
+        }
+    }
+}
+
+/// A beat during the look proves the daemon runs, whatever the clocks say:
+/// a paused VM or a clock jump makes a beat old, not absent.
+#[test]
+fn watchdog_leaves_a_beating_daemon_alone() {
+    for daemon in [
+        DaemonState::Running,
+        DaemonState::Stopped,
+        DaemonState::Traced,
+    ] {
+        let l = Look {
+            beating: true,
+            ..look(daemon, true, false)
+        };
+        let worst = Recent {
+            thaws: 99,
+            stalled_passes: 99,
+            restarted: false,
+        };
+        assert_eq!(decide(&l, TIMEOUT, &worst), WatchdogAction::Nothing);
+    }
+}
+
+/// Without links, or with an unreadable heartbeat, only a stopped daemon is
+/// certain to be frozen: at tier Tx a healthy one never beats.
+#[test]
+fn watchdog_without_a_heartbeat_acts_only_on_stopped_or_dead() {
+    use DaemonState::*;
+    use WatchdogAction::*;
+    for (links, daemon, want) in [
+        (false, Running, Nothing),
+        (false, Traced, Nothing),
+        (false, Stopped, Resume),
+        (false, Dead, Nothing),
+        (true, Running, Nothing),
+        (true, Traced, Nothing),
+        (true, Stopped, Resume),
+        (true, Dead, Unpin),
+    ] {
+        let l = Look {
+            links,
+            silent: None,
+            ..look(daemon, true, false)
+        };
+        assert_eq!(decide(&l, TIMEOUT, &Recent::default()), want, "{l:?}");
+    }
+}
+
+#[test]
+fn watchdog_restarts_rarely() {
+    use DaemonState::*;
+    use WatchdogAction::*;
+    let recent = |thaws, stalled_passes, restarted| Recent {
+        thaws,
+        stalled_passes,
+        restarted,
+    };
+    for (daemon, r, want) in [
+        // Paused again after three resumes: a new process.
+        (Stopped, recent(2, 0, false), Resume),
+        (Stopped, recent(3, 0, false), Restart),
+        (Stopped, recent(3, 0, true), Resume),
+        // Slow, hung or traced: about five minutes of silence first.
+        (Running, recent(0, 29, false), Alert),
+        (Running, recent(0, 30, false), Restart),
+        (Running, recent(0, 30, true), Alert),
+        (Traced, recent(0, 30, false), Restart),
+        (Traced, recent(0, 30, true), Alert),
+    ] {
         assert_eq!(
-            decide(age, timeout, alive, stale2),
+            decide(&look(daemon, true, false), TIMEOUT, &r),
             want,
-            "decide({age:?}, {timeout:?}, alive={alive}, second_read_stale={stale2})"
+            "{daemon:?} {r:?}"
         );
     }
 }
