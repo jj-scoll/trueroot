@@ -82,13 +82,23 @@ const GATE_MAX: usize = 128 - 4 - 2;
 /// one costs a lookup per catalogued name on every refresh.
 pub const GLOB_MAX: usize = 128;
 
+/// Most directory entries the `*`s of one search path or script examine per
+/// home, all their directories together. [`GLOB_MAX`] limits the result;
+/// this limits the work, whatever a user puts in the directory.
+pub const GLOB_SCAN_MAX: usize = 1024;
+
+/// Longest time one refresh spends in one user's home. Following a chain of
+/// long symlinks takes from a millisecond to a tenth of a second, so limits
+/// on numbers alone would not do. An ordinary home takes milliseconds.
+pub const HOME_TIME_MAX: Duration = Duration::from_secs(2);
+
 /// Most `CATALOGUE_INODE` rows the files found through one user's home may
-/// take, so that one user cannot fill the map for the others. Also the most
-/// `WEB_UNITS` rows for files in all homes together.
+/// take, so that one user cannot fill the map for the others.
 pub const HOME_ROWS_MAX: usize = 256;
 
-/// Most messages in [`ResolvedCatalogue::rejected`] about files found
-/// through one user's home. Every refresh compares them with the last ones.
+/// Most messages in [`ResolvedCatalogue::rejected`] about single files found
+/// through one user's home; each limit that is hit adds one of its own.
+/// Every refresh compares them with the last ones.
 pub const HOME_REJECTS_MAX: usize = 64;
 
 /// Most `CATALOGUE_INODE` rows in all: half the map (`trueroot-ebpf`
@@ -629,6 +639,40 @@ pub fn gate_token<'a>(argv: &[&'a [u8]]) -> Option<&'a [u8]> {
 // ---------------------------------------------------------------------------
 // Resolution
 
+/// Filesystem time spent per user's home in one [`resolve`].
+#[derive(Default)]
+struct HomeTime(BTreeMap<PathBuf, Duration>);
+
+impl HomeTime {
+    /// Runs `f`, which reads files in `home`, or returns `None` when that
+    /// home has used up [`HOME_TIME_MAX`]. Passing it is reported once.
+    /// Paths outside homes (`None`) are root's and have no limit.
+    fn run<T>(
+        &mut self,
+        home: Option<&Path>,
+        rejected: &mut Vec<String>,
+        f: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let Some(home) = home else { return Some(f()) };
+        let before = self.0.get(home).copied().unwrap_or_default();
+        if before > HOME_TIME_MAX {
+            return None;
+        }
+        let started = Instant::now();
+        let out = f();
+        let spent = before + started.elapsed();
+        if spent > HOME_TIME_MAX {
+            rejected.push(format!(
+                "{}: searching this home took over {} s; the rest is not searched",
+                home.display(),
+                HOME_TIME_MAX.as_secs()
+            ));
+        }
+        self.0.insert(home.to_owned(), spent);
+        Some(out)
+    }
+}
+
 /// Expands a search path or script pattern. A `*` component matches every
 /// subdirectory (following symlinks) whose name does not start with `.`;
 /// a directory that cannot be listed contributes nothing.
@@ -636,11 +680,18 @@ pub fn gate_token<'a>(argv: &[&'a [u8]]) -> Option<&'a [u8]> {
 /// A `*` right after a `home` component (`/home/*/.local/bin`) matches a
 /// user's home, and each result carries that home: [`resolve`] drops a file
 /// found there that resolves outside it unless the target is root-controlled.
-/// A later `*` gives at most [`GLOB_MAX`] directories per home; a cut is
+/// A later `*` gives at most [`GLOB_MAX`] directories per home, and all of
+/// them together read at most [`GLOB_SCAN_MAX`] entries per home; a cut is
 /// added to `rejected`.
-fn expand(pattern: &str, rejected: &mut Vec<String>) -> Vec<(PathBuf, Option<PathBuf>)> {
+fn expand(
+    pattern: &str,
+    time: &mut HomeTime,
+    rejected: &mut Vec<String>,
+) -> Vec<(PathBuf, Option<PathBuf>)> {
     let mut out = vec![(PathBuf::from("/"), None)];
     let mut prev = "";
+    // Entries read per home; one past the limit once the cut is reported.
+    let mut scanned: BTreeMap<Option<PathBuf>, usize> = BTreeMap::new();
     for comp in pattern.split('/').filter(|c| !c.is_empty()) {
         if comp != "*" {
             out.iter_mut().for_each(|(p, _)| p.push(comp));
@@ -652,18 +703,41 @@ fn expand(pattern: &str, rejected: &mut Vec<String>) -> Vec<(PathBuf, Option<Pat
         let users = matches!(prev, "home" | "per-user");
         let mut given: BTreeMap<&Option<PathBuf>, usize> = BTreeMap::new();
         for (base, home) in &out {
-            let rd = match fs::read_dir(base) {
-                Ok(rd) => rd,
-                Err(e) => {
-                    log::debug!("catalogue: skipping {}: {e}", base.display());
+            let scanned = scanned.entry(home.clone()).or_default();
+            if *scanned > GLOB_SCAN_MAX {
+                continue;
+            }
+            let rd = match time.run(home.as_deref(), rejected, || fs::read_dir(base)) {
+                None => continue,
+                Some(Ok(rd)) => rd,
+                Some(Err(e)) => {
+                    log::debug!("catalogue: skipping {base:?}: {e}");
                     continue;
                 }
             };
-            let mut names: Vec<_> = rd
+            // The limit applies before the stat in `is_dir` and the sort.
+            let left = if users {
+                usize::MAX
+            } else {
+                GLOB_SCAN_MAX - *scanned
+            };
+            let mut read: Vec<_> = rd.take(left.saturating_add(1)).collect();
+            if !users {
+                *scanned += read.len();
+            }
+            if read.len() > left {
+                read.truncate(left);
+                rejected.push(format!(
+                    "{pattern}: more than {GLOB_SCAN_MAX} entries at {}; the rest are not searched",
+                    base.display()
+                ));
+            }
+            let mut names: Vec<_> = read
+                .into_iter()
                 .filter_map(Result::ok)
                 .filter(|d| !d.file_name().as_bytes().starts_with(b"."))
                 .map(|d| d.path())
-                .filter(|p| p.is_dir())
+                .filter(|p| time.run(home.as_deref(), rejected, || p.is_dir()) == Some(true))
                 .collect();
             names.sort();
             if !users {
@@ -749,8 +823,7 @@ struct Resolver<'a> {
     rooted: BTreeSet<InodeKey>,
     /// Rows made per home, against [`HOME_ROWS_MAX`].
     home_rows: BTreeMap<PathBuf, usize>,
-    /// `WEB_UNITS` rows for files found through any home.
-    home_units: usize,
+    time: HomeTime,
     /// Messages per home, against [`HOME_REJECTS_MAX`].
     home_rejects: BTreeMap<PathBuf, usize>,
     /// [`INODE_ROWS_MAX`] was reached and reported.
@@ -770,21 +843,25 @@ impl Resolver<'_> {
         entry: CatalogueEntry,
         trust: bool,
     ) -> Option<Lookup> {
-        // Most names are absent from most directories. One lstat finds that
-        // out; canonicalize would read every parent first.
-        if matches!(fs::symlink_metadata(&path), Err(e) if e.kind() == io::ErrorKind::NotFound) {
-            return None;
-        }
-        let canon = match fs::canonicalize(&path) {
-            Ok(c) => c,
+        let (time, rejected) = (&mut self.time, &mut self.out.rejected);
+        let found = time.run(home, rejected, || {
+            // Most names are absent from most directories. One lstat finds
+            // that out; canonicalize would read every parent first.
+            fs::symlink_metadata(&path)?;
+            let canon = fs::canonicalize(&path)?;
+            let canon_trusted = trusted_path(&canon);
+            let rooted = canon_trusted && trusted_path(&path);
+            Ok::<_, io::Error>((canon, canon_trusted, rooted))
+        })?;
+        let (canon, canon_trusted, rooted) = match found {
+            Ok(f) => f,
             Err(e) => {
                 if e.kind() != io::ErrorKind::NotFound {
-                    log::debug!("catalogue: {}: {e}", path.display());
+                    log::debug!("catalogue: {path:?}: {e}");
                 }
                 return None;
             }
         };
-        let canon_trusted = trusted_path(&canon);
         if let Some(home) = home
             && !canon_trusted
             && !fs::canonicalize(home).is_ok_and(|h| canon.starts_with(h))
@@ -799,7 +876,6 @@ impl Resolver<'_> {
             self.reject(Some(home), msg);
             return None;
         }
-        let rooted = canon_trusted && trusted_path(&path);
         Some(Lookup {
             owner: owner.to_owned(),
             path,
@@ -820,6 +896,18 @@ impl Resolver<'_> {
             let msg = format!(
                 "{owner}: {} -> {} is on a path a non-root user controls; \
                  PKG_MANAGER is only granted to root-controlled files",
+                lookup.display(),
+                canon.display()
+            );
+            self.reject(l.home.as_deref(), msg);
+            return;
+        }
+        if !l.units.is_empty() && !l.rooted {
+            // A runtime's own exec is not WEB_SPAWN, so a user's link to a
+            // shell would hide that shell inside the unit.
+            let msg = format!(
+                "{owner}: {} -> {} is on a path a non-root user controls; an entry \
+                 with units only takes root-controlled files",
                 lookup.display(),
                 canon.display()
             );
@@ -864,7 +952,7 @@ impl Resolver<'_> {
                     return;
                 }
                 Err(e) => {
-                    log::warn!("catalogue: statfs {}: {e}", canon.display());
+                    log::warn!("catalogue: statfs {canon:?}: {e}");
                     return;
                 }
             }
@@ -874,14 +962,14 @@ impl Resolver<'_> {
                 match self.mounts.key(&stx) {
                     Ok(key) => key,
                     Err(e) => {
-                        log::warn!("catalogue: {}: {e}", canon.display());
+                        log::warn!("catalogue: {canon:?}: {e}");
                         return;
                     }
                 }
             }
             Ok(_) => return,
             Err(e) => {
-                log::debug!("catalogue: {}: {e}", canon.display());
+                log::debug!("catalogue: {canon:?}: {e}");
                 return;
             }
         };
@@ -984,21 +1072,7 @@ impl Resolver<'_> {
             let Some(k) = WebUnitKey::new(key, u) else {
                 continue;
             };
-            let new = !self.out.web_units.contains_key(&k);
-            if new && l.home.is_some() {
-                if self.home_units >= HOME_ROWS_MAX {
-                    let msg = format!(
-                        "WEB_UNITS: {HOME_ROWS_MAX} (exe, unit) rows are for files in homes; \
-                         the rest are left out"
-                    );
-                    if !self.out.rejected.contains(&msg) {
-                        self.out.rejected.push(msg);
-                    }
-                    return;
-                }
-                self.home_units += 1;
-            }
-            if new && self.out.web_units.len() >= WEB_UNITS_MAX {
+            if !self.out.web_units.contains_key(&k) && self.out.web_units.len() >= WEB_UNITS_MAX {
                 let msg = format!(
                     "{}: WEB_UNITS holds {WEB_UNITS_MAX} (exe, unit) rows; the rest are left out",
                     l.owner
@@ -1059,12 +1133,17 @@ pub fn resolve(file: &CatalogueFile) -> io::Result<ResolvedCatalogue> {
     let mounts = Mounts::read()?;
     let mut seen = BTreeSet::new();
     let mut cut = Vec::new();
-    let dirs: Vec<(PathBuf, Option<PathBuf>)> = file
-        .search_paths
-        .iter()
-        .flat_map(|p| expand(p, &mut cut))
-        .filter(|(d, _)| d.is_dir() && seen.insert(d.clone()))
-        .collect();
+    let mut time = HomeTime::default();
+    let mut dirs: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
+    for pattern in &file.search_paths {
+        for (d, home) in expand(pattern, &mut time, &mut cut) {
+            if time.run(home.as_deref(), &mut cut, || d.is_dir()) == Some(true)
+                && seen.insert(d.clone())
+            {
+                dirs.push((d, home));
+            }
+        }
+    }
     let mut r = Resolver {
         mounts: &mounts,
         out: ResolvedCatalogue {
@@ -1073,7 +1152,7 @@ pub fn resolve(file: &CatalogueFile) -> io::Result<ResolvedCatalogue> {
         },
         rooted: BTreeSet::new(),
         home_rows: BTreeMap::new(),
-        home_units: 0,
+        time,
         home_rejects: BTreeMap::new(),
         full: false,
     };
@@ -1104,7 +1183,7 @@ pub fn resolve(file: &CatalogueFile) -> io::Result<ResolvedCatalogue> {
             }
         }
         for pattern in &e.scripts {
-            for (p, home) in expand(pattern, &mut r.out.rejected) {
+            for (p, home) in expand(pattern, &mut r.time, &mut r.out.rejected) {
                 lookups.extend(r.lookup(&e.id, p, home.as_deref(), base, trust));
             }
         }
@@ -1160,6 +1239,10 @@ pub fn resolve(file: &CatalogueFile) -> io::Result<ResolvedCatalogue> {
     let (rooted, user): (Vec<_>, Vec<_>) = lookups.into_iter().partition(|l| l.rooted);
     for l in rooted.iter().chain(&user) {
         r.add_file(l);
+    }
+    // Users choose these file names, and the messages go to the log.
+    for m in &mut r.out.rejected {
+        *m = m.replace(char::is_control, "?");
     }
     Ok(r.out)
 }

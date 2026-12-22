@@ -3,6 +3,7 @@
 //! BPF or `/sys/fs/bpf`.
 
 use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::fs;
 use std::io;
 use std::os::unix::fs::{PermissionsExt, symlink};
@@ -533,60 +534,102 @@ fn unit_entries_are_web_runtimes_by_executable_only() {
 /// interpreter row on the same file (node) is kept.
 #[test]
 fn unit_entry_resolves_to_web_unit_rows_only() {
-    let root = tempfile::tempdir().unwrap();
-    let java = root.path().join("bin/java");
-    let node = root.path().join("bin/node");
-    write_exe(&java, "#!/bin/sh\n");
-    write_exe(&node, "#!/bin/sh\n");
-    let text = format!(
+    let Some(sys) = root_controlled_exe() else {
+        eprintln!("skipping: no root-controlled executable on this host");
+        return;
+    };
+    let entries = format!(
         r#"
-search_paths = ["{}/bin"]
-[[interpreter]]
-class = "node"
-exe = ["node"]
+search_paths = ["{}"]
 [[entry]]
 id = "tomcat"
 tags = ["WEB_RUNTIME"]
-exe = ["java"]
+scripts = ["{}"]
 units = ["tomcat10.service", "tomcat9.service"]
 [[entry]]
 id = "app"
 tags = ["WEB_RUNTIME"]
-exe = ["node"]
+exe = [{:?}]
 units = ["app.service"]
 "#,
-        root.path().display()
+        sys.parent().unwrap().display(),
+        sys.display(),
+        sys.file_name().unwrap()
     );
-    let r = resolve(&CatalogueFile::parse(&text).unwrap()).unwrap();
-    let (jk, nk) = (key_of(&java), key_of(&node));
-    assert!(!r.inode.contains_key(&jk), "{:?}", r.inode);
-    assert_eq!(r.inode[&nk].0.interp_class, interp::NODE);
-    assert_eq!(r.inode[&nk].0.self_tags, 0);
-    let rows: Vec<_> = r.web_units.iter().map(|(k, e)| (*k, *e)).collect();
-    let want = |k, u: &str, id| (WebUnitKey::new(k, u).unwrap(), entry(id, tags::WEB_RUNTIME));
+    let interpreter = format!(
+        "[[interpreter]]\nclass = \"node\"\nexe = [{:?}]\n",
+        sys.file_name().unwrap()
+    );
+    let key = key_of(&sys);
+    let want = |u: &str, id| {
+        (
+            WebUnitKey::new(key, u).unwrap(),
+            entry(id, tags::WEB_RUNTIME),
+        )
+    };
     let mut expect = vec![
-        want(jk, "tomcat10.service", 1),
-        want(jk, "tomcat9.service", 1),
-        want(nk, "app.service", 2),
+        want("tomcat10.service", 1),
+        want("tomcat9.service", 1),
+        want("app.service", 2),
     ];
     expect.sort_by_key(|(k, _)| *k);
-    assert_eq!(rows, expect);
-    assert_eq!(r.entry("tomcat").unwrap().self_tags, tags::WEB_RUNTIME);
-    assert!(r.rejected.is_empty(), "{:?}", r.rejected);
+    for (text, interps) in [(entries.clone(), 0), (entries + &interpreter, 1)] {
+        let r = resolve(&CatalogueFile::parse(&text).unwrap()).unwrap();
+        assert_eq!(r.inode.len(), interps, "{:?}", r.inode);
+        for (e, _) in r.inode.values() {
+            assert_eq!((e.interp_class, e.self_tags), (interp::NODE, 0));
+        }
+        let rows: Vec<_> = r.web_units.iter().map(|(k, e)| (*k, *e)).collect();
+        assert_eq!(rows, expect);
+        assert_eq!(r.entry("tomcat").unwrap().self_tags, tags::WEB_RUNTIME);
+        assert!(r.rejected.is_empty(), "{:?}", r.rejected);
+    }
+}
+
+/// What a runtime's unit starts is WEB_SPAWN unless it is a runtime itself,
+/// so a user who could name the file (`~/.local/bin/java -> bash`, or a file
+/// of their own) could hide a shell. Only a root-controlled file, found by a
+/// root-controlled path, is a runtime in a unit.
+#[test]
+fn unit_entries_take_only_root_controlled_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let bin = |u: &str| tmp.path().join("home").join(u).join(".local/bin");
+    write_exe(&bin("alice").join("java"), "x");
+    let mut users = vec!["alice"];
+    if let Some(sys) = root_controlled_exe() {
+        fs::create_dir_all(bin("mallory")).unwrap();
+        symlink(&sys, bin("mallory").join("java")).unwrap();
+        users.push("mallory");
+    }
+    let r = resolve(&shipped_under(tmp.path())).unwrap();
+    assert!(r.web_units.is_empty(), "{:?}", r.web_units);
+    assert!(r.inode.is_empty(), "{:?}", r.inode);
+    for u in users {
+        let from = format!("tomcat: {}", bin(u).join("java").display());
+        assert!(
+            r.rejected
+                .iter()
+                .any(|m| m.starts_with(&from) && m.contains("root-controlled")),
+            "{u}: {:?}",
+            r.rejected
+        );
+    }
 }
 
 /// Rows past `WEB_UNITS_MAX` are left out and reported, never a failed
 /// apply.
 #[test]
 fn web_unit_rows_past_the_cap_are_rejected() {
-    let root = tempfile::tempdir().unwrap();
-    write_exe(&root.path().join("bin/java"), "#!/bin/sh\n");
+    let Some(sys) = root_controlled_exe() else {
+        eprintln!("skipping: no root-controlled executable on this host");
+        return;
+    };
     let units: Vec<String> = (0..WEB_UNITS_MAX + 3)
         .map(|i| format!("\"u{i}.service\""))
         .collect();
     let text = format!(
-        "search_paths = [\"{}/bin\"]\n[[entry]]\nid = \"tomcat\"\ntags = [\"WEB_RUNTIME\"]\nexe = [\"java\"]\nunits = [{}]\n",
-        root.path().display(),
+        "[[entry]]\nid = \"tomcat\"\ntags = [\"WEB_RUNTIME\"]\nscripts = [\"{}\"]\nunits = [{}]\n",
+        sys.display(),
         units.join(", ")
     );
     let r = resolve(&CatalogueFile::parse(&text).unwrap()).unwrap();
@@ -1443,23 +1486,122 @@ fn rejections_are_capped_per_home() {
     assert!(r.inode.is_empty());
 }
 
-/// `java` in a user's version directories gets a row per shipped unit.
-/// Files in homes take at most `HOME_ROWS_MAX` of the `WEB_UNITS` rows, a
-/// quarter of the map, so a refresh that replaces them all still fits.
+/// A user can fill a directory with any number of entries, or link many
+/// directories to one large one. The `*`s of one pattern examine at most
+/// `GLOB_SCAN_MAX` entries per home, and say so when they stop.
 #[test]
-fn web_unit_rows_from_homes_are_capped() {
-    assert!(2 * catalogue::HOME_ROWS_MAX <= WEB_UNITS_MAX / 2);
+fn entries_examined_are_capped_per_home() {
     let tmp = tempfile::tempdir().unwrap();
-    for v in 0..catalogue::GLOB_MAX {
-        let java = format!("home/alice/.nvm/versions/node/v{v}/bin/java");
-        write_exe(&tmp.path().join(java), "x");
+    let home = |u: &str| tmp.path().join("home").join(u);
+    let fill = |dir: &Path, n: usize| {
+        fs::create_dir_all(dir).unwrap();
+        for i in 0..n {
+            fs::write(dir.join(format!("f{i}")), "").unwrap();
+        }
+    };
+    // Not one directory among them, so the limit on results never applies.
+    let node = home("alice").join(".nvm/versions/node");
+    fill(&node, catalogue::GLOB_SCAN_MAX + 1);
+    // Exactly at the limit is not a cut.
+    let full = home("carol").join(".nvm/versions/node");
+    fill(&full, catalogue::GLOB_SCAN_MAX);
+    // 128 links to one directory: each is small enough, together they are not.
+    fill(&home("bob").join("big"), 100);
+    let packages = home("bob").join(".volta/tools/image/packages");
+    fs::create_dir_all(&packages).unwrap();
+    for i in 0..catalogue::GLOB_MAX {
+        symlink(home("bob").join("big"), packages.join(format!("p{i}"))).unwrap();
     }
+    let last = home("zoe").join(".nvm/versions/node/v1/bin/claude");
+    write_exe(&last, "x");
     let r = resolve(&shipped_under(tmp.path())).unwrap();
-    assert_eq!(r.web_units.len(), catalogue::HOME_ROWS_MAX);
-    let told = |m: &&String| m.contains("WEB_UNITS");
-    assert_eq!(
-        r.rejected.iter().filter(told).count(),
-        1,
+    let told: Vec<_> = r
+        .rejected
+        .iter()
+        .filter(|m| m.contains("more than 1024 entries"))
+        .collect();
+    let of = |p: &str| told.iter().filter(|m| m.contains(p)).count();
+    let search = ("node/*/bin: ", "packages/*/*/bin: ");
+    assert_eq!(of(search.0), 1, "{:?}", r.rejected);
+    assert_eq!(of(search.1), 1, "{:?}", r.rejected);
+    assert_eq!(of("/home/carol/"), 0, "{:?}", r.rejected);
+    assert_eq!(row(&r, &last), Some(("claude", tags::AGENT)));
+}
+
+/// A chain of long symlinks takes milliseconds to follow, and a user can
+/// point every name, or every version directory, at one. The time spent on
+/// one home is limited; the next home is still searched.
+#[test]
+fn time_spent_on_one_home_is_capped() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = |u: &str| tmp.path().join("home").join(u);
+    let f = shipped_under(tmp.path());
+    // `mallory`: every name in 32 versions. `eve`: 128 empty versions.
+    for (user, versions, names) in [("eve", 128, false), ("mallory", 32, true)] {
+        let chain = home(user).join("c");
+        fs::create_dir_all(chain.join("a")).unwrap();
+        fs::create_dir_all(chain.join("x/bin")).unwrap();
+        let mut prev = "x".to_owned();
+        for i in 0..36 {
+            let link = format!("l{i}");
+            symlink(format!("{}{prev}", "a/../".repeat(800)), chain.join(&link)).unwrap();
+            prev = link;
+        }
+        let slow = chain.join(&prev);
+        let node = home(user).join(".nvm/versions/node");
+        fs::create_dir_all(&node).unwrap();
+        let bin = home(user).join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        for name in f
+            .entries
+            .iter()
+            .flat_map(|e| &e.exe)
+            .collect::<BTreeSet<_>>()
+        {
+            symlink(&slow, bin.join(name)).unwrap();
+        }
+        for v in 0..versions {
+            let version = node.join(format!("v{v}"));
+            if names {
+                fs::create_dir_all(&version).unwrap();
+                symlink(&bin, version.join("bin")).unwrap();
+            } else {
+                symlink(&slow, version).unwrap();
+            }
+        }
+    }
+    let last = home("zoe").join(".local/bin/claude");
+    write_exe(&last, "x");
+    let r = resolve(&f).unwrap();
+    for user in ["eve", "mallory"] {
+        let told = format!("home/{user}: searching this home took over 2 s");
+        assert_eq!(
+            r.rejected.iter().filter(|m| m.contains(&told)).count(),
+            1,
+            "{:?}",
+            r.rejected
+        );
+    }
+    assert_eq!(row(&r, &last), Some(("claude", tags::AGENT)));
+}
+
+/// A user chooses the names of version directories, and the messages go to
+/// the log: a newline in one must not start a line of its own.
+#[test]
+fn rejections_hold_no_control_characters() {
+    let tmp = tempfile::tempdir().unwrap();
+    let other = tmp.path().join("home/bob/tools/thing");
+    write_exe(&other, "x");
+    let dir = other.parent().unwrap();
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o777)).unwrap();
+    let node = tmp.path().join("home/mallory/.nvm/versions/node");
+    let bin = node.join("v1\ncatalogue: forged\x1b[2K/bin");
+    fs::create_dir_all(&bin).unwrap();
+    symlink(&other, bin.join("claude")).unwrap();
+    let r = resolve(&shipped_under(tmp.path())).unwrap();
+    assert_eq!(r.rejected.len(), 1, "{:?}", r.rejected);
+    assert!(
+        !r.rejected[0].contains(char::is_control),
         "{:?}",
         r.rejected
     );
@@ -1547,6 +1689,8 @@ fn shipped_agents_flag_their_documented_spellings() {
     ] {
         assert!(shipped_flag(&r, id, flag), "{id} {flag}");
     }
+    // Keeps Copilot working until the task is done; approvals stay on.
+    assert!(!shipped_flag(&r, "copilot", "--autopilot"));
 }
 
 /// `copilot` is also the AWS Copilot CLI, `goose` a database migration
@@ -1610,7 +1754,8 @@ fn colliding_agents_are_tagged_by_their_own_paths() {
 }
 
 /// DET-6: servers whose packages name their unit and executable, matched
-/// like Tomcat. Nothing outside the unit is tagged.
+/// like Tomcat. The files here are the test's own, so each is found and then
+/// refused; `unit_entry_resolves_to_web_unit_rows_only` covers the rows.
 #[test]
 fn shipped_services_by_unit() {
     let jvm = "usr/lib/jvm/java-21/bin/java";
@@ -1639,17 +1784,17 @@ fn shipped_services_by_unit() {
         let path = tmp.path().join(exe);
         write_exe(&path, "x");
         let r = resolve(&shipped_under(tmp.path())).unwrap();
-        for u in units {
-            let k = WebUnitKey::new(key_of(&path), u).unwrap();
-            let e = r.web_units.get(&k).unwrap_or_else(|| panic!("{id} {u}"));
-            assert_eq!(
-                (r.name(e.id), e.self_tags),
-                (Some(id), tags::WEB_RUNTIME),
-                "{u}"
-            );
-        }
+        let from = format!("{id}: {} -> ", path.display());
+        assert!(
+            r.rejected.iter().any(|m| m.starts_with(&from)),
+            "{from}{:?}",
+            r.rejected
+        );
         assert!(!r.inode.contains_key(&key_of(&path)), "{id}");
-        assert!(r.rejected.is_empty(), "{:?}", r.rejected);
+        let f = CatalogueFile::shipped();
+        let e = f.entries.iter().find(|e| e.id == id).unwrap();
+        assert_eq!(e.units, units, "{id}");
+        assert_eq!(e.tags, [catalogue::Tag::WebRuntime], "{id}");
     }
 }
 

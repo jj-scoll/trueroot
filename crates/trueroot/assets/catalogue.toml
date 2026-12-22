@@ -18,7 +18,9 @@
 #   units            systemd units (cgroup v2 leaf names) the exe/scripts
 #                    files are WEB_RUNTIME in, and only there; such an entry
 #                    is tags = ["WEB_RUNTIME"] with exe/scripts and nothing
-#                    else. A unit under user.slice never matches.
+#                    else. A unit under user.slice never matches, and only
+#                    files whose lookup path and target are root-controlled
+#                    count
 #
 # PKG_MANAGER relaxes policy (FIM auto-accept), so it is only granted to
 # files whose lookup path and target are root-controlled, only by exe or
@@ -323,7 +325,9 @@ exe = ["java"]
 scripts = ["/usr/lib/jvm/*/bin/java"]
 units = ["jetty.service", "jetty9.service", "jetty12.service"]
 
-# Solr: the unit its install_solr_service.sh writes.
+# Solr 10 and later: the unit install_solr_service.sh writes. Before 10 it
+# writes an init script that starts Solr through `su -`, which on a systemd
+# host can move it to a login session, outside any unit.
 [[entry]]
 id = "solr"
 tags = ["WEB_RUNTIME"]
@@ -372,7 +376,8 @@ units = ["grafana-server.service"]
 #   grok      a log-pattern tool
 #   hermes    a JavaScript engine
 # So a natively installed GitHub Copilot or goose (~/.local/bin,
-# /usr/local/bin) is not tagged. See docs/limitations.md.
+# /usr/local/bin), a Copilot installed by pnpm or bun, and a Grok installed
+# by npm are not tagged. See docs/limitations.md.
 
 [[entry]]
 id = "copilot"
@@ -399,7 +404,7 @@ argv = [
     { interp = "npx", value = "@github/copilot" },
     { interp = "pnpm", value = "@github/copilot" },
 ]
-unsafe_flags = ["--yolo", "--allow-all", "--allow-all-tools", "--allow-all-paths", "--allow-all-urls", "--autopilot"]
+unsafe_flags = ["--yolo", "--allow-all", "--allow-all-tools", "--allow-all-paths", "--allow-all-urls"]
 
 [[entry]]
 id = "opencode"
