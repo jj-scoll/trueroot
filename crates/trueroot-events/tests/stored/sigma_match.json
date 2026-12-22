@@ -1,0 +1,72 @@
+{
+  "@timestamp": "2026-11-24T12:00:00.123Z",
+  "ecs": {
+    "version": "9.5.0"
+  },
+  "event": {
+    "id": "01a20d6d-5a7b-7000-8000-000000000005",
+    "kind": "alert",
+    "category": [
+      "process"
+    ],
+    "type": [
+      "indicator"
+    ],
+    "action": "sigma_match"
+  },
+  "process": {
+    "entity_id": "01234567-4242-1000000000",
+    "pid": 4242,
+    "executable": "/usr/bin/example",
+    "args": [
+      "example",
+      "--flag"
+    ],
+    "parent": {
+      "entity_id": "01234567-4200-900000000",
+      "pid": 4200
+    }
+  },
+  "user": {
+    "id": "1000",
+    "effective": {
+      "id": "1000"
+    }
+  },
+  "rule": {
+    "id": "7f0c1a2b-3c4d-4e5f-8a9b-0c1d2e3f4a5b",
+    "name": "Marker",
+    "ruleset": "local",
+    "license": "MIT"
+  },
+  "lineage": {
+    "schema_version": 2,
+    "tags": [
+      "AGENT",
+      "PKG_INSTALL"
+    ],
+    "orphan_of": [
+      "01234567-4100-800000000"
+    ],
+    "agent_session": "session-0001",
+    "chain": [
+      "01234567-4200-900000000",
+      "01234567-4242-1000000000"
+    ],
+    "tag_origin": [
+      {
+        "tag": "AGENT",
+        "entity": "01234567-4242-1000000000",
+        "match_kind": "exe",
+        "catalogue_id": "example-agent"
+      },
+      {
+        "tag": "PKG_INSTALL",
+        "entity": "01234567-4200-900000000",
+        "match_kind": "child_tags"
+      }
+    ],
+    "mode": "audit",
+    "reason": "sigma high: Marker"
+  }
+}

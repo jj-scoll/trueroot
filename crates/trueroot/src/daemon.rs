@@ -40,6 +40,7 @@ use crate::entity::{self, EntityCache};
 use crate::fim;
 use crate::forward;
 use crate::heartbeat;
+use crate::identity::Identity;
 use crate::integrity;
 use crate::kernel_fix::{self, Verdict};
 use crate::kernel_maps::{BpfCatalogueMaps, DropCounters, RingCounters, RingReader, XCounters};
@@ -417,9 +418,11 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
         }
         None => (None, None),
     };
+    let identity = Identity::load(Path::new("/"), &cfg.state_dir);
     let taps = Taps {
         exec: cfg.av_enabled.then(|| exec_tap(av_jobs.clone())),
         canary: canary_tap,
+        identity: Some(identity.clone()),
     };
     let fim_chan = cfg.fim_enabled.then(|| fim::channel(fim::FIM_QUEUE));
     let (pipeline, ecs_stats, forward_stats, detector) = match start_pipeline(
@@ -563,7 +566,8 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
         CoverageTracker::new(Duration::from_secs(cfg.coverage_interval_s), clock.clone()),
         pipeline.as_ref().map(Pipeline::event_sender),
         store_handle.clone(),
-    );
+    )
+    .with_identity(identity);
     let status_file = StatusFile::new(&cfg.run_dir);
     #[cfg(feature = "vm-tests")]
     if t.alloc_balloon {
@@ -1178,11 +1182,13 @@ fn start_pipeline(
     // that is a symlink to it is only visible once both exist.
     cfg.check()?;
     let mut sinks: Vec<Box<dyn EventSink + Send>> = vec![Box::new(sink)];
-    // Alerts and coverage only, for a log shipper; like the ECS sink it
-    // prepares its directory itself and starts closed if it cannot.
+    // Alerts and coverage only, for a log shipper, so with known secrets
+    // masked; like the ECS sink it prepares its directory itself and starts
+    // closed if it cannot.
     let forward_stats = cfg.forward_dir.as_ref().map(|d| {
         let f = EcsSink::new(d, secure::ROOT_UID, clock.clone(), cfg.forward_limits())
-            .with_filters(forward::wanted, forward::rate_limited);
+            .with_filters(forward::wanted, forward::rate_limited)
+            .redacting();
         let stats = f.stats();
         sinks.push(Box::new(f));
         stats
