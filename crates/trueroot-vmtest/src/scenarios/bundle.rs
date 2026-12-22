@@ -110,10 +110,17 @@ fn bundle(ctx: &Ctx, name: &str, agent: u32, port: u16) -> Result<Value> {
 
     let manifest = json("manifest.json")?;
     for s in manifest["sections"].as_array().context("no sections")? {
+        // Earlier scenarios may leave more alerts than the section holds: it
+        // keeps the newest, so ours is still looked for below.
+        let full = s["name"] == "alerts"
+            && s["status"] == "incomplete"
+            && s["truncated"] == true
+            && s["error"].is_null()
+            && s["notes"].as_array().is_some_and(Vec::is_empty);
         // The daemon under test is not a systemd unit, so what journalctl
         // says about its unit is the guest's business.
         ensure!(
-            s["status"] == "ok" || s["name"] == "journal",
+            s["status"] == "ok" || s["name"] == "journal" || full,
             "{s}: {shown}"
         );
     }
