@@ -425,15 +425,17 @@ put_previous_packs() {
 }
 
 # Writes only what differs, so that it works on a full disk when nothing had
-# been replaced yet.
+# been replaced yet. Fails if the binary does not fit; `units` is 0 if a unit
+# does not.
 put_previous() {
+	units=1
 	rm -f "${NEW_BIN:?}"
 	cmp -s "$PREV/trueroot" "$BIN" || put 0755 "$PREV/trueroot" "$BIN" || return 1
 	for u in $UNITS; do
 		if [ -e "$PREV/$u" ]; then
-			cmp -s "$PREV/$u" "$UNIT_DIR/$u" || put 0644 "$PREV/$u" "$UNIT_DIR/$u" || return 1
+			cmp -s "$PREV/$u" "$UNIT_DIR/$u" || put 0644 "$PREV/$u" "$UNIT_DIR/$u" || units=0
 		else
-			rm -f "${UNIT_DIR:?}/${u:?}"
+			rm -f "${UNIT_DIR:?}/${u:?}" || units=0
 		fi
 	done
 }
@@ -472,8 +474,11 @@ stop=""
 if [ -e "$NEW_CONFIG" ] && cmp -s "$NEW_CONFIG" "$ETC_CONFIG"; then
 	rm -f "${ETC_CONFIG:?}"
 fi
-# Packs that stay behind must not keep the bad version. The daemon starts
-# whatever they are: rules that do not load only show in its status.
+# Neither packs nor units that stay behind may keep the bad version running.
+# The daemon starts whatever the packs are: rules that do not load only show in
+# its status. The binary and units go first, so that the packs cannot take
+# their space, and again after the packs, which may have made some.
+[ ! -e "$PREV/trueroot" ] || put_previous || :
 packs=1
 put_previous_packs || {
 	packs=0
@@ -489,9 +494,10 @@ put_previous || {
 	log "the previous version could not be put back (full disk?); it is in $PREV. Make space and run install.sh again"
 	exit 3
 }
+[ "$units" = 1 ] || log "the units could not all be put back (full disk?)"
 if activate restart && wait_healthy; then
-	if [ "$packs" = 0 ]; then
-		log "the previous version is back and healthy: $("$BIN" --version), but not all its Sigma packs are; copies are in $PREV/sigma. Make space and run install.sh again"
+	if [ "$packs$units" != 11 ]; then
+		log "the previous version is back and healthy: $("$BIN" --version), but not all its units and Sigma packs are; copies are in $PREV. Make space and run install.sh again"
 		exit 3
 	fi
 	rm -f "${PENDING:?}" "${NEW_CONFIG:?}"

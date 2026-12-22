@@ -43,7 +43,8 @@ cat >"$T/bin/sync" <<'STUB'
 STUB
 # FULL=<path>: files at or under it cannot be written, as on a full disk:
 # the file is created, empty, and the command fails. FULL_AT=<seconds>: only
-# from then on. KILL_ON=<path>: the installer gets SIGKILL before
+# from then on. LAST_SPACE=<path>: once it is written, in that same time,
+# nothing else fits in /etc. KILL_ON=<path>: the installer gets SIGKILL before
 # it is written. The command gives up the installer's lock first and ends
 # there, so that the next run finds neither the lock nor a writer.
 for c in install cp; do
@@ -55,7 +56,12 @@ if [ "\$to" = "\${KILL_ON:-}" ]; then
 	kill -s KILL "\$PPID"
 	exit 1
 fi
-[ "\$(wc -l <"\$T/clock")" -ge "\${FULL_AT:-0}" ] || FULL=""
+[ ! -e "\$T/no-space" ] || FULL=\$TRUEROOT_INSTALL_ROOT/etc/
+if [ "\$(wc -l <"\$T/clock")" -lt "\${FULL_AT:-0}" ]; then
+	FULL=""
+elif [ "\$to" = "\${LAST_SPACE:-}" ]; then
+	touch "\$T/no-space"
+fi
 case \$to in
 "\${FULL:-/nonexistent}"*)
 	: >"\$to"
@@ -223,7 +229,7 @@ new_root() {
 	mkdir -p "$R/run/systemd/system" "$R/etc/systemd/system" "$R/var/log" "$R/usr/local/bin"
 	echo keep >"$R/etc/systemd/system/other.service"
 	echo keep >"$R/usr/local/bin/other"
-	rm -f "$T/active" "$T/start-limit-hit" "$T/rules-bad"
+	rm -f "$T/active" "$T/start-limit-hit" "$T/rules-bad" "$T/no-space"
 	: >"$T/restarts"
 	: >"$T/systemctl.log"
 	: >"$T/clock"
@@ -689,6 +695,11 @@ for a in v2 bad; do
 	cp -r "$T/linux.edited" "$T/$a.both/sigma/linux"
 	reseal "$a.both"
 done
+# bad with another unit and one pack fewer.
+cp -r "$T/bad" "$T/bad.unit"
+echo '# newer unit' >>"$T/bad.unit/systemd/trueroot.service"
+rm -r "$T/bad.unit/sigma/web"
+reseal bad.unit
 # little_space <archive>: installs it. From the health gate on there is no
 # space for another copy of a pack.
 little_space() {
@@ -767,6 +778,39 @@ rm -r "${R:?}/etc/trueroot/sigma/extra"
 snapshot /etc >"$T/before"
 run bad.extra install.sh
 rolled_back
+
+# Something else fills the disk during the health gate, up to the last copy
+# of a pack.
+new_root
+run v1 install.sh --config "$T/v1/profiles/server.toml"
+snapshot /etc >"$T/before"
+begin a_pack_does_not_take_the_space_of_a_unit_in_a_rollback
+: >"$T/clock"
+export LAST_SPACE="$R/etc/trueroot/.trueroot-install.new" FULL_AT=30
+run bad.unit install.sh
+unset LAST_SPACE FULL_AT
+check "the disk did not fill" [ -e "$T/no-space" ]
+rolled_back
+rm -f "$T/no-space"
+
+# Not even a unit fits: the previous binary must run all the same.
+begin a_unit_that_cannot_be_put_back_does_not_keep_the_bad_version
+: >"$T/clock"
+: >"$T/systemctl.log"
+export FULL="$R/etc/systemd/system/" FULL_AT=30
+run bad.unit install.sh
+unset FULL FULL_AT
+check "exit $rc" rc_is 3
+check binary installed_is v1
+check packs packs_are v1
+check "not restarted" [ "$(grep -c '^restart' "$T/systemctl.log")" -eq 2 ]
+check "did not say so" said 'units could not all be put back'
+check "no pending mark" present /var/lib/trueroot-install/pending
+run bad.unit install.sh
+check "second run: exit $rc" rc_is 1
+check "second run: units" units_are_shipped
+check "second run: leftovers" no_leftovers
+end
 
 # No space for the shipped packs of before either.
 beside_extra
