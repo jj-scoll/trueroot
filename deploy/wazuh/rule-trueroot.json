@@ -1,0 +1,15 @@
+{
+  "logsource": { "product": "trueroot" },
+  "enabled": true,
+  "status": "experimental",
+  "level": "high",
+  "detection": {
+    "condition": "selection",
+    "selection": { "event.dataset": "trueroot", "event.kind": "alert" }
+  },
+  "metadata": {
+    "title": "trueroot alert",
+    "author": "trueroot",
+    "description": "An alert from trueroot's forward feed. rule.name and event.reason say which; event.severity is trueroot's own (21 low, 47 medium, 73 high, 99 critical)."
+  }
+}

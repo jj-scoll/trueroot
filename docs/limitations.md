@@ -1709,15 +1709,91 @@ code, not measured on a server.
 does, with the caller in place of root as the required owner, and reports
 each file's class and how many rules the kernel hook could express.
 
-A Wazuh agent can ship the forward feed with this `ossec.conf` block
-(**unverified against a Wazuh 5.0 agent**, O10):
+A Wazuh agent can ship the forward feed with this block in its `ossec.conf`,
+inside `<ossec_config>`:
 
 ```xml
 <localfile>
   <log_format>json</log_format>
   <location>/var/log/trueroot/forward/events-*.jsonl</location>
+  <only-future-events>no</only-future-events>
 </localfile>
 ```
+
+Restart the agent after this change. Lines already in the feed files at that
+moment are not sent, only what is added later.
+
+`deploy/wazuh/test-delivery.sh` tests it against a Wazuh **5.0.0** agent,
+manager and indexer in containers, with events written by the daemon's own
+sink. No test ran on a server. What it shows for 5.0.0:
+
+- **Lines arrive once and unchanged**, also across chunks, at the change of
+  day, and after trueroot restarts. 300 lines written while the manager was
+  stopped for some minutes arrived later.
+- **A longer outage of the manager loses lines.** This is read from Wazuh's
+  source and documentation, not tested. The agent goes on reading the feed and
+  keeps the lines in memory: 1024 in the log collector's queue
+  (`logcollector.queue_size`), and up to 4 MB, by default, in the agent's send
+  buffer. A line that does not fit is dropped, with a warning in the agent's
+  `ossec.log`. A reboot or a restart of the agent loses what is still in
+  memory. The agent does not read those lines again; they stay in the feed
+  files until trueroot removes the old chunks. The same queue can overflow without an
+  outage, when many lines are read at once, such as the backlog after the agent
+  was stopped. To raise the limit, set for example
+  `logcollector.queue_size=20000` (128 to 220000) in the agent's
+  `/var/ossec/etc/local_internal_options.conf` and restart the agent. A larger
+  queue takes more memory and moves the limit; it does not remove it.
+- **Wazuh 5.0 needs our decoders and rule.** Without them it receives the
+  lines and keeps none of them as an event or a finding. The files are in
+  `deploy/wazuh/`, and the script shows the API calls that load them: two
+  integrations, a decoder in each, the rule, the root decoder in the space's
+  policy, promotion from draft to test to custom, and a detector on
+  `wazuh-events-v5-security`. Then each alert raises one finding, all at level
+  `high`; trueroot's own severity is in `event.severity`. A coverage report
+  becomes an event only. Do not run these calls as they are on a server with
+  custom content: they promote everything that is in draft, not only our files,
+  and replace the root decoder of the custom policy.
+- **Most of `lineage` is not searchable there.** The Wazuh schema has no such
+  field. The decoder keeps the reason in `event.reason` and the tags in
+  `tags`; the rest is only in `event.original`.
+- **Each event names its host twice**: Wazuh's agent name in
+  `wazuh.agent.name`, and trueroot's `host.name` and `host.id`.
+- **The agent can read the feed.** Its files are 0600 and owned by root, and
+  the agent's log collector runs as root.
+- **Lines are skipped when a chunk begins while the agent is stopped.** The
+  agent starts at the end of a file it has not seen before, so what that chunk
+  holds by then stays on the host only. A chunk begins at 00:00 UTC, when the
+  last one is full, and at the first event after a boot on a new day. Without
+  `<only-future-events>no</only-future-events>` the agent also skips what was
+  added to a chunk it knows.
+- **A line over 65279 bytes is dropped**, with an error in the agent's log for
+  the first one. From the code, an ordinary alert stays below that. The report
+  of a `kill-lineage` with many long program paths can pass it, and so can a
+  coverage report with very long lists. trueroot does not cap the line.
+
+**Wazuh 4.x loses lines at every new chunk.** Checked by hand on **4.14.12**,
+manager and agent only, with the same block:
+
+- The agent looks for new files every 64 seconds and starts at the end of each
+  one it finds, whatever `<only-future-events>` says. Of 300 lines written
+  within a minute over six small chunks, 70 arrived. With
+  `logcollector.vcheck_files=1` in the agent's `local_internal_options.conf`,
+  and the agent restarted, it was 257 of 300, and 11 of 12 at the change of
+  day. So the first alerts of a day can be missing in Wazuh; they stay in the
+  feed and the store on the host.
+- Within a chunk the agent knows, lines arrive once and unchanged, also after
+  the agent or the manager was away for some minutes. The 65279 byte limit and
+  `logcollector.queue_size`, with its default and range, are the same. The
+  agent warns only once, at the first line it drops from a full queue.
+- 4.x decodes the JSON by itself, `lineage` included, but raises no alert until
+  `deploy/wazuh/rule-trueroot-4.x.xml` is in the manager's `local_rules.xml`
+  and the manager is restarted.
+- **Alerts about a file probably do not reach the indexer or the dashboard.**
+  Verified in the 4.14.12 source: its index template maps `data.file` as a
+  plain `keyword`, while `file_change`, `av_match`, `policy_match` and the
+  antivirus action alerts carry `file` as an object. Inferred and not tested,
+  since no 4.x indexer ran: the indexer rejects such an alert as a whole. It is
+  in the manager's `alerts.json` either way.
 
 - **Detection observes; it never denies.** A `sigma_match` is an audit
   alert. The kernel verdicts do not wait for it.
