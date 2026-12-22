@@ -126,6 +126,8 @@ in
     systemd.services.trueroot = {
       description = "trueroot lineage-aware EDR daemon";
       wantedBy = [ "multi-user.target" ];
+      # This and the limits below: packaging/systemd/trueroot.service says why.
+      startLimitIntervalSec = 0;
       # The daemon reads its config only at start.
       restartTriggers = [ configFile ];
       # A switch can move any catalogued executable to a new store path
@@ -147,14 +149,20 @@ in
         ++ lib.optional (cfg.policy != null) "-${applyPolicy} $MAINPID";
         Restart = "always";
         RestartSec = 1;
+        RestartSteps = 6;
+        RestartMaxDelaySec = 60;
+        MemoryMax = "1G";
+        OOMPolicy = "continue";
+        CPUWeight = 200;
       };
     };
 
     systemd.services.trueroot-watchdog = {
-      description = "trueroot watchdog: unpin links if the daemon is dead and its heartbeat stale";
+      description = "trueroot watchdog: unpin links if the daemon is dead, resume it if it is frozen";
       serviceConfig = {
         Type = "oneshot";
         ExecStart = "${cfg.package}/bin/trueroot watchdog --once";
+        TimeoutStartSec = 30;
       };
     };
 
