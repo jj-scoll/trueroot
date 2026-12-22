@@ -62,6 +62,7 @@ pub const CLAIMS: &[(&str, &[&str])] = &[
             "crates/trueroot-vmtest/src/scenarios/sigma.rs",
             "crates/trueroot/src/detect/",
             "crates/trueroot/src/cli/sigma.rs",
+            "crates/trueroot/assets/sigma/linpeas/",
         ],
     ),
     // The AV manager only runs when `av_enabled` is set.
@@ -130,6 +131,15 @@ pub const CLAIMS: &[(&str, &[&str])] = &[
             "crates/trueroot-vmtest/src/scenarios/web.rs",
             "crates/trueroot-vmtest/src/webd.rs",
             "crates/trueroot/assets/sigma/web/",
+        ],
+    ),
+    // Starts the daemon from the profile with every pack installed.
+    (
+        "server_profile",
+        &[
+            "crates/trueroot-vmtest/src/scenarios/server_profile.rs",
+            "packaging/profiles/",
+            "crates/trueroot/assets/sigma/",
         ],
     ),
     (
