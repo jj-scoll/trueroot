@@ -169,8 +169,13 @@ enum Open {
     /// `long` pieces count, or a key that never ends would hide words.
     Key { long: bool },
     /// A quoted text, or a list or object `depth` levels deep, that ends
-    /// with this.
-    Value { end: &'static str, depth: usize },
+    /// with this. `paused`: the last entry was none of it, and neither are
+    /// that entry's further lines.
+    Value {
+        end: &'static str,
+        depth: usize,
+        paused: bool,
+    },
 }
 
 /// Masks a text line by line, because a key or a value may span lines.
@@ -225,16 +230,20 @@ impl Lines {
         };
         let p = &*PATTERNS;
         let mut line = Cow::Borrowed(line);
-        if let Some((Open::Value { end, depth }, _)) = open {
+        if let Some((Open::Value { end, depth, paused }, _)) = open {
             let (before, l) = line.split_at(p.entry.find(&line).map_or(0, |m| m.end()));
             // Another entry is part of the value only when it looks like it:
             // a value that never ends must not hide what others log.
-            if before.is_empty() || p.element.is_match(l) {
+            let part = match before.is_empty() {
+                true => !paused,
+                false => p.element.is_match(l),
+            };
+            let value = |depth, paused| Open::Value { end, depth, paused };
+            if part {
                 let rest = match (unclosed(l, end, depth), l.rfind(end)) {
                     (None, Some(at)) => &l[at + end.len()..],
                     (left, _) => {
-                        let depth = left.unwrap_or(depth);
-                        self.open = still(Open::Value { end, depth });
+                        self.open = still(value(left.unwrap_or(depth), false));
                         return Line {
                             gave_up: self.open.is_none(),
                             ..done(format!("{before}{MASK}"))
@@ -242,6 +251,8 @@ impl Lines {
                     }
                 };
                 line = format!("{before}{MASK}{rest}").into();
+            } else {
+                self.open = still(value(depth, true));
             }
         }
         if let Some(m) = p.key.find_iter(&line).last() {
@@ -311,7 +322,8 @@ impl Lines {
                 (None, Some(n)) => start.end() + n + end.len(),
                 (left, _) => {
                     let depth = left.unwrap_or(1);
-                    self.open = Some((Open::Value { end, depth }, MAX_OPEN));
+                    let paused = false;
+                    self.open = Some((Open::Value { end, depth, paused }, MAX_OPEN));
                     line.len()
                 }
             };

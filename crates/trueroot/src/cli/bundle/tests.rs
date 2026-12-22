@@ -1472,6 +1472,28 @@ fn a_list_over_several_entries_is_masked_to_its_end() {
 }
 
 #[test]
+fn a_list_goes_on_after_an_entry_that_is_none_of_it() {
+    let out = journal_of(&format!(
+        "{ENTRY}passwords = [\n{ENTRY}  \"SEKRET a\",\n{ENTRY}event seen\n\
+         {ENTRY}  \"SEKRET b\",\n{ENTRY}]\n{ENTRY}\"kept\"\n"
+    ));
+    assert!(!out.contains("SEKRET"), "{out}");
+    assert!(out.contains("event seen") && out.contains("kept"), "{out}");
+}
+
+/// The further lines of an entry belong to it, not to the open list.
+#[test]
+fn an_open_list_does_not_hide_an_entry_of_many_lines() {
+    let indent = " ".repeat(ENTRY.len());
+    let event = format!("{ENTRY}event\n{indent}seen\n{indent}\"seen\"\n{indent}seen\n");
+    let events = event.repeat(25);
+    // After 100 lines the list is given up.
+    let text = format!("{events}{ENTRY}\"kept\"\n");
+    let out = journal_of(&format!("{ENTRY}passwords = [\n{text}"));
+    assert!(out.ends_with(&text), "{out}");
+}
+
+#[test]
 fn a_key_with_text_after_its_lines_is_masked() {
     let text: String = key()
         .iter()
