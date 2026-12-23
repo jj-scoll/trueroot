@@ -22,7 +22,7 @@ Every timing field is an ordinary key with a production default. A value below i
 | `av_strict_grace_s` | s | 30 | 5 | 3600 | With no scan worker alive for this long the scanner reads `down`. |
 | `fim_settle_ms` | ms | 2000 | 100 | - | Quiet time before a changed file is hashed. |
 | `fim_txn_max_s` | s | 3600 | - | - | Longest a package transaction's changes wait for its end. |
-| `fim_rescan_interval_s` | s | 86400 | 1 | - | How often everything is rescanned while there is no kernel capture. |
+| `fim_rescan_interval_s` | s | 86400 | 1 | - | How often everything is rescanned, with or without the kernel hooks. |
 | `net_flow_window_s` | s | 60 | 1 | - | How often `NET_FLOWS` is drained into `net_flow` events. |
 | `canary_interval_s` | s | 30 | - | - | How often the daemon execs its canary (`/proc/self/exe canary <nonce>`) to prove exec and exit telemetry arrive end to end. 0 turns it off. |
 | `canary_deadline_ms` | ms | 5000 | 100 | - | How long a canary's exec and exit records have to come back before the round is judged `late` (a loss or pause in the window) or `missing` (`tamper: canary_missing`). |
