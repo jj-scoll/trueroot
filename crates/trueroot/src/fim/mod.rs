@@ -1721,8 +1721,10 @@ impl Worker {
             if only.is_some_and(|s| s != obs.set) {
                 continue;
             }
-            // Only the object the settler has at that name, or no object.
+            // Only the object the settler has at that name, or no object. One an
+            // undecided operation left there can have a removed file's number.
             if pending.contains(&obs.path)
+                && !self.came_undecided(&obs)
                 && obs.key.is_none_or(|k| {
                     self.side
                         .get(&k)

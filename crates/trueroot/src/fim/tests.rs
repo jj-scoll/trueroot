@@ -2293,6 +2293,42 @@ fn a_slow_link_over_a_held_name_is_not_accepted_with_it() {
     }
 }
 
+/// The same when the new file gets the inode number the package manager's
+/// removal set free: the number does not make it the package manager's.
+#[test]
+fn a_slow_create_that_reuses_a_held_inode_is_not_accepted_with_it() {
+    for scan_first in [false, true] {
+        let fx = Fx::new("");
+        let (mut w, dir, ka) = hooked(&fx);
+        let a = fx.root.join("a");
+        // Moved out of sight, so that the same inode can come back.
+        let gone = fx.cfg.state_dir.join("gone");
+        let (txn, who) = pkg_manager();
+        fs::rename(&a, &gone).unwrap();
+        w.handle(written_by(op_in(dir, "a", fim_op::UNLINK, ka), &who), fx.t0);
+        let r = create_in(dir, "a", fim_op::CREATE);
+        w.handle(written_by(r, &someone()), fx.t0);
+        let ended = fx.t0 + UNMADE_WAIT;
+        w.tick(ended);
+        // The end of the create's wait can report the removed file already.
+        fx.events();
+        fs::write(&gone, "planted").unwrap();
+        fs::rename(&gone, &a).unwrap();
+        assert_eq!(hasher::lstat_meta(&a).unwrap().key, ka);
+        let exit = if scan_first { LATE_SCAN * 2 } else { RETRY };
+        for s in 1..=180 {
+            let now = ended + Duration::from_secs(1) * s;
+            if now == ended + exit {
+                w.handle(FimMsg::Exit(txn.clone()), now);
+            }
+            w.tick(now);
+        }
+        let evs = fx.events();
+        let want = (a.to_str().unwrap(), FimOp::Reconcile, FimVerdict::Finding);
+        assert_eq!(seen(&evs), [want], "{scan_first}: {evs:#?}");
+    }
+}
+
 /// A create's record has no inode to hold, so a later record of the package
 /// manager has to name what was slow to appear: it is then its own change.
 #[test]
