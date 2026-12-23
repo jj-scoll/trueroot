@@ -297,17 +297,22 @@ testPkgs.testers.runNixOSTest {
         assert int(machine.succeed(unpins)) == unpins_before, "the links were unpinned"
         # The new daemon reads the exec and the kill of the watchdog from the
         # pinned ring, and knows it by the executable they share: low (21).
-        machine.wait_until_succeeds(
-            f"grep -h 'daemon pid {pid}, signal 9' /var/log/trueroot/ecs/events-*.jsonl",
-            timeout=30,
+        # Picked out by its fields: a grep for its text also finds the exec
+        # records of that grep. In the VM, since the driver can lose part of
+        # an output as large as the whole feed. Every line must parse, but
+        # for what follows the last newline: a record still being written.
+        kills = (
+            "${pkgs.jq}/bin/jq -ceRs 'split(\"\\n\")[:-1][] | fromjson"
+            ' | select(.event.kind == "alert" and .event.action == "self_protection")'
+            " | select(.lineage.self_protection"
+            f' | .hook == "task_kill" and .target == "daemon pid {pid}, signal 9")'
+            " | [.process.executable, .event.severity]'"
+            " /var/log/trueroot/ecs/events-*.jsonl"
         )
-        kills = [
-            json.loads(line)["event"]["severity"]
-            for line in machine.succeed(
-                f"grep -h 'daemon pid {pid}, signal 9' /var/log/trueroot/ecs/events-*.jsonl"
-            ).splitlines()
-        ]
-        assert kills == [21], f"severity of the watchdog's kill: {kills}"
+        machine.wait_until_succeeds(kills, timeout=30)
+        machine.sleep(1)  # for a second record, which there must not be
+        got = [json.loads(line) for line in machine.succeed(kills).splitlines()]
+        assert got == [["${pkg}/bin/trueroot", 21]], f"records of the watchdog's kill: {got}"
         print("ok nixos_frozen_daemon_restarted")
 
     with subtest("nixos_switch_refreshes_catalogue"):
