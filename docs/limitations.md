@@ -2162,7 +2162,13 @@ manager and agent only, with the same block:
     apostrophe in a comment) can pass.
   - Burst command lines were joined with spaces, so
     `PGPASSWORD=two words` forwards `words`. Only quotes that are still in
-    the text keep such a value together.
+    the text keep such a value together. After quotes that do not pair up a
+    secret can pass, as in a script, and so can one that follows a `;`
+    without a space after the user name of `curl -u` (`curl -u me;TOKEN=x`).
+  - After `curl`, the `-u` of a quoted command later in the text counts as
+    curl's, and the rest of the quotes as its user name. So the password in
+    `curl h; ssh h "mysql -u b -px c"` passes in a burst command line, and
+    in a script when a single `&` stands in place of the `;`.
 - **Masking can hide too much.** When the end of a value is in doubt the
   rest of the argument goes, so `watch 'TOKEN=x cmd'` hides `cmd`, and text
   such as `password: reset` is masked. After `Authorization:` on its own

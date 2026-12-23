@@ -901,12 +901,15 @@ impl Scan {
         let assigns =
             sep == Some(b'=') || (sep == Some(b':') && !matches!(before, Some(b':' | b'/')));
         let opened = opened.filter(|_| !closing);
-        // The scan goes on after the name's closing quote.
-        if closing && assigns && self.quote == before && quoted == e {
+        let is_header = assigns && ends_with_ignore_case(name, AUTH_HEADER);
+        let is_secret = is_secret_name(name);
+        // The scan goes on after the name's closing quote. After any other
+        // name it goes on at that quote, and `step` closes it.
+        if (is_header || (is_secret && assigns)) && closing && self.quote == before && quoted == e {
             self.quote = None;
         }
 
-        if assigns && ends_with_ignore_case(name, AUTH_HEADER) {
+        if is_header {
             let v = until(b, at + 1, |c| !is_space(c));
             // Not quoted as a whole: the scheme is one word, the secret the
             // next.
@@ -920,7 +923,7 @@ impl Scan {
             }
             return to;
         }
-        if is_secret_name(name) {
+        if is_secret {
             if assigns {
                 let v = if sep == Some(b':') {
                     until(b, at + 1, |c| !is_space(c))
@@ -1810,6 +1813,42 @@ mod tests {
         }
     }
 
+    /// The quote that closes a name does not open another one.
+    #[test]
+    fn a_quoted_name_leaves_the_rest_unquoted() {
+        let mut cases = Vec::new();
+        for head in [
+            "curl -H \"Accept\": x http://h",
+            "curl -H 'Accept': x http://h",
+            "curl -H \"Accept\":x http://h",
+            "curl -H \"Accept\" : x http://h",
+            "curl -H \"Accept\": \"x y\" http://h",
+            "curl -H \"Accept\":",
+            "curl -d \"a\"=1 http://h",
+            "curl -d {\"a\": 1} http://h",
+            "curl -d {\"a\": 1, 'b': 2, \"c\": 3} http://h",
+            "curl -d {\"token\": [REDACTED]} http://h",
+            "curl -d {\"a\": 1, \"token\": \"[REDACTED]\" , \"b\": 2} http://h",
+            "curl http://h; echo \"done\": ok",
+        ] {
+            for tail in [
+                "mysql -u b -p[REDACTED] c",
+                "docker login -u b -p [REDACTED] h",
+                "mongodump -u b -p [REDACTED] c",
+                "sshpass -p [REDACTED] ssh h",
+                "redis-cli -a [REDACTED] ping",
+                "curl -u me:[REDACTED] http://h",
+                "x --password [REDACTED] y",
+            ] {
+                let want = format!("{head}; {tail}");
+                cases.push((want.replace(MASK, "SEKRET"), want));
+            }
+        }
+        let cases: Vec<_> = cases.iter().map(|(t, w)| (&**t, &**w)).collect();
+        table(script, &cases);
+        table(joined, &cases);
+    }
+
     /// Whether a backtick opens or closes a command is a guess. A wrong one
     /// may hide the next secret's name, but then not show its value.
     #[test]
@@ -2028,6 +2067,18 @@ mod tests {
             "env PGPASSWORD=[REDACTED] horse battery psql",
         );
         one_line("x --token two words", "x --token [REDACTED] words");
+        let same = "curl -u b;TOKEN=SEKRET cmd";
+        one_line(same, same);
+        let unpaired = "curl -H \"Accept\": \"x http://h; mysql -u b -pSEKRET c";
+        unchanged(script, &[unpaired]);
+        unchanged(joined, &[unpaired]);
+        // The `-u` of the quoted command counts as curl's.
+        let background = "curl http://h & ssh h \"mysql -u b -pSEKRET c\"";
+        unchanged(script, &[background]);
+        unchanged(
+            joined,
+            &[background, "curl http://h; ssh h \"mysql -u b -pSEKRET c\""],
+        );
         untouched(&["x", "--password", "-SEKRET"]);
         untouched(&["postgres://u:p/SEKRET@db"]);
         untouched(&["curl", "-x", "u:SEKRET@proxy:3128"]);
@@ -2163,6 +2214,7 @@ mod tests {
             "--password=",
             "token:",
             "\"token\": ",
+            "\"a\": ",
             "password=x&",
             "Authorization: ",
             "Authorization: Bearer ",
