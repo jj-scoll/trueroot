@@ -749,6 +749,7 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
                 dropped_telemetry: h.dropped_telemetry(),
                 dropped_alerts: h.dropped_alerts(),
                 dropped_coverage: h.dropped_coverage(),
+                evicted_alerts: h.evicted_alerts(),
             };
         }
         if cfg.av_enabled {

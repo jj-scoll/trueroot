@@ -32,5 +32,6 @@ CREATE TABLE IF NOT EXISTS events (
     json      TEXT NOT NULL
 ) WITHOUT ROWID;
 
+-- A new file also gets `events_alert`, a partial index; see `open_day`.
 CREATE INDEX IF NOT EXISTS events_ts ON events (ts);
 CREATE INDEX IF NOT EXISTS events_entity_ts ON events (entity_id, ts);

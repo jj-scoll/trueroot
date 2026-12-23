@@ -1646,9 +1646,16 @@ A failed sentinel raises `tamper: trace_view_filtered` or
 - **A day that reaches the limit can lose its own alerts just after
   midnight UTC.** It is then the oldest file, and the first events of the new
   day delete it, although its alerts were kept all day.
-- **Both of these leave only a log line** (`store: size limit: deleted ...`).
-  No counter rises, `dropped_alerts` included. The copy that survives is the
-  forward feed, once it has been shipped off the host.
+- **Alerts lost in these two ways are counted in `store.evicted_alerts`**, in
+  `status.json` only: the coverage state does not change, and `dropped_alerts`
+  does not rise. The log has a line for each day (`store: making room:
+  deleting ...`). Not counted are alerts older than `retention_days`, which
+  were due to go, and those in a day file that cannot be read; the log line
+  says so. Like the other counters it starts at 0 with the daemon. The copy
+  that survives is the forward feed, once it has been shipped off the host.
+- **On a full disk, older days are deleted too**, down to three quarters of
+  `store_max_bytes`, whatever filled the disk. Their alerts are counted in the
+  same way.
 - **While the store is full, rising drop counters are reported once per
   `coverage_interval_s`** (60 s), not at once: one event a second would use up
   the space kept for alerts. The start and the end of that state, the first
