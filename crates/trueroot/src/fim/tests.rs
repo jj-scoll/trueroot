@@ -400,6 +400,7 @@ fn a_record_that_names_nothing_known_is_a_loss_and_a_scan() {
     assert_eq!(st.state, "dirty");
     assert!(!DirtySet::load(&fx.cfg.fim_dir()).is_clean());
 
+    w.tick(fx.t0);
     w.tick(fx.t0 + RETRY);
     let evs = fx.events();
     assert_eq!(evs.len(), 1, "{evs:#?}");
@@ -422,6 +423,7 @@ fn a_mount_and_an_unknown_operation_are_losses() {
     assert_eq!(st.lost.get("ring_drop"), Some(&1));
     assert_eq!((st.lost_events(), st.state.as_str()), (3, "dirty"));
     let scans = st.scans;
+    w.tick(fx.t0);
     w.tick(fx.t0 + RETRY);
     assert_eq!(w.status(fx.t0).scans, scans + 1);
     assert_eq!(w.status(fx.t0).state, "covered");
@@ -1719,4 +1721,604 @@ fn a_late_scan_does_not_put_off_the_intervals_scan() {
     assert_eq!(w.status(fx.t0).scans, 2);
     w.tick(fx.t0 + Duration::from_secs(fx.cfg.fim_rescan_interval_s));
     assert_eq!(w.status(fx.t0).scans, 3);
+}
+
+// The other operations' hooks run first too. Each test hands the worker the
+// record, lets it look, and only then does the operation.
+
+/// `op` on `object`, whose name is `name` in `dir`.
+fn op_in(dir: InodeKey, name: &str, op: u8, object: InodeKey) -> RawFileChange {
+    let mut r = create_in(dir, name, op);
+    r.object = object;
+    r
+}
+
+/// The link of `object`, whose name is `from`, to `to`, both in `dir`.
+fn link_in(dir: InodeKey, from: &str, to: &str, object: InodeKey) -> RawFileChange {
+    let mut r = rename_in(dir, from, to, object);
+    r.op = fim_op::LINK;
+    r
+}
+
+/// The chmod of `object`, whose name is `name` in `dir`.
+fn chmod_in(dir: InodeKey, name: &str, object: InodeKey, mode: u32) -> RawFileChange {
+    let mut r = op_in(dir, name, fim_op::SETATTR, object);
+    r.attr_mask = trueroot_common::attr_bit::MODE;
+    r.mode = u32::from(libc::S_IFREG as u16) | mode;
+    r
+}
+
+fn chmod(p: &Path, mode: u32) {
+    fs::set_permissions(p, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// A started worker over `a` and `b`, the watched directory's key and `a`'s.
+fn hooked(fx: &Fx) -> (Worker, InodeKey, InodeKey) {
+    let w = fx.adopted(Capture::Hooks);
+    let dir = w.index.key_of(&fx.root).unwrap();
+    let a = w.index.key_of(&fx.root.join("a")).unwrap();
+    (w, dir, a)
+}
+
+/// Reads `r` before `land` does the operation, and gives what is reported.
+/// Nothing may be lost or left to a scan.
+fn early(fx: &Fx, w: &mut Worker, r: RawFileChange, land: impl FnOnce()) -> Vec<Event> {
+    w.handle(change(r), fx.t0);
+    w.tick(fx.t0);
+    assert!(fx.events().is_empty(), "nothing has changed yet");
+    land();
+    w.tick(fx.t0 + POLL);
+    let st = w.status(fx.t0);
+    assert_eq!((st.scans, st.lost.len()), (1, 0), "no scan, no loss");
+    fx.events()
+}
+
+#[test]
+fn an_unlink_read_before_it_lands_is_reported() {
+    let fx = Fx::new("");
+    let (mut w, dir, ka) = hooked(&fx);
+    let a = fx.root.join("a");
+    let evs = early(&fx, &mut w, op_in(dir, "a", fim_op::UNLINK, ka), || {
+        fs::remove_file(&a).unwrap();
+    });
+    let want = (a.to_str().unwrap(), FimOp::Unlink, FimVerdict::Finding);
+    assert_eq!(seen(&evs), [want], "{evs:#?}");
+    assert_eq!(w.index.key_of(&a), None);
+}
+
+#[test]
+fn an_rmdir_read_before_it_lands_is_reported() {
+    let fx = Fx::new("");
+    let d = fx.root.join("d");
+    fs::create_dir(&d).unwrap();
+    let (mut w, dir, _) = hooked(&fx);
+    let kd = w.index.key_of(&d).unwrap();
+    let evs = early(&fx, &mut w, op_in(dir, "d", fim_op::RMDIR, kd), || {
+        fs::remove_dir(&d).unwrap();
+    });
+    let want = (d.to_str().unwrap(), FimOp::Rmdir, FimVerdict::Finding);
+    assert_eq!(seen(&evs), [want], "{evs:#?}");
+}
+
+#[test]
+fn a_chmod_read_before_it_lands_is_reported() {
+    let fx = Fx::new("");
+    let (mut w, dir, ka) = hooked(&fx);
+    let a = fx.root.join("a");
+    let evs = early(&fx, &mut w, chmod_in(dir, "a", ka, 0o4755), || {
+        chmod(&a, 0o4755);
+    });
+    let want = (a.to_str().unwrap(), FimOp::Setattr, FimVerdict::Finding);
+    assert_eq!(seen(&evs), [want], "{evs:#?}");
+    let mode = evs[0].file.as_ref().unwrap().mode.as_deref();
+    assert!(mode.is_some_and(|m| m.ends_with("4755")), "{mode:?}");
+}
+
+#[test]
+fn a_link_read_before_it_lands_is_reported() {
+    let fx = Fx::new("");
+    let (mut w, dir, ka) = hooked(&fx);
+    let (a, c) = (fx.root.join("a"), fx.root.join("c"));
+    let evs = early(&fx, &mut w, link_in(dir, "a", "c", ka), || {
+        fs::hard_link(&a, &c).unwrap();
+    });
+    let want = (c.to_str().unwrap(), FimOp::Link, FimVerdict::Finding);
+    assert_eq!(seen(&evs), [want], "{evs:#?}");
+}
+
+/// The record does not say what an extended attribute becomes, so the file
+/// is read after the settle time. A test cannot set a `security.*`
+/// attribute unprivileged: a chmod stands in for the change.
+#[test]
+fn an_xattr_change_read_before_it_lands_is_reported() {
+    for op in [fim_op::SETXATTR, fim_op::REMOVEXATTR] {
+        let fx = Fx::new("");
+        let (mut w, dir, ka) = hooked(&fx);
+        let a = fx.root.join("a");
+        w.handle(change(op_in(dir, "a", op, ka)), fx.t0);
+        w.tick(fx.t0);
+        chmod(&a, 0o600);
+        w.tick(fx.t0 + SETTLE);
+        let evs = fx.events();
+        let want = (
+            a.to_str().unwrap(),
+            FimOp::from_raw(op).unwrap(),
+            FimVerdict::Finding,
+        );
+        assert_eq!(seen(&evs), [want], "{evs:#?}");
+    }
+}
+
+/// A chown to the owner the file has already changes only what it drops:
+/// the file's capabilities.
+#[test]
+fn a_chown_that_drops_capabilities_is_read_after_it_lands() {
+    let fx = Fx::new("");
+    let (mut w, dir, ka) = hooked(&fx);
+    let a = fx.root.join("a");
+    let mut r = op_in(dir, "a", fim_op::SETATTR, ka);
+    r.attr_mask = trueroot_common::attr_bit::UID | 1 << 14;
+    r.uid = hasher::lstat_meta(&a).unwrap().uid;
+    w.handle(change(r), fx.t0);
+    w.tick(fx.t0);
+    chmod(&a, 0o600); // stands in for the dropped capabilities
+    w.tick(fx.t0 + SETTLE);
+    let evs = fx.events();
+    let want = (a.to_str().unwrap(), FimOp::Setattr, FimVerdict::Finding);
+    assert_eq!(seen(&evs), [want], "{evs:#?}");
+}
+
+/// A scan that a loss asks for can also run before the operation is done.
+#[test]
+fn a_scan_right_after_a_loss_is_done_once_more() {
+    let fx = Fx::new("");
+    let (mut w, _, _) = hooked(&fx);
+    let t = fx.t0 + RETRY * 2;
+    w.handle(FimMsg::Lost(LossReason::RingDrop), t);
+    w.tick(t);
+    assert_eq!(w.status(t).scans, 2, "scanned at once");
+    assert!(fx.events().is_empty());
+    let a = fx.root.join("a");
+    fs::remove_file(&a).unwrap();
+    for i in 1..=4 {
+        w.tick(t + RETRY * i);
+    }
+    let evs = fx.events();
+    let want = (a.to_str().unwrap(), FimOp::Reconcile, FimVerdict::Finding);
+    assert_eq!(seen(&evs), [want], "{evs:#?}");
+    assert_eq!(w.status(t).scans, 3, "one more scan, not one after another");
+}
+
+/// Every operation above, refused after its hook ran: nothing is reported.
+/// The wait cannot tell a refused operation from a slow one, so its end is
+/// counted and followed by one scan.
+#[test]
+fn an_operation_that_never_lands_gives_no_event_and_one_scan() {
+    let fx = Fx::new("");
+    let (mut w, dir, ka) = hooked(&fx);
+    let none = InodeKey { dev: 0, ino: 0 };
+    for r in [
+        op_in(dir, "a", fim_op::UNLINK, ka),
+        link_in(dir, "a", "c", ka),
+        op_in(dir, "m", fim_op::MKDIR, none),
+        chmod_in(dir, "a", ka, 0o4755),
+    ] {
+        w.handle(change(r), fx.t0);
+    }
+    w.tick(fx.t0 + UNMADE_WAIT / 2);
+    assert_eq!(w.unmade.len(), 4, "each may still land");
+    let end = fx.t0 + UNMADE_WAIT;
+    w.tick(end);
+    assert!(w.unmade.is_empty(), "the wait has an end");
+    let st = w.status(end);
+    assert_eq!(st.lost.get("unfinished"), Some(&4));
+    assert_eq!((st.state.as_str(), st.scans), ("dirty", 1));
+    for s in 1..=200 {
+        w.tick(end + Duration::from_secs(s));
+    }
+    let evs = fx.events();
+    assert!(evs.is_empty(), "{evs:#?}");
+    let st = w.status(end);
+    assert_eq!((st.state.as_str(), st.scans), ("covered", 2));
+}
+
+/// Slower than the wait, and no other record names the file: the scan after
+/// the wait reports it.
+#[test]
+fn an_operation_slower_than_the_wait_is_found_by_the_scan() {
+    type Land = fn(&Path);
+    let slow: [(&str, u8, Land); 3] = [
+        ("a", fim_op::UNLINK, |r| {
+            fs::remove_file(r.join("a")).unwrap()
+        }),
+        ("a", fim_op::SETATTR, |r| chmod(&r.join("a"), 0o4755)),
+        ("c", fim_op::LINK, |r| {
+            fs::hard_link(r.join("a"), r.join("c")).unwrap();
+        }),
+    ];
+    for (name, op, land) in slow {
+        let fx = Fx::new("");
+        let (mut w, dir, ka) = hooked(&fx);
+        let r = match op {
+            fim_op::LINK => link_in(dir, "a", name, ka),
+            fim_op::SETATTR => chmod_in(dir, name, ka, 0o4755),
+            _ => op_in(dir, name, op, ka),
+        };
+        w.handle(change(r), fx.t0);
+        w.tick(fx.t0 + UNMADE_WAIT);
+        land(&fx.root);
+        w.tick(fx.t0 + UNMADE_WAIT + LATE_SCAN);
+        let evs = fx.events();
+        let p = fx.root.join(name);
+        let want = (p.to_str().unwrap(), FimOp::Reconcile, FimVerdict::Finding);
+        assert_eq!(seen(&evs), [want], "{evs:#?}");
+    }
+}
+
+/// However many operations fail, and for however long, the scans they cause
+/// stay `LATE_SCAN` apart, and the last one is followed by one more.
+#[test]
+fn a_run_of_failing_operations_causes_few_scans() {
+    let fx = Fx::new("");
+    let (mut w, dir, ka) = hooked(&fx);
+    for s in 0..300 {
+        let t = fx.t0 + Duration::from_secs(s);
+        w.handle(change(link_in(dir, "a", &format!("c{s}"), ka)), t);
+        w.tick(t);
+    }
+    let scans = w.status(fx.t0).scans - 1;
+    assert!((4..=5).contains(&scans), "{scans}");
+    for s in 300..600 {
+        w.tick(fx.t0 + Duration::from_secs(s));
+    }
+    let st = w.status(fx.t0);
+    assert!(st.scans - 1 <= scans + 2, "{}", st.scans);
+    assert_eq!(st.state, "covered");
+    assert!(fx.events().is_empty());
+}
+
+/// More waiting records than fit: the change is counted, and a scan late
+/// enough for the operation to be done finds it.
+#[test]
+fn with_the_wait_list_full_an_early_operation_is_still_found() {
+    let fx = Fx::new("");
+    let (mut w, dir, ka) = hooked(&fx);
+    let t = fx.t0 + RETRY * 2;
+    let none = InodeKey { dev: 0, ino: 0 };
+    for i in 0..UNMADE_CAP {
+        w.handle(
+            change(op_in(dir, &format!("p{i}"), fim_op::CREATE, none)),
+            t,
+        );
+    }
+    assert_eq!(w.unmade.len(), UNMADE_CAP);
+    w.handle(change(chmod_in(dir, "a", ka, 0o4755)), t);
+    assert_eq!(w.unmade.len(), UNMADE_CAP);
+    assert_eq!(w.status(t).lost.get("unfinished"), Some(&1));
+    w.tick(t);
+    assert_eq!(w.status(t).state, "dirty");
+    let a = fx.root.join("a");
+    chmod(&a, 0o4755);
+    w.tick(t + LATE_SCAN);
+    let evs = fx.events();
+    let want = (a.to_str().unwrap(), FimOp::Reconcile, FimVerdict::Finding);
+    assert_eq!(seen(&evs), [want], "{evs:#?}");
+}
+
+/// The inode number is free once the file is gone, and a new file under the
+/// same name can take it: the old name then still looks like the old file.
+/// The create's record says the unlink is over, and the new file is read.
+#[test]
+fn an_unlink_and_a_create_that_reuses_the_inode_are_decided_at_once() {
+    let fx = Fx::new("");
+    let (mut w, dir, ka) = hooked(&fx);
+    let a = fx.root.join("a");
+    w.handle(change(op_in(dir, "a", fim_op::UNLINK, ka)), fx.t0);
+    assert_eq!(w.unmade.len(), 1);
+    fs::write(&a, "another file").unwrap(); // the same inode, as if reused
+    let none = InodeKey { dev: 0, ino: 0 };
+    w.handle(change(op_in(dir, "a", fim_op::CREATE, none)), fx.t0);
+    assert!(w.unmade.is_empty());
+    w.tick(fx.t0);
+    let evs = fx.events();
+    let want = (a.to_str().unwrap(), FimOp::Create, FimVerdict::Finding);
+    assert_eq!(seen(&evs), [want], "{evs:#?}");
+    assert!(w.status(fx.t0).lost.is_empty());
+}
+
+#[test]
+fn an_unlink_and_a_new_file_both_early_report_the_new_file() {
+    let fx = Fx::new("");
+    let (mut w, dir, ka) = hooked(&fx);
+    let a = fx.root.join("a");
+    let keep = fs::File::open(&a).unwrap(); // the number is not reused
+    w.handle(change(op_in(dir, "a", fim_op::UNLINK, ka)), fx.t0);
+    fs::remove_file(&a).unwrap();
+    let none = InodeKey { dev: 0, ino: 0 };
+    w.handle(change(op_in(dir, "a", fim_op::CREATE, none)), fx.t0);
+    fs::write(&a, "another file").unwrap();
+    w.tick(fx.t0);
+    drop(keep);
+    let evs = fx.events();
+    assert_eq!(evs.last().map(path_of), a.to_str(), "{evs:#?}");
+    let last = evs.last().unwrap().file.as_ref().unwrap();
+    assert_eq!(last.size, Some(12), "what is there now");
+    assert!(w.unmade.is_empty() && w.status(fx.t0).lost.is_empty());
+}
+
+/// Two mode changes, both done before the first record is read: the first
+/// one's mode is never seen, and the second record says it is over.
+#[test]
+fn two_quick_chmods_are_one_change_and_no_loss() {
+    let fx = Fx::new("");
+    let (mut w, dir, ka) = hooked(&fx);
+    let a = fx.root.join("a");
+    chmod(&a, 0o4755);
+    w.handle(change(chmod_in(dir, "a", ka, 0o600)), fx.t0);
+    w.handle(change(chmod_in(dir, "a", ka, 0o4755)), fx.t0);
+    assert!(w.unmade.is_empty());
+    w.tick(fx.t0 + UNMADE_WAIT);
+    let evs = fx.events();
+    let want = (a.to_str().unwrap(), FimOp::Setattr, FimVerdict::Finding);
+    assert_eq!(seen(&evs), [want], "{evs:#?}");
+    assert!(w.status(fx.t0).lost.is_empty());
+}
+
+/// A directory that holds something cannot be removed (package managers try
+/// that often), and an exchange is two rename records before one operation.
+#[test]
+fn a_refused_rmdir_does_not_wait_and_an_exchange_does() {
+    let fx = Fx::new("");
+    fs::create_dir(fx.root.join("d")).unwrap();
+    fx.put("d/x", "x");
+    let (mut w, dir, ka) = hooked(&fx);
+    let kd = w.index.key_of(&fx.root.join("d")).unwrap();
+    w.handle(change(op_in(dir, "d", fim_op::RMDIR, kd)), fx.t0);
+    assert!(w.unmade.is_empty());
+    let kb = w.index.key_of(&fx.root.join("b")).unwrap();
+    w.handle(change(rename_in(dir, "b", "a", kb)), fx.t0);
+    w.handle(change(rename_in(dir, "a", "b", ka)), fx.t0);
+    assert_eq!(w.unmade.len(), 2);
+    w.tick(fx.t0);
+    assert!(fx.events().is_empty() && w.status(fx.t0).lost.is_empty());
+}
+
+/// What asks for nothing new, or names a hard link that is not watched,
+/// has nothing to wait for.
+#[test]
+fn an_operation_with_no_visible_change_does_not_wait() {
+    let fx = Fx::new("");
+    let (mut w, dir, ka) = hooked(&fx);
+    let a = fx.root.join("a");
+    let mode = hasher::lstat_meta(&a).unwrap().mode;
+    let mut touch = op_in(dir, "a", fim_op::SETATTR, ka);
+    touch.attr_mask = 1 << 5; // ATTR_MTIME
+    let mut other = op_in(dir, "other", fim_op::UNLINK, ka);
+    other.parent = InodeKey { dev: 9, ino: 9 };
+    for r in [chmod_in(dir, "a", ka, mode), touch, other] {
+        w.handle(change(r), fx.t0);
+        assert!(w.unmade.is_empty(), "op {}", r.op);
+    }
+    w.tick(fx.t0);
+    assert!(fx.events().is_empty() && w.status(fx.t0).lost.is_empty());
+}
+
+/// The package manager exits while its record waits: once the operation is
+/// done it is judged, not held for an exit that has been.
+#[test]
+fn a_record_that_outwaits_its_writers_exit_is_not_held() {
+    let fx = Fx::new("");
+    let (mut w, dir, ka) = hooked(&fx);
+    let mut r = chmod_in(dir, "a", ka, 0o4755);
+    r.hdr.start_ns = 1234;
+    let (txn, who) = pkg_manager();
+    let msg = FimMsg::Change {
+        raw: Box::new(r),
+        writer: Some(Box::new(who)),
+    };
+    w.handle(msg, fx.t0);
+    w.handle(FimMsg::Exit(txn.clone()), fx.t0);
+    let a = fx.root.join("a");
+    chmod(&a, 0o4755);
+    w.tick(fx.t0 + POLL);
+    let evs = fx.events();
+    assert_eq!(evs.len(), 1, "{evs:#?}");
+    assert_eq!(fim_of(&evs[0]).txn.as_deref(), Some(txn.as_str()));
+}
+
+/// How dpkg replaces a file, read after it is all done: no record waits.
+#[test]
+fn a_package_upgrade_read_late_leaves_nothing_waiting() {
+    let fx = Fx::new("");
+    let (mut w, dir, ka) = hooked(&fx);
+    let none = InodeKey { dev: 0, ino: 0 };
+    for n in 0..UNMADE_CAP + 10 {
+        let new = fx.put("a.dpkg-new", &format!("version {n}"));
+        let old = w.index.key_of(&fx.root.join("a")).unwrap_or(ka);
+        let k = hasher::lstat_meta(&new).unwrap().key;
+        chmod(&new, 0o755);
+        fs::rename(&new, fx.root.join("a")).unwrap();
+        for r in [
+            op_in(dir, "a.dpkg-new", fim_op::CREATE, none),
+            op_in(dir, "a.dpkg-new", fim_op::OPEN_WRITE, k),
+            op_in(dir, "a.dpkg-new", fim_op::CLOSE_WRITE, k),
+            chmod_in(dir, "a.dpkg-new", k, 0o755),
+            link_in(dir, "a", "a.dpkg-tmp", old),
+            rename_in(dir, "a.dpkg-new", "a", k),
+            op_in(dir, "a.dpkg-tmp", fim_op::UNLINK, old),
+        ] {
+            w.handle(change(r), fx.t0);
+        }
+        assert!(w.unmade.is_empty(), "{n}: {}", w.unmade.len());
+    }
+    let st = w.status(fx.t0);
+    assert_eq!((st.scans, st.lost.len()), (1, 0));
+}
+
+/// The unlink of `a`, the chmod of `a` and the link of `a` to `c`: the
+/// record, the operation and the name it changes.
+type Slow = (RawFileChange, fn(&Path), &'static str);
+
+fn slow_ones(dir: InodeKey, ka: InodeKey) -> [Slow; 3] {
+    [
+        (
+            op_in(dir, "a", fim_op::UNLINK, ka),
+            |r| fs::remove_file(r.join("a")).unwrap(),
+            "a",
+        ),
+        (
+            chmod_in(dir, "a", ka, 0o4755),
+            |r| chmod(&r.join("a"), 0o4755),
+            "a",
+        ),
+        (
+            link_in(dir, "a", "c", ka),
+            |r| fs::hard_link(r.join("a"), r.join("c")).unwrap(),
+            "c",
+        ),
+    ]
+}
+
+/// As for a rename: what a package manager's slow operation changed is
+/// judged at the exit and with its writer, whether or not there was room to
+/// wait and whether the late scan comes before the exit or after it.
+#[test]
+fn a_package_managers_slow_operation_is_judged_with_its_writer() {
+    for (i, room, scan_first) in (0..3).flat_map(|i| {
+        [(true, false), (true, true), (false, false), (false, true)].map(|(r, s)| (i, r, s))
+    }) {
+        let fx = Fx::new("");
+        let (mut w, dir, ka) = hooked(&fx);
+        let (r, land, name) = slow_ones(dir, ka)[i];
+        let case = format!("op {} {room} {scan_first}", r.op);
+        let (txn, who) = pkg_manager();
+        if !room {
+            for i in 0..UNMADE_CAP {
+                let c = create_in(dir, &format!("p{i}"), fim_op::CREATE);
+                w.handle(change(c), fx.t0);
+            }
+        }
+        w.handle(written_by(r, &who), fx.t0);
+        let ended = fx.t0 + UNMADE_WAIT;
+        w.tick(ended);
+        land(&fx.root);
+        w.tick(ended + POLL);
+        if scan_first {
+            w.tick(ended + LATE_SCAN);
+            assert_eq!(w.status(ended).scans, 2, "{case}");
+            let evs = fx.events();
+            assert!(evs.is_empty(), "{case}: the transaction is open: {evs:#?}");
+        }
+        w.handle(FimMsg::Exit(txn.clone()), ended + LATE_SCAN);
+        w.tick(ended + LATE_SCAN + POLL);
+        w.tick(ended + LATE_SCAN * 3);
+        let evs = fx.events();
+        let p = fx.root.join(name);
+        let want = (
+            p.to_str().unwrap(),
+            FimOp::from_raw(r.op).unwrap(),
+            FimVerdict::AcceptedGenerated,
+        );
+        assert_eq!(seen(&evs), [want], "{case}: {evs:#?}");
+        assert_eq!(evs[0].process.as_ref().unwrap().entity_id, txn, "{case}");
+    }
+}
+
+/// One that failed is not held for an exit that has already come.
+#[test]
+fn a_failed_operation_is_not_held_after_its_package_managers_exit() {
+    for i in 0..3 {
+        let fx = Fx::new("");
+        let (mut w, dir, ka) = hooked(&fx);
+        let (r, ..) = slow_ones(dir, ka)[i];
+        let (txn, who) = pkg_manager();
+        w.handle(written_by(r, &who), fx.t0);
+        w.handle(FimMsg::Exit(txn), fx.t0);
+        w.tick(fx.t0 + UNMADE_WAIT);
+        w.tick(fx.t0 + UNMADE_WAIT + LATE_SCAN);
+        assert_eq!(w.status(fx.t0).hash_backlog, 0, "op {}", r.op);
+        let evs = fx.events();
+        assert!(evs.is_empty(), "{evs:#?}");
+    }
+}
+
+/// A package manager removed a file and still runs: its transaction does
+/// not vouch for what another process's slow link or symlink puts there.
+#[test]
+fn a_slow_link_over_a_held_name_is_not_accepted_with_it() {
+    for (symlink, scan_first) in [(false, false), (false, true), (true, false), (true, true)] {
+        let case = format!("{symlink} {scan_first}");
+        let fx = Fx::new("");
+        let (mut w, dir, ka) = hooked(&fx);
+        let a = fx.root.join("a");
+        let src = fx.cfg.state_dir.join("src");
+        fs::write(&src, "planted").unwrap();
+        let (txn, who) = pkg_manager();
+        fs::remove_file(&a).unwrap();
+        w.handle(written_by(op_in(dir, "a", fim_op::UNLINK, ka), &who), fx.t0);
+        let r = if symlink {
+            create_in(dir, "a", fim_op::SYMLINK)
+        } else {
+            let mut r = link_in(dir, "src", "a", hasher::lstat_meta(&src).unwrap().key);
+            r.parent = hasher::lstat_meta(&fx.cfg.state_dir).unwrap().key;
+            r
+        };
+        w.handle(written_by(r, &someone()), fx.t0);
+        let ended = fx.t0 + UNMADE_WAIT;
+        w.tick(ended);
+        // The end of the link's wait can report the removed file already.
+        fx.events();
+        if symlink {
+            std::os::unix::fs::symlink(&src, &a).unwrap();
+        } else {
+            fs::hard_link(&src, &a).unwrap();
+        }
+        let exit = if scan_first { LATE_SCAN * 2 } else { RETRY };
+        for s in 1..=180 {
+            let now = ended + Duration::from_secs(1) * s;
+            if now == ended + exit {
+                w.handle(FimMsg::Exit(txn.clone()), now);
+            }
+            w.tick(now);
+        }
+        let evs = fx.events();
+        let want = (a.to_str().unwrap(), FimOp::Reconcile, FimVerdict::Finding);
+        assert_eq!(seen(&evs), [want], "{case}: {evs:#?}");
+    }
+}
+
+/// A create's record has no inode to hold, so a later record of the package
+/// manager has to name what was slow to appear: it is then its own change.
+#[test]
+fn a_package_managers_slow_symlink_is_accepted_when_it_names_it_again() {
+    let fx = Fx::new("");
+    let (mut w, dir, _) = hooked(&fx);
+    let l = fx.root.join("l");
+    let (txn, who) = pkg_manager();
+    w.handle(
+        written_by(create_in(dir, "l", fim_op::SYMLINK), &who),
+        fx.t0,
+    );
+    let ended = fx.t0 + UNMADE_WAIT;
+    w.tick(ended);
+    std::os::unix::fs::symlink("b", &l).unwrap();
+    let mut chown = op_in(
+        dir,
+        "l",
+        fim_op::SETATTR,
+        hasher::lstat_meta(&l).unwrap().key,
+    );
+    chown.attr_mask = trueroot_common::attr_bit::UID;
+    chown.uid = hasher::lstat_meta(&l).unwrap().uid;
+    w.handle(written_by(chown, &who), ended);
+    w.handle(FimMsg::Exit(txn), ended + RETRY);
+    w.tick(ended + RETRY);
+    w.tick(ended + LATE_SCAN);
+    let evs = fx.events();
+    let want = (
+        l.to_str().unwrap(),
+        FimOp::Setattr,
+        FimVerdict::AcceptedGenerated,
+    );
+    assert_eq!(seen(&evs), [want], "{evs:#?}");
 }

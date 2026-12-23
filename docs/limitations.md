@@ -2192,27 +2192,38 @@ File integrity (W3) is off unless `fim_enabled = true`.
   5.14.0-687) boots with `kernel.io_uring_disabled = 2`, the kernel's own
   default (no sysctl file sets it), so there `io_uring_setup` gives
   `EPERM` to every process, root included, until an admin lowers it.
-- **A slow rename is reported late, and without its process.** The hook
-  reports a rename before the filesystem does it, so file integrity waits a
-  second for it to be done. One that is not done by then has failed, was
-  undone or still runs, and nothing tells which: it is counted in
-  `status.json` as `fim.lost.rename_unfinished`, coverage is `degraded`, and
-  about a minute later a scan reports what changed, or nothing when nothing
-  did. A file that was replaced and put back before that scan is counted but
-  not named. A rename still not done at that scan is left to the next one (a
-  day by default, or `trueroot fim scan`). A package manager's slow rename
-  is judged with its process when the package manager exits, as its other
-  changes are.
-- **A package transaction can still cover another process's slow rename.**
-  This needs a running package manager that replaces the same file. Normally
-  the file the other rename leaves is a finding. When that rename is done
-  only after the scan a minute later, or the daemon restarts before that
-  scan, the file can be accepted as the package manager's, and later scans
-  do not report it.
-- **Renames that keep failing keep coverage `degraded`.** Each one in a
+- **A slow operation is reported late, and without its process.** The hooks
+  report that a name is made, linked, renamed or removed, or that a mode or
+  an owner changes, before the filesystem does it, so file integrity waits a
+  second for it to be done, for 256 operations at once. One that is not done
+  by then, or finds no room to wait, has failed, was undone or still runs,
+  and nothing tells which: it is counted in `status.json` as
+  `fim.lost.unfinished` (a rename as `fim.lost.rename_unfinished`), coverage
+  is `degraded`, and about a minute later a scan reports what changed, or
+  nothing when nothing did. A file that was changed and put back before that
+  scan is counted but not named. An operation still not done at that scan is
+  left to the next one (a day by default, or `trueroot fim scan`). A package
+  manager's slow operation is judged with its process when the package
+  manager exits, as its other changes are. The exception is a directory or a
+  symbolic link it was slow to make: when no later record names it, a scan
+  reports it as a finding.
+- **A package transaction can still cover another process's slow
+  operation.** This needs a running package manager that changes the same
+  file. Normally the file a slow rename or link of the other process leaves
+  is a finding. When that operation is done only after the scan a minute
+  later, or the daemon restarts before that scan, the file can be accepted as
+  the package manager's, and later scans do not report it. The same holds for
+  a slow removal or change of mode or owner when the package manager changes
+  the same file again before it is done.
+- **Operations that keep failing keep coverage `degraded`.** Each one in a
   watched directory does so for about a minute, also in a user's own
-  directory such as `~/.ssh`. A rising `fim.lost.rename_unfinished` with no
-  other `fim.lost` reason rising says that this is the cause.
+  directory such as `~/.ssh`. A rising `fim.lost.rename_unfinished` or
+  `fim.lost.unfinished` with no other `fim.lost` reason rising says that this
+  is the cause.
+- **Extended attributes and dropped capabilities are read after the settle
+  time.** The record of such a change does not say when it is done, so the
+  file is read once it has been quiet for `fim_settle_ms`. One that takes
+  longer than that is left to the next scan, and is not counted.
 - **Only `security.*` extended attributes are tracked.** A file's
   `security.*` attributes (capabilities, SELinux label, IMA and EVM) are
   part of its state, so adding, changing or removing one is a change.

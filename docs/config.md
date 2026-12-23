@@ -20,7 +20,7 @@ Every timing field is an ordinary key with a production default. A value below i
 | `av_sweep_interval_s` | s | 3600 | 60 | 604800 | How often the watch dirs are swept. |
 | `av_dedup_interval_s` | s | 3600 | 1 | 604800 | One summary event per repeated match or skip per this interval. |
 | `av_strict_grace_s` | s | 30 | 5 | 3600 | With no scan worker alive for this long the scanner reads `down`. |
-| `fim_settle_ms` | ms | 2000 | 100 | - | Quiet time before a changed file is hashed. |
+| `fim_settle_ms` | ms | 2000 | 100 | - | Quiet time before a file whose content or extended attributes changed is read. |
 | `fim_txn_max_s` | s | 3600 | - | - | Longest a package transaction's changes wait for its end. |
 | `fim_rescan_interval_s` | s | 86400 | 1 | - | How often everything is rescanned, with or without the kernel hooks. |
 | `net_flow_window_s` | s | 60 | 1 | - | How often `NET_FLOWS` is drained into `net_flow` events. |
