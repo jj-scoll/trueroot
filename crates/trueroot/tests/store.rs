@@ -992,3 +992,101 @@ fn an_open_reader_does_not_block_making_room() {
     assert!(took.as_secs() < 25, "the writer waited: {took:?}");
     drop(reader);
 }
+
+/// Three alerts on the 21st, telemetry and coverage on the 22nd, two alerts on
+/// the 23rd, and today, the 25th. Reopened with a limit that asks for all
+/// three older days.
+fn older_days_with_alerts(retention_days: u32) -> Fixture {
+    let f = fixture("2026-11-21T10:00:00Z");
+    let h = f.store.handle();
+    fill_day(&f, "2026-11-21", 50);
+    alerts(&f, 3);
+    fill_day(&f, "2026-11-22", 50);
+    let mut tracker = CoverageTracker::new(std::time::Duration::from_secs(60), f.clock.clone());
+    h.submit(tracker.tick(Snapshot::default()).unwrap());
+    f.store.flush();
+    f.clock.set(ts("2026-11-23T10:00:00Z"));
+    alerts(&f, 2);
+    fill_day(&f, "2026-11-25", 1);
+    let f = reopen(f, retention_days, 1);
+    assert_eq!(day_files(&f.dir.path().join("store")).len(), 4);
+    f
+}
+
+/// Alerts that go with a day file deleted for size are counted: over several
+/// days at once, without telemetry and coverage, and not as dropped.
+#[test]
+fn alerts_evicted_for_size_are_counted() {
+    let f = older_days_with_alerts(30);
+    assert_eq!(f.store.evicted_alerts(), 0);
+    assert_eq!(f.store.retention_sweep().unwrap().len(), 3);
+    assert_eq!(f.store.evicted_alerts(), 5);
+    assert_eq!(f.store.dropped_alerts(), 0);
+    f.store.retention_sweep().unwrap();
+    assert_eq!(f.store.evicted_alerts(), 5, "counted once");
+}
+
+/// Old age is no loss, also when the size limit gets to the file before the
+/// sweep does: a new day's first event makes room before it.
+#[test]
+fn alerts_past_their_retention_are_not_counted_as_evicted() {
+    let f = older_days_with_alerts(2);
+    // The 21st and the 22nd are too old, the 23rd is not.
+    assert_eq!(f.store.retention_sweep().unwrap().len(), 3);
+    assert_eq!(f.store.evicted_alerts(), 2);
+
+    let f = older_days_with_alerts(2);
+    f.store
+        .handle()
+        .submit(exec_at(ts("2026-11-25T12:00:01Z"), 9));
+    f.store.flush();
+    assert_eq!(
+        day_files(&f.dir.path().join("store")),
+        ["events-2026-11-25.db"]
+    );
+    assert_eq!(f.store.evicted_alerts(), 2);
+}
+
+/// A day that cannot be deleted still has its alerts. It is counted when it
+/// goes, and the days before it are counted already.
+#[test]
+fn alerts_of_a_day_that_cannot_be_deleted_are_not_counted() {
+    let f = older_days_with_alerts(30);
+    // Deleting a directory as if it were a file fails, as root too.
+    let shm = f.dir.path().join("store/events-2026-11-23.db-shm");
+    std::fs::create_dir(&shm).unwrap();
+    assert!(f.store.retention_sweep().is_err());
+    assert_eq!(
+        day_files(&f.dir.path().join("store")),
+        ["events-2026-11-23.db", "events-2026-11-25.db"]
+    );
+    assert_eq!(f.store.evicted_alerts(), 3);
+    std::fs::remove_dir(&shm).unwrap();
+    assert_eq!(f.store.retention_sweep().unwrap().len(), 1);
+    assert_eq!(f.store.evicted_alerts(), 5);
+}
+
+/// A file SQLite cannot read is deleted all the same, or the store would stay
+/// over its limit. The other days are still counted.
+#[test]
+fn an_unreadable_day_is_evicted_uncounted() {
+    let f = older_days_with_alerts(30);
+    let db = f.dir.path().join("store/events-2026-11-21.db");
+    std::fs::write(db, "x".repeat(20_000)).unwrap();
+    assert_eq!(f.store.retention_sweep().unwrap().len(), 3);
+    assert_eq!(f.store.evicted_alerts(), 2);
+}
+
+/// A day file left by a crash has its last events in the WAL only.
+#[test]
+fn evicted_alerts_in_a_leftover_wal_are_counted() {
+    let f = fixture_with(AT, 30, 1);
+    alerts(&f, 3);
+    let day = |d: &str, sfx: &str| f.dir.path().join(format!("store/events-{d}.db{sfx}"));
+    for sfx in ["", "-wal"] {
+        std::fs::copy(day("2026-11-24", sfx), day("2026-11-20", sfx)).unwrap();
+    }
+    assert!(day("2026-11-20", "-wal").metadata().unwrap().len() > 0);
+    assert_eq!(f.store.retention_sweep().unwrap().len(), 1);
+    assert_eq!(f.store.evicted_alerts(), 3);
+}

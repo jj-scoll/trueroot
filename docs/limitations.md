@@ -1703,9 +1703,25 @@ A failed sentinel raises `tamper: trace_view_filtered` or
 - **A day that reaches the limit can lose its own alerts just after
   midnight UTC.** It is then the oldest file, and the first events of the new
   day delete it, although its alerts were kept all day.
-- **Both of these leave only a log line** (`store: size limit: deleted ...`).
-  No counter rises, `dropped_alerts` included. The copy that survives is the
-  forward feed, once it has been shipped off the host.
+- **Alerts lost in these two ways are counted in `store.evicted_alerts`**, in
+  `status.json` only: the coverage state does not change, and `dropped_alerts`
+  does not rise. The log has a line for each day (`store: making room:
+  deleting ...`). Not counted are alerts older than `retention_days`, which
+  were due to go, and those in a day file that cannot be read; the log line
+  says so. Like the other counters it starts at 0 with the daemon. The copy
+  that survives is the forward feed, once it has been shipped off the host.
+  The count is wider than that feed: an alert here is what `dropped_alerts`
+  counts, so it includes skipped antivirus scans, file-integrity findings in
+  audit mode and policy matches that a rule allowed, which the feed leaves
+  out. Those have no surviving copy.
+- **Counting a day file from a version without `store.evicted_alerts` reads
+  the whole file**, once, when it is deleted: seconds to tens of seconds for
+  1 GB or more. The store writes nothing meanwhile, so an alert flood at that
+  moment can overflow its queue. What is lost is counted in `dropped_alerts`.
+  Day files made since have an index and take about a millisecond.
+- **On a full disk, older days are deleted too**, down to three quarters of
+  `store_max_bytes`, or 512 MiB below it when it is over 2 GiB, whatever
+  filled the disk. Their alerts are counted in the same way.
 - **While the store is full, rising drop counters are reported once per
   `coverage_interval_s`** (60 s), not at once: one event a second would use up
   the space kept for alerts. The start and the end of that state, the first
