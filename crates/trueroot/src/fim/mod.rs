@@ -52,7 +52,7 @@ use crate::fim::journal::{
 };
 use crate::fim::judge::{TruthAnswer, Writer};
 use crate::fim::maps::FimMaps;
-use crate::fim::scan::{Observed, PathIndex, ScanResult};
+use crate::fim::scan::{Observed, PathIndex, ScanResult, Within};
 use crate::fim::settle::{Pending, Settler};
 use crate::fim::truth::TruthSource;
 use crate::fim::watch::{Judge, WatchFile};
@@ -82,6 +82,9 @@ const UNMADE_CAP: usize = 256;
 /// operation runs: long enough for a slow one to be done. However many are
 /// left, no more than two such scans run in this time.
 const LATE_SCAN: Duration = Duration::from_secs(60);
+/// The most objects of unresolved records that are looked for by themselves;
+/// with more, everything is scanned.
+const UNRESOLVED_CAP: usize = 4096;
 /// `iattr.ia_valid`: the change also drops the file's capabilities. The
 /// kernel sets it only for a file that has some.
 const ATTR_KILL_PRIV: u32 = 1 << 14;
@@ -277,11 +280,12 @@ impl FimShared {
         self.count(why);
     }
 
-    /// Counts one loss; the caller sees to the scan.
-    fn count(&self, why: LossReason) {
+    /// Counts one loss; the caller sees to the scan. Whether it was logged.
+    fn count(&self, why: LossReason) -> bool {
         let n = self.lost[why as usize].fetch_add(1, Ordering::Relaxed) + 1;
         // The first and then every 1024th, not every one.
-        if n % 1024 == 1 {
+        let logged = n % 1024 == 1;
+        if logged {
             let what = match why {
                 LossReason::RenameUnfinished => {
                     "a rename failed or is not done yet; a scan follows in a minute"
@@ -293,6 +297,7 @@ impl FimShared {
             };
             log::warn!("fim: {what} ({}, {n} so far)", why.as_str());
         }
+        logged
     }
 
     fn lost(&self) -> BTreeMap<String, u64> {
@@ -705,6 +710,18 @@ pub struct Worker {
     undecided: BTreeMap<(InodeKey, PathBuf), Instant>,
     /// When a loss was last noticed, until a scan.
     lost_at: Option<Instant>,
+    /// The watched directories below which records were that named nothing
+    /// known, with the key each had and when the last one came, until a scan
+    /// has covered them ([`Worker::lose_unresolved`]).
+    unresolved: BTreeMap<PathBuf, (InodeKey, Instant)>,
+    /// The objects of those records. One can have a name elsewhere.
+    unresolved_objects: BTreeSet<InodeKey>,
+    /// The time since boot when the last scan of only those was over.
+    scanned_within: Option<u64>,
+    /// The time since boot when a directory was last moved.
+    dir_moved: Option<u64>,
+    /// A scan of one set saw [`Worker::root_gone`]: the next is of everything.
+    root_was_gone: bool,
     settler: Settler,
     side: BTreeMap<InodeKey, Side>,
     journal: Journal,
@@ -769,6 +786,11 @@ impl Worker {
             late: None,
             undecided: BTreeMap::new(),
             lost_at: None,
+            unresolved: BTreeMap::new(),
+            unresolved_objects: BTreeSet::new(),
+            scanned_within: None,
+            dir_moved: None,
+            root_was_gone: false,
             settler: Settler::new(settle, Duration::from_secs(cfg.fim_txn_max_s), SETTLE_CAP),
             side: BTreeMap::new(),
             journal: Journal::new(&dir),
@@ -834,7 +856,7 @@ impl Worker {
         // as changed while nobody watched.
         self.settle(now + Duration::from_millis(self.cfg.fim_settle_ms));
         self.enable_capture();
-        self.rescan(now);
+        self.rescan(now, None);
         self.started = true;
         self.publish(now);
     }
@@ -1200,6 +1222,7 @@ impl Worker {
             &mut self.bucket,
             true,
             md5,
+            None,
             &mut out,
         );
         let was = self.index.key_of(path);
@@ -1232,6 +1255,57 @@ impl Worker {
     /// the watched object its kernel key names, else everything.
     fn root_of(&self, raw: &RawFileChange) -> Option<PathBuf> {
         self.index.path_of(raw.watch).map(Path::to_owned)
+    }
+
+    /// A record that was read but names nothing that can be judged. The kernel
+    /// says below which watched directory it was: only that is scanned, and the
+    /// rest goes on as if nothing had been lost. Everything is scanned when
+    /// there is no such directory, for a rename or a link, which have two
+    /// places and one key, and right after a directory was moved: what ran in
+    /// it meanwhile is recorded later, below where it was.
+    fn lose_unresolved(&mut self, raw: &RawFileChange, now: Instant) {
+        let dir = self.root_of(raw).filter(|_| {
+            let since = |t| Duration::from_nanos(raw.hdr.ts_boot_ns.saturating_sub(t));
+            !matches!(raw.op, fim_op::RENAME | fim_op::LINK)
+                && self.unresolved_objects.len() < UNRESOLVED_CAP
+                && self.dir_moved.is_none_or(|t| since(t) >= UNMADE_WAIT)
+        });
+        if let Some(d) = &dir {
+            self.unresolved.insert(d.clone(), (raw.watch, now));
+            if raw.object != NO_INODE {
+                self.unresolved_objects.insert(raw.object);
+            }
+        } else {
+            self.shared.dirty_all.store(true, Ordering::Relaxed);
+        }
+        if self.shared.count(LossReason::Unresolved) {
+            // The name is any user's to choose: escaped.
+            log::warn!(
+                "fim: the unresolved record: {:?} of {:?}, name {:?} in {:?}, below {dir:?}",
+                FimOp::from_raw(raw.op),
+                raw.object,
+                String::from_utf8_lossy(c_bytes(&raw.name)),
+                raw.parent,
+            );
+        }
+        self.mark_dirty(dir);
+    }
+
+    /// A directory was moved: what an unresolved record was about can have
+    /// gone with it, out of the directory that is scanned for it. A move made
+    /// after that scan was over took nothing along that the scan had not seen.
+    fn moved(&mut self, raw: &RawFileChange, to: Option<&Path>) {
+        let meta = to.and_then(|p| hasher::lstat_meta(p).ok());
+        let dir = meta.map(|m| m.kind == hasher::Kind::Dir);
+        if dir == Some(true) {
+            // One that had to wait can be judged after a later one.
+            self.dir_moved = self.dir_moved.max(Some(raw.hdr.ts_boot_ns));
+        }
+        let before = self.scanned_within.is_some_and(|t| raw.hdr.ts_boot_ns <= t);
+        // Gone again: moved on, with a record of its own.
+        if (before || !self.unresolved.is_empty()) && dir != Some(false) {
+            self.mark_dirty(None);
+        }
     }
 
     fn change(&mut self, raw: &RawFileChange, who: Option<Who>, now: Instant) {
@@ -1437,6 +1511,7 @@ impl Worker {
                 let from = named.or(known);
                 paths.extend(from);
                 if op == fim_op::RENAME {
+                    self.moved(raw, to.as_deref());
                     // The object a rename replaces is gone.
                     let over = to
                         .as_deref()
@@ -1462,8 +1537,7 @@ impl Worker {
             }
         }
         if paths.is_empty() {
-            self.shared.lose(LossReason::Unresolved);
-            self.mark_dirty(self.root_of(raw));
+            self.lose_unresolved(raw, now);
             return;
         }
         // A directory watched for one of its entries reports all of them.
@@ -1488,8 +1562,7 @@ impl Worker {
             // seen: the scan finds what stays.
             None if raw.object == NO_INODE => {
                 if turn == Turn::First {
-                    self.shared.lose(LossReason::Unresolved);
-                    self.mark_dirty(self.root_of(raw));
+                    self.lose_unresolved(raw, now);
                 }
                 return;
             }
@@ -1693,6 +1766,19 @@ impl Worker {
     /// judged there with its writer. Only for a scan no lost record asked
     /// for, since a lost one could name another writer.
     fn scan(&mut self, only: Option<usize>, full: bool, leave_pending: bool) -> Result<(), String> {
+        self.scan_within(None, only, full, leave_pending)
+    }
+
+    /// [`Worker::scan`]; with `within`, only what is below the directories
+    /// with those keys is read and judged, and the objects of the unresolved
+    /// records.
+    fn scan_within(
+        &mut self,
+        within: Option<&BTreeSet<InodeKey>>,
+        only: Option<usize>,
+        full: bool,
+        leave_pending: bool,
+    ) -> Result<(), String> {
         self.c.scans += 1;
         self.refresh_truth();
         let expanded = match watch::expand_in(
@@ -1708,6 +1794,16 @@ impl Worker {
                 return Err(e.to_string());
             }
         };
+        let recorded = self.recorded_digest();
+        let changed_set = recorded.as_deref() != Some(&self.digest);
+        let adopt = self.baseline.ok() && (changed_set || self.adopt_after_rebuild);
+        // After a scan of one set the index knows nothing of it any more.
+        let gone = self.root_was_gone || self.root_gone(&expanded);
+        self.root_was_gone = gone && only.is_some();
+        // What is adopted is everything, and so is what is held.
+        let within = within
+            .filter(|_| self.baseline.ok() && !adopt && !gone)
+            .and_then(|keys| self.below(keys, &expanded));
         let sources = &self.sources;
         let res = scan::scan(
             &expanded,
@@ -1718,6 +1814,7 @@ impl Worker {
             &mut self.bucket,
             &|_| full,
             &|p| truth::wants_md5(sources, p),
+            within.as_ref(),
         );
         self.c.watched_files = res.files;
         self.c.watched_dirs = res.dirs;
@@ -1728,9 +1825,6 @@ impl Worker {
         self.index = res.index;
         self.sync_maps(&expanded);
 
-        let recorded = self.recorded_digest();
-        let changed_set = recorded.as_deref() != Some(&self.digest);
-        let adopt = self.baseline.ok() && (changed_set || self.adopt_after_rebuild);
         let active = self.cfg.fim_dir().join(watch::ACTIVE);
         let ts = self.now();
         let summary = EventId::new_at(ts);
@@ -1863,24 +1957,73 @@ impl Worker {
         self.commit(batch);
         if only.is_none() {
             self.adopt_after_rebuild = false;
-            self.dirty = DirtySet {
-                all: false,
-                roots: std::mem::take(&mut self.unstable),
-            };
+            // Where a record was that may not be done yet: one more scan.
+            let mut roots = std::mem::take(&mut self.unstable);
+            roots.extend(self.unresolved.keys().cloned());
+            self.dirty = DirtySet { all: false, roots };
             self.store_dirty();
-            self.last_reconcile = Some(ts);
+            if within.is_none() {
+                self.last_reconcile = Some(ts);
+            }
         }
         Ok(())
     }
 
-    fn rescan(&mut self, now: Instant) {
+    /// The keys of the directories to scan when only `unresolved` asks for a
+    /// scan.
+    fn within(&self) -> Option<BTreeSet<InodeKey>> {
+        let key = |d: &PathBuf| self.unresolved.get(d).map(|(k, _)| *k);
+        let roots = &self.dirty.roots;
+        (!self.dirty.all).then(|| roots.iter().map(key).collect())?
+    }
+
+    /// Whether a watched directory of the last scan is not there any more, or
+    /// is another one. When one above it was renamed, no record tells of it.
+    fn root_gone(&self, expanded: &watch::Expanded) -> bool {
+        let now: BTreeSet<&Path> = expanded.dirs.iter().map(|(d, _, _)| d.as_path()).collect();
+        self.index
+            .roots()
+            .any(|(d, was)| !now.contains(d) || hasher::lstat_key(d).ok() != was)
+    }
+
+    /// What of `expanded` is in the directories `keys`: one can be watched by
+    /// several paths. `None` when one is not there any more.
+    fn below(&self, keys: &BTreeSet<InodeKey>, expanded: &watch::Expanded) -> Option<Within> {
+        let mut found = BTreeSet::new();
+        let mut dirs = BTreeSet::new();
+        for (dir, _, _) in expanded.dirs.iter().chain(&expanded.subdirs) {
+            if let Ok(key) = hasher::lstat_key(dir)
+                && keys.contains(&key)
+            {
+                found.insert(key);
+                dirs.insert(dir.clone());
+            }
+        }
+        (found.len() == keys.len()).then(|| Within {
+            dirs,
+            objects: self.unresolved_objects.clone(),
+        })
+    }
+
+    /// Scans everything, or only `within` ([`Worker::scan_within`]).
+    fn rescan(&mut self, now: Instant, within: Option<&BTreeSet<InodeKey>>) {
         // What a lost record names may not be done yet either: one more scan.
         let early = self.lost_at.take().is_some_and(|t| now < t + UNMADE_WAIT);
-        let _ = self.scan(None, false, false);
-        if early {
+        self.unresolved.retain(|_, (_, t)| now < *t + UNMADE_WAIT);
+        let failed = self.scan_within(within, None, false, false).is_err();
+        // The records a failed one was for may be forgotten below. One that
+        // only the interval asked for waits for the next.
+        if early || (failed && !self.dirty.is_clean()) {
             self.mark_dirty(None);
         }
-        self.next_rescan = now + Duration::from_secs(self.cfg.fim_rescan_interval_s);
+        if self.unresolved.is_empty() {
+            self.unresolved_objects.clear();
+        }
+        if within.is_some() {
+            self.scanned_within = Some(self.clock.boot_ns().unwrap_or(u64::MAX));
+        } else {
+            self.next_rescan = now + Duration::from_secs(self.cfg.fim_rescan_interval_s);
+        }
         self.next_retry = now + RETRY;
     }
 
@@ -1930,7 +2073,8 @@ impl Worker {
         let interval = (self.opts.capture == Capture::ScanOnly || self.c.too_deep > 0)
             && now >= self.next_rescan;
         if dirty || interval {
-            self.rescan(now);
+            let within = self.within().filter(|_| !interval && !late);
+            self.rescan(now, within.as_ref());
         } else if late {
             self.late_scan(now);
         } else if !self.unwritten.is_empty() && now >= self.next_retry && self.baseline.ok() {
@@ -2030,7 +2174,7 @@ impl Worker {
                     .map_err(|e| e.to_string())?;
                 self.broken_finding = None;
                 self.adopt_after_rebuild = true;
-                self.rescan(now);
+                self.rescan(now, None);
                 Ok("the baseline chain was restarted".to_owned())
             }
             RequestAction::Apply => {
@@ -2056,7 +2200,7 @@ impl Worker {
                     j.emit = None;
                     self.commit(vec![j]);
                 }
-                self.rescan(now);
+                self.rescan(now, None);
                 Ok(format!("watching {} sets", self.watch.set.len()))
             }
         }

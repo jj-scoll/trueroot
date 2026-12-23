@@ -23,13 +23,20 @@ use crate::token_bucket::TokenBucket;
 pub struct PathIndex {
     by_key: BTreeMap<InodeKey, PathBuf>,
     by_path: BTreeMap<PathBuf, InodeKey>,
-    roots: BTreeSet<PathBuf>,
+    /// With the key each had when it was scanned: records change the rest.
+    roots: BTreeMap<PathBuf, Option<InodeKey>>,
 }
 
 impl PathIndex {
     /// Marks `path` as a directory the watch set names (depth 0).
     pub fn add_root(&mut self, path: &Path) {
-        self.roots.insert(path.to_owned());
+        let key = hasher::lstat_key(path).ok();
+        self.roots.insert(path.to_owned(), key);
+    }
+
+    /// The watched roots, with the key each had when it was scanned.
+    pub fn roots(&self) -> impl Iterator<Item = (&Path, Option<InodeKey>)> {
+        self.roots.iter().map(|(p, k)| (p.as_path(), *k))
     }
 
     pub fn insert(&mut self, key: InodeKey, path: PathBuf) {
@@ -104,11 +111,27 @@ impl PathIndex {
     pub fn depth_below_root(&self, key: InodeKey) -> Option<u32> {
         let path = self.path_of(key)?;
         self.roots
-            .iter()
+            .keys()
             .filter_map(|r| path.strip_prefix(r).ok())
             .map(|rest| rest.components().count())
             .min()
             .and_then(|n| u32::try_from(n).ok())
+    }
+}
+
+/// What a scan of only a part compares with the baseline.
+#[derive(Debug, Default)]
+pub struct Within {
+    /// These directories and everything below them.
+    pub dirs: BTreeSet<PathBuf>,
+    /// These objects, wherever they are.
+    pub objects: BTreeSet<InodeKey>,
+}
+
+impl Within {
+    fn has(&self, path: &Path, key: Option<InodeKey>) -> bool {
+        key.is_some_and(|k| self.objects.contains(&k))
+            || self.dirs.iter().any(|d| path.starts_with(d))
     }
 }
 
@@ -177,7 +200,7 @@ pub fn state_of(meta: &Meta, outcome: &HashOutcome) -> Option<FimState> {
 
 /// Compares one existing object with `baseline` and pushes what differs to
 /// `out.changes`, as [`scan`] does for each object. False when the path is
-/// not there.
+/// not there. What is not in `within` is only indexed and counted.
 #[allow(clippy::too_many_arguments)]
 pub fn observe_one(
     path: &Path,
@@ -188,6 +211,7 @@ pub fn observe_one(
     bucket: &mut TokenBucket,
     full_hash: bool,
     want_md5: bool,
+    within: Option<&Within>,
     out: &mut ScanResult,
 ) -> bool {
     let meta = match hasher::lstat_meta(path) {
@@ -212,6 +236,7 @@ pub fn observe_one(
     let hashable =
         meta.kind == Kind::File && matches!(content, Content::Hash | Content::AppendOnly);
 
+    let left_out = within.is_some_and(|w| !w.has(path, Some(meta.key)));
     let mut grew_only = false;
     let outcome = if hashable {
         let over = meta.size > max_bytes;
@@ -225,7 +250,7 @@ pub fn observe_one(
                     ..s.clone()
                 } == cheap_state(&meta)
             });
-        if same && !full_hash {
+        if left_out || (same && !full_hash) {
             return true;
         }
         if over {
@@ -249,6 +274,8 @@ pub fn observe_one(
             }
             o
         }
+    } else if left_out {
+        return true;
     } else {
         let o = if meta.kind == Kind::Symlink {
             hasher::hash_path(path, Some(meta.key), max_bytes, bucket, false)
@@ -281,6 +308,7 @@ pub fn observe_one(
 /// else is compared by metadata (and a symlink by its target). Baseline
 /// paths that `watch` still names and that no longer exist are reported
 /// with `new: None`. `want_md5` selects the files read for an MD5 as well.
+/// With `within`, only that is compared; the index is still of everything.
 #[allow(clippy::too_many_arguments)]
 pub fn scan(
     expanded: &Expanded,
@@ -291,6 +319,7 @@ pub fn scan(
     bucket: &mut TokenBucket,
     full_hash: &dyn Fn(&Path) -> bool,
     want_md5: &dyn Fn(&Path) -> bool,
+    within: Option<&Within>,
 ) -> ScanResult {
     // Mount ids are reused; a stale table would key files wrongly.
     let _ = hasher::refresh_mounts();
@@ -314,7 +343,7 @@ pub fn scan(
     for (path, set) in objects {
         let (full, md5) = (full_hash(path), want_md5(path));
         if observe_one(
-            path, set, watch, baseline, max_bytes, bucket, full, md5, &mut out,
+            path, set, watch, baseline, max_bytes, bucket, full, md5, within, &mut out,
         ) {
             seen.insert(path);
         }
@@ -322,7 +351,7 @@ pub fn scan(
 
     for r in baseline.records().filter(|r| !r.deleted) {
         let path = Path::new(OsStr::from_bytes(&r.path));
-        if seen.contains(path) {
+        if seen.contains(path) || within.is_some_and(|w| !w.has(path, None)) {
             continue;
         }
         let Some(set) = watch.set_for(path, homes) else {
@@ -391,6 +420,10 @@ mod tests {
         }
 
         fn scan_with(&self, full: &dyn Fn(&Path) -> bool) -> ScanResult {
+            self.scan_within(full, None)
+        }
+
+        fn scan_within(&self, full: &dyn Fn(&Path) -> bool, within: Option<&Within>) -> ScanResult {
             let x = expand_in(&self.watch, &[], CAP_FILES, CAP_DIRS).unwrap();
             let mut bucket = TokenBucket::new(u64::MAX / 4, u64::MAX / 4, Instant::now());
             scan(
@@ -402,6 +435,7 @@ mod tests {
                 &mut bucket,
                 full,
                 &|p| p.file_name().is_some_and(|n| n == "md5me"),
+                within,
             )
         }
 
@@ -494,6 +528,37 @@ mod tests {
         // `full_hash` reads a file whatever its stamp says.
         let r = f.scan_with(&|p| p.ends_with("f5"));
         assert_eq!(r.hashed, 2);
+    }
+
+    #[test]
+    fn a_scan_of_a_part_reads_and_reports_only_that() {
+        let mut f = Fixture::new("paths = [\"ROOT\"]\nrecursive = true");
+        let sub = f.root.join("d");
+        fs::create_dir(&sub).unwrap();
+        for n in ["a", "b", "gone", "d/c", "d/gone"] {
+            fs::write(f.root.join(n), n).unwrap();
+        }
+        std::os::unix::fs::symlink("a", f.root.join("l")).unwrap();
+        let r = f.scan();
+        f.adopt(&r);
+        for n in ["a", "b", "d/c"] {
+            fs::write(f.root.join(n), "changed").unwrap();
+        }
+        for n in ["gone", "d/gone", "l"] {
+            fs::remove_file(f.root.join(n)).unwrap();
+        }
+        std::os::unix::fs::symlink("b", f.root.join("l")).unwrap();
+        let b = hasher::lstat_meta(&f.root.join("b")).unwrap().key;
+        let within = Within {
+            dirs: [sub].into(),
+            objects: [b].into(),
+        };
+        let r = f.scan_within(&|_| false, Some(&within));
+        assert_eq!(f.paths(&r), ["b", "d/c", "d/gone"]);
+        assert_eq!((r.hashed, r.files, r.dirs), (2, 4, 2));
+        assert!(r.index.key_of(&f.root.join("a")).is_some(), "indexed");
+        let all = f.scan();
+        assert_eq!(f.paths(&all), ["a", "b", "d/c", "d/gone", "gone", "l"]);
     }
 
     #[test]

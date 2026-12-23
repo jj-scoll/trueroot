@@ -2480,3 +2480,730 @@ fn a_package_managers_slow_symlink_is_accepted_when_it_names_it_again() {
     );
     assert_eq!(seen(&evs), [want], "{evs:#?}");
 }
+
+/// [`hooked`], with a directory `t` that holds `c`, and the key of `t`.
+fn with_dir(fx: &Fx) -> (Worker, InodeKey, InodeKey) {
+    fs::create_dir(fx.root.join("t")).unwrap();
+    fx.put("t/c", "three");
+    let (w, _, ka) = hooked(fx);
+    let t = w.index.key_of(&fx.root.join("t")).unwrap();
+    (w, t, ka)
+}
+
+/// A record of `x`, made in a directory below `watch` that nothing knows.
+fn unknown_in(watch: InodeKey, op: u8) -> FimMsg {
+    let mut r = op_in(InodeKey { dev: 9, ino: 9 }, "x", op, NO_INODE);
+    r.watch = watch;
+    change(r)
+}
+
+/// How each finding for `path` came out: its rule, and whether it names a
+/// process.
+fn told(evs: &[Event], path: &Path) -> Vec<(String, bool)> {
+    evs.iter()
+        .filter(|e| Path::new(path_of(e)) == path)
+        .map(|e| (rule_of(e).unwrap_or("none").to_owned(), e.process.is_some()))
+        .collect()
+}
+
+fn ticks(w: &mut Worker, t: Instant) {
+    for x in [Duration::ZERO, SETTLE, RETRY, RETRY * 2, RETRY * 3] {
+        w.tick(t + x);
+    }
+}
+
+/// A short-lived directory in one watched directory asks for a scan of that
+/// one: a change settling in another keeps the name of who made it.
+#[test]
+fn an_unresolved_record_scans_only_the_directory_it_was_in() {
+    let fx = Fx::new("");
+    let (mut w, dir, ka) = with_dir(&fx);
+    let t = fx.t0 + RETRY * 2;
+    let a = fx.put("a", "one, edited");
+    w.handle(written_by(raw(fim_op::CLOSE_WRITE, ka), &someone()), t);
+    // Changes in `t` that no record tells of.
+    let c = fx.put("t/c", "three, edited");
+    let n = fx.put("t/n", "new");
+    w.handle(unknown_in(dir, fim_op::CREATE), t);
+    ticks(&mut w, t);
+    let evs = fx.events();
+    let named = [("fim.unexpected_change".to_owned(), true)];
+    let unnamed = [("fim.offline_change".to_owned(), false)];
+    assert_eq!(told(&evs, &a), named, "{evs:#?}");
+    assert_eq!(told(&evs, &c), unnamed, "{evs:#?}");
+    assert_eq!(told(&evs, &n), unnamed, "{evs:#?}");
+    let st = w.status(t);
+    assert_eq!(st.lost.get("unresolved"), Some(&1));
+    assert_eq!((st.dirty_roots, st.scans), (0, 3), "one scan and one more");
+}
+
+/// What the record was about may be done only after the first scan.
+#[test]
+fn the_directory_of_an_unresolved_record_is_scanned_once_more() {
+    let fx = Fx::new("");
+    let (mut w, dir, _) = with_dir(&fx);
+    let t = fx.t0 + RETRY * 2;
+    w.handle(unknown_in(dir, fim_op::CREATE), t);
+    w.tick(t);
+    assert_eq!(w.status(t).scans, 2);
+    let n = fx.put("t/n", "new");
+    w.tick(t + RETRY);
+    let evs = fx.events();
+    assert_eq!(told(&evs, &n).len(), 1, "{evs:#?}");
+}
+
+/// Everything is scanned when the record does not say where it was, when
+/// something else asks for a scan too, and after a restart.
+#[test]
+fn an_unresolved_record_without_one_directory_scans_everything() {
+    let hows = [
+        "no key", "a rename", "a link", "a file", "a loss", "too late", "restart",
+    ];
+    for how in hows {
+        let fx = Fx::new("");
+        let (mut w, dir, ka) = with_dir(&fx);
+        let t = fx.t0 + RETRY * 2;
+        let b = fx.put("b", "two, edited");
+        let (key, op) = match how {
+            "no key" => (NO_INODE, fim_op::CREATE),
+            "a rename" => (dir, fim_op::RENAME),
+            "a link" => (dir, fim_op::LINK),
+            "a file" => (ka, fim_op::CREATE),
+            _ => (dir, fim_op::CREATE),
+        };
+        w.handle(unknown_in(key, op), t);
+        match how {
+            "a loss" => {
+                w.handle(FimMsg::Lost(LossReason::RingDrop), t);
+            }
+            // The directory at that name is another one by the scan, and the
+            // one it was is not watched any more.
+            "too late" => {
+                fs::rename(fx.root.join("t"), fx.root.with_file_name("u")).unwrap();
+                fs::create_dir(fx.root.join("t")).unwrap();
+            }
+            "restart" => {
+                drop(w);
+                w = fx.worker(Capture::Hooks);
+                w.start(t);
+            }
+            _ => {}
+        }
+        w.tick(t);
+        let evs = fx.events();
+        assert_eq!(told(&evs, &b).len(), 1, "{how}: {evs:#?}");
+    }
+}
+
+/// The directory the record was in is moved to another watched one, with
+/// what no record names in it. The move may be read before the scan or after,
+/// and long after when the scan took long.
+#[test]
+fn a_directory_moved_away_from_an_unresolved_record_is_scanned() {
+    for how in ["before", "after", "long after"] {
+        let fx = Fx::new("");
+        fs::create_dir(fx.root.join("v")).unwrap();
+        let (mut w, dir, _) = with_dir(&fx);
+        let v = w.index.key_of(&fx.root.join("v")).unwrap();
+        let mut t = fx.t0 + RETRY * 2;
+        let (from, to) = (fx.root.join("t/n"), fx.root.join("v/n"));
+        fs::create_dir(&from).unwrap();
+        fx.put("t/n/x", "new");
+        let moved = hasher::lstat_meta(&from).unwrap().key;
+        fs::rename(&from, &to).unwrap();
+
+        w.handle(unknown_in(dir, fim_op::CREATE), t);
+        if how != "before" {
+            w.tick(t);
+        }
+        if how == "long after" {
+            // The one more scan is over too.
+            w.tick(t + RETRY);
+            t += LATE_SCAN * 2;
+        }
+        let mut r = op_in(dir, "n", fim_op::RENAME, moved);
+        r.new_parent = v;
+        r.new_name[..1].copy_from_slice(b"n");
+        r.watch = dir;
+        w.handle(change(r), t);
+        ticks(&mut w, t);
+        let evs = fx.events();
+        assert_eq!(told(&evs, &to.join("x")).len(), 1, "{how}: {evs:#?}");
+    }
+}
+
+/// Outside that directory nothing differs from no loss at all: a package
+/// manager's change is accepted, and so is what it writes meanwhile.
+#[test]
+fn an_unresolved_record_elsewhere_leaves_a_package_managers_change_accepted() {
+    let fx = Fx::new("");
+    let (mut w, dir, ka) = with_dir(&fx);
+    let t = fx.t0 + RETRY * 2;
+    let (txn, who) = pkg_manager();
+    let a = fx.put("a", "one, upgraded");
+    w.handle(written_by(raw(fim_op::CLOSE_WRITE, ka), &who), t);
+    w.handle(unknown_in(dir, fim_op::CREATE), t);
+    w.tick(t);
+    w.handle(FimMsg::Exit(txn), t + SETTLE);
+    ticks(&mut w, t + SETTLE);
+    let evs = fx.events();
+    let want = (
+        a.to_str().unwrap(),
+        FimOp::CloseWrite,
+        FimVerdict::AcceptedGenerated,
+    );
+    assert_eq!(seen(&evs), [want], "{evs:#?}");
+}
+
+/// The scan a minute after a record that was not done covers everything, also
+/// when it falls together with an unresolved record.
+#[test]
+fn a_due_late_scan_is_not_narrowed_by_an_unresolved_record() {
+    let fx = Fx::new("");
+    let (mut w, dir, _) = with_dir(&fx);
+    let t = fx.t0 + RETRY * 2;
+    let b = fx.put("b", "two, edited");
+    w.late = Some((t, fx.t0));
+    w.handle(unknown_in(dir, fim_op::CREATE), t);
+    w.tick(t);
+    let evs = fx.events();
+    assert_eq!(told(&evs, &b).len(), 1, "{evs:#?}");
+}
+
+/// A scan of one directory is not the scan of everything that the interval
+/// asks for, nor one that the status may show as such.
+#[test]
+fn a_scan_of_one_directory_does_not_count_as_one_of_everything() {
+    let fx = Fx::new("");
+    let (mut w, dir, _) = with_dir(&fx);
+    w.opts.capture = Capture::ScanOnly;
+    w.last_reconcile = None;
+    let interval = Duration::from_secs(fx.cfg.fim_rescan_interval_s);
+    let b = fx.put("b", "two, edited");
+    let t = fx.t0 + interval / 2;
+    w.handle(unknown_in(dir, fim_op::CREATE), t);
+    ticks(&mut w, t);
+    assert_eq!(told(&fx.events(), &b), []);
+    assert_eq!(w.status(t).last_reconcile, None);
+    w.tick(fx.t0 + interval);
+    let evs = fx.events();
+    assert_eq!(told(&evs, &b).len(), 1, "{evs:#?}");
+    assert!(w.status(t).last_reconcile.is_some());
+}
+
+/// What a new baseline takes in is everything, also when the first scan after
+/// it is one that an unresolved record asks for.
+#[test]
+fn an_unresolved_record_does_not_narrow_an_adoption() {
+    let fx = Fx::new("");
+    let (mut w, dir, _) = with_dir(&fx);
+    let t = fx.t0 + RETRY * 2;
+    let n = fx.put("n", "new");
+    w.adopt_after_rebuild = true;
+    w.handle(unknown_in(dir, fim_op::CREATE), t);
+    ticks(&mut w, t);
+    w.scan(None, false, false).unwrap();
+    let evs = fx.events();
+    assert_eq!(told(&evs, &n), [], "adopted, not a finding: {evs:#?}");
+}
+
+/// A clock whose time since boot is set by hand.
+struct BootClock(std::sync::atomic::AtomicU64);
+
+impl Clock for BootClock {
+    fn now_utc(&self) -> Timestamp {
+        "2026-12-01T12:00:00Z".parse().unwrap()
+    }
+
+    fn boot_ns(&self) -> Option<u64> {
+        Some(self.0.load(Ordering::Relaxed))
+    }
+}
+
+/// Only a move made before the scan of one directory was over can have taken
+/// something out of it unseen, whenever its record is read. The directory can
+/// be gone from where it was moved to by then.
+#[test]
+fn a_move_made_after_the_scan_of_one_directory_scans_nothing() {
+    for (made, gone, scans) in [(99, false, 4), (99, true, 4), (101, false, 3)] {
+        let fx = Fx::new("");
+        let (mut w, dir, _) = with_dir(&fx);
+        w.clock = Arc::new(BootClock(100.into()));
+        let t = fx.t0 + RETRY * 2;
+        w.handle(unknown_in(dir, fim_op::CREATE), t);
+        w.tick(t);
+        w.tick(t + RETRY);
+        assert_eq!(w.status(t).scans, 3);
+        fs::create_dir(fx.root.join("n")).unwrap();
+        let moved = hasher::lstat_meta(&fx.root.join("n")).unwrap().key;
+        let mut r = op_in(dir, "n", fim_op::RENAME, moved);
+        r.new_parent = w.index.key_of(&fx.root).unwrap();
+        r.new_name[..1].copy_from_slice(b"n");
+        r.hdr.ts_boot_ns = made;
+        if gone {
+            fs::remove_dir(fx.root.join("n")).unwrap();
+        }
+        w.handle(change(r), t + LATE_SCAN * 2);
+        w.tick(t + LATE_SCAN * 2);
+        assert_eq!(w.status(t).scans, scans, "{made} {gone}");
+    }
+}
+
+/// What the record's object is by another name is judged wherever that is,
+/// also when the index has forgotten the object.
+#[test]
+fn an_unresolved_write_through_a_hard_link_is_found_elsewhere() {
+    let fx = Fx::new("");
+    let (mut w, dir, ka) = with_dir(&fx);
+    let t = fx.t0 + RETRY * 2;
+    let (a, b) = (fx.put("a", "one, edited"), fx.put("b", "two, edited"));
+    w.index.remove(ka);
+    let FimMsg::Change { mut raw, .. } = unknown_in(dir, fim_op::CLOSE_WRITE) else {
+        unreachable!()
+    };
+    raw.object = ka;
+    w.handle(change(*raw), t);
+    ticks(&mut w, t);
+    let evs = fx.events();
+    assert_eq!(told(&evs, &a).len(), 1, "{evs:#?}");
+    assert_eq!(told(&evs, &b), [], "{evs:#?}");
+}
+
+/// Only so many objects are looked for: with more, everything is scanned.
+#[test]
+fn many_unresolved_objects_scan_everything() {
+    let fx = Fx::new("");
+    let (mut w, dir, _) = with_dir(&fx);
+    let t = fx.t0 + RETRY * 2;
+    let b = fx.put("b", "two, edited");
+    for ino in 0..=UNRESOLVED_CAP as u64 {
+        let mut r = op_in(InodeKey { dev: 9, ino: 9 }, "x", fim_op::CLOSE_WRITE, dir);
+        r.object = InodeKey { dev: 8, ino };
+        r.watch = dir;
+        w.handle(change(r), t);
+    }
+    w.tick(t);
+    let evs = fx.events();
+    assert_eq!(told(&evs, &b).len(), 1, "{evs:#?}");
+}
+
+/// The directory of the record is found by what it is, not by its name.
+#[test]
+fn a_directory_renamed_before_its_scan_is_scanned_under_its_new_name() {
+    let fx = Fx::new("");
+    let (mut w, dir, _) = with_dir(&fx);
+    let t = fx.t0 + RETRY * 2;
+    fs::rename(fx.root.join("t"), fx.root.join("u")).unwrap();
+    let n = fx.put("u/n", "new");
+    w.handle(unknown_in(dir, fim_op::CREATE), t);
+    w.tick(t);
+    let evs = fx.events();
+    assert_eq!(told(&evs, &n).len(), 1, "{evs:#?}");
+}
+
+/// A directory can be watched by two paths: each set judges its own.
+#[test]
+fn a_directory_with_two_paths_is_scanned_by_both() {
+    let fx = Fx::new("");
+    let top = fx.root.parent().unwrap().to_owned();
+    fs::create_dir_all(top.join("real/x/n")).unwrap();
+    std::os::unix::fs::symlink("real", top.join("lnk")).unwrap();
+    let set = |id: &str, dir: &str, more: &str| {
+        let p = top.join(dir);
+        format!(
+            "[[set]]\nid = \"{id}\"\npaths = [\"{}\"]\nrecursive = true\n{more}\n",
+            p.display()
+        )
+    };
+    let sets = set("a", "lnk/x", "") + &set("b", "real/x", "judge = \"record\"");
+    fs::write(
+        fx.cfg.fim_dir().join(watch::ACTIVE),
+        format!("version = 1\n{sets}"),
+    )
+    .unwrap();
+    let mut w = fx.worker(Capture::Hooks);
+    w.start(fx.t0);
+    fx.events();
+    let t = fx.t0 + RETRY * 2;
+    fs::write(top.join("real/x/n/f"), "new").unwrap();
+    let key = hasher::lstat_meta(&top.join("real/x")).unwrap().key;
+    w.handle(unknown_in(key, fim_op::CREATE), t);
+    ticks(&mut w, t);
+    let evs = fx.events();
+    let want = [("fim.offline_change".to_owned(), false)];
+    assert_eq!(told(&evs, &top.join("lnk/x/n/f")), want, "{evs:#?}");
+    assert_eq!(told(&evs, &top.join("real/x/n/f")).len(), 1, "{evs:#?}");
+}
+
+/// A scan the user asks for between the record and the end of what it is
+/// about does not stand in for the one more scan.
+#[test]
+fn a_requested_scan_does_not_cancel_the_one_after_an_unresolved_record() {
+    let fx = Fx::new("");
+    let (mut w, dir, _) = with_dir(&fx);
+    let t = fx.t0 + RETRY * 2;
+    w.handle(unknown_in(dir, fim_op::CREATE), t);
+    w.scan(None, false, false).unwrap();
+    let n = fx.put("t/n", "new");
+    ticks(&mut w, t);
+    let evs = fx.events();
+    assert_eq!(told(&evs, &n).len(), 1, "{evs:#?}");
+}
+
+/// While the baseline is broken every scan counts what is held.
+#[test]
+fn an_unresolved_record_keeps_the_count_of_what_a_broken_baseline_holds() {
+    let fx = Fx::new("");
+    drop(with_dir(&fx));
+    let not = ["head", watch::ACTIVE, "dirty.json", "journal.jsonl"];
+    let segment = fs::read_dir(fx.cfg.fim_dir())
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.is_file() && !not.iter().any(|n| p.ends_with(n)))
+        .expect("a baseline segment");
+    let mut bytes = fs::read(&segment).unwrap();
+    // Only the last line: the rest is still known.
+    let at = bytes.len() - 3;
+    bytes[at] ^= 1;
+    fs::write(&segment, bytes).unwrap();
+    fx.put("n", "new");
+    let mut w = fx.worker(Capture::Hooks);
+    w.start(fx.t0);
+    let t = fx.t0 + RETRY * 2;
+    let st = w.status(t);
+    assert!(!st.baseline_ok && st.held >= 1, "{st:?}");
+    let dir = w.index.key_of(&fx.root.join("t")).unwrap();
+    w.handle(unknown_in(dir, fim_op::CREATE), t);
+    w.tick(t);
+    assert_eq!(w.status(t).held, st.held);
+}
+
+/// Has the set `a` watch `a` and the set `b` watch `b`, both below the
+/// directory that is returned.
+fn two_sets(fx: &Fx, a: &str, b: &str) -> PathBuf {
+    let top = fx.root.parent().unwrap().to_owned();
+    let set = |id: &str, dir: &str| {
+        let p = top.join(dir);
+        format!(
+            "[[set]]\nid = \"{id}\"\npaths = [\"{}\"]\nrecursive = true\n",
+            p.display()
+        )
+    };
+    let sets = set("a", a) + &set("b", b);
+    let file = fx.cfg.fim_dir().join(watch::ACTIVE);
+    fs::write(file, format!("version = 1\n{sets}")).unwrap();
+    top
+}
+
+/// A directory above the watched one is renamed: no record tells of that, and
+/// what was there has to be reported gone, whichever scan sees it first.
+#[test]
+fn a_watched_directory_that_is_gone_unseen_has_everything_scanned() {
+    let hows = [
+        "a record in it",
+        "another in its place",
+        "a scan of another directory first",
+        "a scan of another set first",
+    ];
+    for how in hows {
+        let fx = Fx::new("");
+        let top = two_sets(&fx, "app*/conf", "w");
+        fs::create_dir_all(top.join("app1/conf")).unwrap();
+        fs::write(top.join("app1/conf/f"), "one").unwrap();
+        let mut w = fx.worker(Capture::Hooks);
+        w.start(fx.t0);
+        fx.events();
+        let conf = w.index.key_of(&top.join("app1/conf")).unwrap();
+        let mut t = fx.t0 + RETRY * 2;
+        fs::rename(top.join("app1"), top.join("app2")).unwrap();
+        match how {
+            "another in its place" => fs::create_dir_all(top.join("app1/conf")).unwrap(),
+            "a scan of another directory first" => {
+                let other = w.index.key_of(&fx.root).unwrap();
+                w.handle(unknown_in(other, fim_op::CREATE), t);
+                ticks(&mut w, t);
+                t += RETRY * 4;
+            }
+            "a scan of another set first" => {
+                let b = w.watch.index_of("b");
+                w.scan(b, true, false).unwrap();
+            }
+            _ => {}
+        }
+        w.handle(unknown_in(conf, fim_op::CREATE), t);
+        ticks(&mut w, t);
+        let evs = fx.events();
+        for f in ["app1/conf/f", "app2/conf/f"] {
+            assert_eq!(told(&evs, &top.join(f)).len(), 1, "{how}, {f}: {evs:#?}");
+        }
+    }
+}
+
+/// While scans fail, what the records were about is not forgotten: the next
+/// that succeeds covers everything.
+#[test]
+fn a_failed_scan_after_an_unresolved_record_has_everything_scanned() {
+    let fx = Fx::new("");
+    let (mut w, dir, ka) = with_dir(&fx);
+    let t = fx.t0 + RETRY * 2;
+    let many = fx.root.join("many");
+    fs::create_dir(&many).unwrap();
+    for n in 0..=watch::CAP_FILES {
+        fs::write(many.join(n.to_string()), "").unwrap();
+    }
+    let a = fx.put("a", "one, edited");
+    w.index.remove(ka);
+    let mut r = op_in(InodeKey { dev: 9, ino: 9 }, "x", fim_op::CLOSE_WRITE, ka);
+    r.watch = dir;
+    w.handle(change(r), t);
+    w.tick(t);
+    w.tick(t + RETRY);
+    assert_eq!(told(&fx.events(), &a), [], "the scans failed");
+    fs::remove_dir_all(&many).unwrap();
+    w.handle(unknown_in(dir, fim_op::CREATE), t + RETRY * 2);
+    ticks(&mut w, t + RETRY * 2);
+    let evs = fx.events();
+    assert_eq!(told(&evs, &a).len(), 1, "{evs:#?}");
+}
+
+/// A create that ran while its directory was being moved is recorded after
+/// the move, below the directory it was moved out of. Neither a move of a
+/// file nor one that is long over has everything scanned.
+#[test]
+fn an_unresolved_record_right_after_a_directory_moved_scans_everything() {
+    const SEC: u64 = 1_000_000_000;
+    for (what, after, found) in [("dir", 0, 1), ("dir", 2 * SEC, 0), ("file", 0, 0)] {
+        let fx = Fx::new("");
+        fs::create_dir(fx.root.join("v")).unwrap();
+        let (mut w, dir, _) = with_dir(&fx);
+        let v = w.index.key_of(&fx.root.join("v")).unwrap();
+        let t = fx.t0 + RETRY * 2;
+        let (from, to) = (fx.root.join("t/n"), fx.root.join("v/n"));
+        if what == "dir" {
+            fs::create_dir(&from).unwrap();
+        } else {
+            fs::write(&from, "new").unwrap();
+        }
+        let b = fx.put("b", "two, edited");
+        let moved = hasher::lstat_meta(&from).unwrap().key;
+        fs::rename(&from, &to).unwrap();
+        let mut r = op_in(dir, "n", fim_op::RENAME, moved);
+        r.new_parent = v;
+        r.new_name[..1].copy_from_slice(b"n");
+        r.watch = dir;
+        r.hdr.ts_boot_ns = SEC;
+        w.handle(change(r), t);
+        let mut r = op_in(InodeKey { dev: 9, ino: 9 }, "x", fim_op::CREATE, NO_INODE);
+        r.watch = dir;
+        r.hdr.ts_boot_ns = SEC + after;
+        w.handle(change(r), t);
+        ticks(&mut w, t);
+        let evs = fx.events();
+        assert_eq!(told(&evs, &b).len(), found, "{what} {after}: {evs:#?}");
+    }
+}
+
+/// The objects are forgotten with their records, or the cap would be reached
+/// once and for all.
+#[test]
+fn unresolved_objects_are_forgotten_after_their_scans() {
+    let fx = Fx::new("");
+    let (mut w, dir, _) = with_dir(&fx);
+    let t = fx.t0 + RETRY * 2;
+    for ino in 0..UNRESOLVED_CAP as u64 {
+        let object = InodeKey { dev: 8, ino };
+        let mut r = op_in(
+            InodeKey { dev: 9, ino: 9 },
+            "x",
+            fim_op::CLOSE_WRITE,
+            object,
+        );
+        r.watch = dir;
+        w.handle(change(r), t);
+    }
+    ticks(&mut w, t);
+    let b = fx.put("b", "two, edited");
+    let t = t + RETRY * 4;
+    w.handle(unknown_in(dir, fim_op::CREATE), t);
+    ticks(&mut w, t);
+    let evs = fx.events();
+    assert_eq!(told(&evs, &b), [], "{evs:#?}");
+}
+
+/// One of the two paths of a watched directory leads to another directory
+/// now. No record tells of that either.
+#[test]
+fn a_watched_path_that_leads_elsewhere_has_everything_scanned() {
+    let fx = Fx::new("");
+    let top = two_sets(&fx, "current/conf", "releases/*/conf");
+    for n in ["1", "2"] {
+        fs::create_dir_all(top.join("releases").join(n).join("conf")).unwrap();
+        fs::write(top.join("releases").join(n).join("conf/f"), n).unwrap();
+    }
+    let link = |to: &str| std::os::unix::fs::symlink(to, top.join("current")).unwrap();
+    link("releases/1");
+    let mut w = fx.worker(Capture::Hooks);
+    w.start(fx.t0);
+    fx.events();
+    let first = top.join("releases/1/conf");
+    let first = hasher::lstat_meta(&first).unwrap().key;
+    fs::remove_file(top.join("current")).unwrap();
+    link("releases/2");
+    let t = fx.t0 + RETRY * 2;
+    w.handle(unknown_in(first, fim_op::CREATE), t);
+    ticks(&mut w, t);
+    let evs = fx.events();
+    let f = top.join("current/conf/f");
+    assert_eq!(told(&evs, &f).len(), 1, "{evs:#?}");
+}
+
+/// The records of a move and of a new directory in its place change what is
+/// known of the paths, but nothing was scanned since: what was in the old one
+/// is still to be reported gone.
+#[test]
+fn a_watched_directory_moved_and_made_anew_has_everything_scanned() {
+    const SEC: u64 = 1_000_000_000;
+    let fx = Fx::new("");
+    let top = two_sets(&fx, "w/x", "w");
+    fs::create_dir(top.join("w/x")).unwrap();
+    fs::write(top.join("w/x/f"), "one").unwrap();
+    let mut w = fx.worker(Capture::Hooks);
+    w.start(fx.t0);
+    fx.events();
+    let (kw, kx) = (
+        w.index.key_of(&fx.root).unwrap(),
+        w.index.key_of(&top.join("w/x")).unwrap(),
+    );
+    let t = fx.t0 + RETRY * 2;
+    fs::rename(top.join("w/x"), top.join("w/y")).unwrap();
+    fs::create_dir(top.join("w/x")).unwrap();
+    let mut r = rename_in(kw, "x", "y", kx);
+    r.hdr.ts_boot_ns = SEC;
+    w.handle(change(r), t);
+    w.handle(change(create_in(kw, "x", fim_op::MKDIR)), t);
+    w.tick(t);
+    w.tick(t + RETRY);
+    let t = t + RETRY * 2;
+    let mut r = op_in(InodeKey { dev: 9, ino: 9 }, "x", fim_op::CREATE, NO_INODE);
+    r.watch = kx;
+    r.hdr.ts_boot_ns = 11 * SEC;
+    w.handle(change(r), t);
+    ticks(&mut w, t);
+    let evs = fx.events();
+    assert_eq!(told(&evs, &top.join("w/x/f")).len(), 1, "{evs:#?}");
+}
+
+/// A move that had to wait is judged after a later one: the later one counts.
+#[test]
+fn an_older_directory_move_does_not_hide_a_newer_one() {
+    let fx = Fx::new("");
+    let (mut w, dir, _) = with_dir(&fx);
+    let t = fx.t0 + RETRY * 2;
+    fs::create_dir(fx.root.join("n")).unwrap();
+    let key = hasher::lstat_meta(&fx.root.join("n")).unwrap().key;
+    for ms in [1900, 1000] {
+        let mut r = op_in(dir, "n", fim_op::RENAME, key);
+        r.hdr.ts_boot_ns = ms * 1_000_000;
+        w.moved(&r, Some(&fx.root.join("n")));
+    }
+    let b = fx.put("b", "two, edited");
+    let mut r = op_in(InodeKey { dev: 9, ino: 9 }, "x", fim_op::CREATE, NO_INODE);
+    r.watch = dir;
+    r.hdr.ts_boot_ns = 2_100_000_000;
+    w.handle(change(r), t);
+    ticks(&mut w, t);
+    let evs = fx.events();
+    assert_eq!(told(&evs, &b).len(), 1, "{evs:#?}");
+}
+
+/// A scan that nothing asked for but the interval is not tried again before
+/// the next interval when it fails.
+#[test]
+fn a_failed_scan_of_the_interval_waits_for_the_next() {
+    let fx = Fx::new("");
+    let mut w = fx.worker(Capture::ScanOnly);
+    w.start(fx.t0);
+    w.tick(fx.t0 + RETRY);
+    for n in 0..=watch::CAP_FILES {
+        fx.put(&n.to_string(), "");
+    }
+    let t = fx.t0 + Duration::from_secs(fx.cfg.fim_rescan_interval_s);
+    let before = w.status(t).scans;
+    ticks(&mut w, t);
+    assert_eq!(w.status(t).scans - before, 1);
+}
+
+/// A scan of one set that finds a watched directory gone asks for no scan of
+/// the others: what settles there keeps the name of who made it.
+#[test]
+fn a_scan_of_one_set_leaves_the_others_to_their_writer() {
+    let fx = Fx::new("");
+    let top = two_sets(&fx, "app*/conf", "w");
+    fs::create_dir_all(top.join("app1/conf")).unwrap();
+    let f = fx.put("f", "one");
+    let mut w = fx.worker(Capture::Hooks);
+    w.start(fx.t0);
+    fx.events();
+    let t = fx.t0 + RETRY * 2;
+    fs::rename(top.join("app1"), top.join("app2")).unwrap();
+    let key = w.index.key_of(&f).unwrap();
+    fx.put("f", "one, edited");
+    w.handle(written_by(raw(fim_op::CLOSE_WRITE, key), &someone()), t);
+    let a = w.watch.index_of("a");
+    w.scan(a, true, false).unwrap();
+    ticks(&mut w, t);
+    let evs = fx.events();
+    let named = [("fim.unexpected_change".to_owned(), true)];
+    assert_eq!(told(&evs, &f), named, "{evs:#?}");
+}
+
+/// The directory of a file that is watched by itself is watched no more once
+/// the file is gone, though it is still the same one: the scan that notices
+/// has to report the file.
+#[test]
+fn a_watched_file_that_is_gone_unseen_has_everything_scanned() {
+    let fx = Fx::new("");
+    let top = two_sets(&fx, "etc/one.conf", "w");
+    fs::create_dir(top.join("etc")).unwrap();
+    let f = top.join("etc/one.conf");
+    fs::write(&f, "one").unwrap();
+    let mut w = fx.worker(Capture::Hooks);
+    w.start(fx.t0);
+    fx.events();
+    let other = w.index.key_of(&fx.root).unwrap();
+    let t = fx.t0 + RETRY * 2;
+    fs::remove_file(&f).unwrap();
+    w.handle(unknown_in(other, fim_op::CREATE), t);
+    ticks(&mut w, t);
+    let evs = fx.events();
+    assert_eq!(told(&evs, &f).len(), 1, "{evs:#?}");
+}
+
+/// Once everything was scanned for a watched directory that is gone, the next
+/// unresolved record has only its own directory scanned again.
+#[test]
+fn a_watched_directory_that_is_gone_has_everything_scanned_only_once() {
+    let fx = Fx::new("");
+    let top = two_sets(&fx, "app*/conf", "w");
+    fs::create_dir_all(top.join("app1/conf")).unwrap();
+    fs::write(top.join("app1/conf/f"), "one").unwrap();
+    let mut w = fx.worker(Capture::Hooks);
+    w.start(fx.t0);
+    let other = w.index.key_of(&fx.root).unwrap();
+    let t = fx.t0 + RETRY * 2;
+    fs::rename(top.join("app1"), top.join("app2")).unwrap();
+    w.handle(unknown_in(other, fim_op::CREATE), t);
+    ticks(&mut w, t);
+    fx.events();
+    let t = t + RETRY * 10;
+    let f = top.join("app2/conf/f");
+    let key = w.index.key_of(&f).unwrap();
+    fs::write(&f, "one, edited").unwrap();
+    w.handle(written_by(raw(fim_op::CLOSE_WRITE, key), &someone()), t);
+    w.handle(unknown_in(other, fim_op::CREATE), t);
+    ticks(&mut w, t);
+    let evs = fx.events();
+    let named = [("fim.unexpected_change".to_owned(), true)];
+    assert_eq!(told(&evs, &f), named, "{evs:#?}");
+}

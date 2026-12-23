@@ -2399,6 +2399,15 @@ File integrity (W3) is off unless `fim_enabled = true`.
   kernel when a package brings more than 256 watched files and their
   records are read only after the files have been renamed into place: a
   create that finds no room to wait asks for a scan at once.
+
+  After a record that was read but names nothing known
+  (`fim.lost.unresolved`), as for a file in a directory that is gone again at
+  once, only what is below the watched directory it was in is scanned.
+  Everything is still scanned when the record is of a rename or a link, when
+  a directory is moved less than a second before it or before that scan is
+  over, and when a watched directory is gone or replaced. When a part of one
+  watched directory is bind-mounted into another, the scan of the first alone
+  does not report its files by their path in the second.
 - **Operations that keep failing keep coverage `degraded`.** Each one in a
   watched directory does so for about a minute, also in a user's own
   directory such as `~/.ssh`. So does a change of mode or owner that the
