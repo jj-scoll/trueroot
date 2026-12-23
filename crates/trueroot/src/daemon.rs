@@ -419,9 +419,12 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
         None => (None, None),
     };
     let identity = Identity::load(Path::new("/"), &cfg.state_dir);
+    // The pipeline still has records from before the ring reader started.
+    let catching_up = Arc::new(AtomicBool::new(true));
     let taps = Taps {
         exec: cfg.av_enabled.then(|| exec_tap(av_jobs.clone())),
         canary: canary_tap,
+        catching_up: Some(catching_up.clone()),
         identity: Some(identity.clone()),
     };
     let fim_chan = cfg.fim_enabled.then(|| fim::channel(fim::FIM_QUEUE));
@@ -508,6 +511,7 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
                 seq_gap: seq_gap.clone(),
                 fatal: ring_fatal.clone(),
             },
+            usize::try_from(cfg.ringbuf_bytes).unwrap_or(usize::MAX),
             Duration::from_millis(t.pause_consumer_ms),
         )
         .inspect_err(|e| log::error!("ring-buffer reader not started; no events: {e}"))
@@ -655,7 +659,7 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
                         + d.unknown_kind
                         + d.version
                         + d.zero_start,
-                    paused: Instant::now() < paused_until,
+                    paused: Instant::now() < paused_until || catching_up.load(Ordering::Relaxed),
                     sampled_ns,
                 };
                 c.tick(sampled_ns, noise);
@@ -749,6 +753,7 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
                 dropped_telemetry: h.dropped_telemetry(),
                 dropped_alerts: h.dropped_alerts(),
                 dropped_coverage: h.dropped_coverage(),
+                evicted_alerts: h.evicted_alerts(),
             };
         }
         if cfg.av_enabled {

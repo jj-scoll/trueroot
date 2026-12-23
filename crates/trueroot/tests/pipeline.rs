@@ -12,9 +12,11 @@ use std::time::{Duration, Instant};
 use jiff::Timestamp;
 use trueroot::clock::Clock;
 use trueroot::config::Config;
-use trueroot::decode::{DecodeCounters, DecodeError, RawEvent, decode, decode_counted};
+use trueroot::decode::{
+    DecodeCounters, DecodeError, DecodeStats, RawEvent, decode, decode_counted,
+};
 use trueroot::entity::EntityCache;
-use trueroot::pipeline::{EventSink, Pipeline, Taps};
+use trueroot::pipeline::{EventSink, Pipeline, START_DONE, Taps};
 use trueroot::policy_maps::{GenNames, PolicyNames};
 use trueroot::seed::{SeedOrigin, SeedProc, SeedRecord};
 use trueroot::sink::EcsSink;
@@ -2767,7 +2769,7 @@ fn canary_tap_consumes_before_the_cache_and_the_sinks() {
             o.lock().unwrap().push(tgid);
             tgid == 10
         })),
-        identity: None,
+        ..Taps::default()
     };
     let p = Pipeline::start_with_taps(
         cache(),
@@ -2788,6 +2790,36 @@ fn canary_tap_consumes_before_the_cache_and_the_sinks() {
         .map(|e: &Event| e.process.as_ref().unwrap().pid)
         .collect();
     assert_eq!(pids, [20, 30], "pid 10's exec and exit never reach a sink");
+}
+
+/// The flag that excuses a late canary round at start is cleared by the
+/// decoder when it takes the mark behind the start backlog, not when the
+/// mark is queued, and the mark is neither an event nor a decode failure.
+#[test]
+fn the_start_mark_clears_the_catch_up_after_the_records_before_it() {
+    let catching_up = Arc::new(AtomicBool::new(true));
+    let at_record: Arc<Mutex<Vec<bool>>> = Arc::default();
+    let (a, c) = (at_record.clone(), catching_up.clone());
+    let taps = Taps {
+        canary: Some(Box::new(move |_| {
+            a.lock().unwrap().push(c.load(Ordering::SeqCst));
+            true
+        })),
+        catching_up: Some(catching_up.clone()),
+        ..Taps::default()
+    };
+    let clock = FakeClock::at("2026-11-24T12:00:00Z");
+    let p = Pipeline::start_with_taps(cache(), vec![], clock, 16, None, taps);
+    tap_input(&p);
+    p.raw_sender().send(START_DONE).unwrap();
+    tap_input(&p);
+    let stats = p.shutdown();
+    assert_eq!(
+        *at_record.lock().unwrap(),
+        [true, true, true, true, false, false, false, false]
+    );
+    assert!(!catching_up.load(Ordering::SeqCst));
+    assert_eq!(stats.decode, DecodeStats::default());
 }
 
 /// Every kind of event the daemon can write (one golden each), sent the way
