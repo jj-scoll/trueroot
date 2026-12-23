@@ -1359,7 +1359,7 @@ exit is `exit_missing`; two in a row are `missing`. The round state is in
   `late`, not `missing`, when any of those counters moved, so an attacker
   that also floods the ring hides one miss per round. The loss itself is
   still reported (`drops.*`, and `ring_gap` for records reserved and never
-  delivered). The exception is the start: until the reader has caught up, a
+  delivered). The exception is the start: until the pipeline has taken the backlog, a
   round can be `late` with no loss reported (see
   [Records that wait in the ring](#records-that-wait-in-the-ring-at-start)).
 - **Only exec and exit are exercised**: not fork, file, net or FIM
