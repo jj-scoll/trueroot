@@ -5,7 +5,7 @@ use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 
-use crate::workspace_root;
+use crate::{size, workspace_root};
 
 /// Supported dist targets. musl + zig as the linker gives a fully static
 /// binary, so one artefact runs on every leg.
@@ -65,6 +65,42 @@ pub fn build(target: &str, vm_tests: bool) -> Result<()> {
     zigbuild(target, PACKAGES, false, vm_tests)
 }
 
+/// What is wrong with the allocators in a binary with these symbols: jemalloc
+/// must be its `malloc` too, or SQLite allocates from zig's libc, whose
+/// `malloc` never gives small blocks back. zig's symbols are weak and
+/// jemalloc's are not, which a new version of either could change.
+fn allocator_faults(names: &[&str]) -> Vec<String> {
+    let mut faults: Vec<String> = names
+        .iter()
+        .filter(|n| n.contains("SmpAllocator") || n.starts_with("c.malloc."))
+        .map(|n| format!("zig's `{n}` is linked"))
+        .collect();
+    // jemalloc's own entry point, which the Rust allocator calls. Built with
+    // a prefix it is `_rjem_sdallocx`, and `malloc` is somebody else's.
+    if !names.contains(&"sdallocx") {
+        faults.push("no `sdallocx`: jemalloc is prefixed or missing".into());
+    }
+    faults
+}
+
+/// Fails if the [`UNSTRIPPED`] binary for `target` has a second allocator.
+pub fn check_allocator(target: &str) -> Result<()> {
+    let path = release_dir(target).join(UNSTRIPPED);
+    let data = std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+    let syms = size::symbols(&data).with_context(|| path.display().to_string())?;
+    let names: Vec<&str> = syms.iter().map(|s| s.name.as_str()).collect();
+    let faults = allocator_faults(&names);
+    if !faults.is_empty() {
+        bail!(
+            "{}: jemalloc is not the only allocator: {}",
+            path.display(),
+            faults.join("; ")
+        );
+    }
+    println!("xtask: {}: jemalloc is the only allocator", path.display());
+    Ok(())
+}
+
 fn zigbuild(target: &str, packages: &[&str], keep_symbols: bool, vm_tests: bool) -> Result<()> {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
     let mut cmd = Command::new(cargo);
@@ -94,4 +130,45 @@ fn zigbuild(target: &str, packages: &[&str], keep_symbols: bool, vm_tests: bool)
         bail!("cargo zigbuild --target {target} failed: {status}");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::allocator_faults;
+
+    /// Allocator symbols of the static build, as `nm` lists them.
+    const JEMALLOC: &[&str] = &["malloc", "free", "realloc", "sdallocx"];
+    const ZIG: &[&str] = &[
+        "c.malloc.malloc",
+        "c.malloc.free",
+        "heap.SmpAllocator.alloc",
+        "heap.SmpAllocator.global",
+    ];
+
+    #[test]
+    fn jemalloc_alone_is_accepted() {
+        assert_eq!(allocator_faults(JEMALLOC), [""; 0]);
+    }
+
+    /// jemalloc for Rust only, under its prefix, and zig's `malloc` for C.
+    #[test]
+    fn a_prefixed_jemalloc_beside_zigs_malloc_is_refused() {
+        let names = [&["malloc", "free", "_rjem_malloc", "_rjem_sdallocx"], ZIG].concat();
+        let faults = allocator_faults(&names).join("; ");
+        assert!(faults.contains("heap.SmpAllocator.alloc"), "{faults}");
+        assert!(faults.contains("no `sdallocx`"), "{faults}");
+    }
+
+    /// One function of zig's that is still linked would free or grow a
+    /// jemalloc pointer.
+    #[test]
+    fn a_remnant_of_zigs_malloc_is_refused() {
+        let names = [JEMALLOC, &["c.malloc.reallocarray"]].concat();
+        assert_eq!(allocator_faults(&names).len(), 1);
+    }
+
+    #[test]
+    fn a_stripped_binary_is_refused() {
+        assert!(!allocator_faults(&[]).is_empty());
+    }
 }

@@ -53,7 +53,8 @@ const USAGE: &str = "usage:
   sigma-boundary-check proves the sigma-eval dependency compiles in nothing
   from outside its own crate directory (skipped while there is none).
   dist builds without the `vm-tests` feature and fails if the trueroot it
-  built names a daemon `--test-*` switch; vmtest and bench build with it.
+  built names a daemon `--test-*` switch or has an allocator besides jemalloc;
+  vmtest and bench build with the feature and are not checked.
   test-switch-check runs that check on <binary>.";
 
 fn main() -> ExitCode {
@@ -79,6 +80,7 @@ fn run(args: Vec<String>) -> Result<ExitCode> {
             };
             for t in targets {
                 dist::build(t, false)?;
+                dist::check_allocator(t)?;
                 test_switches::check(&dist::release_dir(t).join("trueroot"))?;
             }
             Ok(ExitCode::SUCCESS)

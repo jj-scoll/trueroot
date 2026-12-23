@@ -91,7 +91,7 @@ pub fn release_profile(cargo_toml: &str) -> String {
     }
 }
 
-fn symbols(data: &[u8]) -> Result<Vec<Sym>> {
+pub fn symbols(data: &[u8]) -> Result<Vec<Sym>> {
     let elf = object::File::parse(data).context("parsing the ELF")?;
     Ok(elf
         .symbols()
