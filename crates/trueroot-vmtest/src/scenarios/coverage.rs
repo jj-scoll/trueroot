@@ -118,7 +118,7 @@ pub(super) fn is_coverage(e: &Event) -> bool {
 
 /// Runs `/bin/true` up to [`EXECS`] times (or until [`FLOOD_BUDGET`]),
 /// stopping early once `done()` holds (checked every 100 execs).
-fn flood(done: impl Fn() -> bool) -> Result<u32> {
+pub(super) fn flood(done: impl Fn() -> bool) -> Result<u32> {
     let start = Instant::now();
     let mut n = 0;
     while n < EXECS && start.elapsed() < FLOOD_BUDGET {
