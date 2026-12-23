@@ -153,9 +153,12 @@ fn layouts_are_pinned() {
     assert_eq!(size_of::<RawFork>(), 112);
     assert_eq!(align_of::<EventHeader>(), 8);
 
-    // W1. `RawPolicyMatch` was 408 bytes before it gained `hook`, `_pad2`
-    // and `parent` (24 bytes); slice 4's header adds 16.
-    assert_eq!(size_of::<RawPolicyMatch>(), 408 + 24 + 16);
+    // W1. `RawPolicyMatch` was 408 bytes before it gained `hook`, a pad
+    // and `parent` (24 bytes); slice 4's header adds 16. `dirs` is appended:
+    // the record before it is the first 448 bytes, the pad now `dir_info`.
+    assert_eq!(size_of::<RawPolicyMatch>(), 408 + 24 + 16 + 512);
+    assert_eq!(core::mem::offset_of!(RawPolicyMatch, dirs), 448);
+    assert_eq!(core::mem::offset_of!(RawPolicyMatch, dir_info), 140);
     assert_eq!(align_of::<RawPolicyMatch>(), 8);
     assert_eq!(
         (size_of::<RawLaunchGuard>(), align_of::<RawLaunchGuard>()),

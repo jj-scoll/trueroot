@@ -113,6 +113,21 @@ fn read_exec(buf: &[u8], hdr_len: u32, version: u16) -> Result<RawExec, DecodeEr
     Ok(e)
 }
 
+/// A policy match. Before `dirs` it ended at `path`, in every version so
+/// far: its length says which it is. The older one reads as no directory,
+/// whatever follows it in the ring buffer.
+fn read_policy_match(buf: &[u8], hdr_len: u32) -> Result<RawPolicyMatch, DecodeError> {
+    const OLD: usize = std::mem::offset_of!(RawPolicyMatch, dirs);
+    if hdr_len as usize != OLD || buf.len() < OLD {
+        return read(buf, hdr_len);
+    }
+    let mut full = [0u8; size_of::<RawPolicyMatch>()];
+    full[..OLD].copy_from_slice(&buf[..OLD]);
+    let mut m: RawPolicyMatch = read(&full, full.len() as u32)?;
+    m.dir_info = 0;
+    Ok(m)
+}
+
 /// Decodes one record that becomes an ECS event. A fork record is not one
 /// and is [`DecodeError::UnknownKind`] here; [`decode_record`] decodes
 /// every kind. Never panics; see the module docs for the policy.
@@ -151,7 +166,7 @@ pub fn decode(buf: &[u8]) -> Result<RawEvent, DecodeError> {
         }
         KIND_FILE_CHANGE => RawEvent::FileChange(read(buf, len)?),
         KIND_NET_CONN => RawEvent::NetConn(read(buf, len)?),
-        _ => RawEvent::PolicyMatch(read(buf, len)?),
+        _ => RawEvent::PolicyMatch(read_policy_match(buf, len)?),
     };
     let start_ns = match &ev {
         RawEvent::Exec(e) => e.hdr.start_ns,

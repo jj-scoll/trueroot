@@ -1793,14 +1793,24 @@ fn on_repo_file(e: &Event) -> bool {
 /// install each write a git hook, rename a file over it, hard-link another
 /// into place and write `.mcp.json`, in a repository the policy names
 /// nowhere, and `.git/config` and the project's `.claude/settings.json`;
-/// each leaves one record. The same work untagged, and the near misses,
+/// each leaves one record, which says in which repository. `.mcp.json` nine
+/// directories down, and below two of the longest names, leaves one whose
+/// directory is marked as cut. The same work untagged, and the near misses,
 /// leave none.
 fn persist_repo_files_by_lineage(ctx: &Ctx) -> Result<()> {
     ensure!(
         fs::symlink_metadata(REPOS).is_err(),
         "{REPOS} exists on this leg; not overwriting it"
     );
+    let long = "d".repeat(255);
+    let long = format!("{long}/{long}");
     let row = |e: &Event| {
+        // The part below `REPOS`; what is above it is the leg's.
+        let dir = e.lineage.as_ref().and_then(|l| l.fs_directory.as_ref());
+        let dir = dir.map(|d| {
+            let below = d.path.split_once("root/trueroot-repos/");
+            (below.map_or(&*d.path, |b| b.1).to_owned(), d.truncated)
+        });
         (
             rule_id(e).unwrap_or_default().to_owned(),
             e.lineage
@@ -1808,13 +1818,21 @@ fn persist_repo_files_by_lineage(ctx: &Ctx) -> Result<()> {
                 .and_then(|l| l.hook.clone())
                 .unwrap_or_default(),
             file_path(e).unwrap_or_default().to_owned(),
+            dir,
         )
     };
     let result = (|| -> Result<()> {
         let d = begin_with(ctx, "", None, &[])?;
         for (i, l) in ["/bin/sh", AGENT, LT_NPM].into_iter().enumerate() {
             let r = format!("{REPOS}/{i}");
-            for dir in [".git/hooks", ".claude", "notgit/hooks", "d/.mcp.json"] {
+            for dir in [
+                ".git/hooks",
+                ".claude",
+                "notgit/hooks",
+                "d/.mcp.json",
+                "1/2/3/4/5/6/7/8/9",
+                &long,
+            ] {
                 fs::create_dir_all(format!("{r}/{dir}"))?;
             }
             // The child `sh` is for `lt-npm`, see `persist_proof`.
@@ -1826,6 +1844,8 @@ fn persist_repo_files_by_lineage(ctx: &Ctx) -> Result<()> {
                  echo d > .mcp.json; \
                  echo e > .git/config; \
                  echo f > .claude/settings.json; \
+                 echo k > 1/2/3/4/5/6/7/8/9/.mcp.json; \
+                 echo l > {long}/.mcp.json; \
                  echo g > notgit/hooks/pre-commit; \
                  echo h > .mcp.json.bak; \
                  echo i > d/.mcp.json/x; \
@@ -1847,22 +1867,38 @@ fn persist_repo_files_by_lineage(ctx: &Ctx) -> Result<()> {
         let mut got: Vec<_> = all.iter().map(row).collect();
         got.sort();
         let mut want = Vec::new();
-        for who in ["agent", "install"] {
-            for (class, hook, name) in [
-                ("hooks", "file_write", "pre-commit"),
-                ("hooks", "inode_rename", "pre-commit"),
-                ("hooks", "inode_link", "post-merge"),
-                ("tools", "file_write", ".mcp.json"),
-                ("settings", "file_write", "config"),
-                ("settings", "file_write", "settings.json"),
+        for (i, who) in [(1, "agent"), (2, "install")] {
+            let (root, hooks) = (format!("{i}"), format!("{i}/.git/hooks"));
+            for (class, hook, name, dir, cut) in [
+                ("hooks", "file_write", "pre-commit", &*hooks, false),
+                ("hooks", "inode_rename", "pre-commit", &hooks, false),
+                ("hooks", "inode_link", "post-merge", &hooks, false),
+                ("tools", "file_write", ".mcp.json", &root, false),
+                ("tools", "file_write", ".mcp.json", "2/3/4/5/6/7/8/9", true),
+                ("tools", "file_write", ".mcp.json", &long, true),
+                (
+                    "settings",
+                    "file_write",
+                    "config",
+                    &format!("{i}/.git"),
+                    false,
+                ),
+                (
+                    "settings",
+                    "file_write",
+                    "settings.json",
+                    &format!("{i}/.claude"),
+                    false,
+                ),
             ] {
-                want.push((format!("persist.repo-{class}.{who}"), hook, name));
+                want.push((
+                    format!("persist.repo-{class}.{who}"),
+                    hook.to_owned(),
+                    name.to_owned(),
+                    Some((dir.to_owned(), cut)),
+                ));
             }
         }
-        let mut want: Vec<_> = want
-            .into_iter()
-            .map(|(r, h, n)| (r, h.to_owned(), n.to_owned()))
-            .collect();
         want.sort();
         ensure!(got == want, "want {want:#?}\ngot {got:#?}");
         super::policy::end(d)

@@ -36,16 +36,16 @@ use aya_ebpf::{bindings::task_struct, helpers::generated::bpf_get_current_task_b
 use trueroot_common::{
     ANY_DIR_CHILD_DEV, ANY_DIR_DEV, DIR_WALK_DEPTH, DirClass, InodeKey, KIND_POLICY_MATCH,
     MAX_RULES_PER_CLASS, NameKey, OpenerKey, RawPolicyMatch, RuleSet, SUFFIX_DEV, SUFFIX_MAX_LEN,
-    action, config_idx, drop_idx, hook_bit, mode, suffix,
+    action, config_idx, dirs, drop_idx, hook_bit, mode, suffix,
 };
 
-use crate::events::{count_drop, fill_header, reserve};
+use crate::events::{count_drop, fill_header, stamp_seq};
 use crate::fim::fim_observe;
 use crate::lineage::{EMPTY, lineage_get};
 use crate::maps::{
-    ANY_DIR_A, ANY_DIR_B, DIR_CLASS_A, DIR_CLASS_B, NAMED_A, NAMED_B, OBJ_CLASS_A, OBJ_CLASS_B,
-    OPENERS_A, OPENERS_B, POLICY_SEL, RULES_A, RULES_B, UNTAGGED_OBJ_A, UNTAGGED_OBJ_B, config,
-    enforcing,
+    ANY_DIR_A, ANY_DIR_B, DIR_CLASS_A, DIR_CLASS_B, EVENTS, NAMED_A, NAMED_B, OBJ_CLASS_A,
+    OBJ_CLASS_B, OPENERS_A, OPENERS_B, POLICY_SEL, RULES_A, RULES_B, UNTAGGED_OBJ_A,
+    UNTAGGED_OBJ_B, config, enforcing,
 };
 use crate::offsets::{
     NO_INODE, OFF_DENTRY_NAME, OFF_DENTRY_PARENT, OFF_FILE_DENTRY, OFF_FILE_FLAGS, OFF_FILE_MODE,
@@ -71,6 +71,10 @@ const _: () = assert!(FMODE_WRITE == hook_bit::FILE_WRITE);
 const EFF_AUDIT: u32 = 0;
 const EFF_DENIED: u32 = 1;
 const EFF_STALE: u32 = 2;
+
+/// What a reservation is cleared from, in `.rodata`: `events::reserve`'s
+/// `memset` is a loop the verifier walks once per byte.
+static ZERO: [u8; size_of::<RawPolicyMatch>()] = [0; size_of::<RawPolicyMatch>()];
 
 #[inline(always)]
 fn excepted(sel: u32, set: u32, exe: InodeKey) -> bool {
@@ -173,6 +177,58 @@ unsafe fn class_at(sel: u32, hook: u32, object: InodeKey, dentry: u64) -> (u32, 
         count_drop(drop_idx::DIR_WALK_TRUNCATED);
     }
     (0, dir)
+}
+
+/// Writes the names of the directories `dentry` is in to `out`, nearest
+/// first, and returns `RawPolicyMatch.dir_info`. It ends at the root of the
+/// filesystem (`dirs::ROOT`), at `dirs::LEVELS` names, when `out` may not
+/// hold another, or at one that cannot be read.
+///
+/// No lock is held: a directory renamed meanwhile can be in it under either
+/// name or parts of both. Not inline: the callers have no stack left.
+///
+/// # Safety
+/// `out` must be zeroed and writable, and `dentry` 0 or a `struct dentry *`
+/// from the running hook.
+#[inline(never)]
+unsafe fn dir_names(out: *mut [u8; dirs::LEN], dentry: u64) -> u32 {
+    let mut d = rd::<u64>(dentry, &OFF_DENTRY_PARENT).unwrap_or(0);
+    if d == dentry {
+        // Not connected to its filesystem's tree (opened by handle).
+        return 0;
+    }
+    let mut used = 0u64;
+    let mut count = 0;
+    while count <= dirs::LEVELS {
+        let Some(p) = rd::<u64>(d, &OFF_DENTRY_PARENT) else {
+            break;
+        };
+        if p == d {
+            return count | dirs::ROOT;
+        }
+        if count == dirs::LEVELS || used > (dirs::LEN - dirs::NAME) as u64 {
+            break;
+        }
+        let Some(name) = rd::<u64>(d, &OFF_DENTRY_NAME) else {
+            break;
+        };
+        // SAFETY: `used` leaves `dirs::NAME` bytes of `out`.
+        let n = unsafe {
+            bpf_probe_read_kernel_str(
+                out.cast::<u8>().add(used as usize).cast(),
+                dirs::NAME as u32,
+                name as *const _,
+            )
+        };
+        // The name and its NUL; the verifier needs both bounds.
+        if !(2..=dirs::NAME as i64).contains(&n) {
+            break;
+        }
+        used += n as u64;
+        count += 1;
+        d = p;
+    }
+    count
 }
 
 /// The hooks a class's `names` are looked up on: all but the opens that only
@@ -735,8 +791,17 @@ pub unsafe fn policy_hook(a: &HookArgs, lsm: bool) -> i32 {
         EFF_AUDIT
     };
 
-    if let Some(mut ev) = reserve::<RawPolicyMatch>(drop_idx::POLICY_MATCH) {
+    if let Some(mut ev) = EVENTS.reserve_untyped::<RawPolicyMatch>(0) {
         let r = ev.as_mut_ptr();
+        // SAFETY: the reservation is `size_of::<RawPolicyMatch>()` writable
+        // bytes, as is `ZERO`; every field is valid all-zero.
+        unsafe {
+            bpf_probe_read_kernel(
+                r.cast(),
+                size_of::<RawPolicyMatch>() as u32,
+                ZERO.as_ptr().cast(),
+            )
+        };
         // SAFETY: as for `tags` above.
         let mut l = unsafe { lineage_get(task).map_or(EMPTY, |p| *p) };
         // The tags the rule was picked by, whatever the lineage holds now.
@@ -750,6 +815,7 @@ pub unsafe fn policy_hook(a: &HookArgs, lsm: bool) -> i32 {
                 task as u64,
                 &l,
             );
+            stamp_seq(&raw mut (*r).hdr);
             (*r).rule_idx = rule_idx;
             (*r).class_id = class;
             (*r).action = act;
@@ -769,8 +835,11 @@ pub unsafe fn policy_hook(a: &HookArgs, lsm: bool) -> i32 {
             if let Some(name) = rd::<u64>(best.dentry, &OFF_DENTRY_NAME) {
                 bpf_probe_read_kernel_str((&raw mut (*r).path).cast(), PATH_LEN, name as *const _);
             }
+            (*r).dir_info = dir_names(&raw mut (*r).dirs, best.dentry);
         }
         ev.submit(0);
+    } else {
+        count_drop(drop_idx::POLICY_MATCH);
     }
     if effective == EFF_DENIED { -EACCES } else { 0 }
 }

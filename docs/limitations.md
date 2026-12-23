@@ -638,8 +638,27 @@ lines (`lineage.burst`). It never denies.
   under `persist.php` is recorded with `file.path` `zz.ini` and no
   `file.directory` (seen in `web_app_credentials`, 2026-12-09). The rule,
   class, hook, process and lineage are complete; the FIM set `php` gives
-  the full path. The same holds for every `persist.repo-*` record: it says
-  `pre-commit` or `.mcp.json`, not in which repository.
+  the full path. The same holds for every `persist.repo-*` record. Where
+  such a file is, is in `lineage.fs_directory`:
+  - **It is not a path of the host.** `path` runs from the root of the
+    filesystem the file is on, without the mountpoint and without a leading
+    `/`: a hook in `/home/u/api` with `/home` mounted reads
+    `u/api/.git/hooks`. A repository that is itself a mountpoint, as a
+    volume in a container often is, reads `.git/hooks`, which does not name
+    it. `.` is the root of the filesystem. A container's own path is not in
+    it, only the filesystem's; on overlayfs the path is the merged one.
+    btrfs subvolumes are part of it.
+  - **It can be cut.** `truncated` is true when directories above `path` are
+    missing: the kernel sends the nearest 8 names, fewer once they pass 256
+    bytes together, and ends at one it cannot read. Every name shown is
+    whole. When it can read none, the field is absent.
+  - **It is read without a lock** while the operation runs. A directory
+    renamed at that moment can be in it under its old name, its new one or
+    parts of both.
+  - The names are the writing process's choice. JSON escapes the control
+    characters in them and `trueroot explain` prints them escaped; bytes that
+    are not UTF-8 read as U+FFFD.
+  - A rename or a link has the directory of the name the rule matched.
 - **The default policy fits `NAMED` on hosts with at most 19 homes (G-26).**
   A file entry that does not exist gets one `NAMED` entry per home whose
   parent directory exists. With the shipped default that is 21 per empty

@@ -829,6 +829,31 @@ fn policy_match_hook_and_directory_are_additive() {
     assert_eq!(back, e);
 }
 
+/// `lineage.fs_directory` is additive: the golden, which predates it, is
+/// still written byte for byte. `truncated` is written when false too, so a
+/// path is never without it.
+#[test]
+fn policy_match_fs_directory_is_additive() {
+    let golden = include_str!("golden/policy_match.json");
+    let old: Event = serde_json::from_str(golden).unwrap();
+    assert_eq!(old.lineage.as_ref().unwrap().fs_directory, None);
+    assert_eq!(pretty(&old), golden);
+    assert!(!golden.contains("\"fs_directory\""));
+
+    let mut e = policy_event();
+    e.lineage.as_mut().unwrap().fs_directory = Some(trueroot_events::FsDirectory {
+        path: "src/a\n\u{1b}\"/.git/hooks".into(),
+        truncated: false,
+    });
+    let line = serde_json::to_string(&e).unwrap();
+    // One event stays one line, whatever the names hold.
+    assert!(
+        line.contains(r#""fs_directory":{"path":"src/a\n\u001b\"/.git/hooks","truncated":false}"#)
+    );
+    let back: Event = serde_json::from_str(&line).unwrap();
+    assert_eq!(back, e);
+}
+
 /// `plan` replay: `lineage.opener` is additive. The golden, which predates
 /// it, is still written byte for byte; an event that sets it writes the key
 /// as two strings and reads back.

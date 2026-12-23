@@ -59,6 +59,14 @@ fn render(e: &Event, reader: &StoreReader) -> Result<String, ReadError> {
         if let Some(d) = &f.directory {
             let _ = writeln!(out, "  directory: {}", sanitize(d));
         }
+        if let Some(d) = lin.and_then(|l| l.fs_directory.as_ref()) {
+            let what = if d.truncated {
+                "cut: there are more directories above"
+            } else {
+                "from the root of its filesystem"
+            };
+            let _ = writeln!(out, "  fs directory: {} ({what})", sanitize(&d.path));
+        }
         if let Some(n) = f.size {
             let _ = writeln!(out, "  size:     {n} bytes");
         }
