@@ -1,7 +1,10 @@
 //! Settling: when a changed inode is quiet enough to read and judge.
 //!
-//! Metadata-only operations are due at once. Content is due when no write
-//! open is outstanding and the inode has been quiet for the settle time.
+//! Metadata-only operations are due at once: the worker hands them over when
+//! they are done. Content is due when no write open is outstanding and the
+//! inode has been quiet for the settle time. An extended attribute is due
+//! both at once and after the settle time: its hook runs before the change,
+//! and the record does not say what to look for.
 //! What a package manager alone wrote is held until its transaction's
 //! process exits, or the transaction cap passes.
 //!
@@ -47,16 +50,37 @@ struct Entry {
     mixed: bool,
     released: bool,
     opens: u32,
-    content: bool,
+    /// Content was written or may be: nothing is read before the settle time.
+    quiet: bool,
+    /// An extended attribute changed: read again after the settle time.
+    again: bool,
+    /// Something was seen since it was last handed out.
+    fresh: bool,
     first: Instant,
     last: Instant,
 }
 
-fn is_content(op: u8) -> bool {
+fn needs_quiet(op: u8) -> bool {
     matches!(
         op,
         fim_op::OPEN_WRITE | fim_op::CLOSE_WRITE | fim_op::TRUNCATE
     )
+}
+
+fn read_again(op: u8) -> bool {
+    matches!(op, fim_op::SETXATTR | fim_op::REMOVEXATTR)
+}
+
+impl Entry {
+    fn saw(&mut self, op: u8, now: Instant) {
+        if !self.ops.contains(&op) {
+            self.ops.push(op);
+        }
+        self.last = now;
+        self.fresh = true;
+        self.quiet |= needs_quiet(op);
+        self.again |= read_again(op);
+    }
 }
 
 #[derive(Debug)]
@@ -85,6 +109,11 @@ impl Settler {
         self.expired_opens
     }
 
+    /// Whether the inode is still to be handed out.
+    pub fn has(&self, key: InodeKey) -> bool {
+        self.entries.contains_key(&key)
+    }
+
     pub fn len(&self) -> usize {
         self.entries.len()
     }
@@ -105,7 +134,9 @@ impl Settler {
             mixed: false,
             released: false,
             opens: 0,
-            content: false,
+            quiet: false,
+            again: false,
+            fresh: true,
             first: now,
             last: now,
         }))
@@ -120,11 +151,7 @@ impl Settler {
     ) -> Result<(), Overflow> {
         let e = self.entry(key, now)?;
         let fresh = e.ops.is_empty();
-        if !e.ops.contains(&op) {
-            e.ops.push(op);
-        }
-        e.last = now;
-        e.content |= is_content(op);
+        e.saw(op, now);
         match op {
             fim_op::OPEN_WRITE => e.opens = e.opens.saturating_add(1),
             fim_op::CLOSE_WRITE => e.opens = e.opens.saturating_sub(1),
@@ -162,11 +189,7 @@ impl Settler {
         if e.ops.is_empty() {
             e.mixed = true;
         }
-        if !e.ops.contains(&op) {
-            e.ops.push(op);
-        }
-        e.last = now;
-        e.content |= is_content(op);
+        e.saw(op, now);
         if op == fim_op::CLOSE_WRITE {
             e.opens = e.opens.saturating_sub(1);
         }
@@ -179,7 +202,9 @@ impl Settler {
         self.entries.insert(
             p.key,
             Entry {
-                content: p.ops.iter().any(|op| is_content(*op)),
+                quiet: p.ops.iter().any(|op| needs_quiet(*op)),
+                again: p.ops.iter().any(|op| read_again(*op)),
+                fresh: true,
                 ops: p.ops,
                 mixed: p.txn.is_none(),
                 hold: p.txn,
@@ -202,9 +227,11 @@ impl Settler {
         }
     }
 
-    /// Removes and returns what is ready, in key order.
+    /// Returns what is ready, in key order, and removes it unless it is to
+    /// be read again.
     pub fn due(&mut self, now: Instant) -> Vec<Pending> {
         let (settle, txn_max) = (self.settle, self.txn_max);
+        let settled = |e: &Entry| now.saturating_duration_since(e.last) >= settle;
         let ready: Vec<InodeKey> = self
             .entries
             .iter()
@@ -212,13 +239,24 @@ impl Settler {
                 let held = e.hold.is_some()
                     && !e.released
                     && now.saturating_duration_since(e.first) < txn_max;
-                !held && (!e.content || now.saturating_duration_since(e.last) >= settle)
+                !held && (settled(e) || (e.fresh && !e.quiet))
             })
             .map(|(k, _)| *k)
             .collect();
         ready
             .into_iter()
             .filter_map(|key| {
+                let e = self.entries.get_mut(&key)?;
+                if e.again && !settled(e) {
+                    e.fresh = false;
+                    return Some(Pending {
+                        key,
+                        ops: e.ops.clone(),
+                        writer: e.writer.clone(),
+                        txn: e.hold.clone(),
+                        opener: e.opener.clone(),
+                    });
+                }
                 let e = self.entries.remove(&key)?;
                 if e.opens > 0 {
                     self.expired_opens += 1;
@@ -372,6 +410,36 @@ mod tests {
         assert_eq!(s.oldest_age(t), None);
     }
 
+    /// Their hooks run before the change, and the record does not say what
+    /// the attribute becomes: a read at once can be too early, and one after
+    /// the settle time too late to see what was taken back.
+    #[test]
+    fn xattr_ops_are_due_at_once_and_after_the_settle_time() {
+        let t = Instant::now();
+        let mut s = settler();
+        s.observe(key(1), op::SETXATTR, plain(), t).unwrap();
+        s.observe(key(2), op::REMOVEXATTR, None, t).unwrap();
+        assert_eq!(keys(&s.due(t)), [1, 2]);
+        assert!(s.due(t + MS).is_empty(), "nothing new");
+        s.observe(key(2), op::SETATTR, None, t + MS).unwrap();
+        assert_eq!(keys(&s.due(t + MS)), [2], "a chmod does not wait");
+        assert_eq!(keys(&s.due(t + SETTLE)), [1]);
+        assert_eq!(keys(&s.due(t + MS + SETTLE)), [2]);
+        assert!(s.is_empty());
+        assert_eq!(s.expired_opens(), 0);
+
+        // Content is not read while it is written, and a hold is kept.
+        s.observe(key(3), op::OPEN_WRITE, plain(), t).unwrap();
+        s.observe(key(3), op::SETXATTR, plain(), t).unwrap();
+        s.observe(key(4), op::SETXATTR, pkg(7), t).unwrap();
+        assert!(s.due(t + SETTLE - MS).is_empty());
+        assert_eq!(keys(&s.due(t + SETTLE)), [3]);
+        s.exit(&txn(7), t + SETTLE);
+        let due = s.due(t + SETTLE);
+        assert_eq!((keys(&due), due[0].txn.clone()), (vec![4], Some(txn(7))));
+        assert!(s.is_empty());
+    }
+
     #[test]
     fn content_waits_for_quiet() {
         let t = Instant::now();
@@ -494,7 +562,7 @@ mod tests {
         // the writer the change is judged by.
         s.observe(key(4), op::SETATTR, pkg(7), t).unwrap();
         s.observe(key(4), op::SETXATTR, plain(), t).unwrap();
-        let due = s.due(t);
+        let due = s.due(t + SETTLE);
         assert_eq!(keys(&due), [4]);
         assert_eq!((due[0].writer.clone(), due[0].txn.clone()), (plain(), None));
         assert_eq!(due[0].ops, [op::SETATTR, op::SETXATTR]);
