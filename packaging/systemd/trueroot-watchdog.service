@@ -9,5 +9,7 @@ Description=trueroot watchdog: unpin links if the daemon is dead, resume it if i
 [Service]
 Type=oneshot
 ExecStart=/usr/local/bin/trueroot watchdog --once
+# As in trueroot.service.
+UnsetEnvironment=MALLOC_CONF
 # A pass takes a few seconds at most; a stuck one must not hold up the next.
 TimeoutStartSec=30

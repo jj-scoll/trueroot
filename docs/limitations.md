@@ -1081,6 +1081,16 @@ have denied".
   2.5 days on one host, not on a soak of a week or on servers of several
   kinds.
 
+- **A host-wide `/etc/malloc.conf` reaches the daemon.** Its allocator is
+  jemalloc, which reads its options from the environment variable
+  `MALLOC_CONF` and from the target of the symlink `/etc/malloc.conf`. The
+  shipped units unset the variable; nothing in a unit or in the binary turns
+  the symlink off. Options set there for another program change the daemon's
+  memory use, and with `abort_conf:true` plus an option this build lacks
+  (`prof:true`) every `trueroot` process, scan workers included, aborts at
+  start. Only root can create the link. A `trueroot` command run by hand
+  obeys the variable too.
+
 - **The restart delay does not shrink again by itself.** systemd counts every
   restart since the unit was last started by hand, so after six in its
   lifetime each further one waits 15 s. That is shorter than the default

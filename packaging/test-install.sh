@@ -324,6 +324,14 @@ for s in install.sh uninstall.sh; do
 done
 end
 
+# The host's MALLOC_CONF is meant for other programs' jemalloc; with some
+# values ours aborts at start.
+begin units_drop_the_hosts_malloc_conf
+for u in $(grep -l '^ExecStart=/usr/local/bin/trueroot ' "$HERE"/systemd/*.service); do
+	check "${u##*/}" grep -qx 'UnsetEnvironment=MALLOC_CONF' "$u"
+done
+end
+
 # The daemon reads the packs where the profile says.
 begin packs_go_where_the_profile_looks
 want=$(sed -n 's/^sigma_rules_dir = "\(.*\)"$/\1/p' "$HERE/profiles/server.toml")
