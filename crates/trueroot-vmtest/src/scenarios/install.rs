@@ -26,6 +26,7 @@ const TREE: &[(&str, &str)] = include!(concat!(env!("OUT_DIR"), "/release_tree.r
 const LICENCES: &[(&str, &str)] = &[
     ("LICENSE-MIT", "MIT\n"),
     ("NOTICE", "notice\n"),
+    ("THIRD-PARTY-LICENSES", "texts\n"),
     ("crates/trueroot-ebpf/LICENSE-GPL-2.0", "GPL-2.0\n"),
 ];
 
@@ -223,4 +224,31 @@ fn install_bad_upgrade_uninstall(ctx: &Ctx) -> Result<()> {
     let left = settle(ctx, |n| n == 0);
     ensure!(left == 0, "{left} programs still loaded after uninstall");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Without a VM: a file that `pack.sh` reads and the scenario does not
+    /// lay out fails here.
+    #[test]
+    fn pack_sh_finds_all_it_reads() {
+        let d = tempfile::tempdir().unwrap();
+        for (path, text) in TREE.iter().chain(LICENCES) {
+            let path = d.path().join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+        let bin = d.path().join("bin");
+        fs::write(&bin, "binary").unwrap();
+        let out = Command::new("sh")
+            .arg(d.path().join("packaging/pack.sh"))
+            .args([&bin, Path::new("release"), d.path()])
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{err}");
+        assert!(d.path().join("release.tar.gz").is_file());
+    }
 }

@@ -20,6 +20,10 @@ Licensing summary
 
 Third-party code compiled in
 ----------------------------
+THIRD-PARTY-LICENSES lists every third-party project whose code is in the
+trueroot binary, with the licence files it ships. Copyright lines that are
+only in the header of a source file are not collected for the crates; they
+are in the crates' sources. One of the crates does not come from crates.io:
 - sigma-eval 0.1.0 (MIT), the Sigma rule parser and evaluator, from
   https://github.com/jj-scoll/wazuh-detection-as-code at commit
   3ba382f535dfb2c38030304f0a664ba382fc13ff (crates/sigma-eval only).

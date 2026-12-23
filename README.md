@@ -186,5 +186,6 @@ table, benchmarks and the development guide.
 
 Userspace crates are MIT ([LICENSE-MIT](LICENSE-MIT)). The eBPF programs in
 `crates/trueroot-ebpf` are dual MIT or GPL-2.0-only
-([LICENSE-GPL-2.0](crates/trueroot-ebpf/LICENSE-GPL-2.0)). [NOTICE](NOTICE) lists third-party
-code compiled into the binary.
+([LICENSE-GPL-2.0](crates/trueroot-ebpf/LICENSE-GPL-2.0)). [THIRD-PARTY-LICENSES](THIRD-PARTY-LICENSES)
+has the licence texts of the third-party code compiled into the binary; see also
+[NOTICE](NOTICE).

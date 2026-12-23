@@ -349,9 +349,28 @@ begin pack_is_complete_and_reproducible
 sum=$(sha256sum "$T/out/v1.tar.gz")
 sh "$HERE/pack.sh" "$T/v1.bin" v1 "$T/out" >"$T/err"
 check "same inputs, different archive" [ "$sum" = "$(sha256sum "$T/out/v1.tar.gz")" ]
-for f in trueroot install.sh uninstall.sh LICENSE-MIT LICENSE-GPL-2.0 NOTICE SHA256SUMS; do
+for f in trueroot install.sh uninstall.sh LICENSE-MIT LICENSE-GPL-2.0 NOTICE \
+	THIRD-PARTY-LICENSES SHA256SUMS; do
 	check "no $f" [ -f "$T/v1/$f" ]
 done
+end
+
+# An archive without the licence texts must not be made. pack.sh takes the
+# repository from its own path, so this one packs a copy of what it reads.
+begin pack_refuses_missing_or_empty_licence_texts
+mkdir -p "$T/repo/crates/trueroot/assets" "$T/repo/crates/trueroot-ebpf"
+cp -R "$HERE" "$T/repo/packaging"
+cp -R "$SIGMA_SRC" "$T/repo/crates/trueroot/assets/sigma"
+cp "$HERE/../crates/trueroot-ebpf/LICENSE-GPL-2.0" "$T/repo/crates/trueroot-ebpf/"
+cp "$HERE/../LICENSE-MIT" "$HERE/../NOTICE" "$T/repo/"
+repack() { sh "$T/repo/packaging/pack.sh" "$T/v1.bin" v1 "$T/repo/out" >"$T/err" 2>&1; }
+# shellcheck disable=SC2329 # check calls it
+refused() { ! repack && [ ! -e "$T/repo/out/v1.tar.gz" ] && said THIRD-PARTY-LICENSES; }
+check "packed without the file" refused
+: >"$T/repo/THIRD-PARTY-LICENSES"
+check "packed an empty file" refused
+echo texts >"$T/repo/THIRD-PARTY-LICENSES"
+check "refused a file with texts" repack
 end
 
 new_root

@@ -12,7 +12,12 @@ nix develop -c cargo clippy --workspace -- -D warnings
 nix develop -c cargo test --workspace
 nix develop -c cargo xtask failure-table-check
 nix develop -c cargo xtask sigma-boundary-check
+nix develop -c cargo xtask licences-check
 ```
+
+`licences-check` fails after a change to the dependencies or the toolchain:
+`cargo xtask licences` writes `THIRD-PARTY-LICENSES` again. A new crate without a
+licence file needs an entry in `xtask/src/licences.rs` that says which text covers it.
 
 CI also runs `cargo deny check advisories`, which reports dependencies with a
 published RustSec advisory. It fails only the nightly run: an advisory can be

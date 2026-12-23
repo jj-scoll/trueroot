@@ -131,6 +131,7 @@ rustPlatform.buildRustPackage {
     install -Dm755 target/${target}/release/trueroot-vmtest $vmtest/bin/trueroot-vmtest
     mkdir -p $out/share/trueroot
     cp -r crates/trueroot/assets/sigma $out/share/trueroot/sigma
+    install -Dm644 ${../THIRD-PARTY-LICENSES} $out/share/doc/trueroot/THIRD-PARTY-LICENSES
     runHook postInstall
   '';
 
