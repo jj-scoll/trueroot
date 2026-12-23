@@ -59,6 +59,7 @@ pub const TABLE: &[(&str, Class)] = &[
     ("store.dropped_telemetry", Class::Loss),
     ("store.dropped_alerts", Class::Loss),
     ("store.dropped_coverage", Class::Loss),
+    ("store.evicted_alerts", Class::Loss),
     ("store.degraded", Class::LossFlag { bad: true }),
     (
         "pipeline.ecs.last_write_full",
@@ -155,6 +156,7 @@ pub const TABLE: &[(&str, Class)] = &[
     ("fim.lost.mount_over", Class::Loss),
     ("fim.lost.watch_overflow", Class::Loss),
     ("fim.lost.rename_unfinished", Class::Loss),
+    ("fim.lost.unfinished", Class::Loss),
     ("fim.watch_overflow", Class::Loss),
     ("fim.state_write_errors", Class::Loss),
     ("fim.truth_errors", Class::Loss),

@@ -28,8 +28,8 @@
 //!
 //! `max_bytes` covers every day file with its WAL and index, today's included.
 //!
-//! - **Older day files** go first, whole, with the alerts in them. That is
-//!   logged and not counted.
+//! - **Older day files** go first, whole, with the alerts in them. Those are
+//!   counted as evicted, not as dropped.
 //! - **Telemetry** stops an eighth of the limit below it (at most 256 MiB),
 //!   once no older day file is left to delete. The store is then degraded and
 //!   counts what it refuses. What is already stored stays.
@@ -159,6 +159,15 @@ pub(crate) fn is_telemetry(e: &Event) -> bool {
     }
 }
 
+/// SQL for the stored events that are alerts: neither telemetry nor coverage.
+/// A file change has a rule only if it is a finding, so no JSON is read.
+fn alert_sql() -> String {
+    format!(
+        "kind NOT IN ('{}', 'coverage') AND (kind <> 'file_change' OR rule_id IS NOT NULL)",
+        TELEMETRY_KINDS.join("', '")
+    )
+}
+
 fn day_of(ts: Timestamp) -> Date {
     TimeZone::UTC.to_datetime(ts).date()
 }
@@ -235,6 +244,7 @@ struct Shared {
     dropped_telemetry: AtomicU64,
     dropped_alerts: AtomicU64,
     dropped_coverage: AtomicU64,
+    evicted_alerts: AtomicU64,
     degraded: AtomicBool,
     /// Writer batches that panicked. Non-zero means events were lost and the
     /// daemon should report the store as unhealthy.
@@ -363,6 +373,12 @@ impl StoreHandle {
         self.shared.dropped_coverage.load(Ordering::Relaxed)
     }
 
+    /// Stored alerts deleted with their day file to make room, before
+    /// `retention_days` was up. Not in [`StoreHandle::dropped_alerts`].
+    pub fn evicted_alerts(&self) -> u64 {
+        self.shared.evicted_alerts.load(Ordering::Relaxed)
+    }
+
     /// See `Store::store_degraded`.
     pub fn store_degraded(&self) -> bool {
         self.shared.degraded.load(Ordering::Relaxed)
@@ -425,6 +441,7 @@ impl Store {
             dropped_telemetry: AtomicU64::new(0),
             dropped_alerts: AtomicU64::new(0),
             dropped_coverage: AtomicU64::new(0),
+            evicted_alerts: AtomicU64::new(0),
             degraded: AtomicBool::new(false),
             writer_failures: AtomicU64::new(0),
         });
@@ -468,6 +485,11 @@ impl Store {
     /// See [`StoreHandle::dropped_coverage`].
     pub fn dropped_coverage(&self) -> u64 {
         self.handle().dropped_coverage()
+    }
+
+    /// See [`StoreHandle::evicted_alerts`].
+    pub fn evicted_alerts(&self) -> u64 {
+        self.handle().evicted_alerts()
     }
 
     /// True while telemetry writes are stopped, by the size limit or a full
@@ -905,13 +927,16 @@ fn open_day(dir: &Path, day: Date) -> Result<Connection> {
     let path = day_path(dir, day);
     // SQLite copies the main file's mode to -wal/-shm, so creating it 0600
     // first keeps command lines out of group/world reach.
-    fs::OpenOptions::new()
+    let new = fs::OpenOptions::new()
         .create(true)
         .append(true)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW)
         .open(&path)
-        .with_context(|| format!("creating {}", path.display()))?;
+        .and_then(|f| f.metadata())
+        .with_context(|| format!("creating {}", path.display()))?
+        .len()
+        == 0;
     let conn = Connection::open_with_flags(
         &path,
         OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW,
@@ -920,7 +945,39 @@ fn open_day(dir: &Path, day: Date) -> Result<Connection> {
     conn.busy_timeout(BUSY_TIMEOUT)?;
     conn.execute_batch(SCHEMA)
         .with_context(|| format!("applying schema to {}", path.display()))?;
+    if new {
+        // For `stored_alerts`. Not in a file that has none: building it reads
+        // the whole file, at start-up, and fails on a full disk.
+        conn.execute_batch(&format!(
+            "CREATE INDEX events_alert ON events (kind, rule_id) WHERE {}",
+            alert_sql()
+        ))
+        .with_context(|| format!("indexing {}", path.display()))?;
+    }
     Ok(conn)
+}
+
+/// The number of alerts in a day file that is not open. Without the index, in
+/// a file from an older version, this reads much of the file.
+fn stored_alerts(dir: &Path, day: Date) -> rusqlite::Result<u64> {
+    let mut uri = format!("file:{}", day_path(dir, day).display())
+        .replace('%', "%25")
+        .replace('?', "%3f")
+        .replace('#', "%23");
+    // Reading a WAL database creates a `-shm` file, which a full disk refuses.
+    // Without a WAL none is needed: only the store writes to its files.
+    if wal_bytes(dir, Some(day)) == 0 {
+        uri.push_str("?immutable=1");
+    }
+    let conn = Connection::open_with_flags(
+        uri,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_NOFOLLOW
+            | OpenFlags::SQLITE_OPEN_URI,
+    )?;
+    let sql = format!("SELECT count(*) FROM events WHERE {}", alert_sql());
+    conn.query_row(&sql, [], |r| r.get::<_, i64>(0))
+        .map(|n| n as u64)
 }
 
 impl Inner {
@@ -1190,11 +1247,34 @@ impl Inner {
             if open.bytes(dir) < limit {
                 break;
             }
+            // A file past its retention goes anyway; that is no loss.
+            let alerts = if self.expired(day, today) {
+                Ok(0)
+            } else {
+                stored_alerts(dir, day)
+            };
+            // Logged first, so that a kill in between leaves a trace.
+            log::warn!(
+                "store: making room: deleting {day} ({bytes} bytes), {}",
+                match &alerts {
+                    Ok(n) => format!("{n} unexpired alerts included"),
+                    Err(e) => format!("alerts included but not counted: {e}"),
+                }
+            );
             deleted.push(remove_day(dir, day)?);
+            self.shared
+                .evicted_alerts
+                .fetch_add(alerts.unwrap_or(0), Ordering::Relaxed);
             open.recount(dir);
-            log::warn!("store: size limit: deleted {day} ({bytes} bytes), alerts included");
         }
         Ok(deleted)
+    }
+
+    /// Whether `retention_days` alone is reason to delete this day's file.
+    fn expired(&self, day: Date, today: Date) -> bool {
+        today
+            .since(day)
+            .is_ok_and(|age| i64::from(age.get_days()) > i64::from(self.cfg.retention_days))
     }
 
     fn evict_or_log(&self, open: &mut Open, limit: u64) {
@@ -1214,9 +1294,7 @@ impl Inner {
         let mut deleted = Vec::new();
         for (day, _) in list_days(dir) {
             // Sorted ascending: everything after this is younger.
-            if day >= today
-                || i64::from(today.since(day)?.get_days()) <= i64::from(self.cfg.retention_days)
-            {
+            if !self.expired(day, today) {
                 break;
             }
             deleted.push(remove_day(dir, day)?);
@@ -1584,6 +1662,63 @@ mod tests {
             left("SELECT entity_id FROM processes"),
             [alert.process.unwrap().entity_id.as_str()]
         );
+    }
+
+    /// The SQL and [`Shared::count_lost`] agree on what an alert is; the
+    /// index holds just those, and a file without it gives the same count.
+    #[test]
+    fn stored_alerts_counts_what_would_count_as_a_dropped_alert() {
+        use trueroot_events::{FimVerdict, Rule};
+        let at: Timestamp = "2026-11-24T10:00:00Z".parse().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        // Characters with a meaning in a SQLite URI.
+        let dir = dir.path().join("50%25?#");
+        let store = open_store(&dir, at, u64::MAX);
+        let mut events: Vec<Event> = TELEMETRY_KINDS
+            .into_iter()
+            .chain(["coverage", "policy_match", "egress_match", "av_match"])
+            .map(|kind| {
+                let mut e = exec(at, 1, 1);
+                e.event.action = kind.into();
+                e
+            })
+            .collect();
+        let mut finding = file_change(at, FimVerdict::Finding);
+        finding.rule = Some(Rule {
+            id: "fim.unexpected_change".into(),
+            name: "x".into(),
+            ruleset: None,
+            license: None,
+            author: None,
+        });
+        events.extend([finding, file_change(at, FimVerdict::Recorded)]);
+        events.iter().for_each(|e| store.inner.shared.count_lost(e));
+        assert_eq!(store.dropped_alerts(), 4);
+
+        let day = "2026-11-20".parse().unwrap();
+        let mut conn = open_day(&dir, day).unwrap();
+        insert_events(&mut conn, &events.iter().collect::<Vec<_>>()).unwrap();
+        let plan: String = conn
+            .query_row(
+                &format!(
+                    "EXPLAIN QUERY PLAN SELECT count(*) FROM events WHERE {}",
+                    alert_sql()
+                ),
+                [],
+                |r| r.get(3),
+            )
+            .unwrap();
+        assert_eq!(plan, "SCAN events USING COVERING INDEX events_alert");
+        drop(conn);
+        assert_eq!(stored_alerts(&dir, day).unwrap(), 4);
+        // It made no file, which it could not on a full disk.
+        assert!(!dir.join("events-2026-11-20.db-shm").exists());
+
+        let conn = open_day(&dir, day).unwrap();
+        conn.execute_batch("DROP INDEX events_alert").unwrap();
+        drop(conn);
+        drop(open_day(&dir, day).unwrap());
+        assert_eq!(stored_alerts(&dir, day).unwrap(), 4);
     }
 
     fn file_change(at: Timestamp, verdict: trueroot_events::FimVerdict) -> Event {

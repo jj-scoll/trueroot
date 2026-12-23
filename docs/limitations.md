@@ -990,8 +990,11 @@ have denied".
     of a SIGTERM or SIGINT is delivered before the daemon exits, unless the
     stop runs into a limit (see
     [Records that wait in the ring](#records-that-wait-in-the-ring-at-start)),
-    the ring or the pipeline's queue was full when it came, or its untagged
-    sender had used up the budget for such records.
+    the sender is over the 32 records above, or the host is overloaded: the
+    ring is full, or the pipeline queue is full when the reader takes the
+    record just before it sees the stop. That last loss is counted, but
+    `status.json` is not written again after a stop, so the count is not
+    seen.
     systemd stopping the unit sends such a signal. A reload (SIGHUP) is not
     recorded.
   - The signals that count as stopping the daemon are all but 0, SIGHUP,
@@ -1312,10 +1315,12 @@ has caught up once, so a backlog that fits in the ring arrives whole
 
 - **What the ring has no room for.** The kernel refuses the record and
   counts it in `drops.*` by kind. 8 MiB is about 65,000 exits or 7,000
-  execs. A larger `ringbuf_bytes` raises this, and costs memory: the ring
-  counts towards the unit's `MemoryMax` (1 GiB), and so do the records held
-  from it at start, up to the ring's size and about a quarter more. By that
-  estimate 256 MiB comes close to the limit and 512 MiB is past it.
+  execs. A larger `ringbuf_bytes` raises this, and costs memory. Three
+  things count towards the unit's `MemoryMax` (1 GiB): the ring, the records
+  held from it at start (roughly 1.1 to 1.5 times the ring's size when it
+  was full), and the event store's queue, which a large backlog fills (some
+  300 MB). By that estimate, not measured with a larger ring, 256 MiB comes
+  close to the limit and 512 MiB is past it.
 - **What arrives while the reader holds a full ring's worth.** At most
   `ringbuf_bytes` of records are held; past that the newest are dropped and
   counted in `pipeline.queue_drops`, as in an overload at any other time.
@@ -1337,6 +1342,11 @@ is lost if the pins are removed first (a reboot does that). A stop at any
 time also waits until the event store has written its queue (at most 65,536
 events). If the service manager kills the daemon before all that is done,
 what the daemon had read and not yet written is lost and not counted.
+
+If the event pipeline has died, a stop that still has a record to deliver
+logs `event pipeline disconnected` and the daemon exits with an error, so
+systemd shows the unit as failed. The records it had read are lost and not
+counted.
 
 The last records reach the event store and the ECS file, but the
 file-integrity worker and the Sigma rules can have stopped before they are
@@ -1373,7 +1383,9 @@ exit is `exit_missing`; two in a row are `missing`. The round state is in
   `late`, not `missing`, when any of those counters moved, so an attacker
   that also floods the ring hides one miss per round. The loss itself is
   still reported (`drops.*`, and `ring_gap` for records reserved and never
-  delivered).
+  delivered). The exception is the start: until the pipeline has taken the backlog, a
+  round can be `late` with no loss reported (see
+  [Records that wait in the ring](#records-that-wait-in-the-ring-at-start)).
 - **Only exec and exit are exercised**: not fork, file, net or FIM
   records.
 - **The VM leg blinds in userspace.** A detached exec link cannot be
@@ -1729,9 +1741,25 @@ A failed sentinel raises `tamper: trace_view_filtered` or
 - **A day that reaches the limit can lose its own alerts just after
   midnight UTC.** It is then the oldest file, and the first events of the new
   day delete it, although its alerts were kept all day.
-- **Both of these leave only a log line** (`store: size limit: deleted ...`).
-  No counter rises, `dropped_alerts` included. The copy that survives is the
-  forward feed, once it has been shipped off the host.
+- **Alerts lost in these two ways are counted in `store.evicted_alerts`**, in
+  `status.json` only: the coverage state does not change, and `dropped_alerts`
+  does not rise. The log has a line for each day (`store: making room:
+  deleting ...`). Not counted are alerts older than `retention_days`, which
+  were due to go, and those in a day file that cannot be read; the log line
+  says so. Like the other counters it starts at 0 with the daemon. The copy
+  that survives is the forward feed, once it has been shipped off the host.
+  The count is wider than that feed: an alert here is what `dropped_alerts`
+  counts, so it includes skipped antivirus scans, file-integrity findings in
+  audit mode and policy matches that a rule allowed, which the feed leaves
+  out. Those have no surviving copy.
+- **Counting a day file from a version without `store.evicted_alerts` reads
+  the whole file**, once, when it is deleted: seconds to tens of seconds for
+  1 GB or more. The store writes nothing meanwhile, so an alert flood at that
+  moment can overflow its queue. What is lost is counted in `dropped_alerts`.
+  Day files made since have an index and take about a millisecond.
+- **On a full disk, older days are deleted too**, down to three quarters of
+  `store_max_bytes`, or 512 MiB below it when it is over 2 GiB, whatever
+  filled the disk. Their alerts are counted in the same way.
 - **While the store is full, rising drop counters are reported once per
   `coverage_interval_s`** (60 s), not at once: one event a second would use up
   the space kept for alerts. The start and the end of that state, the first
@@ -2277,27 +2305,54 @@ File integrity (W3) is off unless `fim_enabled = true`.
   5.14.0-687) boots with `kernel.io_uring_disabled = 2`, the kernel's own
   default (no sysctl file sets it), so there `io_uring_setup` gives
   `EPERM` to every process, root included, until an admin lowers it.
-- **A slow rename is reported late, and without its process.** The hook
-  reports a rename before the filesystem does it, so file integrity waits a
-  second for it to be done. One that is not done by then has failed, was
-  undone or still runs, and nothing tells which: it is counted in
-  `status.json` as `fim.lost.rename_unfinished`, coverage is `degraded`, and
-  about a minute later a scan reports what changed, or nothing when nothing
-  did. A file that was replaced and put back before that scan is counted but
-  not named. A rename still not done at that scan is left to the next one (a
-  day by default, or `trueroot fim scan`). A package manager's slow rename
-  is judged with its process when the package manager exits, as its other
-  changes are.
-- **A package transaction can still cover another process's slow rename.**
-  This needs a running package manager that replaces the same file. Normally
-  the file the other rename leaves is a finding. When that rename is done
-  only after the scan a minute later, or the daemon restarts before that
-  scan, the file can be accepted as the package manager's, and later scans
-  do not report it.
-- **Renames that keep failing keep coverage `degraded`.** Each one in a
+- **A slow operation is reported late, and without its process.** The hooks
+  report that a name is made, linked, renamed or removed, or that a mode or
+  an owner changes, before the filesystem does it, so file integrity waits a
+  second for it to be done, for 256 operations at once. One that is not done
+  by then, or finds no room to wait, has failed, was undone or still runs,
+  and nothing tells which: it is counted in `status.json` as
+  `fim.lost.unfinished` (a rename as `fim.lost.rename_unfinished`), coverage
+  is `degraded`, and about a minute later a scan reports what changed, or
+  nothing when nothing did. A file that was changed and put back before that
+  scan is counted but not named. An operation still not done at that scan is
+  left to the next one (a day by default, or `trueroot fim scan`). A package
+  manager's slow operation is judged with its process when the package
+  manager exits, as its other changes are. The exception is a directory, a
+  symbolic link, an empty file or a device node it was slow to make: when no
+  later record names it, a scan reports it as a finding.
+- **A package transaction can still cover another process's slow
+  operation.** This needs a running package manager that changes the same
+  file. Normally the file a slow rename or link of the other process leaves
+  is a finding. When that operation is done only after the scan a minute
+  later, or the daemon restarts before that scan, the file can be accepted as
+  the package manager's, and later scans do not report it. The same holds for
+  a slow removal or change of mode or owner when the package manager changes
+  the same file again before it is done, or when it is done while the package
+  manager's files are being read at its exit. And when a package manager's
+  script moves a file that another process put in a watched directory over a
+  watched file, the move can be accepted: the finding is then for the name
+  the file had before.
+- **Lost or late records during a package upgrade give findings for the
+  package's own files.** After a loss everything is scanned at once and again
+  about five seconds later, and what a package manager has changed by then is
+  a finding without a process. Leaving its files out would let it vouch for
+  the change whose record was lost. The same happens without a loss in the
+  kernel when a package brings more than 256 watched files and their
+  records are read only after the files have been renamed into place: a
+  create that finds no room to wait asks for a scan at once.
+- **Operations that keep failing keep coverage `degraded`.** Each one in a
   watched directory does so for about a minute, also in a user's own
-  directory such as `~/.ssh`. A rising `fim.lost.rename_unfinished` with no
-  other `fim.lost` reason rising says that this is the cause.
+  directory such as `~/.ssh`. So does a change of mode or owner that the
+  filesystem ignores. A rising `fim.lost.rename_unfinished` or
+  `fim.lost.unfinished` with no other `fim.lost` reason rising says that this
+  is the cause.
+- **A slow change of an extended attribute can be missed until the next
+  scan.** The record of such a change, or of a change of owner that drops
+  capabilities, does not say when it is done. So the file is read at once,
+  and again when it has been quiet for `fim_settle_ms`. A change that takes
+  longer than that is left to the next scan, and one that is done after the
+  first read and taken back before the second is not seen. Neither is
+  counted.
 - **Only `security.*` extended attributes are tracked.** A file's
   `security.*` attributes (capabilities, SELinux label, IMA and EVM) are
   part of its state, so adding, changing or removing one is a change.

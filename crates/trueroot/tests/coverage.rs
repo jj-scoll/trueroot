@@ -1126,6 +1126,20 @@ mod daemon_side {
         assert!(snap.store_degraded && snap.store_full);
     }
 
+    /// Making room by deleting old days is not a gap in what is seen now, as
+    /// with the feeds' `chunks_deleted`. `status.json` has the count.
+    #[test]
+    fn evicted_alerts_are_not_a_coverage_loss() {
+        let mut t = CoverageTracker::new(INTERVAL, clock());
+        let mut s = open_status();
+        let base = snapshot_from_status(&s, (0, 0), vec![], Enforce::Off);
+        assert!(t.tick(base).is_some());
+        s.store.evicted_alerts = 5;
+        let snap = snapshot_from_status(&s, (0, 0), vec![], Enforce::Off);
+        assert_eq!(snap.userspace_drops, Default::default());
+        assert!(t.tick(snap).is_none(), "no event is due for it");
+    }
+
     /// W6: the forward feed's drops are alerts the feed did not get; the
     /// store may still hold them. They never count as telemetry.
     #[test]

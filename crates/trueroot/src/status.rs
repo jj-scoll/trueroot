@@ -300,6 +300,10 @@ pub struct StoreStatus {
     /// The daemon's own coverage events that were not stored. Not in the
     /// coverage event's drop counters.
     pub dropped_coverage: u64,
+    /// Alerts deleted with a stored day file to make room, before
+    /// `retention_days` was up. Not in the coverage event either: they were
+    /// stored, and on a busy host this is how the store stays in its limit.
+    pub evicted_alerts: u64,
 }
 
 /// The launch guard (W1), as `loader::guard_status` derives it.
