@@ -1800,7 +1800,8 @@ fn on_repo_file(e: &Event) -> bool {
 /// nowhere, and `.git/config` and the project's `.claude/settings.json`;
 /// each leaves one record, which says in which repository. A hook and a
 /// `.mcp.json` moved from one repository to another leave one that names the
-/// second. An ssh key moved to either name leaves one that names the key.
+/// second. An ssh key moved or hard-linked to either name leaves one that
+/// names the key.
 /// `.mcp.json` nine directories down, and below two of the longest names,
 /// leaves one whose directory is marked as cut. The same work untagged, and
 /// the near misses, leave none.
@@ -1809,7 +1810,7 @@ fn persist_repo_files_by_lineage(ctx: &Ctx) -> Result<()> {
     const SSH: &str = "/root/.ssh";
     let key = |i: usize, to: &str| format!("{SSH}/trueroot-lp-{i}-{to}");
     let keys: Vec<_> = (0..3)
-        .flat_map(|i| [key(i, "tools"), key(i, "hooks")])
+        .flat_map(|i| ["tools", "hooks", "tools-ln", "hooks-ln"].map(|to| key(i, to)))
         .collect();
     for p in keys.iter().map(String::as_str).chain([REPOS]) {
         ensure!(
@@ -1860,14 +1861,16 @@ fn persist_repo_files_by_lineage(ctx: &Ctx) -> Result<()> {
                 "from/.git/hooks",
                 "to/.git/hooks",
                 "keys/.git/hooks",
+                "linked/.git/hooks",
             ] {
                 fs::create_dir_all(format!("{r}/{dir}"))?;
             }
-            // Written untagged: only the moves are recorded.
+            // Written untagged: only the moves and links are recorded.
             for f in [".git/hooks/pre-push", ".mcp.json"] {
                 write(&format!("{r}/from/{f}"), "m\n")?;
             }
             let (tools, hooks) = (key(i, "tools"), key(i, "hooks"));
+            let (tools_ln, hooks_ln) = (key(i, "tools-ln"), key(i, "hooks-ln"));
             // The child `sh` is for `lt-npm`, see `persist_proof`.
             let script = format!(
                 "sh -ec 'cd {r}; \
@@ -1883,6 +1886,8 @@ fn persist_repo_files_by_lineage(ctx: &Ctx) -> Result<()> {
                  mv -f from/.mcp.json to/.mcp.json; \
                  mv -f {tools} keys/.mcp.json; \
                  mv -f {hooks} keys/.git/hooks/post-merge; \
+                 ln {tools_ln} linked/.mcp.json; \
+                 ln {hooks_ln} linked/.git/hooks/post-merge; \
                  echo g > notgit/hooks/pre-commit; \
                  echo h > .mcp.json.bak; \
                  echo i > d/.mcp.json/x; \
@@ -1940,13 +1945,13 @@ fn persist_repo_files_by_lineage(ctx: &Ctx) -> Result<()> {
             }
         }
         for (i, who) in [(1, "agent"), (2, "install")] {
-            for to in ["tools", "hooks"] {
-                want.push((
-                    format!("cred.ssh.{who}"),
-                    "inode_rename".to_owned(),
-                    key(i, to),
-                    None,
-                ));
+            for (hook, to) in [
+                ("inode_rename", "tools"),
+                ("inode_rename", "hooks"),
+                ("inode_link", "tools-ln"),
+                ("inode_link", "hooks-ln"),
+            ] {
+                want.push((format!("cred.ssh.{who}"), hook.to_owned(), key(i, to), None));
             }
         }
         want.sort();
@@ -1966,7 +1971,7 @@ fn persist_repo_files_by_lineage(ctx: &Ctx) -> Result<()> {
         other => other,
     };
     let mut cleanup = vec![(REPOS, gone(fs::remove_dir_all(REPOS)))];
-    // Moved into `REPOS`, unless the run failed before that.
+    // The moved ones are in `REPOS`, unless the run failed before that.
     cleanup.extend(keys.iter().map(|k| (&**k, gone(fs::remove_file(k)))));
     if made_ssh {
         cleanup.push((SSH, fs::remove_dir(SSH)));

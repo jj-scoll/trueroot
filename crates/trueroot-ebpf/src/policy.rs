@@ -371,12 +371,12 @@ struct Decide {
 /// `best` when it is stricter than what `best` holds.
 ///
 /// Of two equally strict ones the first stays, which is the new name's: it
-/// says where the file is now. The old name of a rename replaces it when its
-/// file is guarded for its place (an inode, a name in a known directory, a
-/// directory). The new name can be one that is guarded in any directory,
-/// `.mcp.json` say, and the record of a key moved there would then not show
-/// that it was a key. Only the record depends on this: both ranks are equal,
-/// so the operation is allowed or denied alike.
+/// says where the file is now. The old name of a rename or link replaces it
+/// when its file is guarded for its place (an inode, a name in a known
+/// directory, a directory). The new name can be one that is guarded in any
+/// directory, `.mcp.json` say, and the record of a key moved or linked there
+/// would then not show that it was a key. Only the record depends on this:
+/// both ranks are equal, so the operation is allowed or denied alike.
 ///
 /// # Safety
 /// `dentry` must be 0 or a `struct dentry *` from the running hook; `best`
@@ -437,8 +437,8 @@ unsafe fn consider(c: &Decide, best: &mut Best, object: InodeKey, dentry: u64) {
             0
         };
         // `best.rank` is 0 until a name matched, so only the second name,
-        // a rename's old one, can meet its own rank here.
-        let old_by_place = c.hook == hook_bit::INODE_RENAME && f.any_dir == 0;
+        // the old one of a rename or link, can meet its own rank here.
+        let old_by_place = f.any_dir == 0;
         if rank > best.rank || (rank != 0 && rank == best.rank && old_by_place) {
             *best = Best {
                 rank,
@@ -762,8 +762,8 @@ pub unsafe fn policy_hook(a: &HookArgs, lsm: bool) -> i32 {
         // link's `object` is the source's inode, which must not stand for
         // the new name (a source with an `OBJ_CLASS` entry would end the
         // destination's lookup). The new name goes first: `consider` keeps
-        // the first of two that are decided alike, except for a rename's old
-        // name that is guarded for its place.
+        // the first of two that are decided alike, except for an old name
+        // that is guarded for its place.
         let (one, two) = if hook == hook_bit::INODE_RENAME && a.other != 0 {
             (a.other, a.dentry)
         } else {

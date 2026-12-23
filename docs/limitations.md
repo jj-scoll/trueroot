@@ -730,14 +730,15 @@ lines (`lineage.burst`). It never denies.
   rule shadowed by another rule's decision on the same open (for example an
   enforce deny) reports no match. A rename or link is decided on both of
   its names, and only the name with the strictest decision is reported. When
-  both are decided alike, a link is reported under its new name. So is a
-  rename whose old name is guarded in any directory, as those of
-  `persist.repo-*` are; `file.inode` and `file.device` are then those of the
-  file the move replaced, or `0` when there was none. A rename whose old
-  name is guarded for its place, by a path or a directory in the policy, is
-  reported under the old name, with the inode of the file that moved: a key
-  moved to `.mcp.json` is recorded as the key, and the record does not say
-  where it went.
+  both are decided alike and the old name is guarded in any directory, as
+  those of `persist.repo-*` are, the new name is reported; `file.inode` and
+  `file.device` are then those of the file a move replaced, or `0` when
+  there was none. An old name that is guarded for its place, by a path or a
+  directory in the policy, is reported itself, with the inode of the file
+  that was moved or linked: a key moved or hard-linked to `.mcp.json` is
+  recorded as the key, and the record does not say where it went. A key
+  exchanged with a `.mcp.json` leaves two such records at T2, and both name
+  the key.
 
 ## Launch guard
 
