@@ -161,24 +161,64 @@ deliberate trade-off of the Phase 1 design, not a bug. The tag catalogue is
   `handoff.rc.source`, `handoff.hook.exec`, and `handoff.exec.untagged`
   for a person's shell, audit only). Not built.
 
-- **Config text that a later session or tool reads is not recorded.**
-  An agent that writes instructions into `AGENTS.md` or `CLAUDE.md`, a
-  task into `.vscode/tasks.json`, or a `core.fsmonitor`, `core.hooksPath`
-  or diff driver into `.git/config` or `~/.gitconfig` leaves code that a
-  later agent session, the IDE or git runs. None of these paths is in a
-  policy class or a FIM set; per-repository surfaces are left out of the
-  default policy on purpose (the comment on `persist.agent-config` in
-  `crates/trueroot/assets/policy.toml`, W1 open item 7). Only the
-  home-level agent settings in `persist.agent-config`
-  (`~/.claude/settings.json`, `~/.claude/hooks/`, `~/.claude/commands/`,
-  `~/.claude/agents/`, `~/.mcp.json`, `~/.cursor/**`) record an agent's
-  write, in audit. The reader decides
-  what to run by interpreting the text, which no hook sees. Phase 3 does
-  not close this (design §9): its taint could record who wrote such a
-  file, but denying the read would break editing and git, and a reader
-  that is itself an agent is not a handoff by the tag test. Owner decision
-  8 (§14) leaves agent config-text handoffs to detection, a later Sigma
-  pack.
+- **Config text that a later session or tool reads is recorded for listed
+  names only.** An agent that writes a git hook, `.mcp.json`,
+  `.vscode/tasks.json`, `.git/config` or a project's `.claude/settings.json`
+  leaves code that git, a later agent session or the IDE runs. The
+  `persist.repo-*` classes record that write by name in any directory, in
+  audit, and `persist.agent-config` does for the home-level agent settings.
+  What still leaves no record:
+  - *Other names.* `AGENTS.md`, `CLAUDE.md`, the rest of a project's
+    `.claude/` and `.cursor/`, `.vscode/settings.json`, `.husky/` or any
+    other `core.hooksPath` directory, `~/.gitconfig`, and code that a
+    listed file already runs (a `Makefile`, a script in `package.json`).
+  - *What the system's git writes.* It is excepted for everything but
+    hooks, so `git config` run by an agent is not recorded, and neither is
+    a checkout or `git apply` that puts a command into one of these files:
+    each leaves only its exec record. The exception covers `git` in the
+    system bin directories, `/usr/lib/git-core/git` (a second file on
+    Debian and Ubuntu, which `git worktree add`, `pull` and `stash` run)
+    and `/usr/libexec/git-core/git`. Any other git is recorded, checkouts
+    included: one in a per-user profile, where a user can replace the file,
+    and a program with git built in, such as cargo (below).
+    The exception is by inode, and names resolve when a policy is applied.
+    So after an upgrade of the git package, git's own writes are recorded
+    until the daemon restarts or a policy is applied. `LD_PRELOAD` into the
+    system's git runs other code under the exception; it does not reach
+    hooks, where git is not excepted.
+  - *Git directories laid out another way*: a submodule's
+    `.git/modules/<name>/`, a bare repository, `config.worktree`, and a
+    repository's directory that is not called `.git`. Nor is the write of a
+    `.git` file, which can point a checkout at such a directory.
+  - *A directory moved into place above the last one.* Renaming or linking
+    `.git/hooks` itself is recorded; renaming a prepared `.git`, `.claude`,
+    `.vscode` or `.cursor`, or the whole repository, is not.
+  - *A repository inside a directory another class guards by path*, such as
+    a web document root: its files stay in that class.
+  - *A write through another name of the same file.* The name matched is
+    the one the open ends at, after symbolic links. Making a listed name
+    with a hard or symbolic link is recorded. A later write through the
+    other hard-linked name is not, and neither is a write through a listed
+    name that is already a link to a file called something else
+    (`.mcp.json -> config/mcp.json`).
+
+  cargo writes `.git/config` with its built-in git 10 times when it first
+  fetches a git dependency, and 5 times for `cargo new`. With one
+  `.git/hooks/README.sample`, which is left out, that is about 11 writes
+  per dependency; a repeat adds 0. The set is written once per pinned
+  commit, so again when the pin changes or the cargo home is new. The
+  counts are measured from cargo's file writes, not from trueroot records.
+
+  A git hook with one of the names of git's own samples
+  (`pre-commit.sample`), or `README.sample`, is left out, since git does
+  not run it. Such an `exclude` also takes the name out of every other
+  class's `dir/sub/` entries; a `dir/file` entry with that name still
+  matches. The reader decides what to run by interpreting the text, which
+  no hook sees. Phase 3 does not close this (design §9): its taint could
+  record who wrote such a file, but denying the read would break editing
+  and git, and a reader that is itself an agent is not a handoff by the
+  tag test. Owner decision 8 (§14) leaves agent config-text handoffs to
+  detection, a later Sigma pack.
 
 - **An untagged copy or rewrite launders what a tagged lineage wrote.**
   An agent writes a file; then a person's `cp`, a checkout, stash or
@@ -598,7 +638,8 @@ lines (`lineage.burst`). It never denies.
   under `persist.php` is recorded with `file.path` `zz.ini` and no
   `file.directory` (seen in `web_app_credentials`, 2026-12-09). The rule,
   class, hook, process and lineage are complete; the FIM set `php` gives
-  the full path.
+  the full path. The same holds for every `persist.repo-*` record: it says
+  `pre-commit` or `.mcp.json`, not in which repository.
 - **The default policy fits `NAMED` on hosts with at most 19 homes (G-26).**
   A file entry that does not exist gets one `NAMED` entry per home whose
   parent directory exists. With the shipped default that is 21 per empty
@@ -626,9 +667,12 @@ lines (`lineage.burst`). It never denies.
 - **The default AGENT rules stay audit.** K3 (`docs/spikes/k3.md`, outcome
   (b)) found 65 legitimate agent opens of these classes in one day, so
   `<class>.agent` rules ship in audit for the records and are not
-  enforce-ready; only `<class>.install` rules are, except
-  `cred.agent-tokens.install`: it covers whole agent directories, and to
-  enforce it could break an agent's own installer.
+  enforce-ready; only `<class>.install` rules are, with two exceptions.
+  `cred.agent-tokens.install` covers whole agent directories, and to
+  enforce it could break an agent's own installer. The
+  `persist.repo-*.install` rules have had no audit period, and those for
+  hooks and tool files also match `ORPHAN_OF`, which an agent carries once
+  its parent exits.
 - **`~/.aws/credentials` is readable by agents.** It is in `cred.aws-sso`
   with the AWS SSO config and cache (spec §2 G3), so `tofu`, boto3 and the
   aws CLI keep working under an agent: an `AGENT` lineage's read is neither
@@ -755,7 +799,7 @@ have denied".
   carries one signature per file rule of the policy then in force
   (`lineage.coverage.watched`): a digest of the rule's tags or decoy
   paths, `suffix_only` and `except_openers`, of its class's hooks and
-  suffixes, and of the id, paths and exclusions of every class of the
+  suffixes, and of the id, paths, names and exclusions of every class of the
   policy (with `@web/` expanded by `[web] roots`, read as policy version 1
   or 2), without the rule's id, action or mode.
   `plan` prints, per deny rule of the candidate (untagged rules included),
@@ -1607,6 +1651,56 @@ A failed sentinel raises `tamper: trace_view_filtered` or
   reported as an `egress_match` and goes ahead
   (`egress_shipped_rule_audits_pkg_install`).
 
+## Event store
+
+- **At `store_max_bytes` (2 GiB) events are lost, telemetry first.** The
+  limit covers all day files, today's included. An eighth of it (at most
+  256 MiB) is kept for alerts: when the rest is full, the oldest day files are
+  deleted. When only today's file is left, telemetry stops: new telemetry is
+  dropped and counted (`store.dropped_telemetry`, coverage `store_degraded`).
+  Alerts and coverage use the rest. After that, today's telemetry is deleted
+  to make room for them, newest first and counted; with none left, new alerts
+  are dropped and counted (`store.dropped_alerts`; for coverage events
+  `store.dropped_coverage`, in `status.json` only). An alert's ancestors can
+  then read `(process not in store)` in `explain`.
+- **Alerts of earlier days are deleted to make room for today's telemetry.**
+  "Telemetry first" holds only within one day. A day file is deleted whole,
+  with its alerts, so a flood of process starts today can remove the alerts of
+  all earlier days.
+- **A day that reaches the limit can lose its own alerts just after
+  midnight UTC.** It is then the oldest file, and the first events of the new
+  day delete it, although its alerts were kept all day.
+- **Both of these leave only a log line** (`store: size limit: deleted ...`).
+  No counter rises, `dropped_alerts` included. The copy that survives is the
+  forward feed, once it has been shipped off the host.
+- **While the store is full, rising drop counters are reported once per
+  `coverage_interval_s`** (60 s), not at once: one event a second would use up
+  the space kept for alerts. The start and the end of that state, the first
+  lost alert, and a change of anything but a loss counter are still reported
+  at once.
+- **The files can be larger than the limit for a moment.** Without a long
+  read, by a write-ahead log of 16 MiB and one batch of at most 1,024 events
+  (13 MB in all in a test with 1 KiB command lines). While a reader such as
+  `trueroot plan` or a backup holds the current file open, that log cannot be
+  emptied and grows inside the limit. When the reader closes, SQLite copies
+  the log into the database before it can be emptied, so the store can
+  briefly take almost twice the limit (115 MB with a limit of 67 MB in a
+  test). The next stored event ends that, normally within a minute. Keep that
+  much disk free.
+- **A long read during a flood costs events sooner.** The log counts, so older
+  days can be deleted, or telemetry stopped, for content that would fit
+  without it. If the log reaches 16 MiB at the limit itself, alerts are dropped
+  and counted until the reader closes.
+- **A file that is already over the limit**, because the limit was lowered,
+  does not grow but does not shrink either; it goes when its day is over. A
+  limit of a few MiB holds only some hundred events, and with 0 no telemetry
+  is stored at all.
+- **Telemetry resumes at the first sweep that finds room:** after the size
+  limit usually just after midnight UTC, when the full day's file is deleted.
+  After a full disk it needs an eighth of the limit (at most 256 MiB) free on
+  the disk. A disk that stays full below the limit keeps telemetry off, past
+  midnight too.
+
 ## ECS feed
 
 - **The ECS JSON-lines feed is lossy by design.** Process start and exit
@@ -1706,8 +1800,9 @@ Four configuration keys, all off by default:
 
 `packaging/profiles/server.toml` is a config for a small server that turns
 on Sigma detection, the forward feed, file integrity and the antivirus, all
-without blocking anything; its comments explain each value. Copy it to
-`/etc/trueroot/config.toml`, and the rule packs from
+without blocking anything; its comments explain each value. In a release
+archive, `install.sh --config profiles/server.toml` installs it and the rule
+packs. By hand, copy it to `/etc/trueroot/config.toml`, and the rule packs from
 `crates/trueroot/assets/sigma/` (`share/trueroot/sigma/` in the Nix package)
 to `/etc/trueroot/sigma/<pack>/`: real files, root-owned, 0644 in 0755
 directories.
@@ -1735,15 +1830,91 @@ code, not measured on a server.
 does, with the caller in place of root as the required owner, and reports
 each file's class and how many rules the kernel hook could express.
 
-A Wazuh agent can ship the forward feed with this `ossec.conf` block
-(**unverified against a Wazuh 5.0 agent**, O10):
+A Wazuh agent can ship the forward feed with this block in its `ossec.conf`,
+inside `<ossec_config>`:
 
 ```xml
 <localfile>
   <log_format>json</log_format>
   <location>/var/log/trueroot/forward/events-*.jsonl</location>
+  <only-future-events>no</only-future-events>
 </localfile>
 ```
+
+Restart the agent after this change. Lines already in the feed files at that
+moment are not sent, only what is added later.
+
+`deploy/wazuh/test-delivery.sh` tests it against a Wazuh **5.0.0** agent,
+manager and indexer in containers, with events written by the daemon's own
+sink. No test ran on a server. What it shows for 5.0.0:
+
+- **Lines arrive once and unchanged**, also across chunks, at the change of
+  day, and after trueroot restarts. 300 lines written while the manager was
+  stopped for some minutes arrived later.
+- **A longer outage of the manager loses lines.** This is read from Wazuh's
+  source and documentation, not tested. The agent goes on reading the feed and
+  keeps the lines in memory: 1024 in the log collector's queue
+  (`logcollector.queue_size`), and up to 4 MB, by default, in the agent's send
+  buffer. A line that does not fit is dropped, with a warning in the agent's
+  `ossec.log`. A reboot or a restart of the agent loses what is still in
+  memory. The agent does not read those lines again; they stay in the feed
+  files until trueroot removes the old chunks. The same queue can overflow without an
+  outage, when many lines are read at once, such as the backlog after the agent
+  was stopped. To raise the limit, set for example
+  `logcollector.queue_size=20000` (128 to 220000) in the agent's
+  `/var/ossec/etc/local_internal_options.conf` and restart the agent. A larger
+  queue takes more memory and moves the limit; it does not remove it.
+- **Wazuh 5.0 needs our decoders and rule.** Without them it receives the
+  lines and keeps none of them as an event or a finding. The files are in
+  `deploy/wazuh/`, and the script shows the API calls that load them: two
+  integrations, a decoder in each, the rule, the root decoder in the space's
+  policy, promotion from draft to test to custom, and a detector on
+  `wazuh-events-v5-security`. Then each alert raises one finding, all at level
+  `high`; trueroot's own severity is in `event.severity`. A coverage report
+  becomes an event only. Do not run these calls as they are on a server with
+  custom content: they promote everything that is in draft, not only our files,
+  and replace the root decoder of the custom policy.
+- **Most of `lineage` is not searchable there.** The Wazuh schema has no such
+  field. The decoder keeps the reason in `event.reason` and the tags in
+  `tags`; the rest is only in `event.original`.
+- **Each event names its host twice**: Wazuh's agent name in
+  `wazuh.agent.name`, and trueroot's `host.name` and `host.id`.
+- **The agent can read the feed.** Its files are 0600 and owned by root, and
+  the agent's log collector runs as root.
+- **Lines are skipped when a chunk begins while the agent is stopped.** The
+  agent starts at the end of a file it has not seen before, so what that chunk
+  holds by then stays on the host only. A chunk begins at 00:00 UTC, when the
+  last one is full, and at the first event after a boot on a new day. Without
+  `<only-future-events>no</only-future-events>` the agent also skips what was
+  added to a chunk it knows.
+- **A line over 65279 bytes is dropped**, with an error in the agent's log for
+  the first one. From the code, an ordinary alert stays below that. The report
+  of a `kill-lineage` with many long program paths can pass it, and so can a
+  coverage report with very long lists. trueroot does not cap the line.
+
+**Wazuh 4.x loses lines at every new chunk.** Checked by hand on **4.14.12**,
+manager and agent only, with the same block:
+
+- The agent looks for new files every 64 seconds and starts at the end of each
+  one it finds, whatever `<only-future-events>` says. Of 300 lines written
+  within a minute over six small chunks, 70 arrived. With
+  `logcollector.vcheck_files=1` in the agent's `local_internal_options.conf`,
+  and the agent restarted, it was 257 of 300, and 11 of 12 at the change of
+  day. So the first alerts of a day can be missing in Wazuh; they stay in the
+  feed and the store on the host.
+- Within a chunk the agent knows, lines arrive once and unchanged, also after
+  the agent or the manager was away for some minutes. The 65279 byte limit and
+  `logcollector.queue_size`, with its default and range, are the same. The
+  agent warns only once, at the first line it drops from a full queue.
+- 4.x decodes the JSON by itself, `lineage` included, but raises no alert until
+  `deploy/wazuh/rule-trueroot-4.x.xml` is in the manager's `local_rules.xml`
+  and the manager is restarted.
+- **Alerts about a file probably do not reach the indexer or the dashboard.**
+  Verified in the 4.14.12 source: its index template maps `data.file` as a
+  plain `keyword`, while `file_change`, `av_match`, `policy_match` and the
+  antivirus action alerts carry `file` as an object. Inferred and not tested,
+  since no 4.x indexer ran: the indexer rejects such an alert as a whole. It is
+  in the manager's `alerts.json` either way.
 
 - **Detection observes; it never denies.** A `sigma_match` is an audit
   alert. The kernel verdicts do not wait for it.
