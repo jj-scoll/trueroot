@@ -22,7 +22,7 @@ flowchart LR
 *An illustration of the idea, not captured output.*
 
 > [!NOTE]
-> Pre-release (`0.1.0-rc.1`). Every shipped rule only records, and nothing is
+> Pre-release (`0.1.0-rc.2`). Every shipped rule only records, and nothing is
 > blocked until you turn blocking on. Nothing leaves the host by default.
 > [What it misses](docs/limitations.md).
 
