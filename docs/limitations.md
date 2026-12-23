@@ -1281,7 +1281,10 @@ has caught up once, so a backlog that fits in the ring arrives whole
 
 - **What the ring has no room for.** The kernel refuses the record and
   counts it in `drops.*` by kind. 8 MiB is about 65,000 exits or 7,000
-  execs. A larger `ringbuf_bytes` raises this.
+  execs. A larger `ringbuf_bytes` raises this, and costs memory: the ring
+  counts towards the unit's `MemoryMax` (1 GiB), and so do the records held
+  from it at start, up to the ring's size and about a quarter more. By that
+  estimate 256 MiB comes close to the limit and 512 MiB is past it.
 - **What arrives while the reader holds a full ring's worth.** At most
   `ringbuf_bytes` of records are held; past that the newest are dropped and
   counted in `pipeline.queue_drops`, as in an overload at any other time.
@@ -1295,10 +1298,16 @@ has caught up once, so a backlog that fits in the ring arrives whole
 A stop while the backlog is still being taken waits until the records
 already read are delivered: seconds for a full ring, longer when the disk
 is slow. If the service manager kills the daemon first, the rest is lost and
-not counted.
+not counted. A stop at any time also waits until the event store has written
+its queue (at most 65,536 events).
 
 The canary does not raise `canary_missing` for a round issued before the
 pipeline has taken this backlog: it is judged `late` instead.
+
+On a host that is overloaded from the start and stays so, the reader may not
+catch up until the load falls. Until then events and alerts can arrive tens
+of seconds late, `pipeline.queue_drops` does not show it before the reader
+holds all it may, and `canary_missing` is not raised.
 
 ## Exec canary (EDR item 8 D)
 
