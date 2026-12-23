@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use trueroot_common::{
     AUDIT_UNSET, EventHeader, InodeKey, RawAvHit, RawExec, RawExit, RawFork, RawLaunchGuard,
     RawPolicyMatch, RawSelfProtection, SessionRef, av_hit_kind, dirs, guard_flag, hook_bit,
-    match_kind, self_flag, self_hook, self_proc, tags as tagbits,
+    match_kind, self_flag, self_hook, self_proc, self_signal_stops, tags as tagbits,
 };
 use trueroot_events::{
     ArgvSource, AuditUser, AvAction, Effective, EntityId, Event, EventId, File, FsDirectory,
@@ -82,6 +82,8 @@ struct Entry {
     catalogue_id: u32,
     tags: u32,
     origins: Vec<TagOrigin>,
+    /// The last exec was the daemon's own executable, run as `watchdog`.
+    watchdog: bool,
 }
 
 impl Entry {
@@ -111,6 +113,8 @@ pub struct EntityCache {
     ns_per_tick: u64,
     /// Events stamped with `now` because `CLOCK_BOOTTIME` was unreadable.
     clock_fallbacks: Arc<AtomicU64>,
+    /// See [`Self::set_own_exe`].
+    own_exe: Option<InodeKey>,
     /// W4: names learned for addresses, and the net counters.
     net_names: NameTable,
     net_stats: Arc<NetUserStats>,
@@ -265,6 +269,7 @@ impl EntityCache {
             seeded: HashMap::new(),
             ns_per_tick: 10_000_000,
             clock_fallbacks: Arc::new(AtomicU64::new(0)),
+            own_exe: None,
             net_names: NameTable::new(NET_NAMES_CAP),
             net_stats: Arc::default(),
         }
@@ -445,6 +450,12 @@ impl EntityCache {
         self.catalogue = c.entries.iter().map(|(n, e)| (e.id, n.clone())).collect();
     }
 
+    /// The inode key of the daemon's own executable, which the watchdog runs
+    /// too. Without it no process is taken for the watchdog.
+    pub fn set_own_exe(&mut self, exe: Option<InodeKey>) {
+        self.own_exe = exe;
+    }
+
     /// Processes seeded at start (`seed::seed_existing`), for `Seed` origins.
     /// A seeded tag that no exec-time origin explains (the process, or the
     /// parent it forked from after attach, was seeded) is reported as
@@ -511,6 +522,7 @@ impl EntityCache {
                     catalogue_id: 0,
                     tags: 0,
                     origins: Vec::new(),
+                    watchdog: false,
                 },
                 p.tgid,
             );
@@ -866,6 +878,11 @@ impl EntityCache {
                 catalogue_id: raw.catalogue_id,
                 tags: h.lineage.tags & tagbits::ALL,
                 origins: origins.clone(),
+                // By inode: a path or an argv alone is anyone's to copy. The
+                // subcommand sets it apart from the scan workers, which run
+                // the same file on hostile input.
+                watchdog: self.own_exe == Some(raw.exe)
+                    && raw.args.split(|&b| b == 0).nth(1) == Some(b"watchdog".as_slice()),
             },
             h.tgid,
         );
@@ -920,6 +937,7 @@ impl EntityCache {
                 catalogue_id: 0,
                 tags: h.lineage.tags & tagbits::ALL,
                 origins,
+                watchdog: false,
             },
             h.tgid,
         );
@@ -1296,6 +1314,17 @@ impl EntityCache {
         ))
     }
 
+    /// Whether systemd or the watchdog did it: they stop the daemon as part
+    /// of their work. Header pids are the initial namespace's, so 1 is the
+    /// host's init and never a container's.
+    fn may_stop_daemon(&self, h: &EventHeader) -> bool {
+        h.tgid == 1
+            || self
+                .by_entity
+                .get(&self.entity_of(h))
+                .is_some_and(|e| e.watchdog)
+    }
+
     fn self_protection(&mut self, s: &RawSelfProtection, clock: &dyn Clock) -> Event {
         let h = &s.hdr;
         let (process, chain, origins) = self.existing(h);
@@ -1386,14 +1415,22 @@ impl EntityCache {
             record_only,
         });
         let ts = self.stamp(clock, h.ts_boot_ns);
-        Event::self_protection(
+        let mut event = Event::self_protection(
             ts,
             EventId::new_at(ts),
             process,
             Some(Self::user(h)),
             lineage,
             fixed_rule(SELF_RULE),
-        )
+        );
+        if record_only
+            && s.hook == self_hook::TASK_KILL
+            && self_signal_stops(s.arg)
+            && !self.may_stop_daemon(h)
+        {
+            event.event.severity = Some(severity::MEDIUM);
+        }
+        event
     }
 }
 

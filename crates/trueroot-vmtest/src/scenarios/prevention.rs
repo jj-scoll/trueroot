@@ -4195,6 +4195,17 @@ fn untagged_records(ctx: &Ctx, pid: u32, want: usize) -> Result<Vec<Event>> {
             "want an untagged audit record: {}",
             show(e)
         );
+        // The daemon is stopped by neither systemd nor the watchdog here.
+        let want = match self_hook(e) {
+            Some("task_kill") => 47,
+            _ => 21,
+        };
+        ensure!(
+            e.event.severity == Some(want),
+            "severity {:?}, want {want}: {}",
+            e.event.severity,
+            show(e)
+        );
     }
     Ok(recs)
 }

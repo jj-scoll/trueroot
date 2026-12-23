@@ -1021,12 +1021,13 @@ fn decode_unknown_kind_is_error() {
 fn record_only_self_protection_reads_as_a_record_not_a_denial() {
     let clock = FakeClock::at("2026-11-24T12:00:00Z");
     let mut c = cache();
-    for (hook, target, arg, category, words) in [
+    for (hook, target, arg, category, sev, words) in [
         (
             self_hook::TASK_KILL,
             812,
             19,
             "process",
+            47,
             "task_kill on daemon pid 812, signal 19",
         ),
         (
@@ -1034,6 +1035,7 @@ fn record_only_self_protection_reads_as_a_record_not_a_denial() {
             2,
             5,
             "configuration",
+            21,
             "bpf on program load of type kprobe",
         ),
         (
@@ -1041,6 +1043,7 @@ fn record_only_self_protection_reads_as_a_record_not_a_denial() {
             2,
             0,
             "driver",
+            21,
             "kernel_read_file on kernel module file",
         ),
         (
@@ -1048,6 +1051,7 @@ fn record_only_self_protection_reads_as_a_record_not_a_denial() {
             3,
             0,
             "driver",
+            21,
             "kernel_load_data on kexec image from memory",
         ),
     ] {
@@ -1060,7 +1064,7 @@ fn record_only_self_protection_reads_as_a_record_not_a_denial() {
         assert_eq!(ev.event.kind, "alert", "{words}");
         assert_eq!(ev.event.category, vec![category], "{words}");
         assert_eq!(ev.event.types, vec!["info"], "{words}");
-        assert_eq!(ev.event.severity, Some(21), "{words}");
+        assert_eq!(ev.event.severity, Some(sev), "{words}");
         let l = ev.lineage.unwrap();
         assert_eq!(l.mode, Some(Mode::Audit), "{words}");
         assert_eq!(l.effective, Some(Effective::Audit), "{words}");
@@ -1074,6 +1078,131 @@ fn record_only_self_protection_reads_as_a_record_not_a_denial() {
                  never refused; 3 repeats since the previous record"
             )
         );
+    }
+}
+
+const OWN_EXE: InodeKey = InodeKey { dev: 7, ino: 500 };
+
+/// The severity of the record of an untagged process sending the daemon
+/// `sig`.
+fn kill_severity(c: &mut EntityCache, tgid: u32, sig: u32) -> Option<u32> {
+    let clock = FakeClock::at("2026-11-24T12:00:00Z");
+    let mut s = raw_self(tgid, 100, self_hook::TASK_KILL, 812, sig);
+    s.hdr.lineage.tags = 0;
+    s.flags = self_flag::RECORD_ONLY;
+    let ev = c.observe(RawEvent::SelfProtection(s), &*clock).unwrap();
+    ev.event.severity
+}
+
+/// A cache that knows its own executable and has seen `tgid` run `argv` from
+/// `exe`, always under the path the watchdog has.
+fn cache_with(tgid: u32, exe: InodeKey, argv: &[&str]) -> EntityCache {
+    let clock = FakeClock::at("2026-11-24T12:00:00Z");
+    let mut c = cache();
+    c.set_own_exe(Some(OWN_EXE));
+    let mut e = raw_exec(tgid, 1, 100, 0, 0, "/usr/local/bin/trueroot", argv);
+    e.exe = exe;
+    observe(&mut c, e, &*clock);
+    c
+}
+
+/// Untagged, a signal that ends or freezes the daemon is medium; one that
+/// does neither (a reload, a liveness check, a resume) is low.
+#[test]
+fn a_signal_that_stops_the_daemon_is_medium() {
+    let mut c = cache();
+    let harmless = [0, 1, 13, 17, 18, 23, 28];
+    for sig in 0..=64 {
+        let want = if harmless.contains(&sig) { 21 } else { 47 };
+        assert_eq!(kill_severity(&mut c, 10, sig), Some(want), "signal {sig}");
+    }
+}
+
+/// systemd stopping the unit is PID 1 of the host. The record's pids are the
+/// initial namespace's, so a container's init has some other one there,
+/// whatever it is called.
+#[test]
+fn only_the_hosts_pid_1_may_stop_the_daemon_at_low() {
+    let clock = FakeClock::at("2026-11-24T12:00:00Z");
+    let mut c = cache();
+    for tgid in [1, 4242] {
+        let init = "/usr/lib/systemd/systemd";
+        let e = raw_exec(tgid, 0, 100, 0, 0, init, &["/sbin/init"]);
+        observe(&mut c, e, &*clock);
+    }
+    for sig in [9, 15, 19] {
+        assert_eq!(kill_severity(&mut c, 1, sig), Some(21), "signal {sig}");
+        assert_eq!(kill_severity(&mut c, 4242, sig), Some(47), "signal {sig}");
+    }
+    // Any thread of PID 1: the process id counts, not the thread's.
+    let mut s = raw_self(1, 100, self_hook::TASK_KILL, 812, 9);
+    s.hdr.pid = 77;
+    s.hdr.lineage.tags = 0;
+    s.flags = self_flag::RECORD_ONLY;
+    let ev = c.observe(RawEvent::SelfProtection(s), &*clock).unwrap();
+    assert_eq!(ev.event.severity, Some(21));
+}
+
+/// The watchdog is the daemon's own executable, by inode, run as `watchdog`:
+/// not a file with its path, and not another subcommand.
+#[test]
+fn only_the_real_watchdog_may_stop_the_daemon_at_low() {
+    let clock = FakeClock::at("2026-11-24T12:00:00Z");
+    let argv = ["/usr/local/bin/trueroot", "watchdog", "--once"];
+    let mut c = cache_with(10, OWN_EXE, &argv);
+    assert_eq!(kill_severity(&mut c, 10, 9), Some(21));
+    // A process it forked, which has run nothing of its own.
+    let mut f: RawFork = zeroed();
+    f.hdr = header::<RawFork>(KIND_FORK, 11, 10, 100, 0);
+    c.fork(&f);
+    assert_eq!(kill_severity(&mut c, 11, 9), Some(47));
+    // The same process after it ran something else.
+    let e = raw_exec(10, 1, 100, 0, 0, "/bin/kill", &["watchdog", "watchdog"]);
+    observe(&mut c, e, &*clock);
+    assert_eq!(kill_severity(&mut c, 10, 9), Some(47));
+
+    // A copy on the same device, and one with the same inode number on
+    // another.
+    for copy in [InodeKey { dev: 7, ino: 501 }, InodeKey { dev: 8, ino: 500 }] {
+        let mut c = cache_with(10, copy, &argv);
+        assert_eq!(kill_severity(&mut c, 10, 9), Some(47), "{copy:?}");
+    }
+    for argv in [
+        &["trueroot", "scan-worker"][..],
+        &["trueroot", "scan-worker", "watchdog"],
+        &["trueroot", "watchdog-x"],
+        &["watchdog"],
+        &[],
+    ] {
+        let mut c = cache_with(10, OWN_EXE, argv);
+        assert_eq!(kill_severity(&mut c, 10, 9), Some(47), "{argv:?}");
+    }
+    // One that ran before the daemon started: its exec was not seen.
+    let mut c = seeded_cache();
+    c.set_own_exe(Some(OWN_EXE));
+    let mut s = raw_self(200, 20 * SEED_NPT, self_hook::TASK_KILL, 812, 9);
+    s.hdr.lineage.tags = 0;
+    s.flags = self_flag::RECORD_ONLY;
+    let ev = c.observe(RawEvent::SelfProtection(s), &*clock).unwrap();
+    assert_eq!(ev.event.severity, Some(47), "seeded");
+    // The daemon could not read its own key: nothing passes for it.
+    let mut c = cache_with(10, InodeKey { dev: 0, ino: 0 }, &argv);
+    c.set_own_exe(None);
+    assert_eq!(kill_severity(&mut c, 10, 9), Some(47));
+}
+
+/// A tagged sender's record is high, as before, whoever it is.
+#[test]
+fn a_tagged_signal_to_the_daemon_stays_high() {
+    let clock = FakeClock::at("2026-11-24T12:00:00Z");
+    let mut c = cache_with(10, OWN_EXE, &["trueroot", "watchdog"]);
+    for (tgid, effective) in [(1, 1), (10, 1), (10, 0), (12, 1), (12, 0), (12, 2)] {
+        for sig in [1, 9, 15, 19] {
+            let mut s = raw_self(tgid, 100, self_hook::TASK_KILL, 812, sig);
+            s.effective = effective;
+            let ev = c.observe(RawEvent::SelfProtection(s), &*clock).unwrap();
+            assert_eq!(ev.event.severity, Some(73), "{tgid} {effective} {sig}");
+        }
     }
 }
 

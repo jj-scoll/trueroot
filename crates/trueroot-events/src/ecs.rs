@@ -936,7 +936,8 @@ impl Event {
         // Someone acting on the sensor is high whether or not it was
         // denied; a libbpf feature probe only looks like that, and a
         // process outside every guarded lineage is trusted: its record is
-        // an indicator.
+        // an indicator. The caller raises one for a signal that stops the
+        // daemon, since it knows the sender.
         let severity = match info {
             Some(s) if s.probe_shaped || s.record_only => severity::LOW,
             _ => severity::HIGH,
