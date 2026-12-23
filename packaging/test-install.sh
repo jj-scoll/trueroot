@@ -327,7 +327,8 @@ end
 # The host's MALLOC_CONF is meant for other programs' jemalloc; with some
 # values ours aborts at start.
 begin units_drop_the_hosts_malloc_conf
-for u in $(grep -l '^ExecStart=/usr/local/bin/trueroot ' "$HERE"/systemd/*.service); do
+for u in "$HERE"/systemd/*.service; do
+	grep -q '^ExecStart=/usr/local/bin/trueroot ' "$u" || continue
 	check "${u##*/}" grep -qx 'UnsetEnvironment=MALLOC_CONF' "$u"
 done
 end
