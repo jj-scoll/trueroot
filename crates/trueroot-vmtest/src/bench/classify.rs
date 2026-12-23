@@ -58,6 +58,7 @@ pub const TABLE: &[(&str, Class)] = &[
     ("pipeline.sigma.cmdline_maybe_truncated", Class::Loss),
     ("store.dropped_telemetry", Class::Loss),
     ("store.dropped_alerts", Class::Loss),
+    ("store.dropped_coverage", Class::Loss),
     ("store.degraded", Class::LossFlag { bad: true }),
     (
         "pipeline.ecs.last_write_full",

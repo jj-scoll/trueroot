@@ -118,7 +118,7 @@ The owner already owns two assets that feed this:
   - **Quarantine:** as in G6.
 - **G10. Detection and investigation.**
   - **Sigma:** the evaluator crate runs detections over the same ECS events.
-  - **Local store:** SQLite (WAL), one file per day, deleted whole for retention, with a size cap.
+  - **Local store:** SQLite (WAL), one file per day, deleted whole for retention, with a size cap; at the cap, telemetry rows of the current day are deleted for alerts.
   - **Wazuh** receives alerts, response actions and coverage events, never the firehose. Its default cap is 500 events/s, and this desktop averages ~15 outbound TCP connects/s on its own.
   - **auditd** is replaced by this telemetry.
 

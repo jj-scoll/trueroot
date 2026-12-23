@@ -1627,6 +1627,56 @@ A failed sentinel raises `tamper: trace_view_filtered` or
   reported as an `egress_match` and goes ahead
   (`egress_shipped_rule_audits_pkg_install`).
 
+## Event store
+
+- **At `store_max_bytes` (2 GiB) events are lost, telemetry first.** The
+  limit covers all day files, today's included. An eighth of it (at most
+  256 MiB) is kept for alerts: when the rest is full, the oldest day files are
+  deleted. When only today's file is left, telemetry stops: new telemetry is
+  dropped and counted (`store.dropped_telemetry`, coverage `store_degraded`).
+  Alerts and coverage use the rest. After that, today's telemetry is deleted
+  to make room for them, newest first and counted; with none left, new alerts
+  are dropped and counted (`store.dropped_alerts`; for coverage events
+  `store.dropped_coverage`, in `status.json` only). An alert's ancestors can
+  then read `(process not in store)` in `explain`.
+- **Alerts of earlier days are deleted to make room for today's telemetry.**
+  "Telemetry first" holds only within one day. A day file is deleted whole,
+  with its alerts, so a flood of process starts today can remove the alerts of
+  all earlier days.
+- **A day that reaches the limit can lose its own alerts just after
+  midnight UTC.** It is then the oldest file, and the first events of the new
+  day delete it, although its alerts were kept all day.
+- **Both of these leave only a log line** (`store: size limit: deleted ...`).
+  No counter rises, `dropped_alerts` included. The copy that survives is the
+  forward feed, once it has been shipped off the host.
+- **While the store is full, rising drop counters are reported once per
+  `coverage_interval_s`** (60 s), not at once: one event a second would use up
+  the space kept for alerts. The start and the end of that state, the first
+  lost alert, and a change of anything but a loss counter are still reported
+  at once.
+- **The files can be larger than the limit for a moment.** Without a long
+  read, by a write-ahead log of 16 MiB and one batch of at most 1,024 events
+  (13 MB in all in a test with 1 KiB command lines). While a reader such as
+  `trueroot plan` or a backup holds the current file open, that log cannot be
+  emptied and grows inside the limit. When the reader closes, SQLite copies
+  the log into the database before it can be emptied, so the store can
+  briefly take almost twice the limit (115 MB with a limit of 67 MB in a
+  test). The next stored event ends that, normally within a minute. Keep that
+  much disk free.
+- **A long read during a flood costs events sooner.** The log counts, so older
+  days can be deleted, or telemetry stopped, for content that would fit
+  without it. If the log reaches 16 MiB at the limit itself, alerts are dropped
+  and counted until the reader closes.
+- **A file that is already over the limit**, because the limit was lowered,
+  does not grow but does not shrink either; it goes when its day is over. A
+  limit of a few MiB holds only some hundred events, and with 0 no telemetry
+  is stored at all.
+- **Telemetry resumes at the first sweep that finds room:** after the size
+  limit usually just after midnight UTC, when the full day's file is deleted.
+  After a full disk it needs an eighth of the limit (at most 256 MiB) free on
+  the disk. A disk that stays full below the limit keeps telemetry off, past
+  midnight too.
+
 ## ECS feed
 
 - **The ECS JSON-lines feed is lossy by design.** Process start and exit
