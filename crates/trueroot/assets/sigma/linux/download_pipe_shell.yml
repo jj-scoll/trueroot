@@ -21,11 +21,12 @@ detection:
     CommandLine|contains:
       - 'curl '
       - 'wget '
-  # `[^ a-zA-Z0-9_.|;-]` stands for the slash of a path: a slash itself is
-  # not allowed in these regexes.
+  # Double quotes, for YAML's \t and \n. `[ \t\n;|&<>()`]` is what ends a word
+  # in the shell. `[^ \t\n;|&<>()`a-zA-Z0-9_.-]` stands for the slash of a
+  # path: a slash itself is not allowed in these regexes.
   selection_pipe:
     CommandLine|re:
-      - '[^|][|][&]? *(([^ |;]*[^ a-zA-Z0-9_.|;-])?sudo +(-[^ ]+ +)*)?(([^ |;]*[^ a-zA-Z0-9_.|;-])?env +(-[^ ]+ +)*)?([^ |;]*[^ a-zA-Z0-9_.|;-])?(ba|da|z)?sh[ ;]'
-      - '[^|][|][&]? *(([^ |;]*[^ a-zA-Z0-9_.|;-])?sudo +(-[^ ]+ +)*)?(([^ |;]*[^ a-zA-Z0-9_.|;-])?env +(-[^ ]+ +)*)?([^ |;]*[^ a-zA-Z0-9_.|;-])?(ba|da|z)?sh$'
+      - "[^|][|][&]?[ \t\n(]*(([^ \t\n;|&<>()`]*[^ \t\n;|&<>()`a-zA-Z0-9_.-])?sudo +(-[^ ]+ +)*)?(([^ \t\n;|&<>()`]*[^ \t\n;|&<>()`a-zA-Z0-9_.-])?env +(-[^ ]+ +)*)?([^ \t\n;|&<>()`]*[^ \t\n;|&<>()`a-zA-Z0-9_.-])?(ba|da|z)?sh[ \t\n;|&<>)`]"
+      - "[^|][|][&]?[ \t\n(]*(([^ \t\n;|&<>()`]*[^ \t\n;|&<>()`a-zA-Z0-9_.-])?sudo +(-[^ ]+ +)*)?(([^ \t\n;|&<>()`]*[^ \t\n;|&<>()`a-zA-Z0-9_.-])?env +(-[^ ]+ +)*)?([^ \t\n;|&<>()`]*[^ \t\n;|&<>()`a-zA-Z0-9_.-])?(ba|da|z)?sh$"
   condition: selection_fetch and selection_pipe
 level: medium
