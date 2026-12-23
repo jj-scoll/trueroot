@@ -497,6 +497,108 @@ fn expect_tier_exits_3_when_the_daemon_is_not_running() {
     assert_eq!(code(&env.trueroot(&["status", "--expect-tier", "T0"])), 3);
 }
 
+/// The health gate of `packaging/install.sh`, run against this binary: both
+/// the way that uses `--expect-tier`, and the way for older binaries that
+/// reads `status --json`, agree with `status --expect-tier`.
+#[test]
+fn install_sh_health_gate_agrees_with_status() {
+    let script = include_str!("../../../packaging/install.sh");
+    let functions = |names: &[&str]| -> String {
+        names
+            .iter()
+            .map(|name| {
+                let from = script.find(&format!("\n{name}() {{\n")).expect(name) + 1;
+                let len = script[from..].find("\n}\n").expect(name) + 3;
+                &script[from..from + len]
+            })
+            .collect()
+    };
+    let gate = functions(&["status_json_healthy", "healthy"]);
+    let agree = |what: &str, env: &Env, tier: &str| {
+        // `install.sh` has no config to name: a wrapper adds this one.
+        let bin = env.dir.path().join("trueroot");
+        let wrapper = format!(
+            "#!/bin/sh\necho \"$*\" >>{0:?}/calls\nexec {1:?} \"$@\" --config {0:?}/config.toml\n",
+            env.dir.path(),
+            env!("CARGO_BIN_EXE_trueroot"),
+        );
+        fs::write(&bin, wrapper).unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let sh = |call: &str| {
+            Command::new("sh")
+                .args(["-c", &format!("{gate}{call}")])
+                .env("BIN", &bin)
+                .env("TIER", tier)
+                .status()
+                .unwrap()
+                .success()
+        };
+        let want = code(&env.trueroot(&["status", "--expect-tier", tier])) == 0;
+        assert_eq!(sh("healthy"), want, "{what}, {tier}: healthy");
+        let calls = fs::read_to_string(env.dir.path().join("calls")).unwrap();
+        assert!(
+            calls.contains(&format!("status --expect-tier {tier}\n")) && !calls.contains("--json"),
+            "healthy did not use --expect-tier: {calls}"
+        );
+        assert_eq!(sh("status_json_healthy"), want, "{what}, {tier}: json");
+        want
+    };
+
+    type Edit = fn(&mut Status);
+    let cases: &[(&str, u64, Edit)] = &[
+        ("healthy", 2, |_| {}),
+        ("stale", 45, |_| {}),
+        ("no heartbeat", 2, |st| st.heartbeat_ns = 0),
+        ("dead pipeline", 2, |st| st.pipeline.alive = false),
+        ("rules loaded", 2, |st| {
+            st.pipeline.sigma = Some(SigmaStatus {
+                alive: true,
+                ..SigmaStatus::default()
+            });
+        }),
+        ("a failed rule", 2, |st| {
+            st.pipeline.sigma = Some(SigmaStatus {
+                alive: true,
+                rules_failed: 1,
+                ..SigmaStatus::default()
+            });
+        }),
+        ("no rules directory", 2, |st| {
+            st.pipeline.sigma = Some(SigmaStatus {
+                alive: true,
+                load_error: Some("/etc/trueroot/sigma: not found".into()),
+                ..SigmaStatus::default()
+            });
+        }),
+        ("scanner stopped", 2, |st| {
+            st.scanner = Some(ScannerStatus {
+                state: "failed".into(),
+                ..ScannerStatus::default()
+            });
+        }),
+    ];
+    let mut healthy = Vec::new();
+    for (what, age_s, edit) in cases {
+        for tier in ["T0", "T1", "T2"] {
+            let env = Env::new();
+            env.write_status_with(STATUS_T1, std::process::id(), age_s * 1_000_000_000, edit);
+            if agree(what, &env, tier) {
+                healthy.push(format!("{what} {tier}"));
+            }
+        }
+    }
+    assert_eq!(
+        healthy,
+        [
+            "healthy T0",
+            "healthy T1",
+            "rules loaded T0",
+            "rules loaded T1"
+        ]
+    );
+    assert!(!agree("no daemon", &Env::new(), "T0"));
+}
+
 #[test]
 fn expect_tier_takes_only_the_working_tiers() {
     let env = Env::new();

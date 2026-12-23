@@ -44,8 +44,8 @@ concurrency:
 # Nix (nix-community/cache-nix-action#372). Unpin once that is fixed.
 jobs:
   # Docs-only PRs skip build, the vm legs and nixos. nix/package.nix builds
-  # from Cargo.toml, Cargo.lock, .cargo, crates and xtask only, and the one
-  # markdown file cargo reads (docs/failure-table.md, a test include) is
+  # from Cargo.toml, Cargo.lock, .cargo, crates, packaging and xtask only, and
+  # the one markdown file cargo reads (docs/failure-table.md, a test include) is
   # covered by `check`, which always runs. Pushes always run everything.
   changes:
     runs-on: ubuntu-latest
@@ -176,17 +176,21 @@ jobs:
       - name: clippy
         run: nix develop -c cargo clippy --workspace -- -D warnings
       - name: shellcheck
-        run: nix develop -c shellcheck deploy/dogfood/*.sh deploy/wazuh/*.sh .github/aws-runner/*.sh .github/scripts/*.sh
+        run: nix develop -c shellcheck deploy/dogfood/*.sh deploy/wazuh/*.sh packaging/*.sh .github/aws-runner/*.sh .github/scripts/*.sh
       - name: dogfood post-boot check
         run: sh deploy/dogfood/test-postboot.sh
       - name: dogfood setup
         run: sh deploy/dogfood/test-setup.sh
+      - name: install and uninstall scripts
+        run: sh packaging/test-install.sh
       - name: runner launch retries a failed listing
         run: bash .github/aws-runner/test-launch.sh
       - name: only jobs lost to a spot reclaim are re-run
         run: bash .github/aws-runner/test-reclaimed.sh
       - name: ci-ok gate verdicts
         run: bash .github/scripts/test-ci-gate.sh
+      - name: release gate verdicts
+        run: bash .github/scripts/test-release-gate.sh
       - name: test
         run: nix develop -c cargo test --workspace
       - name: failure table

@@ -88,7 +88,7 @@ Exit codes:
   77  permission denied: the store is root-only, run with sudo";
 
 #[derive(Parser)]
-#[command(name = "trueroot", version, about = "Lineage-aware Linux desktop EDR")]
+#[command(name = "trueroot", version = trueroot::VERSION, about = "Lineage-aware Linux desktop EDR")]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,

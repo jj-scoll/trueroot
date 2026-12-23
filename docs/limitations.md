@@ -1724,8 +1724,9 @@ Four configuration keys, all off by default:
 
 `packaging/profiles/server.toml` is a config for a small server that turns
 on Sigma detection, the forward feed, file integrity and the antivirus, all
-without blocking anything; its comments explain each value. Copy it to
-`/etc/trueroot/config.toml`, and the rule packs from
+without blocking anything; its comments explain each value. In a release
+archive, `install.sh --config profiles/server.toml` installs it and the rule
+packs. By hand, copy it to `/etc/trueroot/config.toml`, and the rule packs from
 `crates/trueroot/assets/sigma/` (`share/trueroot/sigma/` in the Nix package)
 to `/etc/trueroot/sigma/<pack>/`: real files, root-owned, 0644 in 0755
 directories.
