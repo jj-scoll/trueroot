@@ -953,12 +953,24 @@ have denied".
   `AGENT_UNSAFE_LAUNCH`. A rule on that tag may list more than it should;
   no record is missing. `plan` prints the rise and the exit code is
   unchanged.
-- **A restart the counters do not show.** The counters start at 0 with a
-  new daemon, and `plan` reads a counter that went down as a restart. A
-  restart with every counter at 0 before and after looks like no restart
-  if the reports leave no gap. What the old daemon lost after its last
+- **A restart the counters do not show.** `userspace_drops` and
+  `kernel_drops.seq_gap` start at 0 with a new daemon. The other
+  `kernel_drops` counters are in a pinned map: they carry on across a
+  daemon restart or upgrade and start at 0 after a reboot, or when an
+  upgrade replaces the map. `plan` reads a counter that went down as
+  started again and counts all of it as new. A restart with every counter
+  that starts again at 0 before and after looks like no restart if the
+  reports leave no gap. What the old daemon lost after its last
   report is not in any report, and events still in its queues when it
   crashed (up to 10 000 alerts) are lost without a count.
+- **A daemon restart or upgrade raises `scratch_miss`.** The old hooks stay
+  attached until the new ones are, so for a few seconds two exec programs
+  run for each exec and share one map entry. The first one uses it up and
+  the second counts a miss, though the first had all the inputs. This is
+  read from the code; on a Debian 12 host (kernel 6.1) the counter rose by
+  61 at one upgrade, by 18 to 20 at most earlier restarts, and never
+  between restarts. A window with such a restart in it therefore reads as
+  incomplete. A start after a reboot has no old hooks and added none.
 - **`dir_walk_truncated` is not counted.** A file more than
   `DIR_WALK_DEPTH` directories below a class's directory is in no class,
   for the kernel that denies as much as for the one that records, and the
