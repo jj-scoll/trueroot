@@ -1429,3 +1429,294 @@ fn an_early_rename_with_no_room_to_wait_is_left_to_the_scan() {
         "{evs:#?}"
     );
 }
+
+fn written_by(mut r: RawFileChange, who: &Who) -> FimMsg {
+    r.hdr.start_ns = 1234;
+    FimMsg::Change {
+        raw: Box::new(r),
+        writer: Some(Box::new(who.clone())),
+    }
+}
+
+/// A process that is no package manager.
+fn someone() -> Who {
+    let (_, (mut p, user, mut l)) = pkg_manager();
+    p.entity_id = EntityId::new("boot0000", 88, 1234);
+    l.tags = None;
+    l.tag_origin.clear();
+    (p, user, l)
+}
+
+fn of<'a>(evs: &'a [Event], p: &Path) -> Vec<&'a Event> {
+    evs.iter().filter(|e| Path::new(path_of(e)) == p).collect()
+}
+
+/// A package manager's rename that outlasts its wait, or finds no room to
+/// wait, is still judged at the exit and with its writer, whether the late
+/// scan comes before the exit or after it.
+#[test]
+fn a_package_managers_slow_rename_is_judged_with_its_writer() {
+    for (room, scan_first) in [(true, false), (true, true), (false, false), (false, true)] {
+        let fx = Fx::new("");
+        let mut w = fx.adopted(Capture::Hooks);
+        let (a, b) = (fx.root.join("a"), fx.root.join("b"));
+        let dir = w.index.key_of(&fx.root).unwrap();
+        let r = rename_in(dir, "b", "a", w.index.key_of(&b).unwrap());
+        let (txn, who) = pkg_manager();
+        if !room {
+            for i in 0..UNMADE_CAP {
+                let c = create_in(dir, &format!("p{i}"), fim_op::CREATE);
+                w.handle(change(c), fx.t0);
+            }
+        }
+        w.handle(written_by(r, &who), fx.t0);
+        let ended = fx.t0 + UNMADE_WAIT;
+        w.tick(ended);
+        fs::rename(&b, &a).unwrap();
+        w.tick(ended + POLL);
+        if scan_first {
+            w.tick(ended + LATE_SCAN);
+            assert_eq!(w.status(ended).scans, 2, "{room}");
+            let evs = fx.events();
+            assert!(evs.is_empty(), "{room}: the transaction is open: {evs:#?}");
+        }
+        w.handle(FimMsg::Exit(txn.clone()), ended + LATE_SCAN);
+        w.tick(ended + LATE_SCAN + POLL);
+        w.tick(ended + LATE_SCAN * 3);
+        let evs = fx.events();
+        let want = FimVerdict::AcceptedGenerated;
+        assert_eq!(
+            seen(&evs),
+            [
+                (a.to_str().unwrap(), FimOp::Rename, want),
+                (b.to_str().unwrap(), FimOp::Rename, want),
+            ],
+            "{room} {scan_first}: {evs:#?}"
+        );
+        for e in &evs {
+            assert_eq!(e.process.as_ref().unwrap().entity_id, txn);
+        }
+    }
+}
+
+/// A rename of a package manager that failed is not held for an exit that
+/// has already come.
+#[test]
+fn a_failed_rename_is_not_held_after_its_package_managers_exit() {
+    let fx = Fx::new("");
+    let mut w = fx.adopted(Capture::Hooks);
+    let dir = w.index.key_of(&fx.root).unwrap();
+    let r = rename_in(dir, "b", "a", w.index.key_of(&fx.root.join("b")).unwrap());
+    let (txn, who) = pkg_manager();
+    w.handle(written_by(r, &who), fx.t0);
+    w.handle(FimMsg::Exit(txn), fx.t0);
+    w.tick(fx.t0 + UNMADE_WAIT);
+    w.tick(fx.t0 + UNMADE_WAIT + LATE_SCAN);
+    assert_eq!(w.status(fx.t0).hash_backlog, 0);
+    let evs = fx.events();
+    assert!(evs.is_empty(), "{evs:#?}");
+}
+
+/// Another process's failed rename asks for a scan while a package manager
+/// still runs: what that one wrote waits for its exit all the same.
+#[test]
+fn a_late_scan_leaves_what_a_package_manager_wrote_to_its_exit() {
+    let fx = Fx::new("");
+    let mut w = fx.adopted(Capture::Hooks);
+    let (a, b) = (fx.root.join("a"), fx.root.join("b"));
+    let c = fx.put("c", "three");
+    let new = fx.put("new", "one, upgraded");
+    w.start(fx.t0);
+    fx.events();
+    let dir = w.index.key_of(&fx.root).unwrap();
+    let (txn, who) = pkg_manager();
+    // Done before its record is read, as most are.
+    fs::rename(&new, &a).unwrap();
+    let r = rename_in(dir, "new", "a", hasher::lstat_meta(&a).unwrap().key);
+    w.handle(written_by(r, &who), fx.t0);
+    let r = rename_in(dir, "c", "b", w.index.key_of(&c).unwrap());
+    w.handle(written_by(r, &someone()), fx.t0);
+    w.tick(fx.t0 + UNMADE_WAIT);
+    let scans = w.status(fx.t0).scans;
+    w.tick(fx.t0 + UNMADE_WAIT + LATE_SCAN);
+    assert_eq!(w.status(fx.t0).scans, scans + 1);
+    let evs = fx.events();
+    assert!(evs.is_empty(), "{evs:#?}");
+    w.handle(FimMsg::Exit(txn.clone()), fx.t0 + LATE_SCAN * 2);
+    w.tick(fx.t0 + LATE_SCAN * 2);
+    let evs = fx.events();
+    let on_a = of(&evs, &a);
+    assert_eq!(on_a.len(), 1, "{evs:#?}");
+    assert_eq!(fim_of(on_a[0]).verdict, FimVerdict::AcceptedGenerated);
+    assert_eq!(on_a[0].process.as_ref().unwrap().entity_id, txn);
+    assert!(of(&evs, &b).is_empty() && of(&evs, &c).is_empty());
+}
+
+/// A package manager's open transaction does not vouch for a file that
+/// another process's slow rename put in its place, whether the package
+/// manager wrote it before that rename's wait ended or after, and whether
+/// the late scan or the exit comes first.
+#[test]
+fn a_slow_rename_over_a_held_file_is_not_accepted_with_it() {
+    for (written_first, scan_first) in [(true, false), (true, true), (false, false), (false, true)]
+    {
+        let case = format!("{written_first} {scan_first}");
+        let fx = Fx::new("");
+        let mut w = fx.adopted(Capture::Hooks);
+        let a = fx.root.join("a");
+        let src = fx.cfg.state_dir.join("src");
+        fs::write(&src, "planted").unwrap();
+        let dir = w.index.key_of(&fx.root).unwrap();
+        let ka = w.index.key_of(&a).unwrap();
+        let (txn, who) = pkg_manager();
+        let mut r = rename_in(dir, "src", "a", hasher::lstat_meta(&src).unwrap().key);
+        r.parent = hasher::lstat_meta(&fx.cfg.state_dir).unwrap().key;
+        let upgrade = |w: &mut Worker, now| {
+            fs::write(&a, "one, upgraded").unwrap();
+            w.handle(written_by(raw(fim_op::OPEN_WRITE, ka), &who), now);
+            w.handle(written_by(raw(fim_op::CLOSE_WRITE, ka), &who), now);
+        };
+        if written_first {
+            upgrade(&mut w, fx.t0);
+        }
+        w.handle(written_by(r, &someone()), fx.t0);
+        let ended = fx.t0 + UNMADE_WAIT;
+        w.tick(ended);
+        // Also when the package manager touches the old file once more.
+        upgrade(&mut w, ended);
+        w.tick(ended + POLL);
+        fx.events();
+        fs::rename(&src, &a).unwrap();
+        w.tick(ended + POLL * 2);
+        let exit = if scan_first { LATE_SCAN * 2 } else { RETRY };
+        for s in 1..=180 {
+            let now = ended + Duration::from_secs(1) * s;
+            if now == ended + exit {
+                w.handle(FimMsg::Exit(txn.clone()), now);
+            }
+            w.tick(now);
+        }
+        let evs = fx.events();
+        let on_a = of(&evs, &a);
+        assert_eq!(on_a.len(), 1, "{case}: {evs:#?}");
+        assert_eq!(fim_of(on_a[0]).verdict, FimVerdict::Finding, "{case}");
+        let size = on_a[0].file.as_ref().unwrap().size;
+        assert_eq!(size, Some("planted".len() as u64), "{case}");
+    }
+}
+
+/// The same when the rename and the exit are read before one tick: the
+/// other process's change is judged first, whichever inode number is lower.
+#[test]
+fn an_exit_does_not_accept_what_another_process_did_just_before_it() {
+    for lower in [true, false] {
+        let fx = Fx::new("");
+        let mut w = fx.adopted(Capture::Hooks);
+        let a = fx.root.join("a");
+        let dir = w.index.key_of(&fx.root).unwrap();
+        let ka = w.index.key_of(&a).unwrap();
+        let (txn, who) = pkg_manager();
+        fs::write(&a, "one, upgraded").unwrap();
+        w.handle(written_by(raw(fim_op::SETATTR, ka), &who), fx.t0);
+        // An inode on the wanted side of the held one.
+        let (src, key) = (0..4096)
+            .map(|i| {
+                let p = fx.cfg.state_dir.join(format!("s{i}"));
+                fs::write(&p, "planted").unwrap();
+                let k = hasher::lstat_meta(&p).unwrap().key;
+                (p, k)
+            })
+            .find(|(_, k)| (*k < ka) == lower)
+            .unwrap_or_else(|| panic!("no inode with lower = {lower}"));
+        let mut r = rename_in(dir, "src", "a", key);
+        r.parent = hasher::lstat_meta(&fx.cfg.state_dir).unwrap().key;
+        fs::rename(&src, &a).unwrap();
+        w.handle(written_by(r, &someone()), fx.t0);
+        w.handle(FimMsg::Exit(txn), fx.t0);
+        w.tick(fx.t0 + POLL);
+        let evs = fx.events();
+        let want = (a.to_str().unwrap(), FimOp::Rename, FimVerdict::Finding);
+        assert_eq!(seen(&evs), [want], "{lower}: {evs:#?}");
+    }
+}
+
+/// The source is a second name, not watched, of a file whose watched name
+/// is gone by the time the rename's record is read: only the name the
+/// record gives says whether the rename is done.
+#[test]
+fn a_rename_of_a_file_whose_watched_name_is_gone_is_waited_for() {
+    for late in [false, true] {
+        let fx = Fx::new("");
+        let mut w = fx.adopted(Capture::Hooks);
+        let (a, b) = (fx.root.join("a"), fx.root.join("b"));
+        let src = fx.cfg.state_dir.join("src");
+        fs::hard_link(&b, &src).unwrap();
+        let dir = w.index.key_of(&fx.root).unwrap();
+        let kb = w.index.key_of(&b).unwrap();
+        fs::remove_file(&b).unwrap();
+        let mut gone = create_in(dir, "b", fim_op::UNLINK);
+        gone.object = kb;
+        w.handle(change(gone), fx.t0);
+        let mut r = rename_in(dir, "src", "a", kb);
+        r.parent = hasher::lstat_meta(&fx.cfg.state_dir).unwrap().key;
+        w.handle(change(r), fx.t0);
+        w.tick(fx.t0 + POLL);
+        if late {
+            w.tick(fx.t0 + UNMADE_WAIT);
+        }
+        fs::rename(&src, &a).unwrap();
+        w.tick(fx.t0 + UNMADE_WAIT);
+        w.tick(fx.t0 + UNMADE_WAIT + LATE_SCAN);
+        let evs = fx.events();
+        assert_eq!(of(&evs, &a).len(), 1, "{late}: {evs:#?}");
+        assert_eq!(of(&evs, &b).len(), 1, "{late}: {evs:#?}");
+        assert_eq!(w.status(fx.t0).lost_events(), u64::from(late), "{late}");
+    }
+}
+
+/// A scan someone asks for before the slow rename is done does not replace
+/// the late one, and a restart's first scan does its work.
+#[test]
+fn a_requested_scan_or_a_restart_does_not_lose_a_late_rename() {
+    for restart in [false, true] {
+        let fx = Fx::new("");
+        let mut w = fx.adopted(Capture::Hooks);
+        let (a, b) = (fx.root.join("a"), fx.root.join("b"));
+        let dir = w.index.key_of(&fx.root).unwrap();
+        let r = rename_in(dir, "b", "a", w.index.key_of(&b).unwrap());
+        w.handle(change(r), fx.t0);
+        let ended = fx.t0 + UNMADE_WAIT;
+        w.tick(ended);
+        w.scan(None, true, false).unwrap();
+        w.tick(ended + RETRY);
+        assert!(fx.events().is_empty());
+        assert_eq!(w.status(ended).state, "dirty", "{restart}");
+        fs::rename(&b, &a).unwrap();
+        if restart {
+            drop(w);
+            w = fx.worker(Capture::Hooks);
+            w.start(ended + RETRY);
+        } else {
+            w.tick(ended + LATE_SCAN);
+        }
+        let evs = fx.events();
+        assert_eq!(of(&evs, &a).len(), 1, "{restart}: {evs:#?}");
+        assert_eq!(w.status(ended).state, "covered", "{restart}");
+    }
+}
+
+/// A late scan leaves out what is pending, so it does not count as the
+/// interval's scan.
+#[test]
+fn a_late_scan_does_not_put_off_the_intervals_scan() {
+    let fx = Fx::new("");
+    let mut w = fx.adopted(Capture::ScanOnly);
+    let dir = w.index.key_of(&fx.root).unwrap();
+    let r = rename_in(dir, "b", "a", w.index.key_of(&fx.root.join("b")).unwrap());
+    w.handle(change(r), fx.t0);
+    w.tick(fx.t0 + UNMADE_WAIT);
+    w.tick(fx.t0 + UNMADE_WAIT + LATE_SCAN);
+    assert_eq!(w.status(fx.t0).scans, 2);
+    w.tick(fx.t0 + Duration::from_secs(fx.cfg.fim_rescan_interval_s));
+    assert_eq!(w.status(fx.t0).scans, 3);
+}

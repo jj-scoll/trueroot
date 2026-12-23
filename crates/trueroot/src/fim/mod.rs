@@ -72,8 +72,8 @@ const NEW_DIR_CAP: usize = 1_024;
 const POLL: Duration = Duration::from_millis(200);
 /// How long a create's or rename's record waits for its operation to be
 /// done (see [`Unmade`]); past it, a name still not there made nothing that
-/// stays and is dropped, and a rename not done has failed or still runs: a
-/// later scan tells ([`LATE_SCAN`]).
+/// stays and is dropped, and a rename not done has failed, was undone or
+/// still runs: a later scan tells ([`LATE_SCAN`]).
 const UNMADE_WAIT: Duration = Duration::from_secs(1);
 /// Records that may wait at once; for more, what is not done yet is left to
 /// a scan.
@@ -116,7 +116,7 @@ pub enum LossReason {
     /// The kernel's watch maps were full.
     WatchOverflow,
     /// A rename was not done when its record's wait ended, or could not
-    /// wait: it failed, or it is done later.
+    /// wait: it failed, was undone, or is done later.
     RenameUnfinished,
 }
 
@@ -273,10 +273,12 @@ impl FimShared {
         let n = self.lost[why as usize].fetch_add(1, Ordering::Relaxed) + 1;
         // The first and then every 1024th, not every one.
         if n % 1024 == 1 {
-            log::warn!(
-                "fim: a change was not seen as it happened ({}, {n} so far); scanning",
-                why.as_str()
-            );
+            let what = if why == LossReason::RenameUnfinished {
+                "a rename failed or is not done yet; a scan follows in a minute"
+            } else {
+                "a change was not seen as it happened; scanning"
+            };
+            log::warn!("fim: {what} ({}, {n} so far)", why.as_str());
         }
     }
 
@@ -447,6 +449,18 @@ fn c_bytes(buf: &[u8]) -> &[u8] {
     &buf[..buf.iter().position(|b| *b == 0).unwrap_or(buf.len())]
 }
 
+fn writer_of((p, _, l): &Who) -> Writer {
+    Writer {
+        tags: l.tags.clone().unwrap_or_default(),
+        txn: l
+            .tag_origin
+            .iter()
+            .find(|o| o.tag == Tag::PkgManager)
+            .map(|o| o.entity.clone()),
+        entity: Some(p.entity_id.clone()),
+    }
+}
+
 /// The operation an event names when several were seen on one inode.
 fn headline(ops: &[u8]) -> FimOp {
     const ORDER: [u8; 13] = [
@@ -550,12 +564,15 @@ fn load_watch(cfg: &Config, built_ins: bool) -> (WatchFile, String, Option<Strin
 struct Unmade {
     raw: Box<RawFileChange>,
     who: Option<Who>,
-    /// The name a rename takes away.
+    /// The name a rename takes away, when its directory is indexed. Not the
+    /// name the index has for the object: that can be another one, and gone.
     from: Option<PathBuf>,
     /// The name the operation makes; `None` for a rename to a place that is
     /// not watched.
     to: Option<PathBuf>,
     since: Instant,
+    /// The package transaction it belongs to, once that has exited.
+    exited: Option<EntityId>,
 }
 
 impl Unmade {
@@ -598,6 +615,10 @@ pub struct Worker {
     /// When the scan for renames left undecided is due, and when the last
     /// of them was left ([`Worker::leave_to_late_scan`]).
     late: Option<(Instant, Instant)>,
+    /// Renames left undecided that no package transaction answers for: the
+    /// object, the name it may yet take, and when it was left. What is held
+    /// for a transaction does not vouch for an object that came this way.
+    undecided: BTreeMap<(InodeKey, PathBuf), Instant>,
     settler: Settler,
     side: BTreeMap<InodeKey, Side>,
     journal: Journal,
@@ -660,6 +681,7 @@ impl Worker {
             index: PathIndex::default(),
             unmade: Vec::new(),
             late: None,
+            undecided: BTreeMap::new(),
             settler: Settler::new(settle, Duration::from_secs(cfg.fim_txn_max_s), SETTLE_CAP),
             side: BTreeMap::new(),
             journal: Journal::new(&dir),
@@ -1139,15 +1161,37 @@ impl Worker {
         self.late = Some((due, now));
     }
 
-    /// Asks for the late scan when it is due, and for another when a rename
+    /// Whether the late scan is to run now. Asks for another when a rename
     /// was left too recently for this one.
-    fn take_late(&mut self, now: Instant) {
-        if let Some((due, last)) = self.late
-            && now >= due
-        {
-            let next = last + LATE_SCAN;
-            self.late = (next > now).then_some((next, last));
-            self.mark_dirty(None);
+    fn take_late(&mut self, now: Instant) -> bool {
+        let Some((due, last)) = self.late else {
+            return false;
+        };
+        if now < due.max(self.next_retry) {
+            return false;
+        }
+        let next = last + LATE_SCAN;
+        self.late = (next > now).then_some((next, last));
+        true
+    }
+
+    /// What a rename left undecided may still change is judged with its
+    /// writer, as if it were done: now, or at the exit of its package
+    /// manager. The index stays, because the names are what they were.
+    fn note_undecided(
+        &mut self,
+        raw: &RawFileChange,
+        from: Option<PathBuf>,
+        to: Option<PathBuf>,
+        who: Option<Who>,
+        now: Instant,
+    ) {
+        let mut paths: Vec<PathBuf> = from.into_iter().chain(to.clone()).collect();
+        paths.retain(|p| self.watch.set_for(p, &self.opts.homes).is_some());
+        self.note(raw, raw.object, fim_op::RENAME, paths, who, now);
+        let held = self.side.get(&raw.object).is_some_and(|s| s.txn.is_some());
+        if let Some(to) = to.filter(|_| !held && self.undecided.len() < SETTLE_CAP) {
+            self.undecided.insert((raw.object, to), now);
         }
     }
 
@@ -1163,6 +1207,10 @@ impl Worker {
         self.unmade = waiting;
         for u in ready {
             self.apply(&u.raw, u.who, now, false);
+            if let Some(txn) = u.exited {
+                // Its exit has been: nothing else would release it.
+                self.settler.exit(&txn, now);
+            }
         }
     }
 
@@ -1187,31 +1235,28 @@ impl Worker {
             fim_op::RENAME | fim_op::LINK => {
                 let new_name = c_bytes(&raw.new_name);
                 let to = self.index.resolve(raw.new_parent, new_name);
-                let from = named.or(known);
+                let from = named.clone().or(known);
                 if op == fim_op::RENAME
                     && [&from, &to]
                         .into_iter()
                         .flatten()
                         .any(|p| self.watch.set_for(p, &self.opts.homes).is_some())
-                    && rename_ahead(raw.object, from.as_deref(), to.as_deref())
+                    && rename_ahead(raw.object, named.as_deref(), to.as_deref())
                 {
                     if may_wait && self.unmade.len() < UNMADE_CAP {
                         self.unmade.push(Unmade {
                             raw: Box::new(*raw),
                             who,
-                            from,
+                            from: named,
                             to,
                             since: now,
+                            exited: None,
                         });
                         return;
                     }
                     self.leave_to_late_scan(now);
-                    if may_wait || from.is_some() {
-                        // Both names are still what they were.
-                        return;
-                    }
-                    // The old name is not known, so this may be a rename
-                    // that was done and then undone: the new name is read.
+                    self.note_undecided(raw, from, to, who, now);
+                    return;
                 }
                 paths.extend(from);
                 if op == fim_op::RENAME {
@@ -1267,6 +1312,7 @@ impl Worker {
                     from: None,
                     to: dest,
                     since: now,
+                    exited: None,
                 });
                 return;
             }
@@ -1347,15 +1393,7 @@ impl Worker {
     ) {
         // A close can run in a task with no identity: it names no writer.
         let who = who.filter(|_| raw.hdr.start_ns != 0);
-        let writer = who.as_ref().map(|(p, _, l)| Writer {
-            tags: l.tags.clone().unwrap_or_default(),
-            txn: l
-                .tag_origin
-                .iter()
-                .find(|o| o.tag == Tag::PkgManager)
-                .map(|o| o.entity.clone()),
-            entity: Some(p.entity_id.clone()),
-        });
+        let writer = who.as_ref().map(writer_of);
         let seen = match &writer {
             Some(_) => self.settler.observe(key, op, writer.clone(), now),
             None => self.settler.observe_anon(key, op, now),
@@ -1407,6 +1445,18 @@ impl Worker {
         if due.is_empty() {
             return;
         }
+        // What was held for a package manager comes last: what another
+        // writer did to the same name is recorded by then, and not accepted.
+        let (held, free): (Vec<_>, Vec<_>) = due.into_iter().partition(|p| p.txn.is_some());
+        self.settle_these(free);
+        self.settle_these(held);
+        let left: Vec<Journalled> = self.side.iter().map(|(k, s)| s.journalled(*k)).collect();
+        if let Err(e) = self.journal.compact(&left) {
+            self.write_failed("the journal", &e.to_string());
+        }
+    }
+
+    fn settle_these(&mut self, due: Vec<Pending>) {
         let mut batch = Vec::new();
         for p in due {
             let side = self.side.remove(&p.key).unwrap_or_default();
@@ -1416,6 +1466,10 @@ impl Worker {
                     self.c.noop += 1;
                     continue;
                 };
+                if p.txn.is_some() && self.came_undecided(&obs) {
+                    // Another process put it there: the late scan reports it.
+                    continue;
+                }
                 // Attribution is at open (`Pending::opener`).
                 let who = match p.opener {
                     Some(_) => side.opener.clone().or_else(|| side.who.clone()),
@@ -1432,10 +1486,16 @@ impl Worker {
             }
         }
         self.commit(batch);
-        let left: Vec<Journalled> = self.side.iter().map(|(k, s)| s.journalled(*k)).collect();
-        if let Err(e) = self.journal.compact(&left) {
-            self.write_failed("the journal", &e.to_string());
-        }
+    }
+
+    /// Whether what is at the path now is there by a rename left undecided
+    /// ([`Worker::undecided`]). With more of those than are remembered, any
+    /// object may be.
+    fn came_undecided(&self, obs: &Observed) -> bool {
+        self.undecided.len() >= SETTLE_CAP
+            || obs
+                .key
+                .is_some_and(|k| self.undecided.contains_key(&(k, obs.path.clone())))
     }
 
     /// The digest of the watch set the baseline was last reconciled with.
@@ -1454,7 +1514,11 @@ impl Worker {
     /// and it is a finding. The active watch file itself is never adopted
     /// after the first run: changing it outside `trueroot fim apply` is a
     /// finding.
-    fn scan(&mut self, only: Option<usize>, full: bool) -> Result<(), String> {
+    ///
+    /// With `leave_pending`, what the settler still has is left to it: it is
+    /// judged there with its writer. Only for a scan no lost record asked
+    /// for, since a lost one could name another writer.
+    fn scan(&mut self, only: Option<usize>, full: bool, leave_pending: bool) -> Result<(), String> {
         self.c.scans += 1;
         self.refresh_truth();
         let expanded = match watch::expand_in(
@@ -1501,8 +1565,23 @@ impl Worker {
             accepted_truth: 0,
         };
         let mut batch = Vec::new();
+        let pending: BTreeSet<PathBuf> = if leave_pending {
+            self.side.values().flat_map(|s| s.paths.clone()).collect()
+        } else {
+            BTreeSet::new()
+        };
         for obs in res.changes {
             if only.is_some_and(|s| s != obs.set) {
+                continue;
+            }
+            // Only the object the settler has at that name, or no object.
+            if pending.contains(&obs.path)
+                && obs.key.is_none_or(|k| {
+                    self.side
+                        .get(&k)
+                        .is_some_and(|s| s.paths.contains(&obs.path))
+                })
+            {
                 continue;
             }
             let known = self.current(obs.path.as_os_str().as_bytes()).is_some();
@@ -1619,8 +1698,16 @@ impl Worker {
     }
 
     fn rescan(&mut self, now: Instant) {
-        let _ = self.scan(None, false);
+        let _ = self.scan(None, false, false);
         self.next_rescan = now + Duration::from_secs(self.cfg.fim_rescan_interval_s);
+        self.next_retry = now + RETRY;
+    }
+
+    /// The interval's scan stays due when it was: this one leaves things out.
+    fn late_scan(&mut self, now: Instant) {
+        if self.scan(None, false, true).is_err() {
+            self.mark_dirty(None);
+        }
         self.next_retry = now + RETRY;
     }
 
@@ -1632,6 +1719,11 @@ impl Worker {
                 // What the process did is done: a record of its that waits
                 // must not be held for an exit that has already come.
                 self.take_unmade(now);
+                for u in &mut self.unmade {
+                    if u.who.as_ref().and_then(|w| writer_of(w).txn).as_ref() == Some(&entity) {
+                        u.exited = Some(entity.clone());
+                    }
+                }
                 self.settler.exit(&entity, now);
             }
             FimMsg::Lost(why) => self.shared.lose(why),
@@ -1648,7 +1740,7 @@ impl Worker {
             self.mark_dirty(None);
         }
         self.take_unmade(now);
-        self.take_late(now);
+        let late = self.take_late(now);
         self.settle(now);
         let dirty = !self.dirty.is_clean() && now >= self.next_retry;
         // Hooks see a directory only within `DIR_WALK_DEPTH` of its root:
@@ -1657,9 +1749,14 @@ impl Worker {
             && now >= self.next_rescan;
         if dirty || interval {
             self.rescan(now);
+        } else if late {
+            self.late_scan(now);
         } else if !self.unwritten.is_empty() && now >= self.next_retry && self.baseline.ok() {
             self.next_retry = now + RETRY;
             self.commit(Vec::new());
+        }
+        if late {
+            self.undecided.retain(|_, left| *left + LATE_SCAN > now);
         }
         self.publish(now);
     }
@@ -1700,7 +1797,7 @@ impl Worker {
                     None => None,
                 };
                 let before = self.c.events;
-                self.scan(only, true)?;
+                self.scan(only, true, false)?;
                 Ok(format!("scanned; {} events", self.c.events - before))
             }
             RequestAction::Accept { event_ids } => {
