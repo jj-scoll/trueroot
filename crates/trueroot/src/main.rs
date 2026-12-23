@@ -7,10 +7,11 @@ use trueroot::config::{self, Config};
 use trueroot::response::sock::Command;
 use trueroot::{cli, daemon, watchdog};
 
-// Not musl's mallocng: under the daemon's churn it fragments. In a 42-minute
-// soak (300 execs/s plus an apt reinstall every 5 min) musl's RssAnon grew
-// 4 -> 497 MB while the live bytes stayed at 54-76 MB; jemalloc held
-// 155-184 MB.
+// Not the static build's libc malloc: under the daemon's churn it fragments.
+// In a 42-minute soak (300 execs/s plus an apt reinstall every 5 min) its
+// RssAnon grew 4 -> 497 MB while the live bytes stayed at 54-76 MB; jemalloc
+// held 155-184 MB. SQLite calls `malloc` itself, so jemalloc is built without
+// a symbol prefix (Cargo.toml) and replaces that as well.
 #[cfg(target_os = "linux")]
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
@@ -1014,5 +1015,41 @@ fn main() -> ExitCode {
             log::error!("{e:#}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    /// Whether `p` is in one of jemalloc's arenas.
+    fn in_jemalloc(mut p: *mut std::ffi::c_void) -> bool {
+        let (mut arena, mut len) = (0u32, size_of::<u32>());
+        // SAFETY: `arenas.lookup` reads a pointer and writes an unsigned.
+        let rc = unsafe {
+            tikv_jemalloc_sys::mallctl(
+                c"arenas.lookup".as_ptr(),
+                (&raw mut arena).cast(),
+                &mut len,
+                (&raw mut p).cast(),
+                size_of_val(&p),
+            )
+        };
+        rc == 0
+    }
+
+    /// `#[global_allocator]` covers Rust only. SQLite is C and calls libc's
+    /// `malloc`, which must be jemalloc too.
+    #[test]
+    fn sqlite_allocates_from_jemalloc() {
+        let b = Box::new([0u8; 100]);
+        assert!(in_jemalloc((&raw const *b).cast_mut().cast()));
+        // SAFETY: a fresh allocation, freed once.
+        let found = unsafe {
+            let p = rusqlite::ffi::sqlite3_malloc(4_104);
+            assert!(!p.is_null());
+            let found = in_jemalloc(p);
+            rusqlite::ffi::sqlite3_free(p);
+            found
+        };
+        assert!(found, "SQLite's memory is not jemalloc's");
     }
 }
