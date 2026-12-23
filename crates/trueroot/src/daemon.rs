@@ -752,6 +752,7 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
                 degraded: h.store_degraded(),
                 dropped_telemetry: h.dropped_telemetry(),
                 dropped_alerts: h.dropped_alerts(),
+                dropped_coverage: h.dropped_coverage(),
             };
         }
         if cfg.av_enabled {

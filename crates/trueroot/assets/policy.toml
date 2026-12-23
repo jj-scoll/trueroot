@@ -10,7 +10,9 @@
 # one day), so the AGENT rules (`<class>.agent`) are audit-only and must not
 # be switched to enforce. They ship so that the records exist (owner ruling,
 # 2026-12-02). The install and orphan rules (`<class>.install`) are the
-# enforce-ready part of the profile.
+# enforce-ready part of the profile, except cred.agent-tokens.install (it
+# could break an agent's own installer) and the three persist.repo-*.install
+# (no audit period yet; docs/limitations.md).
 #
 # [[object_class]] fields:
 #   id       name, referenced by rules
@@ -28,6 +30,12 @@
 #            descendants to depth 4; a plain file name that does not exist is
 #            still covered when it is created (at most 8 such names a class).
 #   exclude  globs (with "/") or file names (without) removed from paths
+#   names    version 2, instead of paths: names guarded in every directory.
+#            "file", "dir/file" (dir at most 8 bytes) or "dir/sub/" for what
+#            is directly inside; literal, no globs. exclude then holds plain
+#            file names. Only the hooks that write or change names see them,
+#            and a file some class guards by paths stays in that class. A
+#            policy holds 64 of them, exclusions included ("dir/sub/" is 2).
 #
 # [[rule]] fields:
 #   id              name, reported as rule.id in events
@@ -587,8 +595,7 @@ action = "deny"
 mode = "audit"
 
 # Agent settings, MCP servers, hooks, commands and subagents in the home
-# directory. Per-repository surfaces (.git/hooks/, a project's .claude/ or
-# .mcp.json) are not here (W1 open item 7).
+# directory. A repository's own files are in the persist.repo-* classes.
 [[object_class]]
 id = "persist.agent-config"
 hooks = ["write", "namespace"]
@@ -615,6 +622,115 @@ object_class = "persist.agent-config"
 tags = ["PKG_INSTALL", "ORPHAN_OF"]
 action = "deny"
 mode = "audit"
+
+# Files in a repository that a tool runs commands from (W1 open item 7).
+# Repositories cannot be listed when the policy is applied, so these match by
+# name in any directory (`names`, with `paths = []`). An `exclude` here also
+# takes the name out of other classes' `dir/sub/` entries. An unpacked
+# package or a test fixture with such a file matches too. Four hooks and not
+# "write" and "namespace": a file written, linked or renamed into place then
+# leaves one record, where those would add one for the create, the chmod and
+# the removal.
+#
+# Recorded for an agent as well as an install, as persist.agent-config, where
+# an agent's normal work stays under about 20 records a day.
+
+# git runs these. Its template samples are not run, and every `git init` and
+# `git clone` writes all 14, so they are left out. So is README.sample, which
+# the git built into cargo writes. git itself is not excepted: a template
+# directory (--template, init.templateDir) can hold a real hook.
+[[object_class]]
+id = "persist.repo-hooks"
+hooks = ["file_write", "inode_link", "inode_rename", "inode_symlink"]
+paths = []
+names = [".git/hooks/"]
+exclude = [
+    "README.sample",
+    "applypatch-msg.sample",
+    "commit-msg.sample",
+    "fsmonitor-watchman.sample",
+    "post-update.sample",
+    "pre-applypatch.sample",
+    "pre-commit.sample",
+    "pre-merge-commit.sample",
+    "pre-push.sample",
+    "pre-rebase.sample",
+    "pre-receive.sample",
+    "prepare-commit-msg.sample",
+    "push-to-checkout.sample",
+    "sendemail-validate.sample",
+    "update.sample",
+]
+
+[[rule]]
+id = "persist.repo-hooks.agent"
+object_class = "persist.repo-hooks"
+tags = ["AGENT"]
+action = "deny"
+mode = "audit"
+
+[[rule]]
+id = "persist.repo-hooks.install"
+object_class = "persist.repo-hooks"
+tags = ["PKG_INSTALL", "ORPHAN_OF"]
+action = "deny"
+mode = "audit"
+
+# MCP servers, editor tasks and editor hooks. git is excepted: a clone, a
+# checkout or a new worktree writes the copy the repository tracks. Debian and
+# Ubuntu ship git twice, and `git worktree add`, `pull` and `stash` run the
+# copy in /usr/lib/git-core; Fedora's is in /usr/libexec. Only a system git:
+# a user can replace the files of a per-user profile. The rest of .cursor/ is
+# text for the agent and is left out.
+[[object_class]]
+id = "persist.repo-tools"
+hooks = ["file_write", "inode_link", "inode_rename", "inode_symlink"]
+paths = []
+names = [".mcp.json", ".vscode/tasks.json", ".cursor/mcp.json", ".cursor/hooks.json"]
+
+[[rule]]
+id = "persist.repo-tools.agent"
+object_class = "persist.repo-tools"
+tags = ["AGENT"]
+action = "deny"
+mode = "audit"
+except_openers = ["git", "/usr/lib/git-core/git", "/usr/libexec/git-core/git"]
+
+[[rule]]
+id = "persist.repo-tools.install"
+object_class = "persist.repo-tools"
+tags = ["PKG_INSTALL", "ORPHAN_OF"]
+action = "deny"
+mode = "audit"
+except_openers = ["git", "/usr/lib/git-core/git", "/usr/libexec/git-core/git"]
+
+# Settings that can name a command to run. git is excepted: one clone writes
+# .git/config 10 times. So an agent's `git config` is not recorded here, only
+# in its exec record. A program with git built in is recorded: cargo writes
+# .git/config about 10 times when it first fetches a git dependency, and 5
+# times for `cargo new`. No ORPHAN_OF: an agent or an install whose parent
+# exited keeps its own tag.
+[[object_class]]
+id = "persist.repo-settings"
+hooks = ["file_write", "inode_link", "inode_rename", "inode_symlink"]
+paths = []
+names = [".git/config", ".claude/settings.json", ".claude/settings.local.json"]
+
+[[rule]]
+id = "persist.repo-settings.agent"
+object_class = "persist.repo-settings"
+tags = ["AGENT"]
+action = "deny"
+mode = "audit"
+except_openers = ["git", "/usr/lib/git-core/git", "/usr/libexec/git-core/git"]
+
+[[rule]]
+id = "persist.repo-settings.install"
+object_class = "persist.repo-settings"
+tags = ["PKG_INSTALL"]
+action = "deny"
+mode = "audit"
+except_openers = ["git", "/usr/lib/git-core/git", "/usr/libexec/git-core/git"]
 
 # A path a host does not have (/lib/security on NixOS) resolves to nothing
 # and is reported per class, not as an error.

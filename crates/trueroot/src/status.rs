@@ -292,11 +292,14 @@ impl PipelineStatus {
 pub struct StoreStatus {
     pub open: bool,
     pub error: Option<String>,
-    /// ENOSPC: telemetry is not being stored. May stay set until the next
-    /// UTC day (Task 10 review M-5).
+    /// The size limit or ENOSPC: telemetry is not being stored. Stays set
+    /// until a sweep finds room (Task 10 review M-5).
     pub degraded: bool,
     pub dropped_telemetry: u64,
     pub dropped_alerts: u64,
+    /// The daemon's own coverage events that were not stored. Not in the
+    /// coverage event's drop counters.
+    pub dropped_coverage: u64,
 }
 
 /// The launch guard (W1), as `loader::guard_status` derives it.

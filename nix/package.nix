@@ -72,11 +72,9 @@ rustPlatform.buildRustPackage {
       ../Cargo.lock
       ../.cargo
       ../crates
-      # trueroot-vmtest embeds the server profile.
-      ../packaging/profiles
+      # trueroot-vmtest embeds the scripts, the units and the profiles.
+      ../packaging
       ../xtask
-      # crash_loop_backs_off (crates/trueroot-vmtest) runs the shipped unit.
-      ../packaging/systemd
     ];
   };
   # One vendor directory: ours (with its config and Cargo.lock, which

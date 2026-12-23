@@ -11,8 +11,8 @@ use trueroot_events::{Mode, Tag};
 use trueroot_policy::{
     Action, CheckError, CompiledLaunch, CompiledPolicy, Decision, FsResolver, Hook, LaunchGuard,
     MAX_NAMED_CHILDREN, Matches, ParentAllow, PathKind, PolicyError, Resolver, SELF_CLASS,
-    SELF_RULE, SelfPaths, TREE_DEPTH, Warning, check, compile, compile_with, evaluate,
-    evaluate_name, evaluate_untagged, expand_web, homes_from_passwd, parse, path_kind,
+    SELF_RULE, SelfPaths, TREE_DEPTH, Warning, check, class_in_any_dir, compile, compile_with,
+    evaluate, evaluate_name, evaluate_untagged, expand_web, homes_from_passwd, parse, path_kind,
 };
 
 /// The shipped default policy, `crates/trueroot/assets/policy.toml`.
@@ -223,6 +223,9 @@ const SHIPPED_CLASSES: &[&str] = &[
     "persist.path",
     "persist.logs",
     "persist.php",
+    "persist.repo-hooks",
+    "persist.repo-tools",
+    "persist.repo-settings",
 ];
 
 /// Shipped classes that also have a `<class>.web` rule (`WEB_RUNTIME`,
@@ -689,9 +692,14 @@ fn shipped_policy_has_the_expected_rule_ids() {
         assert_eq!(r.object_class, class, "{}", r.id);
         let tags = match kind {
             "agent" => vec![Tag::Agent],
-            // An agent whose parent exited carries ORPHAN_OF and uses these
-            // files all the time.
-            "install" if r.id == "cred.agent-tokens.install" => vec![Tag::PkgInstall],
+            // An agent whose parent exited carries ORPHAN_OF: it uses the
+            // first all the time, and the agent rule has it for the second.
+            "install"
+                if ["cred.agent-tokens.install", "persist.repo-settings.install"]
+                    .contains(&r.id.as_str()) =>
+            {
+                vec![Tag::PkgInstall]
+            }
             "install" => vec![Tag::PkgInstall, Tag::OrphanOf],
             "web" if WEB_SPAWN_ONLY.contains(&r.id.as_str()) => vec![Tag::WebSpawn],
             "web" => vec![Tag::WebRuntime, Tag::WebSpawn],
@@ -838,6 +846,8 @@ fn shipped_cred_classes_guard_rename_and_link() {
     {
         let want: &[&str] = if c.id == "persist.logs" {
             &["namespace", "inode_setattr"]
+        } else if !c.names.is_empty() {
+            &["file_write", "inode_link", "inode_rename", "inode_symlink"]
         } else {
             &["write", "namespace"]
         };
@@ -4838,6 +4848,276 @@ fn evaluate_name_applies_a_gated_rule_only_to_a_suffix() {
         evaluate(&c, cls, tags::WEB_RUNTIME, ik(99)),
         Decision::NoMatch
     );
+}
+
+// ------------------------------------------------- names in any directory
+// Files whose directory cannot be listed when the policy is applied (a
+// repository's): a class's `names`.
+
+const NAMES_BODY: &str = r#"[[object_class]]
+id = "hooks"
+hooks = ["file_write", "inode_link", "inode_rename", "inode_symlink"]
+paths = []
+names = [".git/hooks/"]
+exclude = ["pre-commit.sample"]
+
+[[object_class]]
+id = "tools"
+hooks = ["file_write", "inode_rename"]
+paths = []
+names = [".mcp.json", ".vscode/tasks.json"]
+
+[[rule]]
+id = "hooks.agent"
+object_class = "hooks"
+tags = ["AGENT"]
+action = "deny"
+
+[[rule]]
+id = "tools.agent"
+object_class = "tools"
+tags = ["AGENT"]
+action = "deny"
+"#;
+
+#[test]
+fn names_match_in_any_directory_and_near_misses_do_not() {
+    let c = compile2(NAMES_BODY, &FakeResolver::default());
+    assert_eq!(c.warnings, vec![], "a class of names is not empty");
+    let (hooks, tools) = (class_for(&c, "hooks"), class_for(&c, "tools"));
+    for (path, want) in [
+        ("/r/.git/hooks/pre-commit", Some(hooks)),
+        ("/a/b/c/.git/hooks/post-checkout", Some(hooks)),
+        // Renaming or linking a whole directory into place.
+        ("/r/.git/hooks", Some(hooks)),
+        ("/r/.mcp.json", Some(tools)),
+        ("/.mcp.json", Some(tools)),
+        ("/r/.vscode/tasks.json", Some(tools)),
+        // Excluded: git never runs a sample.
+        ("/r/.git/hooks/pre-commit.sample", None),
+        // Near misses.
+        ("/r/notgit/hooks/x", None),
+        ("/r/.gitx/hooks/x", None),
+        ("/r/.git/hooks2/x", None),
+        ("/r/.git/hooks/sub/x", None),
+        ("/r/hooks/pre-commit", None),
+        ("/r/.git/config", None),
+        ("/r/.mcp.json.bak", None),
+        ("/r/x.mcp.json", None),
+        ("/r/.MCP.json", None),
+        // A directory of that name: what is inside it is not in the class.
+        ("/r/.mcp.json/x", None),
+        ("/r/tasks.json", None),
+        ("/r/vscode/tasks.json", None),
+        ("/r/a-long-directory/tasks.json", None),
+        // Cut to eight bytes these would be a listed directory.
+        ("/r/.vscodeXY/tasks.json", None),
+        ("/r/.vscode/sub/tasks.json", None),
+    ] {
+        assert_eq!(class_in_any_dir(&c, path), want, "{path}");
+    }
+    assert_eq!(
+        evaluate(&c, hooks, tags::AGENT, ik(1)),
+        Decision::Deny {
+            rule: rule_for(&c, "hooks.agent"),
+            mode: Mode::Audit
+        }
+    );
+    assert_eq!(evaluate(&c, hooks, 0, ik(1)), Decision::NoMatch);
+}
+
+#[test]
+fn names_that_the_kernel_cannot_match_are_refused() {
+    let one = |names: &str, hooks: &str, extra: &str| {
+        check_errors(&format!(
+            "version = 2\n[[object_class]]\nid = \"c\"\nhooks = [{hooks}]\n{extra}\nnames = [{names}]\n"
+        ))
+    };
+    let (w, none) = ("\"file_write\"", "paths = []");
+    let long = "x".repeat(31);
+    for bad in [
+        "",
+        "/",
+        "/a",
+        "a/",
+        "a//",
+        "/a/b",
+        "a/b/c",
+        "a/b/c/",
+        "~/a",
+        "./a",
+        "a/..",
+        "*.json",
+        ".git/hooks/*",
+        "a?",
+        "ninechars/x",
+        long.as_str(),
+    ] {
+        let errs = one(&format!("{bad:?}"), w, none);
+        assert!(
+            matches!(&errs[..], [CheckError::NameInvalid { name, .. }] if name == bad),
+            "{bad:?}: {errs:?}"
+        );
+    }
+    for hook in ["file_open", "file_exec", "exec_target"] {
+        let errs = one("\"a\"", &format!("{hook:?}"), none);
+        assert!(
+            matches!(&errs[..], [CheckError::NamesWith { what, .. }] if what.contains(hook)),
+            "{hook}: {errs:?}"
+        );
+    }
+    assert!(matches!(
+        &one("\"a\"", w, "paths = [\"/x\"]")[..],
+        [CheckError::NamesWith { .. }]
+    ));
+    // Entries that make one row, which could hold either answer.
+    let errs = one("\"a\"", w, &format!("{none}\nexclude = [\"a\"]"));
+    assert!(
+        matches!(&errs[..], [CheckError::NameInvalid { name, .. }] if name == "a"),
+        "{errs:?}"
+    );
+    let same_row = format!(
+        "{NAMES_BODY}[[object_class]]\nid = \"z\"\nhooks = [{w}]\n{none}\nnames = [\".git/hooks\"]\n"
+    );
+    let errs = check_errors(&format!("version = 2\n{same_row}"));
+    assert!(
+        matches!(&errs[..], [CheckError::NameInTwoClasses { second, .. }] if second == "z"),
+        "{errs:?}"
+    );
+    // An exclusion the compiler could not turn into a row is not dropped
+    // in silence.
+    for bad in ["*.sample", ".git/hooks/"] {
+        let errs = one("\"a\"", w, &format!("{none}\nexclude = [{bad:?}]"));
+        assert!(
+            matches!(&errs[..], [CheckError::NameInvalid { name, .. }] if name == bad),
+            "{bad}: {errs:?}"
+        );
+    }
+    let two = format!(
+        "{NAMES_BODY}[[object_class]]\nid = \"z\"\nhooks = [{w}]\n{none}\nnames = [\".mcp.json\"]\n"
+    );
+    assert_eq!(
+        check_errors(&format!("version = 2\n{two}")),
+        vec![CheckError::NameInTwoClasses {
+            name: ".mcp.json".into(),
+            first: "tools".into(),
+            second: "z".into()
+        }]
+    );
+    assert!(
+        check_errors(&format!("version = 1\n[[object_class]]\nid = \"c\"\nhook = \"file_open\"\n{none}\nnames = [\"a\"]\n"))
+            .contains(&CheckError::NeedsVersion2 {
+                class: "c".into(),
+                what: "names".into()
+            })
+    );
+}
+
+/// Every per-repository name the shipped policy lists, what it leaves out,
+/// and who is recorded.
+#[test]
+fn shipped_policy_guards_repository_files_by_name() {
+    let c = compile(&parse_ok(SHIPPED), &FakeResolver::default()).unwrap();
+    let class =
+        |path: &str| class_in_any_dir(&c, path).map(|id| c.class_ids[(id - 1) as usize].as_str());
+    for (path, want) in [
+        ("/r/.git/hooks/pre-commit", Some("persist.repo-hooks")),
+        ("/r/.git/hooks/pre-commit.sample", None),
+        ("/r/.git/hooks/sendemail-validate.sample", None),
+        // cargo's built-in git writes this one. By whole name only: what is
+        // next to it is still recorded.
+        ("/r/.git/hooks/README.sample", None),
+        ("/r/.git/hooks/README", Some("persist.repo-hooks")),
+        ("/r/.git/hooks/README.sample.sh", Some("persist.repo-hooks")),
+        ("/r/.git/hooks/other.sample", Some("persist.repo-hooks")),
+        ("/r/.git/hooks/post-checkout", Some("persist.repo-hooks")),
+        ("/r/.mcp.json", Some("persist.repo-tools")),
+        ("/r/.vscode/tasks.json", Some("persist.repo-tools")),
+        ("/r/.cursor/mcp.json", Some("persist.repo-tools")),
+        ("/r/.cursor/hooks.json", Some("persist.repo-tools")),
+        ("/r/.cursor/rules/a.mdc", None),
+        ("/r/.vscode/settings.json", None),
+        ("/r/.git/config", Some("persist.repo-settings")),
+        ("/r/.git/config.lock", None),
+        ("/r/.claude/settings.json", Some("persist.repo-settings")),
+        (
+            "/r/.claude/settings.local.json",
+            Some("persist.repo-settings"),
+        ),
+        ("/r/CLAUDE.md", None),
+    ] {
+        assert_eq!(class(path), want, "{path}");
+    }
+    for id in [
+        "persist.repo-hooks",
+        "persist.repo-tools",
+        "persist.repo-settings",
+    ] {
+        let cls = class_for(&c, id);
+        for (tag, who) in [(tags::AGENT, "agent"), (tags::PKG_INSTALL, "install")] {
+            assert_eq!(
+                evaluate(&c, cls, tag, ik(9)),
+                Decision::Deny {
+                    rule: rule_for(&c, &format!("{id}.{who}")),
+                    mode: Mode::Audit
+                },
+                "{id}"
+            );
+        }
+        assert_eq!(evaluate(&c, cls, 0, ik(9)), Decision::NoMatch, "{id}");
+    }
+}
+
+/// Debian and Ubuntu ship git's own copy, which `git worktree add`, `pull`
+/// and `stash` run, as a second file; Fedora's is under `/usr/libexec`. All
+/// are excepted for the files git checks out, and none for hooks.
+#[test]
+fn shipped_repo_rules_except_every_system_git() {
+    let gits = [
+        ("git", ik(60)),
+        ("/usr/lib/git-core/git", ik(61)),
+        ("/usr/libexec/git-core/git", ik(62)),
+    ];
+    let r = gits.iter().fold(FakeResolver::default(), |r, (name, key)| {
+        r.exe(name, &[*key])
+    });
+    let c = compile(&parse_ok(SHIPPED), &r).unwrap();
+    for (id, excepted) in [
+        ("persist.repo-hooks", false),
+        ("persist.repo-tools", true),
+        ("persist.repo-settings", true),
+    ] {
+        for tag in [tags::AGENT, tags::PKG_INSTALL] {
+            for (name, key) in gits {
+                let d = evaluate(&c, class_for(&c, id), tag, key);
+                assert_eq!(d == Decision::NoMatch, excepted, "{id} {tag} {name}: {d:?}");
+            }
+        }
+    }
+}
+
+/// The kernel map of `names` rows has a fixed size. Past it the apply would
+/// fail, so `policy check` has to say so.
+#[test]
+fn more_names_than_the_kernel_map_holds_is_an_error() {
+    use trueroot_common::ANY_DIR_MAX;
+    // `d/s/` takes two rows and an exclusion one.
+    let src = |files: usize| {
+        let names: String = (0..files).map(|i| format!("\"f{i}\", ")).collect();
+        format!(
+            "version = 2\n[[object_class]]\nid = \"c\"\nhooks = [\"file_write\"]\npaths = []\n\
+             names = [{names}\"d/s/\"]\nexclude = [\"x\"]\n"
+        )
+    };
+    let full = compile(&parse_ok(&src(ANY_DIR_MAX - 3)), &FakeResolver::default()).unwrap();
+    assert_eq!(full.any_dir.len(), ANY_DIR_MAX);
+    match compile(&parse_ok(&src(ANY_DIR_MAX - 2)), &FakeResolver::default()) {
+        Err(e @ PolicyError::Check(_)) => {
+            let msg = e.to_string();
+            assert!(msg.contains("65") && msg.contains("64"), "{msg}");
+        }
+        other => panic!("{other:?}"),
+    }
 }
 
 // ------------------------------------------------- shipped docroot classes

@@ -20,8 +20,60 @@ been run in a test.
 
 ## Install and run (systemd)
 
-The units in `packaging/systemd/` expect the binary at
-`/usr/local/bin/trueroot`. The daemon unit must sit at exactly
+Download a release archive, check where it was built, and unpack it in a
+directory only root can write to (not `/tmp`): whoever can change the
+unpacked files controls what gets installed.
+
+```sh
+gh attestation verify trueroot-*.tar.gz --repo jj-scoll/trueroot
+sudo tar -C /root -xzf trueroot-*.tar.gz
+```
+
+Run `install.sh` as root (`sudo -i`) in the unpacked directory. It checks the
+files against the archive's `SHA256SUMS`, installs the binary, the units and
+the Sigma rule packs, starts the daemon and waits until it is healthy:
+
+```sh
+./install.sh [--expect-tier T2|T1|T0] [--config FILE]
+```
+
+For a server, use the profile in the archive. It turns on Sigma detection,
+file integrity, the antivirus and the forward feed, and blocks nothing; its
+comments explain each value:
+
+```sh
+./install.sh --config profiles/server.toml
+```
+
+The packs go to `/etc/trueroot/sigma/<pack>/` with any config; without
+`sigma_rules_dir` they are not read. Each run replaces the shipped packs as a
+whole, so changes made inside them are lost (the script logs which packs were
+edited) and a deleted one comes back. Put your own rules at the top of
+`/etc/trueroot/sigma`, or in a pack of your own: the script does not touch
+those. It knows a shipped pack by the file `installed-by-trueroot` in it, whose
+first line is the pack's name; a pack without it, or with another name in it,
+is yours. Copying a pack over a shipped one with `cp -r` leaves that file in
+place, so the result still counts as shipped and the next run replaces it:
+delete the shipped one first. If an archive has a pack with the name of one of
+yours, yours is moved to `/etc/trueroot/sigma.replaced/` and the script logs
+the path. The daemon does not load it from there: rename it and move it back to
+use it again. Only `uninstall.sh --purge` deletes it.
+
+If the daemon does not get healthy, it puts the previous version back, with
+its packs and any pack of yours that this upgrade moved, or removes a first
+install. If the disk is too full to put a shipped pack or a unit file back, the
+previous binary still goes back and is started, and the script says so and
+exits 3: make space and run it again. It never overwrites
+`/etc/trueroot/config.toml`. Run it again from a newer archive to upgrade. If
+a run is killed or the host loses power, run it again: until then the new
+version may be in place without having passed the check. The result is also in
+`journalctl -t trueroot-install`. `uninstall.sh` (also kept at
+`/var/lib/trueroot-install/uninstall.sh`) removes trueroot but keeps
+`/etc/trueroot` (config and rules) and its event data; `--purge` deletes
+those too. The aarch64 archive is untested.
+
+By hand, from a source build: the units in `packaging/systemd/` expect the
+binary at `/usr/local/bin/trueroot`. The daemon unit must sit at exactly
 `/etc/systemd/system/trueroot.service`, because self-protection expects it
 there.
 
@@ -193,7 +245,7 @@ containers.
 | What | Default path | Retention |
 |---|---|---|
 | ECS JSON lines | `/var/log/trueroot/ecs/events-YYYY-MM-DD.N.jsonl` | 3 days, 512 MiB cap, 64 MiB chunks |
-| SQLite event store | `/var/lib/trueroot/store/events-YYYY-MM-DD.db` | 30 days or 2 GiB, whichever comes first; today's file is never deleted |
+| SQLite event store | `/var/lib/trueroot/store/events-YYYY-MM-DD.db` | 30 days or 2 GiB, whichever comes first; the limit covers today's file too ([what is lost at the limit](limitations.md#event-store)) |
 | Daemon status | `/run/trueroot/status.json` | rewritten every heartbeat |
 
 Each line in the ECS feed is one event. Process events carry `lineage.tags`,
@@ -226,7 +278,7 @@ These parts stay off until you set their key:
 | File integrity | `fim_enabled = true` | [limitations](limitations.md#file-integrity) |
 | Antivirus | `av_enabled = true` | [limitations](limitations.md#antivirus) |
 | Sigma rules, and the web burst alert | `sigma_rules_dir = "<directory>"` | [limitations](limitations.md#detection-and-forward-feed) |
-| Alert and coverage feed for a log shipper | `forward_dir = "<directory>"` | [limitations](limitations.md#detection-and-forward-feed) |
+| Alert and coverage feed for a log shipper, tested with Wazuh 5.0.0; 4.x loses lines | `forward_dir = "<directory>"` | [limitations](limitations.md#detection-and-forward-feed) |
 | Blocking by policy rules | `enforce_enabled = true`, and more | [policy](policy.md) |
 | Self-protection refusals | `enforce_enabled = true` (T2 only), whatever mode the rules have | [limitations](limitations.md#self-protection) |
 | `kill-lineage` | `response_enabled = true` | [limitations](limitations.md#response-kill-lineage) |
