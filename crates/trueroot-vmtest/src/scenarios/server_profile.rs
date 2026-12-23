@@ -29,7 +29,7 @@ pub const SCENARIOS: &[Scenario] = &[Scenario {
 
 const PROFILE: &str = include_str!("../../../../packaging/profiles/server.toml");
 /// `sigma_rules_dir` and `forward_dir` in [`PROFILE`].
-const SIGMA_DIR: &str = "/etc/trueroot/sigma";
+pub(super) const SIGMA_DIR: &str = "/etc/trueroot/sigma";
 const FORWARD_DIR: &str = "/var/log/trueroot/forward";
 const CRON_DIR: &str = "/etc/cron.d";
 const CRON_FILE: &str = "/etc/cron.d/trueroot-vmtest";
@@ -46,7 +46,7 @@ macro_rules! packs {
 }
 
 /// Every file of `assets/sigma/`: (path below it, text).
-const PACKS: &[(&str, &str)] = packs![
+pub(super) const PACKS: &[(&str, &str)] = packs![
     "agent/at_job.yml",
     "agent/bus_call.yml",
     "agent/container_host_access.yml",
@@ -112,7 +112,7 @@ fn clean() -> Result<()> {
 
 /// The packs as the profile's header says to install them: root's, real
 /// files 0644 in directories 0755.
-fn install_packs() -> Result<()> {
+pub(super) fn install_packs() -> Result<()> {
     for (file, text) in PACKS {
         let p = Path::new(SIGMA_DIR).join(file);
         let dir = p.parent().context("a pack file has a directory")?;

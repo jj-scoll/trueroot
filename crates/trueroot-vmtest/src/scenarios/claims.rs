@@ -65,6 +65,14 @@ pub const CLAIMS: &[(&str, &[&str])] = &[
             "crates/trueroot/assets/sigma/linpeas/",
         ],
     ),
+    // Runs attacks against every shipped Sigma pack.
+    (
+        "atomic",
+        &[
+            "crates/trueroot-vmtest/src/scenarios/atomic.rs",
+            "crates/trueroot/assets/sigma/",
+        ],
+    ),
     // The AV manager only runs when `av_enabled` is set.
     (
         "av",

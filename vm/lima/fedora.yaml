@@ -30,3 +30,12 @@ portForwards:
   guestIPMustBeZero: false
   proto: any
   ignore: true
+# Programs that some `atomic_red_team_linux` cases run; without them those
+# cases print `skip`. A failed install only warns, so a mirror that is down
+# does not lose the leg.
+provision:
+- mode: system
+  script: |
+    #!/bin/sh
+    command -v at && command -v crontab && command -v wget && exit 0
+    dnf -y install at cronie wget2-wget
