@@ -295,6 +295,19 @@ testPkgs.testers.runNixOSTest {
         machine.wait_until_succeeds("trueroot status | grep -q 'tier: T2'", timeout=60)
         assert_configured_policy_in_force("watchdog restart", already_active=True)
         assert int(machine.succeed(unpins)) == unpins_before, "the links were unpinned"
+        # The new daemon reads the exec and the kill of the watchdog from the
+        # pinned ring, and knows it by the executable they share: low (21).
+        machine.wait_until_succeeds(
+            f"grep -h 'daemon pid {pid}, signal 9' /var/log/trueroot/ecs/events-*.jsonl",
+            timeout=30,
+        )
+        kills = [
+            json.loads(line)["event"]["severity"]
+            for line in machine.succeed(
+                f"grep -h 'daemon pid {pid}, signal 9' /var/log/trueroot/ecs/events-*.jsonl"
+            ).splitlines()
+        ]
+        assert kills == [21], f"severity of the watchdog's kill: {kills}"
         print("ok nixos_frozen_daemon_restarted")
 
     with subtest("nixos_switch_refreshes_catalogue"):

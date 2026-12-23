@@ -1003,6 +1003,13 @@ fn only_the_hosts_pid_1_may_stop_the_daemon_at_low() {
         assert_eq!(kill_severity(&mut c, 1, sig), Some(21), "signal {sig}");
         assert_eq!(kill_severity(&mut c, 4242, sig), Some(47), "signal {sig}");
     }
+    // Any thread of PID 1: the process id counts, not the thread's.
+    let mut s = raw_self(1, 100, self_hook::TASK_KILL, 812, 9);
+    s.hdr.pid = 77;
+    s.hdr.lineage.tags = 0;
+    s.flags = self_flag::RECORD_ONLY;
+    let ev = c.observe(RawEvent::SelfProtection(s), &*clock).unwrap();
+    assert_eq!(ev.event.severity, Some(21));
 }
 
 /// The watchdog is the daemon's own executable, by inode, run as `watchdog`:
@@ -1023,13 +1030,33 @@ fn only_the_real_watchdog_may_stop_the_daemon_at_low() {
     observe(&mut c, e, &*clock);
     assert_eq!(kill_severity(&mut c, 10, 9), Some(47));
 
-    let copy = InodeKey { dev: 7, ino: 501 };
-    let mut c = cache_with(10, copy, &argv);
-    assert_eq!(kill_severity(&mut c, 10, 9), Some(47), "a copy");
-    for argv in [&["trueroot", "scan-worker"][..], &["watchdog"], &[]] {
+    // A copy on the same device, and one with the same inode number on
+    // another.
+    for copy in [
+        InodeKey { dev: 7, ino: 501 },
+        InodeKey { dev: 8, ino: 500 },
+    ] {
+        let mut c = cache_with(10, copy, &argv);
+        assert_eq!(kill_severity(&mut c, 10, 9), Some(47), "{copy:?}");
+    }
+    for argv in [
+        &["trueroot", "scan-worker"][..],
+        &["trueroot", "scan-worker", "watchdog"],
+        &["trueroot", "watchdog-x"],
+        &["watchdog"],
+        &[],
+    ] {
         let mut c = cache_with(10, OWN_EXE, argv);
         assert_eq!(kill_severity(&mut c, 10, 9), Some(47), "{argv:?}");
     }
+    // One that ran before the daemon started: its exec was not seen.
+    let mut c = seeded_cache();
+    c.set_own_exe(Some(OWN_EXE));
+    let mut s = raw_self(200, 20 * SEED_NPT, self_hook::TASK_KILL, 812, 9);
+    s.hdr.lineage.tags = 0;
+    s.flags = self_flag::RECORD_ONLY;
+    let ev = c.observe(RawEvent::SelfProtection(s), &*clock).unwrap();
+    assert_eq!(ev.event.severity, Some(47), "seeded");
     // The daemon could not read its own key: nothing passes for it.
     let mut c = cache_with(10, InodeKey { dev: 0, ino: 0 }, &argv);
     c.set_own_exe(None);

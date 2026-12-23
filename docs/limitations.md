@@ -955,11 +955,17 @@ have denied".
     that nobody asked for it. `systemctl stop`, `restart` or `kill` by an
     admin has systemd send the signal, so it comes from PID 1 and stays
     low; the record does not say who ran it. Root can also make either of
-    the two send one.
+    the two send one. On btrfs and bcachefs another file can have the
+    executable's (device, inode) key, a snapshot's copy of it for one, and
+    then passes for it. Anything else that kills the daemon, such as
+    `systemd-oomd` or `earlyoom`, reads as medium.
   - The watchdog's own SIGKILL reads as medium when the daemon that reads
     the record did not see the watchdog start: its exec record was lost, or
-    read by the daemon that was killed. The same holds between replacing the
-    executable and restarting the daemon.
+    read by the daemon that was killed. The second is the usual case when the
+    daemon's main loop hangs and the rest of it still runs; the watchdog
+    kills such a daemon after more than 5 minutes, at most once an hour. It
+    also reads as medium when the executable is replaced while that watchdog
+    pass runs.
   - Nothing else untagged root does is recorded by these hooks. No such
     record is left by a write to `cgroup.kill` or `cgroup.freeze` of the
     daemon's cgroup, neither of which passes the signal hook (read in the
