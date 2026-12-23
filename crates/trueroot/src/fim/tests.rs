@@ -1613,23 +1613,29 @@ fn a_slow_rename_over_a_held_file_is_not_accepted_with_it() {
 fn an_exit_does_not_accept_what_another_process_did_just_before_it() {
     for lower in [true, false] {
         let fx = Fx::new("");
-        let mut w = fx.adopted(Capture::Hooks);
         let a = fx.root.join("a");
+        // Two files that exist together never share an inode number, so one
+        // of them is on the wanted side of the other whatever numbers the
+        // filesystem gives out. One becomes `a`, the other is renamed over it.
+        let mut two = ["s0", "s1"].map(|name| {
+            let p = fx.cfg.state_dir.join(name);
+            fs::write(&p, "planted").unwrap();
+            (hasher::lstat_meta(&p).unwrap().key, p)
+        });
+        two.sort();
+        if !lower {
+            two.reverse();
+        }
+        let [(key, src), (_, held)] = two;
+        fs::rename(&held, &a).unwrap();
+        // Writes `a` in place: it keeps its inode.
+        let mut w = fx.adopted(Capture::Hooks);
         let dir = w.index.key_of(&fx.root).unwrap();
         let ka = w.index.key_of(&a).unwrap();
         let (txn, who) = pkg_manager();
         fs::write(&a, "one, upgraded").unwrap();
         w.handle(written_by(raw(fim_op::SETATTR, ka), &who), fx.t0);
-        // An inode on the wanted side of the held one.
-        let (src, key) = (0..4096)
-            .map(|i| {
-                let p = fx.cfg.state_dir.join(format!("s{i}"));
-                fs::write(&p, "planted").unwrap();
-                let k = hasher::lstat_meta(&p).unwrap().key;
-                (p, k)
-            })
-            .find(|(_, k)| (*k < ka) == lower)
-            .unwrap_or_else(|| panic!("no inode with lower = {lower}"));
+        assert_eq!(key < ka, lower);
         let mut r = rename_in(dir, "src", "a", key);
         r.parent = hasher::lstat_meta(&fx.cfg.state_dir).unwrap().key;
         fs::rename(&src, &a).unwrap();
