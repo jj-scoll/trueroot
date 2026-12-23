@@ -23,12 +23,12 @@ use trueroot::sink::EcsSink;
 use trueroot_common::{
     AUDIT_UNSET, EventHeader, InodeKey, KIND_EXEC, KIND_EXIT, KIND_FORK, KIND_LAUNCH_GUARD,
     KIND_POLICY_MATCH, KIND_SELF_PROTECTION, RAW_VERSION, RawExec, RawExit, RawFork,
-    RawLaunchGuard, RawPolicyMatch, RawSelfProtection, TaskLineage, guard_flag, hook_bit,
+    RawLaunchGuard, RawPolicyMatch, RawSelfProtection, TaskLineage, dirs, guard_flag, hook_bit,
     match_kind, self_flag, self_hook, tags,
 };
 use trueroot_events::{
-    ArgvSource, EntityId, Event, GuardInfo, MatchKind, Mode, SelfProtInfo, Tag, TagOrigin,
-    ecs::Effective, severity,
+    ArgvSource, EntityId, Event, FsDirectory, GuardInfo, MatchKind, Mode, SelfProtInfo, Tag,
+    TagOrigin, ecs::Effective, severity,
 };
 
 const BOOT: &str = "1a2b3c4d-0000-0000-0000-000000000000";
@@ -868,6 +868,135 @@ fn policy_match_names_hook_and_parent_directory() {
         l.reason.as_deref(),
         Some("decode problem: unknown hook value 3")
     );
+}
+
+/// The record of a file guarded by name in any directory: `dirs` as the
+/// kernel writes them, nearest first.
+fn raw_repo_file(name: &str, dirs: &[&[u8]], info: u32) -> RawPolicyMatch {
+    let mut m: RawPolicyMatch = zeroed();
+    m.hdr = header::<RawPolicyMatch>(KIND_POLICY_MATCH, 10, 1, 100, tags::AGENT);
+    m.class_id = 1;
+    m.action = 1;
+    m.hook = hook_bit::FILE_WRITE;
+    m.object = InodeKey { dev: 3, ino: 50 };
+    m.parent = InodeKey { dev: 3, ino: 51 };
+    put(&mut m.path, name);
+    let joined: Vec<u8> = dirs.iter().flat_map(|d| [d, &[0u8][..]].concat()).collect();
+    m.dirs[..joined.len()].copy_from_slice(&joined);
+    m.dir_info = dirs.len() as u32 | info;
+    m
+}
+
+/// A record whose file and directory no compiled path names says where the
+/// file is on its filesystem, and whether that is all of the path.
+#[test]
+fn policy_match_by_bare_name_says_where_the_file_is() {
+    let clock = FakeClock::at("2026-11-24T12:00:00Z");
+    let mut c = cache();
+    let mut fs_directory = |m| {
+        let ev = c.observe(RawEvent::PolicyMatch(m), &*clock).unwrap();
+        let file = ev.file.unwrap();
+        // Neither ECS field takes a path that is not known to be absolute.
+        assert_eq!(file.path, "pre-commit");
+        assert_eq!(file.directory, None);
+        ev.lineage.unwrap().fs_directory
+    };
+    let at = |path: &str, truncated| {
+        Some(FsDirectory {
+            path: path.into(),
+            truncated,
+        })
+    };
+    let api: &[&[u8]] = &[b"hooks", b".git", b"api", b"src"];
+    assert_eq!(
+        fs_directory(raw_repo_file("pre-commit", api, dirs::ROOT)),
+        at("src/api/.git/hooks", false)
+    );
+    // The walk ended below the root: at its bound, or at a failed read.
+    assert_eq!(
+        fs_directory(raw_repo_file("pre-commit", api, 0)),
+        at("src/api/.git/hooks", true)
+    );
+    // Directly in the root of a filesystem, such as a mounted repository.
+    assert_eq!(
+        fs_directory(raw_repo_file("pre-commit", &[], dirs::ROOT)),
+        at(".", false)
+    );
+    // Nothing could be read, or the program is from before the field.
+    assert_eq!(fs_directory(raw_repo_file("pre-commit", &[], 0)), None);
+    // The process chose these bytes. They are kept as they are, but for what
+    // is not UTF-8; the writers of each feed escape them.
+    assert_eq!(
+        fs_directory(raw_repo_file(
+            "pre-commit",
+            &[b"hooks", b".git", b"a\x1b]0;x\n\xff"],
+            dirs::ROOT
+        )),
+        at("a\x1b]0;x\n\u{fffd}/.git/hooks", false)
+    );
+    // The longest names the buffer takes, whole.
+    let long = [b'd'; 255];
+    let m = raw_repo_file("pre-commit", &[&long, &long], 0);
+    let d = "d".repeat(255);
+    assert_eq!(fs_directory(m), at(&format!("{d}/{d}"), true));
+    // More names claimed than the buffer holds: what is there, not "all".
+    let mut m = raw_repo_file("pre-commit", &[b"hooks"], dirs::ROOT);
+    m.dir_info = 200 | dirs::ROOT;
+    assert_eq!(fs_directory(m), at("hooks", true));
+}
+
+/// The kernel sends the directory names with every policy match. Where a
+/// compiled path names the file or its directory, `file.path` is a full path
+/// and says where the file is, so they are left out.
+#[test]
+fn policy_match_with_a_full_path_has_no_fs_directory() {
+    let clock = FakeClock::at("2026-11-24T12:00:00Z");
+    let mut m = raw_repo_file("pre-commit", &[b"hooks", b".git", b"api"], dirs::ROOT);
+    m.policy_gen = 5;
+    let full = "/srv/api/.git/hooks/pre-commit";
+    for (key, path) in [(m.object, full), (m.parent, "/srv/api/.git/hooks")] {
+        let mut c = cache();
+        let names = PolicyNames::default();
+        names.publish(
+            5,
+            GenNames {
+                egress_rule_ids: vec![],
+                units: vec![],
+                rule_ids: vec!["r".into()],
+                class_ids: vec!["c".into()],
+                paths: [(key, path.to_string())].into(),
+            },
+        );
+        c.set_policy_names(names);
+        let ev = c.observe(RawEvent::PolicyMatch(m), &*clock).unwrap();
+        assert_eq!(ev.file.unwrap().path, full);
+        assert_eq!(ev.lineage.unwrap().fs_directory, None, "{path}");
+    }
+}
+
+/// `dirs` was appended without a `RAW_VERSION` bump: no release has had
+/// version 5. A record of the length before it, from a program still
+/// attached across an upgrade, keeps its alert and has no directory.
+#[test]
+fn policy_match_from_before_the_directories_still_decodes() {
+    const OLD: usize = 448;
+    for version in [3, 4, 5] {
+        let mut old = raw_repo_file("pre-commit", &[], 0);
+        old.hdr.version = version;
+        old.hdr.len = OLD as u32;
+        // What follows an old record in its slot is not a directory.
+        let mut bytes = bytes_of(&old)[..OLD].to_vec();
+        assert_eq!(decode(&bytes), Ok(RawEvent::PolicyMatch(old)), "{version}");
+        bytes.resize(OLD + 8, b'x');
+        assert_eq!(decode(&bytes), Ok(RawEvent::PolicyMatch(old)), "{version}");
+        assert_eq!(decode(&bytes[..OLD - 1]), Err(DecodeError::Truncated));
+    }
+    // Any other length is neither layout.
+    for len in [OLD - 1, OLD + 1, size_of::<RawPolicyMatch>() - 1] {
+        let mut cut = raw_repo_file("pre-commit", &[], 0);
+        cut.hdr.len = len as u32;
+        assert_eq!(decode(&bytes_of(&cut)), Err(DecodeError::Truncated));
+    }
 }
 
 #[test]

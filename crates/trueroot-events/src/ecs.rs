@@ -393,6 +393,19 @@ pub struct GuardInfo {
     pub argv_source: ArgvSource,
 }
 
+/// The directory of a file on its filesystem (`lineage.fs_directory`), read
+/// from the kernel's names while the operation ran.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FsDirectory {
+    /// From the root of the filesystem the file is on, not of the host: the
+    /// mountpoint is not in it, so it never starts with `/`. `.` is that root
+    /// itself. Names the process chose, unescaped.
+    pub path: String,
+    /// There are more directories above `path`. Every name in it is whole,
+    /// up to 255 bytes.
+    pub truncated: bool,
+}
+
 /// What a self-protection event was about (`lineage.self_protection`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SelfProtInfo {
@@ -576,6 +589,10 @@ pub struct Lineage {
     /// when the kernel could not read it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub opener: Option<Opener>,
+    /// Additive: on a kernel `policy_match` whose `file.path` is a bare name,
+    /// where that file is. Absent when the kernel could read no directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fs_directory: Option<FsDirectory>,
     /// Additive (W1): on `launch_guard` events only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launch_guard: Option<GuardInfo>,
@@ -630,6 +647,7 @@ impl Lineage {
             policy_generation: None,
             hook: None,
             opener: None,
+            fs_directory: None,
             launch_guard: None,
             self_protection: None,
             fim: None,

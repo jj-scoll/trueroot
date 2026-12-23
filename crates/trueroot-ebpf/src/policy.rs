@@ -8,8 +8,8 @@
 //! It reproduces `trueroot_policy::evaluate` (the reference evaluator):
 //! - `sel = POLICY_SEL[0]` is read once, and only that set is used, so a
 //!   hook sees one whole policy generation across an A/B swap;
-//! - the class is looked up for the name the hook is about and then, for a
-//!   link or a rename, for its other name ([`class_at`]): the inode in
+//! - the class is looked up for the name the hook is about and, for a link
+//!   or a rename, for both names, the new one first ([`class_at`]): the inode in
 //!   `OBJ_CLASS`, else `(directory, name)` in `NAMED`, else the nearest of
 //!   `DIR_WALK_DEPTH` parent directories in `DIR_CLASS` whose depth reaches
 //!   down to the name, else, for a write or a change of names, a class's
@@ -36,16 +36,16 @@ use aya_ebpf::{bindings::task_struct, helpers::generated::bpf_get_current_task_b
 use trueroot_common::{
     ANY_DIR_CHILD_DEV, ANY_DIR_DEV, DIR_WALK_DEPTH, DirClass, InodeKey, KIND_POLICY_MATCH,
     MAX_RULES_PER_CLASS, NameKey, OpenerKey, RawPolicyMatch, RuleSet, SUFFIX_DEV, SUFFIX_MAX_LEN,
-    action, config_idx, drop_idx, hook_bit, mode, suffix,
+    action, config_idx, dirs, drop_idx, hook_bit, mode, suffix,
 };
 
-use crate::events::{count_drop, fill_header, reserve};
+use crate::events::{count_drop, fill_header, stamp_seq};
 use crate::fim::fim_observe;
 use crate::lineage::{EMPTY, lineage_get};
 use crate::maps::{
-    ANY_DIR_A, ANY_DIR_B, DIR_CLASS_A, DIR_CLASS_B, NAMED_A, NAMED_B, OBJ_CLASS_A, OBJ_CLASS_B,
-    OPENERS_A, OPENERS_B, POLICY_SEL, RULES_A, RULES_B, UNTAGGED_OBJ_A, UNTAGGED_OBJ_B, config,
-    enforcing,
+    ANY_DIR_A, ANY_DIR_B, DIR_CLASS_A, DIR_CLASS_B, EVENTS, NAMED_A, NAMED_B, OBJ_CLASS_A,
+    OBJ_CLASS_B, OPENERS_A, OPENERS_B, POLICY_SEL, RULES_A, RULES_B, UNTAGGED_OBJ_A,
+    UNTAGGED_OBJ_B, config, enforcing,
 };
 use crate::offsets::{
     NO_INODE, OFF_DENTRY_NAME, OFF_DENTRY_PARENT, OFF_FILE_DENTRY, OFF_FILE_FLAGS, OFF_FILE_MODE,
@@ -71,6 +71,10 @@ const _: () = assert!(FMODE_WRITE == hook_bit::FILE_WRITE);
 const EFF_AUDIT: u32 = 0;
 const EFF_DENIED: u32 = 1;
 const EFF_STALE: u32 = 2;
+
+/// What a reservation is cleared from, in `.rodata`: `events::reserve`'s
+/// `memset` is a loop the verifier walks once per byte.
+static ZERO: [u8; size_of::<RawPolicyMatch>()] = [0; size_of::<RawPolicyMatch>()];
 
 #[inline(always)]
 fn excepted(sel: u32, set: u32, exe: InodeKey) -> bool {
@@ -175,6 +179,59 @@ unsafe fn class_at(sel: u32, hook: u32, object: InodeKey, dentry: u64) -> (u32, 
     (0, dir)
 }
 
+/// Writes the names of the directories `dentry` is in to `out`, nearest
+/// first, and returns `RawPolicyMatch.dir_info`. It ends at the root of the
+/// filesystem (`dirs::ROOT`), at `dirs::LEVELS` names, when `out` may not
+/// hold another, or at one that cannot be read.
+///
+/// No lock is held: a directory renamed meanwhile can be in it under either
+/// name or parts of both. Not inline: the callers have no stack left.
+///
+/// # Safety
+/// `out` must be zeroed and writable, and `dentry` 0 or a `struct dentry *`
+/// from the running hook.
+#[inline(never)]
+unsafe fn dir_names(out: *mut [u8; dirs::LEN], dentry: u64) -> u32 {
+    let mut d = rd::<u64>(dentry, &OFF_DENTRY_PARENT).unwrap_or(0);
+    if d == dentry {
+        // Not connected to its filesystem's tree (opened by handle).
+        return 0;
+    }
+    let mut used = 0u64;
+    let mut count = 0;
+    while count <= dirs::LEVELS {
+        let Some(p) = rd::<u64>(d, &OFF_DENTRY_PARENT) else {
+            break;
+        };
+        if p == d {
+            return count | dirs::ROOT;
+        }
+        if count == dirs::LEVELS || used > (dirs::LEN - dirs::NAME) as u64 {
+            break;
+        }
+        let Some(name) = rd::<u64>(d, &OFF_DENTRY_NAME) else {
+            break;
+        };
+        // SAFETY: `used` leaves `dirs::NAME` bytes of `out`.
+        let n = unsafe {
+            bpf_probe_read_kernel_str(
+                out.cast::<u8>().add(used as usize).cast(),
+                dirs::NAME as u32,
+                name as *const _,
+            )
+        };
+        // A name and its NUL. What bounds the next write for the verifier is
+        // the test of `used` above, not this one.
+        if !(2..=dirs::NAME as i64).contains(&n) {
+            break;
+        }
+        used += n as u64;
+        count += 1;
+        d = p;
+    }
+    count
+}
+
 /// The hooks a class's `names` are looked up on: all but the opens that only
 /// read or exec, which are most of what a tagged task does.
 const ANY_DIR_HOOKS: u32 = !(hook_bit::FILE_OPEN | hook_bit::FILE_EXEC | hook_bit::EXEC_TARGET);
@@ -262,7 +319,10 @@ fn dir_class(sel: u32, key: &InodeKey) -> Option<DirClass> {
 #[repr(C)]
 struct Found {
     class: u32,
-    _pad: u32,
+    /// 1 when the class came from [`any_dir_class`]: the file is guarded for
+    /// what it is called and not for where it is. Else 0. Four bytes, so the
+    /// struct has no padding for [`launder`] to read.
+    any_dir: u32,
     /// Zero for a name with no inode.
     object: InodeKey,
     dir: InodeKey,
@@ -286,7 +346,7 @@ const RANK_DENY: u32 = 2;
 const RANK_ALLOW: u32 = 1;
 
 /// The strictest decision over the names of one operation, and the name it
-/// was taken on.
+/// was taken on. [`consider`] says which of two equally strict ones.
 #[repr(C)]
 struct Best {
     rank: u32,
@@ -310,6 +370,14 @@ struct Decide {
 /// Decides the name `dentry` (inode `object`) and keeps the decision in
 /// `best` when it is stricter than what `best` holds.
 ///
+/// Of two equally strict ones the first stays, which is the new name's: it
+/// says where the file is now. The old name of a rename or link replaces it
+/// when its file is guarded for its place (an inode, a name in a known
+/// directory, a directory). The new name can be one that is guarded in any
+/// directory, `.mcp.json` say, and the record of a key moved or linked there
+/// would then not show that it was a key. Only the record depends on this:
+/// both ranks are equal, so the operation is allowed or denied alike.
+///
 /// # Safety
 /// `dentry` must be 0 or a `struct dentry *` from the running hook; `best`
 /// must be on the running program's stack.
@@ -319,7 +387,7 @@ unsafe fn consider(c: &Decide, best: &mut Best, object: InodeKey, dentry: u64) {
     let (class, dir) = unsafe { class_at(c.sel, c.hook, object, dentry) };
     let mut f = Found {
         class,
-        _pad: 0,
+        any_dir: 0,
         object,
         dir,
         dentry,
@@ -330,6 +398,7 @@ unsafe fn consider(c: &Decide, best: &mut Best, object: InodeKey, dentry: u64) {
         // SAFETY: the caller's dentry; `f` is on this stack.
         unsafe {
             f.class = any_dir_class(c.sel, f.dentry);
+            f.any_dir = 1;
             launder(&raw mut f);
         }
     }
@@ -367,7 +436,10 @@ unsafe fn consider(c: &Decide, best: &mut Best, object: InodeKey, dentry: u64) {
         } else {
             0
         };
-        if rank > best.rank {
+        // `best.rank` is 0 until a name matched, so only the second name,
+        // the old one of a rename or link, can meet its own rank here.
+        let old_by_place = f.any_dir == 0;
+        if rank > best.rank || (rank != 0 && rank == best.rank && old_by_place) {
             *best = Best {
                 rank,
                 rule_idx: if p.deny != NO_RULE { p.deny } else { p.allow },
@@ -530,8 +602,8 @@ pub struct HookArgs {
     /// The existing inode acted on; `NO_INODE` when the operation creates
     /// one (or it could not be read).
     pub object: InodeKey,
-    /// The `struct dentry *` whose name is reported (the new name for a
-    /// create or link); 0 when unknown.
+    /// The `struct dentry *` of the name acted on (the new name for a create
+    /// or link, the existing one for a rename); 0 when unknown.
     pub dentry: u64,
     /// The other name of a two-name operation: the existing name for a
     /// link, the new name for a rename (whose inode, if it has one, is the
@@ -689,17 +761,20 @@ pub unsafe fn policy_hook(a: &HookArgs, lsm: bool) -> i32 {
         // insn"). With two names each is decided by its own inode: a
         // link's `object` is the source's inode, which must not stand for
         // the new name (a source with an `OBJ_CLASS` entry would end the
-        // destination's lookup).
-        let first = if a.other != 0 {
-            dentry_key(a.dentry)
+        // destination's lookup). The new name goes first: `consider` keeps
+        // the first of two that are decided alike, except for an old name
+        // that is guarded for its place.
+        let (one, two) = if hook == hook_bit::INODE_RENAME && a.other != 0 {
+            (a.other, a.dentry)
         } else {
-            a.object
+            (a.dentry, a.other)
         };
+        let first = if two != 0 { dentry_key(one) } else { a.object };
         // SAFETY: the hook's own dentries; `best` is on this stack.
-        unsafe { consider(&ctx, &mut best, first, a.dentry) };
-        if a.other != 0 {
+        unsafe { consider(&ctx, &mut best, first, one) };
+        if two != 0 {
             // SAFETY: as above.
-            unsafe { consider(&ctx, &mut best, dentry_key(a.other), a.other) };
+            unsafe { consider(&ctx, &mut best, dentry_key(two), two) };
         }
     }
     let (rule_idx, act, md, via, class) = match best.rank {
@@ -735,8 +810,17 @@ pub unsafe fn policy_hook(a: &HookArgs, lsm: bool) -> i32 {
         EFF_AUDIT
     };
 
-    if let Some(mut ev) = reserve::<RawPolicyMatch>(drop_idx::POLICY_MATCH) {
+    if let Some(mut ev) = EVENTS.reserve_untyped::<RawPolicyMatch>(0) {
         let r = ev.as_mut_ptr();
+        // SAFETY: the reservation is `size_of::<RawPolicyMatch>()` writable
+        // bytes, as is `ZERO`; every field is valid all-zero.
+        unsafe {
+            bpf_probe_read_kernel(
+                r.cast(),
+                size_of::<RawPolicyMatch>() as u32,
+                ZERO.as_ptr().cast(),
+            )
+        };
         // SAFETY: as for `tags` above.
         let mut l = unsafe { lineage_get(task).map_or(EMPTY, |p| *p) };
         // The tags the rule was picked by, whatever the lineage holds now.
@@ -750,6 +834,7 @@ pub unsafe fn policy_hook(a: &HookArgs, lsm: bool) -> i32 {
                 task as u64,
                 &l,
             );
+            stamp_seq(&raw mut (*r).hdr);
             (*r).rule_idx = rule_idx;
             (*r).class_id = class;
             (*r).action = act;
@@ -769,8 +854,11 @@ pub unsafe fn policy_hook(a: &HookArgs, lsm: bool) -> i32 {
             if let Some(name) = rd::<u64>(best.dentry, &OFF_DENTRY_NAME) {
                 bpf_probe_read_kernel_str((&raw mut (*r).path).cast(), PATH_LEN, name as *const _);
             }
+            (*r).dir_info = dir_names(&raw mut (*r).dirs, best.dentry);
         }
         ev.submit(0);
+    } else {
+        count_drop(drop_idx::POLICY_MATCH);
     }
     if effective == EFF_DENIED { -EACCES } else { 0 }
 }

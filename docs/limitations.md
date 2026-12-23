@@ -638,8 +638,42 @@ lines (`lineage.burst`). It never denies.
   under `persist.php` is recorded with `file.path` `zz.ini` and no
   `file.directory` (seen in `web_app_credentials`, 2026-12-09). The rule,
   class, hook, process and lineage are complete; the FIM set `php` gives
-  the full path. The same holds for every `persist.repo-*` record: it says
-  `pre-commit` or `.mcp.json`, not in which repository.
+  the full path. The same holds for every `persist.repo-*` record. Where
+  such a file is, is in `lineage.fs_directory`:
+  - **It is not a path of the host.** `path` runs from the root of the
+    filesystem the file is on, without the mountpoint and without a leading
+    `/`: a hook in `/home/u/api` with `/home` mounted reads
+    `u/api/.git/hooks`. A repository that is itself a mountpoint, as a
+    volume in a container often is, reads `.git/hooks`, which does not name
+    it. `.` is the root of the filesystem. A container's own path is not in
+    it, only the filesystem's. btrfs subvolumes are part of it. Two
+    filesystems can give the same path: `file.device` in the same event tells
+    them apart, unless it is `0`, for a name that had no file yet.
+  - **On overlayfs one operation can leave two records.** One has the path
+    in the merged tree. The kernel then does the same on the storage layer,
+    which leaves a second one with the path of the storage directory, often
+    cut. Seen on 6.18 for a write, a rename and a link.
+  - **It can be cut.** `truncated` is true when directories above `path` are
+    missing: the kernel sends the nearest 8 names, fewer once they pass 256
+    bytes together, and ends at one it cannot read. When it can read none,
+    the field is absent. A name shown is whole up to 255 bytes, the limit of
+    most Linux filesystems. Of a longer one, which a filesystem that stores
+    names as UTF-16 can have, only the first 255 bytes are there, and
+    `truncated` does not say so.
+  - **It is read without a lock** while the operation runs. A directory
+    renamed at that moment can be in it under its old name, its new one or
+    parts of both.
+  - The names are the writing process's choice. JSON escapes the control
+    characters in them and `trueroot explain` prints them escaped; bytes that
+    are not UTF-8 read as U+FFFD.
+  - **A rename or a link has the directory of one name**, the one the record
+    is about (see "One `RawPolicyMatch` per open" below). A hook moved from
+    one repository to another is recorded in the one that received it, and
+    nothing in the record names the one it came from. A file that is guarded
+    for its place and moved onto such a name is recorded where it was, and
+    nothing in the record names the repository that received it:
+    `~/.mcp.json` moved to `~/api/.mcp.json`, or a key moved to
+    `.git/hooks/pre-commit`.
 - **The default policy fits `NAMED` on hosts with at most 19 homes (G-26).**
   A file entry that does not exist gets one `NAMED` entry per home whose
   parent directory exists. With the shipped default that is 21 per empty
@@ -695,7 +729,16 @@ lines (`lineage.burst`). It never denies.
 - **One `RawPolicyMatch` per open, from the deciding entry only.** An audit
   rule shadowed by another rule's decision on the same open (for example an
   enforce deny) reports no match. A rename or link is decided on both of
-  its names, and only the name with the strictest decision is reported.
+  its names, and only the name with the strictest decision is reported. When
+  both are decided alike and the old name is guarded in any directory, as
+  those of `persist.repo-*` are, the new name is reported; `file.inode` and
+  `file.device` are then those of the file a move replaced, or `0` when
+  there was none. An old name that is guarded for its place, by a path or a
+  directory in the policy, is reported itself, with the inode of the file
+  that was moved or linked: a key moved or hard-linked to `.mcp.json` is
+  recorded as the key, and the record does not say where it went. A key
+  exchanged with a `.mcp.json` leaves two such records at T2, and both name
+  the key.
 
 ## Launch guard
 

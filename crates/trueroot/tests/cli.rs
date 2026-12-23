@@ -16,8 +16,8 @@ use trueroot::{
     store::{Store, StoreConfig},
 };
 use trueroot_events::{
-    ArgvSource, Coverage, EntityId, Event, EventId, GuardInfo, Lineage, MatchKind, Mode, Parent,
-    Process, SelfProtInfo, Tag, TagOrigin,
+    ArgvSource, Coverage, EntityId, Event, EventId, FsDirectory, GuardInfo, Lineage, MatchKind,
+    Mode, Parent, Process, SelfProtInfo, Tag, TagOrigin,
     ecs::{AvAction, Effective, File, FileHash, Rule, Scan},
 };
 
@@ -1250,6 +1250,30 @@ fn explain_renders_launch_guard_and_self_protection() {
         Effective::Denied,
         lin,
     ));
+    // A file guarded by name: where it is, and whether that is all of the
+    // path. The process chose the names.
+    let by_name = [false, true].map(|truncated| {
+        let mut lin = Lineage::new(vec![Tag::Agent]);
+        lin.fs_directory = Some(FsDirectory {
+            path: "src/a\x1b]0;x\n/.git/hooks".into(),
+            truncated,
+        });
+        let id = EventId::new_at(at("12:00:07"));
+        h.submit(Event::policy_match(
+            at("12:00:07"),
+            id,
+            agent(),
+            None,
+            File {
+                path: "pre-commit".into(),
+                ..File::default()
+            },
+            rule("persist.repo-hooks.agent"),
+            Effective::Audit,
+            lin,
+        ));
+        id
+    });
     store.flush();
     drop(store);
 
@@ -1294,6 +1318,17 @@ fn explain_renders_launch_guard_and_self_protection() {
         "  directory: /home/u/.config/systemd/user\n",
     ] {
         assert!(s.contains(line), "missing {line:?} in:\n{s}");
+    }
+
+    for (id, what) in by_name.iter().zip([
+        "from the root of its filesystem",
+        "cut: there are more directories above",
+    ]) {
+        let out = env.trueroot(&["explain", &id.to_string()]);
+        assert_eq!(code(&out), 0, "{}", stderr(&out));
+        let s = stdout(&out);
+        let line = format!("  fs directory: src/a\\u{{1b}}]0;x\\u{{a}}/.git/hooks ({what})\n");
+        assert!(s.contains(&line), "missing {line:?} in:\n{s}");
     }
 }
 

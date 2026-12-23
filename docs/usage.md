@@ -199,6 +199,11 @@ Tags
   AGENT
 ```
 
+A file guarded by name in any directory, such as a git hook, has a bare name
+in `file:`. An `fs directory:` line then says where it is on its filesystem
+(`u/api/.git/hooks (from the root of its filesystem)`), or marks the path as
+cut. See `lineage.fs_directory` in [limitations.md](limitations.md).
+
 ## Collect a support bundle
 
 For a bug report, or a first look at a suspicious host:

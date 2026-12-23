@@ -619,8 +619,10 @@ pub const KIND_DNS_LEARN: u16 = 10;
 /// slice 4: `TaskLineage.web_session` grows every record's header by 16.
 /// 4 since EDR item 4: `EventHeader.seq` (the former `_pad`) carries the
 /// ring sequence. The layout is that of 3, whose `seq` is padding.
-/// 5 since `RawExec` ends in `loginuid` and `sessionid`; every other record
-/// is that of 4.
+/// 5 since `RawExec` ends in `loginuid` and `sessionid`, and
+/// `RawPolicyMatch` in `dirs`; every other record is that of 4. `dirs` came
+/// later than the login, with no release between them: a policy match of the
+/// length before it still decodes, whatever its version.
 pub const RAW_VERSION: u16 = 5;
 
 /// The per-CPU ring sequence in `EventHeader.seq` (EDR item 4):
@@ -678,6 +680,25 @@ pub const fn dir_word(name: &[u8]) -> Option<u64> {
         i += 1;
     }
     Some(u64::from_ne_bytes(w))
+}
+
+/// `RawPolicyMatch.dirs`: the names of the directories the file is in, each
+/// with its NUL, nearest first. A name is written whole, or its first 255
+/// bytes when it is longer, or not at all.
+pub mod dirs {
+    /// Most names one record holds.
+    pub const LEVELS: u32 = 8;
+    /// The longest name (`NAME_MAX`) and its NUL.
+    pub const NAME: usize = 256;
+    /// A name is added while fewer than [`NAME`] bytes are used, so there is
+    /// always room for all of it.
+    pub const LEN: usize = 2 * NAME;
+    /// `RawPolicyMatch.dir_info`: how many names there are.
+    pub const COUNT: u32 = 0xff;
+    /// `RawPolicyMatch.dir_info`: the last name is directly in the root of
+    /// the filesystem. Without it there are directories above that are not
+    /// in the record.
+    pub const ROOT: u32 = 1 << 8;
 }
 
 /// `RuleSet.suffix` fields.
@@ -936,12 +957,16 @@ pub struct RawPolicyMatch {
     pub policy_gen: u32,
     /// The [`hook_bit`] the match was made on; 0 is `file_open`.
     pub hook: u32,
-    pub _pad2: u32,
+    /// [`dirs`]`::COUNT` and [`dirs`]`::ROOT`; 0 when no directory could be
+    /// read, and from a program that has no `dirs`.
+    pub dir_info: u32,
     pub opener: InodeKey,
     pub object: InodeKey,
     /// The directory the name is in, for a hook that has one; else zero.
     pub parent: InodeKey,
     pub path: [u8; 256],
+    /// The directories above `path` as the kernel names them ([`dirs`]).
+    pub dirs: [u8; dirs::LEN],
 }
 
 /// One launch-guard decision: an agent CLI started with a permission-skip

@@ -23,13 +23,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use trueroot_common::{
     AUDIT_UNSET, EventHeader, InodeKey, RawAvHit, RawExec, RawExit, RawFork, RawLaunchGuard,
-    RawPolicyMatch, RawSelfProtection, SessionRef, av_hit_kind, guard_flag, hook_bit, match_kind,
-    self_flag, self_hook, self_proc, self_signal_stops, tags as tagbits,
+    RawPolicyMatch, RawSelfProtection, SessionRef, av_hit_kind, dirs, guard_flag, hook_bit,
+    match_kind, self_flag, self_hook, self_proc, self_signal_stops, tags as tagbits,
 };
 use trueroot_events::{
-    ArgvSource, AuditUser, AvAction, Effective, EntityId, Event, EventId, File, GuardInfo, Lineage,
-    MatchKind, Mode, Opener, Parent, Process, Rule, Scan, SelfProtInfo, Tag, TagOrigin, User,
-    severity,
+    ArgvSource, AuditUser, AvAction, Effective, EntityId, Event, EventId, File, FsDirectory,
+    GuardInfo, Lineage, MatchKind, Mode, Opener, Parent, Process, Rule, Scan, SelfProtInfo, Tag,
+    TagOrigin, User, severity,
 };
 use trueroot_policy::{SELF_CLASS, SELF_RULE};
 // W4 (network).
@@ -194,6 +194,32 @@ fn login(raw: &RawExec) -> Option<AuditUser> {
 fn cstr(bytes: &[u8]) -> String {
     let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
     String::from_utf8_lossy(&bytes[..end]).into_owned()
+}
+
+/// Where a policy match's file is on its filesystem: `None` when the kernel
+/// read no directory. A name that is not there although `dir_info` counts it
+/// ends the path as one the kernel could not read does.
+fn fs_directory(m: &RawPolicyMatch) -> Option<FsDirectory> {
+    let count = (m.dir_info & dirs::COUNT) as usize;
+    let mut names: Vec<_> = m
+        .dirs
+        .split_inclusive(|&b| b == 0)
+        .take(count)
+        .take_while(|n| n.len() > 1 && n.ends_with(&[0]))
+        .map(cstr)
+        .collect();
+    let truncated = m.dir_info & dirs::ROOT == 0 || names.len() < count;
+    if names.is_empty() {
+        return (!truncated).then(|| FsDirectory {
+            path: ".".into(),
+            truncated,
+        });
+    }
+    names.reverse();
+    Some(FsDirectory {
+        path: names.join("/"),
+        truncated,
+    })
 }
 
 fn kind_of(raw: u32) -> Option<MatchKind> {
@@ -1061,6 +1087,11 @@ impl EntityCache {
                     None => name,
                 }
             });
+        // A file guarded by name in any directory: compile knows neither it
+        // nor its directory, so `path` is a bare name.
+        if directory.is_none() && n.is_none_or(|n| !n.paths.contains_key(&m.object)) {
+            lineage.fs_directory = fs_directory(m);
+        }
         // Spec P4: every policy_match says what was decided, by which rule,
         // on which class, in which mode.
         lineage.reason = Some(match (problem, effective) {
