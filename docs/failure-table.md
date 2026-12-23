@@ -142,7 +142,8 @@ Still undetected:
 
 **Self-protection (W1).** At T2, a lineage tagged `AGENT`, `PKG_INSTALL`,
 `AGENT_UNSAFE_LAUNCH` or `ORPHAN_OF` (not `PKG_MANAGER` or the web tags;
-the self class's rule) is refused, with `EPERM`, any signal but 0 to the
+the self class's rule; the mask also holds `HANDOFF`, which nothing sets
+yet, so no test covers it) is refused, with `EPERM`, any signal but 0 to the
 daemon (`task_kill`), any ptrace access to it, including opens of
 `/proc/<pid>/mem` (`ptrace_access_check`; that open fails with `EACCES`),
 an open of its `/proc/<pid>/` or `task/<tid>/` `environ`, `maps`, `smaps`,
@@ -184,7 +185,10 @@ kernel-code hooks are not attached (`self_protection.state` is `off` with
 the reason); the file class still reports through the inode twins. Not
 stopped:
 
-- untagged root, which is the root tamper row above;
+- untagged root, which is the root tamper row above. Its module, kexec and
+  kernel-type BPF program loads and its signals that stop the daemon go
+  ahead and are recorded (`record_only`, `selfprot_untagged_recorded`);
+  records over the budget are counted in `drops.record_only_limited`;
 - a tagged process asking PID 1 to stop the unit (`systemctl stop
   trueroot`): systemd, not the tagged process, sends the signal;
 - anything while the heartbeat is stale: enforcement falls open, and so does

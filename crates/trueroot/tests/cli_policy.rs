@@ -191,7 +191,9 @@ fn shipped_policy_has_the_pkg_install_egress_rule() {
     assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
 
     let p = trueroot_policy::parse(SHIPPED).unwrap();
-    assert_eq!(p.egress.len(), 1, "{:?}", p.egress);
+    // Beside it, `handoff-egress` (HANDOFF, loopback only, audit).
+    assert_eq!(p.egress.len(), 2, "{:?}", p.egress);
+    assert_eq!(p.egress[1].id, "handoff-egress");
     let r = &p.egress[0];
     assert_eq!(r.id, "pkg-install-egress");
     assert_eq!(r.tags, vec![trueroot_events::Tag::PkgInstall]);

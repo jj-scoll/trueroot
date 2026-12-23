@@ -162,6 +162,7 @@ impl DropCounters {
             ancestor_walk_truncated: self.sum(drop_idx::ANCESTOR_WALK_TRUNCATED),
             dir_walk_truncated: self.sum(drop_idx::DIR_WALK_TRUNCATED),
             file_change: self.sum(drop_idx::FILE_CHANGE),
+            record_only_limited: self.sum(drop_idx::RECORD_ONLY_LIMITED),
             // Not a kernel counter: the ring reader's (`RingReader::seq_gap`).
             seq_gap: 0,
         }

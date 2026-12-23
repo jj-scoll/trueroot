@@ -1,0 +1,12 @@
+# The root decoder that Wazuh documents for custom content: it parses each
+# event as JSON for the decoders below it. A space has one; skip this file if
+# your custom space already has a root decoder of this name.
+name: decoder/core-wazuh-message/0
+enabled: true
+metadata:
+  title: Wazuh message decoder
+  author: trueroot
+  description: Parses the event as JSON for the decoders below.
+normalize:
+  - map:
+      - _tmp_json: parse_json($event.original)

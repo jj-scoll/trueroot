@@ -79,11 +79,12 @@ pub fn render(e: &Event) -> String {
     );
     let _ = writeln!(
         out,
-        "                        guard_scan_incomplete {} guard_argv_unreadable {} ancestor_walk_truncated {} dir_walk_truncated {}",
+        "                        guard_scan_incomplete {} guard_argv_unreadable {} ancestor_walk_truncated {} dir_walk_truncated {} record_only_limited {}",
         k.guard_scan_incomplete,
         k.guard_argv_unreadable,
         k.ancestor_walk_truncated,
-        k.dir_walk_truncated
+        k.dir_walk_truncated,
+        k.record_only_limited
     );
     let _ = writeln!(
         out,

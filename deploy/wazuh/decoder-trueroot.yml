@@ -1,0 +1,61 @@
+# trueroot's forward feed (Wazuh 5.0). The Wazuh schema has no lineage.*, so
+# only the reason and the tags are mapped from it; the rest of lineage stays
+# in event.original, which holds the line as trueroot wrote it.
+name: decoder/trueroot/0
+enabled: true
+metadata:
+  title: trueroot decoder
+  author: trueroot
+  description: Alerts and coverage reports from trueroot's forward feed.
+parents:
+  - decoder/core-wazuh-message/0
+check: $_tmp_json.agent.type == "trueroot" AND exists($_tmp_json.lineage.schema_version)
+normalize:
+  - map:
+      - event.dataset: trueroot
+      - event.id: $_tmp_json.event.id
+      - event.created: $_tmp_json.@timestamp
+      - event.kind: $_tmp_json.event.kind
+      - event.category: $_tmp_json.event.category
+      - event.type: $_tmp_json.event.type
+      - event.action: $_tmp_json.event.action
+      - event.outcome: $_tmp_json.event.outcome
+      - event.severity: $_tmp_json.event.severity
+      - event.reason: $_tmp_json.lineage.reason
+      - tags: $_tmp_json.lineage.tags
+      - host.name: $_tmp_json.host.name
+      - host.id: $_tmp_json.host.id
+      - host.architecture: $_tmp_json.host.architecture
+      - host.os.kernel: $_tmp_json.host.os.kernel
+      - agent.type: $_tmp_json.agent.type
+      - agent.version: $_tmp_json.agent.version
+      - rule.id: $_tmp_json.rule.id
+      - rule.name: $_tmp_json.rule.name
+      - rule.ruleset: $_tmp_json.rule.ruleset
+      - threat.technique.id: $_tmp_json.threat.technique.id
+      - threat.technique.subtechnique.id: $_tmp_json.threat.technique.subtechnique.id
+      - process.entity_id: $_tmp_json.process.entity_id
+      - process.pid: $_tmp_json.process.pid
+      - process.executable: $_tmp_json.process.executable
+      - process.args: $_tmp_json.process.args
+      - process.parent.entity_id: $_tmp_json.process.parent.entity_id
+      - process.parent.pid: $_tmp_json.process.parent.pid
+      - user.id: $_tmp_json.user.id
+      - user.effective.id: $_tmp_json.user.effective.id
+      - file.path: $_tmp_json.file.path
+      - file.directory: $_tmp_json.file.directory
+      - file.target_path: $_tmp_json.file.target_path
+      - file.type: $_tmp_json.file.type
+      - file.mode: $_tmp_json.file.mode
+      - file.uid: $_tmp_json.file.uid
+      - file.gid: $_tmp_json.file.gid
+      - file.size: $_tmp_json.file.size
+      - file.inode: $_tmp_json.file.inode
+      - file.device: $_tmp_json.file.device
+      - file.hash.sha256: $_tmp_json.file.hash.sha256
+      - destination.ip: $_tmp_json.destination.ip
+      - destination.port: $_tmp_json.destination.port
+      - destination.domain: $_tmp_json.destination.domain
+      - network.transport: $_tmp_json.network.transport
+      - network.type: $_tmp_json.network.type
+      - network.direction: $_tmp_json.network.direction
