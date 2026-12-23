@@ -1919,12 +1919,19 @@ File integrity (W3) is off unless `fim_enabled = true`.
   `EPERM` to every process, root included, until an admin lowers it.
 - **A slow rename is reported late, and without its process.** The hook
   reports a rename before the filesystem does it, so file integrity waits a
-  second for it to be done. One that is not done by then has failed or still
-  runs, and nothing tells which: it is counted in `status.json` as
-  `fim.lost.rename_unfinished`, coverage is `degraded`, and about a minute
-  later a scan reports what changed, or nothing when the rename failed. A
-  rename still not done at that scan is left to the next one (a day by
-  default, or `trueroot fim scan`).
+  second for it to be done. One that is not done by then has failed, was
+  undone or still runs, and nothing tells which: it is counted in
+  `status.json` as `fim.lost.rename_unfinished`, coverage is `degraded`, and
+  about a minute later a scan reports what changed, or nothing when nothing
+  did. A file that was replaced and put back before that scan is counted but
+  not named. A rename still not done at that scan is left to the next one (a
+  day by default, or `trueroot fim scan`). A package manager's slow rename
+  is judged with its process when the package manager exits, as its other
+  changes are.
+- **Renames that keep failing keep coverage `degraded`.** Each one in a
+  watched directory does so for about a minute, also in a user's own
+  directory such as `~/.ssh`. A rising `fim.lost.rename_unfinished` with no
+  other `fim.lost` reason rising says that this is the cause.
 - **Only `security.*` extended attributes are tracked.** A file's
   `security.*` attributes (capabilities, SELinux label, IMA and EVM) are
   part of its state, so adding, changing or removing one is a change.
