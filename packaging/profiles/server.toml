@@ -1,6 +1,7 @@
 # trueroot server profile: a small Linux server, watched but never blocked.
 #
-# Install (as root; trueroot refuses rule files that anyone else could
+# From a release archive: ./install.sh --config profiles/server.toml
+# By hand (as root; trueroot refuses rule files that anyone else could
 # change):
 #   install -D -m 0644 -o root -g root server.toml /etc/trueroot/config.toml
 #   the Sigma packs (crates/trueroot/assets/sigma/ in the source tree) to
@@ -81,9 +82,12 @@ av_watch_dirs = [
 # 1.5 KB.
 
 # Local history, which `trueroot explain`, `coverage` and `plan` read. 1 GiB
-# holds about 650,000 processes: a week at one process a second, or the full 30
-# days (`retention_days`, the default) at a quarter of that. History is deleted
-# in whole days and never the current day, so one very busy day can go over.
+# keeps an eighth for alerts and holds about 570,000 processes: six days at one
+# process a second, or the full 30 days (`retention_days`, the default) at a
+# fifth of that. History is deleted in whole days. If the current day alone
+# fills it, telemetry stops first and alerts go on. A long read during heavy
+# writing can make it take almost twice this for a moment (docs/limitations.md,
+# Event store).
 store_max_bytes = 1073741824 # 1 GiB (default 2 GiB)
 
 # The full local feed: every event, for at most three days

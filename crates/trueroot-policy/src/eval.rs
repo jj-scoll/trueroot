@@ -1,6 +1,9 @@
 //! The reference evaluator. The kernel walker (Task 13) must match it.
 
-use trueroot_common::{InodeKey, MAX_RULES_PER_CLASS, NameKey, SUFFIX_DEV, SUFFIX_MAX_LEN, suffix};
+use trueroot_common::{
+    ANY_DIR_CHILD_DEV, ANY_DIR_DEV, CLASS_EXCLUDED, InodeKey, MAX_RULES_PER_CLASS, NameKey,
+    SUFFIX_DEV, SUFFIX_MAX_LEN, dir_word, suffix,
+};
 use trueroot_events::Mode;
 
 use crate::compile::CompiledPolicy;
@@ -129,6 +132,38 @@ fn suffix_hit(c: &CompiledPolicy, word: u32, name: &str) -> bool {
         key.name[..l].copy_from_slice(&b[b.len() - l..]);
         c.named.iter().any(|&(k, _)| k == key)
     })
+}
+
+/// The class whose `names` hold `path` (absolute), for a file no class holds
+/// by its inode, its directory's or an absent file's name: the kernel looks
+/// `names` up last, and only for a write or a change of names. In order, the
+/// name with its directory's name, the name alone, and the directory with
+/// its parent's name; the first row found decides, an excluded one as "no
+/// class".
+pub fn class_in_any_dir(c: &CompiledPolicy, path: &str) -> Option<u32> {
+    let mut up = path.rsplit('/');
+    let mut part = || up.next().unwrap_or("").as_bytes();
+    let (name, parent, grandparent) = (part(), part(), part());
+    let row = |dev, ino, name: &[u8]| {
+        let mut key = NameKey {
+            dir: InodeKey { dev, ino },
+            name: [0; 32],
+        };
+        // As the kernel's string read: at most 31 bytes and a NUL.
+        let n = name.len().min(31);
+        key.name[..n].copy_from_slice(&name[..n]);
+        c.any_dir.iter().find(|(k, _)| *k == key).map(|&(_, id)| id)
+    };
+    row(ANY_DIR_DEV, dir_word(parent).unwrap_or(0), name)
+        .or_else(|| row(ANY_DIR_DEV, 0, name))
+        .or_else(|| {
+            row(
+                ANY_DIR_CHILD_DEV,
+                dir_word(grandparent).unwrap_or(0),
+                parent,
+            )
+        })
+        .filter(|&id| id != CLASS_EXCLUDED)
 }
 
 /// Issue #83 (B2), as the kernel's untagged branch: the rule a `file_open`

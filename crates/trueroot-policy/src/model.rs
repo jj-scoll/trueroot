@@ -137,6 +137,60 @@ pub struct ObjectClass {
     /// or NUL; matched case-sensitively against the end of the name.
     #[serde(default)]
     pub suffixes: Vec<String>,
+    /// Version 2: names guarded in every directory, for files whose
+    /// location cannot be listed (a repository's). `file` is that name
+    /// anywhere, `dir/file` that name in a directory called `dir`, and
+    /// `dir/sub/` every name directly in a `sub` that is in a `dir`, and
+    /// `sub` itself when it is renamed or linked into place. Literal and
+    /// case-sensitive. A path any class guards by `paths` stays in that
+    /// class. `paths` must then be there and empty (`paths = []`), and
+    /// `exclude` holds plain file names, left out of the `dir/sub/` entries
+    /// of every class.
+    #[serde(default)]
+    pub names: Vec<String>,
+}
+
+/// One `names` entry, split. [`parse_name`] makes it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AnyDirName<'a> {
+    /// `file`
+    File(&'a str),
+    /// `dir/file`
+    In(&'a str, &'a str),
+    /// `dir/sub/`
+    Children(&'a str, &'a str),
+}
+
+/// Split a `names` entry, or say what is wrong with it.
+pub fn parse_name(entry: &str) -> Result<AnyDirName<'_>, &'static str> {
+    if entry.contains(['*', '?', '[', ']', '\0']) {
+        return Err("contains a glob character or NUL; names are literal");
+    }
+    let parts: Vec<&str> = entry.split('/').collect();
+    let name = match parts[..] {
+        [file] => AnyDirName::File(file),
+        [dir, sub, ""] => AnyDirName::Children(dir, sub),
+        [dir, file] => AnyDirName::In(dir, file),
+        _ => return Err("is not file, dir/file or dir/sub/"),
+    };
+    let (dir, last) = match name {
+        AnyDirName::File(f) => (None, f),
+        AnyDirName::In(d, n) | AnyDirName::Children(d, n) => (Some(d), n),
+    };
+    if [dir.unwrap_or("x"), last]
+        .iter()
+        .any(|c| matches!(*c, "" | "." | ".." | "~"))
+    {
+        return Err("is not file, dir/file or dir/sub/");
+    }
+    if dir.is_some_and(|d| d.len() > trueroot_common::DIR_WORD_LEN) {
+        return Err("has a directory name longer than 8 bytes");
+    }
+    // One less than a `NameKey` name holds: the kernel cuts a longer name to 31.
+    if last.len() > 30 {
+        return Err("has a name longer than 30 bytes");
+    }
+    Ok(name)
 }
 
 /// `hooks = ["write"]`.

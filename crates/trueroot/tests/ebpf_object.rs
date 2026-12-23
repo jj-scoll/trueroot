@@ -27,8 +27,8 @@ fn object_declares_every_contract_map() {
     // 49 + LAUNCH_UNITS_A/B (K2 6(b)) + WEB_UNITS (web-runtime slice 4)
     // + SEQ (EDR item 4) + SELF_SEEN (self-protection
     // relief iii-b) + UNTAGGED_OBJ_A/B (issue #83) + XCOUNT (item 8 C)
-    // + AV_DENY, AV_CONFIG and AV_DROPS (W2).
-    assert_eq!(maps::ALL.len(), 60);
+    // + AV_DENY, AV_CONFIG and AV_DROPS (W2) + ANY_DIR_A/B (W1 open item 7).
+    assert_eq!(maps::ALL.len(), 62);
     assert!(maps::ALL.contains(&maps::XCOUNT));
     assert!(maps::ALL.contains(&maps::SELF_SEEN));
     assert!(maps::ALL.contains(&maps::WEB_UNITS));

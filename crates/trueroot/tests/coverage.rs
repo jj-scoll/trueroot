@@ -58,6 +58,47 @@ fn drop_increase_emits_immediately() {
     assert!(t.tick(s).is_some(), "a userspace drop emits at once too");
 }
 
+/// A full store refuses events for as long as the load lasts, up to a
+/// whole day. That state is reported at once, then every interval: a coverage
+/// event a second would fill the space the store keeps for alerts.
+#[test]
+fn losses_of_a_full_store_wait_for_the_interval() {
+    let (mut t, clock) = tracker();
+    assert!(t.tick(t2()).is_some());
+    let mut s = t2();
+    (s.store_degraded, s.store_full) = (true, true);
+    let mut events = Vec::new();
+    for second in 1..=600 {
+        advance(&clock, 1);
+        s.userspace_drops.telemetry += 1;
+        s.kernel_drops.exec += 1;
+        s.scanner_degraded += 1;
+        if let Some(e) = t.tick(s.clone()) {
+            assert_eq!(cov(&e).status, CoverageStatus::Degraded);
+            assert_eq!(cov(&e).userspace_drops, s.userspace_drops);
+            events.push(second);
+        }
+    }
+    assert_eq!(events, [1, 61, 121, 181, 241, 301, 361, 421, 481, 541]);
+
+    // The first lost alert is news, the next ones are not.
+    s.userspace_drops.alerts = 1;
+    let e = t.tick(s.clone()).expect("the first lost alert is reported");
+    assert_eq!(cov(&e).userspace_drops.alerts, 1);
+    advance(&clock, 1);
+    s.userspace_drops.alerts = 2;
+    assert!(t.tick(s.clone()).is_none(), "the second waits");
+    // So is any change of state.
+    s.policy_generation += 1;
+    assert!(t.tick(s.clone()).is_some());
+    advance(&clock, 1);
+    (s.store_degraded, s.store_full) = (false, false);
+    assert!(t.tick(s.clone()).is_some(), "the end of it");
+    advance(&clock, 1);
+    s.userspace_drops.telemetry += 1;
+    assert!(t.tick(s).is_some(), "a new drop emits at once again");
+}
+
 /// Each Phase 2 kernel drop counter (W1 guard and walk counters, W3
 /// `file_change`) is in the tracker's new-drops comparison: an increase
 /// emits at once and that event reads `degraded`.
@@ -164,9 +205,7 @@ fn scan_backlog_absent_not_zero() {
 fn permanent_gaps_name_the_w1_gaps() {
     let has = |needle: &str| PERMANENT_GAPS.iter().any(|g| g.contains(needle));
     for needle in [
-        ".git/hooks",
-        ".claude/",
-        ".mcp.json",
+        "core.hooksPath",
         ".cursor/",
         "/proc/<pid>/mem",
         "environ",
@@ -178,6 +217,10 @@ fn permanent_gaps_name_the_w1_gaps() {
             has(needle),
             "no permanent gap names {needle:?}: {PERMANENT_GAPS:?}"
         );
+    }
+    // Recorded since the persist.repo-* classes.
+    for covered in [".git/hooks", ".mcp.json", ".git/config", ".claude/settings"] {
+        assert!(!has(covered), "{covered:?}: {PERMANENT_GAPS:?}");
     }
 }
 
@@ -719,6 +762,7 @@ mod daemon_side {
         status.store = st;
         let snap = snapshot_from_status(&status, (0, 0), vec![], Enforce::Off);
         assert!(snap.store_degraded, "never-opened store is degraded");
+        assert!(!snap.store_full, "and there is no space in it to save");
         let mut t = CoverageTracker::new(INTERVAL, clock());
         let e = t.tick(snap).unwrap();
         assert_eq!(cov(&e).status, CoverageStatus::Degraded);
@@ -1078,7 +1122,8 @@ mod daemon_side {
     fn store_degraded_flag_passes_through() {
         let mut s = open_status();
         s.store.degraded = true;
-        assert!(snapshot_from_status(&s, (0, 0), vec![], Enforce::Off).store_degraded);
+        let snap = snapshot_from_status(&s, (0, 0), vec![], Enforce::Off);
+        assert!(snap.store_degraded && snap.store_full);
     }
 
     /// W6: the forward feed's drops are alerts the feed did not get; the

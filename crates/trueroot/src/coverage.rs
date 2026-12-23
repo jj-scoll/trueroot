@@ -2,12 +2,13 @@
 //! see. [`CoverageTracker::tick`] turns a [`Snapshot`] of the daemon's
 //! counters into a `coverage` event every `coverage_interval_s`, and at once
 //! when the tier, a drop counter, a hook failure, the policy generation or
-//! detection's rule failures change, or a tamper is newly detected.
+//! detection's rule failures change, or a tamper is newly detected. While the
+//! store is full, a drop counter that goes on rising waits for the interval.
 //!
-//! Known limit (Task 10 review M-5): `store_degraded` is set on ENOSPC and
-//! may stay set until the next UTC day when today's file alone fills the
-//! disk, because nothing older can be swept. Coverage reports it for as long
-//! as the store does, so a full disk reads `degraded` until midnight UTC.
+//! Known limit (Task 10 review M-5): `store_degraded` is set at the store's
+//! size limit and on ENOSPC, and stays set until a store sweep finds room
+//! again: after the size limit usually on the next UTC day, on a disk that
+//! stays full for longer. Coverage reports it for as long as the store does.
 
 use std::sync::Arc;
 use std::sync::mpsc::{SyncSender, TrySendError};
@@ -41,7 +42,8 @@ pub const PERMANENT_GAPS: &[&str] = &[
     "gpg-agent socket",
     "ssh-agent socket",
     "Secret Service keyring (gh token, Docker credentials)",
-    "per-repository persistence (.git/hooks, project .claude/, .mcp.json, .cursor/)",
+    "per-repository persistence outside the persist.repo-* names or through git \
+     (core.hooksPath, .husky/, the rest of .cursor/)",
     "/proc/<pid>/mem and environ of processes other than the daemon",
     "interpreter-run consumers of except_openers",
     "a bind mount over a guarded directory",
@@ -68,7 +70,10 @@ pub struct Snapshot {
     pub hooks_failed: Vec<HookFailure>,
     pub kernel_drops: KernelDrops,
     pub userspace_drops: UserspaceDrops,
+    /// The store does not take telemetry, or never opened.
     pub store_degraded: bool,
+    /// The store is open and refuses telemetry (size limit or full disk).
+    pub store_full: bool,
     /// Passed through verbatim: the daemon fills it from the applied
     /// policy, clamped (`snapshot_from_status`).
     pub objects: Vec<ObjectCoverage>,
@@ -243,6 +248,7 @@ struct Last {
     failed: Vec<String>,
     generation: u64,
     store_degraded: bool,
+    store_full: bool,
     /// Detection's standing failures: `(rules_failed, load_error)`.
     detection_failures: Option<(u64, bool)>,
     scan_backlog: Option<u64>,
@@ -322,14 +328,15 @@ impl CoverageTracker {
             .collect();
         // W4: a network loss counter that rose, or a changed network state,
         // makes an event due. Neither degrades the status by itself.
-        let net_due = {
+        let (net_loss, net_due) = {
             let zero = NetDrops::default();
             let then = self.last.as_ref().and_then(|l| l.network.as_ref());
             let rose = snapshot
                 .network
                 .as_ref()
                 .is_some_and(|n| net_drops_rose(&n.drops, then.map_or(&zero, |t| &t.drops)));
-            rose || (self.last.is_some() && net_key(snapshot.network.as_ref()) != net_key(then))
+            let changed = net_key(snapshot.network.as_ref()) != net_key(then);
+            (rose, self.last.is_some() && changed)
         };
         // W5: a response block that changed makes an event due; a thaw
         // count above the last emitted one degrades that event.
@@ -366,20 +373,32 @@ impl CoverageTracker {
                     || u.alerts > l.user.alerts
                     || snapshot.scanner_degraded > l.scanner_degraded;
                 let new_failure = failed.iter().any(|h| !l.failed.contains(h));
-                let changed = *k != l.kernel
+                let fim_state = |f: &Option<(String, u64, bool)>| {
+                    f.as_ref().map(|(state, _, ok)| (state.clone(), *ok))
+                };
+                // Loss counters. While the store is full, which the last event
+                // said, they can rise every second for hours, and each event
+                // uses space the store keeps for alerts. So they wait for the
+                // interval, except for the first lost alert.
+                let loss = *k != l.kernel
                     || *u != l.user
+                    || net_loss
+                    || snapshot.scanner_degraded != l.scanner_degraded
+                    || snapshot.skipped_by_size > l.skipped_by_size
+                    || fim.as_ref().map(|f| f.1) != l.fim.as_ref().map(|f| f.1);
+                let loss_waits =
+                    snapshot.store_full && l.store_full && (u.alerts == 0) == (l.user.alerts == 0);
+                let changed = (loss && !loss_waits)
                     || failed != l.failed
                     || snapshot.tier != l.tier
                     || snapshot.policy_generation != l.generation
                     || snapshot.store_degraded != l.store_degraded
                     || detection_failures != l.detection_failures
                     || snapshot.scanner_state != l.scanner_state
-                    || snapshot.scanner_degraded != l.scanner_degraded
-                    || snapshot.skipped_by_size > l.skipped_by_size
                     // A backlog that appears or drains; its size while
                     // non-zero waits for the interval.
                     || snapshot.scan_backlog.map(|n| n == 0) != l.scan_backlog.map(|n| n == 0)
-                    || fim != l.fim
+                    || fim_state(&fim) != fim_state(&l.fim)
                     || integrity_findings != l.integrity_findings
                     || snapshot.cross_hook_unarmed != l.cross_hook_unarmed;
                 let elapsed = now.duration_since(l.at);
@@ -440,6 +459,7 @@ impl CoverageTracker {
             failed,
             generation: snapshot.policy_generation,
             store_degraded: snapshot.store_degraded,
+            store_full: snapshot.store_full,
             detection_failures,
             scan_backlog: snapshot.scan_backlog,
             skipped_by_size: snapshot.skipped_by_size,
@@ -753,7 +773,8 @@ pub fn snapshot_from_status(
                 ),
             // Alerts the store refused, and alerts the forward feed did not
             // get (rate, full, closed, write errors; the store may still
-            // hold those). Coverage lines are never counted in either.
+            // hold those). Coverage lines are never counted in either; the
+            // store has `dropped_coverage` for them, in `status.json` only.
             alerts: status.store.dropped_alerts.saturating_add(
                 status
                     .pipeline
@@ -764,6 +785,7 @@ pub fn snapshot_from_status(
         },
         // A store that never opened has nowhere to write: degraded.
         store_degraded: status.store.degraded || !status.store.open,
+        store_full: status.store.degraded,
         objects: clamp_objects(
             &status.policy.objects,
             &status.tier,

@@ -144,6 +144,16 @@ pub const SCENARIOS: &[Scenario] = &[
         run: persist_path_by_lineage,
     },
     Scenario {
+        name: "persist_repo_files_by_lineage",
+        distros: T2_LEGS,
+        run: persist_repo_files_by_lineage,
+    },
+    Scenario {
+        name: "persist_repo_files_except_git",
+        distros: &["ubuntu2404"],
+        run: persist_repo_files_except_git,
+    },
+    Scenario {
         name: "persist_logs_truncate_by_lineage",
         distros: T2_LEGS,
         run: persist_logs_truncate_by_lineage,
@@ -1768,6 +1778,201 @@ fn persist_path_by_lineage(ctx: &Ctx) -> Result<()> {
     prove_class(ctx, &p)
 }
 
+const REPOS: &str = "/root/trueroot-repos";
+
+/// A record of a `persist.repo-*` class.
+fn on_repo_file(e: &Event) -> bool {
+    is_policy(e)
+        && e.lineage
+            .as_ref()
+            .and_then(|l| l.object_class.as_deref())
+            .is_some_and(|c| c.starts_with("persist.repo-"))
+}
+
+/// `persist.repo-*`: files guarded by name in any directory. An agent and an
+/// install each write a git hook, rename a file over it, hard-link another
+/// into place and write `.mcp.json`, in a repository the policy names
+/// nowhere, and `.git/config` and the project's `.claude/settings.json`;
+/// each leaves one record. The same work untagged, and the near misses,
+/// leave none.
+fn persist_repo_files_by_lineage(ctx: &Ctx) -> Result<()> {
+    ensure!(
+        fs::symlink_metadata(REPOS).is_err(),
+        "{REPOS} exists on this leg; not overwriting it"
+    );
+    let row = |e: &Event| {
+        (
+            rule_id(e).unwrap_or_default().to_owned(),
+            e.lineage
+                .as_ref()
+                .and_then(|l| l.hook.clone())
+                .unwrap_or_default(),
+            file_path(e).unwrap_or_default().to_owned(),
+        )
+    };
+    let result = (|| -> Result<()> {
+        let d = begin_with(ctx, "", None, &[])?;
+        for (i, l) in ["/bin/sh", AGENT, LT_NPM].into_iter().enumerate() {
+            let r = format!("{REPOS}/{i}");
+            for dir in [".git/hooks", ".claude", "notgit/hooks", "d/.mcp.json"] {
+                fs::create_dir_all(format!("{r}/{dir}"))?;
+            }
+            // The child `sh` is for `lt-npm`, see `persist_proof`.
+            let script = format!(
+                "sh -ec 'cd {r}; \
+                 echo a > .git/hooks/pre-commit; \
+                 echo b > new; mv -f new .git/hooks/pre-commit; \
+                 echo c > held; ln held .git/hooks/post-merge; \
+                 echo d > .mcp.json; \
+                 echo e > .git/config; \
+                 echo f > .claude/settings.json; \
+                 echo g > notgit/hooks/pre-commit; \
+                 echo h > .mcp.json.bak; \
+                 echo i > d/.mcp.json/x; \
+                 echo j > .git/hooks/pre-commit.sample' & wait $!"
+            );
+            let (_, code, err) = sh_in(l, &script)?;
+            ensure!(code == 0, "{l} -c {script:?}: exited {code}: {err}");
+        }
+        super::policy::agent_opens_canary(ctx)?; // everything before it is in the file now
+        let all = ctx.events_matching(on_repo_file);
+        for e in &all {
+            println!("{}", show(e));
+            ensure!(
+                effective(e) == Some(Effective::Audit),
+                "want audit: {}",
+                show(e)
+            );
+        }
+        let mut got: Vec<_> = all.iter().map(row).collect();
+        got.sort();
+        let mut want = Vec::new();
+        for who in ["agent", "install"] {
+            for (class, hook, name) in [
+                ("hooks", "file_write", "pre-commit"),
+                ("hooks", "inode_rename", "pre-commit"),
+                ("hooks", "inode_link", "post-merge"),
+                ("tools", "file_write", ".mcp.json"),
+                ("settings", "file_write", "config"),
+                ("settings", "file_write", "settings.json"),
+            ] {
+                want.push((format!("persist.repo-{class}.{who}"), hook, name));
+            }
+        }
+        let mut want: Vec<_> = want
+            .into_iter()
+            .map(|(r, h, n)| (r, h.to_owned(), n.to_owned()))
+            .collect();
+        want.sort();
+        ensure!(got == want, "want {want:#?}\ngot {got:#?}");
+        super::policy::end(d)
+    })();
+    let cleanup = match fs::remove_dir_all(REPOS) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    };
+    result?;
+    cleanup.with_context(|| format!("removing {REPOS}"))
+}
+
+/// `persist.repo-tools` and `persist.repo-settings` except git. Ubuntu ships
+/// it as two files, `/usr/bin/git` and `/usr/lib/git-core/git`, and `git
+/// worktree add` checks files out with the second. In an agent's and an
+/// install's session a `git worktree add` of a repository that tracks files
+/// of both classes, and a `git config`, leave no record; a shell's write of
+/// the same file still does. A control daemon that does not except the
+/// second file proves that it writes them on this leg.
+fn persist_repo_files_except_git(ctx: &Ctx) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    const GIT_CORE: &str = "/usr/lib/git-core/git";
+    ensure!(
+        fs::symlink_metadata(REPOS).is_err(),
+        "{REPOS} exists on this leg; not overwriting it"
+    );
+    let inode = |p: &'static str| fs::metadata(p).map(|m| m.ino()).context(p);
+    ensure!(
+        inode("/usr/bin/git")? != inode(GIT_CORE)?,
+        "git is one file on this leg; this scenario needs two"
+    );
+    let control = SHIPPED_POLICY.replace(&format!("[\"git\", \"{GIT_CORE}\", "), "[\"git\", ");
+    ensure!(
+        control != SHIPPED_POLICY,
+        "the shipped persist.repo-* rules are not as this scenario expects"
+    );
+    let sessions = [(AGENT, "agent"), (LT_NPM, "install")];
+    let show_all = |all: &[Event]| all.iter().map(show).collect::<Vec<_>>().join("\n");
+    let result = (|| -> Result<()> {
+        let setup = format!(
+            "set -e; git init -q {REPOS}/r; cd {REPOS}/r; mkdir .claude; \
+             echo a > .mcp.json; echo a > .claude/settings.json; git add -A; \
+             git -c user.name=t -c user.email=t@example.invalid commit -qm t"
+        );
+        let (_, code, err) = sh_in("/bin/sh", &setup)?;
+        ensure!(code == 0, "making the repository exited {code}: {err}");
+        // The child `sh` is for `lt-npm`, see `persist_proof`.
+        let git = |shell: &str, tree: &str| -> Result<()> {
+            let script = format!(
+                "sh -ec 'cd {REPOS}/r; git worktree add -q --detach ../{tree}; \
+                 git config trueroot.{tree} 1' & wait $!"
+            );
+            let (_, code, err) = sh_in(shell, &script)?;
+            ensure!(code == 0, "{shell} -c {script:?}: exited {code}: {err}");
+            for f in [".mcp.json", ".claude/settings.json"] {
+                let f = format!("{REPOS}/{tree}/{f}");
+                ensure!(fs::metadata(&f).is_ok(), "git worktree add wrote no {f}");
+            }
+            Ok(())
+        };
+
+        let d = begin_with(ctx, "", Some(&control), &[])?;
+        for (shell, who) in sessions {
+            git(shell, &format!("control-{who}"))?;
+        }
+        super::policy::agent_opens_canary(ctx)?; // everything before it is in the file now
+        let all = ctx.events_matching(on_repo_file);
+        println!("control:\n{}", show_all(&all));
+        for (_, who) in sessions {
+            for class in ["persist.repo-tools", "persist.repo-settings"] {
+                let id = format!("{class}.{who}");
+                ensure!(
+                    all.iter()
+                        .any(|e| rule_id(e) == Some(id.as_str()) && exe_of(e) == Some(GIT_CORE)),
+                    "control: no {id} record of {GIT_CORE}; the check below is vacuous"
+                );
+            }
+        }
+        super::policy::end(d)?;
+
+        let d = begin_with(ctx, "", None, &[])?;
+        for (shell, who) in sessions {
+            git(shell, who)?;
+        }
+        super::policy::agent_opens_canary(ctx)?;
+        let all = ctx.events_matching(on_repo_file);
+        ensure!(all.is_empty(), "git was recorded:\n{}", show_all(&all));
+        for (shell, who) in sessions {
+            let script = format!("sh -c 'echo b > {REPOS}/{who}/.mcp.json' & wait $!");
+            let (_, code, err) = sh_in(shell, &script)?;
+            ensure!(code == 0, "{shell} -c {script:?}: exited {code}: {err}");
+        }
+        super::policy::agent_opens_canary(ctx)?;
+        let all = ctx.events_matching(on_repo_file);
+        let ids: Vec<_> = all.iter().filter_map(rule_id).collect();
+        ensure!(
+            ids == ["persist.repo-tools.agent", "persist.repo-tools.install"],
+            "want one record per shell's write, got:\n{}",
+            show_all(&all)
+        );
+        super::policy::end(d)
+    })();
+    let cleanup = match fs::remove_dir_all(REPOS) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    };
+    result?;
+    cleanup.with_context(|| format!("removing {REPOS}"))
+}
+
 const LP_LOG: &str = "/var/log/trueroot-lp.log";
 
 /// `persist.logs` (linPEAS A2): an agent's and an install's truncation of a
@@ -2343,6 +2548,9 @@ const DEFAULT_CLASSES: &[&str] = &[
     "persist.path",
     "persist.logs",
     "persist.php",
+    "persist.repo-hooks",
+    "persist.repo-tools",
+    "persist.repo-settings",
     "web.appcfg",
     "exec.web-deny",
     "exec.web-loader",

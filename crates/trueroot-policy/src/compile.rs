@@ -9,9 +9,9 @@ use std::path::{Path, PathBuf};
 use glob::{MatchOptions, Pattern};
 use trueroot_common::fsid::{self, Mounts};
 use trueroot_common::{
-    CLASS_EXCLUDED, DIR_WALK_DEPTH, DirClass, InodeKey, LAUNCH_PARENTS_MAX, LaunchCfg,
-    MAX_RULES_PER_CLASS, NameKey, OpenerKey, RuleEntry, RuleSet, SUFFIX_DEV, UntaggedEntry, suffix,
-    tags,
+    ANY_DIR_CHILD_DEV, ANY_DIR_DEV, ANY_DIR_MAX, CLASS_EXCLUDED, DIR_WALK_DEPTH, DirClass,
+    InodeKey, LAUNCH_PARENTS_MAX, LaunchCfg, MAX_RULES_PER_CLASS, NameKey, OpenerKey, RuleEntry,
+    RuleSet, SUFFIX_DEV, UntaggedEntry, dir_word, suffix, tags,
 };
 use trueroot_events::Mode;
 
@@ -19,8 +19,8 @@ use crate::check::{CheckError, Warning, check};
 use crate::egress::CompiledEgress;
 use crate::eval::{ACTION_ALLOW, ACTION_DENY, MODE_AUDIT, MODE_ENFORCE};
 use crate::model::{
-    Action, Hook, MAX_NAMED_CHILDREN, ObjectClass, PathKind, Policy, PolicyError, Rule, TREE_DEPTH,
-    expand_web, path_kind,
+    Action, AnyDirName, Hook, MAX_NAMED_CHILDREN, ObjectClass, PathKind, Policy, PolicyError, Rule,
+    TREE_DEPTH, expand_web, parse_name, path_kind,
 };
 
 /// The built-in class over trueroot's own files; no policy file may define it.
@@ -356,6 +356,9 @@ pub struct CompiledPolicy {
     /// `NAMED`: (directory, name) → class id, for a file a version 2 class
     /// names that does not exist yet. Sorted by key.
     pub named: Vec<(NameKey, u32)>,
+    /// `ANY_DIR`: a class's `names` → class id, or `CLASS_EXCLUDED` for one
+    /// its `exclude` takes out. Sorted by key.
+    pub any_dir: Vec<(NameKey, u32)>,
     /// The `[launch_guard]` table, if the file has one.
     pub launch: Option<CompiledLaunch>,
     /// (class id, `hook_bit` mask) for every class, sorted by class id. The
@@ -666,7 +669,7 @@ pub fn compile_with(
         }
 
         let found = r.paths(&files, &exclude);
-        let mut empty = found.objects.is_empty();
+        let mut empty = found.objects.is_empty() && class.names.is_empty();
         let empty_at = warnings.len();
         warnings.extend(
             found
@@ -1061,6 +1064,42 @@ pub fn compile_with(
     }
     named.sort_unstable();
 
+    // Names guarded in any directory. `check` has refused an entry in two
+    // classes and an exclusion that is not a plain name.
+    let mut any_dir = Vec::new();
+    for class in &p.object_class {
+        let cid = class_index[class.id.as_str()];
+        let mut row = |dev, dir: Option<&str>, name: &str, id| {
+            let ino = dir.and_then(|d| dir_word(d.as_bytes())).unwrap_or(0);
+            any_dir.push((name_key(InodeKey { dev, ino }, name), id));
+        };
+        for entry in class.names.iter().collect::<BTreeSet<_>>() {
+            match parse_name(entry) {
+                Ok(AnyDirName::File(name)) => row(ANY_DIR_DEV, None, name, cid),
+                Ok(AnyDirName::In(dir, name)) => row(ANY_DIR_DEV, Some(dir), name, cid),
+                Ok(AnyDirName::Children(dir, sub)) => {
+                    row(ANY_DIR_CHILD_DEV, Some(dir), sub, cid);
+                    row(ANY_DIR_DEV, Some(dir), sub, cid);
+                }
+                // Unreachable after `check`.
+                Err(_) => {}
+            }
+        }
+        if !class.names.is_empty() {
+            for name in class.exclude.iter().collect::<BTreeSet<_>>() {
+                row(ANY_DIR_DEV, None, name, CLASS_EXCLUDED);
+            }
+        }
+    }
+    any_dir.sort_unstable();
+    any_dir.dedup();
+    if any_dir.len() > ANY_DIR_MAX {
+        return Err(PolicyError::Check(vec![CheckError::TooManyNameRows {
+            count: any_dir.len(),
+            max: ANY_DIR_MAX,
+        }]));
+    }
+
     let (mut untagged_obj, mut untagged_paths) = (Vec::new(), Vec::new());
     for (key, (id, path)) in untagged {
         let i = rules.iter().position(|r| r.id == id).unwrap_or_default();
@@ -1085,6 +1124,7 @@ pub fn compile_with(
                 paths: Vec::new(),
                 exclude: Vec::new(),
                 suffixes: Vec::new(),
+                names: Vec::new(),
             }
             .hook_set(),
         );
@@ -1113,6 +1153,7 @@ pub fn compile_with(
         obj_class,
         dir_class,
         named,
+        any_dir,
         launch,
         class_hooks,
         rules: sets.into_iter().collect(),

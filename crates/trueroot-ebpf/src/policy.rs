@@ -12,7 +12,8 @@
 //!   link or a rename, for its other name ([`class_at`]): the inode in
 //!   `OBJ_CLASS`, else `(directory, name)` in `NAMED`, else the nearest of
 //!   `DIR_WALK_DEPTH` parent directories in `DIR_CLASS` whose depth reaches
-//!   down to the name;
+//!   down to the name, else, for a write or a change of names, a class's
+//!   `names` ([`any_dir_class`]);
 //! - a rule applies on the hooks its class lists (`RuleEntry.hooks`; 0 is
 //!   `file_open`); `file_write` is a `file_open` with `FMODE_WRITE`,
 //!   `file_exec` one with `__FMODE_EXEC` in `f_flags`; `exec_target` is
@@ -33,17 +34,18 @@
 use aya_ebpf::helpers::generated::{bpf_probe_read_kernel, bpf_probe_read_kernel_str};
 use aya_ebpf::{bindings::task_struct, helpers::generated::bpf_get_current_task_btf};
 use trueroot_common::{
-    CLASS_EXCLUDED, DIR_WALK_DEPTH, DirClass, InodeKey, KIND_POLICY_MATCH, MAX_RULES_PER_CLASS,
-    NameKey, OpenerKey, RawPolicyMatch, RuleSet, SUFFIX_DEV, SUFFIX_MAX_LEN, action, config_idx,
-    drop_idx, hook_bit, mode, suffix,
+    ANY_DIR_CHILD_DEV, ANY_DIR_DEV, DIR_WALK_DEPTH, DirClass, InodeKey, KIND_POLICY_MATCH,
+    MAX_RULES_PER_CLASS, NameKey, OpenerKey, RawPolicyMatch, RuleSet, SUFFIX_DEV, SUFFIX_MAX_LEN,
+    action, config_idx, drop_idx, hook_bit, mode, suffix,
 };
 
 use crate::events::{count_drop, fill_header, reserve};
 use crate::fim::fim_observe;
 use crate::lineage::{EMPTY, lineage_get};
 use crate::maps::{
-    DIR_CLASS_A, DIR_CLASS_B, NAMED_A, NAMED_B, OBJ_CLASS_A, OBJ_CLASS_B, OPENERS_A, OPENERS_B,
-    POLICY_SEL, RULES_A, RULES_B, UNTAGGED_OBJ_A, UNTAGGED_OBJ_B, config, enforcing,
+    ANY_DIR_A, ANY_DIR_B, DIR_CLASS_A, DIR_CLASS_B, NAMED_A, NAMED_B, OBJ_CLASS_A, OBJ_CLASS_B,
+    OPENERS_A, OPENERS_B, POLICY_SEL, RULES_A, RULES_B, UNTAGGED_OBJ_A, UNTAGGED_OBJ_B, config,
+    enforcing,
 };
 use crate::offsets::{
     NO_INODE, OFF_DENTRY_NAME, OFF_DENTRY_PARENT, OFF_FILE_DENTRY, OFF_FILE_FLAGS, OFF_FILE_MODE,
@@ -90,7 +92,8 @@ fn excepted(sel: u32, set: u32, exe: InodeKey) -> bool {
 /// a name that has none yet), and the key of the directory the name is in
 /// (zero when unknown). Class 0 is "none".
 ///
-/// 1. `OBJ_CLASS[object]`; a `CLASS_EXCLUDED` value ends the lookup.
+/// 1. `OBJ_CLASS[object]`; a `CLASS_EXCLUDED` value ends the lookup and is
+///    returned: no class has that id, and [`any_dir_class`] is not asked.
 /// 2. Not for `file_open`: `DIR_CLASS[object]`. Removing, renaming or
 ///    changing a directory a class names is an operation on that class.
 /// 3. `NAMED[(directory, name)]`, for a name of at most 31 bytes.
@@ -113,7 +116,7 @@ unsafe fn class_at(sel: u32, hook: u32, object: InodeKey, dentry: u64) -> (u32, 
             }
         };
         if let Some(&c) = class {
-            return (if c == CLASS_EXCLUDED { 0 } else { c }, dir);
+            return (c, dir);
         }
         if hook != hook_bit::FILE_OPEN
             && let Some(d) = dir_class(sel, &object)
@@ -170,6 +173,77 @@ unsafe fn class_at(sel: u32, hook: u32, object: InodeKey, dentry: u64) -> (u32, 
         count_drop(drop_idx::DIR_WALK_TRUNCATED);
     }
     (0, dir)
+}
+
+/// The hooks a class's `names` are looked up on: all but the opens that only
+/// read or exec, which are most of what a tagged task does.
+const ANY_DIR_HOOKS: u32 = !(hook_bit::FILE_OPEN | hook_bit::FILE_EXEC | hook_bit::EXEC_TARGET);
+
+/// The name of the directory `dentry` as `trueroot_common::dir_word`; 0 when
+/// it is longer or cannot be read.
+///
+/// # Safety
+/// `dentry` must be 0 or a `struct dentry *` from the running hook.
+#[inline(always)]
+unsafe fn dir_word_of(dentry: u64) -> u64 {
+    let mut w = [0u64; 2];
+    if let Some(name) = rd::<u64>(dentry, &OFF_DENTRY_NAME) {
+        // SAFETY: at most 16 bytes into `w`, NUL included.
+        unsafe { bpf_probe_read_kernel_str(w.as_mut_ptr().cast(), 16, name as *const _) };
+    }
+    if w[1] == 0 { w[0] } else { 0 }
+}
+
+/// The class whose `names` hold `dentry`, whatever directory that is in; 0
+/// for none. Asked last, so a file a class guards by path stays in that
+/// class. `trueroot_policy::class_in_any_dir` is the reference.
+///
+/// # Safety
+/// `dentry` must be 0 or a `struct dentry *` from the running hook.
+#[inline(always)]
+unsafe fn any_dir_class(sel: u32, dentry: u64) -> u32 {
+    let row = |key: &NameKey| {
+        // SAFETY: plain map lookups; the value is copied out.
+        unsafe {
+            if sel == 0 {
+                ANY_DIR_A.get(key).copied()
+            } else {
+                ANY_DIR_B.get(key).copied()
+            }
+        }
+    };
+    let parent = rd::<u64>(dentry, &OFF_DENTRY_PARENT).unwrap_or(0);
+    let mut key = NameKey {
+        dir: InodeKey {
+            dev: ANY_DIR_DEV,
+            // SAFETY: the parent of the hook's dentry.
+            ino: unsafe { dir_word_of(parent) },
+        },
+        name: [0; 32],
+    };
+    // A name longer than 31 bytes is cut to 31, which no row has.
+    if let Some(name) = rd::<u64>(dentry, &OFF_DENTRY_NAME) {
+        // SAFETY: at most 32 bytes into `key.name`.
+        unsafe { bpf_probe_read_kernel_str(key.name.as_mut_ptr().cast(), 32, name as *const _) };
+    }
+    if let Some(c) = row(&key) {
+        return c;
+    }
+    key.dir.ino = 0;
+    if let Some(c) = row(&key) {
+        return c;
+    }
+    let up = rd::<u64>(parent, &OFF_DENTRY_PARENT).unwrap_or(0);
+    // SAFETY: the grandparent of the hook's dentry.
+    key.dir.ino = unsafe { dir_word_of(up) };
+    key.dir.dev = ANY_DIR_CHILD_DEV;
+    // The read below writes no further than its NUL.
+    key.name = [0; 32];
+    if let Some(name) = rd::<u64>(parent, &OFF_DENTRY_NAME) {
+        // SAFETY: as above.
+        unsafe { bpf_probe_read_kernel_str(key.name.as_mut_ptr().cast(), 32, name as *const _) };
+    }
+    row(&key).unwrap_or(0)
 }
 
 #[inline(always)]
@@ -252,6 +326,13 @@ unsafe fn consider(c: &Decide, best: &mut Best, object: InodeKey, dentry: u64) {
     };
     // SAFETY: `f` is on this stack.
     unsafe { launder(&raw mut f) };
+    if f.class == 0 && c.on & ANY_DIR_HOOKS != 0 {
+        // SAFETY: the caller's dentry; `f` is on this stack.
+        unsafe {
+            f.class = any_dir_class(c.sel, f.dentry);
+            launder(&raw mut f);
+        }
+    }
     // SAFETY: the value stays valid for this program run (RCU).
     let rules: Option<&RuleSet> = unsafe {
         if f.class == 0 {
