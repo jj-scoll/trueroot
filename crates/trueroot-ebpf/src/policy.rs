@@ -8,8 +8,8 @@
 //! It reproduces `trueroot_policy::evaluate` (the reference evaluator):
 //! - `sel = POLICY_SEL[0]` is read once, and only that set is used, so a
 //!   hook sees one whole policy generation across an A/B swap;
-//! - the class is looked up for the name the hook is about and then, for a
-//!   link or a rename, for its other name ([`class_at`]): the inode in
+//! - the class is looked up for the name the hook is about and, for a link
+//!   or a rename, for both names, the new one first ([`class_at`]): the inode in
 //!   `OBJ_CLASS`, else `(directory, name)` in `NAMED`, else the nearest of
 //!   `DIR_WALK_DEPTH` parent directories in `DIR_CLASS` whose depth reaches
 //!   down to the name, else, for a write or a change of names, a class's
@@ -220,7 +220,8 @@ unsafe fn dir_names(out: *mut [u8; dirs::LEN], dentry: u64) -> u32 {
                 name as *const _,
             )
         };
-        // The name and its NUL; the verifier needs both bounds.
+        // A name and its NUL. What bounds the next write for the verifier is
+        // the test of `used` above, not this one.
         if !(2..=dirs::NAME as i64).contains(&n) {
             break;
         }
@@ -342,7 +343,7 @@ const RANK_DENY: u32 = 2;
 const RANK_ALLOW: u32 = 1;
 
 /// The strictest decision over the names of one operation, and the name it
-/// was taken on.
+/// was taken on: of two equally strict ones, the new name's.
 #[repr(C)]
 struct Best {
     rank: u32,
@@ -586,8 +587,8 @@ pub struct HookArgs {
     /// The existing inode acted on; `NO_INODE` when the operation creates
     /// one (or it could not be read).
     pub object: InodeKey,
-    /// The `struct dentry *` whose name is reported (the new name for a
-    /// create or link); 0 when unknown.
+    /// The `struct dentry *` of the name acted on (the new name for a create
+    /// or link, the existing one for a rename); 0 when unknown.
     pub dentry: u64,
     /// The other name of a two-name operation: the existing name for a
     /// link, the new name for a rename (whose inode, if it has one, is the
@@ -745,17 +746,20 @@ pub unsafe fn policy_hook(a: &HookArgs, lsm: bool) -> i32 {
         // insn"). With two names each is decided by its own inode: a
         // link's `object` is the source's inode, which must not stand for
         // the new name (a source with an `OBJ_CLASS` entry would end the
-        // destination's lookup).
-        let first = if a.other != 0 {
-            dentry_key(a.dentry)
+        // destination's lookup). The new name goes first, so that it is the
+        // one recorded when both are decided alike: it says where the file
+        // is now.
+        let (one, two) = if hook == hook_bit::INODE_RENAME && a.other != 0 {
+            (a.other, a.dentry)
         } else {
-            a.object
+            (a.dentry, a.other)
         };
+        let first = if two != 0 { dentry_key(one) } else { a.object };
         // SAFETY: the hook's own dentries; `best` is on this stack.
-        unsafe { consider(&ctx, &mut best, first, a.dentry) };
-        if a.other != 0 {
+        unsafe { consider(&ctx, &mut best, first, one) };
+        if two != 0 {
             // SAFETY: as above.
-            unsafe { consider(&ctx, &mut best, dentry_key(a.other), a.other) };
+            unsafe { consider(&ctx, &mut best, dentry_key(two), two) };
         }
     }
     let (rule_idx, act, md, via, class) = match best.rank {

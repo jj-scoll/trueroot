@@ -683,7 +683,8 @@ pub const fn dir_word(name: &[u8]) -> Option<u64> {
 }
 
 /// `RawPolicyMatch.dirs`: the names of the directories the file is in, each
-/// with its NUL, nearest first. A name is written whole or not at all.
+/// with its NUL, nearest first. A name is written whole, or its first 255
+/// bytes when it is longer, or not at all.
 pub mod dirs {
     /// Most names one record holds.
     pub const LEVELS: u32 = 8;

@@ -401,7 +401,8 @@ pub struct FsDirectory {
     /// mountpoint is not in it, so it never starts with `/`. `.` is that root
     /// itself. Names the process chose, unescaped.
     pub path: String,
-    /// There are more directories above `path`. Every name in it is whole.
+    /// There are more directories above `path`. Every name in it is whole,
+    /// up to 255 bytes.
     pub truncated: bool,
 }
 

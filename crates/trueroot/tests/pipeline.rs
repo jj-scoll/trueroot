@@ -943,6 +943,35 @@ fn policy_match_by_bare_name_says_where_the_file_is() {
     assert_eq!(fs_directory(m), at("hooks", true));
 }
 
+/// The kernel sends the directory names with every policy match. Where a
+/// compiled path names the file or its directory, `file.path` is a full path
+/// and says where the file is, so they are left out.
+#[test]
+fn policy_match_with_a_full_path_has_no_fs_directory() {
+    let clock = FakeClock::at("2026-11-24T12:00:00Z");
+    let mut m = raw_repo_file("pre-commit", &[b"hooks", b".git", b"api"], dirs::ROOT);
+    m.policy_gen = 5;
+    let full = "/srv/api/.git/hooks/pre-commit";
+    for (key, path) in [(m.object, full), (m.parent, "/srv/api/.git/hooks")] {
+        let mut c = cache();
+        let names = PolicyNames::default();
+        names.publish(
+            5,
+            GenNames {
+                egress_rule_ids: vec![],
+                units: vec![],
+                rule_ids: vec!["r".into()],
+                class_ids: vec!["c".into()],
+                paths: [(key, path.to_string())].into(),
+            },
+        );
+        c.set_policy_names(names);
+        let ev = c.observe(RawEvent::PolicyMatch(m), &*clock).unwrap();
+        assert_eq!(ev.file.unwrap().path, full);
+        assert_eq!(ev.lineage.unwrap().fs_directory, None, "{path}");
+    }
+}
+
 /// `dirs` was appended without a `RAW_VERSION` bump: no release has had
 /// version 5. A record of the length before it, from a program still
 /// attached across an upgrade, keeps its alert and has no directory.

@@ -936,8 +936,8 @@ const G4_ENFORCED_ONLY: &[Case] = &[
         path: "home/.bashrc",
         dir: None,
     },
-    // An audit deny on the old name, then an enforce deny on the new one:
-    // the later, stricter decision replaces the earlier.
+    // An audit deny on the old name and an enforce deny on the new one: the
+    // stricter decision is kept.
     Case {
         name: "rename_audit_then_enforce",
         op: "rename",
@@ -948,7 +948,7 @@ const G4_ENFORCED_ONLY: &[Case] = &[
         path: "guard/r23",
         dir: Some("guard"),
     },
-    // The reverse: the later audit deny does not replace the enforce one.
+    // The reverse: the old name's, though the new one is decided first.
     Case {
         name: "rename_enforce_then_audit",
         op: "rename",
@@ -1793,10 +1793,11 @@ fn on_repo_file(e: &Event) -> bool {
 /// install each write a git hook, rename a file over it, hard-link another
 /// into place and write `.mcp.json`, in a repository the policy names
 /// nowhere, and `.git/config` and the project's `.claude/settings.json`;
-/// each leaves one record, which says in which repository. `.mcp.json` nine
-/// directories down, and below two of the longest names, leaves one whose
-/// directory is marked as cut. The same work untagged, and the near misses,
-/// leave none.
+/// each leaves one record, which says in which repository. A hook and a
+/// `.mcp.json` moved from one repository to another leave one that names the
+/// second. `.mcp.json` nine directories down, and below two of the longest
+/// names, leaves one whose directory is marked as cut. The same work
+/// untagged, and the near misses, leave none.
 fn persist_repo_files_by_lineage(ctx: &Ctx) -> Result<()> {
     ensure!(
         fs::symlink_metadata(REPOS).is_err(),
@@ -1832,8 +1833,14 @@ fn persist_repo_files_by_lineage(ctx: &Ctx) -> Result<()> {
                 "d/.mcp.json",
                 "1/2/3/4/5/6/7/8/9",
                 &long,
+                "from/.git/hooks",
+                "to/.git/hooks",
             ] {
                 fs::create_dir_all(format!("{r}/{dir}"))?;
+            }
+            // Written untagged: only the moves are recorded.
+            for f in [".git/hooks/pre-push", ".mcp.json"] {
+                write(&format!("{r}/from/{f}"), "m\n")?;
             }
             // The child `sh` is for `lt-npm`, see `persist_proof`.
             let script = format!(
@@ -1846,6 +1853,8 @@ fn persist_repo_files_by_lineage(ctx: &Ctx) -> Result<()> {
                  echo f > .claude/settings.json; \
                  echo k > 1/2/3/4/5/6/7/8/9/.mcp.json; \
                  echo l > {long}/.mcp.json; \
+                 mv -f from/.git/hooks/pre-push to/.git/hooks/pre-push; \
+                 mv -f from/.mcp.json to/.mcp.json; \
                  echo g > notgit/hooks/pre-commit; \
                  echo h > .mcp.json.bak; \
                  echo i > d/.mcp.json/x; \
@@ -1869,10 +1878,13 @@ fn persist_repo_files_by_lineage(ctx: &Ctx) -> Result<()> {
         let mut want = Vec::new();
         for (i, who) in [(1, "agent"), (2, "install")] {
             let (root, hooks) = (format!("{i}"), format!("{i}/.git/hooks"));
+            let (to, to_hooks) = (format!("{i}/to"), format!("{i}/to/.git/hooks"));
             for (class, hook, name, dir, cut) in [
                 ("hooks", "file_write", "pre-commit", &*hooks, false),
                 ("hooks", "inode_rename", "pre-commit", &hooks, false),
                 ("hooks", "inode_link", "post-merge", &hooks, false),
+                ("hooks", "inode_rename", "pre-push", &to_hooks, false),
+                ("tools", "inode_rename", ".mcp.json", &to, false),
                 ("tools", "file_write", ".mcp.json", &root, false),
                 ("tools", "file_write", ".mcp.json", "2/3/4/5/6/7/8/9", true),
                 ("tools", "file_write", ".mcp.json", &long, true),

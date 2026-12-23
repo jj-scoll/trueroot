@@ -646,19 +646,31 @@ lines (`lineage.burst`). It never denies.
     `u/api/.git/hooks`. A repository that is itself a mountpoint, as a
     volume in a container often is, reads `.git/hooks`, which does not name
     it. `.` is the root of the filesystem. A container's own path is not in
-    it, only the filesystem's; on overlayfs the path is the merged one.
-    btrfs subvolumes are part of it.
+    it, only the filesystem's. btrfs subvolumes are part of it. Two
+    filesystems can give the same path: `file.device` in the same event tells
+    them apart, unless it is `0`, for a name that had no file yet.
+  - **On overlayfs a rename or a link can leave two records.** One has the
+    path in the merged tree. The kernel then does the same on the storage
+    layer, which can leave a second one with the path of the storage
+    directory, often cut. This is read from the kernel source, not tested.
   - **It can be cut.** `truncated` is true when directories above `path` are
     missing: the kernel sends the nearest 8 names, fewer once they pass 256
-    bytes together, and ends at one it cannot read. Every name shown is
-    whole. When it can read none, the field is absent.
+    bytes together, and ends at one it cannot read. When it can read none,
+    the field is absent. A name shown is whole up to 255 bytes, the limit of
+    most Linux filesystems. Of a longer one, which a filesystem that stores
+    names as UTF-16 can have, only the first 255 bytes are there, and
+    `truncated` does not say so.
   - **It is read without a lock** while the operation runs. A directory
     renamed at that moment can be in it under its old name, its new one or
     parts of both.
   - The names are the writing process's choice. JSON escapes the control
     characters in them and `trueroot explain` prints them escaped; bytes that
     are not UTF-8 read as U+FFFD.
-  - A rename or a link has the directory of the name the rule matched.
+  - **A rename or a link has the directory of one name**, the one the record
+    is about: the new name when a rule matches it, the old one when a rule
+    matches only that or decides it more strictly. So a hook moved from one
+    repository to another is recorded in the one that received it, and
+    nothing in the record names the one it came from.
 - **The default policy fits `NAMED` on hosts with at most 19 homes (G-26).**
   A file entry that does not exist gets one `NAMED` entry per home whose
   parent directory exists. With the shipped default that is 21 per empty
@@ -714,7 +726,12 @@ lines (`lineage.burst`). It never denies.
 - **One `RawPolicyMatch` per open, from the deciding entry only.** An audit
   rule shadowed by another rule's decision on the same open (for example an
   enforce deny) reports no match. A rename or link is decided on both of
-  its names, and only the name with the strictest decision is reported.
+  its names, and only the name with the strictest decision is reported; when
+  both are decided alike, the new one. This holds for every class: a key
+  moved from one credential directory to another is recorded under the rule,
+  the class and the path of where it went, and the record does not name the
+  file it was. `file.inode` and `file.device` are those of the file the move
+  replaced, or `0` when there was none.
 
 ## Launch guard
 
