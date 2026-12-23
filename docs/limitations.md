@@ -2108,6 +2108,12 @@ File integrity (W3) is off unless `fim_enabled = true`.
   day by default, or `trueroot fim scan`). A package manager's slow rename
   is judged with its process when the package manager exits, as its other
   changes are.
+- **A package transaction can still cover another process's slow rename.**
+  This needs a running package manager that replaces the same file. Normally
+  the file the other rename leaves is a finding. When that rename is done
+  only after the scan a minute later, or the daemon restarts before that
+  scan, the file can be accepted as the package manager's, and later scans
+  do not report it.
 - **Renames that keep failing keep coverage `degraded`.** Each one in a
   watched directory does so for about a minute, also in a user's own
   directory such as `~/.ssh`. A rising `fim.lost.rename_unfinished` with no
