@@ -161,24 +161,64 @@ deliberate trade-off of the Phase 1 design, not a bug. The tag catalogue is
   `handoff.rc.source`, `handoff.hook.exec`, and `handoff.exec.untagged`
   for a person's shell, audit only). Not built.
 
-- **Config text that a later session or tool reads is not recorded.**
-  An agent that writes instructions into `AGENTS.md` or `CLAUDE.md`, a
-  task into `.vscode/tasks.json`, or a `core.fsmonitor`, `core.hooksPath`
-  or diff driver into `.git/config` or `~/.gitconfig` leaves code that a
-  later agent session, the IDE or git runs. None of these paths is in a
-  policy class or a FIM set; per-repository surfaces are left out of the
-  default policy on purpose (the comment on `persist.agent-config` in
-  `crates/trueroot/assets/policy.toml`, W1 open item 7). Only the
-  home-level agent settings in `persist.agent-config`
-  (`~/.claude/settings.json`, `~/.claude/hooks/`, `~/.claude/commands/`,
-  `~/.claude/agents/`, `~/.mcp.json`, `~/.cursor/**`) record an agent's
-  write, in audit. The reader decides
-  what to run by interpreting the text, which no hook sees. Phase 3 does
-  not close this (design §9): its taint could record who wrote such a
-  file, but denying the read would break editing and git, and a reader
-  that is itself an agent is not a handoff by the tag test. Owner decision
-  8 (§14) leaves agent config-text handoffs to detection, a later Sigma
-  pack.
+- **Config text that a later session or tool reads is recorded for listed
+  names only.** An agent that writes a git hook, `.mcp.json`,
+  `.vscode/tasks.json`, `.git/config` or a project's `.claude/settings.json`
+  leaves code that git, a later agent session or the IDE runs. The
+  `persist.repo-*` classes record that write by name in any directory, in
+  audit, and `persist.agent-config` does for the home-level agent settings.
+  What still leaves no record:
+  - *Other names.* `AGENTS.md`, `CLAUDE.md`, the rest of a project's
+    `.claude/` and `.cursor/`, `.vscode/settings.json`, `.husky/` or any
+    other `core.hooksPath` directory, `~/.gitconfig`, and code that a
+    listed file already runs (a `Makefile`, a script in `package.json`).
+  - *What the system's git writes.* It is excepted for everything but
+    hooks, so `git config` run by an agent is not recorded, and neither is
+    a checkout or `git apply` that puts a command into one of these files:
+    each leaves only its exec record. The exception covers `git` in the
+    system bin directories, `/usr/lib/git-core/git` (a second file on
+    Debian and Ubuntu, which `git worktree add`, `pull` and `stash` run)
+    and `/usr/libexec/git-core/git`. Any other git is recorded, checkouts
+    included: one in a per-user profile, where a user can replace the file,
+    and a program with git built in, such as cargo (below).
+    The exception is by inode, and names resolve when a policy is applied.
+    So after an upgrade of the git package, git's own writes are recorded
+    until the daemon restarts or a policy is applied. `LD_PRELOAD` into the
+    system's git runs other code under the exception; it does not reach
+    hooks, where git is not excepted.
+  - *Git directories laid out another way*: a submodule's
+    `.git/modules/<name>/`, a bare repository, `config.worktree`, and a
+    repository's directory that is not called `.git`. Nor is the write of a
+    `.git` file, which can point a checkout at such a directory.
+  - *A directory moved into place above the last one.* Renaming or linking
+    `.git/hooks` itself is recorded; renaming a prepared `.git`, `.claude`,
+    `.vscode` or `.cursor`, or the whole repository, is not.
+  - *A repository inside a directory another class guards by path*, such as
+    a web document root: its files stay in that class.
+  - *A write through another name of the same file.* The name matched is
+    the one the open ends at, after symbolic links. Making a listed name
+    with a hard or symbolic link is recorded. A later write through the
+    other hard-linked name is not, and neither is a write through a listed
+    name that is already a link to a file called something else
+    (`.mcp.json -> config/mcp.json`).
+
+  cargo writes `.git/config` with its built-in git 10 times when it first
+  fetches a git dependency, and 5 times for `cargo new`. With one
+  `.git/hooks/README.sample`, which is left out, that is about 11 writes
+  per dependency; a repeat adds 0. The set is written once per pinned
+  commit, so again when the pin changes or the cargo home is new. The
+  counts are measured from cargo's file writes, not from trueroot records.
+
+  A git hook with one of the names of git's own samples
+  (`pre-commit.sample`), or `README.sample`, is left out, since git does
+  not run it. Such an `exclude` also takes the name out of every other
+  class's `dir/sub/` entries; a `dir/file` entry with that name still
+  matches. The reader decides what to run by interpreting the text, which
+  no hook sees. Phase 3 does not close this (design §9): its taint could
+  record who wrote such a file, but denying the read would break editing
+  and git, and a reader that is itself an agent is not a handoff by the
+  tag test. Owner decision 8 (§14) leaves agent config-text handoffs to
+  detection, a later Sigma pack.
 
 - **An untagged copy or rewrite launders what a tagged lineage wrote.**
   An agent writes a file; then a person's `cp`, a checkout, stash or
@@ -598,7 +638,8 @@ lines (`lineage.burst`). It never denies.
   under `persist.php` is recorded with `file.path` `zz.ini` and no
   `file.directory` (seen in `web_app_credentials`, 2026-12-09). The rule,
   class, hook, process and lineage are complete; the FIM set `php` gives
-  the full path.
+  the full path. The same holds for every `persist.repo-*` record: it says
+  `pre-commit` or `.mcp.json`, not in which repository.
 - **The default policy fits `NAMED` on hosts with at most 19 homes (G-26).**
   A file entry that does not exist gets one `NAMED` entry per home whose
   parent directory exists. With the shipped default that is 21 per empty
@@ -626,9 +667,12 @@ lines (`lineage.burst`). It never denies.
 - **The default AGENT rules stay audit.** K3 (`docs/spikes/k3.md`, outcome
   (b)) found 65 legitimate agent opens of these classes in one day, so
   `<class>.agent` rules ship in audit for the records and are not
-  enforce-ready; only `<class>.install` rules are, except
-  `cred.agent-tokens.install`: it covers whole agent directories, and to
-  enforce it could break an agent's own installer.
+  enforce-ready; only `<class>.install` rules are, with two exceptions.
+  `cred.agent-tokens.install` covers whole agent directories, and to
+  enforce it could break an agent's own installer. The
+  `persist.repo-*.install` rules have had no audit period, and those for
+  hooks and tool files also match `ORPHAN_OF`, which an agent carries once
+  its parent exits.
 - **`~/.aws/credentials` is readable by agents.** It is in `cred.aws-sso`
   with the AWS SSO config and cache (spec §2 G3), so `tofu`, boto3 and the
   aws CLI keep working under an agent: an `AGENT` lineage's read is neither
@@ -755,7 +799,7 @@ have denied".
   carries one signature per file rule of the policy then in force
   (`lineage.coverage.watched`): a digest of the rule's tags or decoy
   paths, `suffix_only` and `except_openers`, of its class's hooks and
-  suffixes, and of the id, paths and exclusions of every class of the
+  suffixes, and of the id, paths, names and exclusions of every class of the
   policy (with `@web/` expanded by `[web] roots`, read as policy version 1
   or 2), without the rule's id, action or mode.
   `plan` prints, per deny rule of the candidate (untagged rules included),

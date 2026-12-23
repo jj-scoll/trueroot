@@ -55,8 +55,8 @@ pub use compile::{
 };
 pub use egress::{CompiledEgress, EgressDecision, EgressQuery, compile_egress, evaluate_egress};
 pub use eval::{
-    ACTION_ALLOW, ACTION_DENY, Decision, MODE_AUDIT, MODE_ENFORCE, evaluate, evaluate_name,
-    evaluate_untagged,
+    ACTION_ALLOW, ACTION_DENY, Decision, MODE_AUDIT, MODE_ENFORCE, class_in_any_dir, evaluate,
+    evaluate_name, evaluate_untagged,
 };
 pub use model::{
     Action, DestSet, Egress, Hook, LaunchGuard, MAX_NAMED_CHILDREN, ObjectClass, ParentAllow,

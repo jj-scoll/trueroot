@@ -439,6 +439,10 @@ pub mod maps {
     /// [`NameKey`](super::NameKey) → class id.
     pub const NAMED_A: &str = "NAMED_A";
     pub const NAMED_B: &str = "NAMED_B";
+    /// [`NameKey`](super::NameKey) under [`ANY_DIR_DEV`](super::ANY_DIR_DEV)
+    /// or [`ANY_DIR_CHILD_DEV`](super::ANY_DIR_CHILD_DEV) → class id.
+    pub const ANY_DIR_A: &str = "ANY_DIR_A";
+    pub const ANY_DIR_B: &str = "ANY_DIR_B";
     /// One [`LaunchCfg`](super::LaunchCfg).
     pub const LAUNCH_CFG_A: &str = "LAUNCH_CFG_A";
     pub const LAUNCH_CFG_B: &str = "LAUNCH_CFG_B";
@@ -559,6 +563,8 @@ pub mod maps {
         DIR_CLASS_B,
         NAMED_A,
         NAMED_B,
+        ANY_DIR_A,
+        ANY_DIR_B,
         LAUNCH_CFG_A,
         LAUNCH_CFG_B,
         LAUNCH_PARENTS_A,
@@ -647,6 +653,32 @@ pub const SUFFIX_MAX_LEN: usize = 16;
 /// `NAMED` keys a suffix set's rows under `dir = { SUFFIX_DEV, set }`:
 /// no `s_dev` is all ones (`major << 20 | minor` fits in 32 bits).
 pub const SUFFIX_DEV: u64 = u64::MAX;
+
+/// `ANY_DIR_A` and `_B` key a class's `names`, which match in any directory,
+/// under `dir = { ANY_DIR_DEV, dir_word(parent) }` with the file's name, or
+/// `{ ANY_DIR_DEV, 0 }` for a name whatever its directory is called.
+pub const ANY_DIR_DEV: u64 = u64::MAX - 1;
+/// As [`ANY_DIR_DEV`], for every name directly inside a directory: `ino` is
+/// the [`dir_word`] of that directory's parent, `name` the directory's.
+pub const ANY_DIR_CHILD_DEV: u64 = u64::MAX - 2;
+/// Longest directory name a `names` entry may start with, in bytes.
+pub const DIR_WORD_LEN: usize = 8;
+
+/// A directory's name as the `ino` of an `ANY_DIR_A` key: its
+/// bytes, zero padded. `None` when it is empty or longer than
+/// [`DIR_WORD_LEN`].
+pub const fn dir_word(name: &[u8]) -> Option<u64> {
+    if name.is_empty() || name.len() > DIR_WORD_LEN {
+        return None;
+    }
+    let mut w = [0; DIR_WORD_LEN];
+    let mut i = 0;
+    while i < name.len() {
+        w[i] = name[i];
+        i += 1;
+    }
+    Some(u64::from_ne_bytes(w))
+}
 
 /// `RuleSet.suffix` fields.
 pub mod suffix {
@@ -780,6 +812,10 @@ impl UnitKey {
 /// directory (G-26). Raised from 256 by owner ruling 2026-12-09; each row
 /// is a 48-byte key and a 4-byte value, preallocated.
 pub const NAMED_MAX: usize = 512;
+
+/// Entries of `ANY_DIR_A` and `ANY_DIR_B`: the rows of the classes' `names`.
+/// They do not grow with the host's homes.
+pub const ANY_DIR_MAX: usize = 64;
 
 /// Capacity of `WEB_UNITS`: (executable, unit) rows the catalogue's
 /// `units` entries resolve to. `catalogue::resolve` rejects the rows past

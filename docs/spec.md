@@ -73,7 +73,7 @@ The owner already owns two assets that feed this:
   - agent config files (`.claude/settings*.json`, `.mcp.json`, `.cursor/`);
   - system surfaces: `/etc/ld.so.preload`, `/etc/pam.d/`, `/lib*/security/`, `/etc/udev/rules.d/`, unit directories and cron spools.
 
-  The shipped policy guards the home-level agent config only (`persist.agent-config`). Per-repository surfaces, `.git/hooks/` and a project's `.claude/` or `.mcp.json`, are left out (W1 open item 7).
+  The shipped policy guards the home-level agent config (`persist.agent-config`) by path, and per-repository files by name in any directory: `.git/hooks/`, `.mcp.json`, `.vscode/tasks.json`, `.cursor/{mcp,hooks}.json`, `.git/config` and a project's `.claude/settings.json` and `.claude/settings.local.json`, for agents and installs. What the system's git writes is excepted, except hooks (W1 open item 7).
 
   *Builder's call:* untagged, non-package-manager writers to system surfaces are **audited, not denied**, so admins, Ansible and NixOS activation aren't blocked.
 

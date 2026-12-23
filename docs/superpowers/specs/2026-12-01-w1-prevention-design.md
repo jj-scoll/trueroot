@@ -120,7 +120,7 @@ The exact path catalogue is seeded from the K3 pairs (plan Task 0.2, `…phase0-
 
 Rules deny AGENT, and separately PKG_INSTALL and ORPHAN_OF. PKG_MANAGER lineages are not in any rule's tags, so a package manager updating `/etc/pam.d` is untouched. A path that does not exist on a host (`/lib/security` on NixOS, `docs/spikes/k3.md` [V]) resolves to nothing and is reported per class, as today (`crates/trueroot/src/policy_maps.rs:167-250`).
 
-Per-repository surfaces (`.git/hooks/`, project-level `.claude/`, `.mcp.json`, `.cursor/`) cannot be enumerated at apply time. They are Open item 7 and are not in the default policy until it is decided.
+Per-repository surfaces (`.git/hooks/`, project-level `.claude/`, `.mcp.json`, `.cursor/`) cannot be enumerated at apply time. They are Open item 7. *Built 2026-12-22 as option (b): the `names` of the `persist.repo-*` classes, matched on the name and its directory's name.*
 
 A name directly under `~/` (a new `~/.bashrc`) needs membership by name, not by directory: covering all of `~/` is wrong. The kernel compares the new dentry's name against at most 8 names per class for classes flagged "named children". This is the one place W1 compares strings in a file hook.
 

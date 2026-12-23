@@ -36,6 +36,8 @@ pub enum PolicyMap {
     ObjClass,
     DirClass,
     Named,
+    /// The classes' `names`, guarded in any directory.
+    AnyDir,
     Rules,
     Openers,
     /// The `[launch_guard]` table; cleared means "no table" (all zero).
@@ -55,6 +57,7 @@ pub enum Entry {
     ObjClass(InodeKey, u32),
     DirClass(InodeKey, DirClass),
     Named(NameKey, u32),
+    AnyDir(NameKey, u32),
     Rules(u32, RuleSet),
     Opener(OpenerKey),
     LaunchCfg(LaunchCfg),
@@ -169,6 +172,7 @@ impl<B: MapBackend> PolicyMaps<B> {
             PolicyMap::ObjClass,
             PolicyMap::DirClass,
             PolicyMap::Named,
+            PolicyMap::AnyDir,
             PolicyMap::Rules,
             PolicyMap::Openers,
             PolicyMap::LaunchCfg,
@@ -189,6 +193,7 @@ impl<B: MapBackend> PolicyMaps<B> {
             .map(|&(k, cid)| Entry::ObjClass(k, cid))
             .chain(c.dir_class.iter().map(|&(k, d)| Entry::DirClass(k, d)))
             .chain(c.named.iter().map(|&(k, cid)| Entry::Named(k, cid)))
+            .chain(c.any_dir.iter().map(|&(k, cid)| Entry::AnyDir(k, cid)))
             .chain(c.rules.iter().map(|&(cid, set)| Entry::Rules(cid, set)))
             .chain(c.openers.iter().map(|&k| Entry::Opener(k)))
             .chain(
@@ -299,6 +304,8 @@ pub fn object_coverage(p: &Policy, c: &CompiledPolicy) -> Vec<ObjectCoverage> {
                     || c.dir_class
                         .iter()
                         .any(|(_, d)| d.class_id as usize == i + 1)
+                    // These need no file to exist on this host.
+                    || c.any_dir.iter().any(|&(_, x)| x as usize == i + 1)
                     // A suffix row names no file.
                     || c.named.iter().any(|&(k, x)| {
                         k.dir.dev != trueroot_common::SUFFIX_DEV && x as usize == i + 1
@@ -406,6 +413,7 @@ pub struct AyaBackend {
     obj_class: [BpfHashMap<MapData, InodeKey, u32>; 2],
     dir_class: [BpfHashMap<MapData, InodeKey, DirClass>; 2],
     named: [BpfHashMap<MapData, NameKey, u32>; 2],
+    any_dir: [BpfHashMap<MapData, NameKey, u32>; 2],
     rules: [BpfHashMap<MapData, u32, RuleSet>; 2],
     openers: [BpfHashMap<MapData, OpenerKey, u8>; 2],
     launch_cfg: [Array<MapData, LaunchCfg>; 2],
@@ -475,6 +483,7 @@ impl AyaBackend {
                 hash(ebpf, maps::DIR_CLASS_B)?,
             ],
             named: [hash(ebpf, maps::NAMED_A)?, hash(ebpf, maps::NAMED_B)?],
+            any_dir: [hash(ebpf, maps::ANY_DIR_A)?, hash(ebpf, maps::ANY_DIR_B)?],
             rules: [hash(ebpf, maps::RULES_A)?, hash(ebpf, maps::RULES_B)?],
             openers: [hash(ebpf, maps::OPENERS_A)?, hash(ebpf, maps::OPENERS_B)?],
             launch_cfg: [
@@ -516,6 +525,7 @@ impl MapBackend for AyaBackend {
                 .insert(k, d, 0)
                 .map_err(aya_err("DIR_CLASS")),
             Entry::Named(k, c) => self.named[s].insert(k, c, 0).map_err(aya_err("NAMED")),
+            Entry::AnyDir(k, c) => self.any_dir[s].insert(k, c, 0).map_err(aya_err("ANY_DIR")),
             Entry::Rules(c, r) => self.rules[s].insert(c, r, 0).map_err(aya_err("RULES")),
             Entry::Opener(k) => self.openers[s]
                 .insert(k, &1u8, 0)
@@ -547,6 +557,7 @@ impl MapBackend for AyaBackend {
             Entry::ObjClass(k, _) => removed(self.obj_class[s].remove(k)),
             Entry::DirClass(k, _) => removed(self.dir_class[s].remove(k)),
             Entry::Named(k, _) => removed(self.named[s].remove(k)),
+            Entry::AnyDir(k, _) => removed(self.any_dir[s].remove(k)),
             Entry::Rules(c, _) => removed(self.rules[s].remove(c)),
             Entry::Opener(k) => removed(self.openers[s].remove(k)),
             Entry::LaunchCfg(_) => self.clear(set, PolicyMap::LaunchCfg),
@@ -568,6 +579,7 @@ impl MapBackend for AyaBackend {
             PolicyMap::ObjClass => clear_hash(&mut self.obj_class[s], "OBJ_CLASS"),
             PolicyMap::DirClass => clear_hash(&mut self.dir_class[s], "DIR_CLASS"),
             PolicyMap::Named => clear_hash(&mut self.named[s], "NAMED"),
+            PolicyMap::AnyDir => clear_hash(&mut self.any_dir[s], "ANY_DIR"),
             PolicyMap::Rules => clear_hash(&mut self.rules[s], "RULES"),
             PolicyMap::Openers => clear_hash(&mut self.openers[s], "OPENERS"),
             PolicyMap::LaunchCfg => self.launch_cfg[s]
@@ -612,6 +624,7 @@ pub struct MemSet {
     pub obj_class: BTreeMap<InodeKey, u32>,
     pub dir_class: BTreeMap<InodeKey, DirClass>,
     pub named: BTreeMap<NameKey, u32>,
+    pub any_dir: BTreeMap<NameKey, u32>,
     pub rules: BTreeMap<u32, RuleSet>,
     pub openers: Vec<OpenerKey>,
     pub launch_cfg: LaunchCfg,
@@ -652,6 +665,7 @@ impl MapBackend for MemBackend {
             Entry::ObjClass(k, _) => (s.obj_class.len(), !s.obj_class.contains_key(k)),
             Entry::DirClass(k, _) => (s.dir_class.len(), !s.dir_class.contains_key(k)),
             Entry::Named(k, _) => (s.named.len(), !s.named.contains_key(k)),
+            Entry::AnyDir(k, _) => (s.any_dir.len(), !s.any_dir.contains_key(k)),
             Entry::Rules(c, _) => (s.rules.len(), !s.rules.contains_key(c)),
             Entry::Opener(k) => (s.openers.len(), !s.openers.contains(k)),
             Entry::LaunchCfg(_) => (0, false),
@@ -681,6 +695,9 @@ impl MapBackend for MemBackend {
             }
             Entry::Named(k, c) => {
                 s.named.insert(k, c);
+            }
+            Entry::AnyDir(k, c) => {
+                s.any_dir.insert(k, c);
             }
             Entry::Rules(c, r) => {
                 s.rules.insert(c, r);
@@ -722,6 +739,9 @@ impl MapBackend for MemBackend {
             Entry::Named(k, _) => {
                 s.named.remove(k);
             }
+            Entry::AnyDir(k, _) => {
+                s.any_dir.remove(k);
+            }
             Entry::Rules(c, _) => {
                 s.rules.remove(c);
             }
@@ -752,6 +772,7 @@ impl MapBackend for MemBackend {
             PolicyMap::ObjClass => s.obj_class.clear(),
             PolicyMap::DirClass => s.dir_class.clear(),
             PolicyMap::Named => s.named.clear(),
+            PolicyMap::AnyDir => s.any_dir.clear(),
             PolicyMap::Rules => s.rules.clear(),
             PolicyMap::Openers => s.openers.clear(),
             PolicyMap::LaunchCfg => s.launch_cfg = LaunchCfg::default(),

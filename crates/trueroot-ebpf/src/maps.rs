@@ -24,11 +24,11 @@ use trueroot_common::net::{
     NetCtl, RawDnsLearn, net_stat,
 };
 use trueroot_common::{
-    ArgKey, AvDenyEntry, CatalogueEntry, DirClass, EventHeader, ExecScratch, FimWatch, FlagKey,
-    GuardTest, InodeKey, IsoAllowKey, IsolationState, LAUNCH_PARENTS_MAX, LAUNCH_UNITS_MAX,
-    LaunchCfg, NAMED_MAX, NameKey, OpenerKey, RuleSet, SelfId, SelfSeen, SelfSeenKey, SessionMark,
-    SessionRef, TaskLineage, UNTAGGED_OBJ_MAX, UnitKey, UntaggedEntry, WEB_UNITS_MAX, WebUnitKey,
-    av_config_idx, av_drop_idx, config_idx, drop_idx, iso_stat, xcount,
+    ANY_DIR_MAX, ArgKey, AvDenyEntry, CatalogueEntry, DirClass, EventHeader, ExecScratch, FimWatch,
+    FlagKey, GuardTest, InodeKey, IsoAllowKey, IsolationState, LAUNCH_PARENTS_MAX,
+    LAUNCH_UNITS_MAX, LaunchCfg, NAMED_MAX, NameKey, OpenerKey, RuleSet, SelfId, SelfSeen,
+    SelfSeenKey, SessionMark, SessionRef, TaskLineage, UNTAGGED_OBJ_MAX, UnitKey, UntaggedEntry,
+    WEB_UNITS_MAX, WebUnitKey, av_config_idx, av_drop_idx, config_idx, drop_idx, iso_stat, xcount,
 };
 
 /// Lineage per task (BPF task storage). aya-ebpf 0.3 has no `TaskStorage`
@@ -151,6 +151,13 @@ pub static DIR_CLASS_B: HashMap<InodeKey, DirClass, 1024> = HashMap::new();
 pub static NAMED_A: HashMap<NameKey, u32, NAMED_MAX> = HashMap::new();
 #[btf_map]
 pub static NAMED_B: HashMap<NameKey, u32, NAMED_MAX> = HashMap::new();
+
+/// Name -> class id, for a name guarded in every directory, per policy set.
+/// The key's `dir` is `ANY_DIR_DEV` or `ANY_DIR_CHILD_DEV` and a `dir_word`.
+#[btf_map]
+pub static ANY_DIR_A: HashMap<NameKey, u32, ANY_DIR_MAX> = HashMap::new();
+#[btf_map]
+pub static ANY_DIR_B: HashMap<NameKey, u32, ANY_DIR_MAX> = HashMap::new();
 
 /// Class id -> rules, per policy set. Capacity chosen here (1024).
 #[btf_map]

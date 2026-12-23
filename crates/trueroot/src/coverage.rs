@@ -41,7 +41,8 @@ pub const PERMANENT_GAPS: &[&str] = &[
     "gpg-agent socket",
     "ssh-agent socket",
     "Secret Service keyring (gh token, Docker credentials)",
-    "per-repository persistence (.git/hooks, project .claude/, .mcp.json, .cursor/)",
+    "per-repository persistence outside the persist.repo-* names or through git \
+     (core.hooksPath, .husky/, the rest of .cursor/)",
     "/proc/<pid>/mem and environ of processes other than the daemon",
     "interpreter-run consumers of except_openers",
     "a bind mount over a guarded directory",

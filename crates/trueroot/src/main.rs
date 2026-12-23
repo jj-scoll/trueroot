@@ -64,8 +64,8 @@ Exit codes:
       - each report lists the signature of every deny rule of the policy:
         the policy then in force had a rule with the same tags or decoy
         paths, suffix_only and except_openers, on a class with the same
-        hooks and suffixes, and the same id, paths and exclusions for
-        every class (with the same [web] roots and policy version);
+        hooks and suffixes, and the same id, paths, names and exclusions
+        for every class (with the same [web] roots and policy version);
       - every stored record was read and placed in the policy;
       - every except_openers entry names a file today, and wherever one
         could change an answer, the recorded opener is the file its
