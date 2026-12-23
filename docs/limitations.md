@@ -1025,9 +1025,14 @@ have denied".
     seccomp lets the container call `bpf(2)`, its failed loads can use
     them up, and the host's root is then only counted. A `modprobe` the
     kernel starts for a user (autoload) counts as root's too.
-  - The record of a signal that ends the daemon (SIGTERM, SIGKILL) is best
-    effort: the daemon may be gone before it reads it. systemd stopping the
-    unit sends such a signal. A reload (SIGHUP) is not recorded.
+  - The record of a SIGKILL that ends the daemon is best effort: the daemon
+    may be gone before it reads it. What is still in the pinned ring then
+    waits for the next start; what the daemon had read is lost. The record
+    of a SIGTERM or SIGINT is delivered before the daemon exits, unless the
+    stop runs into a limit (see
+    [Records that wait in the ring](#records-that-wait-in-the-ring-at-start)).
+    systemd stopping the unit sends such a signal. A reload (SIGHUP) is not
+    recorded.
   - Nothing else untagged root does is recorded by these hooks. No such
     record is left by a write to `cgroup.kill` or `cgroup.freeze` of the
     daemon's cgroup, neither of which passes the signal hook (read in the
@@ -1312,6 +1317,57 @@ the in-flight allowance.
   object from before the bump, still attached across an upgrade) decode
   and are not checked.
 
+## Records that wait in the ring at start
+
+The hooks record from the moment they are attached, and the ring reader
+starts only once every program is loaded: seconds later, longer on a busy
+host. What is recorded in between waits in `EVENTS` (`ringbuf_bytes`,
+8 MiB). The reader holds what the pipeline queue has no room for until it
+has caught up once, so a backlog that fits in the ring arrives whole
+(`start_backlog_reaches_the_pipeline`). Still lost at start:
+
+- **What the ring has no room for.** The kernel refuses the record and
+  counts it in `drops.*` by kind. 8 MiB is about 65,000 exits or 7,000
+  execs. A larger `ringbuf_bytes` raises this, and costs memory: the ring
+  counts towards the unit's `MemoryMax` (1 GiB), and so do the records held
+  from it at start, up to the ring's size and about a quarter more. By that
+  estimate 256 MiB comes close to the limit and 512 MiB is past it.
+- **What arrives while the reader holds a full ring's worth.** At most
+  `ringbuf_bytes` of records are held; past that the newest are dropped and
+  counted in `pipeline.queue_drops`, as in an overload at any other time.
+- **What the stages after the queue have no room for**, as at any other
+  time: a large backlog comes out in seconds, which is a burst to them. The
+  ECS file's rate limit counts it in `pipeline.ecs.dropped_rate`, the store
+  in `store.dropped_telemetry`, the detection rules in their own counts.
+- **What ran before the hooks were attached** is not recorded at all; the
+  processes still running are read from `/proc`.
+
+A stop first delivers the records the reader holds, however long that
+takes: seconds for a full ring, longer when the disk is slow. It then
+delivers what is in the ring, the record of the signal that stops the daemon
+among it (`stop_delivers_what_the_ring_holds`). That ends when the ring is
+empty, after one ring's size of records, or 10 s after the reader saw the
+stop, whichever is first, so a host that keeps filling the ring cannot hold
+the stop up. What is left stays in the pinned ring for the next start, and
+is lost if the pins are removed first (a reboot does that). A stop at any
+time also waits until the event store has written its queue (at most 65,536
+events). If the service manager kills the daemon before all that is done,
+what the daemon had read and not yet written is lost and not counted.
+
+The last records reach the event store and the ECS file, but the
+file-integrity worker and the Sigma rules can have stopped before they are
+decoded. A file change missed that way is found by the scan at the next
+start, without the process that made it. An exec missed that way is not
+matched against the rules.
+
+The canary does not raise `canary_missing` for a round issued before the
+pipeline has taken this backlog: it is judged `late` instead.
+
+On a host that is overloaded from the start and stays so, the reader may not
+catch up until the load falls. Until then events and alerts can arrive tens
+of seconds late, `pipeline.queue_drops` does not show it before the reader
+holds all it may, and `canary_missing` is not raised.
+
 ## Exec canary (EDR item 8 D)
 
 Every `canary_interval_s` (30 s) the daemon execs `/proc/self/exe canary
@@ -1319,8 +1375,9 @@ Every `canary_interval_s` (30 s) the daemon execs `/proc/self/exe canary
 own inode, the round's pid, the nonce) and its exit record, and drops both
 before the entity cache and the sinks. A round with neither back after
 `canary_deadline_ms` (5 s), while no exec, exit, ring-gap, queue or
-decode loss moved and the consumer was not paused, is `missing` and raises
-`tamper: canary_missing` until a round comes back. An exec without its
+decode loss moved, the consumer was not paused and the backlog from the
+start was taken, is `missing` and raises `tamper: canary_missing` until a
+round comes back. An exec without its
 exit is `exit_missing`; two in a row are `missing`. The round state is in
 `status.json` `canary`.
 
@@ -1688,9 +1745,25 @@ A failed sentinel raises `tamper: trace_view_filtered` or
 - **A day that reaches the limit can lose its own alerts just after
   midnight UTC.** It is then the oldest file, and the first events of the new
   day delete it, although its alerts were kept all day.
-- **Both of these leave only a log line** (`store: size limit: deleted ...`).
-  No counter rises, `dropped_alerts` included. The copy that survives is the
-  forward feed, once it has been shipped off the host.
+- **Alerts lost in these two ways are counted in `store.evicted_alerts`**, in
+  `status.json` only: the coverage state does not change, and `dropped_alerts`
+  does not rise. The log has a line for each day (`store: making room:
+  deleting ...`). Not counted are alerts older than `retention_days`, which
+  were due to go, and those in a day file that cannot be read; the log line
+  says so. Like the other counters it starts at 0 with the daemon. The copy
+  that survives is the forward feed, once it has been shipped off the host.
+  The count is wider than that feed: an alert here is what `dropped_alerts`
+  counts, so it includes skipped antivirus scans, file-integrity findings in
+  audit mode and policy matches that a rule allowed, which the feed leaves
+  out. Those have no surviving copy.
+- **Counting a day file from a version without `store.evicted_alerts` reads
+  the whole file**, once, when it is deleted: seconds to tens of seconds for
+  1 GB or more. The store writes nothing meanwhile, so an alert flood at that
+  moment can overflow its queue. What is lost is counted in `dropped_alerts`.
+  Day files made since have an index and take about a millisecond.
+- **On a full disk, older days are deleted too**, down to three quarters of
+  `store_max_bytes`, or 512 MiB below it when it is over 2 GiB, whatever
+  filled the disk. Their alerts are counted in the same way.
 - **While the store is full, rising drop counters are reported once per
   `coverage_interval_s`** (60 s), not at once: one event a second would use up
   the space kept for alerts. The start and the end of that state, the first
