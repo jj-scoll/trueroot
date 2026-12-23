@@ -554,13 +554,24 @@ const OURS: &[Case] = &[
         "/var/tmp/trueroot-atomic/bin/xmrig --version\n",
         &[MINER],
     ),
-    // The shell that starts it has the address on its command line too.
+    // Both run by the web server: `lt-agent` has the attack on its own command
+    // line, which would match by itself. The `grep` keeps the shell from
+    // matching, so the alert is the miner's own.
     c(
         "renamed miner, by its pool",
-        Agent,
-        "/var/tmp/trueroot-atomic/bin/kworkerds -o stratum+tcp://127.0.0.1:9 -u x\n",
+        Web,
+        "grep -c x /etc/hosts; /var/tmp/trueroot-atomic/bin/kworkerds -o stratum+tcp://127.0.0.1:9 -u x\n",
         &[MINER],
     ),
+    Case {
+        silent: &[MINER],
+        ..c(
+            "search for a pool address",
+            Web,
+            "grep -c 'stratum+tcp://' /etc/hosts\n",
+            &[],
+        )
+    },
     c(
         "netcat -e",
         Agent,

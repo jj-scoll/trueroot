@@ -570,10 +570,14 @@ const ROWS: &[Row] = &[
         &[
             ("/tmp/a", "/tmp/a -o stratum+tcp://192.0.2.1:3333 -u w"),
             ("/opt/x/xmrig", "xmrig --config=c.json"),
+            ("/bin/sh", "sh -c /tmp/a -o stratum+tcp://192.0.2.1:3333"),
         ],
         &[
             ("/usr/bin/curl", "curl https://example.com/stratum"),
             ("/usr/bin/grep", "grep -r stratum+tcp:// /home"),
+            // How an agent runs either search.
+            ("/bin/sh", "sh -c grep -r 'stratum+tcp://' /home"),
+            ("/usr/bin/zsh", "zsh -c rg -n 'stratum+tcp://' src"),
             ("/usr/bin/ls", "ls /opt/x/xmrig"),
         ],
     ),
