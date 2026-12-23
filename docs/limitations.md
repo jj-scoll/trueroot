@@ -989,7 +989,9 @@ have denied".
     waits for the next start; what the daemon had read is lost. The record
     of a SIGTERM or SIGINT is delivered before the daemon exits, unless the
     stop runs into a limit (see
-    [Records that wait in the ring](#records-that-wait-in-the-ring-at-start)).
+    [Records that wait in the ring](#records-that-wait-in-the-ring-at-start)),
+    the ring or the pipeline's queue was full when it came, or its untagged
+    sender had used up the budget for such records.
     systemd stopping the unit sends such a signal. A reload (SIGHUP) is not
     recorded.
   - The signals that count as stopping the daemon are all but 0, SIGHUP,
