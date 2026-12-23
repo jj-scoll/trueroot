@@ -15,7 +15,7 @@
 
 use std::io;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{SyncSender, sync_channel};
 use std::thread::{self, JoinHandle};
 
@@ -69,11 +69,17 @@ pub type ExecTap = Box<dyn FnMut(&RawExec, &Event) + Send>;
 /// block.
 pub type CanaryTap = Box<dyn FnMut(&RawEvent) -> bool + Send>;
 
+/// The ring reader sends this once, behind the last record that waited in the
+/// ring at start. No ring record is empty.
+pub const START_DONE: Vec<u8> = Vec::new();
+
 /// Observers of the decoded stream. The default has none.
 #[derive(Default)]
 pub struct Taps {
     pub exec: Option<ExecTap>,
     pub canary: Option<CanaryTap>,
+    /// Cleared when the decoder takes [`START_DONE`].
+    pub catching_up: Option<Arc<AtomicBool>>,
     /// Stamped on every event before the first sink sees it, whoever made
     /// the event. `None` (tests only) leaves events without host and agent.
     pub identity: Option<Identity>,
@@ -115,6 +121,12 @@ impl Pipeline {
             .name("trueroot-decode".into())
             .spawn(move || {
                 for buf in raw_rx {
+                    if buf == START_DONE {
+                        if let Some(c) = &taps.catching_up {
+                            c.store(false, Ordering::Relaxed);
+                        }
+                        continue;
+                    }
                     match decode_record_counted(&buf, &c) {
                         // A fork only updates the cache; it is not an event.
                         Some(Record::Fork(f)) => cache.fork(&f),

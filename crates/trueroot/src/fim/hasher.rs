@@ -106,7 +106,7 @@ fn key_of(stx: &libc::statx) -> io::Result<InodeKey> {
     }
 }
 
-fn statx_at(fd: libc::c_int, path: &std::ffi::CStr, flags: libc::c_int) -> io::Result<Meta> {
+fn statx(fd: libc::c_int, path: &std::ffi::CStr, flags: libc::c_int) -> io::Result<libc::statx> {
     // SAFETY: an all-zero statx is a valid value (integers and padding).
     let mut stx: libc::statx = unsafe { core::mem::zeroed() };
     // SAFETY: `path` is NUL-terminated and `stx` is a valid, writable statx.
@@ -122,6 +122,11 @@ fn statx_at(fd: libc::c_int, path: &std::ffi::CStr, flags: libc::c_int) -> io::R
     if rc != 0 {
         return Err(io::Error::last_os_error());
     }
+    Ok(stx)
+}
+
+fn statx_at(fd: libc::c_int, path: &std::ffi::CStr, flags: libc::c_int) -> io::Result<Meta> {
+    let stx = statx(fd, path, flags)?;
     let kind = match u32::from(stx.stx_mode) & libc::S_IFMT {
         libc::S_IFREG => Kind::File,
         libc::S_IFDIR => Kind::Dir,
@@ -233,6 +238,12 @@ pub fn hex_of(bytes: &[u8]) -> String {
 pub fn lstat_meta(path: &Path) -> io::Result<Meta> {
     let c = CString::new(path.as_os_str().as_bytes())?;
     statx_at(libc::AT_FDCWD, &c, libc::AT_SYMLINK_NOFOLLOW)
+}
+
+/// The key alone, without reading the extended attributes.
+pub fn lstat_key(path: &Path) -> io::Result<InodeKey> {
+    let c = CString::new(path.as_os_str().as_bytes())?;
+    key_of(&statx(libc::AT_FDCWD, &c, libc::AT_SYMLINK_NOFOLLOW)?)
 }
 
 fn fstat_meta(f: &File) -> io::Result<Meta> {
