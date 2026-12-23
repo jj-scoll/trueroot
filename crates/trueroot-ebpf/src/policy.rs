@@ -319,7 +319,10 @@ fn dir_class(sel: u32, key: &InodeKey) -> Option<DirClass> {
 #[repr(C)]
 struct Found {
     class: u32,
-    _pad: u32,
+    /// 1 when the class came from [`any_dir_class`]: the file is guarded for
+    /// what it is called and not for where it is. Else 0. Four bytes, so the
+    /// struct has no padding for [`launder`] to read.
+    any_dir: u32,
     /// Zero for a name with no inode.
     object: InodeKey,
     dir: InodeKey,
@@ -343,7 +346,7 @@ const RANK_DENY: u32 = 2;
 const RANK_ALLOW: u32 = 1;
 
 /// The strictest decision over the names of one operation, and the name it
-/// was taken on: of two equally strict ones, the new name's.
+/// was taken on. [`consider`] says which of two equally strict ones.
 #[repr(C)]
 struct Best {
     rank: u32,
@@ -367,6 +370,14 @@ struct Decide {
 /// Decides the name `dentry` (inode `object`) and keeps the decision in
 /// `best` when it is stricter than what `best` holds.
 ///
+/// Of two equally strict ones the first stays, which is the new name's: it
+/// says where the file is now. The old name of a rename replaces it when its
+/// file is guarded for its place (an inode, a name in a known directory, a
+/// directory). The new name can be one that is guarded in any directory,
+/// `.mcp.json` say, and the record of a key moved there would then not show
+/// that it was a key. Only the record depends on this: both ranks are equal,
+/// so the operation is allowed or denied alike.
+///
 /// # Safety
 /// `dentry` must be 0 or a `struct dentry *` from the running hook; `best`
 /// must be on the running program's stack.
@@ -376,7 +387,7 @@ unsafe fn consider(c: &Decide, best: &mut Best, object: InodeKey, dentry: u64) {
     let (class, dir) = unsafe { class_at(c.sel, c.hook, object, dentry) };
     let mut f = Found {
         class,
-        _pad: 0,
+        any_dir: 0,
         object,
         dir,
         dentry,
@@ -387,6 +398,7 @@ unsafe fn consider(c: &Decide, best: &mut Best, object: InodeKey, dentry: u64) {
         // SAFETY: the caller's dentry; `f` is on this stack.
         unsafe {
             f.class = any_dir_class(c.sel, f.dentry);
+            f.any_dir = 1;
             launder(&raw mut f);
         }
     }
@@ -424,7 +436,10 @@ unsafe fn consider(c: &Decide, best: &mut Best, object: InodeKey, dentry: u64) {
         } else {
             0
         };
-        if rank > best.rank {
+        // `best.rank` is 0 until a name matched, so only the second name,
+        // a rename's old one, can meet its own rank here.
+        let old_by_place = c.hook == hook_bit::INODE_RENAME && f.any_dir == 0;
+        if rank > best.rank || (rank != 0 && rank == best.rank && old_by_place) {
             *best = Best {
                 rank,
                 rule_idx: if p.deny != NO_RULE { p.deny } else { p.allow },
@@ -746,9 +761,9 @@ pub unsafe fn policy_hook(a: &HookArgs, lsm: bool) -> i32 {
         // insn"). With two names each is decided by its own inode: a
         // link's `object` is the source's inode, which must not stand for
         // the new name (a source with an `OBJ_CLASS` entry would end the
-        // destination's lookup). The new name goes first, so that it is the
-        // one recorded when both are decided alike: it says where the file
-        // is now.
+        // destination's lookup). The new name goes first: `consider` keeps
+        // the first of two that are decided alike, except for a rename's old
+        // name that is guarded for its place.
         let (one, two) = if hook == hook_bit::INODE_RENAME && a.other != 0 {
             (a.other, a.dentry)
         } else {

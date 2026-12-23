@@ -1780,13 +1780,18 @@ fn persist_path_by_lineage(ctx: &Ctx) -> Result<()> {
 
 const REPOS: &str = "/root/trueroot-repos";
 
-/// A record of a `persist.repo-*` class.
-fn on_repo_file(e: &Event) -> bool {
+/// A record of a class whose id starts with `class`.
+fn on_class(e: &Event, class: &str) -> bool {
     is_policy(e)
         && e.lineage
             .as_ref()
             .and_then(|l| l.object_class.as_deref())
-            .is_some_and(|c| c.starts_with("persist.repo-"))
+            .is_some_and(|c| c.starts_with(class))
+}
+
+/// A record of a `persist.repo-*` class.
+fn on_repo_file(e: &Event) -> bool {
+    on_class(e, "persist.repo-")
 }
 
 /// `persist.repo-*`: files guarded by name in any directory. An agent and an
@@ -1795,14 +1800,28 @@ fn on_repo_file(e: &Event) -> bool {
 /// nowhere, and `.git/config` and the project's `.claude/settings.json`;
 /// each leaves one record, which says in which repository. A hook and a
 /// `.mcp.json` moved from one repository to another leave one that names the
-/// second. `.mcp.json` nine directories down, and below two of the longest
-/// names, leaves one whose directory is marked as cut. The same work
-/// untagged, and the near misses, leave none.
+/// second. An ssh key moved to either name leaves one that names the key.
+/// `.mcp.json` nine directories down, and below two of the longest names,
+/// leaves one whose directory is marked as cut. The same work untagged, and
+/// the near misses, leave none.
 fn persist_repo_files_by_lineage(ctx: &Ctx) -> Result<()> {
-    ensure!(
-        fs::symlink_metadata(REPOS).is_err(),
-        "{REPOS} exists on this leg; not overwriting it"
-    );
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    const SSH: &str = "/root/.ssh";
+    let key = |i: usize, to: &str| format!("{SSH}/trueroot-lp-{i}-{to}");
+    let keys: Vec<_> = (0..3)
+        .flat_map(|i| [key(i, "tools"), key(i, "hooks")])
+        .collect();
+    for p in keys.iter().map(String::as_str).chain([REPOS]) {
+        ensure!(
+            fs::symlink_metadata(p).is_err(),
+            "{p} exists on this leg; not overwriting it"
+        );
+    }
+    // Before the daemon starts: a directory class is resolved at apply.
+    let made_ssh = !std::path::Path::new(SSH).exists();
+    if made_ssh {
+        fs::DirBuilder::new().mode(0o700).create(SSH)?;
+    }
     let long = "d".repeat(255);
     let long = format!("{long}/{long}");
     let row = |e: &Event| {
@@ -1824,6 +1843,11 @@ fn persist_repo_files_by_lineage(ctx: &Ctx) -> Result<()> {
     };
     let result = (|| -> Result<()> {
         let d = begin_with(ctx, "", None, &[])?;
+        let mut inodes = std::collections::BTreeMap::new();
+        for k in &keys {
+            write(k, "not a key\n")?;
+            inodes.insert(k.as_str(), fs::metadata(k)?.ino().to_string());
+        }
         for (i, l) in ["/bin/sh", AGENT, LT_NPM].into_iter().enumerate() {
             let r = format!("{REPOS}/{i}");
             for dir in [
@@ -1835,6 +1859,7 @@ fn persist_repo_files_by_lineage(ctx: &Ctx) -> Result<()> {
                 &long,
                 "from/.git/hooks",
                 "to/.git/hooks",
+                "keys/.git/hooks",
             ] {
                 fs::create_dir_all(format!("{r}/{dir}"))?;
             }
@@ -1842,6 +1867,7 @@ fn persist_repo_files_by_lineage(ctx: &Ctx) -> Result<()> {
             for f in [".git/hooks/pre-push", ".mcp.json"] {
                 write(&format!("{r}/from/{f}"), "m\n")?;
             }
+            let (tools, hooks) = (key(i, "tools"), key(i, "hooks"));
             // The child `sh` is for `lt-npm`, see `persist_proof`.
             let script = format!(
                 "sh -ec 'cd {r}; \
@@ -1855,6 +1881,8 @@ fn persist_repo_files_by_lineage(ctx: &Ctx) -> Result<()> {
                  echo l > {long}/.mcp.json; \
                  mv -f from/.git/hooks/pre-push to/.git/hooks/pre-push; \
                  mv -f from/.mcp.json to/.mcp.json; \
+                 mv -f {tools} keys/.mcp.json; \
+                 mv -f {hooks} keys/.git/hooks/post-merge; \
                  echo g > notgit/hooks/pre-commit; \
                  echo h > .mcp.json.bak; \
                  echo i > d/.mcp.json/x; \
@@ -1864,7 +1892,7 @@ fn persist_repo_files_by_lineage(ctx: &Ctx) -> Result<()> {
             ensure!(code == 0, "{l} -c {script:?}: exited {code}: {err}");
         }
         super::policy::agent_opens_canary(ctx)?; // everything before it is in the file now
-        let all = ctx.events_matching(on_repo_file);
+        let all = ctx.events_matching(|e| on_repo_file(e) || on_class(e, "cred.ssh"));
         for e in &all {
             println!("{}", show(e));
             ensure!(
@@ -1911,16 +1939,43 @@ fn persist_repo_files_by_lineage(ctx: &Ctx) -> Result<()> {
                 ));
             }
         }
+        for (i, who) in [(1, "agent"), (2, "install")] {
+            for to in ["tools", "hooks"] {
+                want.push((
+                    format!("cred.ssh.{who}"),
+                    "inode_rename".to_owned(),
+                    key(i, to),
+                    None,
+                ));
+            }
+        }
         want.sort();
         ensure!(got == want, "want {want:#?}\ngot {got:#?}");
+        for e in all.iter().filter(|e| on_class(e, "cred.ssh")) {
+            let inode = e.file.as_ref().and_then(|f| f.inode.as_ref());
+            ensure!(
+                inode == file_path(e).and_then(|p| inodes.get(p)),
+                "not the key's inode, of {inodes:?}: {}",
+                show(e)
+            );
+        }
         super::policy::end(d)
     })();
-    let cleanup = match fs::remove_dir_all(REPOS) {
+    let gone = |r: std::io::Result<()>| match r {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         other => other,
     };
+    let mut cleanup = vec![(REPOS, gone(fs::remove_dir_all(REPOS)))];
+    // Moved into `REPOS`, unless the run failed before that.
+    cleanup.extend(keys.iter().map(|k| (&**k, gone(fs::remove_file(k)))));
+    if made_ssh {
+        cleanup.push((SSH, fs::remove_dir(SSH)));
+    }
     result?;
-    cleanup.with_context(|| format!("removing {REPOS}"))
+    for (p, r) in cleanup {
+        r.with_context(|| format!("removing {p}"))?;
+    }
+    Ok(())
 }
 
 /// `persist.repo-tools` and `persist.repo-settings` except git. Ubuntu ships

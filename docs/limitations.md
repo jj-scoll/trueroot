@@ -649,10 +649,10 @@ lines (`lineage.burst`). It never denies.
     it, only the filesystem's. btrfs subvolumes are part of it. Two
     filesystems can give the same path: `file.device` in the same event tells
     them apart, unless it is `0`, for a name that had no file yet.
-  - **On overlayfs a rename or a link can leave two records.** One has the
-    path in the merged tree. The kernel then does the same on the storage
-    layer, which can leave a second one with the path of the storage
-    directory, often cut. This is read from the kernel source, not tested.
+  - **On overlayfs one operation can leave two records.** One has the path
+    in the merged tree. The kernel then does the same on the storage layer,
+    which leaves a second one with the path of the storage directory, often
+    cut. Seen on 6.18 for a write, a rename and a link.
   - **It can be cut.** `truncated` is true when directories above `path` are
     missing: the kernel sends the nearest 8 names, fewer once they pass 256
     bytes together, and ends at one it cannot read. When it can read none,
@@ -667,10 +667,13 @@ lines (`lineage.burst`). It never denies.
     characters in them and `trueroot explain` prints them escaped; bytes that
     are not UTF-8 read as U+FFFD.
   - **A rename or a link has the directory of one name**, the one the record
-    is about: the new name when a rule matches it, the old one when a rule
-    matches only that or decides it more strictly. So a hook moved from one
-    repository to another is recorded in the one that received it, and
-    nothing in the record names the one it came from.
+    is about (see "One `RawPolicyMatch` per open" below). A hook moved from
+    one repository to another is recorded in the one that received it, and
+    nothing in the record names the one it came from. A file that is guarded
+    for its place and moved onto such a name is recorded where it was, and
+    nothing in the record names the repository that received it:
+    `~/.mcp.json` moved to `~/api/.mcp.json`, or a key moved to
+    `.git/hooks/pre-commit`.
 - **The default policy fits `NAMED` on hosts with at most 19 homes (G-26).**
   A file entry that does not exist gets one `NAMED` entry per home whose
   parent directory exists. With the shipped default that is 21 per empty
@@ -726,12 +729,15 @@ lines (`lineage.burst`). It never denies.
 - **One `RawPolicyMatch` per open, from the deciding entry only.** An audit
   rule shadowed by another rule's decision on the same open (for example an
   enforce deny) reports no match. A rename or link is decided on both of
-  its names, and only the name with the strictest decision is reported; when
-  both are decided alike, the new one. This holds for every class: a key
-  moved from one credential directory to another is recorded under the rule,
-  the class and the path of where it went, and the record does not name the
-  file it was. `file.inode` and `file.device` are those of the file the move
-  replaced, or `0` when there was none.
+  its names, and only the name with the strictest decision is reported. When
+  both are decided alike, a link is reported under its new name. So is a
+  rename whose old name is guarded in any directory, as those of
+  `persist.repo-*` are; `file.inode` and `file.device` are then those of the
+  file the move replaced, or `0` when there was none. A rename whose old
+  name is guarded for its place, by a path or a directory in the policy, is
+  reported under the old name, with the inode of the file that moved: a key
+  moved to `.mcp.json` is recorded as the key, and the record does not say
+  where it went.
 
 ## Launch guard
 
