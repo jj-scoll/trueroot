@@ -115,7 +115,7 @@ pub struct Config {
     pub fim_settle_ms: u64,
     /// Longest a package transaction's changes wait for its end.
     pub fim_txn_max_s: u64,
-    /// How often everything is rescanned while there is no kernel capture.
+    /// How often everything is rescanned, with or without the kernel hooks.
     pub fim_rescan_interval_s: u64,
     /// Load the `net` program group (connect and send attribution, DNS
     /// learning) on the root cgroup.
