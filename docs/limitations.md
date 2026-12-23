@@ -1248,6 +1248,11 @@ has caught up once, so a backlog that fits in the ring arrives whole
 - **What ran before the hooks were attached** is not recorded at all; the
   processes still running are read from `/proc`.
 
+A stop while the backlog is still being taken waits until the records
+already read are delivered: seconds for a full ring, longer when the disk
+is slow. If the service manager kills the daemon first, the rest is lost and
+not counted.
+
 The canary does not raise `canary_missing` for a round issued before the
 pipeline has taken this backlog: it is judged `late` instead.
 
