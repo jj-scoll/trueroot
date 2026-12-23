@@ -1281,14 +1281,26 @@ impl Worker {
             // A create: there is no inode to judge, only a name to remember.
             who.is_some_and(|w| raw.hdr.start_ns != 0 && writer_of(&w).pkg_only())
         } else {
-            let mut paths: Vec<PathBuf> = from.into_iter().chain(to.clone()).collect();
-            paths.retain(|p| self.watch.set_for(p, &self.opts.homes).is_some());
-            self.note(raw, raw.object, raw.op, paths, who, now);
+            self.note_names(raw, from, to.clone(), who, now);
             self.side.get(&raw.object).is_some_and(|s| s.txn.is_some())
         };
         if let Some(to) = to.filter(|_| !held && self.undecided.len() < SETTLE_CAP) {
             self.undecided.insert((raw.object, to), now);
         }
+    }
+
+    /// Notes a record whose operation cannot be seen, by its watched names.
+    fn note_names(
+        &mut self,
+        raw: &RawFileChange,
+        from: Option<PathBuf>,
+        to: Option<PathBuf>,
+        who: Option<Who>,
+        now: Instant,
+    ) {
+        let mut paths: Vec<PathBuf> = from.into_iter().chain(to).collect();
+        paths.retain(|p| self.watch.set_for(p, &self.opts.homes).is_some());
+        self.note(raw, raw.object, raw.op, paths, who, now);
     }
 
     /// Applies the waiting records whose operation is now done, is over by
@@ -1299,8 +1311,15 @@ impl Worker {
             return;
         }
         let mut ready = Vec::new();
-        for u in std::mem::take(&mut self.unmade) {
-            if next.is_some_and(|r| u.over_by(r)) {
+        for mut u in std::mem::take(&mut self.unmade) {
+            if let Some(r) = next.filter(|r| u.over_by(r)) {
+                // A rename of what a create made has the inode it lacks.
+                if u.raw.object == NO_INODE
+                    && r.op == fim_op::RENAME
+                    && changed_names(r)[0] == changed_names(&u.raw)[0]
+                {
+                    u.raw.object = r.object;
+                }
                 ready.push((u, Turn::Over));
             } else if now >= u.since + UNMADE_WAIT || !u.ahead() {
                 ready.push((u, Turn::Last));
@@ -1397,10 +1416,13 @@ impl Worker {
             // Attributes may be neither the old ones nor the ones asked for
             // (the kernel can drop a bit): they are read below.
             if op != fim_op::SETATTR {
-                // When it is over, the names are still what they were, or
-                // another record says what they are.
                 if !over {
                     self.note_undecided(raw, named.or(known), to, who, now);
+                } else if !refused && raw.object != NO_INODE {
+                    // The names are still what they were, or another record
+                    // says what they are. It may be a package manager's,
+                    // which must not vouch for what this writer did.
+                    self.note_names(raw, named.or(known), to, who, now);
                 }
                 return;
             }

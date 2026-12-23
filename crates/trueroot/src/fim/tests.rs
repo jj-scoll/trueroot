@@ -2052,6 +2052,80 @@ fn an_unlink_and_a_new_file_both_early_report_the_new_file() {
     assert!(w.unmade.is_empty() && w.status(fx.t0).lost.is_empty());
 }
 
+/// An operation that a later record ends is still its writer's: what the
+/// package manager does to the same inode next does not vouch for it.
+#[test]
+fn an_operation_a_later_record_ends_keeps_its_writer() {
+    let (txn, who) = pkg_manager();
+    // Another process's link, moved over `a` by the package manager.
+    let fx = Fx::new("");
+    let (mut w, dir, _) = hooked(&fx);
+    let (a, new) = (fx.root.join("a"), fx.root.join("a.new"));
+    let src = fx.cfg.state_dir.join("src");
+    fs::write(&src, "planted").unwrap();
+    let k = hasher::lstat_meta(&src).unwrap().key;
+    let mut link = link_in(dir, "src", "a.new", k);
+    link.parent = hasher::lstat_meta(&fx.cfg.state_dir).unwrap().key;
+    fs::hard_link(&src, &new).unwrap();
+    fs::rename(&new, &a).unwrap();
+    w.handle(written_by(link, &someone()), fx.t0);
+    assert_eq!(w.unmade.len(), 1);
+    w.handle(written_by(rename_in(dir, "a.new", "a", k), &who), fx.t0);
+    w.handle(FimMsg::Exit(txn.clone()), fx.t0);
+    w.tick(fx.t0);
+    let evs = fx.events();
+    let verdicts: Vec<_> = of(&evs, &a).iter().map(|e| fim_of(e).verdict).collect();
+    assert_eq!(verdicts, [FimVerdict::Finding], "link: {evs:#?}");
+
+    // Another process's unlink of `a`, whose number a new `a` gets.
+    let fx = Fx::new("");
+    let (mut w, dir, ka) = hooked(&fx);
+    let a = fx.root.join("a");
+    fs::write(&a, "another file").unwrap(); // the same inode, as if reused
+    let unlink = op_in(dir, "a", fim_op::UNLINK, ka);
+    w.handle(written_by(unlink, &someone()), fx.t0);
+    assert_eq!(w.unmade.len(), 1);
+    w.handle(written_by(create_in(dir, "a", fim_op::CREATE), &who), fx.t0);
+    w.handle(FimMsg::Exit(txn), fx.t0);
+    w.tick(fx.t0);
+    let evs = fx.events();
+    let verdicts: Vec<_> = of(&evs, &a).iter().map(|e| fim_of(e).verdict).collect();
+    assert_eq!(verdicts, [FimVerdict::Finding], "unlink: {evs:#?}");
+}
+
+/// The record of a create names no inode; that of the rename which ends its
+/// wait does. A package manager's own create stays accepted.
+#[test]
+fn a_create_that_a_rename_ends_keeps_its_writer() {
+    for (own, want) in [
+        (false, FimVerdict::Finding),
+        (true, FimVerdict::AcceptedGenerated),
+    ] {
+        let fx = Fx::new("");
+        let (mut w, dir, _) = hooked(&fx);
+        let (a, new) = (fx.root.join("a"), fx.root.join("a.new"));
+        let (txn, who) = pkg_manager();
+        std::os::unix::fs::symlink("b", &new).unwrap();
+        let k = hasher::lstat_meta(&new).unwrap().key;
+        fs::rename(&new, &a).unwrap();
+        let maker = if own { who.clone() } else { someone() };
+        let r = create_in(dir, "a.new", fim_op::SYMLINK);
+        w.handle(written_by(r, &maker), fx.t0);
+        assert_eq!(w.unmade.len(), 1);
+        w.handle(written_by(rename_in(dir, "a.new", "a", k), &who), fx.t0);
+        w.handle(FimMsg::Exit(txn), fx.t0);
+        w.tick(fx.t0);
+        let evs = fx.events();
+        let got = seen(&evs);
+        assert_eq!(
+            got,
+            [(a.to_str().unwrap(), FimOp::Rename, want)],
+            "{evs:#?}"
+        );
+        assert!(w.status(fx.t0).lost.is_empty());
+    }
+}
+
 /// Two mode changes, both done before the first record is read: the first
 /// one's mode is never seen, and the second record says it is over.
 #[test]
