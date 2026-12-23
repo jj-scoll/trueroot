@@ -147,6 +147,7 @@ in
           "${pkgs.coreutils}/bin/kill -HUP $MAINPID"
         ]
         ++ lib.optional (cfg.policy != null) "-${applyPolicy} $MAINPID";
+        UnsetEnvironment = "MALLOC_CONF";
         Restart = "always";
         RestartSec = 1;
         RestartSteps = 6;
@@ -162,6 +163,7 @@ in
       serviceConfig = {
         Type = "oneshot";
         ExecStart = "${cfg.package}/bin/trueroot watchdog --once";
+        UnsetEnvironment = "MALLOC_CONF";
         TimeoutStartSec = 30;
       };
     };
@@ -181,6 +183,7 @@ in
       serviceConfig = {
         Type = "oneshot";
         ExecStart = "${cfg.package}/bin/trueroot fim findings --open --exit-code";
+        UnsetEnvironment = "MALLOC_CONF";
       };
     };
 

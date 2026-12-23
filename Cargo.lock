@@ -1945,6 +1945,7 @@ dependencies = [
  "sigma-eval",
  "tempfile",
  "thiserror 2.0.21",
+ "tikv-jemalloc-sys",
  "tikv-jemallocator",
  "toml",
  "trueroot",

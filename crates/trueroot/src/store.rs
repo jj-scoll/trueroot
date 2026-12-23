@@ -82,6 +82,8 @@ pub const TELEMETRY_QUEUE: usize = 65_536;
 /// `dropped_alerts` and `dropped_coverage`.
 pub const PRIORITY_QUEUE: usize = 10_000;
 const BATCH: usize = 1_024;
+/// The largest buffer, in events, that a drained queue keeps.
+const QUEUE_KEEP: usize = 4 * BATCH;
 /// How often the writer re-runs the retention sweep while the daemon is up.
 const SWEEP_EVERY: Duration = Duration::from_secs(300);
 /// The most of `max_bytes` kept free of telemetry, for alerts.
@@ -985,6 +987,7 @@ impl Inner {
         let s = &*self.shared;
         let mut last_sweep = Instant::now();
         loop {
+            let mut drained = Vec::new();
             let batch = {
                 let mut q = lock(&s.q);
                 loop {
@@ -1005,8 +1008,18 @@ impl Inner {
                         None => break,
                     }
                 }
+                // After a backlog a buffer can be 250 MB, and a VecDeque
+                // never shrinks. These are empty, so nothing is copied.
+                let Queues { prio, tele, .. } = &mut *q;
+                for queue in [prio, tele] {
+                    if queue.is_empty() && queue.capacity() > QUEUE_KEEP {
+                        drained.push(std::mem::take(queue));
+                    }
+                }
                 batch
             };
+            // Freed here, not under the lock `submit` takes.
+            drop(drained);
             // A panic must not leave `busy` set (flush() would hang) or kill
             // the thread (persistence would silently stop).
             let opened_new = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1509,6 +1522,53 @@ mod tests {
             e.event.action = action.to_string();
             assert_eq!(is_telemetry(&e), telemetry, "{action}");
         }
+    }
+
+    /// The capacity of the telemetry and the priority queue once the writer,
+    /// stalled while `n` such events arrived, has caught up.
+    fn capacity_after(n: u32, action: &str) -> (usize, usize) {
+        let dir = tempfile::tempdir().unwrap();
+        let at: Timestamp = "2026-11-24T12:00:00Z".parse().unwrap();
+        let cfg = StoreConfig {
+            dir: dir.path().join("store"),
+            retention_days: 3,
+            max_bytes: 1 << 30,
+        };
+        let store = Store::open(cfg, Arc::new(FakeClock::new(at))).unwrap();
+        store.pause_writer();
+        let h = store.handle();
+        for pid in 0..n {
+            let mut e = exec(at, pid, 1);
+            e.event.action = action.to_string();
+            assert_eq!(h.submit(e), SubmitResult::Queued);
+        }
+        store.resume_writer();
+        store.flush();
+        assert_eq!(h.dropped_telemetry(), 0);
+        let q = lock(&h.shared.q);
+        (q.tele.capacity(), q.prio.capacity())
+    }
+
+    /// An event is almost 4 kB in place, so a queue that kept its buffer
+    /// would hold 250 MB for good after one long stall.
+    #[test]
+    fn a_drained_backlog_gives_the_queue_memory_back() {
+        let (kept, _) = capacity_after(20_000, "exec");
+        assert!(kept <= QUEUE_KEEP, "kept room for {kept} events");
+    }
+
+    /// The same for alerts: 65 MB at `PRIORITY_QUEUE`.
+    #[test]
+    fn a_drained_alert_flood_gives_the_queue_memory_back() {
+        let (_, kept) = capacity_after(PRIORITY_QUEUE as u32, "policy_match");
+        assert!(kept <= QUEUE_KEEP, "kept room for {kept} alerts");
+    }
+
+    /// A burst within `QUEUE_KEEP` must not cost a new buffer every time.
+    #[test]
+    fn a_small_burst_keeps_the_queue_buffer() {
+        let (kept, _) = capacity_after(QUEUE_KEEP as u32, "exec");
+        assert!(kept >= QUEUE_KEEP, "kept room for {kept} events");
     }
 
     #[test]
