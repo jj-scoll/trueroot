@@ -1032,10 +1032,7 @@ fn only_the_real_watchdog_may_stop_the_daemon_at_low() {
 
     // A copy on the same device, and one with the same inode number on
     // another.
-    for copy in [
-        InodeKey { dev: 7, ino: 501 },
-        InodeKey { dev: 8, ino: 500 },
-    ] {
+    for copy in [InodeKey { dev: 7, ino: 501 }, InodeKey { dev: 8, ino: 500 }] {
         let mut c = cache_with(10, copy, &argv);
         assert_eq!(kill_severity(&mut c, 10, 9), Some(47), "{copy:?}");
     }
