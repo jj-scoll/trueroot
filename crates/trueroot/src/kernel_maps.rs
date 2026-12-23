@@ -227,13 +227,14 @@ struct Disconnected;
 /// held here, at most `budget` bytes of records, and goes first. It has
 /// caught up the first time the ring is empty and nothing is held: it then
 /// sends [`START_DONE`] behind the backlog, and from then on a full queue
-/// drops the record. Every drop counts a `queue_drops`.
+/// drops the record, also while the mark itself waits for room. Every drop
+/// counts a `queue_drops`.
 struct Feed {
     tx: SyncSender<Vec<u8>>,
     queue_drops: Arc<AtomicU64>,
     held: VecDeque<Vec<u8>>,
     held_bytes: usize,
-    /// 0 once caught up: nothing is held any more.
+    /// 0 once caught up: no record is held any more.
     budget: usize,
     /// [`START_DONE`] is sent, or held.
     done: bool,
@@ -287,17 +288,17 @@ impl Feed {
         Ok(())
     }
 
-    /// Call each time the ring is empty. True while records are held.
+    /// Call each time the ring is empty. True while anything is held.
     fn drained(&mut self) -> Result<bool, Disconnected> {
         self.flush()?;
         if self.held.is_empty() && !self.done {
+            // The budget closes even if the queue is full and the mark has
+            // to wait: a record held behind the mark would still be held,
+            // uncounted, when the mark ends the catch-up.
             self.done = true;
-            self.held.push_back(START_DONE);
-            self.flush()?;
-        }
-        if self.held.is_empty() && self.budget > 0 {
             self.budget = 0;
-            self.held = VecDeque::new();
+            self.held = VecDeque::from([START_DONE]);
+            self.flush()?;
         }
         Ok(!self.held.is_empty())
     }
@@ -634,6 +635,45 @@ mod tests {
         assert!(r.catching_up, "the backlog is still queued");
         r.settle();
         assert!(!r.catching_up);
+    }
+
+    /// The defect: the queue is full when the reader has caught up, so the
+    /// mark has to wait, and a burst follows. Records held behind the mark
+    /// would delay a canary round issued after it, with no catch-up and no
+    /// loss to excuse the delay.
+    #[test]
+    fn nothing_is_held_behind_a_mark_that_waits_for_room() {
+        let mut r = rig(4, 1 << 20);
+        r.send(0..4);
+        assert!(r.feed.drained().unwrap(), "the mark waits for room");
+        r.send(4..2000);
+        r.take();
+        r.feed.drained().unwrap();
+        r.take();
+        let (held, drops) = (r.feed.held.len(), r.drops());
+        assert_eq!(
+            (r.catching_up, held, drops),
+            (false, 0, 1996),
+            "catching_up {}, still held {held}, drops {drops}",
+            r.catching_up
+        );
+    }
+
+    /// The mark that waits takes the first free slot, ahead of newer
+    /// records: a host that keeps the queue full cannot keep the catch-up,
+    /// and with it the canary's excuse, open.
+    #[test]
+    fn a_mark_that_waits_goes_in_before_newer_records() {
+        let mut r = rig(4, 1024);
+        r.send(0..4);
+        assert!(r.feed.drained().unwrap(), "the mark waits for room");
+        for i in 4..8u32 {
+            // The decoder takes one, one arrives: the queue stays full.
+            assert_eq!(r.rx.try_recv().unwrap(), (i - 4).to_le_bytes());
+            r.send(i..i + 1);
+            r.feed.drained().unwrap();
+        }
+        assert_eq!(r.rx.try_recv().unwrap(), START_DONE);
     }
 
     #[test]

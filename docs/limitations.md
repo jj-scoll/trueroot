@@ -988,7 +988,12 @@ have denied".
     waits for the next start; what the daemon had read is lost. The record
     of a SIGTERM or SIGINT is delivered before the daemon exits, unless the
     stop runs into a limit (see
-    [Records that wait in the ring](#records-that-wait-in-the-ring-at-start)).
+    [Records that wait in the ring](#records-that-wait-in-the-ring-at-start)),
+    the sender is over the 32 records above, or the host is overloaded: the
+    ring is full, or the pipeline queue is full when the reader takes the
+    record just before it sees the stop. That last loss is counted, but
+    `status.json` is not written again after a stop, so the count is not
+    seen.
     systemd stopping the unit sends such a signal. A reload (SIGHUP) is not
     recorded.
   - Nothing else untagged root does is recorded by these hooks. No such
@@ -1286,10 +1291,12 @@ has caught up once, so a backlog that fits in the ring arrives whole
 
 - **What the ring has no room for.** The kernel refuses the record and
   counts it in `drops.*` by kind. 8 MiB is about 65,000 exits or 7,000
-  execs. A larger `ringbuf_bytes` raises this, and costs memory: the ring
-  counts towards the unit's `MemoryMax` (1 GiB), and so do the records held
-  from it at start, up to the ring's size and about a quarter more. By that
-  estimate 256 MiB comes close to the limit and 512 MiB is past it.
+  execs. A larger `ringbuf_bytes` raises this, and costs memory. Three
+  things count towards the unit's `MemoryMax` (1 GiB): the ring, the records
+  held from it at start (roughly 1.1 to 1.5 times the ring's size when it
+  was full), and the event store's queue, which a large backlog fills (some
+  300 MB). By that estimate, not measured with a larger ring, 256 MiB comes
+  close to the limit and 512 MiB is past it.
 - **What arrives while the reader holds a full ring's worth.** At most
   `ringbuf_bytes` of records are held; past that the newest are dropped and
   counted in `pipeline.queue_drops`, as in an overload at any other time.
@@ -1311,6 +1318,11 @@ is lost if the pins are removed first (a reboot does that). A stop at any
 time also waits until the event store has written its queue (at most 65,536
 events). If the service manager kills the daemon before all that is done,
 what the daemon had read and not yet written is lost and not counted.
+
+If the event pipeline has died, a stop that still has a record to deliver
+logs `event pipeline disconnected` and the daemon exits with an error, so
+systemd shows the unit as failed. The records it had read are lost and not
+counted.
 
 The last records reach the event store and the ECS file, but the
 file-integrity worker and the Sigma rules can have stopped before they are
@@ -1347,7 +1359,9 @@ exit is `exit_missing`; two in a row are `missing`. The round state is in
   `late`, not `missing`, when any of those counters moved, so an attacker
   that also floods the ring hides one miss per round. The loss itself is
   still reported (`drops.*`, and `ring_gap` for records reserved and never
-  delivered).
+  delivered). The exception is the start: until the pipeline has taken the backlog, a
+  round can be `late` with no loss reported (see
+  [Records that wait in the ring](#records-that-wait-in-the-ring-at-start)).
 - **Only exec and exit are exercised**: not fork, file, net or FIM
   records.
 - **The VM leg blinds in userspace.** A detached exec link cannot be
