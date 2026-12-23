@@ -983,9 +983,14 @@ have denied".
     seccomp lets the container call `bpf(2)`, its failed loads can use
     them up, and the host's root is then only counted. A `modprobe` the
     kernel starts for a user (autoload) counts as root's too.
-  - The record of a signal that ends the daemon (SIGTERM, SIGKILL) is best
-    effort: the daemon may be gone before it reads it. systemd stopping the
-    unit sends such a signal. A reload (SIGHUP) is not recorded.
+  - The record of a SIGKILL that ends the daemon is best effort: the daemon
+    may be gone before it reads it. What is still in the pinned ring then
+    waits for the next start; what the daemon had read is lost. The record
+    of a SIGTERM or SIGINT is delivered before the daemon exits, unless the
+    stop runs into a limit (see
+    [Records that wait in the ring](#records-that-wait-in-the-ring-at-start)).
+    systemd stopping the unit sends such a signal. A reload (SIGHUP) is not
+    recorded.
   - Nothing else untagged root does is recorded by these hooks. No such
     record is left by a write to `cgroup.kill` or `cgroup.freeze` of the
     daemon's cgroup, neither of which passes the signal hook (read in the
@@ -1295,11 +1300,23 @@ has caught up once, so a backlog that fits in the ring arrives whole
 - **What ran before the hooks were attached** is not recorded at all; the
   processes still running are read from `/proc`.
 
-A stop while the backlog is still being taken waits until the records
-already read are delivered: seconds for a full ring, longer when the disk
-is slow. If the service manager kills the daemon first, the rest is lost and
-not counted. A stop at any time also waits until the event store has written
-its queue (at most 65,536 events).
+A stop first delivers the records the reader holds, however long that
+takes: seconds for a full ring, longer when the disk is slow. It then
+delivers what is in the ring, the record of the signal that stops the daemon
+among it (`stop_delivers_what_the_ring_holds`). That ends when the ring is
+empty, after one ring's size of records, or 10 s after the reader saw the
+stop, whichever is first, so a host that keeps filling the ring cannot hold
+the stop up. What is left stays in the pinned ring for the next start, and
+is lost if the pins are removed first (a reboot does that). A stop at any
+time also waits until the event store has written its queue (at most 65,536
+events). If the service manager kills the daemon before all that is done,
+what the daemon had read and not yet written is lost and not counted.
+
+The last records reach the event store and the ECS file, but the
+file-integrity worker and the Sigma rules can have stopped before they are
+decoded. A file change missed that way is found by the scan at the next
+start, without the process that made it. An exec missed that way is not
+matched against the rules.
 
 The canary does not raise `canary_missing` for a round issued before the
 pipeline has taken this backlog: it is judged `late` instead.

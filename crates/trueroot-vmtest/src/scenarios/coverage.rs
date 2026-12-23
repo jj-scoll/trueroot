@@ -18,7 +18,7 @@ use trueroot_events::{Coverage, CoverageStatus, Event, Tamper};
 
 use super::Scenario;
 use super::loader::{READY, fresh, start_ready};
-use crate::ctx::{Ctx, PIN_ROOT};
+use crate::ctx::{Ctx, DaemonGuard, PIN_ROOT};
 
 pub const SCENARIOS: &[Scenario] = &[
     Scenario {
@@ -30,6 +30,11 @@ pub const SCENARIOS: &[Scenario] = &[
         name: "start_backlog_reaches_the_pipeline",
         distros: &[],
         run: start_backlog_reaches_the_pipeline,
+    },
+    Scenario {
+        name: "stop_delivers_what_the_ring_holds",
+        distros: &[],
+        run: stop_delivers_what_the_ring_holds,
     },
     Scenario {
         name: "ring_gap_detected",
@@ -156,11 +161,9 @@ fn fork_and_exit() -> Result<()> {
     }
 }
 
-/// Records that were in the ring before the reader's first drain all reach
-/// the ECS file, although they are more than the pipeline queue takes at
-/// once. The hooks run before the reader does, so a busy host makes such a
-/// backlog at every start; here the paused consumer does.
-fn start_backlog_reaches_the_pipeline(ctx: &Ctx) -> Result<()> {
+/// A daemon whose paused consumer has [`BACKLOG`] exits of this process's
+/// children in front of it, all still in the ring.
+fn start_with_backlog(ctx: &Ctx) -> Result<DaemonGuard> {
     fresh()?;
     let (d, _) = start_ready(
         ctx,
@@ -181,15 +184,24 @@ fn start_backlog_reaches_the_pipeline(ctx: &Ctx) -> Result<()> {
         "the backlog took {took:?}, longer than the pause: nothing is tested"
     );
     println!("{BACKLOG} exits in {took:?}, inside the pause");
+    Ok(d)
+}
 
-    let me = std::process::id();
-    let mine = |e: &Event| {
-        e.event.action == "exit"
-            && e.process
-                .as_ref()
-                .and_then(|p| p.parent.as_ref())
-                .is_some_and(|p| p.pid == me)
-    };
+/// The exit of a child of this process.
+fn mine(e: &Event) -> bool {
+    e.event.action == "exit"
+        && e.process
+            .as_ref()
+            .and_then(|p| p.parent.as_ref())
+            .is_some_and(|p| p.pid == std::process::id())
+}
+
+/// Records that were in the ring before the reader's first drain all reach
+/// the ECS file, although they are more than the pipeline queue takes at
+/// once. The hooks run before the reader does, so a busy host makes such a
+/// backlog at every start; here the paused consumer does.
+fn start_backlog_reaches_the_pipeline(ctx: &Ctx) -> Result<()> {
+    let d = start_with_backlog(ctx)?;
     let deadline = Instant::now() + BACKLOG_PAUSE + Duration::from_secs(20);
     let mut got = 0;
     while got < BACKLOG && Instant::now() < deadline {
@@ -220,6 +232,28 @@ fn start_backlog_reaches_the_pipeline(ctx: &Ctx) -> Result<()> {
         s["canary"]
     );
     drop(d);
+    fresh()
+}
+
+/// A daemon stopped before its reader took one record (here the consumer is
+/// still paused) delivers what the ring holds before it exits. The record of
+/// the signal that stops it can be such a one.
+fn stop_delivers_what_the_ring_holds(ctx: &Ctx) -> Result<()> {
+    let mut d = start_with_backlog(ctx)?;
+    let before = ctx.events_matching(mine).len();
+    ensure!(
+        before == 0,
+        "{before} exits arrived during the pause: nothing is tested"
+    );
+    let stop = Instant::now();
+    let st = d.sigterm_and_wait(Duration::from_secs(60))?;
+    ensure!(st.success(), "the daemon exited {st} on SIGTERM");
+    let got = ctx.events_matching(mine).len();
+    println!(
+        "{got} of {BACKLOG} exits arrived; the stop took {:?}",
+        stop.elapsed()
+    );
+    ensure!(got == BACKLOG, "{got} of {BACKLOG} exits arrived");
     fresh()
 }
 
