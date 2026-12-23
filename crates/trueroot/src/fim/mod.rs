@@ -383,7 +383,7 @@ impl Options {
 
 /// What the worker keeps for an inode waiting to settle, beside the
 /// settler's own entry: enough to journal it and to write its event.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Side {
     ops: Vec<u8>,
     paths: BTreeSet<PathBuf>,
@@ -1626,7 +1626,12 @@ impl Worker {
     fn settle_these(&mut self, due: Vec<Pending>) {
         let mut batch = Vec::new();
         for p in due {
-            let side = self.side.remove(&p.key).unwrap_or_default();
+            let side = if self.settler.has(p.key) {
+                self.side.get(&p.key).cloned() // read once more later
+            } else {
+                self.side.remove(&p.key)
+            }
+            .unwrap_or_default();
             let op = headline(&p.ops);
             for path in &side.paths {
                 let Some(obs) = self.read(path) else {

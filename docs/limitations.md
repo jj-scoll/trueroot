@@ -2204,9 +2204,9 @@ File integrity (W3) is off unless `fim_enabled = true`.
   scan is counted but not named. An operation still not done at that scan is
   left to the next one (a day by default, or `trueroot fim scan`). A package
   manager's slow operation is judged with its process when the package
-  manager exits, as its other changes are. The exception is a directory or a
-  symbolic link it was slow to make: when no later record names it, a scan
-  reports it as a finding.
+  manager exits, as its other changes are. The exception is a directory, a
+  symbolic link, an empty file or a device node it was slow to make: when no
+  later record names it, a scan reports it as a finding.
 - **A package transaction can still cover another process's slow
   operation.** This needs a running package manager that changes the same
   file. Normally the file a slow rename or link of the other process leaves
@@ -2214,16 +2214,32 @@ File integrity (W3) is off unless `fim_enabled = true`.
   later, or the daemon restarts before that scan, the file can be accepted as
   the package manager's, and later scans do not report it. The same holds for
   a slow removal or change of mode or owner when the package manager changes
-  the same file again before it is done.
+  the same file again before it is done, or when it is done while the package
+  manager's files are being read at its exit. And when a package manager's
+  script moves a file that another process put in a watched directory over a
+  watched file, the move can be accepted: the finding is then for the name
+  the file had before.
+- **Lost or late records during a package upgrade give findings for the
+  package's own files.** After a loss everything is scanned at once and again
+  about five seconds later, and what a package manager has changed by then is
+  a finding without a process. Leaving its files out would let it vouch for
+  the change whose record was lost. The same happens without a loss in the
+  kernel when a package brings more than 256 watched files and their
+  records are read only after the files have been renamed into place: a
+  create that finds no room to wait asks for a scan at once.
 - **Operations that keep failing keep coverage `degraded`.** Each one in a
   watched directory does so for about a minute, also in a user's own
-  directory such as `~/.ssh`. A rising `fim.lost.rename_unfinished` or
+  directory such as `~/.ssh`. So does a change of mode or owner that the
+  filesystem ignores. A rising `fim.lost.rename_unfinished` or
   `fim.lost.unfinished` with no other `fim.lost` reason rising says that this
   is the cause.
-- **Extended attributes and dropped capabilities are read after the settle
-  time.** The record of such a change does not say when it is done, so the
-  file is read once it has been quiet for `fim_settle_ms`. One that takes
-  longer than that is left to the next scan, and is not counted.
+- **A slow change of an extended attribute can be missed until the next
+  scan.** The record of such a change, or of a change of owner that drops
+  capabilities, does not say when it is done. So the file is read at once,
+  and again when it has been quiet for `fim_settle_ms`. A change that takes
+  longer than that is left to the next scan, and one that is done after the
+  first read and taken back before the second is not seen. Neither is
+  counted.
 - **Only `security.*` extended attributes are tracked.** A file's
   `security.*` attributes (capabilities, SELinux label, IMA and EVM) are
   part of its state, so adding, changing or removing one is a change.

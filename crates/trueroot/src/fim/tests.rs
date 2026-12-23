@@ -1855,6 +1855,48 @@ fn an_xattr_change_read_before_it_lands_is_reported() {
     }
 }
 
+/// Taken back within the settle time, an extended attribute's change is
+/// reported all the same, and so is a chmod beside it. One that stays is
+/// reported once.
+#[test]
+fn an_xattr_change_taken_back_at_once_is_reported() {
+    for stays in [false, true] {
+        let fx = Fx::new("");
+        let (mut w, dir, ka) = hooked(&fx);
+        let a = fx.root.join("a");
+        let mode = hasher::lstat_meta(&a).unwrap().mode & 0o7777;
+        chmod(&a, 0o4755); // stands in for the attribute
+        w.handle(change(op_in(dir, "a", fim_op::SETXATTR, ka)), fx.t0);
+        w.tick(fx.t0);
+        let evs = fx.events();
+        let want = (a.to_str().unwrap(), FimOp::Setxattr, FimVerdict::Finding);
+        assert_eq!(seen(&evs), [want], "at once: {evs:#?}");
+        if !stays {
+            chmod(&a, mode);
+        }
+        w.tick(fx.t0 + POLL);
+        w.tick(fx.t0 + SETTLE);
+        w.tick(fx.t0 + SETTLE * 2);
+        let evs = fx.events();
+        assert_eq!(evs.len(), usize::from(!stays), "{stays}: {evs:#?}");
+        assert_eq!(w.settler.len() + w.side.len(), 0);
+    }
+
+    let fx = Fx::new("");
+    let (mut w, dir, ka) = hooked(&fx);
+    let a = fx.root.join("a");
+    let mode = hasher::lstat_meta(&a).unwrap().mode & 0o7777;
+    w.handle(change(op_in(dir, "a", fim_op::SETXATTR, ka)), fx.t0);
+    w.tick(fx.t0);
+    for (i, m) in (1..).zip([0o4755, mode]) {
+        chmod(&a, m);
+        w.handle(change(chmod_in(dir, "a", ka, m)), fx.t0 + POLL * i);
+        w.tick(fx.t0 + POLL * i);
+        let evs = fx.events();
+        assert_eq!(evs.len(), 1, "chmod {m:o}: {evs:#?}");
+    }
+}
+
 /// A chown to the owner the file has already changes only what it drops:
 /// the file's capabilities.
 #[test]
