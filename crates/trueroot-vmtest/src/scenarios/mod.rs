@@ -12,6 +12,7 @@ use anyhow::{Result, bail};
 
 use crate::ctx::Ctx;
 
+pub mod atomic;
 pub mod av;
 pub mod bench;
 pub mod bundle;
@@ -97,6 +98,7 @@ pub fn by_module() -> Vec<(&'static str, &'static [Scenario])> {
         ("failure", failure::SCENARIOS),
         ("ecs", ecs::SCENARIOS),
         ("sigma", sigma::SCENARIOS),
+        ("atomic", atomic::SCENARIOS),
         ("av", av::SCENARIOS),
         ("fim", fim::SCENARIOS),
         ("net", net::SCENARIOS),

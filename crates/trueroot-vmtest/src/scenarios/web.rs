@@ -86,7 +86,7 @@ const MARKER_RULE: &str = "trueroot.web.marker_batch";
 /// The lineage scenarios' catalogue, plus `lt-webd` (WEB_RUNTIME) and a
 /// shell catalogued PKG_MANAGER (for the orphan pin). Appended, so the
 /// lineage entries keep their ids.
-fn catalogue() -> String {
+pub(super) fn catalogue() -> String {
     format!(
         "{CATALOGUE}\n\
          [[entry]]\nid = \"lt-webd\"\ntags = [\"WEB_RUNTIME\"]\nexe = [\"lt-webd\"]\n\n\
@@ -94,7 +94,7 @@ fn catalogue() -> String {
     )
 }
 
-fn install() -> Result<()> {
+pub(super) fn install() -> Result<()> {
     install_fixtures()?;
     copy_exe(VMTEST, WEBD, 0o755)?;
     copy_exe("/bin/sh", &format!("{PM_DIR}/lt-dpkgsh"), 0o755)?;
@@ -135,7 +135,7 @@ impl Fails {
 
 /// A running `lt-webd`: the master's pid and, when it did not daemonise,
 /// the process this harness spawned (which is the master).
-struct Server {
+pub(super) struct Server {
     port: u16,
     spawned: u32,
     master: u32,
@@ -143,7 +143,7 @@ struct Server {
 }
 
 impl Server {
-    fn start(port: u16, daemonize: bool) -> Result<Server> {
+    pub(super) fn start(port: u16, daemonize: bool) -> Result<Server> {
         Self::start_as(&[], WEBD, port, daemonize)
     }
 
@@ -186,7 +186,7 @@ impl Server {
         })
     }
 
-    fn run(&self, cmd: &str) -> Result<String> {
+    pub(super) fn run(&self, cmd: &str) -> Result<String> {
         get(self.port, &format!("/run?cmd={}", encode(cmd)))
             .with_context(|| format!("GET /run {cmd:?} on port {}", self.port))
     }

@@ -58,6 +58,16 @@ pub const SCENARIOS: &[Scenario] = &[
         T2_LEGS,
         plan_predicts_enforced_denials,
     ),
+    s(
+        "policy_alert_lost_in_full_ring_tags_kept",
+        &[],
+        policy_alert_lost_in_full_ring_tags_kept,
+    ),
+    s(
+        "policy_deny_holds_in_full_ring",
+        T2_LEGS,
+        policy_deny_holds_in_full_ring,
+    ),
 ];
 
 const fn s(
@@ -734,6 +744,157 @@ fn k1_denials_continue_after_sigkill(ctx: &Ctx) -> Result<()> {
     }
     let n = ctx.trueroot_prog_count();
     ensure!(n == 0, "{n} trueroot programs loaded after the watchdog");
+    end(d)
+}
+
+/// A ring small enough to fill in a few hundred execs.
+const SMALL_RING: &str = "ringbuf_bytes = 65536\ncoverage_interval_s = 3600\n";
+/// How long the ring is not read in the full-ring scenarios. The flood and
+/// the opens that must meet a full ring happen within it.
+const RING_PAUSE: Duration = Duration::from_secs(20);
+const RING_PAUSE_ARGS: &[&str] = &["--test-pause-consumer-ms", "20000"];
+
+fn dropped(status: &serde_json::Value, kind: &str) -> u64 {
+    status["drops"][kind].as_u64().unwrap_or(0)
+}
+
+/// Floods execs into the unread ring until it refuses an exit record too.
+/// Nothing leaves the ring while it is not read, so from then on it has no
+/// room for an exit record (120 bytes), nor for a policy match (960).
+fn fill_ring(ctx: &Ctx) -> Result<()> {
+    let full = |s: &serde_json::Value| dropped(s, "exec") > 0 && dropped(s, "exit") > 0;
+    let ran = super::coverage::flood(|| ctx.status_json().is_ok_and(|s| full(&s)))?;
+    let s = ctx.status_json()?;
+    println!("ran {ran} execs of /bin/true; drops {}", s["drops"]);
+    ensure!(full(&s), "the ring did not fill: drops {}", s["drops"]);
+    ensure!(
+        dropped(&s, "policy_match") == 0,
+        "a policy match was dropped before any open: drops {}",
+        s["drops"]
+    );
+    Ok(())
+}
+
+/// Waits until `status.json` counts a refused policy match.
+fn match_refused(ctx: &Ctx) -> Result<u64> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let s = ctx.status_json()?;
+        let n = dropped(&s, "policy_match");
+        if n > 0 {
+            println!("after the open: drops {}", s["drops"]);
+            return Ok(n);
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "no refused policy match: drops {}",
+            s["drops"]
+        );
+        sleep(Duration::from_millis(100));
+    }
+}
+
+/// An alert raised while the ring is full is lost, and the loss is counted
+/// and degrades coverage. The tags are not lost with the records: an agent
+/// whose own exec was refused is still `AGENT` once the ring is read again,
+/// and its next open is reported.
+fn policy_alert_lost_in_full_ring_tags_kept(ctx: &Ctx) -> Result<()> {
+    use std::io::{BufRead, BufReader, Write};
+    let d = begin_with(ctx, SMALL_RING, None, RING_PAUSE_ARGS)?;
+    let ready = Instant::now();
+    fill_ring(ctx)?;
+
+    // One agent across the overflow: it opens the canary now, and again when
+    // told to.
+    let script = format!(
+        "cat {CANARY} >/dev/null && echo opened; read go; cat {CANARY} >/dev/null; exit $?"
+    );
+    let mut agent = command(&[AGENT, "-c", &script])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .context("spawning lt-agent")?;
+    let agent_pid = agent.id();
+    let mut line = String::new();
+    BufReader::new(agent.stdout.take().context("no stdout")?).read_line(&mut line)?;
+    ensure!(line.trim() == "opened", "the first open failed: {line:?}");
+    let refused = match_refused(ctx)?;
+    ensure!(
+        ready.elapsed() < RING_PAUSE,
+        "the pause was over before the refusal was seen: {:?}",
+        ready.elapsed()
+    );
+
+    // An exec that arrives after the pause: the ring is being read again.
+    sleep((RING_PAUSE + Duration::from_secs(2)).saturating_sub(ready.elapsed()));
+    let mut marker = command(&["/bin/sh", "-c", "exit 0"]).spawn()?;
+    let marker_pid = marker.id();
+    marker.wait()?;
+    ctx.wait_event(
+        |e| e.event.action == "exec" && e.process.as_ref().is_some_and(|p| p.pid == marker_pid),
+        EV,
+    )
+    .context("no exec record after the pause")?;
+    let of_agent = ctx.events_matching(|e| {
+        e.event.action == "exec" && e.process.as_ref().is_some_and(|p| p.pid == agent_pid)
+    });
+    ensure!(
+        of_agent.is_empty(),
+        "lt-agent's exec was recorded, so the check of its tags is vacuous: {}",
+        show(&of_agent[0])
+    );
+
+    agent.stdin.take().context("no stdin")?.write_all(b"go\n")?;
+    let st = agent.wait()?;
+    ensure!(st.success(), "the second open failed: {st}");
+    let e = ctx
+        .wait_event(|e| is_policy(e) && file_path(e) == Some(CANARY), EV)
+        .context("no policy event for the open after the overflow")?;
+    println!("after the overflow: {}", show(&e));
+    ensure!(
+        rule_id(&e) == Some("audit.canary")
+            && super::lineage::tags(&e).contains(&trueroot_events::Tag::Agent),
+        "want audit.canary with AGENT: {}",
+        show(&e)
+    );
+    let all = ctx.events_matching(|e| is_policy(e) && file_path(e) == Some(CANARY));
+    ensure!(
+        all.len() == 1 && refused == 1,
+        "want one of the two opens reported and one counted as refused, got {} reported and \
+         {refused} refused: {}",
+        all.len(),
+        all.iter().map(show).collect::<Vec<_>>().join("\n")
+    );
+    ctx.wait_event(
+        |e| {
+            super::coverage::is_coverage(e)
+                && super::coverage::coverage(e).is_some_and(|c| {
+                    c.kernel_drops.policy_match == refused
+                        && c.status == trueroot_events::CoverageStatus::Degraded
+                })
+        },
+        EV,
+    )
+    .context("no degraded coverage event that counts the refused match")?;
+    end(d)
+}
+
+/// A full ring loses the record of a denial, not the denial.
+fn policy_deny_holds_in_full_ring(ctx: &Ctx) -> Result<()> {
+    let d = begin_with(
+        ctx,
+        &format!("{SMALL_RING}enforce_enabled = true\n"),
+        Some(&format!("{CANARY_CLASS}{ENFORCE_POLICY}")),
+        RING_PAUSE_ARGS,
+    )?;
+    fill_ring(ctx)?;
+    let (_, code, err) = sh_in(AGENT, CAT_CANARY)?;
+    println!("ring full: cat exited {code}: {}", err.trim());
+    ensure!(
+        code != 0 && err.contains("Permission denied"),
+        "want EACCES with the ring full, cat exited {code}: {err}"
+    );
+    match_refused(ctx)?;
     end(d)
 }
 
