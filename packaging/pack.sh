@@ -17,6 +17,10 @@ name=$2
 outdir=$3
 HERE=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 REPO=$(CDPATH='' cd -- "$HERE/.." && pwd)
+[ -s "$REPO/THIRD-PARTY-LICENSES" ] || {
+	echo "$REPO/THIRD-PARTY-LICENSES is missing or empty: run cargo xtask licences" >&2
+	exit 1
+}
 
 work=$(mktemp -d)
 trap 'rm -rf "${work:?}"' EXIT
@@ -28,7 +32,7 @@ install -m 0644 "$HERE"/systemd/* "$top/systemd/"
 # Whole directories, so a new profile, pack or rule needs no change here.
 cp -R "$HERE/profiles" "$REPO/crates/trueroot/assets/sigma" "$top/"
 chmod -R u=rwX,go=rX "$top/profiles" "$top/sigma"
-install -m 0644 "$REPO/LICENSE-MIT" "$REPO/NOTICE" \
+install -m 0644 "$REPO/LICENSE-MIT" "$REPO/NOTICE" "$REPO/THIRD-PARTY-LICENSES" \
 	"$REPO/crates/trueroot-ebpf/LICENSE-GPL-2.0" "$top/"
 # shellcheck disable=SC2094 # find leaves SHA256SUMS out
 (cd "$top" && find . -type f ! -name SHA256SUMS | LC_ALL=C sort | xargs sha256sum >SHA256SUMS)

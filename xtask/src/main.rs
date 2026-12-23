@@ -1,6 +1,7 @@
 //! Developer automation: `cargo xtask dist`, `cargo xtask size`,
 //! `cargo xtask vmtest`, `cargo xtask bench`, `cargo xtask dogfood-report`, `cargo xtask failure-table-check`,
-//! `cargo xtask sigma-boundary-check` and `cargo xtask test-switch-check`.
+//! `cargo xtask sigma-boundary-check`, `cargo xtask licences`,
+//! `cargo xtask licences-check` and `cargo xtask test-switch-check`.
 
 mod bench;
 // The scenario-claims table, shared with `trueroot-vmtest` (no `crate::`
@@ -11,6 +12,7 @@ mod claims;
 mod dist;
 mod dogfood_report;
 mod failure_table;
+mod licences;
 mod sigma_boundary;
 mod size;
 mod test_switches;
@@ -29,6 +31,8 @@ const USAGE: &str = "usage:
   cargo xtask dogfood-report --host <user@host> [--since 7d] [--ssh-config <path>]
   cargo xtask failure-table-check
   cargo xtask sigma-boundary-check
+  cargo xtask licences
+  cargo xtask licences-check
   cargo xtask test-switch-check <binary>
 
   --distro takes one leg, a comma-separated list (debian12,alma9) or all. Legs:
@@ -52,6 +56,8 @@ const USAGE: &str = "usage:
   size reports SQLite's share of the dist trueroot binary (K-STORE-3); run dist first.
   sigma-boundary-check proves the sigma-eval dependency compiles in nothing
   from outside its own crate directory (skipped while there is none).
+  licences writes THIRD-PARTY-LICENSES from the linked crates and the dev
+  shell's toolchains; licences-check fails when the file is stale.
   dist builds without the `vm-tests` feature and fails if the trueroot it
   built names a daemon `--test-*` switch or has an allocator besides jemalloc;
   vmtest and bench build with the feature and are not checked.
@@ -181,6 +187,12 @@ fn run(args: Vec<String>) -> Result<ExitCode> {
                 bail!("unexpected argument {extra:?}\n{USAGE}");
             }
             sigma_boundary::run(&workspace_root())
+        }
+        "licences" | "licences-check" => {
+            if let Some(extra) = rest.first() {
+                bail!("unexpected argument {extra:?}\n{USAGE}");
+            }
+            licences::run(&workspace_root(), cmd == "licences-check")
         }
         "test-switch-check" => match rest {
             [bin] => test_switches::run(std::path::Path::new(bin)),

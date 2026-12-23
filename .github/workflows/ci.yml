@@ -199,6 +199,9 @@ jobs:
         run: nix develop -c cargo xtask sigma-boundary-check
       - name: licenses
         run: nix develop -c cargo deny check licenses sources
+      # The release archive carries this file; a release needs this job green.
+      - name: third-party licence texts are up to date
+        run: nix develop -c cargo xtask licences-check
       # A new RustSec advisory can appear without any change here, so it fails
       # the nightly only. Elsewhere the step shows its error and the job goes on.
       - name: advisories
