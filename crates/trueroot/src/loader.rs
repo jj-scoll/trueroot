@@ -2751,13 +2751,16 @@ fn write_identity(ebpf: &mut Ebpf) -> Result<(), LoadError> {
 
 /// Writes the daemon's cgroups until they are still the same after that: a
 /// move meanwhile was before the kernel knew the daemon, or its update is
-/// written over. When they cannot be read, what the kernel has stays.
+/// written over. When they cannot be read, what the kernel has stays. Each
+/// further turn takes another move, so this many mean that something moves
+/// the daemon all the time.
 fn level_cgroups(
     mut own: impl FnMut() -> io::Result<Vec<u64>>,
     mut write: impl FnMut(&[u64]) -> Result<(), LoadError>,
 ) -> Result<(), LoadError> {
+    const TURNS: u32 = 100;
     let mut written = None;
-    loop {
+    for _ in 0..TURNS {
         let now = match own() {
             Ok(now) => now,
             Err(e) => {
@@ -2773,6 +2776,11 @@ fn level_cgroups(
         write(&now)?;
         written = Some(now);
     }
+    log::warn!(
+        "the daemon was moved to another cgroup {TURNS} times in a row, so the guard may not \
+         know its cgroups"
+    );
+    Ok(())
 }
 
 /// Zeroes `CONFIG[DAEMON_TGID]` at a clean exit: the links stay attached,
@@ -2818,6 +2826,17 @@ mod tests {
         })
         .unwrap();
         assert_eq!((at.get(), slot.get()), (3, 3));
+    }
+
+    #[test]
+    fn a_daemon_that_is_moved_all_the_time_still_starts() {
+        let mut moves = 0;
+        let own = || {
+            moves += 1;
+            assert!(moves <= 1000, "still at it");
+            Ok(vec![moves])
+        };
+        level_cgroups(own, |_| Ok(())).unwrap();
     }
 
     #[test]
