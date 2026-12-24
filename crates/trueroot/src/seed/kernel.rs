@@ -92,6 +92,7 @@ fn read(proc: &Procfs, mounts: &Mounts, id: Id) -> Read {
     let file = |name: &str| format!("{dir}{name}");
     // Empty when it cannot be read, which is counted.
     let path = proc.exe_path(pid, &file("exe")).unwrap_or_default();
+    let image_ns = crate::clock::boottime_ns().unwrap_or(0);
     let path = path.strip_suffix(b" (deleted)").unwrap_or(&path).to_vec();
     let name = path.rsplit(|&b| b == b'/').next().unwrap_or_default();
     let exe = proc.exe_key(pid, &file("exe"), mounts).ok();
@@ -119,6 +120,7 @@ fn read(proc: &Procfs, mounts: &Mounts, id: Id) -> Read {
         cgroup: cgroup.unwrap_or_default().to_vec(),
         exe_path: if ended { Vec::new() } else { path },
         read_ns,
+        image_ns,
     })
 }
 
@@ -406,24 +408,26 @@ mod tests {
     }
 
     /// The entity cache takes an exec from before `read_ns` for one that the
-    /// program read here came after, so no exec during the read may be.
+    /// program read here came after, so no exec during the read may be. The
+    /// program is known to run only from after it was read.
     #[test]
-    fn the_time_of_a_read_is_from_before_it() {
+    fn the_times_of_a_read_are_from_before_and_after_it() {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("5");
         std::fs::create_dir(&dir).unwrap();
         std::os::unix::fs::symlink("/bin/node", dir.join("exe")).unwrap();
-        std::fs::write(dir.join("cmdline"), "node\0").unwrap();
         std::fs::write(dir.join("cgroup"), "0::/a\n").unwrap();
         let text = line(5, "node", "S", 0, 1);
         let next = dir.join("next");
         std::fs::write(&next, &text).unwrap();
-        // The first file read. It waits for the writer, which leaves a plain
-        // file for the later reads.
-        let first = dir.join("stat");
-        let path = std::ffi::CString::new(first.as_os_str().as_encoded_bytes()).unwrap();
-        // SAFETY: `path` is NUL-terminated and outlives the call.
-        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        // The first file read, and the one after `exe`. Each waits for the
+        // writer, which leaves a plain `stat` for the later reads.
+        let (first, after) = (dir.join("stat"), dir.join("cmdline"));
+        for p in [&first, &after] {
+            let path = std::ffi::CString::new(p.as_os_str().as_encoded_bytes()).unwrap();
+            // SAFETY: `path` is NUL-terminated and outlives the call.
+            assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        }
         let writer = std::thread::spawn(move || {
             let mut to = std::fs::OpenOptions::new()
                 .write(true)
@@ -432,7 +436,9 @@ mod tests {
             let during = crate::clock::boottime_ns().unwrap();
             std::fs::rename(next, first).unwrap();
             std::io::Write::write_all(&mut to, &text).unwrap();
-            during
+            drop(to);
+            let _writer = std::fs::OpenOptions::new().write(true).open(after).unwrap();
+            (during, crate::clock::boottime_ns().unwrap())
         });
         let before = crate::clock::boottime_ns().unwrap();
         let id = Id {
@@ -443,9 +449,10 @@ mod tests {
         let Read::Proc(p) = read(&proc, &Mounts::read().unwrap(), id) else {
             panic!("not read");
         };
-        let during = writer.join().unwrap();
+        let (during, later) = writer.join().unwrap();
         assert_eq!(p.exe_path, b"/bin/node");
         assert!((before..=during).contains(&p.read_ns), "{}", p.read_ns);
+        assert!((during..=later).contains(&p.image_ns), "{}", p.image_ns);
     }
 
     /// Another process's directory mounted over this one's.

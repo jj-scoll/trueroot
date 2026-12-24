@@ -497,6 +497,7 @@ impl<W: World> Tree<'_, W> {
                     start_ticks: p.start_ticks,
                     executable: String::from_utf8_lossy(&p.exe_path).into_owned(),
                     read_ns: p.read_ns,
+                    image_ns: p.image_ns,
                 });
             }
             // One that nothing was read of ended before the pipeline starts,

@@ -577,7 +577,7 @@ impl EntityCache {
     /// of `procs` were not cached (over that limit, or pid already cached).
     pub fn add_seeded_procs(&mut self, mut procs: Vec<SeedProc>, ns_per_tick: u64) -> usize {
         self.ns_per_tick = ns_per_tick.max(1);
-        // For those whose `read_ns` is not known. Without a clock, no earlier
+        // For those whose `image_ns` is not known. Without a clock, no earlier
         // program is claimed for them.
         let now = crate::clock::boottime_ns().unwrap_or(u64::MAX);
         procs.sort_by_key(|p| (p.start_ticks, p.tgid));
@@ -611,7 +611,7 @@ impl EntityCache {
                     executable: p.executable,
                     // Not the present: programs loaded since, for seconds,
                     // and what it forked meanwhile has its program.
-                    image_ns: if p.read_ns == 0 { now } else { p.read_ns },
+                    image_ns: if p.image_ns == 0 { now } else { p.image_ns },
                     image_before: None,
                     seeded_ns: p.read_ns,
                     catalogue_id: 0,

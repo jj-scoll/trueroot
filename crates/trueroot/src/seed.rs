@@ -89,6 +89,8 @@ pub struct ProcInfo {
     pub cgroup: Vec<u8>,
     /// Boot time from before any of this was read; 0 when unknown.
     pub read_ns: u64,
+    /// Boot time from after `exe_path` was read; 0 when unknown.
+    pub image_ns: u64,
 }
 
 /// Where one seeded tag came from: the process whose own match added it.
@@ -132,6 +134,8 @@ pub struct SeedProc {
     pub executable: String,
     /// Boot time from before `executable` was read; 0 when unknown.
     pub read_ns: u64,
+    /// Boot time from after it; 0 when unknown.
+    pub image_ns: u64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -609,6 +613,7 @@ mod tests {
             argv: argv.iter().map(|a| a.as_bytes().to_vec()).collect(),
             cgroup: Vec::new(),
             read_ns: 0,
+            image_ns: 0,
         }
     }
 

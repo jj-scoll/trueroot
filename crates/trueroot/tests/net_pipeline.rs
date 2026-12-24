@@ -302,6 +302,7 @@ fn seed(c: &mut EntityCache, procs: &[(u32, u32, &str)]) {
         start_ticks: u64::from(tgid),
         executable: exe.into(),
         read_ns,
+        image_ns: read_ns,
     });
     assert_eq!(c.add_seeded_procs(procs.collect(), TICK), 0);
 }
@@ -391,11 +392,37 @@ fn an_exec_during_the_seeding_replaces_the_program_read_before_it() {
         start_ticks: 50,
         executable: "/bin/b".into(),
         read_ns,
+        image_ns: read_ns,
     };
     assert_eq!(c.add_seeded_procs(vec![b], TICK), 0);
     exec_at(&mut c, 50, 50 * TICK, read_ns + 1, "/bin/c");
     let now = trueroot::clock::boottime_ns().unwrap();
     assert_eq!(named(&flow(&mut c, 50, now, now)).1, "/bin/c");
+}
+
+/// The process ran b, made a call and forked, and exec'd c, all while the
+/// seeding read it. What it ran before c is not known.
+#[test]
+fn an_exec_during_the_read_gives_its_program_to_nothing_before_it() {
+    let (mut c, _) = cache(16);
+    let read_ns = trueroot::clock::boottime_ns().unwrap() - S;
+    let proc = SeedProc {
+        tgid: 50,
+        ppid: 1,
+        start_ticks: 50,
+        executable: "/bin/c".into(),
+        read_ns,
+        image_ns: read_ns + 10,
+    };
+    assert_eq!(c.add_seeded_procs(vec![proc], TICK), 0);
+    fork_at(&mut c, 60, 50, read_ns + 2);
+    exec_at(&mut c, 50, 50 * TICK, read_ns + 5, "/bin/c");
+    fork_at(&mut c, 70, 50, read_ns + 7);
+    let name = |c: &mut EntityCache, pid, at| named(&flow(c, pid, at, at)).1.to_owned();
+    assert_eq!(name(&mut c, 50, read_ns + 1), "");
+    assert_eq!(name(&mut c, 60, read_ns + 20), "", "forked before the exec");
+    assert_eq!(name(&mut c, 50, read_ns + 6), "/bin/c");
+    assert_eq!(name(&mut c, 70, read_ns + 20), "/bin/c", "forked after it");
 }
 
 /// Programs load between the seeding and the start of the cache, which takes
@@ -411,6 +438,7 @@ fn a_fork_after_the_seeding_keeps_the_program_the_seeding_read() {
         start_ticks: 50,
         executable: "/bin/b".into(),
         read_ns,
+        image_ns: read_ns,
     };
     assert_eq!(c.add_seeded_procs(vec![server], TICK), 0);
     fork_at(&mut c, 60, 50, read_ns + 1);

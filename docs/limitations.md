@@ -1933,9 +1933,11 @@ A failed sentinel raises `tamper: trace_view_filtered` or
   come from the ring buffer. When an exec record is dropped, the process's
   rows name its program from before that exec, as its other events do. When an
   exit record is dropped and the pid goes to a process that never execs, its
-  rows name the old process. `drops.exec`, `drops.exit` and
-  `pipeline.queue_drops` count such losses. Alerts that arrive faster than the
-  pipeline takes them cause the last one, and a user can cause such alerts.
+  rows name the old process. This includes the seconds in which the daemon
+  loads its programs at start: nothing reads the ring buffer yet.
+  `drops.exec`, `drops.exit` and `pipeline.queue_drops` count such losses.
+  Alerts that arrive faster than the pipeline takes them cause the last one,
+  and a user can cause such alerts.
 - **A connected UDP socket counts once.** `connect()` on a UDP socket is
   counted and evaluated; the `send()` calls that follow run no hook.
   Measured in `net_udp_sendmsg_counted`: ten sends on a connected socket
