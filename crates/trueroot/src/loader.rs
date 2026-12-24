@@ -2076,9 +2076,10 @@ pub fn load_and_attach_with(
         log::warn!("test switch: launch guard given jiffies ({base_addr:#x}) as page_offset_base");
     }
     offsets.values.push(("PAGE_OFFSET_BASE_ADDR", base_addr));
-    // Until the core group is attached, nothing may change what programs
-    // that are already attached (a previous daemon's pinned links) see:
-    // reusing a compatible map pin or creating a missing one changes nothing
+    // Until the core group is attached, nothing but SELF_IDS may change of
+    // what programs that are already attached (a previous daemon's pinned
+    // links) see: there they find this daemon's objects as they are made
+    // (`attach_core`), so that they guard them too. For the rest, reusing a compatible map pin or creating a missing one changes nothing
     // for them, and replacing an incompatible pin only swaps the path, since
     // they hold the old map by reference. HEARTBEAT and CONFIG, which they
     // share, are written only after the core group attaches.
@@ -2092,7 +2093,6 @@ pub fn load_and_attach_with(
     if !pins.link_dirs().iter().any(|d| d.exists()) {
         reconcile_mirror(&mut ebpf, pins);
     }
-    guard_maps(&mut ebpf, pins);
     let hb_map = ebpf
         .take_map(maps::HEARTBEAT)
         .ok_or(LoadError::Missing(maps::HEARTBEAT))?;
@@ -2101,23 +2101,20 @@ pub fn load_and_attach_with(
         source,
     })?);
 
-    let mut unpinned = Vec::new();
-    let mut hooks_attached = Vec::new();
-    for hook in CORE {
-        if t.no_fork_program && hook.name == "sched_process_fork"
-            || t.no_exec_program && hook.name == "sched_process_exec"
-        {
-            continue;
-        }
-        let program = hook.program_for(test_reject);
-        let link = attach(&mut ebpf, &btf, hook, program)?;
-        // The programs of the other groups get their rows in
-        // `write_self_ids`: before that the map has no room for them.
-        let id = ebpf.program(program).and_then(|p| p.info().ok());
-        guard_now(&mut ebpf, self_kind::PROG, id.map(|i| i.id()));
-        unpinned.push((hook.name, link));
-        hooks_attached.push(hook.name.to_string());
-    }
+    let core: Vec<(&Hook, &'static str)> = CORE
+        .iter()
+        .filter(|hook| {
+            !(t.no_fork_program && hook.name == "sched_process_fork"
+                || t.no_exec_program && hook.name == "sched_process_exec")
+        })
+        .map(|hook| (hook, hook.program_for(test_reject)))
+        .collect();
+    let mut kernel = Bpf {
+        ebpf: &mut ebpf,
+        btf: &btf,
+    };
+    let unpinned = attach_core(&mut kernel, pins, &core)?;
+    let hooks_attached = unpinned.iter().map(|(name, _)| name.to_string()).collect();
 
     // Beat before writing CONFIG so enforcement never sees a stale beat.
     heartbeat.beat()?;
@@ -2555,6 +2552,88 @@ fn attach(
     hook: &Hook,
     program: &'static str,
 ) -> Result<FdLink, LoadError> {
+    attach_guarded(&mut Bpf { ebpf, btf }, hook, program)
+}
+
+/// What [`attach_core`] and [`attach_guarded`] need of the kernel. The tests
+/// have a fake that notes the order.
+trait Kernel {
+    type Link;
+    fn attach(&mut self, hook: &Hook, program: &'static str) -> Result<Self::Link, LoadError>;
+    fn link_id(&self, link: &Self::Link) -> Result<u32, String>;
+    fn program_id(&self, program: &str) -> Result<u32, String>;
+    fn guard_maps(&mut self, pins: &PinLayout);
+    fn guard_now(&mut self, kind: u32, what: String, id: Result<u32, String>);
+}
+
+struct Bpf<'a> {
+    ebpf: &'a mut Ebpf,
+    btf: &'a Btf,
+}
+
+impl Kernel for Bpf<'_> {
+    type Link = FdLink;
+
+    fn attach(&mut self, hook: &Hook, program: &'static str) -> Result<FdLink, LoadError> {
+        attach_program(self.ebpf, self.btf, hook, program)
+    }
+
+    fn link_id(&self, link: &FdLink) -> Result<u32, String> {
+        link.info().map(|i| i.id()).map_err(|e| e.to_string())
+    }
+
+    fn program_id(&self, program: &str) -> Result<u32, String> {
+        let program = self.ebpf.program(program).ok_or("not in the object")?;
+        program.info().map(|i| i.id()).map_err(|e| e.to_string())
+    }
+
+    fn guard_maps(&mut self, pins: &PinLayout) {
+        guard_maps(self.ebpf, pins);
+    }
+
+    fn guard_now(&mut self, kind: u32, what: String, id: Result<u32, String>) {
+        guard_now(self.ebpf, kind, what, id);
+    }
+}
+
+/// Attaches the core group, with the maps guarded by id before it and each
+/// link and program as soon as it is attached. The programs of the other
+/// groups get their rows in [`write_self_ids`]: before that the map has no
+/// room for them.
+fn attach_core<K: Kernel>(
+    kernel: &mut K,
+    pins: &PinLayout,
+    core: &[(&Hook, &'static str)],
+) -> Result<Vec<(&'static str, K::Link)>, LoadError> {
+    kernel.guard_maps(pins);
+    let mut links = Vec::new();
+    for &(hook, program) in core {
+        let link = attach_guarded(kernel, hook, program)?;
+        let id = kernel.program_id(program);
+        kernel.guard_now(self_kind::PROG, format!("program {program}"), id);
+        links.push((hook.name, link));
+    }
+    Ok(links)
+}
+
+/// Attaches one hook and guards its link by id at once.
+fn attach_guarded<K: Kernel>(
+    kernel: &mut K,
+    hook: &Hook,
+    program: &'static str,
+) -> Result<K::Link, LoadError> {
+    let link = kernel.attach(hook, program)?;
+    let id = kernel.link_id(&link);
+    kernel.guard_now(self_kind::LINK, format!("link of {}", hook.name), id);
+    Ok(link)
+}
+
+fn attach_program(
+    ebpf: &mut Ebpf,
+    btf: &Btf,
+    hook: &Hook,
+    program: &'static str,
+) -> Result<FdLink, LoadError> {
     let prog_err = |source| classify(hook, source);
     let prog = ebpf
         .program_mut(program)
@@ -2616,7 +2695,6 @@ fn attach(
         }
     };
     log_verifier_count(prog, hook.name);
-    guard_now(ebpf, self_kind::LINK, link.info().ok().map(|i| i.id()));
     Ok(link)
 }
 
@@ -2949,10 +3027,8 @@ fn map_ids(pins: &PinLayout) -> Vec<(u32, String, Result<u32, String>)> {
 
 /// The rows of the maps, before anything is attached ([`self_ids::begin`]).
 fn guard_maps(ebpf: &mut Ebpf, pins: &PinLayout) {
-    let ids: Vec<SelfId> = map_ids(pins)
-        .into_iter()
-        .filter_map(|(kind, _, id)| Some(SelfId { kind, id: id.ok()? }))
-        .collect();
+    let (ids, unread) = readable(map_ids(pins));
+    log_unread(&unread);
     let refused =
         self_id_rows(ebpf).map(|mut rows| self_ids::begin(&mut rows, &ids, bpf_object_exists));
     log_not_yet(refused);
@@ -2961,15 +3037,33 @@ fn guard_maps(ebpf: &mut Ebpf, pins: &PinLayout) {
 /// The row of an object just made: a tagged lineage must not get it by id
 /// while the rest loads. What fails here is tried again, and reported, by
 /// [`write_self_ids`].
-fn guard_now(ebpf: &mut Ebpf, kind: u32, id: Option<u32>) {
-    let Some(id) = id else { return };
+fn guard_now(ebpf: &mut Ebpf, kind: u32, what: String, id: Result<u32, String>) {
+    let (ids, unread) = readable(vec![(kind, what, id)]);
+    log_unread(&unread);
     let own: Vec<u32> = ebpf
         .programs()
         .filter_map(|(_, p)| Some(p.info().ok()?.id()))
         .collect();
-    let refused =
-        self_id_rows(ebpf).map(|mut rows| self_ids::add(&mut rows, &[SelfId { kind, id }], &own));
+    let refused = self_id_rows(ebpf).map(|mut rows| self_ids::add(&mut rows, &ids, &own));
     log_not_yet(refused);
+}
+
+/// The ids that could be read, and a line for each that could not.
+fn readable(ids: Vec<(u32, String, Result<u32, String>)>) -> (Vec<SelfId>, Vec<String>) {
+    let (mut read, mut unread) = (Vec::new(), Vec::new());
+    for (kind, what, id) in ids {
+        match id {
+            Ok(id) => read.push(SelfId { kind, id }),
+            Err(e) => unread.push(format!("{what}: {e}")),
+        }
+    }
+    (read, unread)
+}
+
+fn log_unread(unread: &[String]) {
+    for what in unread {
+        log::warn!("self-protection: not in SELF_IDS yet: {what}");
+    }
 }
 
 fn log_not_yet(refused: Result<Vec<(SelfId, String)>, String>) {
@@ -5820,6 +5914,89 @@ mod tests {
         assert_eq!(rows(false, false), 152, "debian12");
         assert_eq!(rows(true, false), 156, "alma9");
         assert_eq!(rows(true, true), 158, "fedora");
+    }
+
+    #[test]
+    fn an_id_that_cannot_be_read_is_named() {
+        let ids = vec![
+            (self_kind::MAP, "map A".to_string(), Ok(5)),
+            (self_kind::LINK, "link of b".to_string(), Err("gone".into())),
+        ];
+        let (read, unread) = readable(ids);
+        let id = SelfId {
+            kind: self_kind::MAP,
+            id: 5,
+        };
+        assert_eq!((read, unread), (vec![id], some_lines(&["link of b: gone"])));
+    }
+
+    fn some_lines(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// Notes what is asked of it. A link is the number of links before it.
+    #[derive(Default)]
+    struct FakeKernel {
+        links: u32,
+        log: Vec<String>,
+    }
+
+    impl Kernel for FakeKernel {
+        type Link = u32;
+
+        fn attach(&mut self, hook: &Hook, program: &'static str) -> Result<u32, LoadError> {
+            self.links += 1;
+            self.log.push(format!("attach {program} to {}", hook.name));
+            Ok(self.links)
+        }
+
+        fn link_id(&self, link: &u32) -> Result<u32, String> {
+            Ok(*link)
+        }
+
+        fn program_id(&self, _: &str) -> Result<u32, String> {
+            Ok(100 + self.links)
+        }
+
+        fn guard_maps(&mut self, _: &PinLayout) {
+            self.log.push("guard the maps".into());
+        }
+
+        fn guard_now(&mut self, kind: u32, what: String, id: Result<u32, String>) {
+            self.log.push(format!("guard {kind} {what} {id:?}"));
+        }
+    }
+
+    /// Before seeding: the maps first, then the link and the program of each
+    /// hook before the next one is attached.
+    #[test]
+    fn the_core_group_is_guarded_by_id_as_it_is_attached() {
+        let core: Vec<_> = CORE.iter().map(|h| (h, h.program)).collect();
+        let mut kernel = FakeKernel::default();
+        let links = attach_core(&mut kernel, &PinLayout::default(), &core).unwrap();
+        assert_eq!(links.len(), CORE.len());
+        let mut want = vec!["guard the maps".to_string()];
+        for (n, hook) in (1..).zip(CORE) {
+            let (link, prog) = (self_kind::LINK, self_kind::PROG);
+            want.push(format!("attach {} to {}", hook.program, hook.name));
+            want.push(format!("guard {link} link of {} Ok({n})", hook.name));
+            let id = 100 + n;
+            want.push(format!("guard {prog} program {} Ok({id})", hook.program));
+        }
+        assert_eq!(kernel.log, want);
+    }
+
+    /// `attach`, which every other group uses, is this and the kernel.
+    #[test]
+    fn a_link_is_guarded_by_id_once_it_is_attached() {
+        let mut kernel = FakeKernel::default();
+        let link = attach_guarded(&mut kernel, &LSM[0], LSM[0].program).unwrap();
+        assert_eq!(link, 1);
+        let want = [
+            format!("attach {} to {}", LSM[0].program, LSM[0].name),
+            format!("guard {} link of {} Ok(1)", self_kind::LINK, LSM[0].name),
+        ];
+        assert_eq!(kernel.log, want);
     }
 
     #[test]
