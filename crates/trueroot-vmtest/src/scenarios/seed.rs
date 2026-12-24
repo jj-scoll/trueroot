@@ -384,7 +384,7 @@ fn agent_gone_before_ready_tags_its_child(ctx: &Ctx) -> Result<()> {
     fresh()
 }
 
-fn until_recording() -> Result<()> {
+pub(super) fn until_recording() -> Result<()> {
     poll("the record of forks", recording)
 }
 
@@ -400,7 +400,7 @@ fn poll(what: &str, pred: impl Fn() -> bool) -> Result<()> {
 
 /// Whether the fork program records forks. A daemon without that record has
 /// its core programs attached once `CONFIG` holds the heartbeat timeout.
-fn recording() -> bool {
+pub(super) fn recording() -> bool {
     set(maps::SEED_CTL, seed_ctl::ON)
         .or_else(|| set(maps::CONFIG, config_idx::HEARTBEAT_TIMEOUT_NS))
         .unwrap_or(false)
@@ -411,7 +411,7 @@ fn set(map: &str, idx: u32) -> Option<bool> {
     slot(map, idx).map(|v| v != 0)
 }
 
-fn slot(map: &str, idx: u32) -> Option<u64> {
+pub(super) fn slot(map: &str, idx: u32) -> Option<u64> {
     let data = MapData::from_pin(Path::new(PIN_ROOT).join("maps").join(map)).ok()?;
     let slots = Array::<_, u64>::try_from(Map::Array(data)).ok()?;
     slots.get(&idx, 0).ok()
