@@ -2530,8 +2530,10 @@ File integrity (W3) is off unless `fim_enabled = true`.
   without a hash, from its size, times and attributes, and with the hash once
   it is quiet. The 10 seconds, the 5 minutes and the eighth are fixed, not
   settings. In an `append_only` set such a file is reported when its old
-  content is no longer its beginning. A file that took long to read is not
-  read again for three times as long.
+  content is no longer its beginning. To tell, each look at one that was
+  written reads all of the old content, up to `fim_max_hash_bytes`, and other
+  files wait for that read. A file that took long to read is not read again
+  for three times as long.
 - **A large busy file that is rewritten with the same content is reported.**
   Its content is not read while it is busy, so nobody can tell yet, and
   waiting for a quiet moment would let a file that never has one go
