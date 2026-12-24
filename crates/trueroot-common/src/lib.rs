@@ -467,7 +467,10 @@ pub mod xcount {
     pub const EXEC_OK: u32 = 0;
     /// Times the `sched_process_exec` tracepoint program ran.
     pub const EXEC_TP: u32 = 1;
-    // 2..=7 are reserved for the fork and exit pairs.
+    /// Execs the recovery program recorded in place of the
+    /// `sched_process_exec` program, which had not run for them.
+    pub const EXEC_RECOVERED: u32 = 2;
+    // 3..=7 are reserved for the fork and exit pairs.
     pub const LEN: u32 = 8;
 }
 
@@ -511,6 +514,8 @@ pub mod maps {
     pub const OPENERS_B: &str = "OPENERS_B";
     /// Per-CPU scratch for the exec program's argv walk (kernel-only value).
     pub const ARGV_WORK: &str = "ARGV_WORK";
+    /// `ARGV_WORK` for the program that records a skipped exec.
+    pub const RECOVER_WORK: &str = "RECOVER_WORK";
 
     // W1. Names only: the eBPF object does not declare these maps yet, and
     // `ALL` must equal the object's maps (`object_declares_every_contract_map`
@@ -641,6 +646,7 @@ pub mod maps {
         OPENERS_A,
         OPENERS_B,
         ARGV_WORK,
+        RECOVER_WORK,
         NET_STATS,
         NET_CTL,
         NET_FLOWS,

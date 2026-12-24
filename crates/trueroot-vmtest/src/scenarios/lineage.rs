@@ -66,6 +66,10 @@ pub const SCENARIOS: &[Scenario] = &[
         "stale_mirror_row_not_inherited",
         stale_mirror_row_not_inherited,
     ),
+    s(
+        "stale_mirror_row_removed_by_fork",
+        stale_mirror_row_removed_by_fork,
+    ),
 ];
 
 const fn s(name: &'static str, run: fn(&Ctx) -> Result<()>) -> Scenario {
@@ -1072,15 +1076,67 @@ fn preexisting_tree_seeded(ctx: &Ctx) -> Result<()> {
     end(d)
 }
 
+type Mirror = aya::maps::HashMap<aya::maps::MapData, u32, trueroot_common::TaskLineage>;
+
+/// The pinned `LINEAGE_BY_TGID`.
+fn mirror() -> Result<Mirror> {
+    use aya::maps::{Map, MapData};
+    let pin = Path::new(crate::ctx::PIN_ROOT).join("maps/LINEAGE_BY_TGID");
+    let data = MapData::from_pin(&pin).with_context(|| format!("opening {}", pin.display()))?;
+    Ok(Mirror::try_from(Map::from_map_data(data)?)?)
+}
+
+/// What an agent with this pid leaves behind when its exit is not seen.
+fn plant_stale_row(m: &mut Mirror, pid: u32) -> Result<()> {
+    // SAFETY: TaskLineage is plain integers; all-zero is valid.
+    let mut stale: trueroot_common::TaskLineage = unsafe { std::mem::zeroed() };
+    stale.tags = trueroot_common::tags::AGENT;
+    stale.agent_session.root_tgid = pid;
+    stale.agent_session.root_start_ns = 1;
+    m.insert(&pid, &stale, 0).context("planting the stale row")
+}
+
+/// The same row while the programs run: a new process of an untagged parent
+/// gets the pid, and the fork removes the row. Rows are planted for the next
+/// pids the kernel gives out, and some processes started.
+fn stale_mirror_row_removed_by_fork(ctx: &Ctx) -> Result<()> {
+    const AHEAD: u32 = 400;
+    const PROCS: usize = 10;
+
+    let d = begin(ctx)?;
+    let mut m = mirror()?;
+    let last = run(&["/bin/true"])?;
+    let planted: Vec<u32> = (last + 1..=last + AHEAD)
+        .filter(|pid| !Path::new(&format!("/proc/{pid}")).exists())
+        .collect();
+    let started = (|| -> Result<Vec<u32>> {
+        for pid in &planted {
+            plant_stale_row(&mut m, *pid)?;
+        }
+        (0..PROCS).map(|_| run(&["/bin/true"])).collect()
+    })();
+    let left = planted.iter().filter(|pid| m.remove(pid).is_ok()).count();
+    let reused: Vec<u32> = started?
+        .into_iter()
+        .filter(|pid| planted.contains(pid))
+        .collect();
+    println!(
+        "{} rows planted, {left} left; pids that had one: {reused:?}",
+        planted.len()
+    );
+    ensure!(!reused.is_empty(), "no process got a pid with a row");
+    for pid in reused {
+        expect_tags(&exec_by_pid(ctx, pid, "true")?, &[])?;
+    }
+    end(d)
+}
+
 /// Review I5: a `LINEAGE_BY_TGID` row left by a process that died while no
 /// program was attached (the watchdog or a Tx daemon unpins only links)
 /// must not tag the next process with that pid. The row is planted for a
 /// live untagged process, which is what a reused pid looks like; the
 /// daemon starting into that gap must drop it before attaching.
 fn stale_mirror_row_not_inherited(ctx: &Ctx) -> Result<()> {
-    use aya::maps::{HashMap, Map, MapData};
-    use trueroot_common::{TaskLineage, tags};
-
     let mut a = begin(ctx)?;
     let go = format!("{WORK}/go");
     let _ = fs::remove_file(&go);
@@ -1094,16 +1150,7 @@ fn stale_mirror_row_not_inherited(ctx: &Ctx) -> Result<()> {
         if links.exists() {
             fs::remove_dir_all(&links).context("removing the link pins")?;
         }
-        let pin = Path::new(crate::ctx::PIN_ROOT).join("maps/LINEAGE_BY_TGID");
-        let data = MapData::from_pin(&pin).with_context(|| format!("opening {}", pin.display()))?;
-        let mut m: HashMap<MapData, u32, TaskLineage> =
-            HashMap::try_from(Map::from_map_data(data)?)?;
-        // SAFETY: TaskLineage is plain integers; all-zero is valid.
-        let mut stale: TaskLineage = unsafe { std::mem::zeroed() };
-        stale.tags = tags::AGENT;
-        stale.agent_session.root_tgid = vp;
-        stale.agent_session.root_start_ns = 1;
-        m.insert(&vp, &stale, 0).context("planting the stale row")?;
+        plant_stale_row(&mut mirror()?, vp)?;
         let (b, _) = start_ready(ctx, "", &[])?;
         Ok(b)
     })();

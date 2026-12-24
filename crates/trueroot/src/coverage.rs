@@ -283,6 +283,16 @@ pub struct CoverageTracker {
     prev_tamper: Vec<Tamper>,
 }
 
+/// `k` without the counts that are only upper bounds. They are reported with
+/// the next event; alone they neither make one due nor degrade it.
+fn certain(k: &KernelDrops) -> KernelDrops {
+    KernelDrops {
+        fork_skipped: 0,
+        exit_skipped: 0,
+        ..*k
+    }
+}
+
 impl CoverageTracker {
     pub fn new(interval: Duration, clock: Arc<dyn Clock>) -> Self {
         Self {
@@ -350,7 +360,7 @@ impl CoverageTracker {
         let new_thaw = thawed > self.last.as_ref().map_or(0, |l| l.thawed);
         let (new_drops, new_failure, due) = match &self.last {
             None => (
-                snapshot.kernel_drops != KernelDrops::default()
+                certain(&snapshot.kernel_drops) != KernelDrops::default()
                     || snapshot.userspace_drops != UserspaceDrops::default()
                     || snapshot.scanner_degraded != 0,
                 !failed.is_empty(),
@@ -373,6 +383,7 @@ impl CoverageTracker {
                     || k.file_change > l.kernel.file_change
                     || k.record_only_limited > l.kernel.record_only_limited
                     || k.seq_gap > l.kernel.seq_gap
+                    || k.exec_skipped > l.kernel.exec_skipped
                     || u.telemetry > l.user.telemetry
                     || u.alerts > l.user.alerts
                     || snapshot.scanner_degraded > l.scanner_degraded;
@@ -384,7 +395,7 @@ impl CoverageTracker {
                 // said, they can rise every second for hours, and each event
                 // uses space the store keeps for alerts. So they wait for the
                 // interval, except for the first lost alert.
-                let loss = *k != l.kernel
+                let loss = certain(k) != certain(&l.kernel)
                     || *u != l.user
                     || net_loss
                     || snapshot.scanner_degraded != l.scanner_degraded
@@ -756,6 +767,9 @@ pub fn snapshot_from_status(
             file_change: d.file_change,
             record_only_limited: d.record_only_limited,
             seq_gap: d.seq_gap,
+            exec_skipped: d.exec_skipped,
+            fork_skipped: d.fork_skipped,
+            exit_skipped: d.exit_skipped,
         },
         // Records lost between the ring buffer and the sinks: telemetry the
         // full queue refused, undecodable records, telemetry the store

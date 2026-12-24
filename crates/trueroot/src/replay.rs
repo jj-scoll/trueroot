@@ -791,6 +791,8 @@ pub struct CoveragePoint {
 ///   kind;
 /// - `scratch_miss`, `argv_truncated`: an exec decided without all of its
 ///   inputs, so a process may have gone untagged;
+/// - `exec_skipped`: an exec no program decided, so its process kept the
+///   tags from before it;
 /// - `tgid_map_full`: a process whose lineage has no mirror row, so a thread
 ///   without storage of its own has no tags;
 /// - `telemetry`, less `detection.unevaluated` (exec events detection did
@@ -805,14 +807,16 @@ pub struct CoveragePoint {
 /// Not here: `dir_walk_truncated` (a file below the walk's bound is in no
 /// class when the kernel denies as well, and the counter rises on every
 /// such open), `ancestor_walk_truncated` (it reads as "no terminal", which
-/// adds `AGENT_UNSAFE_LAUNCH`: more is recorded, not less), and the
-/// counters of records the replay does not read (`exec`, `exit`, `fork`,
+/// adds `AGENT_UNSAFE_LAUNCH`: more is recorded, not less),
+/// `fork_skipped` and `exit_skipped` (upper bounds), and the counters of
+/// records the replay does not read (`exec`, `exit`, `fork`,
 /// `file_change`) or of the launch guard (`guard_*`).
-pub const LOSS_COUNTERS: [&str; 5] = [
+pub const LOSS_COUNTERS: [&str; 6] = [
     "kernel_drops.seq_gap",
     "kernel_drops.scratch_miss",
     "kernel_drops.tgid_map_full",
     "kernel_drops.argv_truncated",
+    "kernel_drops.exec_skipped",
     "userspace_drops.telemetry",
 ];
 
@@ -831,6 +835,7 @@ impl CoveragePoint {
                 c.kernel_drops.scratch_miss,
                 c.kernel_drops.tgid_map_full,
                 c.kernel_drops.argv_truncated,
+                c.kernel_drops.exec_skipped,
                 c.userspace_drops
                     .telemetry
                     .saturating_sub(c.detection.as_ref().map_or(0, |d| d.unevaluated)),
@@ -2070,7 +2075,7 @@ action = "deny"
         // seq_gap: 5, 8, then a restart and 2. telemetry stands still.
         for (p, gap) in points.iter_mut().zip([5, 8, 2, 2, 2]) {
             p.other_lost[0] = gap;
-            p.other_lost[4] = 9;
+            p.other_lost[5] = 9;
         }
         let e = evidence(&points, since, until, 60, &rules, &hooks);
         assert_eq!(counts(&e.other_lost), [("kernel_drops.seq_gap", 5)]);
@@ -2244,6 +2249,8 @@ action = "deny"
         cov.kernel_drops.scratch_miss = 4;
         cov.kernel_drops.tgid_map_full = 5;
         cov.kernel_drops.argv_truncated = 6;
+        cov.kernel_drops.exec_skipped = 11;
+        cov.kernel_drops.fork_skipped = 98;
         cov.kernel_drops.ancestor_walk_truncated = 7;
         // 2 of the 10 are exec events detection did not evaluate.
         cov.userspace_drops.telemetry = 10;
@@ -2272,7 +2279,7 @@ action = "deny"
                 userspace_lost: 2,
                 store_degraded: false,
                 t2: true,
-                other_lost: [3, 4, 5, 6, 8],
+                other_lost: [3, 4, 5, 6, 11, 8],
                 walks_cut: 7,
                 tamper: vec![Tamper::RingGap],
                 last_tamper: Some(last),

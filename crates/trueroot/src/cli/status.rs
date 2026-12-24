@@ -270,6 +270,11 @@ pub fn render(st: &Status, d: &TierDecision, age_ns: Option<u64>, timeout_s: u64
     );
     let _ = writeln!(
         out,
+        "       exec_skipped {}, fork_skipped {}, exit_skipped {}",
+        dr.exec_skipped, dr.fork_skipped, dr.exit_skipped
+    );
+    let _ = writeln!(
+        out,
         "catalogue: {} entries, {} unmatchable",
         st.catalogue.entries, st.catalogue.unmatchable
     );
@@ -481,6 +486,23 @@ fn render_feed(out: &mut String, name: &str, e: &EcsStatus) {
 mod tests {
     use super::*;
     use crate::fim::FimStatus;
+
+    #[test]
+    fn render_shows_skipped_programs() {
+        let mut st = Status {
+            tier: "T2".into(),
+            ..Status::default()
+        };
+        st.drops.exec_skipped = 3;
+        st.drops.fork_skipped = 4;
+        st.drops.exit_skipped = 5;
+        let (d, _) = decision(&st);
+        let out = render(&st, &d, None, 30);
+        assert!(
+            out.contains("       exec_skipped 3, fork_skipped 4, exit_skipped 5\n"),
+            "{out}"
+        );
+    }
 
     #[test]
     fn render_shows_fim_line_and_file_change_drop() {

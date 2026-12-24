@@ -340,6 +340,16 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
             .ok()
             .map(|c| (variant, c, program, XCheck::new(xcheck::threshold(variant))))
     });
+    // The tracepoint programs a kernel may skip, for `drops.*_skipped`.
+    let mut skips = loaded.as_ref().map(|l| {
+        let programs = ["trueroot_exec", "trueroot_fork", "trueroot_exit"]
+            .map(|name| loader::CrossHookProgram::named(&l.ebpf, name));
+        (
+            programs,
+            l.exec_recovered_before,
+            xcheck::Skipped::default(),
+        )
+    });
     let fim_maps = loaded.as_mut().filter(|_| cfg.fim_enabled).and_then(|l| {
         fim::maps::FimMaps::take(&mut l.ebpf, &pins)
             .inspect_err(|e| log::error!("file-integrity watch maps unavailable: {e}"))
@@ -656,6 +666,22 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
             status.drops = d.read();
         }
         status.drops.seq_gap = seq_gap.load(Ordering::Relaxed);
+        if let Some((programs, before, check)) = skips.as_mut() {
+            let [exec, fork, exit] = programs.each_ref().map(|p| {
+                p.as_ref()
+                    .and_then(|p| p.recursion_misses().ok())
+                    .unwrap_or(0)
+            });
+            // Read after the skips: a recovery in between is no loss.
+            let recovered = cross_hook
+                .as_ref()
+                .and_then(|(_, counters, ..)| counters.recovered().ok())
+                .unwrap_or(0)
+                .saturating_sub(*before);
+            status.drops.exec_skipped = check.observe(exec, recovered);
+            status.drops.fork_skipped = fork;
+            status.drops.exit_skipped = exit;
+        }
         if let Some(f) = &fim {
             status.fim = Some(f.snapshot());
             // A record the ring buffer had no room for: scan to find it.

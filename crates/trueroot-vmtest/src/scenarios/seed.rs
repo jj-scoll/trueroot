@@ -212,8 +212,8 @@ fn all_loaded(ctx: &Ctx, status: &serde_json::Value) -> Result<()> {
 }
 
 /// For each of `pids`, whether its exec of `true` had `AGENT`. `before` is
-/// the status from before they were let go. Without those the kernel skipped
-/// the exec program for, by its own count; one more missing is an error.
+/// the status from before they were let go. Without those the daemon counts
+/// as lost to skipped runs of the exec program; one more missing is an error.
 fn execs(ctx: &Ctx, pids: &[u32], before: &serde_json::Value) -> Result<BTreeMap<u32, bool>> {
     let mut found = BTreeMap::new();
     let mut after = before.clone();
@@ -229,8 +229,9 @@ fn execs(ctx: &Ctx, pids: &[u32], before: &serde_json::Value) -> Result<BTreeMap
             .map(|(pid, e)| (pid, tags(e).contains(&Tag::Agent)))
             .collect();
         after = ctx.status_json().unwrap_or_else(|_| after.take());
-        // With more skips than missing execs, some were for other processes
-        // or an exec is still to come: then the full wait.
+        // A skipped exec is called lost only after some seconds. With more
+        // lost than missing, some were other processes' or an exec is still
+        // to come: then the full wait.
         let missing = (pids.len() - found.len()) as u64;
         missing == 0 || missing == skipped(before, &after)
     });
@@ -243,16 +244,16 @@ fn execs(ctx: &Ctx, pids: &[u32], before: &serde_json::Value) -> Result<BTreeMap
     Ok(found)
 }
 
-/// Whether the kernel's own count of the runs of the exec program that it
-/// skipped, which rose from `before` to `after`, covers `missing` execs.
-/// It skips them where tracepoint programs can be preempted
-/// (`docs/limitations.md`): no event, whatever the daemon does.
+/// Whether the daemon's count of execs without a record, which rose from
+/// `before` to `after`, covers `missing` execs: the kernel skipped the exec
+/// program for them and the recovery program did not make up for it
+/// (`docs/limitations.md`). A skipped run alone is no excuse.
 fn explained(missing: usize, before: &serde_json::Value, after: &serde_json::Value) -> bool {
     missing as u64 <= skipped(before, after)
 }
 
 fn skipped(before: &serde_json::Value, after: &serde_json::Value) -> u64 {
-    let count = |s: &serde_json::Value| s["cross_hook"]["tp_recursion_misses"].as_u64();
+    let count = |s: &serde_json::Value| s["drops"]["exec_skipped"].as_u64();
     match (count(before), count(after)) {
         (Some(b), Some(a)) if before["pid"] == after["pid"] => a.saturating_sub(b),
         _ => 0,
@@ -521,8 +522,15 @@ mod tests {
     }
 
     #[test]
-    fn only_as_many_execs_may_be_missing_as_the_kernel_skipped() {
-        let status = |pid: u32, skips: u64| serde_json::json!({"pid": pid, "cross_hook": {"tp_recursion_misses": skips}});
+    fn only_as_many_execs_may_be_missing_as_are_counted_lost() {
+        // More runs were skipped than execs lost: the rest were recovered.
+        let status = |pid: u32, lost: u64| {
+            serde_json::json!({
+                "pid": pid,
+                "drops": {"exec_skipped": lost},
+                "cross_hook": {"tp_recursion_misses": 3 * lost},
+            })
+        };
         let (before, after) = (status(7, 2), status(7, 13));
         assert!(explained(0, &before, &before));
         assert!(explained(11, &before, &after));

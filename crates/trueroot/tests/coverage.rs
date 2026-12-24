@@ -104,7 +104,7 @@ fn losses_of_a_full_store_wait_for_the_interval() {
 /// emits at once and that event reads `degraded`.
 #[test]
 fn phase2_drop_counters_emit_and_degrade() {
-    let bumps: [(&str, fn(&mut KernelDrops)); 6] = [
+    let bumps: [(&str, fn(&mut KernelDrops)); 7] = [
         ("guard_scan_incomplete", |k| k.guard_scan_incomplete += 1),
         ("guard_argv_unreadable", |k| k.guard_argv_unreadable += 1),
         ("ancestor_walk_truncated", |k| {
@@ -113,6 +113,7 @@ fn phase2_drop_counters_emit_and_degrade() {
         ("dir_walk_truncated", |k| k.dir_walk_truncated += 1),
         ("file_change", |k| k.file_change += 1),
         ("record_only_limited", |k| k.record_only_limited += 1),
+        ("exec_skipped", |k| k.exec_skipped += 1),
     ];
     let (mut t, clock) = tracker();
     assert_eq!(cov(&t.tick(t2()).unwrap()).status, CoverageStatus::Partial);
@@ -128,6 +129,32 @@ fn phase2_drop_counters_emit_and_degrade() {
         advance(&clock, 1);
         assert!(t.tick(s.clone()).is_none(), "{name}: same count is quiet");
     }
+}
+
+/// Skipped runs of the fork and exit programs are an upper bound: most are
+/// threads, which have no record to lose. They are in the next event, and
+/// neither make one due nor degrade it.
+#[test]
+fn skipped_fork_and_exit_runs_are_reported_and_do_not_degrade() {
+    let (mut t, clock) = tracker();
+    let mut s = t2();
+    assert!(t.tick(s.clone()).is_some());
+    advance(&clock, 1);
+    s.kernel_drops.fork_skipped = 5;
+    s.kernel_drops.exit_skipped = 7;
+    assert!(t.tick(s.clone()).is_none(), "nothing certain was lost");
+    advance(&clock, 3600);
+    let e = t.tick(s).expect("the interval's event");
+    assert_eq!(cov(&e).status, CoverageStatus::Partial);
+    let k = cov(&e).kernel_drops;
+    assert_eq!((k.fork_skipped, k.exit_skipped), (5, 7));
+
+    // Nor in the first event, whose counts are all new.
+    let (mut t, _) = tracker();
+    let mut s = t2();
+    s.kernel_drops.fork_skipped = 5;
+    let e = t.tick(s).expect("the first event");
+    assert_eq!(cov(&e).status, CoverageStatus::Partial);
 }
 
 /// EDR item 4: a sequence gap (records reserved in the ring and never
@@ -1344,6 +1371,9 @@ mod daemon_side {
             file_change: 12,
             record_only_limited: 14,
             seq_gap: 13,
+            exec_skipped: 15,
+            fork_skipped: 16,
+            exit_skipped: 17,
         };
         s.policy.generation = 9;
         let snap = snapshot_from_status(&s, (400, 3), vec!["x".into()], Enforce::Off);
@@ -1367,6 +1397,9 @@ mod daemon_side {
                 file_change: 12,
                 record_only_limited: 14,
                 seq_gap: 13,
+                exec_skipped: 15,
+                fork_skipped: 16,
+                exit_skipped: 17,
             }
         );
         assert_eq!((snap.seeded, snap.seed_fixups), (400, 3));

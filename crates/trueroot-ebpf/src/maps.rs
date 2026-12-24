@@ -256,6 +256,11 @@ pub static SELF_SEEN: LruHashMap<SelfSeenKey, SelfSeen, 4096> = LruHashMap::new(
 #[btf_map]
 pub static ARGV_WORK: PerCpuArray<ArgvWork, 1> = PerCpuArray::new();
 
+/// [`ARGV_WORK`] for the recovery program (`exec::on_recover`): it can run
+/// on a CPU where the exec program was preempted with its walk half done.
+#[btf_map]
+pub static RECOVER_WORK: PerCpuArray<ArgvWork, 1> = PerCpuArray::new();
+
 /// W3. Watched objects by inode (plan D5: 16 384).
 #[btf_map]
 pub static FIM_INODE: HashMap<InodeKey, FimWatch, 16384> = HashMap::new();

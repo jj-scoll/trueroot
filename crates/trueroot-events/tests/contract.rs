@@ -1456,12 +1456,15 @@ fn phase2_kernel_drops_are_additive() {
         dir_walk_truncated: 4,
         file_change: 5,
         record_only_limited: 6,
+        exec_skipped: 7,
+        fork_skipped: 8,
+        exit_skipped: 9,
         ..KernelDrops::default()
     };
     let json = serde_json::to_string(&set).unwrap();
     assert_eq!(
         json,
-        r#"{"exec":0,"exit":0,"policy_match":0,"scratch_miss":0,"tgid_map_full":0,"guard_scan_incomplete":1,"guard_argv_unreadable":2,"ancestor_walk_truncated":3,"dir_walk_truncated":4,"file_change":5,"record_only_limited":6}"#
+        r#"{"exec":0,"exit":0,"policy_match":0,"scratch_miss":0,"tgid_map_full":0,"guard_scan_incomplete":1,"guard_argv_unreadable":2,"ancestor_walk_truncated":3,"dir_walk_truncated":4,"file_change":5,"record_only_limited":6,"exec_skipped":7,"fork_skipped":8,"exit_skipped":9}"#
     );
     assert_eq!(serde_json::from_str::<KernelDrops>(&json).unwrap(), set);
 }

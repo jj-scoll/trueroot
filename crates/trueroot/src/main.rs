@@ -60,8 +60,9 @@ Exit codes:
         with no gap and no degraded store, none with tamper or with a
         failed hook of a deny rule's class, and no rise in a counter that
         can stand for a lost match (kernel_drops policy_match, seq_gap,
-        scratch_miss, tgid_map_full, argv_truncated; userspace_drops
-        alerts, and telemetry less detection.unevaluated);
+        scratch_miss, tgid_map_full, argv_truncated, exec_skipped;
+        userspace_drops alerts, and telemetry less
+        detection.unevaluated);
       - each report lists the signature of every deny rule of the policy:
         the policy then in force had a rule with the same tags or decoy
         paths, suffix_only and except_openers, on a class with the same
@@ -125,6 +126,11 @@ enum Cmd {
         #[cfg(feature = "vm-tests")]
         #[arg(long, hide = true)]
         test_no_fork_program: bool,
+        /// VM tests only: the exec program is not attached, as if the kernel
+        /// skipped every run of it.
+        #[cfg(feature = "vm-tests")]
+        #[arg(long, hide = true)]
+        test_no_exec_program: bool,
         /// VM tests only: the inherit-only program and its twin are not
         /// attached.
         #[cfg(feature = "vm-tests")]
@@ -975,6 +981,7 @@ fn main() -> ExitCode {
             test_pause_decoder_ms,
             test_blind_exec,
             test_no_fork_program,
+            test_no_exec_program,
             test_no_inherit_program,
             test_alloc_balloon,
             test_av_crash_marker,
@@ -994,6 +1001,7 @@ fn main() -> ExitCode {
                 pause_decoder_ms: test_pause_decoder_ms,
                 blind_exec: test_blind_exec,
                 no_fork_program: test_no_fork_program,
+                no_exec_program: test_no_exec_program,
                 no_inherit_program: test_no_inherit_program,
                 alloc_balloon: test_alloc_balloon,
                 unresolve_offset: test_unresolve_offset,

@@ -76,6 +76,21 @@ pub struct KernelDrops {
     /// counts it). Absent from older events, omitted when 0.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub seq_gap: u64,
+    /// Additive: execs that left no record because the kernel skipped the
+    /// exec program and nothing made up for it (the daemon counts them).
+    /// Omitted when 0, as are the next two.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub exec_skipped: u64,
+    /// Additive: runs of the fork program the kernel skipped. An upper
+    /// bound on the forks not recorded: it runs for every new thread and
+    /// process, and only a process of a tagged parent has a record.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub fork_skipped: u64,
+    /// Additive: runs of the exit program the kernel skipped. An upper
+    /// bound on the exits not recorded: it runs for every thread, and only
+    /// the last one of a process has a record.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub exit_skipped: u64,
 }
 
 fn is_zero(n: &u64) -> bool {

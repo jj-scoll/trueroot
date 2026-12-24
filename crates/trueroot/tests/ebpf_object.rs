@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use object::{Object, ObjectSection, ObjectSymbol};
 use trueroot::ebpf_obj::EBPF_OBJ;
 use trueroot_common::maps;
@@ -29,8 +31,9 @@ fn object_declares_every_contract_map() {
     // relief iii-b) + UNTAGGED_OBJ_A/B (issue #83) + XCOUNT (item 8 C)
     // + AV_DENY, AV_CONFIG and AV_DROPS (W2) + ANY_DIR_A/B (W1 open item 7)
     // + ALERTS and ALERT_SEQ (the overflow ring for alerts) + FOREIGN_CODE
+    // + RECOVER_WORK.
     // + SEED_FORKS and SEED_CTL (forks during seeding) + DAEMON_CGROUP.
-    assert_eq!(maps::ALL.len(), 68);
+    assert_eq!(maps::ALL.len(), 69);
     assert!(maps::ALL.contains(&maps::XCOUNT));
     assert!(maps::ALL.contains(&maps::SELF_SEEN));
     assert!(maps::ALL.contains(&maps::WEB_UNITS));
@@ -307,6 +310,114 @@ fn object_has_the_cross_hook_programs() {
     // `--test-reject-program bprm_execve` loads this in their place.
     let syms = symbols_in(&file, "fexit/bprm_execve");
     assert!(syms.contains(&"test_reject_fexit"), "{syms:?}");
+}
+
+/// The program that makes up for a skipped exec program, with a walk state
+/// of its own: the run it stands in for may be on the same CPU, preempted
+/// in the middle of the other one.
+#[test]
+fn object_has_the_exec_recovery_program() {
+    let file = object::File::parse(EBPF_OBJ).unwrap();
+    let syms = symbols_in(&file, "fexit/bprm_execve");
+    assert!(syms.contains(&"trueroot_xrec"), "{syms:?}");
+    let obj = aya_obj::Object::parse(EBPF_OBJ).unwrap();
+    let size = |m: &str| obj.maps.get(m).map(aya_obj::Map::value_size);
+    assert!(size("RECOVER_WORK").is_some(), "no RECOVER_WORK");
+    assert_eq!(size("RECOVER_WORK"), size(maps::ARGV_WORK));
+}
+
+/// The helper a `call` names, 0 for a call within the object.
+fn helper(insn: &[u8]) -> Option<i32> {
+    (insn[0] == 0x85).then(|| match insn[1] >> 4 {
+        0 => i32::from_le_bytes(insn[4..8].try_into().unwrap()),
+        _ => 0,
+    })
+}
+
+/// The helper calls that can come next after instruction `at`, on any path.
+fn next_calls(code: &[[u8; 8]], at: usize) -> Vec<(usize, i32)> {
+    let (mut open, mut seen, mut found) = (vec![at + 1], BTreeSet::new(), BTreeSet::new());
+    while let Some(i) = open.pop().filter(|i| *i < code.len()) {
+        if !seen.insert(i) {
+            continue;
+        }
+        let insn = &code[i];
+        let to = |off: i64| usize::try_from(i as i64 + 1 + off).unwrap();
+        // Read for jumps only: a store keeps its stack offset in this field.
+        let off = || to(i16::from_le_bytes([insn[2], insn[3]]).into());
+        match insn[0] {
+            0x85 => {
+                found.extend(helper(insn).map(|h| (i, h)));
+            }
+            0x95 => {}
+            0x05 => open.push(off()),
+            0x06 => open.push(to(i32::from_le_bytes(insn[4..].try_into().unwrap()).into())),
+            // A 64-bit constant takes two.
+            0x18 => open.push(i + 2),
+            op if matches!(op & 7, 5 | 6) => open.extend([off(), i + 1]),
+            _ => open.push(i + 1),
+        }
+    }
+    found.into_iter().collect()
+}
+
+/// The offset field of a store is no jump: near the start of a program it
+/// points in front of it.
+#[test]
+fn next_calls_reads_offsets_of_jumps_only() {
+    let code = [
+        // r0 = 0
+        [0xb7, 0, 0, 0, 0, 0, 0, 0],
+        // *(u64 *)(r10 - 8) = r0
+        [0x7b, 0x0a, 0xf8, 0xff, 0, 0, 0, 0],
+        // if r0 == 0 goto +1
+        [0x15, 0, 1, 0, 0, 0, 0, 0],
+        // call 2, call 3, exit
+        [0x85, 0, 0, 0, 2, 0, 0, 0],
+        [0x85, 0, 0, 0, 3, 0, 0, 0],
+        [0x95, 0, 0, 0, 0, 0, 0, 0],
+    ];
+    assert_eq!(next_calls(&code, 0), [(3, 2), (4, 3)]);
+}
+
+/// A new process can get the pid of one whose exit left a lineage row
+/// behind. With a parent that has no lineage nothing is written over the
+/// row, so the fork program has to remove it.
+///
+/// Seeding may have written the row for this very child, always after the
+/// child's task storage. So the program looks at the storage once the row is
+/// gone, and not before, and writes the row again if there is a value. It
+/// looks nowhere else for one, and counts a row it could not write.
+#[test]
+fn the_fork_program_removes_a_map_row() {
+    const LOOKUP: i32 = 1;
+    const UPDATE: i32 = 2;
+    const DELETE: i32 = 3;
+    const STORAGE_GET: i32 = 156;
+    let file = object::File::parse(EBPF_OBJ).unwrap();
+    let code = |sec: &str| -> Vec<[u8; 8]> {
+        let insns = section(&file, sec).chunks_exact(8);
+        insns.map(|i| i.try_into().unwrap()).collect()
+    };
+    let deletes = |code: &[[u8; 8]]| -> Vec<usize> {
+        let is_delete = |i: &usize| helper(&code[*i]) == Some(DELETE);
+        (0..code.len()).filter(is_delete).collect()
+    };
+    assert_eq!(deletes(&code("tp_btf/sched_process_exit")).len(), 2);
+    let fork = code("tp_btf/sched_process_fork");
+    let [delete] = deletes(&fork)[..] else {
+        panic!("deletes at {:?}", deletes(&fork));
+    };
+    let [(look, STORAGE_GET)] = next_calls(&fork, delete)[..] else {
+        panic!("after the delete: {:?}", next_calls(&fork, delete));
+    };
+    let [(put, UPDATE)] = next_calls(&fork, look)[..] else {
+        panic!("after the read: {:?}", next_calls(&fork, look));
+    };
+    // The counter's slot.
+    let [(_, LOOKUP)] = next_calls(&fork, put)[..] else {
+        panic!("after the update: {:?}", next_calls(&fork, put));
+    };
 }
 
 /// The mark that voids an opener exception: the program on the LSM hook and
