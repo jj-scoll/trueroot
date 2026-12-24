@@ -5122,11 +5122,11 @@ fn shipped_policy_records_writes_to_kernel_settings() {
         ("/enforce", mac),
         ("/disable", mac),
         ("/load", mac),
-        // securityfs, apparmorfs and sysfs
+        // securityfs, the root of apparmorfs, and sysfs
         ("/apparmor/.replace", mac),
         ("/apparmor/.remove", mac),
-        ("/.policy/.replace", mac),
-        ("/.policy/.remove", mac),
+        ("/.replace", mac),
+        ("/.remove", mac),
         ("/module/apparmor/parameters/mode", mac),
         // Near misses: other settings, and the names in ordinary places.
         ("/sys/kernel/core_uses_pid", None),
@@ -5145,6 +5145,7 @@ fn shipped_policy_records_writes_to_kernel_settings() {
         ("/r/disable", None),
         ("/r/load", None),
         ("/r/.replace", None),
+        ("/.load", None),
         ("/access", None),
         ("/apparmor/.load", None),
         ("/apparmor/.access", None),

@@ -767,9 +767,10 @@ lines (`lineage.burst`). It never denies.
     AppArmor profile, or registers a binfmt_misc handler. So can
     `sysctl --system`, and a container engine started from such a shell.
   - *A file with such a name elsewhere can match*: `enforce`, `disable`,
-    `load`, `register` or `release_agent` directly in the root of any
-    filesystem (`/tmp/load` where `/tmp` is a mount), and the others in any
-    directory of the same name, such as `kernel/modprobe` in a source tree.
+    `load`, `register`, `release_agent`, `.replace` or `.remove` directly in
+    the root of any filesystem (`/tmp/load` where `/tmp` is a mount), and the
+    others in any directory of the same name, such as `kernel/modprobe` in a
+    source tree.
   - *Not recorded:* a release agent given as a mount option
     (`mount -t cgroup -o release_agent=...`), which only the exec of `mount`
     shows; a write through a descriptor that an untagged process opened; the

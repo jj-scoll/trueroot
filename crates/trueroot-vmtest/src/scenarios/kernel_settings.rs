@@ -64,12 +64,12 @@ const SETTINGS: &[(&str, &str, &str)] = &[
     (
         "/sys/kernel/security/apparmor/policy/.replace",
         "mac",
-        ".policy",
+        ".",
     ),
     (
         "/sys/kernel/security/apparmor/policy/.remove",
         "mac",
-        ".policy",
+        ".",
     ),
     (
         "/sys/module/apparmor/parameters/mode",

@@ -1214,10 +1214,11 @@ mode = "audit"
 # program writes it. SELinux (the root of selinuxfs): "enforce", "load" (a
 # new policy can make any domain permissive) and "disable", which a kernel
 # refuses once a policy is loaded: that record is an attempt. AppArmor:
-# replacing or removing a profile, through securityfs or its own filesystem,
-# and its module parameters ("mode" is complain for every profile). ".load"
-# only adds a profile. A package that ships a policy module or a profile loads
-# it the same way, so installing one from a tagged shell is recorded.
+# replacing or removing a profile, through securityfs ("apparmor/...") or
+# apparmorfs, where "apparmor/policy" leads to the root, and its module
+# parameters ("mode" is complain for every profile). ".load" only adds a
+# profile. A package that ships a policy module or a profile loads it the same
+# way, so installing one from a tagged shell is recorded.
 [[object_class]]
 id = "kernel.mac"
 hooks = ["file_write"]
@@ -1228,8 +1229,8 @@ names = [
     "/load",
     "apparmor/.replace",
     "apparmor/.remove",
-    ".policy/.replace",
-    ".policy/.remove",
+    "/.replace",
+    "/.remove",
     "apparmor/parameters/",
 ]
 
