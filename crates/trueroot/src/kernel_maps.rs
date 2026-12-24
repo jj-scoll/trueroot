@@ -249,6 +249,10 @@ struct Feed {
     budget: usize,
     /// [`START_DONE`] is sent, or held.
     done: bool,
+    /// `RingCounters::read_ns`.
+    read_ns: Arc<AtomicU64>,
+    /// How many held records have to leave before `read_ns` may be the time.
+    mark: Option<(usize, u64)>,
 }
 
 /// Bytes of alerts [`Feed`] may hold on top of its budget: about 1,000 policy
@@ -277,6 +281,7 @@ impl Feed {
         tx: SyncSender<Vec<u8>>,
         queue_drops: Arc<AtomicU64>,
         queue_dropped_alerts: Arc<AtomicU64>,
+        read_ns: Arc<AtomicU64>,
         budget: usize,
     ) -> Self {
         Self {
@@ -287,6 +292,8 @@ impl Feed {
             held_bytes: 0,
             budget,
             done: false,
+            read_ns,
+            mark: None,
         }
     }
 
@@ -323,7 +330,16 @@ impl Feed {
         while let Some(rec) = self.held.pop_front() {
             let len = rec.len();
             match self.tx.try_send(rec) {
-                Ok(()) => self.held_bytes -= len,
+                Ok(()) => {
+                    self.held_bytes -= len;
+                    if let Some((ahead, ns)) = &mut self.mark {
+                        *ahead -= 1;
+                        if *ahead == 0 {
+                            self.read_ns.store(*ns, Ordering::Release);
+                            self.mark = None;
+                        }
+                    }
+                }
                 Err(TrySendError::Full(rec)) => {
                     self.held.push_front(rec);
                     break;
@@ -332,6 +348,17 @@ impl Feed {
             }
         }
         Ok(())
+    }
+
+    /// Every record from before `ns` was given to [`Self::send`]. Says so in
+    /// `read_ns` as soon as none of them is held. While one such time waits,
+    /// newer ones are passed over: a feed that always holds some gets on.
+    fn read_until(&mut self, ns: u64) {
+        if self.held.is_empty() {
+            self.read_ns.store(ns, Ordering::Release);
+        } else if self.mark.is_none() {
+            self.mark = Some((self.held.len(), ns));
+        }
     }
 
     /// Call each time the ring is empty. True while anything is held.
@@ -370,7 +397,7 @@ impl Feed {
         let mut taken = 0;
         while taken < ring_bytes && Instant::now() < until {
             let Some(rec) = next() else { break };
-            taken += (RING_HDR + rec.len()).next_multiple_of(8);
+            taken += ring_len(&rec);
             self.tx.send(rec).map_err(|_| Disconnected)?;
         }
         Ok(self.tx)
@@ -392,6 +419,11 @@ const STOP_DRAIN_MAX: Duration = Duration::from_secs(10);
 /// The kernel's header before each ring record; both together are rounded up
 /// to 8 bytes.
 const RING_HDR: usize = 8;
+
+/// The room `rec` took in its ring.
+fn ring_len(rec: &[u8]) -> usize {
+    (RING_HDR + rec.len()).next_multiple_of(8)
+}
 
 /// Waits up to `ms` for one of the rings to have a record, committed or only
 /// reserved.
@@ -488,6 +520,46 @@ fn missing<E: Ring, A: Ring>(rings: &mut Merge<Checked<E>, Checked<A>>, now: Ins
     events.missing(now) + alerts.missing(now)
 }
 
+/// One pass of the reader: hands `feed` what is in the rings, whose size
+/// together is `size`. It ends after twice that much, for rings that are
+/// filled as fast as they are read. That covers all that was there when it
+/// began, with the record the merge may keep of each ring and the later ones
+/// that can go ahead of it. True while `feed` holds anything.
+fn turn<E: Ring, A: Ring>(
+    rings: &mut Merge<Checked<E>, Checked<A>>,
+    feed: &mut Feed,
+    size: usize,
+    seq_gap: &AtomicU64,
+) -> Result<bool, Disconnected> {
+    // The reader's clock, not the records': the kernel stamps some after it
+    // reserved them, so their order in the ring is not that of their times.
+    let began = boottime_ns();
+    let mut taken = 0;
+    let mut all = true;
+    while taken < 2 * size {
+        match rings.step() {
+            Step::Record(rec) => {
+                taken += ring_len(&rec);
+                feed.send(rec)?;
+            }
+            Step::Wait => thread::sleep(Duration::from_millis(1)),
+            // Everything committed is consumed.
+            Step::Empty => {
+                seq_gap.store(missing(rings, Instant::now()), Ordering::Relaxed);
+                feed.drained()?;
+                // A record that is reserved and not committed hides the ones
+                // behind it.
+                all = !rings.pending();
+                break;
+            }
+        }
+    }
+    if all && let Ok(t) = began {
+        feed.read_until(t);
+    }
+    Ok(!feed.held.is_empty())
+}
+
 /// The thread that drains `EVENTS` and `ALERTS` into the pipeline, merged by
 /// time ([`Merge`]).
 ///
@@ -548,7 +620,7 @@ impl RingReader {
             read_ns,
             fatal,
         } = counters;
-        let mut feed = Feed::new(tx, queue_drops, queue_dropped_alerts, ring_bytes);
+        let mut feed = Feed::new(tx, queue_drops, queue_dropped_alerts, read_ns, ring_bytes);
         let events = RingBuf::try_from(take(ebpf, maps::EVENTS)?).map_err(map_err(maps::EVENTS))?;
         let alerts = RingBuf::try_from(take(ebpf, maps::ALERTS)?).map_err(map_err(maps::ALERTS))?;
         let seq = SeqCounters::take(ebpf, maps::SEQ);
@@ -578,40 +650,18 @@ impl RingReader {
                 while !s.load(Ordering::Acquire) && Instant::now() < resume {
                     thread::sleep(Duration::from_millis(20));
                 }
+                // The loader rounds the size of `EVENTS` up to a power of two.
+                let size = ring_bytes.checked_next_power_of_two().unwrap_or(ring_bytes)
+                    + ALERT_RING_BYTES as usize;
                 while !s.load(Ordering::Acquire) {
-                    let began = boottime_ns();
-                    loop {
-                        match rings.step() {
-                            Step::Record(rec) => {
-                                if feed.send(rec).is_err() {
-                                    return gone();
-                                }
-                            }
-                            Step::Wait => thread::sleep(Duration::from_millis(1)),
-                            // Everything committed is consumed.
-                            Step::Empty => break,
-                        }
-                    }
-                    seq_gap.store(missing(&mut rings, Instant::now()), Ordering::Relaxed);
-                    let Ok(held) = feed.drained() else {
+                    let Ok(held) = turn(&mut rings, &mut feed, size, &seq_gap) else {
                         return gone();
                     };
-                    // A record that is reserved and not committed hides the
-                    // ones behind it.
-                    if !held
-                        && !rings.pending()
-                        && let Ok(t) = began
-                    {
-                        read_ns.store(t, Ordering::Release);
-                    }
                     poll_rings(fds, if held { HELD_POLL_MS } else { POLL_MS });
                 }
                 // The stop can be seen before the records that came just
                 // ahead of it were read.
                 let mut waits = 0;
-                // The loader rounds the size of `EVENTS` up to a power of two.
-                let size = ring_bytes.checked_next_power_of_two().unwrap_or(ring_bytes)
-                    + ALERT_RING_BYTES as usize;
                 let last = feed.finish(size, Instant::now() + STOP_DRAIN_MAX, || {
                     loop {
                         match rings.step() {
@@ -664,6 +714,7 @@ mod tests {
         rx: Receiver<Vec<u8>>,
         drops: Arc<AtomicU64>,
         lost_alerts: Arc<AtomicU64>,
+        read_ns: Arc<AtomicU64>,
         /// [`START_DONE`] was not taken yet.
         catching_up: bool,
     }
@@ -673,11 +724,14 @@ mod tests {
         let (tx, rx) = sync_channel(queue);
         let drops = Arc::new(AtomicU64::new(0));
         let lost_alerts = Arc::new(AtomicU64::new(0));
+        let read_ns = Arc::new(AtomicU64::new(0));
+        let (d, l, n) = (drops.clone(), lost_alerts.clone(), read_ns.clone());
         Rig {
-            feed: Feed::new(tx, drops.clone(), lost_alerts.clone(), budget),
+            feed: Feed::new(tx, d, l, n, budget),
             rx,
             drops,
             lost_alerts,
+            read_ns,
             catching_up: true,
         }
     }
@@ -1096,6 +1150,121 @@ mod tests {
         assert_eq!(gaps(&[100, 101], &[5, 6, 7, 8]), 0);
         assert_eq!(gaps(&[100], &[5, 6, 7, 8]), 1, "101 never arrived");
         assert_eq!(gaps(&[100, 101], &[5, 6, 8]), 1, "alert 7 never arrived");
+    }
+
+    /// A ring that hands out the records of its closure, and is empty or
+    /// blocked by an uncommitted record at each `None`.
+    struct Live<F>(F, bool);
+
+    impl<F: FnMut() -> Option<Vec<u8>>> Ring for Live<F> {
+        fn next(&mut self) -> Option<Vec<u8>> {
+            (self.0)()
+        }
+        fn pending(&self) -> bool {
+            self.1
+        }
+    }
+
+    /// One [`turn`] over an `EVENTS` ring of 64 records of 64 bytes.
+    fn one_turn(r: &mut Rig, pending: bool, next: impl FnMut() -> Option<Vec<u8>>) {
+        let off = || Err(io::Error::other("no counters"));
+        let now = Instant::now();
+        let mut rings = Merge::new(
+            Checked::new(Live(next, pending), off, now),
+            Checked::new(Live(|| None, false), off, now),
+        );
+        turn(&mut rings, &mut r.feed, 64 * 64, &AtomicU64::new(0)).unwrap();
+    }
+
+    /// `ids` as alerts of 56 bytes, 64 with the ring's header.
+    fn alerts(mut ids: std::ops::Range<u16>) -> impl FnMut() -> Option<Vec<u8>> {
+        move || ids.next().map(|i| rec(KIND_POLICY_MATCH, i, 56))
+    }
+
+    /// Alerts arrive faster than the decoder takes them, so some are held at
+    /// the end of every turn. The time still moves, and never ahead of a
+    /// record from before it that is not in the queue yet.
+    #[test]
+    fn held_alerts_do_not_stop_the_read_time() {
+        let mut r = settled();
+        let mut got = Vec::new();
+        let mut said = 0;
+        // The time of each turn's start is after `before` of that turn.
+        let mut before = Vec::new();
+        for turn in 0..100u16 {
+            before.push(boottime_ns().unwrap());
+            one_turn(&mut r, false, alerts(turn * 8..turn * 8 + 8));
+            assert!(!r.feed.held.is_empty(), "turn {turn} held nothing");
+            let read = r.read_ns.load(Ordering::Acquire);
+            let whole = before.iter().filter(|b| **b <= read).count();
+            // The queue has 4 places, all taken.
+            let queued = got.len() + 4;
+            // Of the last of these turns, `read` is the start: all that came
+            // before it is from the turns before.
+            assert!(
+                queued >= whole.saturating_sub(1) * 8,
+                "turn {turn}: {whole} turns said to be read, {queued} records queued"
+            );
+            said = said.max(whole);
+            got.extend(r.take());
+        }
+        assert!(said > 20, "the read time stood still: {said} of 100 turns");
+        assert_eq!(r.lost_alerts(), 0);
+    }
+
+    /// A ring that is refilled as fast as it is read. What was in it when the
+    /// turn began is read after twice the ring's size.
+    #[test]
+    fn a_ring_that_never_empties_does_not_stop_the_read_time() {
+        let mut r = rig(1000, 0);
+        r.settle();
+        let start = boottime_ns().unwrap();
+        // Ends after ten times the ring's size, or the test would hang.
+        one_turn(&mut r, true, alerts(0..640));
+        assert!(r.read_ns.load(Ordering::Acquire) >= start);
+        assert_eq!(r.take(), (0..128).collect::<Vec<_>>());
+    }
+
+    /// The merge keeps a record it took out of one ring until those of the
+    /// other are past its time. With the other ring full, that is one record
+    /// more than the rings have room for.
+    #[test]
+    fn a_record_kept_by_the_merge_is_read_before_the_time_says_so() {
+        let mut r = rig(1000, 0);
+        r.settle();
+        let left = std::cell::Cell::new(1000_u32);
+        let events = || {
+            left.set(left.get().checked_sub(1)?);
+            Some(rec(KIND_EXIT, 1, 56))
+        };
+        let mut kept = rec(KIND_POLICY_MATCH, 2, 56);
+        let at = std::mem::offset_of!(trueroot_common::EventHeader, ts_boot_ns);
+        kept[at..at + 8].copy_from_slice(&1u64.to_ne_bytes());
+        let mut kept = Some(kept);
+        let off = || Err(io::Error::other("no counters"));
+        let now = Instant::now();
+        let mut rings = Merge::new(
+            Checked::new(Live(events, false), off, now),
+            Checked::new(Live(|| kept.take(), false), off, now),
+        );
+        let gap = AtomicU64::new(0);
+        turn(&mut rings, &mut r.feed, 64 * 64, &gap).unwrap();
+        assert!(!r.take().contains(&2), "kept while there are older ones");
+        left.set(64);
+        let start = boottime_ns().unwrap();
+        turn(&mut rings, &mut r.feed, 64 * 64, &gap).unwrap();
+        assert!(r.read_ns.load(Ordering::Acquire) >= start);
+        assert!(r.take().contains(&2), "said to be read, and is not queued");
+    }
+
+    #[test]
+    fn an_uncommitted_record_stops_the_read_time() {
+        let mut r = settled();
+        let start = boottime_ns().unwrap();
+        one_turn(&mut r, true, alerts(0..2));
+        assert!(r.read_ns.load(Ordering::Acquire) < start);
+        one_turn(&mut r, false, alerts(2..3));
+        assert!(r.read_ns.load(Ordering::Acquire) >= start);
     }
 
     #[test]

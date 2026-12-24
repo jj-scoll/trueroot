@@ -836,7 +836,9 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
     if let Some(r) = ring {
         r.stop();
     }
-    // The drain holds a pipeline sender too.
+    // The drain holds a pipeline sender too. The reader no longer says how far
+    // it has read, so rows that still wait for it go out without a process
+    // (`net_flows::deliver`): at most those of one drain.
     net_stop.store(true, Ordering::Relaxed);
     if let Some(t) = net_thread
         && t.join().is_err()

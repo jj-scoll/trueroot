@@ -112,8 +112,8 @@ fn drain(flows: &mut HashMap<MapData, FlowKey, FlowVal>) -> Vec<RawNetConn> {
     rows
 }
 
-/// Sends `rows`, drained by `drained_ns`, once the ring reader has handed over
-/// every record from before that. The exec of the program that connected is
+/// Sends `rows`, just drained, once the ring reader has handed over every
+/// record from before this call. The exec of the program that connected is
 /// one of them, and so is the exit of the pid's last holder: a row that
 /// overtook them would be named after the program or process from before.
 /// After `limit`, or at a stop, the rows go as [`op::FLOW_ROW_LATE`], which
@@ -122,7 +122,6 @@ fn drain(flows: &mut HashMap<MapData, FlowKey, FlowVal>) -> Vec<RawNetConn> {
 /// A full raw channel blocks; a closed one ends it.
 fn deliver(
     mut rows: Vec<RawNetConn>,
-    drained_ns: u64,
     raw: &SyncSender<Vec<u8>>,
     ring_read_ns: &AtomicU64,
     limit: Duration,
@@ -131,6 +130,8 @@ fn deliver(
     if rows.is_empty() {
         return;
     }
+    // Later than every call in the rows.
+    let drained_ns = SystemClock.boot_ns().unwrap_or(u64::MAX);
     let began = Instant::now();
     while ring_read_ns.load(Ordering::Acquire) < drained_ns {
         if stop.load(Ordering::Relaxed) || began.elapsed() >= limit {
@@ -232,9 +233,7 @@ pub fn spawn_drain(
                     break;
                 }
                 let rows = drain(&mut flows);
-                // Read after the rows, so it is later than every call in them.
-                let drained_ns = SystemClock.boot_ns().unwrap_or(u64::MAX);
-                deliver(rows, drained_ns, &raw, &ring_read_ns, RING_WAIT_MAX, &stop);
+                deliver(rows, &raw, &ring_read_ns, RING_WAIT_MAX, &stop);
                 if let Some(d) = dns.as_mut() {
                     d.sweep(window);
                 }
@@ -273,23 +272,26 @@ mod tests {
         assert!(!sock_stale(&sock, 1, window));
     }
 
-    /// Delivers one row drained at 1,000 while `ring_read_ns` goes from 999
-    /// to `then` after 100 ms: the ops that arrived, and whether they came
-    /// after that change.
-    fn delivered(then: u64, limit: Duration, stopped: bool) -> (Vec<u8>, bool) {
+    /// Delivers one row. The ring reader has read up to just before that, and
+    /// after 100 ms, when it `catches_up`, up to then. The ops that arrived,
+    /// and whether they came after those 100 ms.
+    fn delivered(catches_up: bool, limit: Duration, stopped: bool) -> (Vec<u8>, bool) {
         let (k, v) = row();
         let (tx, rx) = std::sync::mpsc::sync_channel(4);
-        let read = AtomicU64::new(999);
+        let now = || SystemClock.boot_ns().unwrap();
+        let read = AtomicU64::new(now());
         let changed = AtomicBool::new(false);
         let stop = AtomicBool::new(stopped);
         thread::scope(|s| {
             s.spawn(|| {
                 sleep(Duration::from_millis(100));
                 changed.store(true, Ordering::SeqCst);
-                read.store(then, Ordering::SeqCst);
+                if catches_up {
+                    read.store(now(), Ordering::SeqCst);
+                }
             });
             let rows = vec![row_to_record(&k, &v, 0)];
-            deliver(rows, 1_000, &tx, &read, limit, &stop);
+            deliver(rows, &tx, &read, limit, &stop);
             let after = changed.load(Ordering::SeqCst);
             let ops = rx.try_iter().map(|b| match decode(&b) {
                 Ok(RawEvent::NetConn(n)) => n.op,
@@ -304,11 +306,11 @@ mod tests {
     #[test]
     fn rows_wait_for_the_ring_reader() {
         let long = Duration::from_secs(60);
-        assert_eq!(delivered(1_000, long, false), (vec![op::FLOW_ROW], true));
+        assert_eq!(delivered(true, long, false), (vec![op::FLOW_ROW], true));
         let short = Duration::from_millis(300);
         let late = vec![op::FLOW_ROW_LATE];
-        assert_eq!(delivered(999, short, false), (late.clone(), true));
-        assert_eq!(delivered(1_000, long, true), (late, false), "a stop");
+        assert_eq!(delivered(false, short, false), (late.clone(), true));
+        assert_eq!(delivered(true, long, true), (late, false), "a stop");
     }
 
     fn row() -> (FlowKey, FlowVal) {
