@@ -165,7 +165,7 @@ pub struct SeedGaps {
     pub unresolved: u64,
     /// The kernel refused the value.
     pub unwritten: u64,
-    /// Forks the kernel had no room to record.
+    /// Forks the kernel had no room to record, or skipped the program for.
     pub forks_lost: u64,
     /// Seeding reached its limit before it had made sure that nothing is
     /// left to tag.

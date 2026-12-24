@@ -245,6 +245,11 @@ missed is counted: `trueroot status` prints a reason that starts with
 until the next start. The same line says so when the catalogue could not be
 read or applied at the start: seeding then matches no program, and is not
 repeated when a later refresh succeeds. What it cannot know of is below.
+`forks were not recorded` includes each fork during seeding that the kernel
+skipped the fork program for. That count is host-wide, so it is an upper
+bound: such a child may have been found in `/proc` all the same, or have
+nothing to do with an agent. A kernel before 5.12 does not count them, and
+there they are not reported.
 
 - **A process whose parent exited before seeding began looks like any
   orphan.** `/proc` names init as its parent and nothing links it to the

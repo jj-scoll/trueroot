@@ -217,7 +217,11 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
         }
         None
     } else {
-        let mut on_core = || seeded = Seeded::run(&pins, &cat_status);
+        let mut on_core = |ebpf: &aya::Ebpf| {
+            let skips = ForkSkips::of(ebpf);
+            let skips = || skips.as_ref().and_then(ForkSkips::read);
+            seeded = Seeded::run(&pins, &cat_status, &skips);
+        };
         match load_or_reprobe(&mut decision, &load_cfg, &pins, t, &mut on_core) {
             Ok(mut l) => {
                 loader::adopt_or_replace(&pins, &mut l)
@@ -926,7 +930,7 @@ fn load_or_reprobe(
     cfg: &Config,
     pins: &PinLayout,
     t: &TestSwitches,
-    on_core: &mut dyn FnMut(),
+    on_core: &mut dyn FnMut(&aya::Ebpf),
 ) -> Result<Loaded, LoadError> {
     let first = loader::load_and_attach_with(decision.tier, cfg, pins, t, on_core);
     let Err(e) = &first else { return first };
@@ -1138,7 +1142,12 @@ impl Seeded {
     /// The catalogue first: from then on the kernel tags every exec, so
     /// seeding, which matches against it too, need not look for the execs of
     /// a process whose fork is on record.
-    fn run(pins: &PinLayout, cat_status: &CatalogueCounters) -> Self {
+    /// `skips` reads how often the kernel has skipped the fork program.
+    fn run(
+        pins: &PinLayout,
+        cat_status: &CatalogueCounters,
+        skips: &dyn Fn() -> Option<u64>,
+    ) -> Self {
         let mut s = Self::new();
         let applied = match BpfCatalogueMaps::open(&pins.maps()) {
             Ok(mut m) => {
@@ -1151,7 +1160,7 @@ impl Seeded {
                 Err(e.to_string())
             }
         };
-        s.seed = seed_running(&pins.maps(), s.refresher.current(), applied);
+        s.seed = seed_running(&pins.maps(), s.refresher.current(), applied, skips);
         s
     }
 }
@@ -1160,15 +1169,21 @@ impl Seeded {
 /// A failure is logged and in the gaps: processes started before the daemon
 /// then stay untagged until they exec. `applied` is whether `resolved` is the
 /// catalogue: without one nothing matches, which looks like nothing to tag.
+/// `skips` reads how often the kernel has skipped the fork program: a fork
+/// it was skipped for while it records is not on record either.
 fn seed_running(
     maps: &Path,
     resolved: &ResolvedCatalogue,
     applied: Result<(), String>,
+    skips: &dyn Fn() -> Option<u64>,
 ) -> SeedStats {
+    let before = skips();
     let recording = seed::record_forks(maps);
     let seeded = seed::seed_existing(maps, resolved);
     // Also when seeding failed: nobody empties the record after this.
     let lost = recording.and(seed::stop_recording(maps));
+    // Host-wide, so an upper bound; 0 on a kernel without the count.
+    let skipped = before.zip(skips()).map_or(0, |(b, a)| a.saturating_sub(b));
     let mut s = seeded.unwrap_or_else(|e| SeedStats {
         gaps: SeedGaps {
             failed: Some(e),
@@ -1176,8 +1191,9 @@ fn seed_running(
         },
         ..SeedStats::default()
     });
+    s.gaps.forks_lost = skipped;
     match lost {
-        Ok(lost) => s.gaps.forks_lost = lost,
+        Ok(lost) => s.gaps.forks_lost += lost,
         Err(e) => {
             log::error!("seed: the fork record: {e}");
             s.gaps.failed.get_or_insert(e);
@@ -1661,7 +1677,24 @@ mod tests {
         let pins = PinLayout {
             root: dir.path().into(),
         };
-        let gap = Seeded::run(&pins, &counters).seed.gaps.reason().unwrap();
+        let gap = Seeded::run(&pins, &counters, &|| None)
+            .seed
+            .gaps
+            .reason()
+            .unwrap();
         assert!(gap.contains("matched against no catalogue"), "{gap}");
+    }
+
+    #[test]
+    fn forks_skipped_while_seeding_are_not_recorded_forks() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = |before: Option<u64>, after: Option<u64>| {
+            let counts = std::cell::RefCell::new(vec![after, before]);
+            let skips = || counts.borrow_mut().pop().flatten();
+            seed_running(dir.path(), &ResolvedCatalogue::default(), Ok(()), &skips)
+        };
+        assert_eq!(run(Some(2), Some(5)).gaps.forks_lost, 3);
+        assert_eq!(run(Some(5), Some(5)).gaps.forks_lost, 0);
+        assert_eq!(run(None, None).gaps.forks_lost, 0, "no such count");
     }
 }

@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use aya::maps::{Array, Map, MapData};
+use trueroot::response::skips::ForkSkips;
 use trueroot::seed::GAP_REASON;
 use trueroot_common::{config_idx, maps, seed_ctl};
 use trueroot_events::{MatchKind, Tag};
@@ -127,6 +128,29 @@ fn gap(status: &serde_json::Value) -> Option<String> {
     let reasons = status["reasons"].as_array()?;
     let mut reasons = reasons.iter().filter_map(|r| r.as_str());
     reasons.find(|r| r.starts_with(GAP_REASON)).map(Into::into)
+}
+
+/// Fails on any gap but forks that the kernel skipped the fork program for,
+/// by its own count since this daemon loaded it.
+fn no_other_gap(status: &serde_json::Value) -> Result<()> {
+    let skips = ForkSkips::newest_loaded().and_then(|s| s.read());
+    let gap = gap(status);
+    println!("fork program skipped {skips:?} times; gap {gap:?}");
+    ensure!(
+        only_skipped(gap.clone(), skips.unwrap_or(0)),
+        "a gap: {gap:?}, with {skips:?} forks skipped"
+    );
+    Ok(())
+}
+
+fn only_skipped(gap: Option<String>, skips: u64) -> bool {
+    let Some(gap) = gap else { return true };
+    let forks = gap
+        .strip_prefix(GAP_REASON)
+        .and_then(|g| g.strip_prefix(": "))
+        .and_then(|g| g.strip_suffix(" forks were not recorded"))
+        .and_then(|n| n.parse::<u64>().ok());
+    forks.is_some_and(|n| n <= skips)
 }
 
 /// Seeding runs before all but the core programs are loaded, and must leave
@@ -260,7 +284,7 @@ fn seed_follows_a_growing_tree(ctx: &Ctx) -> Result<()> {
             pids.len(),
             bad.first()
         );
-        ensure!(gap(&status).is_none(), "a gap: {:?}", gap(&status));
+        no_other_gap(&status)?;
         drop(chain);
         drop(d);
     }
@@ -430,7 +454,7 @@ fn seed_sees_a_covered_proc_entry(ctx: &Ctx) -> Result<()> {
         "the covered agent was not seeded: {}",
         show(&e)
     );
-    ensure!(gap(&status).is_none(), "a gap: {:?}", gap(&status));
+    no_other_gap(&status)?;
     drop(d);
     fresh()
 }
@@ -449,6 +473,19 @@ mod tests {
         assert!(first.join("stop").exists(), "it would grow for ever");
         assert_ne!(first, second, "it would write into the later one's pids");
         assert_eq!(fs::read_dir(&second).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_gap_may_name_no_more_forks_than_the_kernel_skipped() {
+        let lost = |n: u64| Some(format!("{GAP_REASON}: {n} forks were not recorded"));
+        assert!(only_skipped(None, 0) && only_skipped(None, 3));
+        assert!(only_skipped(lost(3), 3) && only_skipped(lost(2), 3));
+        assert!(!only_skipped(lost(4), 3), "one was lost otherwise");
+        assert!(!only_skipped(lost(1), 0));
+        let and = |more: &str| lost(1).map(|g| format!("{g}; {more}"));
+        assert!(!only_skipped(and("read through /proc"), 3), "another gap");
+        let other = format!("{GAP_REASON}: 1 could not be read");
+        assert!(!only_skipped(Some(other), 3));
     }
 
     #[test]

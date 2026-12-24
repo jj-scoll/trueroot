@@ -1839,7 +1839,7 @@ pub fn raise_memlock() -> io::Result<()> {
 
 /// [`load_and_attach_with`] without a test switch.
 pub fn load_and_attach(tier: Tier, cfg: &Config, pins: &PinLayout) -> Result<Loaded, LoadError> {
-    load_and_attach_with(tier, cfg, pins, &TestSwitches::default(), &mut || {})
+    load_and_attach_with(tier, cfg, pins, &TestSwitches::default(), &mut |_| {})
 }
 
 /// Loads the object with every map pinned under `pins.maps()`, loads and
@@ -1856,8 +1856,8 @@ pub fn load_and_attach(tier: Tier, cfg: &Config, pins: &PinLayout) -> Result<Loa
 /// decides what to do with their links (the daemon unpins them).
 ///
 /// `on_core` is called once the core group runs and `CONFIG` is written: what
-/// must not wait for the other groups, whose load takes seconds. It gets no
-/// access to the object: the programs of those groups name its maps by fd, so
+/// must not wait for the other groups, whose load takes seconds. It gets the
+/// object to read only: the programs of those groups name its maps by fd, so
 /// a map taken out of it here would make them fail to load.
 ///
 /// `t.reject_program` names a hook (one of [`TEST_REJECT_HOOKS`]) whose
@@ -1878,7 +1878,7 @@ pub fn load_and_attach_with(
     cfg: &Config,
     pins: &PinLayout,
     t: &TestSwitches,
-    on_core: &mut dyn FnMut(),
+    on_core: &mut dyn FnMut(&Ebpf),
 ) -> Result<Loaded, LoadError> {
     let test_reject = t.reject_program.as_deref();
     fs::create_dir_all(pins.maps())?;
@@ -1962,7 +1962,7 @@ pub fn load_and_attach_with(
     // A mark in the pinned maps belonged to a daemon that is gone; the
     // fork deny would act on it as soon as it is attached below.
     crate::response::marks::clear_stale(pins);
-    on_core();
+    on_core(&ebpf);
     // It may have taken seconds.
     heartbeat.beat()?;
 
