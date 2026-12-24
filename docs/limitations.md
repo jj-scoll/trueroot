@@ -612,12 +612,42 @@ lines (`lineage.burst`). It never denies.
   process cannot do the replacing where the class lists `inode_rename` (the
   `namespace` alias): the rename hook also looks up the file being
   replaced.
-- **An `ObjectInTwoClasses` warning on a credential path is a possible
-  tamper signal.** A process that can write the user's files can run
-  `ln ~/.ssh/id_ed25519 ~/.aws/x`; at the next apply (every
-  `nixos-rebuild switch` reloads it) the key's inode is in two classes and
-  is excluded from both. Coverage `status` does not degrade for it today;
-  a follow-up is planned. Treat the warning as a finding.
+- **A file that two classes reach goes to the class with the better path,
+  and to neither when the paths are equal.** The kernel map holds one class
+  per file. When a policy is applied (every `nixos-rebuild switch` reloads
+  it), the best path is one that only root can change: every directory on it
+  is root's and writable by no one else (or sticky, where the next entry is
+  root's own), and so is every place where it passes a symlink. Next is a
+  path in a directory that others can write. Last is a path through a symlink
+  that others can replace. Directories, and names that do not exist yet, are
+  decided in the same way.
+  - A symlink that others make to a file or directory of root's therefore
+    takes nothing out of root's class, also where that class holds the file
+    only through a directory entry. The class that listed the link does not get
+    the file: `policy check`, the log, `policy.last_error` and the class's
+    coverage `reason` name the first such path and their number, and the
+    class reads `audit` at best.
+  - Two paths of the same kind cancel out: the file is in neither class.
+  - If one of the classes that lost a file has a deny rule, coverage has the
+    tamper kind `object_in_two_classes` and `status` is `degraded`. Treat it
+    as a finding.
+  - A hard link is a name like any other. List `inode_link` (the `namespace`
+    alias has it) in a class over a directory, so that the making of one is
+    recorded, and keep `fs.protected_hardlinks = 1`, the default of the
+    common distributions: users can then hard-link only files they own or can
+    write.
+  - List `file_open` or `inode_link` in a class over directories that users
+    can write.
+  - A very long symlink is not judged by its owner: the file goes to any
+    other class that holds it.
+  - Guard an important file by its path as well, not only by a class's
+    `names`.
+  - If a protected directory in a home, such as `~/.ssh`, is itself a symlink,
+    list the directory it leads to as well; `policy check` and the log name
+    it.
+  - For files below a bind mount, list the mounted directory itself or one
+    below it. The kernel goes on from there in the mount's source, not in the
+    directories above the mount point.
 - **An `except_openers` name that resolves to no executable excepts
   nothing.** Names resolve when a policy is applied, so a program
   installed later is not excepted until the next apply. Each apply logs
@@ -992,9 +1022,9 @@ have denied".
   compare in more detail.
 - **Any change to any class makes every rule read as not recorded.** Which
   files a class holds depends on the other classes: a file or directory
-  that two classes reach is in neither, the nearest directory entry of any
-  class takes a file, an exclusion yields to another class's file, and
-  classes claim in id order. A policy that had such an overlap recorded
+  that two classes reach is in one of them or in neither, the nearest
+  directory entry of any class takes a file, an exclusion yields to another
+  class's file, and classes claim in id order. A policy that had such an overlap recorded
   nothing for those files, and a candidate without it would watch them.
   The signatures cannot tell which classes overlapped, so every rule's
   signature covers every class: a candidate that adds, drops or renames a
@@ -1118,9 +1148,10 @@ have denied".
   counter rises on every open that deep on the host. Such a file is never
   in the record and never denied.
 - **The two-class flag covers deny classes only.** `tamper` has
-  `object_in_two_classes` only while one of the two classes has a deny
-  rule (in any mode) in the recording policy. An inode that two classes
-  with only allow rules cancelled out left no record and no flag. A
+  `object_in_two_classes` only while a class that lost a file to the other
+  has a deny rule (in any mode) in the recording policy, or, where both lost
+  it, while one of the two has. An inode that two classes with only allow
+  rules cancelled out left no record and no flag. A
   candidate that adds a deny rule on either class has a signature no
   report lists and exits 1. One that turns the existing allow rule into a
   deny keeps its signature (the action is not in it): if the hard link

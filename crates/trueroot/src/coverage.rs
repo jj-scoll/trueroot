@@ -924,8 +924,8 @@ fn response_coverage(status: &Status) -> Option<ResponseCoverage> {
 }
 
 /// This tick's tamper: what the link-pin check found, then
-/// [`Tamper::ObjectInTwoClasses`] while the policy in force has a hard-link
-/// collision on a class with a deny rule (spec open item 11), then
+/// [`Tamper::ObjectInTwoClasses`] while a link took an object from a class
+/// with a deny rule in the policy in force (spec open item 11), then
 /// [`Tamper::RingGap`] when `drops.seq_gap` rose on this tick (EDR item 4),
 /// then [`Tamper::CanaryMissing`] while the canary's last verdict is a miss
 /// (item 8 D), then what the latest hook-site integrity run found

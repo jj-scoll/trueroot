@@ -263,6 +263,34 @@ pub enum Warning {
         second: String,
         second_path: PathBuf,
     },
+    /// Paths of `class` that others than root can point elsewhere, and that
+    /// lead to what `kept` holds by a path they cannot. One warning per pair
+    /// of classes; `path` is the first of `count`.
+    #[error(
+        "object_class {class:?}: {count} path(s) that not only root can change lead to what \
+         object_class {kept:?} guards, and are left to it: {}{}",
+        .path.display(), if *.count > 1 { ", ..." } else { "" }
+    )]
+    KeptByOtherClass {
+        class: String,
+        kept: String,
+        count: usize,
+        path: PathBuf,
+    },
+    /// A directory entry of `class` that a link others than root can replace
+    /// leads to. It does not hold its files against other classes.
+    #[error(
+        "object_class {class:?}: {path:?}{} is a symlink, or behind one, that not only root can \
+         replace, so other classes come before this one for what is in it; list the directory \
+         it leads to as well",
+        others(*.count)
+    )]
+    LinkedDirectory {
+        class: String,
+        /// The first in its home, of `count`.
+        path: PathBuf,
+        count: usize,
+    },
     #[error(
         "rule {rule:?} except_openers entry {name:?} is on a filesystem without unique inode \
          keys (btrfs/bcachefs); the exception may also cover another executable with the same \

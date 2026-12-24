@@ -488,6 +488,111 @@ fn objects_that_do_not_fit_are_left_out_and_reported() {
     }
 }
 
+// A link others than root can make, to what root's own path covers. `/etc`
+// and `/etc/passwd` are only looked up (every compile reads the latter).
+
+/// Starts a runtime on class `sys` over `sys_paths` and class `<web>` over
+/// `web_paths`, each with an enforce rule.
+fn start_two(
+    state: &Path,
+    web: &str,
+    sys_paths: &str,
+    web_paths: &str,
+) -> PolicyRuntime<MemBackend> {
+    let class = |id: &str, paths: &str| {
+        format!(
+            "[[object_class]]\nid = \"{id}\"\nhooks = [\"file_open\", \"write\"]\n\
+             paths = [{paths}]\n[[rule]]\nid = \"r.{id}\"\nobject_class = \"{id}\"\n\
+             tags = [\"AGENT\"]\naction = \"deny\"\nmode = \"enforce\"\n"
+        )
+    };
+    let src = format!(
+        "version = 2\n{}{}",
+        class("sys", sys_paths),
+        class(web, web_paths)
+    );
+    start_with_capacity(state, &src, 4096)
+}
+
+#[test]
+fn a_link_others_can_make_takes_nothing_out_of_roots_class() {
+    link_takes_nothing("/etc/passwd", "/etc/passwd", false);
+}
+
+#[test]
+fn a_link_others_can_make_takes_no_directory_out_of_roots_class() {
+    link_takes_nothing("/etc/", "/etc", true);
+}
+
+/// Also where root's class names the directory of the file.
+#[test]
+fn a_link_others_can_make_takes_nothing_out_of_roots_directory() {
+    link_takes_nothing("/etc/", "/etc/passwd", false);
+}
+
+/// `sys` is what root's class names, `target` what the link leads to; the
+/// other class names the link, as a directory if `tree`.
+fn link_takes_nothing(sys: &str, target: &str, tree: bool) {
+    use trueroot_events::ObjectState;
+    // Before and after `sys` in id order.
+    for web in ["app", "web"] {
+        let t = tempfile::tempdir().unwrap();
+        let link = t.path().join("link");
+        std::os::unix::fs::symlink(target, &link).unwrap();
+        let at = format!("\"{}{}\"", link.display(), if tree { "/" } else { "" });
+        let rt = start_two(t.path(), web, &format!("{sys:?}"), &at);
+        let what = format!("{sys} with a link to {target} in {web}");
+        let st = rt.status().lock().unwrap().clone();
+        assert_eq!(st.generation, 1, "{what}: {:?}", st.last_error);
+
+        let sys_id = if web < "sys" { 2 } else { 1 };
+        let key = trueroot_common::fsid::inode_key_for(Path::new(target)).unwrap();
+        let set = live(&rt);
+        let file = set.obj_class.get(&key).copied();
+        let dir = |p: &str| {
+            let key = trueroot_common::fsid::inode_key_for(Path::new(p)).unwrap();
+            set.dir_class.get(&key).map(|d| d.class_id)
+        };
+        // As the kernel looks: the file's own row, then its directory's.
+        let got = if tree {
+            dir("/etc")
+        } else {
+            file.or_else(|| dir("/etc"))
+        };
+        assert_eq!(got, Some(sys_id), "{what}");
+
+        let cov = |id: &str| {
+            let all = rt.object_coverage();
+            all.iter().find(|c| c.class == id).cloned().unwrap()
+        };
+        assert_eq!(cov("sys").state, ObjectState::Enforce, "{what}");
+        // The other class lost its object, and says so.
+        let link = link.display().to_string();
+        assert_ne!(cov(web).state, ObjectState::Enforce, "{what}");
+        assert!(cov(web).reason.contains(&link), "{what}: {:?}", cov(web));
+        assert!(st.last_error.is_some_and(|e| e.contains(&link)), "{what}");
+        assert!(st.collision, "{what}: reported as tamper");
+    }
+}
+
+/// The same with the shipped policy: `.env` in the document root, linked to
+/// a file of `persist.privilege`.
+#[test]
+fn a_link_in_the_document_root_takes_nothing_out_of_a_shipped_class() {
+    let t = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink("/etc/passwd", t.path().join(".env")).unwrap();
+    let roots = format!("roots = [\"{}\"]", t.path().display());
+    let src = SHIPPED.replace("roots = [\"/var/www/html\"]", &roots);
+    assert_ne!(src, SHIPPED);
+    let (_, c) = compile_source(&src, &Default::default()).unwrap();
+    let key = trueroot_common::fsid::inode_key_for(Path::new("/etc/passwd")).unwrap();
+    let class = c.obj_class.iter().find(|(k, _)| *k == key).map(|e| e.1);
+    assert_eq!(
+        class.and_then(|id| c.class_name(id)),
+        Some("persist.privilege")
+    );
+}
+
 /// A decoy that audits nothing is reported; the policy is in force.
 #[test]
 fn a_decoy_that_is_left_out_is_reported() {

@@ -278,8 +278,9 @@ fn map(op: &'static str) -> impl Fn(io::Error) -> ApplyError {
 /// (`Warning::ObjectInTwoClasses`) never reads `enforce` (its excluded
 /// inodes are guarded by nothing; `enforce` becomes `audit`), and its
 /// `reason` names the excluded paths. Nor does one whose objects did not all
-/// fit the kernel maps (`Warning::LeftOut`); excluded files that did not fit
-/// are guarded, so they are only named in the `reason`.
+/// fit the kernel maps (`Warning::LeftOut`) or are left to another class
+/// (`Warning::KeptByOtherClass`); excluded files that did not fit are
+/// guarded, so they are only named in the `reason`.
 pub fn object_coverage(p: &Policy, c: &CompiledPolicy) -> Vec<ObjectCoverage> {
     use trueroot_events::{Mode, ObjectState};
     use trueroot_policy::Action;
@@ -345,7 +346,7 @@ pub fn object_coverage(p: &Policy, c: &CompiledPolicy) -> Vec<ObjectCoverage> {
                 let why = if !excluded.is_empty() {
                     "all matching objects excluded: inode in two classes"
                 } else if unguarded {
-                    "none of its objects is in the kernel maps"
+                    "the kernel maps hold none of its objects for it"
                 } else {
                     "its paths match no files on this host"
                 };
@@ -991,16 +992,18 @@ pub fn self_paths(cfg: &crate::config::Config, config_path: &Path) -> SelfPaths 
 }
 
 /// The class that `w` says is not guarded as the policy file has it, because
-/// something did not fit the kernel maps.
+/// something did not fit the kernel maps or stays in another class.
 fn left_out_of(w: &Warning) -> Option<&str> {
     match w {
-        Warning::LeftOut { class, .. } | Warning::NameNotGuarded { class, .. } => Some(class),
+        Warning::LeftOut { class, .. }
+        | Warning::NameNotGuarded { class, .. }
+        | Warning::KeptByOtherClass { class, .. } => Some(class),
         _ => None,
     }
 }
 
-/// Whether a hard-link collision in `c` touches a class of `p` with a deny
-/// rule: both classes lose the inode, so a deny is silently not applied.
+/// Whether an inode of `c` that two classes of `p` reached cost one of them
+/// with a deny rule its hold on it, so that a deny is silently not applied.
 fn deny_collision(p: &Policy, c: &CompiledPolicy) -> bool {
     use trueroot_policy::Action;
     let denies = |class: &str| {
@@ -1011,6 +1014,7 @@ fn deny_collision(p: &Policy, c: &CompiledPolicy) -> bool {
     c.warnings.iter().any(|w| {
         matches!(w, Warning::ObjectInTwoClasses { first, second, .. }
             if denies(first) || denies(second))
+            || matches!(w, Warning::KeptByOtherClass { class, .. } if denies(class))
     })
 }
 

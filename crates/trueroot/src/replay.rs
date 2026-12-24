@@ -685,9 +685,9 @@ impl Tally {
 /// - which files its class holds: the id, paths, `names` and exclusions of every
 ///   class of the policy, with `@web/` expanded by `[web] roots` and read
 ///   as policy version 1 or 2. Every class counts because a file or
-///   directory two classes reach is in neither, the nearest directory entry
-///   of any class takes a file, an exclusion yields to another class, and
-///   classes claim in id order;
+///   directory two classes reach is in one of them or in neither, the
+///   nearest directory entry of any class takes a file, and an exclusion
+///   yields to another class;
 /// - its class's hooks and suffixes;
 /// - its tags or decoy paths, `suffix_only` and its `except_openers`.
 ///
@@ -1043,11 +1043,11 @@ pub fn deny_rules(p: &Policy) -> Vec<WatchedRule> {
 
 #[cfg(test)]
 mod tests {
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
     use std::time::Duration;
 
     use trueroot_events::{Coverage, EntityId, File, Lineage, Opener, Process, Rule};
-    use trueroot_policy::{Matches, Resolver, compile, parse};
+    use trueroot_policy::{Found, Matches, Resolver, compile, parse};
 
     use super::*;
 
@@ -1074,6 +1074,15 @@ mod tests {
     ];
     const DIRS: &[(&str, InodeKey)] = &[("/home/u/.ssh", SSH_DIR), ("/etc/systemd/system", UNITS)];
 
+    impl Fake {
+        fn file(&self, path: &str, key: InodeKey) -> Found {
+            Found {
+                dirs: self.parent_of(Path::new(path)).into_iter().collect(),
+                ..Found::new(path, key)
+            }
+        }
+    }
+
     /// Whether one of `list` matches `path`, or its name if it has no `/`.
     fn hit(list: &[String], path: &str) -> bool {
         list.iter().any(|g| {
@@ -1097,19 +1106,21 @@ mod tests {
                 objects: FILES
                     .iter()
                     .filter(|(p, _)| hit(globs, p) && !hit(exclude, p))
-                    .map(|(p, k)| (PathBuf::from(p), *k))
+                    .map(|(p, k)| self.file(p, *k))
                     .collect(),
                 ..Matches::default()
             }
         }
 
-        fn dirs(&self, globs: &[String]) -> (Vec<(PathBuf, InodeKey)>, usize) {
+        fn dirs(&self, globs: &[String]) -> Matches {
             let found = DIRS
                 .iter()
                 .filter(|(d, _)| globs.iter().any(|g| g.trim_end_matches('/') == *d))
-                .map(|(d, k)| (PathBuf::from(d), *k))
-                .collect();
-            (found, 0)
+                .map(|(d, k)| Found::new(d, *k));
+            Matches {
+                objects: found.collect(),
+                ..Matches::default()
+            }
         }
 
         fn excluded_files(
@@ -1117,12 +1128,12 @@ mod tests {
             globs: &[(String, u32)],
             exclude: &[String],
             _max: usize,
-        ) -> (Vec<(PathBuf, InodeKey)>, usize) {
+        ) -> (Vec<Found>, usize) {
             let children: Vec<String> = globs.iter().map(|(g, _)| format!("{g}*")).collect();
             let files = FILES
                 .iter()
                 .filter(|(p, _)| hit(&children, p) && hit(exclude, p))
-                .map(|(p, k)| (PathBuf::from(p), *k));
+                .map(|(p, k)| self.file(p, *k));
             (files.collect(), 0)
         }
 

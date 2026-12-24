@@ -9,10 +9,11 @@ use trueroot_common::{
 };
 use trueroot_events::{Mode, Tag};
 use trueroot_policy::{
-    Action, CheckError, CompiledLaunch, CompiledPolicy, Decision, FsResolver, Hook, LaunchGuard,
-    MAX_NAMED_CHILDREN, Matches, ParentAllow, PathKind, PolicyError, Resolver, SELF_CLASS,
-    SELF_RULE, SelfPaths, TREE_DEPTH, Warning, check, class_in_any_dir, compile, compile_with,
-    evaluate, evaluate_name, evaluate_untagged, expand_web, homes_from_passwd, parse, path_kind,
+    Action, CheckError, CompiledLaunch, CompiledPolicy, Decision, Found, FsResolver, Hook,
+    LaunchGuard, MAX_NAMED_CHILDREN, Matches, ParentAllow, PathKind, PolicyError, Resolver, Route,
+    SELF_CLASS, SELF_RULE, SelfPaths, TREE_DEPTH, Warning, check, class_in_any_dir, compile,
+    compile_with, evaluate, evaluate_name, evaluate_untagged, expand_web, homes_from_passwd, parse,
+    path_kind,
 };
 
 /// The shipped default policy, `crates/trueroot/assets/policy.toml`.
@@ -74,6 +75,21 @@ impl FakeResolver {
         self.exes.insert(name.into(), keys.to_vec());
         self
     }
+    /// `key` at `path`, in the directories that `parents` has for it.
+    fn found(&self, path: String, key: InodeKey) -> Found {
+        let mut at = Path::new(&path);
+        at = self.canon.get(at).map_or(at, PathBuf::as_path);
+        let mut dirs = Vec::new();
+        while let Some(dir) = self.parent_of(at) {
+            dirs.push(dir);
+            let Some(up) = at.parent() else { break };
+            at = up;
+        }
+        Found {
+            dirs,
+            ..Found::new(path, key)
+        }
+    }
 }
 
 impl Resolver for FakeResolver {
@@ -87,7 +103,7 @@ impl Resolver for FakeResolver {
                     .into_iter()
                     .flatten()
                     .filter(move |k| !out.is_some_and(|x| x.contains(k)))
-                    .map(move |k| (PathBuf::from(format!("{g}#{}", k.ino)), *k))
+                    .map(move |k| self.found(format!("{g}#{}", k.ino), *k))
             })
             .collect();
         Matches {
@@ -95,8 +111,8 @@ impl Resolver for FakeResolver {
             ..Matches::default()
         }
     }
-    fn dirs(&self, globs: &[String]) -> (Vec<(PathBuf, InodeKey)>, usize) {
-        let found = globs
+    fn dirs(&self, globs: &[String]) -> Matches {
+        let objects = globs
             .iter()
             .flat_map(|g| {
                 let at = g.strip_suffix('/').expect("a directory glob ends in /");
@@ -104,32 +120,32 @@ impl Resolver for FakeResolver {
                     .get(g)
                     .into_iter()
                     .flatten()
-                    .map(move |k| (PathBuf::from(format!("{at}#{}", k.ino)), *k))
+                    .map(move |k| self.found(format!("{at}#{}", k.ino), *k))
             })
             .collect();
-        (found, 0)
+        Matches {
+            objects,
+            ..Matches::default()
+        }
     }
     fn excluded_files(
         &self,
         globs: &[(String, u32)],
         exclude: &[String],
         _max: usize,
-    ) -> (Vec<(PathBuf, InodeKey)>, usize) {
+    ) -> (Vec<Found>, usize) {
         let children = globs.iter().flat_map(|(glob, depth)| {
             (0..*depth).map(move |d| format!("{glob}*{}", "/*".repeat(d as usize)))
         });
         let files = children.filter(|_| !exclude.is_empty()).flat_map(|g| {
             let keys = self.excluded.get(&g).cloned().unwrap_or_default();
-            let file = move |k: InodeKey| (PathBuf::from(format!("{g}#{}", k.ino)), k);
+            let file = move |k: InodeKey| self.found(format!("{g}#{}", k.ino), k);
             keys.into_iter().map(file)
         });
         (files.collect(), 0)
     }
     fn parent_of(&self, path: &Path) -> Option<InodeKey> {
         self.parents.get(path).copied()
-    }
-    fn canonical(&self, path: &Path) -> PathBuf {
-        self.canon.get(path).cloned().unwrap_or_else(|| path.into())
     }
     fn root_only(&self, path: &Path) -> bool {
         !self.open.iter().any(|dir| path.starts_with(dir))
@@ -1901,7 +1917,7 @@ fn fs_resolver_skips_directories_and_follows_symlinks() {
     std::os::unix::fs::symlink(&target, ssh.join("linked_key")).unwrap();
     let r = FsResolver::new(vec![home.path().to_path_buf()]).unwrap();
     let got = r.paths(&["~/.ssh/*".into()], &[]);
-    let keys: Vec<_> = got.objects.iter().map(|(_, k)| *k).collect();
+    let keys: Vec<_> = got.objects.iter().map(|f| f.key).collect();
     assert_eq!(keys, vec![fsid::inode_key_for(&target).unwrap()]);
 }
 
@@ -1926,7 +1942,7 @@ fn fs_resolver_keys_by_the_mount_table_not_st_dev() {
         .paths(&["~/.ssh/*".into()], &[])
         .objects
         .into_iter()
-        .map(|(_, k)| k)
+        .map(|f| f.key)
         .collect();
     assert_eq!(
         got,
@@ -1957,7 +1973,7 @@ fn fs_resolver_key_equals_fsid_key() {
         .paths(&["~/.ssh/*".into()], &[])
         .objects
         .into_iter()
-        .map(|(_, k)| k)
+        .map(|f| f.key)
         .collect();
     let want = fsid::inode_key_for(&key).unwrap();
     assert_eq!(got, vec![want]);
@@ -2013,7 +2029,7 @@ fn symlinked_home_file_pointing_outside_is_dropped() {
 
     let r = FsResolver::new(vec![home.path().to_path_buf()]).unwrap();
     let m = r.paths(&["~/.ssh/*".into()], &[]);
-    let mut got: Vec<_> = m.objects.iter().map(|(_, k)| *k).collect();
+    let mut got: Vec<_> = m.objects.iter().map(|f| f.key).collect();
     got.sort_by_key(|k| (k.dev, k.ino));
     let mut want = vec![
         fsid::inode_key_for(&ssh.join("id_ed25519")).unwrap(),
@@ -2104,7 +2120,7 @@ fn fs_resolver_full_path_exclude_and_multiple_homes() {
     }
     let r = FsResolver::new(vec![a.path().to_path_buf(), b.path().to_path_buf()]).unwrap();
     let got = r.paths(&["~/.ssh/*".into()], &["~/.ssh/old".into()]);
-    let mut names: Vec<_> = got.objects.iter().map(|(p, _)| p.clone()).collect();
+    let mut names: Vec<_> = got.objects.iter().map(|f| f.path.clone()).collect();
     names.sort();
     let mut want = vec![a.path().join(".ssh/key"), b.path().join(".ssh/key")];
     want.sort();
@@ -3078,7 +3094,7 @@ fn v2_compile_on_a_real_home() {
     std::fs::write(ssh.join("id_ed25519"), "k").unwrap();
     std::fs::write(ssh.join("id_ed25519.pub"), "p").unwrap();
     std::fs::write(home.path().join(".bashrc"), "b").unwrap();
-    // A directory link out of the home adds nothing.
+    // A directory link out of the home adds nothing, and is reported.
     let outside = tempfile::tempdir().unwrap();
     std::os::unix::fs::symlink(outside.path(), home.path().join("away")).unwrap();
 
@@ -3113,9 +3129,15 @@ paths = ["~/.bashrc", "~/.zshrc"]
     ];
     dirs.sort_by_key(|(k, _)| (k.dev, k.ino));
     assert_eq!(c.dir_paths, dirs);
-    assert!(c.warnings.is_empty(), "{:?}", c.warnings);
+    let away = Warning::SymlinkEscapesHome {
+        class: "cred.ssh".into(),
+        path: home.path().join("away"),
+        count: 1,
+    };
+    assert_eq!(c.warnings, [away]);
 
-    assert_eq!(r.dirs(&["~/.ssh/*/".into()]).0.len(), 1, "sockets only");
+    let below = r.dirs(&["~/.ssh/*/".into()]).objects;
+    assert_eq!(below.len(), 1, "sockets only");
     assert_eq!(r.parent_of(&ssh.join("nope")), Some(key(&ssh)));
     assert_eq!(r.parent_of(&home.path().join("no/such/file")), None);
 }
@@ -5897,9 +5919,9 @@ fn a_link_counts_as_a_name_only_in_its_own_home() {
     std::os::unix::fs::symlink(b.join("t/x.pub"), a.join("t/x")).unwrap();
     std::os::unix::fs::symlink("y.pub", a.join("t/y")).unwrap();
     let r = FsResolver::new(vec![a.clone(), b.clone()]).unwrap();
-    let (mut files, _) = r.excluded_files(&[("~/t/".into(), 1)], &["*.pub".into()], 9);
-    files.sort();
-    let paths: Vec<_> = files.into_iter().map(|(path, _)| path).collect();
+    let (files, _) = r.excluded_files(&[("~/t/".into(), 1)], &["*.pub".into()], 9);
+    let mut paths: Vec<_> = files.into_iter().map(|f| f.path).collect();
+    paths.sort();
     assert_eq!(
         paths,
         [a.join("t/x.pub"), b.join("t/x.pub"), b.join("t/y.pub")]
@@ -5918,12 +5940,17 @@ impl Resolver for Growing {
         };
         self.0.set(n);
         Matches {
-            objects: (0..n).map(|i| (format!("/d/{i}").into(), ik(i))).collect(),
+            objects: (0..n)
+                .map(|i| Found::new(format!("/d/{i}"), ik(i)))
+                .collect(),
             ..Matches::default()
         }
     }
-    fn dirs(&self, _globs: &[String]) -> (Vec<(PathBuf, InodeKey)>, usize) {
-        (vec![("/d".into(), ik(99))], 0)
+    fn dirs(&self, _globs: &[String]) -> Matches {
+        Matches {
+            objects: vec![Found::new("/d", ik(99))],
+            ..Matches::default()
+        }
     }
     fn exe(&self, _name: &str) -> Vec<InodeKey> {
         vec![]
@@ -5956,7 +5983,7 @@ fn excluded_files_are_held_up_to_a_maximum_for_each_home() {
     let homes = [&a, &b].map(|t| t.parent().unwrap().to_path_buf());
     let r = FsResolver::new(homes.to_vec()).unwrap();
     let (files, more) = r.excluded_files(&[("~/t/".into(), 2)], &["*.pub".into()], 3);
-    let mut files: Vec<PathBuf> = files.into_iter().map(|(path, _)| path).collect();
+    let mut files: Vec<PathBuf> = files.into_iter().map(|f| f.path).collect();
     files.sort();
     let mut want = vec![
         a.join("00000.pub"),
@@ -6264,7 +6291,7 @@ fn what_wildcards_find_is_held_up_to_the_rows_of_the_map() {
     let r = FsResolver::new(vec![a.clone(), b.clone()]).unwrap();
     let m = r.paths(&["~/t/*".into(), "~/t/z".into()], &[]);
     assert_eq!(m.more, 5);
-    let paths: BTreeSet<_> = m.objects.iter().map(|(p, _)| p.clone()).collect();
+    let paths: BTreeSet<_> = m.objects.iter().map(|f| f.path.clone()).collect();
     assert_eq!(paths.len(), m.objects.len());
     let mut want: BTreeSet<_> = (0..OBJ_CLASS_ROWS - 1)
         .map(|i| a.join(format!("t/{i:05}.pub")))
@@ -6316,11 +6343,10 @@ fn a_name_is_guarded_behind_any_number_of_directories_that_have_it() {
     let last = home.path().join("t/z");
     std::fs::create_dir(&last).unwrap();
     let r = FsResolver::new(vec![home.path().into()]).unwrap();
-    let found = r.dirs_without("~/t/*/", "00000.pub");
-    assert_eq!(
-        found,
-        (vec![(last.clone(), fsid::inode_key_for(&last).unwrap())], 0)
-    );
+    let (found, more) = r.dirs_without("~/t/*/", "00000.pub");
+    let found: Vec<_> = found.into_iter().map(|f| (f.path, f.key)).collect();
+    let key = fsid::inode_key_for(&last).unwrap();
+    assert_eq!((found, more), (vec![(last, key)], 0));
 }
 
 /// Links that leave their home: one entry for each home, the first path
@@ -6404,12 +6430,12 @@ fn patterns_match_what_glob_matches() {
             let key = |p: &PathBuf| fsid::inode_key_for(p).unwrap();
             all.iter().filter(|p| want(p)).map(key).collect()
         };
-        let got = |found: Vec<(PathBuf, InodeKey)>| -> BTreeSet<InodeKey> {
-            found.into_iter().map(|(_, key)| key).collect()
+        let got = |found: Matches| -> BTreeSet<InodeKey> {
+            found.objects.into_iter().map(|f| f.key).collect()
         };
-        let files = got(r.paths(&globs, &[]).objects);
+        let files = got(r.paths(&globs, &[]));
         assert_eq!(files, of(Path::is_file), "{tail}");
-        assert_eq!(got(r.dirs(&globs).0), of(Path::is_dir), "{tail}");
+        assert_eq!(got(r.dirs(&globs)), of(Path::is_dir), "{tail}");
     }
 }
 
@@ -6425,7 +6451,7 @@ impl Resolver for Asked {
         _globs: &[(String, u32)],
         _exclude: &[String],
         max: usize,
-    ) -> (Vec<(PathBuf, InodeKey)>, usize) {
+    ) -> (Vec<Found>, usize) {
         self.0.set(max);
         (Vec::new(), 2)
     }
@@ -6443,14 +6469,7 @@ fn compile_asks_for_no_more_excluded_files_than_rows() {
         "exclude = [\"*.pub\"]",
     );
     let r = Asked(0.into());
-    let c = compile(
-        &parse_ok(&format!(
-            "version = 2
-{body}"
-        )),
-        &r,
-    )
-    .unwrap();
+    let c = compile(&parse_ok(&format!("version = 2\n{body}")), &r).unwrap();
     assert_eq!(r.0.get(), OBJ_CLASS_ROWS);
     assert_eq!(counts(&c), [("x", "OBJ_CLASS", 2)]);
 }
@@ -6484,4 +6503,678 @@ fn roots_rows_fit_up_to_those_kept_for_the_self_class() {
             }
         }
     }
+}
+
+// ------------------------------- a path that others than root can point
+
+/// Compiles classes `a` and `b` with these paths and `homes`. The links are
+/// in a temporary directory; what they lead to is only looked up.
+fn compile_ab(a: &str, b: &str, homes: Vec<PathBuf>) -> CompiledPolicy {
+    let class = |id: &str, paths: &str| class2(id, "hooks = [\"write\"]", paths, "");
+    let src = format!("version = 2\n{}{}", class("a", a), class("b", b));
+    compile(&parse_ok(&src), &FsResolver::new(homes).unwrap()).unwrap()
+}
+
+fn quote(path: &Path, end: &str) -> String {
+    format!("\"{}{end}\"", path.display())
+}
+
+/// The classes that gave way, with the class each left its path to.
+fn kept(c: &CompiledPolicy) -> Vec<(&str, &str)> {
+    c.warnings
+        .iter()
+        .filter_map(|w| match w {
+            Warning::KeptByOtherClass { class, kept, .. } => Some((class.as_str(), kept.as_str())),
+            _ => None,
+        })
+        .collect()
+}
+
+fn link(target: impl AsRef<Path>, at: &Path) {
+    std::os::unix::fs::symlink(target, at).unwrap();
+}
+
+/// A file that a class holds through its directory has no row of its own, so
+/// nothing collides. A row for it would still come before the directory.
+#[test]
+fn a_link_takes_nothing_out_of_a_directory_only_root_can_write() {
+    let t = tempfile::tempdir().unwrap();
+    // A file, a directory that is nearer than the class's own, and a name
+    // that does not exist in one.
+    let file = t.path().join("file");
+    link("/etc/passwd", &file);
+    let dir = t.path().join("dir");
+    link("/usr/bin", &dir);
+    for (roots, others) in [
+        ("\"/etc/\"", quote(&file, "")),
+        ("\"/usr/**\"", quote(&dir, "/")),
+        ("\"/usr/**\"", quote(&dir, "/trueroot-absent")),
+    ] {
+        for roots_first in [true, false] {
+            let (c, want) = if roots_first {
+                (compile_ab(roots, &others, vec![]), ("b", "a"))
+            } else {
+                (compile_ab(&others, roots, vec![]), ("a", "b"))
+            };
+            let what = format!("{others} in {}: {:?}", want.0, c.warnings);
+            assert_eq!(kept(&c), [want], "{what}");
+            let id = class_for(&c, want.0);
+            assert!(c.obj_class.iter().all(|e| e.1 != id), "{what}");
+            assert!(c.dir_class.iter().all(|e| e.1.class_id != id), "{what}");
+            assert!(c.named.iter().all(|e| e.1 != id), "{what}");
+        }
+    }
+}
+
+/// [`FsResolver`], as if every link were by someone who does not own what it
+/// leads to: a test cannot make files of a second user.
+struct LinksOfOthers(FsResolver);
+
+impl LinksOfOthers {
+    fn not_own(mut found: Matches) -> Matches {
+        for link in found.objects.iter_mut().filter_map(|f| f.link.as_mut()) {
+            link.own = false;
+        }
+        found
+    }
+}
+
+impl Resolver for LinksOfOthers {
+    fn paths(&self, globs: &[String], exclude: &[String]) -> Matches {
+        Self::not_own(self.0.paths(globs, exclude))
+    }
+    fn dirs(&self, globs: &[String]) -> Matches {
+        Self::not_own(self.0.dirs(globs))
+    }
+    fn excluded_files(
+        &self,
+        globs: &[(String, u32)],
+        exclude: &[String],
+        max: usize,
+    ) -> (Vec<Found>, usize) {
+        self.0.excluded_files(globs, exclude, max)
+    }
+    fn parent_of(&self, path: &Path) -> Option<InodeKey> {
+        self.0.parent_of(path)
+    }
+    fn home_of(&self, path: &Path) -> Option<&Path> {
+        self.0.home_of(path)
+    }
+    fn root_only(&self, path: &Path) -> bool {
+        self.0.root_only(path)
+    }
+    fn exe(&self, name: &str) -> Vec<InodeKey> {
+        self.0.exe(name)
+    }
+}
+
+/// Nor out of a directory of another user. A user's links to files of their
+/// own (dotfile managers make them) do give those the class of the link.
+#[test]
+fn a_link_takes_nothing_out_of_someone_elses_directory() {
+    let (t, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    std::fs::create_dir(other.path().join("dir")).unwrap();
+    std::fs::write(other.path().join("dir/file"), "").unwrap();
+    link(other.path().join("dir/file"), &t.path().join("file"));
+    link(other.path().join("dir"), &t.path().join("dir"));
+    let links = [("file", ""), ("dir", "/"), ("dir/absent", "")]
+        .map(|(name, end)| quote(&t.path().join(name), end));
+    let src = format!(
+        "version = 2\n{}{}",
+        class2("a", "hooks = [\"write\"]", &quote(other.path(), "/**"), ""),
+        class2("b", "hooks = [\"write\"]", &links.join(", "), ""),
+    );
+    let r = FsResolver::new(vec![]).unwrap();
+    let c = compile(&parse_ok(&src), &r).unwrap();
+    assert!(kept(&c).is_empty(), "{:?}", c.warnings);
+    assert_eq!((c.obj_class.len(), c.named.len()), (1, 1));
+
+    let c = compile(&parse_ok(&src), &LinksOfOthers(r)).unwrap();
+    assert_eq!(kept(&c), [("b", "a")]);
+    assert!(c.obj_class.is_empty() && c.named.is_empty(), "{c:?}");
+    let a = class_for(&c, "a");
+    assert!(c.dir_class.iter().all(|e| e.1.class_id == a));
+}
+
+/// The self class holds what is in its directories the same way.
+#[test]
+fn a_link_takes_nothing_out_of_the_self_class() {
+    let t = tempfile::tempdir().unwrap();
+    link("/etc/passwd", &t.path().join("link"));
+    let paths = quote(&t.path().join("link"), "");
+    let src = format!(
+        "version = 2\n{}",
+        class2("a", "hooks = [\"write\"]", &paths, "")
+    );
+    let s = SelfPaths {
+        dirs: vec!["/etc".into()],
+        ..SelfPaths::default()
+    };
+    let r = FsResolver::new(vec![]).unwrap();
+    let c = compile_with(&parse_ok(&src), &r, &s).unwrap();
+    assert!(c.obj_class.is_empty(), "{:?}", c.obj_class);
+    assert_eq!(kept(&c), [("a", SELF_CLASS)]);
+}
+
+/// The policy's own nesting stays: a file or directory with a class of its
+/// own, in a directory of another class that others than root can write.
+/// So does a link in there to a file of the same owner.
+#[test]
+fn a_path_inside_another_class_keeps_its_own() {
+    let t = tempfile::tempdir().unwrap();
+    std::fs::write(t.path().join("env.prod"), "").unwrap();
+    link("env.prod", &t.path().join(".env"));
+    std::fs::write(t.path().join("config"), "").unwrap();
+    std::fs::create_dir(t.path().join("uploads")).unwrap();
+    let own: Vec<String> = [
+        (".env", ""),
+        ("config", ""),
+        ("absent", ""),
+        ("uploads", "/"),
+    ]
+    .iter()
+    .map(|(name, end)| quote(&t.path().join(name), end))
+    .collect();
+    let c = compile_ab(&quote(t.path(), "/**"), &own.join(", "), vec![]);
+    assert_eq!(c.warnings, vec![]);
+    let b = class_for(&c, "b");
+    assert_eq!(c.obj_class.iter().filter(|e| e.1 == b).count(), 2);
+    assert_eq!(c.dir_class.iter().filter(|e| e.1.class_id == b).count(), 1);
+    assert_eq!(c.named.iter().filter(|e| e.1 == b).count(), 1);
+}
+
+/// Root's home counts as root's here. `/etc` stands in for it.
+#[test]
+fn a_link_takes_nothing_out_of_roots_home() {
+    let t = tempfile::tempdir().unwrap();
+    link("/etc/passwd", &t.path().join("link"));
+    let paths = quote(&t.path().join("link"), "");
+    let c = compile_ab("\"~/passwd\"", &paths, vec!["/etc".into()]);
+    let key = fsid::inode_key_for(Path::new("/etc/passwd")).unwrap();
+    assert_eq!(c.obj_class, [(key, class_for(&c, "a"))]);
+    assert_eq!(kept(&c), [("b", "a")]);
+}
+
+/// Between places that others than root can write, the class whose path is
+/// no link keeps the file. Two links, two hard links and two paths of
+/// root's say nothing about which is right: neither class gets it.
+#[test]
+fn a_link_gives_way_and_equals_cancel_out() {
+    let t = tempfile::tempdir().unwrap();
+    let at = |name: &str| t.path().join(name);
+    std::fs::write(at("file"), "").unwrap();
+    std::fs::hard_link(at("file"), at("hard")).unwrap();
+    link(at("file"), &at("link1"));
+    link(at("file"), &at("link2"));
+    let key = fsid::inode_key_for(&at("file")).unwrap();
+    for (a, b, owner) in [
+        ("file", "link1", Some("a")),
+        ("link1", "file", Some("b")),
+        ("link1", "link2", None),
+        ("file", "hard", None),
+    ] {
+        let c = compile_ab(&quote(&at(a), ""), &quote(&at(b), ""), vec![]);
+        let want: Vec<_> = owner.iter().map(|id| (key, class_for(&c, id))).collect();
+        assert_eq!(c.obj_class, want, "{a} {b}");
+        assert_eq!(c.warnings.len(), 1, "{a} {b}: {:?}", c.warnings);
+    }
+    let c = compile_ab("\"/etc/passwd\"", "\"/etc/pass[w]d\"", vec![]);
+    assert!(c.obj_class.is_empty());
+    assert!(matches!(
+        c.warnings[..],
+        [Warning::ObjectInTwoClasses { .. }]
+    ));
+}
+
+/// A class that also reaches the file by root's path has root's claim to it,
+/// whichever path it lists first. A third class's link changes nothing.
+#[test]
+fn a_class_is_held_to_its_best_path() {
+    let t = tempfile::tempdir().unwrap();
+    let at = t.path().join("link");
+    link("/etc/passwd", &at);
+    let both = format!("{}, \"/etc/passwd\"", quote(&at, ""));
+    let c = compile_ab(&both, &quote(&at, ""), vec![]);
+    assert_eq!(c.obj_paths[0].1, Path::new("/etc/passwd"));
+    assert_eq!(kept(&c), [("b", "a")]);
+}
+
+#[test]
+fn route_follows_links_to_who_can_change_them() {
+    let t = tempfile::tempdir().unwrap();
+    let r = FsResolver::new(vec![]).unwrap();
+    let at = |name: &str| t.path().join(name).display().to_string();
+    std::fs::create_dir(at("dir")).unwrap();
+    std::fs::write(at("dir/file"), "").unwrap();
+    for (target, name) in [
+        ("/etc", "etc"),
+        ("dir", "own"),
+        ("own", "twice"),
+        ("loop", "loop"),
+        ("/no/such", "dangling"),
+    ] {
+        link(target, Path::new(&at(name)));
+    }
+    let find = |path: &str| {
+        let mut found = r.paths(&[path.into()], &[]).objects;
+        found.extend(r.dirs(&[format!("{path}/")]).objects);
+        assert!(found.len() < 2, "{path}");
+        found.pop()
+    };
+    let key = |path: &str| fsid::inode_key_for(Path::new(path)).unwrap();
+    for root in ["/", "/etc", "/etc/passwd", "/usr/bin", "/usr/../etc"] {
+        let found = find(root).unwrap();
+        assert_eq!((found.route, found.link), (Route::Root, None), "{root}");
+    }
+    for place in ["dir", "dir/file", "dir/../dir"] {
+        let found = find(&at(place)).unwrap();
+        assert_eq!((found.route, found.link), (Route::InPlace, None), "{place}");
+        assert_eq!(found.key, key(&at(place)));
+    }
+    // By whoever runs this: their own to `dir`, not to root's `/etc`.
+    for (name, target, own) in [
+        ("own", at("dir"), true),
+        ("twice/file", at("dir/file"), true),
+        ("dir/../own/file", at("dir/file"), true),
+        ("etc", "/etc".into(), false),
+        ("etc/passwd", "/etc/passwd".into(), false),
+    ] {
+        let found = find(&at(name)).unwrap();
+        assert_eq!((found.route, found.key), (Route::Link, key(&target)));
+        let parent = Path::new(&target).parent().unwrap().to_str().unwrap();
+        assert_eq!(found.dirs[0], key(parent), "{name}");
+        let link = found.link.unwrap();
+        assert_eq!(link.dirs[0], key(&at(".")), "{name}");
+        assert_eq!((link.own, link.to_roots), (own, !own), "{name}");
+    }
+    for nowhere in ["loop", "dangling", "dir/file/x", "absent"] {
+        assert_eq!(find(&at(nowhere)), None, "{nowhere}");
+    }
+}
+
+/// Swaps `path` with `other` for as long as `run` takes.
+fn swapping(path: &Path, other: &Path, run: impl FnOnce()) {
+    use std::os::unix::ffi::OsStrExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let c = |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes()).unwrap();
+    let (a, b) = (c(path), c(other));
+    let stop = AtomicBool::new(false);
+    /// Also when `run` panics, or the scope would wait for ever.
+    struct Stop<'a>(&'a AtomicBool);
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            let at = libc::AT_FDCWD;
+            while !stop.load(Ordering::Relaxed) {
+                // SAFETY: both paths are NUL-terminated and outlive the call.
+                let rc = unsafe {
+                    libc::renameat2(at, a.as_ptr(), at, b.as_ptr(), libc::RENAME_EXCHANGE)
+                };
+                assert_eq!(rc, 0, "{}", std::io::Error::last_os_error());
+            }
+        });
+        let _stop = Stop(&stop);
+        run();
+    });
+}
+
+/// The route and the key of a path are of the same object, also while the
+/// path changes.
+#[test]
+fn a_link_swapped_during_the_compile_takes_nothing() {
+    for (roots, end, target) in [
+        ("\"/etc/\"", "", "/etc/passwd"),
+        ("\"/usr/**\"", "/", "/usr/bin"),
+        ("\"/usr/**\"", "/trueroot-absent", "/usr/bin"),
+    ] {
+        let t = tempfile::tempdir().unwrap();
+        let (path, other) = (t.path().join("path"), t.path().join("other"));
+        if end.is_empty() {
+            std::fs::write(&path, "").unwrap();
+        } else {
+            std::fs::create_dir(&path).unwrap();
+        }
+        link(target, &other);
+        let key = fsid::inode_key_for(Path::new(target)).unwrap();
+        let (mut taken, mut gave_way, mut theirs, mut runs) = (0, 0, 0, 0);
+        swapping(&path, &other, || {
+            while runs < 3000 || ((gave_way == 0 || theirs == 0) && runs < 100_000) {
+                runs += 1;
+                let c = compile_ab(roots, &quote(&path, end), vec![]);
+                let b = class_for(&c, "b");
+                let objs = c.obj_class.iter().filter(|e| e.1 == b).map(|e| e.0);
+                let dirs = c.dir_class.iter().filter(|e| e.1.class_id == b);
+                let names = c.named.iter().filter(|e| e.1 == b).map(|e| e.0.dir);
+                let rows: Vec<_> = objs.chain(dirs.map(|e| e.0)).chain(names).collect();
+                taken += usize::from(rows.contains(&key));
+                theirs += usize::from(!rows.is_empty() && !rows.contains(&key));
+                gave_way += usize::from(!kept(&c).is_empty());
+            }
+        });
+        assert_eq!(taken, 0, "{target} taken in {taken} of {runs} for {end:?}");
+        assert!(gave_way > 0 && theirs > 0, "{gave_way} {theirs} of {runs}");
+    }
+}
+
+/// Only a file with an excluded name is excluded, also while the path
+/// changes.
+#[test]
+fn an_excluded_path_swapped_during_the_compile_excludes_nothing_else() {
+    let t = tempfile::tempdir().unwrap();
+    let (path, other) = (t.path().join("d/path"), t.path().join("other"));
+    std::fs::create_dir(t.path().join("d")).unwrap();
+    std::fs::write(&path, "").unwrap();
+    link("/etc/passwd", &other);
+    let src = format!(
+        "version = 2\n{}{}",
+        class2("a", "hooks = [\"write\"]", "\"/etc/\"", ""),
+        class2(
+            "b",
+            "hooks = [\"write\"]",
+            &quote(&t.path().join("d"), "/"),
+            "exclude = [\"path\"]"
+        ),
+    );
+    let p = parse_ok(&src);
+    let key = fsid::inode_key_for(Path::new("/etc/passwd")).unwrap();
+    let (mut taken, runs) = (0, 5000);
+    swapping(&path, &other, || {
+        for _ in 0..runs {
+            let c = compile(&p, &FsResolver::new(vec![]).unwrap()).unwrap();
+            taken += usize::from(c.obj_class.iter().any(|e| e.0 == key));
+        }
+    });
+    assert_eq!(taken, 0, "taken in {taken} of {runs}");
+}
+
+/// The shipped policy: a file in a directory of a class that guards reads
+/// stays in it, whatever else in the home leads there.
+#[test]
+fn shipped_keys_stay_in_their_class_behind_the_users_own_links() {
+    for at in [".netrc", ".ssh/authorized_keys", ".zshrc"] {
+        let home = tempfile::tempdir().unwrap();
+        let key = home.path().join(".ssh/id_ed25519");
+        std::fs::create_dir(home.path().join(".ssh")).unwrap();
+        std::fs::write(&key, "").unwrap();
+        link(&key, &home.path().join(at));
+        let r = FsResolver::new(vec![home.path().into()]).unwrap();
+        let c = compile(&parse_ok(SHIPPED), &r).unwrap();
+        assert_eq!(class_at(&c, &key), Some(class_for(&c, "cred.ssh")), "{at}");
+        assert!(kept(&c).iter().any(|k| k.1 == "cred.ssh"), "{at}");
+    }
+}
+
+/// The shipped web classes: `.env` as a link inside the document root keeps
+/// its guard on reads, whoever made the link or the file. The class of the
+/// root's tree has none.
+#[test]
+fn shipped_web_config_behind_a_link_keeps_its_guard_on_reads() {
+    let t = tempfile::tempdir().unwrap();
+    std::fs::create_dir(t.path().join("shared")).unwrap();
+    let env = t.path().join("shared/env");
+    std::fs::write(&env, "").unwrap();
+    link("shared/env", &t.path().join(".env"));
+    let roots = format!("roots = [\"{}\"]", t.path().display());
+    let src = SHIPPED.replace("roots = [\"/var/www/html\"]", &roots);
+    let fs = || FsResolver::new(vec![]).unwrap();
+    for r in [&fs() as &dyn Resolver, &LinksOfOthers(fs())] {
+        let c = compile(&parse_ok(&src), r).unwrap();
+        assert_eq!(class_at(&c, &env), Some(class_for(&c, "web.appcfg")));
+        assert_eq!(kept(&c), []);
+    }
+}
+
+/// A class does not hold what it excludes, so no other class leaves it a
+/// file that it would then not guard either.
+#[test]
+fn a_link_to_a_file_the_other_class_excludes_keeps_its_class() {
+    let t = tempfile::tempdir().unwrap();
+    let at = t.path().join("link");
+    link("/etc/passwd", &at);
+    let write = "hooks = [\"write\"]";
+    let src = format!(
+        "version = 2\n{}{}",
+        class2("a", write, "\"/etc/\"", "exclude = [\"passwd\"]"),
+        class2("b", write, &quote(&at, ""), ""),
+    );
+    let c = compile(&parse_ok(&src), &FsResolver::new(vec![]).unwrap()).unwrap();
+    let key = fsid::inode_key_for(Path::new("/etc/passwd")).unwrap();
+    assert_eq!(obj_class_of(&c, key), Some(class_for(&c, "b")));
+    assert_eq!(kept(&c), []);
+}
+
+/// A link with a very long target is not followed name by name to its end.
+/// It then counts as someone else's: the file stays in the class of its
+/// directory, or in the link's where no other class holds it.
+#[test]
+fn a_very_long_link_gives_way_or_keeps_its_file() {
+    let t = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(t.path().join("d/e")).unwrap();
+    std::fs::write(t.path().join("d/file"), "").unwrap();
+    let at = t.path().join("link");
+    link(format!("{}d/file", "d/../".repeat(700)), &at);
+    let key = fsid::inode_key_for(&at).unwrap();
+    let exec = "hooks = [\"file_exec\"]";
+    let write = "hooks = [\"write\"]";
+    for (dir, want, gone) in [("d", "a", vec![("b", "a")]), ("d/e", "b", vec![])] {
+        let src = format!(
+            "version = 2\n{}{}",
+            class2("a", exec, &quote(&t.path().join(dir), "/"), ""),
+            class2("b", write, &quote(&at, ""), "")
+        );
+        let c = compile(&parse_ok(&src), &FsResolver::new(vec![]).unwrap()).unwrap();
+        assert_eq!(
+            class_at(&c, &t.path().join("d/file")),
+            Some(class_for(&c, want))
+        );
+        assert_eq!(kept(&c), gone, "{dir}");
+        assert_eq!(obj_class_of(&c, key).is_some(), want == "b");
+    }
+}
+
+/// How deep a class's entry for root's directory reaches is root's to say,
+/// not that of a link the same class names.
+#[test]
+fn a_link_does_not_deepen_roots_entry_of_the_same_class() {
+    let t = tempfile::tempdir().unwrap();
+    link("/usr/bin", &t.path().join("link"));
+    let both = format!("\"/usr/bin/\", {}", quote(&t.path().join("link"), "/**"));
+    let c = compile_ab("\"/usr/**\"", &both, vec![]);
+    let b = class_for(&c, "b");
+    let rows: Vec<_> = c.dir_class.iter().filter(|e| e.1.class_id == b).collect();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].1.depth, 1);
+}
+
+/// Both classes want a file that is only the user's to change. The
+/// directory's class keeps it if it guards reads, or if the link is no better
+/// than a hard link that it would see being made; else the link's class gets
+/// it, unless the link is someone else's from outside.
+#[test]
+fn who_gets_a_users_file_behind_a_link() {
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path().join("dir");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::write(dir.join("file"), "").unwrap();
+    let (inside, outside) = (dir.join("link"), t.path().join("link"));
+    link("file", &inside);
+    link("dir/file", &outside);
+    for (hook, at, own, want) in [
+        ("file_open", &inside, true, "a"),
+        ("file_open", &outside, true, "a"),
+        ("inode_link", &inside, true, "b"),
+        ("inode_link", &inside, false, "b"),
+        ("inode_link", &outside, true, "a"),
+        ("file_exec", &inside, false, "b"),
+        ("file_exec", &outside, true, "b"),
+        ("file_exec", &outside, false, "a"),
+    ] {
+        let src = format!(
+            "version = 2\n{}{}",
+            class2("a", &format!("hooks = [{hook:?}]"), &quote(&dir, "/"), ""),
+            class2("b", "hooks = [\"write\"]", &quote(at, ""), "")
+        );
+        let r = FsResolver::new(vec![]).unwrap();
+        let others = LinksOfOthers(FsResolver::new(vec![]).unwrap());
+        let r: &dyn Resolver = if own { &r } else { &others };
+        let c = compile(&parse_ok(&src), r).unwrap();
+        let what = format!("{hook} {} own={own}", at.display());
+        let got = class_at(&c, &dir.join("file"));
+        assert_eq!(got, Some(class_for(&c, want)), "{what}");
+        assert_eq!(kept(&c).len(), usize::from(want == "a"), "{what}");
+    }
+}
+
+/// The kernel's walk ends at the root of a filesystem, so a directory above
+/// the mount point does not hold what is on it.
+#[test]
+fn directories_above_a_mount_point_hold_nothing_on_it() {
+    let dev = |p: &str| std::fs::metadata(p).unwrap().dev();
+    if dev("/dev/shm") == dev("/dev") {
+        eprintln!("skipped: /dev/shm is no mount of its own");
+        return;
+    }
+    let t = tempfile::tempdir_in("/dev/shm").unwrap();
+    let file = t.path().join("file");
+    std::fs::write(&file, "").unwrap();
+    let r = FsResolver::new(vec![]).unwrap();
+    let found = r.paths(&[file.display().to_string()], &[]).objects;
+    let key = |p: &Path| fsid::inode_key_for(p).unwrap();
+    assert_eq!(found[0].dirs, [key(t.path()), key(Path::new("/dev/shm"))]);
+}
+
+/// Of the paths by which one class reaches a file, the best counts, whichever
+/// comes first.
+#[test]
+fn a_file_counts_by_the_best_path_its_class_has() {
+    let home = tempfile::tempdir().unwrap();
+    let file = home.path().join("t/z");
+    std::fs::create_dir(home.path().join("t")).unwrap();
+    std::fs::write(&file, "").unwrap();
+    link("z", &home.path().join("t/a"));
+    let src = format!(
+        "version = 2\n{}{}",
+        class2("dir", "hook = \"file_open\"", "\"~/t/\"", ""),
+        class2("files", "hook = \"file_open\"", "\"~/t/*\"", ""),
+    );
+    let r = FsResolver::new(vec![home.path().into()]).unwrap();
+    let c = compile(&parse_ok(&src), &r).unwrap();
+    assert_eq!(kept(&c), []);
+    assert_eq!(class_at(&c, &file), Some(class_for(&c, "files")));
+}
+
+/// When not all of a home's files fit, those that a link leads to go first:
+/// from what is held of one class, and from the rows of all.
+#[test]
+fn files_come_before_what_links_lead_to_when_not_all_fit() {
+    let home = tempfile::tempdir().unwrap();
+    pub_files(&home.path().join("o"), OBJ_CLASS_ROWS);
+    std::fs::create_dir(home.path().join("t")).unwrap();
+    for i in 0..OBJ_CLASS_ROWS {
+        link(
+            format!("../o/{i:05}.pub"),
+            &home.path().join(format!("t/{i:05}")),
+        );
+    }
+    std::fs::write(home.path().join("t/z"), "").unwrap();
+    std::fs::write(home.path().join("t2"), "").unwrap();
+    let r = FsResolver::new(vec![home.path().into()]).unwrap();
+    let found = r.paths(&["~/t/*".into()], &[]);
+    assert_eq!((found.objects.len(), found.more), (OBJ_CLASS_ROWS, 1));
+    let z = fsid::inode_key_for(&home.path().join("t/z")).unwrap();
+    assert!(found.objects.iter().any(|f| f.key == z), "not held");
+
+    let src = format!(
+        "version = 2\n{}{}",
+        class2("a", "hook = \"file_open\"", "\"~/t2\"", ""),
+        class2("b", "hook = \"file_open\"", "\"~/t/*\"", ""),
+    );
+    let c = compile(&parse_ok(&src), &r).unwrap();
+    assert_eq!(c.obj_class.len(), OBJ_CLASS_ROWS);
+    assert_eq!(obj_class_of(&c, z), Some(class_for(&c, "b")));
+}
+
+/// A directory in a home that is itself a link does not hold its files
+/// against other classes, so the policy says to name the real one.
+#[test]
+fn a_linked_directory_in_a_home_is_reported() {
+    let home = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(home.path().join("dotfiles/ssh")).unwrap();
+    std::fs::create_dir(home.path().join("real")).unwrap();
+    link("dotfiles/ssh", &home.path().join(".ssh"));
+    link(outside.path(), &home.path().join("away"));
+    let compiled = |paths: &str| {
+        let src = format!(
+            "version = 2\n{}",
+            class2("keys", "hook = \"file_open\"", paths, "")
+        );
+        let r = FsResolver::new(vec![home.path().into()]).unwrap();
+        compile(&parse_ok(&src), &r).unwrap()
+    };
+    let linked = Warning::LinkedDirectory {
+        class: "keys".into(),
+        path: home.path().join(".ssh"),
+        count: 1,
+    };
+    let c = compiled("\"~/.ssh/\"");
+    assert_eq!((&c.warnings[..], c.dir_class.len()), (&[linked][..], 1));
+    let text = c.warnings[0].to_string();
+    assert!(text.contains(".ssh") && text.contains("symlink"), "{text}");
+    for paths in ["\"~/real/\"", "\"~/.ssh/\", \"~/dotfiles/ssh/\""] {
+        let c = compiled(paths);
+        assert_eq!((c.warnings, c.dir_class.len()), (vec![], 1), "{paths}");
+    }
+    let left = Warning::SymlinkEscapesHome {
+        class: "keys".into(),
+        path: home.path().join("away"),
+        count: 1,
+    };
+    let c = compiled("\"~/away/\", \"~/real/\"");
+    assert_eq!((&c.warnings[..], c.dir_class.len()), (&[left][..], 1));
+}
+
+/// An excluded file is looked up like any other: it stays in the class of a
+/// nearer directory. A link with an excluded name gives no row, so what it
+/// leads to keeps the class it has by its name.
+#[test]
+fn an_excluded_file_comes_with_its_directories_and_no_link() {
+    let home = tempfile::tempdir().unwrap();
+    let at = |name: &str| home.path().join(name);
+    std::fs::create_dir_all(at("t/near")).unwrap();
+    std::fs::create_dir(at("o")).unwrap();
+    for file in ["t/x.pub", "t/near/y.pub", "o/guarded"] {
+        std::fs::write(at(file), "").unwrap();
+    }
+    link(at("o/guarded"), &at("t/z.pub"));
+    let r = FsResolver::new(vec![home.path().into()]).unwrap();
+    let (mut files, more) = r.excluded_files(&[("~/t/".into(), 2)], &["*.pub".into()], 9);
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    let key = |name: &str| fsid::inode_key_for(&at(name)).unwrap();
+    let got: Vec<_> = files.iter().map(|f| (&f.path, f.key)).collect();
+    let (x, y) = (at("t/x.pub"), at("t/near/y.pub"));
+    assert_eq!(
+        (got, more),
+        (vec![(&y, key("t/near/y.pub")), (&x, key("t/x.pub"))], 0)
+    );
+    assert_eq!(files[0].dirs[..2], [key("t/near"), key("t")]);
+    assert_eq!(files[1].dirs[0], key("t"));
+
+    let src = format!(
+        "version = 2\n{}{}{}",
+        class2(
+            "a",
+            "hook = \"file_open\"",
+            "\"~/t/**\"",
+            "exclude = [\"*.pub\"]"
+        ),
+        class2("b", "hook = \"file_open\"", "\"~/t/near/\"", ""),
+        "[[object_class]]\nid = \"n\"\nhooks = [\"write\"]\npaths = []\nnames = [\"guarded\"]\n",
+    );
+    let c = compile(&parse_ok(&src), &r).unwrap();
+    assert_eq!(c.obj_class, [(key("t/x.pub"), CLASS_EXCLUDED)]);
 }

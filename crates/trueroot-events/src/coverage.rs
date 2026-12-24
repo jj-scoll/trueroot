@@ -95,8 +95,9 @@ pub enum Tamper {
     /// replaced by a non-directory). The daemon removes the impostor and
     /// pins its link again.
     LinksReplaced,
-    /// An inode is in two object classes, one of them with a deny rule, so
-    /// the policy guards it in neither (W1): a hard link can do that.
+    /// Two object classes reached an inode, and one with a deny rule does
+    /// not hold it (W1): the other class has it, or neither. A link can do
+    /// that.
     ObjectInTwoClasses,
     /// Ring-buffer records were reserved and never delivered (EDR item 4):
     /// `kernel_drops.seq_gap` rose on this tick. trueroot never discards a

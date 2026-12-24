@@ -323,8 +323,8 @@ fn incomplete(r: &Replayed, e: &Evidence, days: &[DayScan], unparsed: u64) -> Ve
             c.name,
             match c.name.as_str() {
                 "object_in_two_classes" =>
-                    "an inode was in two classes, one with a deny rule, so neither class held \
-                     it and its opens left no record",
+                    "an inode was in two classes, and one with a deny rule did not hold it, \
+                     so its opens left no record of that rule",
                 "ring_gap" => "ring records were reserved and never delivered",
                 "links_removed" | "links_replaced" =>
                     "a hook's link was gone or replaced, so the hook may not have run",
