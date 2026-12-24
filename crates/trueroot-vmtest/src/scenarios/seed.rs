@@ -149,10 +149,12 @@ fn all_loaded(ctx: &Ctx, status: &serde_json::Value) -> Result<()> {
 }
 
 /// For each of `pids`, whether its exec of `true` had `AGENT`. `before` is
-/// the status from before they were let go.
+/// the status from before they were let go. Without those the kernel skipped
+/// the exec program for, by its own count; one more missing is an error.
 fn execs(ctx: &Ctx, pids: &[u32], before: &serde_json::Value) -> Result<BTreeMap<u32, bool>> {
     let mut found = BTreeMap::new();
-    let all = wait_until("an exec of every process", Duration::from_secs(60), || {
+    let mut after = before.clone();
+    let _ = wait_until("an exec of every process", Duration::from_secs(60), || {
         let events = ctx.events_matching(|e| {
             let p = e.process.as_ref();
             e.event.action == "exec" && p.is_some_and(|p| p.executable.ends_with("/true"))
@@ -163,10 +165,35 @@ fn execs(ctx: &Ctx, pids: &[u32], before: &serde_json::Value) -> Result<BTreeMap
             .filter(|(pid, _)| pids.contains(pid))
             .map(|(pid, e)| (pid, tags(e).contains(&Tag::Agent)))
             .collect();
-        found.len() == pids.len()
+        after = ctx.status_json().unwrap_or_else(|_| after.take());
+        // With more skips than missing execs, some were for other processes
+        // or an exec is still to come: then the full wait.
+        let missing = (pids.len() - found.len()) as u64;
+        missing == 0 || missing == skipped(before, &after)
     });
-    all.with_context(|| unseen(ctx, pids, &found, before))?;
+    let missing = pids.len() - found.len();
+    if missing > 0 {
+        let what = unseen(ctx, pids, &found, before, &after);
+        ensure!(explained(missing, before, &after), "{what}");
+        println!("{what}");
+    }
     Ok(found)
+}
+
+/// Whether the kernel's own count of the runs of the exec program that it
+/// skipped, which rose from `before` to `after`, covers `missing` execs.
+/// It skips them where tracepoint programs can be preempted
+/// (`docs/limitations.md`): no event, whatever the daemon does.
+fn explained(missing: usize, before: &serde_json::Value, after: &serde_json::Value) -> bool {
+    missing as u64 <= skipped(before, after)
+}
+
+fn skipped(before: &serde_json::Value, after: &serde_json::Value) -> u64 {
+    let count = |s: &serde_json::Value| s["cross_hook"]["tp_recursion_misses"].as_u64();
+    match (count(before), count(after)) {
+        (Some(b), Some(a)) if before["pid"] == after["pid"] => a.saturating_sub(b),
+        _ => 0,
+    }
 }
 
 /// What tells one loss from another when execs are missing: which they are,
@@ -176,6 +203,7 @@ fn unseen(
     pids: &[u32],
     found: &BTreeMap<u32, bool>,
     before: &serde_json::Value,
+    after: &serde_json::Value,
 ) -> String {
     let missing: Vec<usize> = (0..pids.len())
         .filter(|i| !found.contains_key(&pids[*i]))
@@ -185,7 +213,6 @@ fn unseen(
         let pid = e.process.as_ref().map(|p| p.pid);
         e.event.action == "exit" && pid.is_some_and(|p| lost.contains(&p))
     });
-    let after = ctx.status_json().ok();
     format!(
         "{} of {} execs missing, at depths {missing:?}; {} exits of those seen; \
          {} seen execs without AGENT; cross_hook before {}, after {}; {}",
@@ -194,10 +221,8 @@ fn unseen(
         exits.len(),
         found.values().filter(|tagged| !**tagged).count(),
         before["cross_hook"],
-        after
-            .as_ref()
-            .map_or(&serde_json::Value::Null, |s| &s["cross_hook"]),
-        losses_text(Some(before), after.as_ref())
+        after["cross_hook"],
+        losses_text(Some(before), Some(after))
     )
 }
 
@@ -226,7 +251,8 @@ fn seed_follows_a_growing_tree(ctx: &Ctx) -> Result<()> {
             "the chain was complete before the daemon was ready"
         );
         let tagged = execs(ctx, &pids, &before)?;
-        let bad: Vec<usize> = (0..pids.len()).filter(|i| !tagged[&pids[*i]]).collect();
+        let lacks = |i: &usize| tagged.get(&pids[*i]) == Some(&false);
+        let bad: Vec<usize> = (0..pids.len()).filter(lacks).collect();
         ensure!(
             bad.is_empty(),
             "start {start}: {} of {} descendants of the agent lack AGENT, from depth {:?}",
@@ -423,5 +449,19 @@ mod tests {
         assert!(first.join("stop").exists(), "it would grow for ever");
         assert_ne!(first, second, "it would write into the later one's pids");
         assert_eq!(fs::read_dir(&second).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn only_as_many_execs_may_be_missing_as_the_kernel_skipped() {
+        let status = |pid: u32, skips: u64| serde_json::json!({"pid": pid, "cross_hook": {"tp_recursion_misses": skips}});
+        let (before, after) = (status(7, 2), status(7, 13));
+        assert!(explained(0, &before, &before));
+        assert!(explained(11, &before, &after));
+        assert!(!explained(12, &before, &after), "one is another loss");
+        assert!(!explained(1, &after, &after), "all from before");
+        assert!(!explained(1, &status(6, 2), &after), "another daemon's");
+        let off = serde_json::json!({"pid": 7});
+        assert!(!explained(1, &before, &off) && !explained(1, &off, &after));
+        assert!(explained(0, &off, &off));
     }
 }
