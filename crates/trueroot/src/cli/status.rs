@@ -211,6 +211,10 @@ pub fn render(st: &Status, d: &TierDecision, age_ns: Option<u64>, timeout_s: u64
         };
         let _ = writeln!(out, "enforcement: {line}");
     }
+    if let Some(s) = &st.self_protection {
+        // The reason is among those above.
+        let _ = writeln!(out, "self-protection: {}", sanitize(&s.state));
+    }
     let _ = writeln!(out, "hooks attached: {}", names(&st.hooks_attached));
     let _ = writeln!(out, "hooks failed: {}", names(&st.hooks_failed));
     if let Some(n) = &st.net {
@@ -486,6 +490,7 @@ fn render_feed(out: &mut String, name: &str, e: &EcsStatus) {
 mod tests {
     use super::*;
     use crate::fim::FimStatus;
+    use crate::status::SelfProtStatus;
 
     #[test]
     fn render_shows_skipped_programs() {
@@ -535,6 +540,31 @@ mod tests {
             ),
             "{on}"
         );
+    }
+
+    /// The state too, not only the reason of a `partial` one. An older
+    /// daemon reports none.
+    #[test]
+    fn render_shows_the_self_protection_state() {
+        let mut st = Status {
+            tier: "T2".into(),
+            ..Status::default()
+        };
+        let (d, _) = decision(&st);
+        let none = render(&st, &d, None, 30);
+        assert!(!none.contains("self-protection:"), "{none}");
+        for state in ["enforce", "audit", "partial", "off"] {
+            st.self_protection = Some(SelfProtStatus {
+                state: state.into(),
+                hooks: Vec::new(),
+                reason: None,
+            });
+            let out = render(&st, &d, None, 30);
+            assert!(
+                out.contains(&format!("\nself-protection: {state}\n")),
+                "{out}"
+            );
+        }
     }
 
     /// W5 Task 6: one line per mark and isolation, and the last action;
