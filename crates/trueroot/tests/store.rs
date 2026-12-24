@@ -844,6 +844,7 @@ fn coverage_loop(f: &Fixture, secs: u32, load: impl Fn(u32)) -> u64 {
             userspace_drops: UserspaceDrops {
                 telemetry: h.dropped_telemetry(),
                 alerts: h.dropped_alerts(),
+                processes_forgotten: 0,
             },
             ..Snapshot::default()
         });

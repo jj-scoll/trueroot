@@ -134,6 +134,9 @@ pub struct Snapshot {
     /// [`crate::seed::GAP_REASON`] line, which stays in `tier_reasons`).
     /// Makes the status `degraded`.
     pub seed_gap: bool,
+    /// `self_protection.state` is `partial`: tagged processes can reach some
+    /// of the daemon's own BPF objects by id. Makes the status `degraded`.
+    pub self_ids_short: bool,
 }
 
 /// W5 gap A: no fork closure for kill-lineage and freeze.
@@ -387,6 +390,7 @@ impl CoverageTracker {
                     || k.exec_skipped > l.kernel.exec_skipped
                     || u.telemetry > l.user.telemetry
                     || u.alerts > l.user.alerts
+                    || u.processes_forgotten > l.user.processes_forgotten
                     || snapshot.scanner_degraded > l.scanner_degraded;
                 let new_failure = failed.iter().any(|h| !l.failed.contains(h));
                 let fim_state = |f: &Option<(String, u64, bool)>| {
@@ -461,6 +465,7 @@ impl CoverageTracker {
                 || snapshot.cross_hook_unarmed > 0
                 || snapshot.cross_hook_off
                 || snapshot.seed_gap
+                || snapshot.self_ids_short
                 || new_thaw
                 || snapshot.response.as_ref().is_some_and(resp_degraded),
             !permanent_gaps.is_empty() || snapshot.network.as_ref().is_some_and(net_gap),
@@ -742,6 +747,10 @@ pub fn snapshot_from_status(
             .reasons
             .iter()
             .any(|r| r.starts_with(crate::xcheck::OFF_REASON)),
+        self_ids_short: status
+            .self_protection
+            .as_ref()
+            .is_some_and(|p| p.state == "partial"),
         seed_gap: status
             .reasons
             .iter()
@@ -783,6 +792,7 @@ pub fn snapshot_from_status(
         // panicked batch is already counted in `dropped_*` (store.rs writer
         // loop).
         userspace_drops: UserspaceDrops {
+            processes_forgotten: status.pipeline.live_evicted,
             telemetry: status
                 .pipeline
                 .queue_drops
@@ -792,8 +802,6 @@ pub fn snapshot_from_status(
                 .saturating_add(decode.zero_start)
                 .saturating_add(status.store.dropped_telemetry)
                 .saturating_add(status.pipeline.sink_failures)
-                // Not records, but what later ones lack.
-                .saturating_add(status.pipeline.live_evicted)
                 .saturating_add(status.pipeline.ecs.as_ref().map_or(0, EcsStatus::dropped))
                 // Exec events detection did not evaluate (W6).
                 .saturating_add(

@@ -165,6 +165,7 @@ fn coverage_event() -> Event {
             userspace_drops: UserspaceDrops {
                 telemetry: 1,
                 alerts: 0,
+                processes_forgotten: 0,
             },
             store_degraded: false,
             objects: vec![ObjectCoverage {

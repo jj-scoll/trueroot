@@ -218,7 +218,10 @@ marked `probe_shaped` and still refused and recorded. With `enforce_enabled = fa
 (the shipped default) nothing is refused and every case is reported with
 `effective: audit`. Below T2 the fifteen process, `/proc`, cgroup, mount, BPF
 and kernel-code hooks are not attached (`self_protection.state` is `off` with
-the reason); the file class still reports through the inode twins. Any
+the reason); the file class still reports through the inode twins. At T2 it is
+`enforce` or `audit`, or `partial`, with the reason and `degraded` coverage,
+when the by-id guard does not know all of trueroot's own objects. A restart keeps that guard complete
+(`selfprot_own_ids_after_restarts`). Any
 lineage, tagged or not, is refused a signal that the kernel would send the
 daemon for a file (`F_SETOWN` with `O_ASYNC`; `file_send_sigiotask`;
 `kernel_sent_signal_refused`): the kernel does not say who asked for it, and

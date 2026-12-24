@@ -97,7 +97,7 @@ case "$*" in
 "restart trueroot.service "* | "start trueroot.service "*)
 	[ ! -e "$T/start-limit-hit" ] || exit 1
 	touch "$T/active"
-	rm -f "$T/rules-bad"
+	rm -f "$T/rules-bad" "$T/polls"
 	etc=$TRUEROOT_INSTALL_ROOT/etc/trueroot
 	rules=$(sed -n 's/^sigma_rules_dir = "\(.*\)"$/\1/p' "$etc/config.toml" 2>/dev/null)
 	if [ -n "$rules" ]; then
@@ -123,9 +123,11 @@ STUB
 chmod +x "$T"/bin/*
 export PATH="$T/bin:$PATH"
 
-# fake_bin <file> <version> <tier> [NO_FLAG] [CRASHES] [HANGS]: a trueroot
-# that is healthy at <tier> while its service runs. NO_FLAG: `status` lacks
-# --expect-tier, as before that option existed. HANGS: `status` takes 10 s.
+# fake_bin <file> <version> <tier> [NO_FLAG] [CRASHES] [HANGS] [BLIPS]
+# [FADES]: a trueroot that is healthy at <tier> while its service runs.
+# NO_FLAG: `status` lacks --expect-tier, as before that option existed.
+# HANGS: `status` takes 10 s. BLIPS: the fifth and sixth `status` say
+# unhealthy. FADES: every one from the fifth on.
 fake_bin() {
 	cat >"$1" <<BIN
 #!/bin/sh
@@ -142,6 +144,10 @@ case "$*" in
 	! grep -q '^# .*HANGS' "$0" || for i in 1 2 3 4 5 6 7 8 9 10; do echo x >>"$T/clock"; done
 	[ -e "$T/active" ] || exit 3
 	[ ! -e "$T/rules-bad" ] || exit 1
+	echo x >>"$T/polls"
+	polls=$(wc -l <"$T/polls")
+	! grep -q '^# .*BLIPS' "$0" || [ "$polls" -lt 5 ] || [ "$polls" -gt 6 ] || exit 1
+	! grep -q '^# .*FADES' "$0" || [ "$polls" -lt 5 ] || exit 1
 	case $3:$tier in T0:T? | T1:T1 | T1:T2 | T2:T2) [ "$tier" != Tx ] ;; *) exit 1 ;; esac
 	;;
 "status --json")
@@ -198,6 +204,9 @@ archive crashes 4.0.0 T1 CRASHES
 archive old 0.9.0 T1 NO_FLAG
 archive oldbad 0.9.1 Tx NO_FLAG
 archive hangs 5.0.0 Tx HANGS
+archive blips 4.1.0 T1 BLIPS
+archive blipcrash 4.2.0 T1 BLIPS CRASHES
+archive fades 4.3.0 T1 FADES
 
 # One this host cannot run.
 printf '#!/nonexistent\n' >"$T/alien.bin"
@@ -430,6 +439,30 @@ begin crash_loop_rolls_back
 run crashes install.sh
 check "exit $rc" rc_is 1
 check binary installed_is v2
+end
+
+# Crashed while unhealthy, and healthy again after systemd's restart.
+begin crash_behind_a_blip_rolls_back
+run blipcrash install.sh
+check "exit $rc" rc_is 1
+check binary installed_is v2
+end
+
+begin lasting_unhealthiness_rolls_back
+run fades install.sh
+check "exit $rc" rc_is 1
+check binary installed_is v2
+end
+
+# Such as a feed whose disk stalls for 2 s.
+begin short_unhealthiness_keeps_the_new_version
+cp -r "$R" "$T/before-blips"
+run blips install.sh
+check "exit $rc" rc_is 0
+check binary installed_is blips
+# As it was, for the tests below.
+rm -rf "${R:?}"
+mv "$T/before-blips" "$R"
 end
 
 # Killed after the new binary went in: the next run must not take the

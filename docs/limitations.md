@@ -1534,6 +1534,15 @@ have denied".
   `super_block.s_magic`) from BTF; a kernel without one loses only this
   group. Those resolved on the build host (7.3.7).
 
+- **trueroot's own BPF objects are guarded by id once the daemon has
+  written their ids** into `SELF_IDS`, right after it attached the hooks. In
+  the moments before, a tagged process can get its new maps, programs and
+  links by id. The links of the daemon before it keep their ids there until
+  the kernel has freed them, for at most 2 s; its programs do not, since a
+  program's fd detaches nothing. The map has room for 256 ids. If one does
+  not fit or cannot be read, the log names it, `self_protection.state` is
+  `partial` with the reason, and coverage reads `degraded`.
+
 - **The bpffs holding the pins: its own mounts only, not yet run on any
   leg.** `sb_umount`, `move_mount` and `sb_mount` refuse, with `EPERM`, a
   tagged unmount of a mount of that bpffs (lazy too), a `move_mount(2)` of
@@ -1767,7 +1776,11 @@ exit is `exit_missing`; two in a row are `missing`. The round state is in
   `late`, not `missing`, when any of those counters moved, so an attacker
   that also floods the ring hides one miss per round. The loss itself is
   still reported (`drops.*`, and `ring_gap` for records reserved and never
-  delivered). The exception is the start: until the pipeline has taken the backlog, a
+  delivered). Runs of the exec or exit program that the kernel skipped
+  (`drops.exec_skipped`, `drops.exit_skipped`) are not among those
+  counters: an exit skipped for two canaries in a row, or one exec that its
+  recovery misses too, raises `canary_missing` on a healthy host. The
+  exception is the start: until the pipeline has taken the backlog, a
   round can be `late` with no loss reported (see
   [Records that wait in the ring](#records-that-wait-in-the-ring-at-start)).
 - **Only exec and exit are exercised**: not fork, file, net or FIM
@@ -2322,7 +2335,8 @@ number. Alerts come first: the oldest queued telemetry makes room for them.
   Later events of such a process, and of its children, can lack those
   fields. Tags and verdicts are the kernel's and stay right. Each eviction
   of this kind is counted in `pipeline.live_evicted` and in the coverage
-  event's `userspace_drops.telemetry` (`degraded`). A process that ended and
+  event's `userspace_drops.processes_forgotten` (`degraded`). No event is lost,
+  so `plan` does not count it as a loss. A process that ended and
   made room is not counted, although a child that is still running then lacks
   its ancestors: the table does not know whether an ended process has a child
   that runs.

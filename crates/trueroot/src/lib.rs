@@ -40,6 +40,7 @@ pub mod ring_merge;
 pub mod ring_seq;
 pub mod secure;
 pub mod seed;
+pub mod self_ids;
 pub mod sink;
 pub mod sink_queue;
 pub mod status;

@@ -93,8 +93,10 @@ pub fn render(e: &Event) -> String {
     );
     let _ = writeln!(
         out,
-        "  userspace drops:      telemetry {} alerts {}",
-        c.userspace_drops.telemetry, c.userspace_drops.alerts
+        "  userspace drops:      telemetry {} alerts {} processes forgotten {}",
+        c.userspace_drops.telemetry,
+        c.userspace_drops.alerts,
+        c.userspace_drops.processes_forgotten
     );
     let _ = writeln!(out, "  store degraded:       {}", c.store_degraded);
     let last_tamper = c.last_tamper.as_ref().map_or_else(

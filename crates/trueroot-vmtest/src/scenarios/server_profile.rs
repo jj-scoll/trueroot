@@ -21,13 +21,15 @@ use crate::ctx::Ctx;
 
 /// The Lima legs with BPF-LSM. Without it no hook reports a file change, and
 /// on NixOS `/bin/cat` does not exist.
+pub(super) const LEGS: &[&str] = &["fedora", "debian12", "ubuntu2404", "alma9"];
+
 pub const SCENARIOS: &[Scenario] = &[Scenario {
     name: "server_profile_alerts_once_each",
-    distros: &["fedora", "debian12", "ubuntu2404", "alma9"],
+    distros: LEGS,
     run: server_profile_alerts_once_each,
 }];
 
-const PROFILE: &str = include_str!("../../../../packaging/profiles/server.toml");
+pub(super) const PROFILE: &str = include_str!("../../../../packaging/profiles/server.toml");
 /// `sigma_rules_dir` and `forward_dir` in [`PROFILE`].
 pub(super) const SIGMA_DIR: &str = "/etc/trueroot/sigma";
 const FORWARD_DIR: &str = "/var/log/trueroot/forward";
@@ -93,7 +95,7 @@ fn remove_dir(dir: &str) -> Result<()> {
 
 /// What the daemon and the scenario leave behind, and the antivirus rules an
 /// earlier scenario imported: the profile starts without any.
-fn clean() -> Result<()> {
+pub(super) fn clean() -> Result<()> {
     for dir in [
         SIGMA_DIR,
         FORWARD_DIR,

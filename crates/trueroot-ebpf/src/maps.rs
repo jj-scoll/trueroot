@@ -27,9 +27,9 @@ use trueroot_common::{
     ALERT_RING_BYTES, ANY_DIR_MAX, ArgKey, AvDenyEntry, CatalogueEntry, DAEMON_CGROUP_LEVELS,
     DirClass, EventHeader, ExecScratch, FimWatch, FlagKey, GuardTest, InodeKey, IsoAllowKey,
     IsolationState, LAUNCH_PARENTS_MAX, LAUNCH_UNITS_MAX, LaunchCfg, NAMED_MAX, NameKey, OpenerKey,
-    RuleSet, SEED_FORKS_MAX, SelfId, SelfSeen, SelfSeenKey, SessionMark, SessionRef, TaskLineage,
-    UNTAGGED_OBJ_MAX, UnitKey, UntaggedEntry, WEB_UNITS_MAX, WebUnitKey, av_config_idx,
-    av_drop_idx, config_idx, drop_idx, iso_stat, seed_ctl, xcount,
+    RuleSet, SEED_FORKS_MAX, SELF_IDS_ROWS, SelfId, SelfSeen, SelfSeenKey, SessionMark, SessionRef,
+    TaskLineage, UNTAGGED_OBJ_MAX, UnitKey, UntaggedEntry, WEB_UNITS_MAX, WebUnitKey,
+    av_config_idx, av_drop_idx, config_idx, drop_idx, iso_stat, seed_ctl, xcount,
 };
 
 /// Lineage per task (BPF task storage). aya-ebpf 0.3 has no `TaskStorage`
@@ -241,9 +241,10 @@ pub static GUARD_TEST: Array<GuardTest, 1> = Array::new();
 
 /// The daemon's own maps, programs and links (set; value unused), which
 /// self-protection keeps from tagged lineages. The loader writes the
-/// current ids and deletes the rest (`loader::write_self_ids`).
+/// current ids and deletes the rest (`loader::write_self_ids`); a daemon
+/// that found no room for all says so in its status.
 #[btf_map]
-pub static SELF_IDS: HashMap<SelfId, u8, 256> = HashMap::new();
+pub static SELF_IDS: HashMap<SelfId, u8, { SELF_IDS_ROWS as usize }> = HashMap::new();
 
 /// Self-protection's repeat collapse (`selfprot::first_in_window`): the
 /// last record of each key and the repeats counted since (kernel-only;

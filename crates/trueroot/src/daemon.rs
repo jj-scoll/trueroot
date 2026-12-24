@@ -226,6 +226,7 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
     };
     let cat_status = Arc::new(CatalogueCounters::default());
     let mut seeded = Seeded::new();
+    let mut self_ids_short = None;
     let mut loaded = if decision.tier == Tier::Tx {
         if refused {
             // Remove all pinned state when the kernel is refused.
@@ -246,10 +247,12 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
             Ok(mut l) => {
                 loader::adopt_or_replace(&pins, &mut l)
                     .with_context(|| format!("pinning links under {}", pins.links().display()))?;
-                match loader::write_self_ids(&mut l, &pins) {
-                    Ok(n) => log::info!("self-protection: {n} object ids in SELF_IDS"),
-                    Err(e) => log::error!("self-protection: writing SELF_IDS: {e}"),
+                let ids = loader::write_self_ids(&mut l, &pins);
+                log::info!("self-protection: {} object ids in SELF_IDS", ids.written);
+                for what in &ids.missing {
+                    log::error!("self-protection: not in SELF_IDS: {what}");
                 }
+                self_ids_short = ids.reason();
                 decision.tier = l.tier;
                 decision.reasons.append(&mut l.reasons);
                 status.hooks_attached = l.hooks_attached.clone();
@@ -273,11 +276,17 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
     };
     status.tier = decision.tier.to_string();
     status.reasons = decision.reasons.clone();
-    status.self_protection = Some(loader::selfprot_status(
+    let self_protection = loader::selfprot_status(
         decision.tier,
         &status.hooks_attached,
         armed,
-    ));
+        self_ids_short.as_deref(),
+    );
+    // Off already has its reason among the tier's.
+    if self_protection.state == "partial" {
+        status.reasons.extend(self_ids_short);
+    }
+    status.self_protection = Some(self_protection);
     log_tier(&decision);
     log::info!(
         "hooks attached: {:?}; failed: {:?}; pins under {}",

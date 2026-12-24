@@ -182,6 +182,8 @@ pub struct GuardCoverage {
 /// How the daemon protects itself (`coverage.self_protection`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SelfProtCoverage {
+    /// `uncovered` with `hooks` listed: they run, and some of the daemon's
+    /// own BPF objects are not known to them (`tier_reasons` names them).
     pub state: ObjectState,
     /// The self-protection hooks that are attached.
     pub hooks: Vec<String>,
@@ -257,6 +259,11 @@ pub struct UserspaceDrops {
     /// store's priority queue refused, or alerts that the forward feed did
     /// not get; the store may still hold those last ones.
     pub alerts: u64,
+    /// Running processes the daemon had no room to remember. No event is
+    /// lost; later ones of such a process lack its details. Additive:
+    /// omitted when 0.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub processes_forgotten: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

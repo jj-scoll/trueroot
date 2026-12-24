@@ -1243,6 +1243,11 @@ pub struct GuardTest {
     pub _pad: u32,
 }
 
+/// Rows of `SELF_IDS`. The map is pinned, so another number replaces it at
+/// an upgrade. A restart needs the rows of the new daemon and those of the
+/// old links at once (`trueroot::self_ids`).
+pub const SELF_IDS_ROWS: u32 = 256;
+
 /// `SELF_IDS` key: one of the daemon's own BPF objects.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(C)]

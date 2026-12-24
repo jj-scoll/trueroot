@@ -408,7 +408,9 @@ healthy() {
 
 restarts() { systemctl show -p NRestarts --value trueroot.service; }
 
-# One good poll does not catch a daemon that comes up and then crashes.
+# One good poll does not catch a daemon that comes up and then crashes: 15 in
+# a row, with no restart since the first. A short bad spell, such as a feed
+# whose disk stalls, starts the 15 again, for up to 60 s after the first.
 wait_healthy() {
 	deadline=$(($(date +%s) + 60))
 	until healthy; do
@@ -416,11 +418,17 @@ wait_healthy() {
 		sleep 1
 	done
 	n=$(restarts)
+	deadline=$(($(date +%s) + 60))
 	i=0
 	while [ $i -lt 15 ]; do
 		sleep 1
-		[ -z "$stop" ] && healthy || return 1
-		i=$((i + 1))
+		[ -z "$stop" ] || return 1
+		if healthy; then
+			i=$((i + 1))
+		else
+			[ "$(restarts)" = "$n" ] && [ "$(date +%s)" -lt "$deadline" ] || return 1
+			i=0
+		fi
 	done
 	[ "$(restarts)" = "$n" ]
 }
