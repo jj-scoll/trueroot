@@ -234,6 +234,38 @@ deliberate trade-off of the Phase 1 design, not a bug. The tag catalogue is
   rejected (§6.3), and an untagged in-place `O_TRUNC` rewrite clears the
   taint (§14, owner decision 3). It is not planned to be closed.
 
+## Processes that run before the daemon
+
+At its start the daemon gives the processes that already run the tags they
+would have had (seeding). It does so as soon as its core programs are
+attached, and records every fork meanwhile, so a tree that forks all the
+time is followed to its tips. What cannot be seeded is counted: `trueroot
+status` prints a reason that starts with `running processes were not all
+seeded`, and the coverage is `degraded` until the next start.
+
+- **A process whose parent exited before seeding began looks like any
+  orphan.** `/proc` names init as its parent and nothing links it to the
+  agent it came from. It is neither tagged nor counted.
+- **Only what a process runs now is seen.** An agent that replaced itself
+  with another program before it was read is that other program. The other
+  way round, a child forked before the start is taken as a child of what
+  its parent runs now: it is tagged even if it was forked before its parent
+  ran the agent.
+- **A tree that forks faster than it can be tagged is not followed for
+  ever.** Seeding stops 2 seconds after its first pass, or after 1,000
+  rounds, and says so.
+- **Two events within one clock tick.** A process is told apart by its pid
+  and its start time in clock ticks (10 ms on most kernels). A pid that is
+  freed and used again within one tick is taken for the same process.
+- **An exec in the middle of a write.** Where a process holds tags from its
+  own exec and lacks inherited ones, the daemon reads the value and writes it
+  back with those added. What the kernel sets between the two calls (another
+  exec, the orphan mark) is lost for that process.
+- **Without a procfs of its own the daemon reads `/proc`,** where root can
+  mount something over a process's directory. A process that cannot be read
+  is counted; one whose files are replaced by plausible ones is not. The use
+  of `/proc` is itself reported as a gap.
+
 ## Handoff (reserved, audit only)
 
 - **`HANDOFF` is never set.** The tag, its policy spelling, its
