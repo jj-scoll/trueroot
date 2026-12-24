@@ -99,8 +99,12 @@ fn thaw_on(magic: i64, dirs: &[PathBuf]) -> io::Result<()> {
         }
         Ok(())
     };
-    // `and` keeps the first error, and its argument is run in any case.
-    dirs.iter().fold(Ok(()), |all, dir| all.and(thaw_one(dir)))
+    // Not `try_fold`, which would leave the rest frozen at the first error.
+    let mut result = Ok(());
+    for dir in dirs {
+        result = result.and(thaw_one(dir));
+    }
+    result
 }
 
 #[cfg(test)]
@@ -172,6 +176,26 @@ mod tests {
         assert_eq!(fs::read_to_string(&victim).unwrap(), "1\n", "link");
         let plain = fs::read_to_string(plain.join("cgroup.freeze")).unwrap();
         assert_eq!(plain, "1\n", "not on cgroup2");
+    }
+
+    #[test]
+    fn an_error_does_not_leave_the_rest_frozen() {
+        let root = tempfile::tempdir().unwrap();
+        let dirs = ["loop", "a", "is-a-dir", "b"].map(|d| root.path().join(d));
+        for dir in &dirs {
+            fs::create_dir(dir).unwrap();
+        }
+        let file = |i: usize| dirs[i].join("cgroup.freeze");
+        std::os::unix::fs::symlink("cgroup.freeze", file(0)).unwrap();
+        fs::create_dir(file(2)).unwrap();
+        for i in [1, 3] {
+            fs::write(file(i), "1\n").unwrap();
+        }
+        let e = thaw_on(fs_magic(root.path()).unwrap(), &dirs).unwrap_err();
+        assert_eq!(e.raw_os_error(), Some(libc::ELOOP), "the first error");
+        for i in [1, 3] {
+            assert_eq!(fs::read_to_string(file(i)).unwrap(), "0\n");
+        }
     }
 
     #[test]
