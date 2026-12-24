@@ -988,12 +988,13 @@ impl CatalogueCounters {
 }
 
 /// One refresh from [`catalogue::DEFAULT_PATH`] (the shipped catalogue
-/// when it is absent). Failures are logged; the kernel keeps what it had.
+/// when it is absent). A failure is logged and returned; the kernel keeps
+/// what it had.
 fn refresh_catalogue(
     r: &mut Refresher,
     maps: &mut dyn CatalogueMaps,
     counters: &CatalogueCounters,
-) {
+) -> Result<(), String> {
     let path = Path::new(catalogue::DEFAULT_PATH);
     let file = match CatalogueFile::load(path) {
         Ok((f, found)) => {
@@ -1004,15 +1005,19 @@ fn refresh_catalogue(
         }
         Err(e) => {
             log::error!("catalogue not refreshed: {e}");
-            return;
+            return Err(e.to_string());
         }
     };
     match r.refresh(&file, maps, Instant::now()) {
         Ok(c) => {
             counters.set(c);
             log::info!("catalogue applied: {} entries", c.entries.len());
+            Ok(())
         }
-        Err(e) => log::error!("catalogue not applied: {e}"),
+        Err(e) => {
+            log::error!("catalogue not applied: {e}");
+            Err(e.to_string())
+        }
     }
 }
 
@@ -1052,7 +1057,8 @@ fn spawn_refresher(
                     }
                 }
                 if let Some(m) = maps.as_mut() {
-                    refresh_catalogue(&mut r, m, &counters);
+                    // Logged; the next one is a full one.
+                    let _ = refresh_catalogue(&mut r, m, &counters);
                 }
                 next = Instant::now() + catalogue::REFRESH_INTERVAL;
             }
@@ -1134,22 +1140,31 @@ impl Seeded {
     /// a process whose fork is on record.
     fn run(pins: &PinLayout, cat_status: &CatalogueCounters) -> Self {
         let mut s = Self::new();
-        match BpfCatalogueMaps::open(&pins.maps()) {
+        let applied = match BpfCatalogueMaps::open(&pins.maps()) {
             Ok(mut m) => {
-                refresh_catalogue(&mut s.refresher, &mut m, cat_status);
+                let applied = refresh_catalogue(&mut s.refresher, &mut m, cat_status);
                 s.cat_maps = Some(m);
+                applied
             }
-            Err(e) => log::error!("catalogue maps unavailable; nothing will be tagged: {e}"),
-        }
-        s.seed = seed_running(&pins.maps(), s.refresher.current());
+            Err(e) => {
+                log::error!("catalogue maps unavailable; nothing will be tagged: {e}");
+                Err(e.to_string())
+            }
+        };
+        s.seed = seed_running(&pins.maps(), s.refresher.current(), applied);
         s
     }
 }
 
 /// Seeds running processes into the kernel's lineage maps (see `seed`).
 /// A failure is logged and in the gaps: processes started before the daemon
-/// then stay untagged until they exec.
-fn seed_running(maps: &Path, resolved: &ResolvedCatalogue) -> SeedStats {
+/// then stay untagged until they exec. `applied` is whether `resolved` is the
+/// catalogue: without one nothing matches, which looks like nothing to tag.
+fn seed_running(
+    maps: &Path,
+    resolved: &ResolvedCatalogue,
+    applied: Result<(), String>,
+) -> SeedStats {
     let recording = seed::record_forks(maps);
     let seeded = seed::seed_existing(maps, resolved);
     // Also when seeding failed: nobody empties the record after this.
@@ -1167,6 +1182,9 @@ fn seed_running(maps: &Path, resolved: &ResolvedCatalogue) -> SeedStats {
             log::error!("seed: the fork record: {e}");
             s.gaps.failed.get_or_insert(e);
         }
+    }
+    if let Err(e) = applied {
+        s.gaps.failed = Some(format!("matched against no catalogue: {e}"));
     }
     log::info!(
         "seeded {} running processes ({} fix-ups, {} tagged)",
@@ -1585,4 +1603,65 @@ fn canary_matcher(
         .map_err(|e| format!("own executable {}: {e}", exe.display()))?;
     let rounds = Arc::new(Mutex::new(canary::Rounds::new(deadline_ns)));
     Ok((rounds.clone(), canary::Matcher::new(rounds, key)))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+
+    use trueroot_common::{ArgKey, CatalogueEntry, FlagKey, InodeKey, WebUnitKey};
+
+    use super::*;
+    use crate::catalogue::CatalogueKeys;
+
+    /// Maps that the kernel refuses everything on.
+    struct Refusing;
+
+    fn refused<T>() -> io::Result<T> {
+        Err(io::Error::other("refused"))
+    }
+
+    impl CatalogueMaps for Refusing {
+        fn put_inode(&mut self, _: &InodeKey, _: &CatalogueEntry) -> io::Result<()> {
+            refused()
+        }
+        fn put_argv(&mut self, _: &ArgKey, _: &CatalogueEntry) -> io::Result<()> {
+            refused()
+        }
+        fn put_flag(&mut self, _: &FlagKey) -> io::Result<()> {
+            refused()
+        }
+        fn remove_inode(&mut self, _: &InodeKey) -> io::Result<()> {
+            refused()
+        }
+        fn remove_argv(&mut self, _: &ArgKey) -> io::Result<()> {
+            refused()
+        }
+        fn remove_flag(&mut self, _: &FlagKey) -> io::Result<()> {
+            refused()
+        }
+        fn put_web_unit(&mut self, _: &WebUnitKey, _: &CatalogueEntry) -> io::Result<()> {
+            refused()
+        }
+        fn remove_web_unit(&mut self, _: &WebUnitKey) -> io::Result<()> {
+            refused()
+        }
+        fn keys(&self) -> io::Result<CatalogueKeys> {
+            refused()
+        }
+    }
+
+    #[test]
+    fn seeding_without_the_catalogue_is_a_gap() {
+        let counters = CatalogueCounters::default();
+        let applied = refresh_catalogue(&mut Refresher::new(), &mut Refusing, &counters);
+        assert!(applied.is_err(), "nothing was applied");
+
+        let dir = tempfile::tempdir().unwrap();
+        let pins = PinLayout {
+            root: dir.path().into(),
+        };
+        let gap = Seeded::run(&pins, &counters).seed.gaps.reason().unwrap();
+        assert!(gap.contains("matched against no catalogue"), "{gap}");
+    }
 }

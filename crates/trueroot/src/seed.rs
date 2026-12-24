@@ -174,7 +174,7 @@ pub struct SeedGaps {
     pub forks_unread: bool,
     /// No procfs of its own: `/proc` was read, which root can mount over.
     pub shared_proc: bool,
-    /// Why nothing was seeded at all.
+    /// Why nothing was seeded at all, or by no catalogue.
     pub failed: Option<String>,
 }
 

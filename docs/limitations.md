@@ -242,7 +242,9 @@ attached, and records every fork meanwhile, so a tree that forks all the
 time is followed to its tips. A process that seeding knows it may have
 missed is counted: `trueroot status` prints a reason that starts with
 `running processes were not all seeded`, and the coverage is `degraded`
-until the next start. What it cannot know of is below.
+until the next start. The same line says so when the catalogue could not be
+read or applied at the start: seeding then matches no program, and is not
+repeated when a later refresh succeeds. What it cannot know of is below.
 
 - **A process whose parent exited before seeding began looks like any
   orphan.** `/proc` names init as its parent and nothing links it to the
