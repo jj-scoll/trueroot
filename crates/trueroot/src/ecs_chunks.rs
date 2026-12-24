@@ -11,7 +11,6 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
-use jiff::ToSpan;
 use jiff::civil::Date;
 
 const PREFIX: &str = "events-";
@@ -93,25 +92,23 @@ pub fn list_chunks(dir: &Path) -> io::Result<Vec<Chunk>> {
 }
 
 /// Chunks to delete, oldest first: first every non-open chunk whose day is
-/// before `today - retention_days`, then the oldest remaining non-open chunks
-/// until the total of what remains is at most `max_bytes`. The open chunk is
+/// `expired`, then the oldest remaining non-open chunks until the total of
+/// what remains is at most `max_bytes`. The open chunk is
 /// never planned, even when it alone exceeds the cap. Future-dated chunks
 /// (clock set back) are not aged out but are eligible for the cap pass.
 pub fn plan_sweep(
     chunks: &[Chunk],
     open: ChunkKey,
-    today: Date,
-    retention_days: u32,
+    expired: impl Fn(Date) -> bool,
     max_bytes: u64,
 ) -> Vec<ChunkKey> {
-    let cutoff = today.saturating_sub(i64::from(retention_days).days());
     let mut sorted: Vec<&Chunk> = chunks.iter().collect();
     sorted.sort_by_key(|c| c.key);
 
     let mut plan = Vec::new();
     let mut remaining: Vec<&Chunk> = Vec::new();
     for c in sorted {
-        if c.key != open && c.key.day < cutoff {
+        if c.key != open && expired(c.key.day) {
             plan.push(c.key);
         } else {
             remaining.push(c);
