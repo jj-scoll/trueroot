@@ -306,6 +306,11 @@ pub const SCENARIOS: &[Scenario] = &[
         run: daemon::watchdog_sees_past_covered_proc,
     },
     Scenario {
+        name: "watchdog_ignores_covered_cgroup",
+        distros: &[],
+        run: daemon::watchdog_ignores_covered_cgroup,
+    },
+    Scenario {
         name: "stale_heartbeat_fails_open_w1",
         distros: T2_LEGS,
         run: stale_heartbeat_fails_open_w1,

@@ -102,6 +102,10 @@ after a suspend.
   SIGCONT (`watchdog_thaws_daemon_cgroup`). So `systemctl freeze trueroot`
   is undone too: stop the watchdog's timer first. A freeze of `system.slice`
   holds the watchdog's own unit as well, so no pass undoes that one.
+- *Its cgroup v2 cannot be read*, because it is gone or something is mounted
+  over it: an ERROR on every pass and a coverage event at most once a minute,
+  since a freeze would not be seen. Nothing under the mount is written to
+  (`watchdog_ignores_covered_cgroup`).
 - *Traced, hung or starved of CPU*, with a heartbeat older than
   `heartbeat_timeout_s` (a traced one also when there is no heartbeat to
   read): an ERROR on every pass and a coverage event at most once a minute
@@ -112,7 +116,8 @@ after a suspend.
 - *Wrong pid file*: when the pid file does not name the process whose pid is
   in the pinned `CONFIG` map, and that process runs trueroot's executable,
   the pass judges that process and reports `tamper: pid_file_wrong`
-  (`watchdog_ignores_wrong_pid_file`).
+  (`watchdog_ignores_wrong_pid_file`). A pid file without the start time
+  counts as wrong.
 - *Unknown*: the daemon's lock is held, but its pid file names no running
   process, and neither does the map. Normal for a pass or two around a start or an exit; after 30
   passes in a row it is reported like a hang, and nothing is killed.

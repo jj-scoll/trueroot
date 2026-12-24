@@ -545,19 +545,63 @@ impl Drop for Stuck {
     }
 }
 
+/// Something mounted over a directory of the kernel's, until it is dropped.
+struct Cover {
+    at: CString,
+    from: &'static str,
+}
+
+impl Cover {
+    /// Bind-mounts the directory `from` over `at`.
+    fn new(from: &'static str, at: &str) -> Result<Self> {
+        let cover = Self {
+            at: CString::new(at)?,
+            from,
+        };
+        let source = CString::new(from)?;
+        // alma9 refuses a mount over /proc/<pid> with `EACCES`, which root
+        // gets around by turning SELinux's enforcement off.
+        const ENFORCING: &str = "/sys/fs/selinux/enforce";
+        let selinux = fs::read_to_string(ENFORCING).is_ok_and(|s| s.trim() == "1");
+        if selinux {
+            fs::write(ENFORCING, "0")?;
+        }
+        // SAFETY: NUL-terminated strings that outlive the call; a bind mount
+        // reads no type and no data.
+        let rc = unsafe {
+            libc::mount(
+                source.as_ptr(),
+                cover.at.as_ptr(),
+                std::ptr::null(),
+                libc::MS_BIND,
+                std::ptr::null(),
+            )
+        };
+        let e = std::io::Error::last_os_error();
+        if selinux {
+            fs::write(ENFORCING, "1")?;
+        }
+        ensure!(
+            rc == 0,
+            "covering {at} (SELinux was enforcing: {selinux}): {e}"
+        );
+        println!("covered {at}; SELinux enforcing: {selinux}");
+        Ok(cover)
+    }
+}
+
+impl Drop for Cover {
+    fn drop(&mut self) {
+        // SAFETY: a NUL-terminated string that outlives the call.
+        unsafe { libc::umount2(self.at.as_ptr(), libc::MNT_DETACH) };
+        let _ = fs::remove_dir_all(self.from);
+    }
+}
+
 /// B6. Something is mounted over `/proc/<daemon>` and the daemon is stopped:
 /// the watchdog looks at a procfs of its own.
 pub(super) fn watchdog_sees_past_covered_proc(ctx: &Ctx) -> Result<()> {
     const EMPTY: &str = "/run/trueroot-sp-empty";
-    /// Takes the mount away again.
-    struct Uncover(CString);
-    impl Drop for Uncover {
-        fn drop(&mut self) {
-            // SAFETY: a NUL-terminated string that outlives the call.
-            unsafe { libc::umount2(self.0.as_ptr(), libc::MNT_DETACH) };
-            let _ = fs::remove_dir(EMPTY);
-        }
-    }
     super::super::loader::remove_file_if_present(Path::new(WATCHDOG_STATE))?;
     let d = sp_begin(ctx, ENFORCE)?;
     let daemon = d.pid();
@@ -565,39 +609,58 @@ pub(super) fn watchdog_sees_past_covered_proc(ctx: &Ctx) -> Result<()> {
     signal(daemon, libc::SIGSTOP);
     wait_until("the daemon to stop", SOON, || stopped(daemon))?;
     fs::create_dir_all(EMPTY)?;
-    let uncover = Uncover(CString::new(format!("/proc/{daemon}"))?);
-    let empty = CString::new(EMPTY)?;
-    // alma9 refuses a mount here with `EACCES`, which root gets around by
-    // turning SELinux's enforcement off.
-    const ENFORCING: &str = "/sys/fs/selinux/enforce";
-    let selinux = fs::read_to_string(ENFORCING).is_ok_and(|s| s.trim() == "1");
-    if selinux {
-        fs::write(ENFORCING, "0")?;
-    }
-    // SAFETY: NUL-terminated strings that outlive the call; a bind mount
-    // reads no type and no data.
-    let rc = unsafe {
-        libc::mount(
-            empty.as_ptr(),
-            uncover.0.as_ptr(),
-            std::ptr::null(),
-            libc::MS_BIND,
-            std::ptr::null(),
-        )
-    };
-    let e = std::io::Error::last_os_error();
-    if selinux {
-        fs::write(ENFORCING, "1")?;
-    }
-    ensure!(
-        rc == 0,
-        "covering /proc/{daemon} (SELinux was enforcing: {selinux}): {e}"
-    );
-    println!("covered; SELinux enforcing: {selinux}");
+    let cover = Cover::new(EMPTY, &format!("/proc/{daemon}"))?;
     ensure!(state_in("/proc", daemon).is_none(), "not covered");
     let r = one_pass_resumes(ctx, &[Tamper::DaemonFrozen]);
-    drop(uncover);
+    drop(cover);
     drop(resume);
     r?;
+    sp_end(d)
+}
+
+/// B3. A directory is mounted over the daemon's cgroup, with a link named
+/// `cgroup.freeze` to a file that holds 1. The pass writes nothing there, and
+/// reports that it would not see a freeze.
+pub(super) fn watchdog_ignores_covered_cgroup(ctx: &Ctx) -> Result<()> {
+    const PLANTED: &str = "/run/trueroot-sp-cgroup";
+    const VICTIM: &str = "/run/trueroot-sp-victim";
+    super::super::loader::remove_file_if_present(Path::new(WATCHDOG_STATE))?;
+    let d = sp_begin(ctx, ENFORCE)?;
+    let thaw = Thaw::new(d.pid())?;
+    fs::create_dir_all(CG)?;
+    fs::write(format!("{CG}/cgroup.procs"), d.pid().to_string())?;
+    remove_dir(PLANTED)?;
+    fs::create_dir_all(PLANTED)?;
+    fs::write(VICTIM, "1\n")?;
+    std::os::unix::fs::symlink(VICTIM, format!("{PLANTED}/cgroup.freeze"))?;
+    let cover = Cover::new(PLANTED, CG)?;
+    let out = ctx.trueroot_cli(&["watchdog", "--once"]);
+    drop(cover);
+    drop(thaw);
+    let said = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    println!(
+        "watchdog: {said}\n{}",
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
+    let victim = fs::read_to_string(VICTIM)?;
+    fs::remove_file(VICTIM)?;
+    ensure!(
+        victim == "1\n",
+        "the pass wrote {victim:?} through the link"
+    );
+    ensure!(said.contains("Alert"), "want an alert, got {said:?}");
+    let e = ctx
+        .wait_event(
+            |e| {
+                coverage(e).is_some_and(|c| {
+                    c.tier_reasons
+                        .iter()
+                        .any(|r| r.contains("a freeze would not be seen"))
+                })
+            },
+            EV,
+        )
+        .context("no event about the covered cgroup")?;
+    println!("event: {}", serde_json::to_string(&e)?);
     sp_end(d)
 }
