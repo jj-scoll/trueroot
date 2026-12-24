@@ -1128,7 +1128,9 @@ impl<B: MapBackend> PolicyRuntime<B> {
                         collisions.push(w.to_string());
                     } else {
                         log::warn!("policy {}: {w}", origin.display());
-                        if left_out_of(w).is_some() {
+                        if left_out_of(w).is_some()
+                            || matches!(w, Warning::UntaggedPathSkipped { .. })
+                        {
                             left_out.push(w.to_string());
                         }
                     }
@@ -1178,7 +1180,7 @@ impl<B: MapBackend> PolicyRuntime<B> {
                 s.collision = self.collision;
                 s.untagged_entries = self.untagged_entries;
                 // An applied policy that excluded colliding inodes, or left
-                // out its egress rules or what did not fit the maps, is
+                // out its egress rules, a decoy or what did not fit, is
                 // still reported, so the loss of protection is not silent.
                 let mut lost = Vec::new();
                 if !collisions.is_empty() {

@@ -481,3 +481,18 @@ fn objects_that_do_not_fit_are_left_out_and_reported() {
         assert!(cov.reason.contains("4 object(s)"), "{what}: {cov:?}");
     }
 }
+
+/// A decoy that audits nothing is reported; the policy is in force.
+#[test]
+fn a_decoy_that_is_left_out_is_reported() {
+    let t = tempfile::tempdir().unwrap();
+    let file = t.path().join("elsewhere");
+    fs::write(&file, "").unwrap();
+    let src = format!(
+        "{}[[rule]]\nid = \"decoy\"\nobject_class = \"x\"\nuntagged_paths = [{file:?}]\n\
+         action = \"deny\"\n",
+        class_x("\"/nonexistent-trueroot-test/\"", "")
+    );
+    let (err, _) = applied(&start_with_capacity(t.path(), &src, 4096));
+    assert!(err.contains("untagged_paths entry"), "{err}");
+}

@@ -739,9 +739,10 @@ lines (`lineage.burst`). It never denies.
     a place that only root can write it refuses the policy; elsewhere it is
     reported in the same way and guarded from the first apply after the
     file exists.
-  - An `untagged_paths` entry in a place that others than root can write,
-    and that leads to a file its class does not cover or another rule
-    already names, audits nothing, with a warning in the log.
+  - An `untagged_paths` entry that leads to a file its class does not
+    cover, or that another rule already names, audits nothing. It never
+    refuses the policy: `policy check` prints a warning and
+    `policy.last_error` names the entry.
 - **The time to load a policy grows with the files its patterns match.**
   Every match is looked up on disk, also those that then get no row.
 - **The default AGENT rules stay audit.** K3 (`docs/spikes/k3.md`, outcome

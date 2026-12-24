@@ -36,6 +36,8 @@ struct FakeResolver {
     parents: BTreeMap<PathBuf, InodeKey>,
     /// Path -> the path with every symlink resolved.
     canon: BTreeMap<PathBuf, PathBuf>,
+    /// Directories others than root can write to.
+    open: Vec<PathBuf>,
 }
 
 impl FakeResolver {
@@ -54,6 +56,10 @@ impl FakeResolver {
     }
     fn canon(mut self, path: &str, target: &str) -> Self {
         self.canon.insert(path.into(), target.into());
+        self
+    }
+    fn open(mut self, dir: &str) -> Self {
+        self.open.push(dir.into());
         self
     }
     fn shared_ino_exe(mut self, name: &str, keys: &[InodeKey]) -> Self {
@@ -107,6 +113,9 @@ impl Resolver for FakeResolver {
     }
     fn canonical(&self, path: &Path) -> PathBuf {
         self.canon.get(path).cloned().unwrap_or_else(|| path.into())
+    }
+    fn root_only(&self, path: &Path) -> bool {
+        !self.open.iter().any(|dir| path.starts_with(dir))
     }
     fn exe(&self, name: &str) -> Vec<InodeKey> {
         self.exes.get(name).cloned().unwrap_or_default()
@@ -5695,25 +5704,42 @@ fn untagged_rule_excepts_trueroot() {
     assert_eq!(c.warnings, vec![]);
 }
 
-/// U8: a decoy its class does not cover is an error; one that does not
-/// exist is a warning, and the rest of the policy compiles.
+fn decoy_skipped(rule: &str, path: &str, what: &'static str) -> Warning {
+    Warning::UntaggedPathSkipped {
+        rule: rule.into(),
+        path: path.into(),
+        what,
+    }
+}
+
+/// U8: a decoy its class does not cover, or that does not exist, is a
+/// warning, and the rest of the policy compiles.
 #[test]
-fn untagged_path_outside_class_refused() {
+fn untagged_path_outside_class_is_left_out() {
     let r = decoy_resolver()
         .path("/elsewhere/a", &[ik(12)])
         .parent("/elsewhere/a#12", ik(20));
-    let src = decoy_src(&decoy_rule("").replace("\"/d/a\"", "\"/elsewhere/a\""));
-    match compile(&parse_ok(&src), &r) {
-        Err(PolicyError::Check(errs)) => assert_eq!(
-            errs,
-            vec![CheckError::UntaggedPathOutsideClass {
-                rule: "decoy".into(),
-                path: "/elsewhere/a".into(),
-                class: "d".into()
-            }]
-        ),
-        other => panic!("{other:?}"),
-    }
+    let rule = decoy_rule("").replace("\"/d/a\"", "\"/elsewhere/a\"");
+    let c = compile2(&format!("{DECOY_CLASS}{rule}{DECOY_TAGGED}"), &r);
+    let what = "not a file its object_class covers";
+    assert_eq!(
+        c.warnings,
+        vec![decoy_skipped("decoy", "/elsewhere/a", what)]
+    );
+    assert!(c.untagged_obj.is_empty());
+    assert_eq!(c.dir_class, vec![(ik(10), dc(class_for(&c, "d"), 1))]);
+}
+
+/// The same for a decoy in a directory of its class that a file entry of
+/// another class reaches as well.
+#[test]
+fn a_decoy_another_class_also_names_is_left_out() {
+    let r = decoy_resolver().path("/w/a", &[ik(11)]).open("/w");
+    let other = class2("w", "hook = \"file_open\"", "\"/w/a\"", "");
+    let c = compile2(&format!("{DECOY_CLASS}{other}{}", decoy_rule("")), &r);
+    let what = "not a file its object_class covers";
+    assert_eq!(c.warnings, vec![decoy_skipped("decoy", "/d/a", what)]);
+    assert!(c.untagged_obj.is_empty());
 }
 
 #[test]
@@ -5734,21 +5760,23 @@ fn untagged_path_missing_warns() {
     assert_eq!(c.dir_class, vec![(ik(10), dc(class_for(&c, "d"), 1))]);
 }
 
-/// Two rules that name one inode: the kernel map holds one rule per inode.
+/// Two rules that name one inode, by one path or by two: the kernel map
+/// holds one rule per inode, and the first keeps it.
 #[test]
-fn untagged_inode_in_two_rules_refused() {
-    let second = decoy_rule("").replace("id = \"decoy\"", "id = \"decoy2\"");
-    let src = decoy_src(&format!("{}{second}", decoy_rule("")));
-    match compile(&parse_ok(&src), &decoy_resolver()) {
-        Err(PolicyError::Check(errs)) => assert_eq!(
-            errs,
-            vec![CheckError::UntaggedPathInTwoRules {
-                path: "/d/a".into(),
-                first: "decoy".into(),
-                second: "decoy2".into()
-            }]
-        ),
-        other => panic!("{other:?}"),
+fn untagged_inode_in_two_rules_is_the_first_ones() {
+    let r = decoy_resolver()
+        .path("/d/b", &[ik(11)])
+        .parent("/d/b#11", ik(10));
+    for path in ["/d/a", "/d/b"] {
+        let second = decoy_rule("")
+            .replace("id = \"decoy\"", "id = \"decoy2\"")
+            .replace("/d/a", path);
+        let c = compile2(&format!("{DECOY_CLASS}{}{second}", decoy_rule("")), &r);
+        assert_eq!(
+            c.warnings,
+            vec![decoy_skipped("decoy2", path, "a file another rule names")]
+        );
+        assert_eq!(c.untagged_obj, vec![(ik(11), decoy_entry(&c, "decoy", 0))]);
     }
 }
 
@@ -6001,6 +6029,15 @@ fn root_only_needs_every_directory_above_to_be_roots() {
     assert!(r.root_only(Path::new("/etc/x")));
     assert!(!r.root_only(&t.path().join("x")));
     assert!(!r.root_only(Path::new("/no/such/x")));
+    // A link leads where its target's directory lets others decide.
+    let link = ["/", "/etc", "/run"]
+        .iter()
+        .flat_map(|dir| std::fs::read_dir(dir).unwrap().flatten())
+        .find(|e| e.file_type().is_ok_and(|t| t.is_symlink()))
+        .expect("a link in a directory of root's")
+        .path();
+    assert!(!r.root_only(&link), "{link:?}");
+    assert!(!r.root_only(&link.join("")), "{link:?}/");
     assert_eq!(r.home_of(&t.path().join("a/b")), Some(t.path()));
     assert_eq!(r.home_of(Path::new("/etc/x")), None);
 }

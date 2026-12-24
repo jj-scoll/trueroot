@@ -61,7 +61,7 @@ pub trait Resolver {
     fn home_of(&self, _path: &Path) -> Option<&Path> {
         None
     }
-    /// Whether only root can add or replace `path`. Defaults to true, for
+    /// Whether only root decides what is at `path`. Defaults to true, for
     /// resolvers without a filesystem.
     fn root_only(&self, _path: &Path) -> bool {
         true
@@ -313,12 +313,16 @@ impl Resolver for FsResolver {
     }
 
     /// True if every directory above `path` is root's and writable by no one
-    /// else, with no link among them (whose target could be anyone's).
+    /// else, with no link among them or at `path` (whose target could be
+    /// anyone's).
     fn root_only(&self, path: &Path) -> bool {
-        path.ancestors().skip(1).all(|dir| {
-            fs::symlink_metadata(dir)
-                .is_ok_and(|m| m.is_dir() && m.uid() == 0 && m.mode() & 0o022 == 0)
-        })
+        // Without a trailing slash, which would follow the link.
+        let path = path.components().as_path();
+        !path.is_symlink()
+            && path.ancestors().skip(1).all(|dir| {
+                fs::symlink_metadata(dir)
+                    .is_ok_and(|m| m.is_dir() && m.uid() == 0 && m.mode() & 0o022 == 0)
+            })
     }
 
     fn exe(&self, name: &str) -> Vec<InodeKey> {
@@ -582,7 +586,7 @@ fn is_literal(entry: &str) -> bool {
 }
 
 /// Whether `path` is the operator's doing: outside every home, where only
-/// root can add it.
+/// root decides what it is.
 fn is_roots(r: &dyn Resolver, path: &Path) -> bool {
     r.home_of(path).is_none() && r.root_only(path)
 }
@@ -1000,8 +1004,10 @@ pub fn compile_with(
     // Issue #83 (B2): each untagged rule's decoys, by rule id. A decoy must
     // be a regular file its rule's own class covers (an `OBJ_CLASS` entry
     // of that class, or a directory of it the walk reaches), so that
-    // `policy check` and coverage describe it; one that does not exist
-    // here is a warning. The kernel map holds one rule per inode.
+    // `policy check` and coverage describe it, and the kernel map holds one
+    // rule per inode. A decoy is a warning if it does not exist or either
+    // does not hold: the rest of the host decides that too, and a decoy
+    // only audits, so it never refuses the policy.
     let mut untagged: BTreeMap<InodeKey, (&str, PathBuf)> = BTreeMap::new();
     let mut by_id: Vec<_> = p
         .rule
@@ -1024,48 +1030,26 @@ pub fn compile_with(
                     Some(row) => row.cid == cid && row.rank != Rank::Excluded,
                     None => walk(&at) == Some(cid),
                 };
-                // Only what root alone decides can refuse the policy; else
-                // the decoy is left out.
                 let skipped = |what| Warning::UntaggedPathSkipped {
                     rule: rule.id.clone(),
                     path: path.clone(),
                     what,
                 };
-                let roots = is_roots(r, &at);
-                let collided = !objs.shared.is_empty() || !dirs.shared.is_empty();
-                if !covered && (!roots || collided) {
-                    warnings.push(skipped("not a file its object_class covers"));
-                    continue;
-                }
                 if !covered {
-                    errs.push(CheckError::UntaggedPathOutsideClass {
-                        rule: rule.id.clone(),
-                        path: path.clone(),
-                        class: rule.object_class.clone(),
-                    });
+                    warnings.push(skipped("not a file its object_class covers"));
                     continue;
                 }
                 match untagged.entry(key) {
                     Entry::Vacant(v) => {
                         v.insert((rule.id.as_str(), at));
                     }
-                    Entry::Occupied(o) if o.get().0 != rule.id && !roots => {
-                        warnings.push(skipped("a file another rule names"));
-                    }
                     Entry::Occupied(o) if o.get().0 != rule.id => {
-                        errs.push(CheckError::UntaggedPathInTwoRules {
-                            path: path.clone(),
-                            first: o.get().0.to_string(),
-                            second: rule.id.clone(),
-                        });
+                        warnings.push(skipped("a file another rule names"));
                     }
                     Entry::Occupied(_) => {}
                 }
             }
         }
-    }
-    if !errs.is_empty() {
-        return Err(PolicyError::Check(errs));
     }
     // The suffix rows, added below, share `NAMED`.
     let suffix_rows: usize = p

@@ -154,25 +154,6 @@ pub enum CheckError {
     UntaggedPathNotExplicit { rule: String, path: String },
     #[error("{count} untagged_paths in all; the kernel holds at most {max}")]
     TooManyUntaggedPaths { count: usize, max: usize },
-    /// From `compile`: a decoy must be a regular file the rule's own class
-    /// covers, so that `policy check` and coverage describe it.
-    #[error(
-        "rule {rule:?} untagged_paths entry {path:?} is not a file object_class {class:?} covers"
-    )]
-    UntaggedPathOutsideClass {
-        rule: String,
-        path: String,
-        class: String,
-    },
-    /// From `compile`: the kernel map holds one rule per decoy inode.
-    #[error(
-        "untagged_paths entry {path:?} names a file rule {first:?} already names (rule {second:?})"
-    )]
-    UntaggedPathInTwoRules {
-        path: String,
-        first: String,
-        second: String,
-    },
     #[error("object_class {class:?} has {count} rules; the kernel holds at most {max} per class")]
     TooManyRules {
         class: String,
@@ -286,9 +267,9 @@ pub enum Warning {
     ParentAllowUnresolved { exe: String },
     #[error("rule {rule:?} untagged_paths entry {path:?} does not exist; it audits nothing")]
     UntaggedPathMissing { rule: String, path: String },
-    /// As [`CheckError::UntaggedPathOutsideClass`] and
-    /// [`CheckError::UntaggedPathInTwoRules`], for a path that not only root
-    /// can change.
+    /// A decoy must be a regular file the rule's own class covers, so that
+    /// `policy check` and coverage describe it, and the kernel map holds one
+    /// rule per decoy inode.
     #[error("rule {rule:?} untagged_paths entry {path:?} is {what}; it audits nothing")]
     UntaggedPathSkipped {
         rule: String,
