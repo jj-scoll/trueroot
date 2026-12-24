@@ -113,14 +113,15 @@ fn drain(flows: &mut HashMap<MapData, FlowKey, FlowVal>) -> Vec<RawNetConn> {
 }
 
 /// Sends `rows`, just drained, once the ring reader has handed over every
-/// record from before this call. The exec of the program that connected is
-/// one of them, and so is the exit of the pid's last holder: a row that
-/// overtook them would be named after the program or process from before.
+/// exec, fork and exit record from before this call. The exec of the program
+/// that connected is one of them, and so is the exit of the pid's last holder:
+/// a row that overtook them would be named after the program or process from
+/// before.
 /// After `limit`, or at a stop, the rows go as [`op::FLOW_ROW_LATE`], which
 /// names nobody.
 ///
 /// A full raw channel blocks; a closed one ends it.
-fn deliver(
+pub(crate) fn deliver(
     mut rows: Vec<RawNetConn>,
     raw: &SyncSender<Vec<u8>>,
     ring_read_ns: &AtomicU64,
