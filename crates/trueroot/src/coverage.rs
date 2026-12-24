@@ -782,8 +782,8 @@ pub fn snapshot_from_status(
             // store refused, and alerts the forward feed did not get (rate,
             // full, closed, stuck write, write errors; the store may still hold
             // those).
-            // Coverage lines are never counted in either; the store has
-            // `dropped_coverage` for them, in `status.json` only.
+            // Coverage lines are never counted in either; the store and
+            // each feed have `dropped_coverage` for them, in the status only.
             alerts: status
                 .pipeline
                 .queue_dropped_alerts

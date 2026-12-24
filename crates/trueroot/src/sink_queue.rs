@@ -24,9 +24,15 @@ use crate::store::is_telemetry;
 /// A single write under way for longer than this is stuck, not slow.
 pub const STALL_AFTER: Duration = Duration::from_secs(2);
 
-/// A full queue whose oldest event has waited longer than this belongs to a
-/// feed that does not keep up, however short each write is.
+/// How long a feed may hold its caller back, in all, until it has caught up:
+/// written everything that was queued. One that needs more does not keep up,
+/// however short each write is.
 pub const BEHIND_AFTER: Duration = Duration::from_secs(10);
+
+/// What a stop gives a feed to write its queue and close its file. The feeds
+/// stop one after the other, within the 90 s that systemd gives a service by
+/// default (45 s on Fedora).
+pub const STOP_AFTER: Duration = Duration::from_secs(5);
 
 /// What a [`QueuedSink`] holds, and how long it holds the caller back.
 #[derive(Clone, Copy, Debug)]
@@ -39,6 +45,8 @@ pub struct Limits {
     pub stall: Duration,
     /// See [`BEHIND_AFTER`].
     pub behind: Duration,
+    /// See [`STOP_AFTER`].
+    pub stop: Duration,
 }
 
 /// Events other than telemetry that fit on top of a full queue, and their
@@ -101,7 +109,6 @@ struct Queued {
     event: Box<Event>,
     bytes: usize,
     telemetry: bool,
-    since: Instant,
 }
 
 #[derive(Default)]
@@ -111,8 +118,12 @@ struct Queue {
     bytes: usize,
     /// How many of `events` are telemetry.
     telemetry: usize,
+    /// How long the caller has waited for room since the queue was last empty.
+    waited: Duration,
+    /// An event is being written; whether it is a coverage event.
+    under_way: Option<bool>,
     closed: bool,
-    /// The writer has written everything and is gone.
+    /// The writer has written everything and closed the sink.
     done: bool,
 }
 
@@ -130,11 +141,11 @@ impl Queue {
         Some(q)
     }
 
-    fn remove_newest_telemetry(&mut self) -> Option<Queued> {
+    fn remove_oldest_telemetry(&mut self) -> Option<Queued> {
         if self.telemetry == 0 {
             return None;
         }
-        let at = self.events.iter().rposition(|q| q.telemetry)?;
+        let at = self.events.iter().position(|q| q.telemetry)?;
         self.remove(at)
     }
 }
@@ -168,6 +179,7 @@ impl Shared {
         let mut q = self.lock();
         loop {
             let Some(next) = q.remove(0) else {
+                q.waited = Duration::ZERO;
                 if q.closed {
                     break;
                 }
@@ -178,6 +190,7 @@ impl Shared {
             if q.events.len() <= self.limits.depth / 2 && q.bytes <= self.limits.bytes / 2 {
                 self.stats.behind.store(false, Ordering::Relaxed);
             }
+            q.under_way = Some(is_coverage(&next.event));
             *self.writing() = Some(Instant::now());
             drop(q);
             self.room.notify_one();
@@ -190,9 +203,14 @@ impl Shared {
             }
             *self.writing() = None;
             q = self.lock();
+            q.under_way = None;
         }
-        q.done = true;
         drop(q);
+        // Closing a file can block as a write can: a stop waits for `done`.
+        if catch_unwind(AssertUnwindSafe(move || drop(inner))).is_err() {
+            log::error!("{}: the sink panicked when it was closed", self.name);
+        }
+        self.lock().done = true;
         self.room.notify_one();
     }
 
@@ -204,15 +222,15 @@ impl Shared {
     }
 
     /// Counts an event that does not reach the sink.
-    fn lost(&self, event: &Event) {
-        if event.event.action == "coverage" {
+    fn lost(&self, coverage: bool) {
+        if coverage {
             self.stats.dropped_coverage.fetch_add(1, Ordering::Relaxed);
             return;
         }
         let n = self.stats.dropped_queue.fetch_add(1, Ordering::Relaxed) + 1;
         if n % 1024 == 1 {
             log::warn!(
-                "{}: the feed is stuck or too far behind, event dropped ({n} so far)",
+                "{}: the feed is stuck or too slow, event dropped ({n} so far)",
                 self.name
             );
         }
@@ -230,45 +248,36 @@ impl Shared {
         q.events.is_empty() || (q.events.len() < events && q.bytes + bytes <= room)
     }
 
-    /// How long until the write under way counts as stuck; `None` when it
-    /// does. A stop, begun at `stop`, counts from there.
-    fn write_patience(&self, stop: Option<Instant>) -> Option<Duration> {
-        let since = self.writing().map(|t| stop.map_or(t, |s| t.max(s)));
-        let spent = since.map_or(Duration::ZERO, |t| t.elapsed());
-        self.limits
-            .stall
-            .checked_sub(spent)
-            .filter(|d| !d.is_zero())
-    }
-
     /// How long a full queue is worth waiting for; `None` when the feed is
-    /// stuck or too far behind.
+    /// stuck or does not keep up.
     fn patience(&self, q: &Queue) -> Option<Duration> {
-        let waited = q
-            .events
-            .front()
-            .map_or(Duration::ZERO, |q| q.since.elapsed());
-        let left = self.limits.behind.checked_sub(waited)?;
-        Some(left.min(self.write_patience(None)?)).filter(|d| !d.is_zero())
+        let writing = self.writing().map_or(Duration::ZERO, |t| t.elapsed());
+        let write = self.limits.stall.checked_sub(writing)?;
+        let left = self.limits.behind.checked_sub(q.waited)?.min(write);
+        Some(left).filter(|d| !d.is_zero())
     }
+}
+
+fn is_coverage(e: &Event) -> bool {
+    e.event.action == "coverage"
 }
 
 /// Writes to `inner` from a thread of its own, through a bounded queue.
 ///
-/// A full queue holds the caller back while the sink keeps up, so a slow disk
-/// loses nothing here and the pipeline's own limits apply. The sink no longer
-/// keeps up once the write under way is older than `stall`, or the oldest
-/// event in the queue older than `behind`. Then an event that finds no room is
-/// dropped and counted instead: telemetry first, also telemetry that is
-/// queued when the new event is an alert. A stuck write so costs the caller at
-/// most `stall`, a slow sink at most `behind`, until it has caught up.
+/// A full queue holds the caller back at first, so a burst that the sink works
+/// off in time loses nothing here. Once the write under way is older than
+/// `stall`, or the caller has waited `behind` in all since the queue was last
+/// empty, an event that finds no room is dropped and counted instead: telemetry
+/// first, the oldest that is queued when the new event is an alert. So a stuck
+/// write costs the caller at most `stall`, and a slow sink at most `behind`
+/// until it has caught up, however long that takes.
 ///
 /// What is lost counts in [`EcsStats::dropped_queue`], a coverage event in
 /// [`EcsStats::dropped_coverage`].
 ///
-/// Dropping it writes what is queued first, as long as no write takes `stall`
-/// from then on. Behind one that does the queue is counted as lost, and the
-/// thread is left to its write.
+/// Dropping it writes what is queued and closes the sink, for at most `stop`.
+/// Then the rest counts as lost, with the event being written (which can still
+/// arrive), and the thread is left behind.
 pub struct QueuedSink {
     shared: Arc<Shared>,
     keep: EventFilter,
@@ -324,25 +333,26 @@ impl EventSink for QueuedSink {
         while !sh.fits(&q, telemetry, bytes) {
             let Some(left) = sh.patience(&q) else {
                 sh.stats.behind.store(true, Ordering::Relaxed);
-                if !telemetry && let Some(old) = q.remove_newest_telemetry() {
-                    sh.lost(&old.event);
+                if !telemetry && q.remove_oldest_telemetry().is_some() {
+                    sh.lost(false);
                     continue;
                 }
                 drop(q);
-                sh.lost(event);
+                sh.lost(is_coverage(event));
                 return Ok(());
             };
+            let begun = Instant::now();
             q = sh
                 .room
                 .wait_timeout(q, left)
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
+            q.waited += begun.elapsed();
         }
         q.push(Queued {
             event: Box::new(event.clone()),
             bytes,
             telemetry,
-            since: Instant::now(),
         });
         drop(q);
         sh.work.notify_one();
@@ -358,17 +368,23 @@ impl Drop for QueuedSink {
         q.closed = true;
         sh.work.notify_one();
         while !q.done {
-            let Some(left) = sh.write_patience(Some(begun)) else {
+            let left = sh.limits.stop.saturating_sub(begun.elapsed());
+            if left.is_zero() {
+                let under_way = q.under_way.take();
                 log::error!(
-                    "{}: stopped while a write is stuck; {} queued events are lost",
+                    "{}: not done {:?} after the stop; {} events count as lost",
                     sh.name,
-                    q.events.len()
+                    sh.limits.stop,
+                    q.events.len() + usize::from(under_way.is_some())
                 );
+                if let Some(coverage) = under_way {
+                    sh.lost(coverage);
+                }
                 while let Some(e) = q.remove(0) {
-                    sh.lost(&e.event);
+                    sh.lost(is_coverage(&e.event));
                 }
                 return;
-            };
+            }
             q = sh
                 .room
                 .wait_timeout(q, left)

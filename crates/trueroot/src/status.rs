@@ -123,7 +123,7 @@ pub struct EcsStatus {
     pub dropped_full: u64,
     pub dropped_closed: u64,
     /// Lines that found the feed's queue full while a write was stuck or the
-    /// feed too far behind, or that waited there at such a stop.
+    /// feed too slow, or that a stop did not get written in time.
     pub dropped_queue: u64,
     /// Coverage events refused the same way. Not in [`Self::dropped`], nor in
     /// the coverage event's drop counters.

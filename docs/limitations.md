@@ -2050,14 +2050,16 @@ number. Alerts come first: the oldest queued telemetry makes room for them.
   disk or mount that hangs or crawls, the ECS file and the forward feed each
   wait on a thread of their own, behind a queue of 8192 events and room for
   1024 alerts more ([memory](#memory-of-the-queues)). A full queue holds the
-  pipeline back at first, so that a backlog arrives whole. Once one write has
-  taken 2 s, or the oldest event in the queue has waited 10 s, events are
-  dropped from that feed instead, telemetry before alerts, and counted in its
-  `dropped_queue` (coverage `degraded`); lost coverage events are counted in
-  `dropped_coverage`. `status` says `STUCK` and exits 1, until the write
-  returns or a feed that was too slow has worked off half its queue. What is
-  queued is written then. A stop writes the queue too, as long as no write
-  takes 2 s; else what is queued is counted, logged as lost and given up. The
+  pipeline back at first, so that a short backlog arrives whole. Once one
+  write has taken 2 s, or the feed has held the pipeline back for 10 s in all
+  since its queue was last empty, events are dropped from that feed instead
+  and counted in its `dropped_queue` (coverage `degraded`). Telemetry goes
+  first: for an alert the oldest that is queued. Lost coverage events are
+  counted in `dropped_coverage`. `status` says `STUCK` and exits 1, until the
+  write returns or a feed that was too slow has worked off half its queue.
+  What is queued is written then. A stop gives each feed 5 s to write its
+  queue and close its file. What is left then is given up: it is counted and
+  its number logged, with the event being written, which can still arrive. The
   event store has its own queue and limits. With the default paths it shares
   `/var` with the ECS file, so a freeze there stops both. A daemon that starts
   while the file system is frozen waits for it as a whole: it opens the feeds'

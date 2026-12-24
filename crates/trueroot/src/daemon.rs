@@ -52,7 +52,7 @@ use crate::response::skips::ForkSkips;
 use crate::secure;
 use crate::seed::{self, SeedMaps, SeedProc, SeedRecord, SeedStats};
 use crate::sink::{EcsSink, EcsStats};
-use crate::sink_queue::{BEHIND_AFTER, Limits, QueuedSink, STALL_AFTER};
+use crate::sink_queue::{BEHIND_AFTER, Limits, QueuedSink, STALL_AFTER, STOP_AFTER};
 use crate::status::{
     CatalogueStatus, EcsStatus, EnforcementStatus, PipelineStatus, ResponseStatus, ScannerStatus,
     SigmaStatus, Status, StatusFile, StoreStatus,
@@ -90,6 +90,7 @@ pub const FEED: Limits = Limits {
     bytes: 48 << 20,
     stall: STALL_AFTER,
     behind: BEHIND_AFTER,
+    stop: STOP_AFTER,
 };
 
 /// `--test-alloc-balloon` waits this long before it allocates, so a VM

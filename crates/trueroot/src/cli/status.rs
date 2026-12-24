@@ -447,11 +447,12 @@ fn feed_unhealthy(e: &EcsStatus) -> bool {
 /// The state line of one JSON-lines feed (`ecs`, `forward`).
 fn render_feed(out: &mut String, name: &str, e: &EcsStatus) {
     let counters = format!(
-        "dropped rate {}, full {}, closed {}, queue {}, write errors {}; chunks deleted {}",
+        "dropped rate {}, full {}, closed {}, queue {}, coverage {}, write errors {}; chunks deleted {}",
         e.dropped_rate,
         e.dropped_full,
         e.dropped_closed,
         e.dropped_queue,
+        e.dropped_coverage,
         e.write_errors,
         e.chunks_deleted
     );
