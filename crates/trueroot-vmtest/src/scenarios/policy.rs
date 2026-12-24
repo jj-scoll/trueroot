@@ -46,6 +46,11 @@ pub const SCENARIOS: &[Scenario] = &[
         policy_loads_past_map_capacity,
     ),
     s(
+        "links_of_others_change_no_class",
+        T2_LEGS,
+        links_of_others_change_no_class,
+    ),
+    s(
         "names_that_are_not_utf8_blind_nothing",
         &[],
         names_that_are_not_utf8_blind_nothing,
@@ -401,31 +406,58 @@ fn policy_loads_past_map_capacity(ctx: &Ctx) -> Result<()> {
         remove_dir(ROOM_KEY_DIR)
     };
     // What an earlier run that was cut short left.
-    let _ = sh_in("/bin/sh", &format!("userdel {ROOM_USER}"))?;
     clean()?;
-    let (_, code, err) = sh_in(
-        "/bin/sh",
-        &format!("useradd -M -d {ROOM_HOME} -s /usr/sbin/nologin {ROOM_USER}"),
-    )?;
-    ensure!(code == 0, "useradd exited {code}: {err}");
-    let ran = room_loads(ctx);
-    let (_, code, err) = sh_in("/bin/sh", &format!("userdel {ROOM_USER}"))?;
+    let ran = with_users(&[(ROOM_USER, ROOM_HOME)], |ids| room_loads(ctx, ids[0]));
     let cleaned = clean();
     ran?;
-    ensure!(code == 0, "userdel exited {code}: {err}");
     cleaned
 }
 
-fn room_loads(ctx: &Ctx) -> Result<()> {
+/// Adds users, each a name and a home that is not created, calls `run` with
+/// their uids and gids, and removes them.
+fn with_users(users: &[(&str, &str)], run: impl FnOnce(&[(u32, u32)]) -> Result<()>) -> Result<()> {
+    let remove = || -> Result<Vec<String>> {
+        let mut failed = Vec::new();
+        for (user, _) in users {
+            let (_, code, err) = sh_in("/bin/sh", &format!("userdel {user}"))?;
+            if code != 0 {
+                failed.push(format!("userdel {user} exited {code}: {err}"));
+            }
+        }
+        Ok(failed)
+    };
+    let add = || -> Result<Vec<(u32, u32)>> {
+        for (user, home) in users {
+            let (_, code, err) = sh_in(
+                "/bin/sh",
+                &format!("useradd -M -d {home} -s /usr/sbin/nologin {user}"),
+            )?;
+            ensure!(code == 0, "useradd {user} exited {code}: {err}");
+        }
+        let passwd = fs::read_to_string("/etc/passwd")?;
+        let ids = users.iter().map(|(user, _)| {
+            let fields: Vec<&str> = passwd
+                .lines()
+                .map(|l| l.split(':').collect::<Vec<_>>())
+                .find(|f| f[0] == *user)
+                .context("no passwd entry for the user just added")?;
+            let (uid, gid) = (fields[2].parse()?, fields[3].parse()?);
+            ensure!(uid >= 1000, "{user} has uid {uid}, so no home");
+            Ok((uid, gid))
+        });
+        ids.collect()
+    };
+    // Of an earlier run that was cut short.
+    let _ = remove()?;
+    let ran = add().and_then(|ids| run(&ids));
+    let failed = remove()?;
+    ran?;
+    ensure!(failed.is_empty(), "{}", failed.join("; "));
+    Ok(())
+}
+
+fn room_loads(ctx: &Ctx, (uid, gid): (u32, u32)) -> Result<()> {
     const CFG: &str = "enforce_enabled = true\n";
-    let passwd = fs::read_to_string("/etc/passwd")?;
-    let user: Vec<&str> = passwd
-        .lines()
-        .map(|l| l.split(':').collect::<Vec<_>>())
-        .find(|f| f[0] == ROOM_USER)
-        .context("no passwd entry for the user just added")?;
-    let (uid, gid): (u32, u32) = (user[2].parse()?, user[3].parse()?);
-    ensure!(uid >= 1000, "{ROOM_USER} has uid {uid}, so no home");
     for dir in ["found", "tree"] {
         let dir = format!("{ROOM_HOME}/{dir}");
         fs::create_dir_all(&dir)?;
@@ -450,7 +482,7 @@ fn room_loads(ctx: &Ctx) -> Result<()> {
 
     // Everything fits: both classes read enforce, or the rest says nothing.
     let mut d = begin(ctx, CFG, Some(ROOM_POLICY))?;
-    let g = room_generation(ctx, "start")?;
+    let g = policy_generation(ctx, "start")?;
     room_guarded(ctx, "start", g, &[])?;
     let file = format!("{WORK}/room.toml");
     write(&file, ROOM_POLICY)?;
@@ -484,13 +516,13 @@ fn room_loads(ctx: &Ctx) -> Result<()> {
             fresh()?;
         }
         d = start_ready(ctx, CFG, &[])?.0;
-        let g = room_generation(ctx, when)?;
+        let g = policy_generation(ctx, when)?;
         room_guarded(ctx, when, g, &["room-found", "room-tree"])?;
     }
     end(d)
 }
 
-fn room_generation(ctx: &Ctx, when: &str) -> Result<u64> {
+fn policy_generation(ctx: &Ctx, when: &str) -> Result<u64> {
     let policy = ctx.status_json()?["policy"].take();
     println!("{when}: policy {policy}");
     policy["generation"]
@@ -582,6 +614,223 @@ fn room_guarded(ctx: &Ctx, when: &str, g: u64, cut: &[&str]) -> Result<()> {
         read(&format!("{ROOM_HOME}/found/{ROOM_FIRST}"), true)?;
         read(&format!("{ROOM_HOME}/found/{ROOM_LAST}"), false)?;
     }
+    Ok(())
+}
+
+/// Homes of two users and a directory of root's, all on the `/run` tmpfs, as
+/// a hard link needs one filesystem (and see [`LT_PMSH`]).
+const LINKS: &str = "/run/trueroot-links";
+const LINKS_OWNER: &str = "trueroot-owner";
+const LINKS_OTHER: &str = "trueroot-other";
+const PROTECTED_HARDLINKS: &str = "/proc/sys/fs/protected_hardlinks";
+
+/// One class with files by name and by directory, less what it excludes, and
+/// one over directories that each user fills.
+const LINKS_POLICY: &str = r#"version = 2
+
+[[object_class]]
+id = "links-drop"
+hook = "file_open"
+paths = ["/run/trueroot-links/*/drop/*"]
+
+[[object_class]]
+id = "links-private"
+hook = "file_open"
+paths = [
+    "/run/trueroot-links/held/key",
+    "/run/trueroot-links/owner/named",
+    "/run/trueroot-links/*/private/",
+    "~/notes/*",
+]
+exclude = ["*.pub"]
+
+[[rule]]
+id = "audit.links-drop"
+object_class = "links-drop"
+tags = ["AGENT"]
+action = "deny"
+
+[[rule]]
+id = "enforce.links-private"
+object_class = "links-private"
+tags = ["AGENT"]
+action = "deny"
+mode = "enforce"
+"#;
+
+/// The owner's files below [`LINKS`], and whether an agent is denied them.
+const LINKS_FILES: &[(&str, bool)] = &[
+    // In a directory of root's, by name.
+    ("held/key", true),
+    // In the owner's home: by name, and by the directory alone.
+    ("owner/named", true),
+    ("owner/private/note", true),
+    // Excluded, and in no class.
+    ("owner/private/list.pub", false),
+    ("owner/plain", false),
+];
+
+/// Links the other user makes, below [`LINKS`], and what they lead to.
+const LINKS_SYMBOLIC: &[(&str, &str)] = &[
+    ("other/drop/named", "owner/named"),
+    ("other/drop/note", "owner/private/note"),
+    ("other/private/list", "owner/private/list.pub"),
+    ("other/notes/plain", "owner/plain"),
+];
+const LINKS_HARD: (&str, &str) = ("other/drop/key", "held/key");
+
+/// `fs.protected_hardlinks`, off until this is dropped.
+struct HardlinksToAll(String);
+
+impl HardlinksToAll {
+    fn allow() -> Result<Self> {
+        let old = fs::read_to_string(PROTECTED_HARDLINKS)
+            .with_context(|| format!("reading {PROTECTED_HARDLINKS}"))?;
+        let old = Self(old);
+        fs::write(PROTECTED_HARDLINKS, "0")
+            .with_context(|| format!("writing {PROTECTED_HARDLINKS}"))?;
+        Ok(old)
+    }
+}
+
+impl Drop for HardlinksToAll {
+    fn drop(&mut self) {
+        let _ = fs::write(PROTECTED_HARDLINKS, self.0.trim());
+    }
+}
+
+/// Which files a class holds does not change with the links another user
+/// makes to them: guarded files stay so, and the others stay readable. The
+/// class that listed the links says what it left to the other one.
+fn links_of_others_change_no_class(ctx: &Ctx) -> Result<()> {
+    // What an earlier run that was cut short left.
+    remove_dir(LINKS)?;
+    let homes = [format!("{LINKS}/owner"), format!("{LINKS}/other")];
+    let users = [
+        (LINKS_OWNER, homes[0].as_str()),
+        (LINKS_OTHER, homes[1].as_str()),
+    ];
+    let ran = with_users(&users, |ids| links_loads(ctx, ids[0], ids[1]));
+    let cleaned = remove_dir(LINKS);
+    ran?;
+    cleaned
+}
+
+fn links_loads(ctx: &Ctx, owner: (u32, u32), other: (u32, u32)) -> Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, chown};
+    const CFG: &str = "enforce_enabled = true\n";
+    let at = |file: &str| format!("{LINKS}/{file}");
+    fs::create_dir_all(at("held"))?;
+    for (home, (uid, gid)) in [("owner", owner), ("other", other)] {
+        for dir in ["", "/private", "/drop", "/notes"] {
+            let dir = at(&format!("{home}{dir}"));
+            fs::create_dir_all(&dir)?;
+            chown(&dir, Some(uid), Some(gid))?;
+        }
+    }
+    for (file, _) in LINKS_FILES {
+        write(&at(file), "x\n")?;
+        fs::set_permissions(at(file), fs::Permissions::from_mode(0o600))?;
+        chown(at(file), Some(owner.0), Some(owner.1))?;
+    }
+
+    let mut d = begin(ctx, CFG, Some(LINKS_POLICY))?;
+    let g = policy_generation(ctx, "before the links")?;
+    links_guarded(ctx, "before the links", g, false)?;
+
+    let mut script = "set -e".to_owned();
+    for (link, to) in LINKS_SYMBOLIC {
+        script += &format!("; ln -s {} {}", at(to), at(link));
+    }
+    let (hard, to) = LINKS_HARD;
+    script += &format!("; ln {} {}", at(to), at(hard));
+    let all = HardlinksToAll::allow()?;
+    let out = command(&["/bin/sh", "-c", &script])
+        .uid(other.0)
+        .gid(other.1)
+        .stderr(Stdio::piped())
+        .output()?;
+    drop(all);
+    ensure!(out.status.success(), "making the links: {out:?}");
+    for (link, _) in LINKS_SYMBOLIC {
+        let uid = fs::symlink_metadata(at(link))?.uid();
+        ensure!(uid == other.0, "{link} is by uid {uid}");
+    }
+    let (link, file) = (fs::metadata(at(hard))?, fs::metadata(at(to))?);
+    ensure!(
+        (link.dev(), link.ino(), link.uid()) == (file.dev(), file.ino(), owner.0),
+        "{hard} is not the owner's {to}"
+    );
+
+    // Over the policy in force, then into new maps, as after a reboot.
+    let file = format!("{WORK}/links.toml");
+    write(&file, LINKS_POLICY)?;
+    let g = apply(ctx, &file)?;
+    links_guarded(ctx, "with the links", g, true)?;
+    d.sigterm_and_wait(Duration::from_secs(20))?;
+    fresh()?;
+    let d = start_ready(ctx, CFG, &[])?.0;
+    let g = policy_generation(ctx, "first load")?;
+    links_guarded(ctx, "first load", g, true)?;
+    end(d)
+}
+
+/// Checks under generation `g` what an agent can read and what is reported,
+/// all of it before failing.
+fn links_guarded(ctx: &Ctx, when: &str, g: u64, linked: bool) -> Result<()> {
+    let mut wrong = Vec::new();
+    for (file, denied) in LINKS_FILES {
+        let path = format!("{LINKS}/{file}");
+        let (_, code, err) = sh_in(AGENT, &format!("cat {path} >/dev/null; exit $?"))?;
+        let refused = code != 0 && err.contains("Permission denied");
+        println!("{when}: cat {file} exited {code}, want denied {denied}");
+        if refused != *denied || (code == 0) == *denied {
+            wrong.push(format!(
+                "cat {file} exited {code}, want denied {denied}: {err}"
+            ));
+        } else if *denied {
+            let name = Path::new(file).file_name();
+            let event = ctx.wait_event(
+                |e| {
+                    is_policy(e)
+                        && file_path(e).is_some_and(|p| Path::new(p).file_name() == name)
+                        && rule_id(e) == Some("enforce.links-private")
+                        && effective(e) == Some(Effective::Denied)
+                        && generation(e) == Some(g)
+                },
+                EV,
+            );
+            if let Err(e) = event {
+                wrong.push(format!("denial of {file} under generation {g}: {e:#}"));
+            }
+        }
+    }
+
+    let policy = ctx.status_json()?["policy"].take();
+    let error = policy["last_error"].as_str().unwrap_or_default();
+    println!("{when}: policy {policy}");
+    let kept = "object_class \"links-drop\": 3 path(s) that not only root can change lead to \
+                what object_class \"links-private\" guards";
+    let reported = if linked {
+        error.contains(kept)
+    } else {
+        error.is_empty()
+    };
+    if policy["generation"].as_u64() != Some(g) || !reported {
+        wrong.push(format!("policy status: {policy}"));
+    }
+    let e = ctx
+        .wait_event(
+            |e| is_coverage(e) && coverage(e).is_some_and(|c| c.policy_generation == g),
+            EV,
+        )
+        .with_context(|| format!("{when}: coverage of generation {g}"))?;
+    let c = coverage(&e).context("coverage event without coverage")?;
+    let class = c.objects.iter().find(|o| o.class == "links-private");
+    if class.is_none_or(|o| o.state != ObjectState::Enforce) {
+        wrong.push(format!("coverage: {class:?}"));
+    }
+    ensure!(wrong.is_empty(), "{when}: {}", wrong.join("\n"));
     Ok(())
 }
 
@@ -1742,6 +1991,47 @@ mod tests {
     use trueroot_policy::{FsResolver, compile, parse};
 
     use super::*;
+
+    /// What `links_of_others_change_no_class` expects, without the kernel, a
+    /// second user, and the hard link, which needs a directory of root's.
+    #[test]
+    fn links_policy_holds_the_same_files_with_and_without_links() {
+        let t = tempfile::tempdir().unwrap();
+        let at = |file: &str| t.path().join(file);
+        for dir in ["private", "drop", "notes"] {
+            for home in ["owner", "other"] {
+                fs::create_dir_all(at(home).join(dir)).unwrap();
+            }
+        }
+        fs::create_dir(at("held")).unwrap();
+        for (file, _) in LINKS_FILES {
+            fs::write(at(file), "").unwrap();
+        }
+        let src = LINKS_POLICY.replace(LINKS, t.path().to_str().unwrap());
+        let key = |path: &Path| fsid::inode_key_for(path).unwrap();
+        for linked in [false, true] {
+            if linked {
+                for (link, to) in LINKS_SYMBOLIC {
+                    std::os::unix::fs::symlink(at(to), at(link)).unwrap();
+                }
+            }
+            let r = FsResolver::new(vec![at("owner"), at("other")]).unwrap();
+            let c = compile(&parse(&src).unwrap(), &r).unwrap();
+            // As the kernel looks: the file's own row, then its directory's.
+            let class = |path: &Path| {
+                let own = c.obj_class.iter().find(|r| r.0 == key(path)).map(|r| r.1);
+                let dir = key(path.parent().unwrap());
+                let dir = c.dir_class.iter().find(|r| r.0 == dir);
+                own.or(dir.map(|r| r.1.class_id))
+                    .filter(|id| *id != CLASS_EXCLUDED)
+            };
+            for (file, denied) in LINKS_FILES {
+                let class = class(&at(file)).and_then(|id| c.class_name(id));
+                let want = denied.then_some("links-private");
+                assert_eq!(class, want, "{file}, linked {linked}: {:?}", c.warnings);
+            }
+        }
+    }
 
     /// What `policy_loads_past_map_capacity` expects of each fill, without
     /// the kernel.
