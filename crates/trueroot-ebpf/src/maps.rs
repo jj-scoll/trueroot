@@ -240,9 +240,9 @@ pub static GUARD_SCRATCH: LruHashMap<u32, GuardWork, 1024> = LruHashMap::new();
 pub static GUARD_TEST: Array<GuardTest, 1> = Array::new();
 
 /// The daemon's own maps, programs and links (set; value unused), which
-/// self-protection keeps from tagged lineages. The loader writes the
-/// current ids and deletes the rest (`loader::write_self_ids`); a daemon
-/// that found no room for all says so in its status.
+/// self-protection keeps from tagged lineages. The loader adds ids as it
+/// loads and then deletes the rest (`self_ids.rs`); a daemon that found no
+/// room for all says so in its status.
 #[btf_map]
 pub static SELF_IDS: HashMap<SelfId, u8, { SELF_IDS_ROWS as usize }> = HashMap::new();
 

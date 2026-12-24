@@ -1546,14 +1546,14 @@ have denied".
   - At a restart the programs of the daemon before it refuse a tagged
     process by these ids. At a first start nothing does until the
     self-protection hooks are attached, after seeding.
-  - Each object can be had by id in the moment between its creation and the
+  - An object is not guarded in the moment between its creation and the
     write of its id.
-  - After seeding, until every hook is attached (1 to 6 s in our VM runs), a
-    tagged process can get the new programs outside the core group by id,
-    and the old programs whose place in the map the new links took. With the most hooks that includes core programs at the very end.
-    An fd of a program cannot detach it, but one of a tracepoint program can
-    attach it a second time (measured on Fedora): each of its records then
-    comes twice.
+  - After seeding, until every hook is attached (1 to 6 s in our VM runs),
+    the new programs outside the core group are not guarded, nor are old
+    programs whose place in the map the new ids took. With the most hooks
+    that includes the core programs at the very end. All links and maps are.
+  - If the daemon dies in that time, those old programs stay without their
+    ids until the next complete start. The links and maps keep theirs.
   - `trueroot status` prints that reason but still exits 0, so `install.sh`
     accepts such a daemon. A script must read
     `status.self_protection.state` from `trueroot status --json`.
@@ -1563,7 +1563,10 @@ have denied".
     killed or crashed while it still kept the rows of the old links, there are
     too few on every distro (computed, not run): rc.3 then leaves some or all
     of its programs and links unguarded at every start until the reboot, and
-    its state still says `enforce`. Also, a map of the newer version stays
+    its state still says `enforce`. The same can happen after a crash while
+    rc.4 attached its hooks, if that start had also replaced a map, as after
+    a change of `ringbuf_bytes`: with 48 hooks one id too many (computed),
+    and one more for a map that rc.3 replaces again. Also, a map of the newer version stays
     pinned until the reboot.
 
 - **The bpffs holding the pins: its own mounts only, not yet run on any

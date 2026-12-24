@@ -40,10 +40,11 @@ fn drop_old(rows: &mut impl Rows, want: &[SelfId], keep: impl Fn(SelfId) -> bool
     kept.len()
 }
 
-/// The rows [`add`] keeps to. 0.1.0-rc.3 inserts the rows of its programs and
-/// links, two for each of up to 45 hooks, before it deletes any: with more
-/// than this left by a daemon that died while it loaded, a rollback to it
-/// finds no room.
+/// The rows [`add`] keeps to while it can. 0.1.0-rc.3 inserts the rows of its
+/// programs and links, two for each of up to 45 hooks, before it deletes any:
+/// with more than this left by a daemon that died while it loaded, a rollback
+/// to it finds no room. With 48 hooks, a start that also replaced a map ends
+/// above it, by a row for each: links and maps alone are more then.
 pub(crate) const ROWS_WHILE_LOADING: usize = SELF_IDS_ROWS as usize - 2 * 45;
 
 /// Before a daemon attaches anything: drops the rows of objects that are
@@ -61,7 +62,9 @@ pub(crate) fn begin(
 /// Adds rows for objects just made, while the last daemon's are in use, and
 /// returns the ones refused, with the error. With [`ROWS_WHILE_LOADING`] rows
 /// there, a new one takes the place of a program's: an fd of a program
-/// neither detaches it nor keeps it attached. Every link keeps its row. The
+/// neither detaches it nor keeps it attached. Every link keeps its row, and a
+/// new one gets one with no program's left too: guarding it at each start
+/// counts for more than the room for a rollback after a crash. The
 /// last daemon's programs go before this one's (`own`), and those it loaded
 /// first go last: an fd of a tracepoint program, as most of the core group
 /// are, can attach it a second time, and every record then comes twice.
@@ -192,6 +195,10 @@ pub(crate) mod tests {
         starts: u32,
         /// The programs and links of the running daemon.
         own: Vec<SelfId>,
+        /// The id of the first map: a daemon that replaces it takes a new one.
+        first_map: u32,
+        /// The next daemons replace their first map.
+        replace: bool,
     }
 
     /// What one start came to.
@@ -230,12 +237,16 @@ pub(crate) mod tests {
                 .extend(self.own.iter().map(|id| (*id, usize::MAX)));
             self.map.old = old.clone();
             self.map.exposed = 0;
-            let fixed: Vec<SelfId> = ids(self_kind::MAP, 1, maps)
+            if self.replace {
+                self.first_map = first;
+            }
+            let fixed: Vec<SelfId> = ids(self_kind::MAP, self.first_map, 1)
+                .chain(ids(self_kind::MAP, 1, maps - 1))
                 .chain(ids(self_kind::BPFFS, 7, 1))
                 .collect();
             let exists = |id: SelfId| id.kind == self_kind::MAP || old.borrow().contains_key(&id);
             begin(&mut self.map, &fixed, exists);
-            let (mut most, mut open, mut old_core) = (0, 0, 0);
+            let (mut most, mut open, mut old_core, mut new_core) = (0, 0, 0, 0);
             let own: Vec<u32> = (first..).take(hooks).collect();
             let mut made = |map: &mut Map, new: &[SelfId]| {
                 add(map, new, &own);
@@ -252,6 +263,8 @@ pub(crate) mod tests {
                 }
                 if n == CORE - 1 {
                     // Seeding, which can take longest.
+                    let absent = |id: &&SelfId| !self.map.rows.contains(id);
+                    new_core = progs[..CORE].iter().filter(absent).count();
                     let core = self.own.iter().filter(|id| id.kind == self_kind::PROG);
                     old_core = core
                         .take(CORE)
@@ -260,6 +273,7 @@ pub(crate) mod tests {
                 }
             }
             let absent = |id: &&SelfId| !self.map.rows.contains(id);
+            open += new_core;
             open += links.iter().filter(absent).count();
             let loaded = Started {
                 missing: 0,
@@ -379,6 +393,31 @@ pub(crate) mod tests {
         }
         let s = host.start(69, 48, 1, 100);
         assert_eq!((s.open, s.exposed, s.missing), (0, 0, 0), "{s:?}");
+    }
+
+    /// Objects of 0.1.0-rc.3 (45 hooks, no new map) that get no row when it is
+    /// put back after a daemon with `hooks` hooks died with all of them
+    /// attached: it adds its rows before it deletes any.
+    fn rc3_without_a_row(hooks: usize, replace: bool) -> usize {
+        let mut host = Host::default();
+        host.start(69, hooks, 1, 100);
+        host.replace = replace;
+        host.die_loading(69, hooks);
+        let ids = [self_kind::PROG, self_kind::LINK]
+            .into_iter()
+            .flat_map(|kind| (9000..9045).map(move |id| SelfId { kind, id }));
+        ids.filter(|id| host.map.insert(*id).is_err()).count()
+    }
+
+    /// With the most hooks and a replaced map one does not fit, as
+    /// docs/limitations.md says ([`ROWS_WHILE_LOADING`]).
+    #[test]
+    fn a_rollback_to_rc3_after_a_crash_while_loading() {
+        for hooks in 41..=48 {
+            assert_eq!(rc3_without_a_row(hooks, false), 0, "{hooks} hooks");
+            let lacks = usize::from(hooks == 48);
+            assert_eq!(rc3_without_a_row(hooks, true), lacks, "{hooks} hooks");
+        }
     }
 
     /// Held by someone's fd: the start does not wait for ever, and the next
