@@ -463,6 +463,35 @@ fn a_late_child_has_the_origin_of_every_tag() {
     assert!(last > 7, "never found after the first walk");
 }
 
+/// An exec writes over what seeding has just written, and the process exits
+/// before that is repaired: what it forked in between lacks the tag, and is
+/// followed even though each one is gone when it is looked at.
+#[test]
+fn what_a_process_forks_after_its_tags_were_written_over_is_followed() {
+    let mut sim = Sim::new();
+    let agent = with_agent(&mut sim, 3);
+    let kid = sim.fork(agent);
+    sim.exec(kid, "sh");
+    let mut tip = kid;
+    sim.script = Some(Box::new(move |s, n| {
+        if n == 21 {
+            assert_eq!(s.tags(kid), tags::AGENT, "not written yet");
+            s.exec(kid, BUILD);
+            let l = s.procs.get_mut(&kid).unwrap().lineage.as_mut().unwrap();
+            l.tags = tags::PKG_INSTALL;
+            l.agent_session = EMPTY.agent_session;
+        }
+        if n >= 25 && (n - 25) % 6 == 0 {
+            let next = s.fork(tip);
+            s.exit(tip);
+            tip = next;
+        }
+    }));
+    let stats = sim.run();
+    assert_eq!(sim.wrong(), []);
+    assert_eq!(stats.gaps.reason(), None);
+}
+
 /// A process with threads that is ending has no `exe` for a moment. What it
 /// ran may still be found at the end, and if not its children are counted.
 #[test]

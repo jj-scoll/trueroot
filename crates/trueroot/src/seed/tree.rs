@@ -407,7 +407,7 @@ impl<W: World> Tree<'_, W> {
             _ => self.world.insert(id, &want.lineage),
         };
         n.failed = matches!(put, Put::Failed);
-        let mut holds = false;
+        let (mut holds, mut lacks) = (false, false);
         match put {
             Put::Written => {
                 wrote = true;
@@ -420,9 +420,10 @@ impl<W: World> Tree<'_, W> {
                 let l = l.filter(|l| *l != k);
                 holds = l.is_none();
                 if let Some(l) = l {
+                    lacks = true;
                     match self.world.replace(id, &k, &l) {
                         Put::Written => {
-                            wrote = true;
+                            (wrote, lacks) = (true, false);
                             rec.lineage = l;
                         }
                         Put::Failed => n.failed = true,
@@ -452,6 +453,8 @@ impl<W: World> Tree<'_, W> {
         let more = n.gives.as_ref().map(|g| g.lineage) != had;
         n.held = match n.held {
             _ if wrote => Some(self.batches),
+            // It lost what it held, and so may what it forked since.
+            _ if lacks => None,
             _ if born_with_it => Some(0),
             held if holds || !more => held.or(holds.then_some(self.batches)),
             _ => None,
