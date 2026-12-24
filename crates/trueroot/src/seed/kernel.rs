@@ -1,6 +1,7 @@
 //! The running system behind [`World`]: procfs, and the lineage and fork
 //! maps.
 
+use std::collections::BTreeSet;
 use std::io::{self, BufRead, BufReader};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::time::{Duration, Instant};
@@ -175,7 +176,8 @@ fn read_once(proc: &Procfs, mounts: &Mounts, id: Id) -> (Read, bool) {
 /// Writes the mirror row of a process whose storage was set to `l`. An exec
 /// between the two writes leaves a newer value in both, and the row would then
 /// lose it. `write` writes the row and returns what the storage holds after
-/// that; it is called again until the two are the same.
+/// that; it is called again until the two are the same. An exec that is held up
+/// between its own two writes can still undo that ([`World::level`]).
 fn until_level(l: &TaskLineage, mut write: impl FnMut(&TaskLineage) -> Option<TaskLineage>) {
     let mut row = *l;
     while let Some(held) = write(&row).filter(|held| *held != row) {
@@ -357,6 +359,37 @@ impl World for Kernel<'_, '_> {
 
     fn elapsed(&self) -> Duration {
         self.began.elapsed()
+    }
+
+    /// The kernel runs these programs as RCU readers, and this call waits for
+    /// a grace period. It does not with one CPU online, and fails on a kernel
+    /// with `nohz_full`: then it is only likely that they are over.
+    fn level(&mut self, ids: &BTreeSet<Id>) {
+        // SAFETY: membarrier(2) with this command takes no pointer.
+        let r = unsafe { libc::syscall(libc::SYS_membarrier, libc::MEMBARRIER_CMD_GLOBAL, 0, 0) };
+        if r != 0 {
+            let e = io::Error::last_os_error();
+            log::warn!("seed: cannot wait for the programs that run: {e}");
+        }
+        for &id in ids {
+            self.progress();
+            let pidfd = match self.open(id) {
+                None => continue,
+                Some(Ok(pidfd)) => pidfd,
+                Some(Err(e)) => {
+                    log::warn!("seed: opening {}: {e}", id.tgid);
+                    self.unmirrored += 1;
+                    continue;
+                }
+            };
+            let fd = pidfd.as_raw_fd();
+            if let Ok(Some(held)) = self.maps.task.get(fd) {
+                until_level(&held, |row| {
+                    self.mirror(id, row, BPF_ANY);
+                    self.maps.task.get(fd).ok().flatten()
+                });
+            }
+        }
     }
 
     fn progress(&mut self) {

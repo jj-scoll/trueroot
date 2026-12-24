@@ -1,7 +1,7 @@
 //! Seeding against a simulated kernel in which something happens between
 //! any two steps: forks, exits, execs and reused pids.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use trueroot_common::{SessionRef, TaskLineage, tags};
 
@@ -37,6 +37,17 @@ struct Proc {
     covered: bool,
     /// It has no `exe`, as a process that is ending.
     blank: bool,
+    /// The kernel's row for its pid.
+    row: Option<TaskLineage>,
+    /// What an exec program that is held up has still to write.
+    held: Option<Held>,
+}
+
+#[derive(Clone, Copy)]
+struct Held {
+    value: TaskLineage,
+    /// The storage too, not the row only.
+    storage: bool,
 }
 
 /// What happens before a step; the argument is how many steps there were.
@@ -82,6 +93,8 @@ impl Sim {
             read: false,
             covered: false,
             blank: false,
+            row: None,
+            held: None,
         };
         Sim {
             procs: BTreeMap::from([(1, init)]),
@@ -131,6 +144,8 @@ impl Sim {
             read: false,
             covered: false,
             blank: false,
+            row: lineage,
+            held: None,
             ..p
         };
         self.procs.insert(pid, child);
@@ -146,6 +161,12 @@ impl Sim {
     }
 
     fn exec(&mut self, pid: u32, exe: &'static str) {
+        self.exec_held(pid, exe, 0);
+    }
+
+    /// The last `held` of the exec program's two writes, storage and row, are
+    /// still to come when this returns ([`Self::land`]).
+    fn exec_held(&mut self, pid: u32, exe: &'static str, held: u32) {
         let attached = self.attached;
         let start = self.procs[&pid].start;
         let p = self.procs.get_mut(&pid).unwrap();
@@ -165,7 +186,29 @@ impl Sim {
             if l.tags & tags::PKG_INSTALL != 0 && l.pkg_session.root_tgid == 0 {
                 l.pkg_session = me;
             }
-            p.lineage = Some(l);
+            if held < 2 {
+                p.lineage = Some(l);
+            }
+            if held == 0 {
+                p.row = Some(l);
+            } else {
+                p.held = Some(Held {
+                    value: l,
+                    storage: held == 2,
+                });
+            }
+        }
+    }
+
+    /// Programs that were held up go on.
+    fn land(&mut self) {
+        for p in self.procs.values_mut() {
+            if let Some(held) = p.held.take() {
+                if held.storage {
+                    p.lineage = Some(held.value);
+                }
+                p.row = Some(held.value);
+            }
         }
     }
 
@@ -331,7 +374,7 @@ impl World for Sim {
         match p.lineage {
             Some(k) => Put::Exists(k),
             None => {
-                p.lineage = Some(*l);
+                (p.lineage, p.row) = (Some(*l), Some(*l));
                 Put::Written
             }
         }
@@ -346,7 +389,7 @@ impl World for Sim {
         match p.lineage {
             Some(k) if k != *from => Put::Exists(k),
             _ => {
-                p.lineage = Some(*to);
+                (p.lineage, p.row) = (Some(*to), Some(*to));
                 Put::Written
             }
         }
@@ -360,8 +403,18 @@ impl World for Sim {
         self.silent_reads.0 = 0;
     }
 
-    /// No step: an exec between this and the read is to seeding as one from
-    /// before both.
+    /// Nothing is held up for longer than this waits.
+    fn level(&mut self, ids: &BTreeSet<Id>) {
+        self.step();
+        self.land();
+        for id in ids.iter().filter(|id| self.is(**id)).collect::<Vec<_>>() {
+            let p = self.procs.get_mut(&id.tgid).unwrap();
+            p.row = p.lineage;
+        }
+    }
+
+    /// No step: what comes between this and the read falls on the step of
+    /// the read.
     fn holds(&self, id: Id) -> bool {
         self.is(id) && self.procs[&id.tgid].lineage.is_some()
     }
@@ -770,6 +823,37 @@ fn a_process_forked_before_its_parent_became_an_agent_is_not_tagged() {
     }));
     sim.run();
     assert_eq!(sim.wrong(), []);
+}
+
+/// The agent's child execs at any step, and the kernel's program for that is
+/// held up before its last write, or before both. What it then writes is from
+/// before what seeding wrote, however late it comes.
+#[test]
+fn what_a_program_that_was_held_up_writes_does_not_last() {
+    for writes in 1..=2 {
+        let mut lacked = 0;
+        for at in 1..=45 {
+            let mut sim = Sim::new();
+            let agent = with_agent(&mut sim, 3);
+            let kid = sim.fork(agent);
+            let late = std::rc::Rc::new(std::cell::Cell::new(false));
+            let lacks = late.clone();
+            sim.script = Some(Box::new(move |s, n| {
+                if n == at {
+                    s.exec_held(kid, BUILD, writes);
+                    let held = s.procs[&kid].held.unwrap();
+                    lacks.set(held.value.tags & tags::AGENT == 0);
+                }
+            }));
+            let stats = sim.run();
+            sim.land();
+            lacked += u32::from(late.get());
+            assert_eq!(sim.wrong(), [], "{writes}, at {at}: {stats:?}");
+            let p = &sim.procs[&kid];
+            assert_eq!(p.row, p.lineage, "{writes}, at {at}: {stats:?}");
+        }
+        assert!(lacked > 5, "{lacked}");
+    }
 }
 
 /// Forks, exits and execs at random, in a small pid space so that pids are

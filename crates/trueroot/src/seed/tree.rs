@@ -1,6 +1,6 @@
 //! The seeding algorithm, apart from the kernel it runs against.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io;
 use std::time::Duration;
 
@@ -65,6 +65,10 @@ pub(super) trait World {
     fn progress(&mut self);
     /// Whether the kernel holds a value for it; also when that is not known.
     fn holds(&self, id: Id) -> bool;
+    /// Waits for the kernel's programs that run now: one that began before a
+    /// write of seeding can still write what it read before that. Then sets
+    /// the rows of `ids` to what their storage holds.
+    fn level(&mut self, ids: &BTreeSet<Id>);
 }
 
 /// When seeding stops although there may be more to do.
@@ -157,6 +161,8 @@ struct Tree<'a, W> {
     first_pass: bool,
     /// When to stop, known after the first pass.
     until: Option<Duration>,
+    /// Written since [`World::level`].
+    written: BTreeSet<Id>,
     /// Batches of forks read so far.
     batches: u32,
     /// [`WALKS`] were not enough: somebody's parent may be a wrong guess.
@@ -172,6 +178,10 @@ struct Tree<'a, W> {
 /// child it forked without it is in the next batch of forks: the rounds
 /// follow a growing tree to its tips, and end when one finds nothing left to
 /// tag. A child that got everything from the kernel is no reason for another.
+///
+/// An exec or an orphan mark that was under way during a write puts the older
+/// value back. So the last round is one after [`World::level`]: whatever still
+/// runs then began after the writes, and read them.
 pub(super) fn seed(
     world: &mut impl World,
     resolved: &ResolvedCatalogue,
@@ -185,6 +195,7 @@ pub(super) fn seed(
         nodes: BTreeMap::new(),
         first_pass: true,
         until: None,
+        written: BTreeSet::new(),
         batches: 0,
         behind: false,
         seeded: 0,
@@ -216,12 +227,13 @@ pub(super) fn seed(
         }
         if !changed {
             (listing, changed) = t.last()?;
-            if !changed {
+            if !changed && !t.level() {
                 break (listing, false);
             }
         }
         rounds += 1;
         if rounds >= limit.rounds || t.late() {
+            t.level();
             break (listing, true);
         }
     };
@@ -286,6 +298,15 @@ impl<W: World> Tree<'_, W> {
         }
         self.behind = true;
         all
+    }
+
+    /// Whether anything was written since the last call.
+    fn level(&mut self) -> bool {
+        let written = std::mem::take(&mut self.written);
+        if !written.is_empty() {
+            self.world.level(&written);
+        }
+        !written.is_empty()
     }
 
     fn late(&self) -> bool {
@@ -474,6 +495,7 @@ impl<W: World> Tree<'_, W> {
             }
         }
         if wrote {
+            self.written.insert(id);
             *if self.first_pass {
                 &mut self.seeded
             } else {
