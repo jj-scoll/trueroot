@@ -115,6 +115,40 @@ services.trueroot.enable = true;
 
 It writes `services.trueroot.settings` to `/etc/trueroot/config.toml`.
 
+### Go back to the previous version
+
+A failed upgrade is undone by itself. To go back later, install the older
+archive over the newer version. Do not uninstall first. The config, the policy
+and the event data stay. From v0.1.0-rc.3 to v0.1.0-rc.2:
+
+1. Download, verify and unpack the rc.2 archive as above.
+2. If the host has a policy of its own, test it as root with the rc.2 binary
+   from the unpacked directory:
+
+   ```sh
+   ./trueroot policy check /var/lib/trueroot/policy/active.toml
+   ```
+
+   rc.2 refuses `names` that start with `/`, such as `/enforce`. Take them out
+   of a copy, test the copy the same way, and load it with
+   `trueroot policy apply` while rc.3 still runs. Without this step rc.2
+   starts, but after a reboot no policy is in force.
+3. Run rc.2's `./install.sh --expect-tier T2` on a host that must block. Without
+   the option, rc.2's script also accepts T1.
+4. Run `trueroot status`. The `policy:` line must end in `last error: none`;
+   rc.2's script does not check that.
+
+What you lose:
+
+- The fixes and the kernel setting rules of rc.3.
+- rc.2 cannot read stored events with `lineage.effective: "excepted"`:
+  `trueroot explain` fails on them, and `trueroot plan` calls its evidence
+  incomplete while they are in its window.
+- The network counters in `trueroot status` start again at 0.
+- Alerts that rc.3 had not yet read from its second ring buffer are not read.
+- A file that rc.3 quarantined and whose path is not valid UTF-8 is restored
+  under a changed name. Restore it before you go back.
+
 ## Commands
 
 Every subcommand of `trueroot --help`. Run `trueroot <command> --help` for
