@@ -3494,6 +3494,73 @@ fn a_large_busy_file_is_reported_unread_and_read_when_it_is_quiet() {
     assert_eq!(w.status(now).scans, 1, "none but the first");
 }
 
+/// The look at it while it was busy came after its last write.
+#[test]
+fn a_large_busy_file_is_read_when_no_write_follows_its_report() {
+    let fx = slow_hashing();
+    let mut w = fx.adopted(Capture::Hooks);
+    let text = "y".repeat(13 << 10);
+    let a = fx.put("a", &text);
+    let key = w.index.key_of(&a).unwrap();
+    let mut now = fx.t0;
+    let mut evs = Vec::new();
+    while evs.is_empty() && now < fx.t0 + Duration::from_secs(20) {
+        let until = now + STEP;
+        evs = keep_busy(&fx, &mut w, key, &mut now, until);
+    }
+    assert_eq!(evs.len(), 1, "{evs:#?}");
+    assert_eq!(hash_of(&evs[0]), None);
+    w.tick(now + Duration::from_secs(5));
+    let evs = fx.events();
+    assert_eq!(evs.len(), 1, "{evs:#?}");
+    assert_eq!(hash_of(&evs[0]), Some(sha(text.as_bytes()).as_str()));
+    assert_eq!(evs[0].process.as_ref().unwrap().pid, 41);
+}
+
+/// Judged while a process has it open: what that one writes afterwards comes
+/// without a record, and is read all the same.
+#[test]
+fn a_busy_file_that_is_still_open_is_read_again_when_it_is_quiet() {
+    let fx = Fx::new("");
+    let mut w = fx.adopted(Capture::Hooks);
+    let a = fx.put("a", "changed");
+    let key = w.index.key_of(&a).unwrap();
+    open_write(&mut w, key, 41, fx.t0);
+    let mut now = fx.t0;
+    let mut evs = Vec::new();
+    while evs.is_empty() && now < fx.t0 + Duration::from_secs(20) {
+        now += STEP;
+        w.handle(change(raw(fim_op::TRUNCATE, key)), now);
+        w.tick(now);
+        evs = fx.events();
+    }
+    assert_eq!(evs.len(), 1, "{evs:#?}");
+    fs::write(&a, "through the same descriptor").unwrap();
+    w.tick(now + Duration::from_secs(5));
+    let evs = fx.events();
+    assert_eq!(evs.len(), 1, "{evs:#?}");
+    assert_eq!(evs[0].process.as_ref().unwrap().pid, 41);
+}
+
+/// Its content is not read, so nobody can tell that it is what it was.
+#[test]
+fn a_large_busy_file_rewritten_with_the_same_content_is_reported() {
+    let fx = slow_hashing();
+    let text = "x".repeat(12 << 10);
+    let a = fx.put("a", &text);
+    let mut w = fx.worker(Capture::Hooks);
+    w.start(fx.t0);
+    fx.events();
+    let key = w.index.key_of(&a).unwrap();
+    thread::sleep(Duration::from_millis(20));
+    fs::write(&a, &text).unwrap();
+    let mut now = fx.t0;
+    let until = now + Duration::from_secs(60);
+    let evs = keep_busy(&fx, &mut w, key, &mut now, until);
+    assert_eq!(evs.len(), 1, "{evs:#?}");
+    assert_eq!(hash_of(&evs[0]), None);
+}
+
 /// Its hash is asked for by every scan until it is there, also after a stop.
 #[test]
 fn a_file_reported_unread_is_read_by_the_next_start() {
@@ -3669,6 +3736,46 @@ fn many_busy_files_are_all_judged_and_a_quiet_one_does_not_wait() {
     }
     assert_eq!(seen.len(), 201);
     assert!(seen.values().all(|n| *n == 1), "{seen:?}");
+}
+
+/// Reading a busy file takes long: they are read a few at a time, and one that
+/// settles meanwhile is judged in between.
+#[test]
+fn busy_files_that_are_slow_to_read_get_a_part_of_the_time() {
+    let fx = slow_hashing();
+    let mut w = fx.adopted(Capture::Hooks);
+    let quiet = w.index.key_of(&fx.root.join("b")).unwrap();
+    let mut keys = Vec::new();
+    for n in 0..8 {
+        let p = fx.put(&format!("n{n}"), &"x".repeat(7 << 10));
+        keys.push(hasher::lstat_key(&p).unwrap());
+        w.index.insert(keys[n], p);
+    }
+    let mut now = fx.t0;
+    let mut ticks: Vec<Vec<String>> = Vec::new();
+    while ticks.iter().flatten().count() < 9 && now < fx.t0 + Duration::from_secs(300) {
+        now += STEP;
+        for k in &keys {
+            touch(&mut w, *k, 41, now);
+        }
+        // Quiet one step after the first of the others are due.
+        if now == fx.t0 + Duration::from_secs(10) + 2 * STEP - SETTLE {
+            fx.put("b", "changed");
+            touch(&mut w, quiet, 42, now);
+        }
+        // Nothing saved up: each read of one waits.
+        while w.bucket.take(1 << 10, Instant::now()) {}
+        w.tick(now);
+        let evs = fx.events();
+        if !evs.is_empty() || !ticks.is_empty() {
+            ticks.push(evs.iter().map(|e| path_of(e).to_owned()).collect());
+        }
+    }
+    assert!(ticks[0].len() <= 2, "{ticks:?}");
+    let b = fx.root.join("b").to_string_lossy().into_owned();
+    assert_eq!(ticks[1], [b], "{ticks:?}");
+    let all: BTreeSet<&String> = ticks.iter().flatten().collect();
+    assert_eq!(all.len(), 9, "{ticks:?}");
 }
 
 #[test]
