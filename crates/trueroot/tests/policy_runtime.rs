@@ -1,8 +1,14 @@
 //! `PolicyRuntime` (start, `reload_pending`, the coverage hand-off) over the
 //! in-memory backend and a temp state dir.
 
+use std::ffi::CString;
 use std::fs;
+use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::thread;
+use std::time::Duration;
 
 use trueroot::policy_maps::{
     ACTIVE, MemBackend, MemSet, PENDING, PolicyNames, PolicyRuntime, REJECTED, SHIPPED,
@@ -495,4 +501,38 @@ fn a_decoy_that_is_left_out_is_reported() {
     );
     let (err, _) = applied(&start_with_capacity(t.path(), &src, 4096));
     assert!(err.contains("untagged_paths entry"), "{err}");
+}
+
+/// The policy file is a pipe that gets its text with the second beat, so
+/// the start ends well only if the heartbeat goes on meanwhile.
+#[test]
+fn a_start_that_takes_long_keeps_the_heartbeat() {
+    let t = tempfile::tempdir().unwrap();
+    let dir = policy_dir(t.path());
+    fs::create_dir_all(&dir).unwrap();
+    let active = dir.join(ACTIVE);
+    let c = CString::new(active.as_os_str().as_bytes()).unwrap();
+    // SAFETY: `c` is NUL-terminated and outlives the call.
+    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+    let src = class_x("\"/nothing/here\"", "");
+    let mut rt = PolicyRuntime::new(MemBackend::default(), PolicyNames::default(), t.path(), KEY);
+    let beats = AtomicU32::new(0);
+    let (started, waiting) = mpsc::channel::<()>();
+    thread::scope(|s| {
+        let active = &active;
+        s.spawn(move || {
+            // Ends a start without beats, which would wait for ever.
+            if waiting.recv_timeout(Duration::from_secs(20)) == Err(RecvTimeoutError::Timeout) {
+                fs::write(active, "no beats").unwrap();
+            }
+        });
+        rt.start_beating(|| {
+            if beats.fetch_add(1, Ordering::Relaxed) == 1 {
+                fs::write(active, &src).unwrap();
+            }
+        });
+        drop(started);
+    });
+    let st = rt.status().lock().unwrap().clone();
+    assert_eq!(st.generation, 1, "{:?}", st.last_error);
 }

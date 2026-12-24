@@ -1109,13 +1109,11 @@ fn start_policy(
         .map_err(|e| format!("policy maps unavailable: {e}"))?;
     let mut p = PolicyRuntime::new(backend, names.clone(), &cfg.state_dir, key)
         .with_self_paths(policy_maps::self_paths(cfg, config_path));
-    // What an earlier daemon left in force stays so while this one compiles.
-    let beat = || {
+    p.start_beating(|| {
         if let Err(e) = l.heartbeat.beat() {
             log::error!("heartbeat: {e}");
         }
-    };
-    heartbeat::beating(heartbeat::INTERVAL, beat, || p.start());
+    });
     Ok(p)
 }
 

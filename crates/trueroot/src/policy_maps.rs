@@ -28,6 +28,7 @@ use trueroot_common::{
 use trueroot_events::ObjectCoverage;
 use trueroot_policy::{CompiledPolicy, FsResolver, Policy, PolicyError, SelfPaths, Warning};
 
+use crate::heartbeat;
 use crate::status::PolicyStatus;
 
 /// One of the per-set policy maps.
@@ -1234,6 +1235,12 @@ impl<B: MapBackend> PolicyRuntime<B> {
                 self.set_status(|s| s.last_error = Some(msg));
             }
         }
+    }
+
+    /// [`Self::start`] with `beat` called meanwhile: what an earlier daemon
+    /// left in force stays so while this one compiles.
+    pub fn start_beating(&mut self, beat: impl Fn() + Send) {
+        heartbeat::beating(heartbeat::INTERVAL, beat, || self.start());
     }
 
     /// On SIGHUP: apply `pending.toml` if present. Success renames it to
