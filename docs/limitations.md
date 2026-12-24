@@ -1188,7 +1188,8 @@ have denied".
   - In a cgroup namespace the daemon sees its own cgroup as the root, and has
     neither the guard nor the thaw.
   - A mount over the daemon's cgroup directory is not refused. The watchdog
-    reports it and does not thaw through it.
+    does not write through one that is not cgroup v2, and reports it when it
+    sees it at both ends of its look.
   - The check is made when a file is opened. A descriptor opened before the
     daemon started, or before it was moved into that cgroup, still writes.
   - A move of the daemon is recorded, not refused: the kernel's hook for it
