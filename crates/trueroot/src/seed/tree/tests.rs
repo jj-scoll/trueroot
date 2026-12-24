@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use trueroot_common::{SessionRef, TaskLineage, tags};
 
-use super::super::tests::{AGENT_EXE, NS, catalogue};
+use super::super::tests::{AGENT_EXE, NS, PM_EXE, catalogue};
 use super::super::{EMPTY, SeedStats};
 use super::*;
 
@@ -339,10 +339,14 @@ impl World for Sim {
             tgid: id.tgid,
             ppid: p.ppid,
             start_ticks: id.start_ticks,
-            exe: (exe == "agent").then_some(AGENT_EXE),
+            exe: match exe {
+                "agent" => Some(AGENT_EXE),
+                "pm" => Some(PM_EXE),
+                _ => None,
+            },
             exe_name: exe.into(),
             exe_path: path.into_bytes(),
-            argv: vec![p.exe.into()],
+            argv: vec![p.exe.into(), b"install".to_vec()],
             cgroup: Vec::new(),
             read_ns: self.steps,
             image_ns: self.steps + 1,
@@ -810,19 +814,59 @@ fn a_child_the_kernel_tagged_first_still_gets_its_parents_tags() {
 }
 
 /// A shell forks a job and then becomes the agent: the job is not the
-/// agent's.
+/// agent's. Nor does a job of the agent's shell get the tag of what that
+/// becomes.
 #[test]
 fn a_process_forked_before_its_parent_became_an_agent_is_not_tagged() {
-    let mut sim = Sim::new();
-    let sh = sim.fork(1);
-    sim.script = Some(Box::new(move |s, n| {
-        if n == 1 {
-            s.fork(sh);
-            s.exec(sh, "agent");
+    for (inherits, becomes) in [(false, "agent"), (true, BUILD)] {
+        for at in 1..=45 {
+            let mut sim = Sim::new();
+            let parent = if inherits { with_agent(&mut sim, 0) } else { 1 };
+            let sh = sim.fork(parent);
+            sim.exec(sh, "sh");
+            sim.script = Some(Box::new(move |s, n| {
+                if n == at {
+                    s.fork(sh);
+                    s.exec(sh, becomes);
+                }
+            }));
+            sim.run();
+            assert_eq!(sim.wrong(), [], "{becomes}, at {at}");
         }
-    }));
-    sim.run();
-    assert_eq!(sim.wrong(), []);
+    }
+}
+
+/// A package manager from before the start has read as one, and becomes an
+/// agent before its value is written. Its child still gets what the package
+/// manager hands on, which the kernel never knew.
+#[test]
+fn a_child_of_a_package_manager_that_becomes_an_agent_keeps_its_tag() {
+    let mut hits = 0;
+    for at in 1..=45 {
+        let mut sim = Sim::new();
+        let pm = sim.fork(1);
+        sim.exec(pm, "pm");
+        let kid = std::rc::Rc::new(std::cell::Cell::new(None));
+        let forked = kid.clone();
+        sim.script = Some(Box::new(move |s, n| {
+            if n == at && !s.procs[&pm].read {
+                forked.set(Some(s.fork(pm)));
+            }
+            if n == at + 1 {
+                let p = &s.procs[&pm];
+                if !p.read || p.lineage.is_some() {
+                    forked.set(None);
+                }
+                s.exec(pm, "agent");
+            }
+        }));
+        sim.run();
+        if let Some(kid) = kid.get() {
+            hits += 1;
+            assert_eq!(sim.tags(kid), tags::PKG_INSTALL, "at {at}");
+        }
+    }
+    assert!(hits > 0);
 }
 
 /// The agent's child execs at any step, and the kernel's program for that is

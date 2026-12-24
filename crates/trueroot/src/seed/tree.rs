@@ -464,8 +464,13 @@ impl<W: World> Tree<'_, W> {
             Put::Exists(k) => {
                 rec.lineage = k;
                 // It has exec'd since it was read, or was read a second time:
-                // the kernel does not know of the program that was found.
-                if n.bare && fresh && !n.recorded {
+                // the kernel does not know of the program that was found. If
+                // it holds that program's tags it does know, and has handed
+                // them to every child since: one that lacks them is older.
+                let known = k.tags | inherited.as_ref().map_or(0, |i| i.lineage.tags);
+                let unknown =
+                    want.lineage.tags & !known != 0 || want.lineage.child_tags & !k.child_tags != 0;
+                if n.bare && fresh && !n.recorded && unknown {
                     base = with(Some(want.clone()), base.as_ref());
                 }
                 let owed = with(base.clone(), inherited.as_ref());

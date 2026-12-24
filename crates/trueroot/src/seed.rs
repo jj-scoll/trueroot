@@ -579,7 +579,7 @@ mod tests {
     pub(super) const NS: u64 = 10_000_000;
     pub(super) const AGENT_EXE: InodeKey = InodeKey { dev: 1, ino: 10 };
     const NODE_EXE: InodeKey = InodeKey { dev: 1, ino: 11 };
-    const PM_EXE: InodeKey = InodeKey { dev: 1, ino: 12 };
+    pub(super) const PM_EXE: InodeKey = InodeKey { dev: 1, ino: 12 };
 
     fn entry(id: u32, self_tags: u32, child_tags: u32, class: u32) -> CatalogueEntry {
         CatalogueEntry {
