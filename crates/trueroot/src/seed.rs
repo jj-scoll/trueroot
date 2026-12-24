@@ -30,7 +30,7 @@
 //! records every fork in `SEED_FORKS`, before it looks up what the parent
 //! holds. A child therefore either inherits in the kernel, or is on record
 //! by the time its parent is seeded. The walk and the record are read again
-//! until nothing changes (`tree.rs`), so a tree that forks all the time is
+//! until a round writes nothing (`tree.rs`), so a tree that forks all the time is
 //! followed to its tips, through parents that exited. The record also says
 //! what a child must not get: one forked before its parent exec'd an agent
 //! is not the agent's.
@@ -158,8 +158,11 @@ pub struct SeedGaps {
     pub unwritten: u64,
     /// Forks the kernel had no room to record.
     pub forks_lost: u64,
-    /// New untagged processes still turned up when seeding had to stop.
+    /// Seeding reached its limit before it had made sure that nothing is
+    /// left to tag.
     pub incomplete: bool,
+    /// The record of forks could not be read in full.
+    pub forks_unread: bool,
     /// No procfs of its own: `/proc` was read, which root can mount over.
     pub shared_proc: bool,
     /// Why nothing was seeded at all.
@@ -181,7 +184,10 @@ impl SeedGaps {
         .map(|(n, what)| format!("{n} {what}"))
         .collect();
         if self.incomplete {
-            parts.push("stopped while untagged processes still turned up".into());
+            parts.push("stopped at its limit, so some may still be untagged".into());
+        }
+        if self.forks_unread {
+            parts.push("the record of forks could not be read in full".into());
         }
         if self.shared_proc {
             parts.push("read through /proc, which root can mount over".into());
@@ -496,8 +502,9 @@ fn ctl_map(dir: &Path) -> Result<Array<MapData, u64>, String> {
 }
 
 /// When seeding gives up on a tree that forks faster than it can be tagged.
-/// The daemon beats its heartbeat again only after the start, and the
-/// watchdog waits `heartbeat_timeout_s` (30 s by default) for that.
+/// The daemon beats its heartbeat right before and right after seeding: with
+/// the first pass, which has no limit, this has to stay below
+/// `heartbeat_timeout_s` (30 s by default, 3 s at least).
 const LIMIT: Limit = Limit {
     rounds: 1000,
     time: Duration::from_secs(2),
@@ -531,7 +538,7 @@ fn seed_with(maps: &mut SeedMaps<'_>, resolved: &ResolvedCatalogue) -> io::Resul
     let mut kernel = Kernel::new(maps, proc, npt)?;
     let mut stats = tree::seed(&mut kernel, resolved, npt, LIMIT)?;
     stats.gaps.unwritten += kernel.unmirrored;
-    stats.gaps.incomplete |= kernel.fork_errors();
+    stats.gaps.forks_unread = kernel.fork_errors();
     stats.gaps.shared_proc = shared;
     Ok(stats)
 }

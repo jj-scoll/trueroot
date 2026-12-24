@@ -35,6 +35,8 @@ struct Proc {
     read: bool,
     /// Something is mounted over its directory.
     covered: bool,
+    /// It has no `exe`, as a process that is ending.
+    blank: bool,
 }
 
 /// What happens before a step; the argument is how many steps there were.
@@ -77,6 +79,7 @@ impl Sim {
             listed: false,
             read: false,
             covered: false,
+            blank: false,
         };
         Sim {
             procs: BTreeMap::from([(1, init)]),
@@ -124,6 +127,7 @@ impl Sim {
             listed: false,
             read: false,
             covered: false,
+            blank: false,
             ..p
         };
         self.procs.insert(pid, child);
@@ -277,22 +281,35 @@ impl World for Sim {
             return Read::Gone;
         }
         let p = self.procs.get_mut(&id.tgid).unwrap();
-        p.read = true;
+        p.read = !p.blank;
+        let (exe, path) = if p.blank {
+            ("", String::new())
+        } else {
+            (p.exe, format!("/bin/{}", p.exe))
+        };
         Read::Proc(ProcInfo {
             tgid: id.tgid,
             ppid: p.ppid,
             start_ticks: id.start_ticks,
-            exe: (p.exe == "agent").then_some(AGENT_EXE),
-            exe_name: p.exe.into(),
-            exe_path: format!("/bin/{}", p.exe).into_bytes(),
+            exe: (exe == "agent").then_some(AGENT_EXE),
+            exe_name: exe.into(),
+            exe_path: path.into_bytes(),
             argv: vec![p.exe.into()],
             cgroup: Vec::new(),
         })
     }
 
+    /// The walk of the record takes time: of the forks meanwhile it finds
+    /// some, and not always the parent's before the child's.
     fn forks(&mut self) -> Vec<Fork> {
         self.step();
-        std::mem::take(&mut self.forks)
+        let mut found = std::mem::take(&mut self.forks);
+        for _ in 0..3 {
+            self.step();
+        }
+        let ahead = |f: &Fork| f.child.tgid % 2 == 0;
+        found.extend(self.forks.extract_if(.., |f| ahead(f)));
+        found
     }
 
     fn insert(&mut self, id: Id, l: &TaskLineage) -> Put {
@@ -359,12 +376,13 @@ fn a_chain_that_grows_while_seeding_runs_is_tagged_to_its_tip() {
     let mut sim = Sim::new();
     let mut tip = with_agent(&mut sim, 20);
     sim.script = Some(Box::new(move |s, n| {
-        if n % 3 == 0 {
+        if n % 8 == 0 {
             tip = s.fork(tip);
         }
     }));
-    sim.run();
+    let stats = sim.run();
     assert_eq!(sim.wrong(), []);
+    assert_eq!(stats.gaps.reason(), None);
 }
 
 /// As above, but every process exits as soon as it has forked: when the tip
@@ -375,7 +393,7 @@ fn a_chain_whose_parents_exit_is_tagged_at_its_tip() {
     let agent = with_agent(&mut sim, 20);
     let mut tip = agent;
     sim.script = Some(Box::new(move |s, n| {
-        if n % 3 == 0 {
+        if n % 8 == 0 {
             let next = s.fork(tip);
             if tip != agent {
                 s.exit(tip);
@@ -383,8 +401,92 @@ fn a_chain_whose_parents_exit_is_tagged_at_its_tip() {
             tip = next;
         }
     }));
-    sim.run();
+    let stats = sim.run();
     assert_eq!(sim.wrong(), []);
+    assert_eq!(stats.gaps.reason(), None);
+}
+
+/// An agent that runs one short command after another: what the kernel
+/// tagged by itself is no reason to go on.
+#[test]
+fn an_agent_that_runs_short_commands_leaves_no_gap() {
+    for (others, every) in [(20, 3), (20, 30), (100, 30), (100, 100)] {
+        let mut sim = Sim::new();
+        let agent = with_agent(&mut sim, others);
+        let mut kid = None;
+        sim.script = Some(Box::new(move |s, n| {
+            if n % every == 0 {
+                if let Some(kid) = kid.take() {
+                    s.exit(kid);
+                }
+                kid = Some(s.fork(agent));
+            }
+        }));
+        let stats = sim.run();
+        assert_eq!(sim.wrong(), [], "{others}, {every}");
+        assert_eq!(stats.gaps.reason(), None, "{others}, {every}");
+    }
+}
+
+/// However late a child is found, its record says where each tag is from:
+/// the agent's from the agent, the one of its own program from itself.
+#[test]
+fn a_late_child_has_the_origin_of_every_tag() {
+    let mut last = 0;
+    for at in 1..=60 {
+        let mut sim = Sim::new();
+        let agent = with_agent(&mut sim, 3);
+        let kid = sim.next_pid;
+        sim.script = Some(Box::new(move |s, n| {
+            if n == at {
+                s.fork(agent);
+                s.exec(kid, BUILD);
+            }
+        }));
+        let stats = sim.run();
+        // One that was forked after the last look is the pipeline's.
+        if !stats.procs.iter().any(|p| p.tgid == kid) {
+            continue;
+        }
+        last = at;
+        let rec = stats.records.iter().find(|r| r.tgid == kid);
+        let from = |tag| rec.and_then(|r| r.origin(tag)).map(|o| o.tgid);
+        assert_eq!(
+            (from(tags::AGENT), from(tags::PKG_INSTALL)),
+            (Some(agent), Some(kid)),
+            "forked at step {at}: {rec:?}"
+        );
+    }
+    assert!(last > 7, "never found after the first walk");
+}
+
+/// A process with threads that is ending has no `exe` for a moment. What it
+/// ran may still be found at the end, and if not its children are counted.
+#[test]
+fn a_process_without_an_exe_is_read_again() {
+    for exits in [false, true] {
+        let mut sim = Sim::new();
+        let agent = with_agent(&mut sim, 3);
+        let kid = sim.fork(agent);
+        sim.exec(kid, "sh");
+        sim.procs.get_mut(&agent).unwrap().blank = true;
+        sim.script = Some(Box::new(move |s, _| {
+            // Once it has been read: the first pass is over the agent.
+            if s.steps == 25 && exits {
+                s.exit(agent);
+            } else if s.steps == 25 {
+                s.procs.get_mut(&agent).unwrap().blank = false;
+            }
+        }));
+        let stats = sim.run();
+        let gaps = &stats.gaps;
+        if exits {
+            assert_eq!((gaps.unreadable, gaps.unresolved), (0, 1), "{stats:?}");
+        } else {
+            assert_eq!(sim.wrong(), []);
+            assert_eq!(gaps.reason(), None);
+        }
+    }
 }
 
 /// A child from before the start forks and exits before the walk gets to it:
@@ -608,6 +710,7 @@ fn every_gap_is_in_the_reason() {
         unwritten: 3,
         forks_lost: 4,
         incomplete: true,
+        forks_unread: true,
         shared_proc: true,
         failed: Some("no map".into()),
     };
@@ -615,7 +718,8 @@ fn every_gap_is_in_the_reason() {
         gaps.reason().unwrap(),
         "running processes were not all seeded: 1 could not be read; \
          2 had an ancestor that exited unread; 3 could not be written; \
-         4 forks were not recorded; stopped while untagged processes still \
-         turned up; read through /proc, which root can mount over; no map"
+         4 forks were not recorded; stopped at its limit, so some may still \
+         be untagged; the record of forks could not be read in full; \
+         read through /proc, which root can mount over; no map"
     );
 }

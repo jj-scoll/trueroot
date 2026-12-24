@@ -63,7 +63,7 @@ pub(super) trait World {
     fn elapsed(&self) -> Duration;
 }
 
-/// When seeding stops although processes still turn up untagged.
+/// When seeding stops although there may be more to do.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Limit {
     pub rounds: u32,
@@ -90,6 +90,12 @@ struct Node {
     /// The part of `rec` the kernel did not know when it handled the
     /// process's forks, which its recorded children therefore lack.
     gives: Option<SeedRecord>,
+    /// The batch of forks that its own was in.
+    batch: u32,
+    /// The kernel held all of `rec` for it by the time this many batches had
+    /// been read, 0 when it did from the fork on. `None` when that was not
+    /// seen: what it forked may lack `gives`.
+    held: Option<u32>,
     failed: bool,
 }
 
@@ -101,6 +107,8 @@ impl Node {
             image,
             rec: None,
             gives: None,
+            batch: 0,
+            held: None,
             failed: false,
         }
     }
@@ -128,6 +136,8 @@ struct Tree<'a, W> {
     first_pass: bool,
     /// When to stop, known after the first pass.
     until: Option<Duration>,
+    /// Batches of forks read so far.
+    batches: u32,
     seeded: u64,
     fixups: u64,
 }
@@ -137,7 +147,8 @@ struct Tree<'a, W> {
 /// A child the kernel gave nothing is on record before the kernel looks its
 /// parent up ([`World::forks`]). So once a process holds its lineage, every
 /// child it forked without it is in the next batch of forks: the rounds
-/// follow a growing tree to its tips, and end when nothing changes.
+/// follow a growing tree to its tips, and end when one finds nothing left to
+/// tag. A child that got everything from the kernel is no reason for another.
 pub(super) fn seed(
     world: &mut impl World,
     resolved: &ResolvedCatalogue,
@@ -151,16 +162,16 @@ pub(super) fn seed(
         nodes: BTreeMap::new(),
         first_pass: true,
         until: None,
+        batches: 0,
         seeded: 0,
         fixups: 0,
     };
     let mut rounds = 0;
     let (last, incomplete) = loop {
         // The walk also finds a process whose fork is not on record.
-        let listing = t.world.list()?;
+        let mut listing = t.world.list()?;
         t.add_listed(&listing);
-        let forks = t.world.forks();
-        t.add_forks(&forks);
+        t.forks();
         // All that are known, not only the listed: one that came and went
         // between two walks still owes its children what it inherited.
         let all: Vec<Id> = t.nodes.keys().copied().collect();
@@ -168,8 +179,7 @@ pub(super) fn seed(
         t.first_pass = false;
         t.until.get_or_insert(t.world.elapsed() + limit.time);
         loop {
-            let forks = t.world.forks();
-            t.add_forks(&forks);
+            let forks = t.forks();
             let children: Vec<Id> = forks.iter().map(|f| f.child).collect();
             if !t.settle(&children, true) {
                 break;
@@ -181,8 +191,10 @@ pub(super) fn seed(
             }
         }
         if !changed {
-            let (last, read) = t.last()?;
-            break (last, !read);
+            (listing, changed) = t.last()?;
+            if !changed {
+                break (listing, false);
+            }
         }
         rounds += 1;
         if rounds >= limit.rounds || t.late() {
@@ -195,27 +207,39 @@ pub(super) fn seed(
 impl<W: World> Tree<'_, W> {
     /// One more look, for the count of what was missed: a process that was
     /// cut off may have forked and exited since the last walk. The record is
-    /// read after the walk, for a child the walk was too early for. Returns
-    /// what is alive, and false when time was up before all of it was read.
+    /// read after the walk, for a child the walk was too early for. What was
+    /// not read yet, or had no `exe` (a process that is ending), is read and
+    /// settled. Returns what is alive, and whether there may be more to do.
     fn last(&mut self) -> io::Result<(Listing, bool)> {
         let mut listing = self.world.list()?;
         self.add_listed(&listing);
-        let forks = self.world.forks();
-        self.add_forks(&forks);
-        let unread = |(id, n): (&Id, &Node)| matches!(n.image, Image::Unread).then_some(*id);
+        let forks = self.forks();
+        let unread = |(id, n): (&Id, &Node)| match &n.image {
+            Image::Unread => Some(*id),
+            Image::Read(p) if p.exe_path.is_empty() => Some(*id),
+            _ => None,
+        };
         let ids: Vec<Id> = self.nodes.iter().filter_map(unread).collect();
-        for id in ids {
+        for &id in &ids {
             if self.late() {
-                return Ok((listing, false));
+                return Ok((listing, true));
             }
             let image = self.world.read(id);
             self.nodes.entry(id).and_modify(|n| n.look(image));
         }
+        let changed = self.settle(&ids, false);
         let listed: HashSet<Id> = listing.procs.iter().map(|(id, _)| *id).collect();
         let missed = forks.iter().filter(|f| !listed.contains(&f.child));
         let missed = missed.map(|f| (f.child, f.parent.tgid));
         listing.procs.extend(missed);
-        Ok((listing, true))
+        Ok((listing, changed))
+    }
+
+    fn forks(&mut self) -> Vec<Fork> {
+        self.batches += 1;
+        let forks = self.world.forks();
+        self.add_forks(&forks);
+        forks
     }
 
     fn late(&self) -> bool {
@@ -252,12 +276,15 @@ impl<W: World> Tree<'_, W> {
     }
 
     fn add_forks(&mut self, forks: &[Fork]) {
+        let batch = self.batches;
         let mut add = |id: Id, parent: Option<Id>, recorded: bool| {
             let n = self
                 .nodes
                 .entry(id)
                 .or_insert_with(|| Node::new(None, false, Image::Unread));
-            n.recorded |= recorded;
+            if recorded && !n.recorded {
+                (n.recorded, n.batch) = (true, batch);
+            }
             // The record of a process's own fork is the better source.
             if recorded || n.parent.is_none() {
                 n.parent = parent;
@@ -272,11 +299,12 @@ impl<W: World> Tree<'_, W> {
         }
     }
 
-    /// Gives each of `ids` its lineage, ancestors first; true when that
-    /// changed anything. `quick` passes on inherited tags only, without a
-    /// look at what a process runs: a tree that forks fast is caught up
-    /// with first and completed in the next full round. When time is up it
-    /// stops, and what is left counts as a change.
+    /// Gives each of `ids` its lineage, ancestors first; true when there may
+    /// be more to do: something was written, or a process was gone before it
+    /// was seen to hold its tags, and its children may lack them. `quick`
+    /// passes on inherited tags only, without a look at what a process runs:
+    /// a tree that forks fast is caught up with first and completed in the
+    /// next full round. When time is up it stops, and there is more to do.
     fn settle(&mut self, ids: &[Id], quick: bool) -> bool {
         let mut done = HashSet::new();
         let mut changed = false;
@@ -314,6 +342,14 @@ impl<W: World> Tree<'_, W> {
         let inherited = parent
             .and_then(|p| p.gives.as_ref())
             .map(|g| inherit(id, g));
+        // A batch has every fork that was on record when the read began. This
+        // one was not in the first batch after its parent held its tags. So
+        // it was recorded later, and the kernel looked the parent up later
+        // still.
+        let born_with_it = n.recorded
+            && parent
+                .and_then(|p| p.held)
+                .is_some_and(|held| held + 2 <= n.batch);
         // A child on record that the kernel gave nothing was forked before
         // its parent held what the kernel knows of it now. Any other child
         // may have been forked while no program was attached.
@@ -341,6 +377,7 @@ impl<W: World> Tree<'_, W> {
             _ => self.world.insert(id, &want.lineage),
         };
         n.failed = matches!(put, Put::Failed);
+        let mut holds = false;
         match put {
             Put::Written => {
                 wrote = true;
@@ -350,7 +387,9 @@ impl<W: World> Tree<'_, W> {
                 rec.lineage = k;
                 let owed = with(base.clone(), inherited.as_ref());
                 let l = owed.map(|o| merged(&k, &o.lineage, inherited.as_ref(), &want.lineage));
-                if let Some(l) = l.filter(|l| *l != k) {
+                let l = l.filter(|l| *l != k);
+                holds = l.is_none();
+                if let Some(l) = l {
                     match self.world.replace(id, &k, &l) {
                         Put::Written => {
                             wrote = true;
@@ -380,7 +419,14 @@ impl<W: World> Tree<'_, W> {
         }
         n.gives = with(base, inherited.as_ref());
         n.rec = Some(rec);
-        wrote || again || n.gives.as_ref().map(|g| g.lineage) != had
+        let more = n.gives.as_ref().map(|g| g.lineage) != had;
+        n.held = match n.held {
+            _ if wrote => Some(self.batches),
+            _ if born_with_it => Some(0),
+            held if holds || !more => held.or(holds.then_some(self.batches)),
+            _ => None,
+        };
+        wrote || again || (more && n.held.is_none())
     }
 
     fn finish(self, last: &Listing, incomplete: bool) -> SeedStats {
