@@ -1,15 +1,19 @@
 //! W4: net records through the entity cache.
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use trueroot::clock::{Clock, FakeClock};
 use trueroot::decode::RawEvent;
 use trueroot::entity::EntityCache;
 use trueroot::net_names::{NameTable, NetUserStats};
+use trueroot::seed::SeedProc;
 use trueroot_common::net::{RawDnsLearn, RawNetConn, grade, op, reason, v4_mapped, verdict};
-use trueroot_common::{KIND_DNS_LEARN, KIND_EXEC, KIND_NET_CONN, RAW_VERSION, RawExec, tags};
-use trueroot_events::{Effective, Event, Mode, Tag};
+use trueroot_common::{
+    KIND_DNS_LEARN, KIND_EXEC, KIND_EXIT, KIND_NET_CONN, RAW_VERSION, RawExec, RawExit, match_kind,
+    tags,
+};
+use trueroot_events::{Effective, EntityId, Event, Mode, Tag};
 
 const BOOT: &str = "0123456789abcdef0123456789abcdef";
 
@@ -134,12 +138,207 @@ fn flow_row_for_unknown_tgid_has_pid_only_and_counts_unattributed() {
     let mut n = conn(4242, [127, 0, 0, 1], 8080);
     n.op = op::FLOW_ROW;
     n.count = 1;
+    n.first_ns = n.hdr.ts_boot_ns;
     let e = c.observe(RawEvent::NetConn(n), &clock()).unwrap();
     let p = e.process.as_ref().unwrap();
     assert_eq!(p.executable, "/bin/npm");
     assert_eq!(e.lineage.as_ref().unwrap().chain.len(), 1);
     assert_eq!(stats.unattributed.load(Ordering::Relaxed), 1);
     assert_eq!(stats.flow_rows_emitted.load(Ordering::Relaxed), 2);
+}
+
+const S: u64 = 1_000_000_000;
+
+fn exec_record(tgid: u32, start_ns: u64, at: u64, path: &str) -> RawExec {
+    let mut e: RawExec = zeroed();
+    e.hdr.kind = KIND_EXEC;
+    e.hdr.version = RAW_VERSION;
+    e.hdr.len = size_of::<RawExec>() as u32;
+    e.hdr.tgid = tgid;
+    e.hdr.pid = tgid;
+    e.hdr.start_ns = start_ns;
+    e.hdr.ts_boot_ns = at;
+    e.path[..path.len()].copy_from_slice(path.as_bytes());
+    e
+}
+
+/// `tgid`, started at `start_ns`, execs `path` at `at`. Returns its entity.
+fn exec_at(c: &mut EntityCache, tgid: u32, start_ns: u64, at: u64, path: &str) -> EntityId {
+    let raw = exec_record(tgid, start_ns, at, path);
+    let e = c.observe(RawEvent::Exec(raw), &clock()).unwrap();
+    e.process.unwrap().entity_id
+}
+
+fn exit_at(c: &mut EntityCache, tgid: u32, start_ns: u64, at: u64) {
+    let mut e: RawExit = zeroed();
+    e.hdr.kind = KIND_EXIT;
+    e.hdr.version = RAW_VERSION;
+    e.hdr.len = size_of::<RawExit>() as u32;
+    e.hdr.tgid = tgid;
+    e.hdr.pid = tgid;
+    e.hdr.start_ns = start_ns;
+    e.hdr.ts_boot_ns = at;
+    c.observe(RawEvent::Exit(e), &clock());
+}
+
+/// The event of a flow row of untagged `tgid`, with calls from `first` to
+/// `last`.
+fn flow(c: &mut EntityCache, tgid: u32, first: u64, last: u64) -> Event {
+    let mut n = conn(tgid, [127, 0, 0, 1], 8080);
+    n.op = op::FLOW_ROW;
+    n.count = 2;
+    n.hdr.lineage.tags = 0;
+    n.first_ns = first;
+    n.hdr.ts_boot_ns = last;
+    c.observe(RawEvent::NetConn(n), &clock()).unwrap()
+}
+
+fn named(e: &Event) -> (&EntityId, &str) {
+    let p = e.process.as_ref().unwrap();
+    (&p.entity_id, p.executable.as_str())
+}
+
+/// An exec keeps the pid and the start time, so only the times of the calls
+/// tell which program made them.
+#[test]
+fn flow_row_names_the_program_that_ran_during_its_calls() {
+    let (mut c, stats) = cache(16);
+    let me = exec_at(&mut c, 50, 10 * S, 11 * S, "/bin/a");
+    exec_at(&mut c, 50, 10 * S, 20 * S, "/bin/b");
+    for (first, last, want, why) in [
+        (12, 13, "/bin/a", "before the exec of b"),
+        (21, 22, "/bin/b", "after the exec of b"),
+        (12, 22, "", "a and b share the row"),
+        (10, 10, "", "forked, and no exec yet"),
+        (10, 13, "", "partly before the first exec"),
+    ] {
+        let e = flow(&mut c, 50, first * S, last * S);
+        assert_eq!(named(&e), (&me, want), "{why}");
+        assert_eq!(e.lineage.unwrap().chain, [me.clone()], "{why}");
+    }
+    // Only the last two programs are remembered.
+    exec_at(&mut c, 50, 10 * S, 30 * S, "/bin/c");
+    let e = flow(&mut c, 50, 12 * S, 13 * S);
+    assert_eq!(named(&e), (&me, ""));
+    assert_eq!(stats.unattributed.load(Ordering::Relaxed), 0);
+}
+
+/// The records that would show another program or holder of the pid may
+/// still be in the ring: the cache's answer is not used.
+#[test]
+fn late_flow_row_names_nobody() {
+    let (mut c, stats) = cache(16);
+    exec_at(&mut c, 50, 10 * S, 11 * S, "/bin/a");
+    let mut n = conn(50, [127, 0, 0, 1], 8080);
+    n.op = op::FLOW_ROW_LATE;
+    n.count = 1;
+    n.first_ns = 12 * S;
+    n.hdr.ts_boot_ns = 12 * S;
+    let e = c.observe(RawEvent::NetConn(n), &clock()).unwrap();
+    assert_eq!(e.event.action, "net_flow");
+    assert_eq!(named(&e), (&EntityId::new(BOOT, 50, 0), ""));
+    assert_eq!(stats.unattributed.load(Ordering::Relaxed), 1);
+    assert_eq!(stats.flow_rows_emitted.load(Ordering::Relaxed), 1);
+}
+
+/// Not even the pid's entity is known when another process had the pid.
+#[test]
+fn flow_row_never_names_another_holder_of_the_pid() {
+    let nobody = EntityId::new(BOOT, 50, 0);
+    let (mut c, stats) = cache(16);
+    exec_at(&mut c, 50, 10 * S, 11 * S, "/bin/a");
+    exit_at(&mut c, 50, 10 * S, 20 * S);
+    // Given to a process that was forked and never exec'd: no record.
+    for (first, last) in [(21, 22), (12, 22)] {
+        let e = flow(&mut c, 50, first * S, last * S);
+        assert_eq!(named(&e), (&nobody, ""), "{first} to {last}");
+        assert!(e.lineage.unwrap().chain.is_empty());
+    }
+    assert_ne!(*named(&flow(&mut c, 50, 12 * S, 20 * S)).0, nobody);
+    // Given to a process that did exec.
+    let b = exec_at(&mut c, 50, 25 * S, 26 * S, "/bin/b");
+    for (first, last) in [(12, 13), (12, 27)] {
+        let e = flow(&mut c, 50, first * S, last * S);
+        assert_eq!(named(&e), (&nobody, ""), "{first} to {last}");
+    }
+    assert_eq!(named(&flow(&mut c, 50, 26 * S, 27 * S)), (&b, "/bin/b"));
+    assert_eq!(stats.unattributed.load(Ordering::Relaxed), 4);
+}
+
+/// The program of a seeded process is known from the seeding on.
+#[test]
+fn flow_row_from_before_the_seeding_has_no_program() {
+    let (mut c, _) = cache(16);
+    let seeded = SeedProc {
+        tgid: 50,
+        ppid: 1,
+        start_ticks: 1,
+        executable: "/bin/b".into(),
+    };
+    assert_eq!(c.add_seeded_procs(vec![seeded], 10_000_000), 0);
+    let now = trueroot::clock::boottime_ns().unwrap();
+    let me = EntityId::new(BOOT, 50, 10_000_000);
+    let e = flow(&mut c, 50, now - S, now - S);
+    assert_eq!(named(&e), (&me, ""));
+    let e = flow(&mut c, 50, now, now);
+    assert_eq!(named(&e), (&me, "/bin/b"));
+    // The ring still held the exec that the seeding saw the result of.
+    exec_at(&mut c, 50, 10_000_000, now - 10 * S, "/bin/b");
+    let e = flow(&mut c, 50, now - 20 * S, now - 20 * S);
+    assert_eq!(named(&e), (&me, ""));
+    let e = flow(&mut c, 50, now - S, now - S);
+    assert_eq!(named(&e), (&me, "/bin/b"));
+}
+
+/// A tag that a later exec added is no origin of the row's tags.
+#[test]
+fn flow_row_has_no_origin_for_a_tag_it_lacks() {
+    let (mut c, _) = cache(16);
+    exec_at(&mut c, 50, 10 * S, 11 * S, "/bin/sh");
+    let mut npm = exec_record(50, 10 * S, 20 * S, "/bin/npm");
+    npm.hdr.lineage.tags = tags::PKG_MANAGER;
+    npm.tags_added = tags::PKG_MANAGER;
+    npm.match_kind = match_kind::EXE;
+    let e = c.observe(RawEvent::Exec(npm), &clock()).unwrap();
+    assert_eq!(e.lineage.unwrap().tag_origin.len(), 1);
+    let e = flow(&mut c, 50, 12 * S, 13 * S);
+    assert_eq!(named(&e).1, "/bin/sh");
+    assert!(e.lineage.unwrap().tag_origin.is_empty());
+}
+
+/// Real clocks move on between two readings.
+#[test]
+fn flow_row_start_is_never_after_its_end() {
+    struct Ticking(AtomicU64);
+    impl Clock for Ticking {
+        fn now_utc(&self) -> jiff::Timestamp {
+            // The wall clock gains on the boot clock.
+            let n = self.0.fetch_add(100, Ordering::Relaxed);
+            jiff::Timestamp::from_nanosecond(1_800_000_000_000_000_000 + i128::from(n)).unwrap()
+        }
+        fn boot_ns(&self) -> Option<u64> {
+            Some(60 * S)
+        }
+    }
+    let (mut c, _) = cache(16);
+    let clock = Ticking(AtomicU64::new(0));
+    for (first, last, span) in [
+        (50 * S, 50 * S, 0),
+        (40 * S, 50 * S, 10 * S),
+        // Two CPUs can store their calls in either order.
+        (50 * S + 5, 50 * S, 0),
+    ] {
+        let mut n = conn(50, [127, 0, 0, 1], 8080);
+        n.op = op::FLOW_ROW;
+        n.first_ns = first;
+        n.hdr.ts_boot_ns = last;
+        let e = c.observe(RawEvent::NetConn(n), &clock).unwrap();
+        let (start, end) = (e.event.start.unwrap(), e.event.end.unwrap());
+        assert_eq!(
+            end.as_nanosecond() - start.as_nanosecond(),
+            i128::from(span)
+        );
+    }
 }
 
 /// #42: a UDP row whose calls were all connects is `unknown` and marked

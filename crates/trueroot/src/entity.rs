@@ -79,6 +79,10 @@ struct Entry {
     exit_ns: Option<u64>,
     parent: Option<ParentRef>,
     executable: String,
+    /// Since when (boot time) the process is known to run `executable`.
+    image_ns: u64,
+    /// The program before that one, and since when it ran.
+    image_before: Option<(u64, String)>,
     /// Catalogue id of the last exec's match, 0 for none.
     catalogue_id: u32,
     tags: u32,
@@ -92,6 +96,22 @@ impl Entry {
     fn live_web_runtime(&self) -> bool {
         self.exit_ns.is_none()
             && self.tags & (tagbits::WEB_RUNTIME | tagbits::WEB_SPAWN) == tagbits::WEB_RUNTIME
+    }
+
+    /// The program this process ran from `first` to `last` (boot time);
+    /// empty when it ran more than one, or when no record says which.
+    /// `None` when the pid was not this process's for all of that time.
+    fn program_during(&self, first: u64, last: u64) -> Option<&str> {
+        if first < self.start_ns || self.exit_ns.is_some_and(|x| x < last) {
+            return None;
+        }
+        if self.image_ns <= first {
+            return Some(&self.executable);
+        }
+        Some(match &self.image_before {
+            Some((since, exe)) if *since <= first && last < self.image_ns => exe,
+            _ => "",
+        })
     }
 }
 
@@ -339,20 +359,33 @@ impl EntityCache {
     /// A connect, an unconnected send, or a drained flow row. The header
     /// has no start time, so the process is the one the cache last saw
     /// under that pid; an unknown pid gives a process with the pid only.
+    ///
+    /// A flow row is up to a window old. Its process and program are those
+    /// that had the pid during its calls ([`Entry::program_during`]), or
+    /// unknown: a process with the pid only, or an empty executable.
     fn net_conn(&mut self, n: &RawNetConn, clock: &dyn Clock) -> Event {
         let began = std::time::Instant::now();
         let h = &n.hdr;
         let stats = self.net_stats.clone();
-        let known = self
-            .by_pid
-            .get(&h.tgid)
-            .and_then(|id| self.by_entity.get(id).map(|e| (id.clone(), e)));
-        let (process, chain, origins) = match known {
-            Some((id, e)) => (
+        let is_flow = matches!(n.op, net::op::FLOW_ROW | net::op::FLOW_ROW_LATE);
+        let known = self.by_pid.get(&h.tgid).and_then(|id| {
+            let e = self.by_entity.get(id)?;
+            let program = match n.op {
+                // Two CPUs can store their calls in either order.
+                net::op::FLOW_ROW => {
+                    e.program_during(n.first_ns.min(h.ts_boot_ns), n.first_ns.max(h.ts_boot_ns))?
+                }
+                net::op::FLOW_ROW_LATE => return None,
+                _ => &e.executable,
+            };
+            Some((id.clone(), e, program.to_owned()))
+        });
+        let (process, chain, mut origins) = match known {
+            Some((id, e, executable)) => (
                 Process {
                     entity_id: id.clone(),
                     pid: h.tgid,
-                    executable: e.executable.clone(),
+                    executable,
                     args: Vec::new(),
                     parent: e
                         .parent
@@ -379,6 +412,10 @@ impl EntityCache {
                 )
             }
         };
+        if is_flow {
+            // An exec after the calls can have added tags.
+            origins.retain(|o| h.lineage.tags & o.tag.bit() != 0);
+        }
         let lineage = self.lineage(h, chain, origins, false);
         let names = self.net_names.names(&n.daddr);
         let v4 = n.family == 4;
@@ -403,13 +440,16 @@ impl EntityCache {
         };
         let ts = self.stamp(clock, h.ts_boot_ns);
         let id = EventId::new_at(ts);
-        let event = if n.op == net::op::FLOW_ROW {
+        let event = if is_flow {
             stats.flow_rows_emitted.fetch_add(1, Ordering::Relaxed);
+            // From `ts`, not from the clocks again: they move between two
+            // readings, and a single call would start after its end.
+            let span = i128::from(h.ts_boot_ns.saturating_sub(n.first_ns));
             let flow = NetFlow {
                 dest,
                 network,
                 count: u64::from(n.count),
-                start: self.stamp(clock, n.first_ns),
+                start: jiff::Timestamp::from_nanosecond(ts.as_nanosecond() - span).unwrap_or(ts),
                 end: ts,
                 // UDP only: a TCP connect is the handshake leaving (#42).
                 connect_only: n.proto == 17 && n.connects != 0 && n.connects >= n.count,
@@ -530,6 +570,9 @@ impl EntityCache {
     /// of `procs` were not cached (over that limit, or pid already cached).
     pub fn add_seeded_procs(&mut self, mut procs: Vec<SeedProc>, ns_per_tick: u64) -> usize {
         self.ns_per_tick = ns_per_tick.max(1);
+        // The executables were read a moment ago. Without a clock, no
+        // earlier program is claimed for any of them.
+        let read_ns = crate::clock::boottime_ns().unwrap_or(u64::MAX);
         procs.sort_by_key(|p| (p.start_ticks, p.tgid));
         let room = (self.cap / 2).saturating_sub(self.by_entity.len());
         let mut skipped = procs.len();
@@ -559,6 +602,8 @@ impl EntityCache {
                     exit_ns: None,
                     parent,
                     executable: p.executable,
+                    image_ns: read_ns,
+                    image_before: None,
                     catalogue_id: 0,
                     tags: 0,
                     origins: Vec::new(),
@@ -907,6 +952,10 @@ impl EntityCache {
         );
         let (executable, path_relative) = self.executable(h.tgid, h.start_ns, &cstr(&raw.path));
         let args = parse_args(&raw.args, raw.argc);
+        // A seeded program can be the one this very record is about.
+        let image_before = prior
+            .filter(|p| p.image_ns < h.ts_boot_ns)
+            .map(|p| (p.image_ns, p.executable.clone()));
         self.remember(
             me.clone(),
             Entry {
@@ -915,6 +964,8 @@ impl EntityCache {
                 exit_ns: None,
                 parent: parent.clone(),
                 executable: executable.clone(),
+                image_ns: h.ts_boot_ns,
+                image_before,
                 catalogue_id: raw.catalogue_id,
                 tags: h.lineage.tags & tagbits::ALL,
                 origins: origins.clone(),
@@ -974,6 +1025,8 @@ impl EntityCache {
                 exit_ns: None,
                 parent,
                 executable,
+                image_ns: h.start_ns,
+                image_before: None,
                 catalogue_id: 0,
                 tags: h.lineage.tags & tagbits::ALL,
                 origins,
