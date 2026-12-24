@@ -1250,6 +1250,24 @@ fn files_age_out_an_hour_after_a_long_suspend() {
     assert!(!has(&f, &yesterday));
 }
 
+/// Two steps, each too small to be one, across the midnight that ages a file
+/// out.
+#[test]
+fn small_clock_steps_add_up() {
+    let (f, yesterday) = restarted(3);
+    // To the 27th, 23:59.
+    f.clock.advance(62 * HOUR - Duration::from_secs(60));
+    for _ in 0..2 {
+        assert!(f.store.retention_sweep().unwrap().is_empty());
+        f.clock
+            .set(f.clock.now_utc() + SignedDuration::from_secs(40));
+    }
+    assert!(f.store.retention_sweep().unwrap().is_empty());
+    assert!(has(&f, &yesterday));
+    f.clock.advance(HOUR);
+    assert_eq!(f.store.retention_sweep().unwrap().len(), 1);
+}
+
 /// The size limit still deletes during a step. What it takes is recent, not
 /// expired, and counted so.
 #[test]

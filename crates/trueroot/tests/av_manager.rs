@@ -1060,7 +1060,8 @@ fn expired_items_are_purged_on_the_sweep_tick() {
 const HOUR: Duration = Duration::from_secs(3600);
 
 /// A manager on a host that booted at 2026-11-01, `off_by` hours wrong, and
-/// two items: one quarantined an hour before that, one 40 days before.
+/// two items: one quarantined a day before that, one 40 days before. A day, so
+/// that the manager has not seen the item's date as today.
 struct ClockRig {
     rig: Rig,
     cfg: Config,
@@ -1078,7 +1079,7 @@ impl ClockRig {
         cfg.av_watch_dirs = vec![dir.path().join("files").display().to_string()];
         let boot: jiff::Timestamp = "2026-11-01T12:00:00Z".parse().unwrap();
         let hours = jiff::SignedDuration::from_hours;
-        let recent = stored_item(&cfg, dir.path(), boot - hours(1));
+        let recent = stored_item(&cfg, dir.path(), boot - hours(24));
         let old = stored_item(&cfg, dir.path(), boot - hours(40 * 24));
         let clock = Arc::new(FakeClock::booted(boot + hours(off_by)));
         let store = QuarantineStore::open(&cfg.quarantine_dir(), cfg.quarantine_max_bytes).unwrap();
@@ -1139,7 +1140,7 @@ fn a_clock_step_purges_nothing_from_quarantine() {
     r.purged(&r.old);
     r.set(32 * 24);
     r.sweep();
-    assert!(r.kept(&r.recent), "purged two hours after its quarantine");
+    assert!(r.kept(&r.recent), "purged a day after its quarantine");
     r.set(1);
     r.sweep();
     r.clock.advance(HOUR);
