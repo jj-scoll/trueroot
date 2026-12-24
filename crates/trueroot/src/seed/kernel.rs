@@ -1,7 +1,7 @@
 //! The running system behind [`World`]: procfs, and the lineage and fork
 //! maps.
 
-use std::io::{self, BufRead, BufReader, Read as _};
+use std::io::{self, BufRead, BufReader};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::time::{Duration, Instant};
 
@@ -311,6 +311,8 @@ impl World for Kernel<'_, '_> {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Read as _;
+
     use super::*;
 
     /// Field 3 on; flags, threads and the start time where stat has them.
