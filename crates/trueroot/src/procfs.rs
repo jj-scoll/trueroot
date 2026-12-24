@@ -1,4 +1,4 @@
-//! The daemon's own view of procfs.
+//! The daemon's and the watchdog's own view of procfs.
 //!
 //! Root can mount something over `/proc/<pid>`, and what is read there is
 //! then not the process's. A procfs instance that is mounted nowhere has no
@@ -8,6 +8,7 @@ use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::io::{self, Read};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::fs::MetadataExt;
 
 mod walk;
 
@@ -21,6 +22,10 @@ const MOUNT_ATTR_NOSUID_NODEV_NOEXEC: libc::c_long = 0x2 | 0x4 | 0x8;
 pub struct Procfs {
     root: OwnedFd,
 }
+
+/// Which file a process runs: device and inode, as stat(2) has them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExeId(u64, u64);
 
 impl Procfs {
     /// The one at `/proc`.
@@ -78,6 +83,12 @@ impl Procfs {
         self.at(pid, name, libc::O_RDONLY)
     }
 
+    /// The file `pid` runs.
+    pub fn exe(&self, pid: u32) -> io::Result<ExeId> {
+        let m = self.at(pid, "exe", libc::O_PATH)?.metadata()?;
+        Ok(ExeId(m.dev(), m.ino()))
+    }
+
     fn at(&self, pid: u32, name: &str, flags: libc::c_int) -> io::Result<File> {
         let path = CString::new(format!("{pid}/{name}"))?;
         let path: &CStr = &path;
@@ -119,6 +130,16 @@ mod tests {
         let me = std::process::id();
         let stat = proc.read(me, "stat").unwrap();
         assert!(stat.starts_with(format!("{me} (").as_bytes()));
+        // SAFETY: gettid(2) has no preconditions.
+        let here = unsafe { libc::gettid() }.cast_unsigned();
+        let threads = proc.threads(me).unwrap();
+        assert!(
+            threads.contains(&me) && threads.contains(&here),
+            "{threads:?}, not both {me} and {here}"
+        );
+        assert!(proc.threads(u32::MAX).is_err());
+        let exe = std::env::current_exe().unwrap().metadata().unwrap();
+        assert_eq!(proc.exe(me).unwrap(), ExeId(exe.dev(), exe.ino()));
         assert_eq!(
             proc.read(u32::MAX, "stat").unwrap_err().kind(),
             io::ErrorKind::NotFound

@@ -4,6 +4,7 @@ pub mod boot_assess;
 pub mod btf;
 pub mod canary;
 pub mod catalogue;
+mod cgroup;
 pub mod cli;
 pub mod clock;
 pub mod config;

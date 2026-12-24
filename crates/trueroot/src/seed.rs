@@ -384,7 +384,7 @@ pub fn ns_per_tick() -> u64 {
 }
 
 /// The cgroup v2 path in `/proc/<pid>/cgroup` text: the `0::` line's.
-fn unified_cgroup(text: &[u8]) -> Option<&[u8]> {
+pub(crate) fn unified_cgroup(text: &[u8]) -> Option<&[u8]> {
     text.split(|&b| b == b'\n')
         .find_map(|line| line.strip_prefix(b"0::"))
 }

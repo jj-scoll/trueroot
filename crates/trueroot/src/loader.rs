@@ -37,7 +37,7 @@ use aya::programs::{
     Lsm, ProgramError,
 };
 use aya::{Btf, BtfError, Ebpf, EbpfError, EbpfLoader};
-use trueroot_common::{config_idx, maps};
+use trueroot_common::{DAEMON_CGROUP_LEVELS, config_idx, maps};
 use trueroot_events::Tamper;
 
 use crate::btf;
@@ -753,6 +753,34 @@ const OPTIONAL_LSM: &[OptionalLsm] = &[
         "trueroot_kmr",
         &[]
     ),
+    selfprot!(
+        "selfprot.file_send_sigiotask",
+        "file_send_sigiotask",
+        "trueroot_sigio",
+        &[]
+    ),
+    // The control files of the daemon's cgroup, and the tracepoint that
+    // follows the daemon when it is moved to another.
+    OptionalLsm {
+        name: "selfprot.cgroup",
+        requires: &["OFF_SB_MAGIC", "OFF_KN_ID"],
+        hooks: &[
+            Hook {
+                name: "cgroup_file_open",
+                program: "trueroot_spcg",
+                attach: Attach::Lsm("file_open"),
+                test_reject: None,
+            },
+            Hook {
+                name: "cgroup_attach_task",
+                program: "trueroot_spcm",
+                attach: Attach::BtfTracePoint("cgroup_attach_task"),
+                test_reject: None,
+            },
+        ],
+        twins: &[],
+        twin_requires: &[],
+    },
     // W2: the antivirus check of an executable file mapping. No twin: an
     // fentry cannot refuse a mapping, and the scanner reports the file.
     // Requires the cookie's offsets and the prototype the program reads.
@@ -2033,6 +2061,12 @@ pub fn load_and_attach_with(
         loaded.hooks_failed.push(name.to_string());
         loaded.hook_reasons.push((name.to_string(), reason));
     }
+    // Before the tgid, from which on a move updates them in the kernel.
+    let mut cgroups = crate::cgroup::own_ids().into_iter();
+    for level in 0..DAEMON_CGROUP_LEVELS {
+        let id = cgroups.next().unwrap_or(0);
+        set_slot(&mut loaded.ebpf, maps::DAEMON_CGROUP, level, id)?;
+    }
     // The self-test's helper is our child: the guard recognises it by its
     // parent's tgid.
     set_config(
@@ -2208,15 +2242,15 @@ pub fn disarm_guard(l: &mut Loaded, reason: &str) {
 
 /// `CONFIG[idx] = value`.
 fn set_config(ebpf: &mut Ebpf, idx: u32, value: u64) -> Result<(), LoadError> {
-    let map_err = |source| LoadError::Map {
-        name: maps::CONFIG,
-        source,
-    };
-    let map = ebpf
-        .map_mut(maps::CONFIG)
-        .ok_or(LoadError::Missing(maps::CONFIG))?;
-    let mut config: Array<_, u64> = Array::try_from(map).map_err(map_err)?;
-    config.set(idx, &value, 0).map_err(map_err)
+    set_slot(ebpf, maps::CONFIG, idx, value)
+}
+
+/// `name[idx] = value`, in an array of `u64`.
+fn set_slot(ebpf: &mut Ebpf, name: &'static str, idx: u32, value: u64) -> Result<(), LoadError> {
+    let map_err = |source| LoadError::Map { name, source };
+    let map = ebpf.map_mut(name).ok_or(LoadError::Missing(name))?;
+    let mut slots: Array<_, u64> = Array::try_from(map).map_err(map_err)?;
+    slots.set(idx, &value, 0).map_err(map_err)
 }
 
 /// [`seed::reconcile_mirror`] on the loaded object's maps. Task storage is
@@ -3951,10 +3985,11 @@ mod tests {
             ("inode_setxattr", "trueroot_isxa"),
             ("inode_removexattr", "trueroot_irxa"),
         ];
-        // Then the launch guard (Task 9) and the twelve self-protection
+        // Then the launch guard (Task 9) and the fourteen self-protection
         // groups (Task 11, the two kernel-code hooks, the three bpffs mount
-        // hooks, the procfs open hook and the module autoload hook), none
-        // with a twin. Each row is
+        // hooks, the procfs open hook, the module autoload hook, the file
+        // signal hook, and the pair for the daemon's cgroup), none with a
+        // twin. Each row is
         // (group, hook name, kernel hook, program, requires): the hook name
         // is the link pin's, so the procfs open is named apart from the
         // policy's `file_open`.
@@ -3963,8 +3998,8 @@ mod tests {
         // (`foreign_code_is_watched_at_every_tier`), and the response
         // group's fork deny (W5 Task 10), which has a test of its own. After
         // it, the inherit-only group, also with a test of its own.
-        assert_eq!(OPTIONAL_LSM.len(), want.len() + 1 + 12 + 1 + 1 + 1 + 1 + 1);
-        let xt = &OPTIONAL_LSM[want.len() + 1 + 12 + 1];
+        assert_eq!(OPTIONAL_LSM.len(), want.len() + 1 + 14 + 1 + 1 + 1 + 1 + 1);
+        let xt = &OPTIONAL_LSM[want.len() + 1 + 14 + 1];
         assert_eq!(
             (xt.name, xt.requires, xt.twin_requires),
             ("exec_target", &[][..], &[][..])
@@ -4069,7 +4104,43 @@ mod tests {
                 "trueroot_kmr",
                 &[][..],
             ),
+            (
+                "selfprot.file_send_sigiotask",
+                "file_send_sigiotask",
+                "file_send_sigiotask",
+                "trueroot_sigio",
+                &[][..],
+            ),
         ];
+        // The one group of two hooks: both find the daemon's cgroup by
+        // `kernfs_node.id`. The last self-protection group.
+        let cgroup = &OPTIONAL_LSM[want.len() + 1 + selfprot.len()];
+        assert_eq!(cgroup.name, "selfprot.cgroup");
+        assert_eq!(cgroup.requires, ["OFF_SB_MAGIC", "OFF_KN_ID"]);
+        assert!(cgroup.twins.is_empty());
+        assert!(matches!(
+            cgroup.hooks,
+            [
+                Hook {
+                    name: "cgroup_file_open",
+                    program: "trueroot_spcg",
+                    attach: Attach::Lsm("file_open"),
+                    ..
+                },
+                Hook {
+                    name: "cgroup_attach_task",
+                    program: "trueroot_spcm",
+                    attach: Attach::BtfTracePoint("cgroup_attach_task"),
+                    ..
+                },
+            ]
+        ));
+        assert!(
+            cgroup
+                .hooks
+                .iter()
+                .all(|h| SELFPROT_HOOKS.contains(&h.name))
+        );
         for (group, (name, hook, kernel, program, requires)) in
             OPTIONAL_LSM[want.len() + 1..].iter().zip(selfprot)
         {

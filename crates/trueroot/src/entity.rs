@@ -25,7 +25,7 @@ use trueroot_common::fsid::read_lossy;
 use trueroot_common::{
     AUDIT_UNSET, EventHeader, InodeKey, RawAvHit, RawExec, RawExit, RawFork, RawLaunchGuard,
     RawPolicyMatch, RawSelfProtection, SessionRef, av_hit_kind, dirs, guard_flag, hook_bit,
-    match_kind, self_flag, self_hook, self_proc, self_signal_stops, tags as tagbits,
+    match_kind, self_cgroup, self_flag, self_hook, self_proc, self_signal_stops, tags as tagbits,
 };
 use trueroot_events::{
     ArgvSource, AuditUser, AvAction, Effective, EntityId, Event, EventId, File, FsDirectory,
@@ -1528,6 +1528,26 @@ impl EntityCache {
                 format!("daemon pid {}, /proc file{name}{write}", s.target)
             }
             self_hook::KERNEL_MODULE_REQUEST => "module autoload".into(),
+            self_hook::FILE_SEND_SIGIOTASK => {
+                format!("daemon pid {}, signal {}", s.target, s.arg)
+            }
+            self_hook::CGROUP_FILE_OPEN => {
+                let level = s.arg >> self_cgroup::LEVEL_SHIFT;
+                let idx = (s.arg & ((1 << self_cgroup::LEVEL_SHIFT) - 1)) as usize;
+                let name = idx.checked_sub(1).and_then(|i| self_cgroup::NAMES.get(i));
+                let name = name.unwrap_or(&"a control file");
+                let at = match level {
+                    0 => "of".into(),
+                    n => format!("{n} above"),
+                };
+                format!(
+                    "daemon pid {}, {name} {at} its cgroup opened for write",
+                    s.target
+                )
+            }
+            self_hook::CGROUP_ATTACH_TASK => {
+                format!("daemon pid {}, moved to another cgroup", s.target)
+            }
             _ => format!("bpf id {}, command {}", s.target, s.arg),
         };
         let target = if probe_shaped {
@@ -1545,6 +1565,8 @@ impl EntityCache {
             (Some(hook), Some(e)) => {
                 let (decision, why) = if record_only {
                     ("recorded", "no guarded tag, never refused")
+                } else if s.hook == self_hook::CGROUP_ATTACH_TASK {
+                    ("recorded", "a move is never refused")
                 } else if e == Effective::Denied {
                     ("deny", "mode enforce")
                 } else {

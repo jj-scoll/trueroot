@@ -27,6 +27,8 @@ use crate::InodeKey;
 
 /// `statfs.f_type` of btrfs.
 pub const BTRFS_SUPER_MAGIC: i64 = 0x9123_683E;
+/// `f_type` of cgroup v2.
+pub const CGROUP2_SUPER_MAGIC: i64 = 0x6367_7270;
 /// `statfs.f_type` of bcachefs.
 pub const BCACHEFS_SUPER_MAGIC: i64 = 0xca45_1a4e;
 
@@ -181,6 +183,20 @@ pub fn fs_magic(path: &Path) -> io::Result<i64> {
     }
     // `f_type`'s type varies by architecture and libc (glibc x86_64: i64;
     // musl x86_64: u64). Filesystem magics fit in 32 bits, so `as` is exact.
+    #[allow(clippy::unnecessary_cast)]
+    Ok(st.f_type as i64)
+}
+
+/// [`fs_magic`] of the filesystem an open file is on.
+pub fn file_magic(file: &fs::File) -> io::Result<i64> {
+    // SAFETY: an all-zero statfs is a valid value (integers only).
+    let mut st: libc::statfs = unsafe { core::mem::zeroed() };
+    // SAFETY: the descriptor is open while `file` is borrowed, and `st` is a
+    // valid, writable statfs.
+    if unsafe { libc::fstatfs(file.as_raw_fd(), &mut st) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // As in `fs_magic`.
     #[allow(clippy::unnecessary_cast)]
     Ok(st.f_type as i64)
 }

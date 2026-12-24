@@ -934,10 +934,11 @@ const TRACEFS_PROBE_FILES: [&str; 3] = [
 ];
 
 /// trueroot's own files, which the daemon adds to every policy as the
-/// `trueroot.self` class (W1 Task 11): the pin root and the state
-/// directory as trees; the config file, the catalogue, this executable,
-/// its systemd unit (where one is installed) and the tracefs probe-event
-/// files ([`TRACEFS_PROBE_FILES`]) one by one.
+/// `trueroot.self` class (W1 Task 11): the pin root, the state and run
+/// directories and the event feeds as trees (one that does not exist when
+/// the policy is compiled is left out); the config file, the catalogue, this
+/// executable, its systemd unit (where one is installed) and the tracefs
+/// probe-event files ([`TRACEFS_PROBE_FILES`]) one by one.
 pub fn self_paths(cfg: &crate::config::Config, config_path: &Path) -> SelfPaths {
     let mut files = vec![
         config_path.to_path_buf(),
@@ -957,10 +958,16 @@ pub fn self_paths(cfg: &crate::config::Config, config_path: &Path) -> SelfPaths 
     );
     files.extend(TRACEFS_PROBE_FILES.iter().map(PathBuf::from));
     SelfPaths {
-        dirs: vec![
-            PathBuf::from(crate::loader::PIN_ROOT),
-            cfg.state_dir.clone(),
-        ],
+        dirs: [
+            Path::new(crate::loader::PIN_ROOT),
+            &cfg.state_dir,
+            &cfg.run_dir,
+            &cfg.ecs_dir,
+        ]
+        .into_iter()
+        .chain(cfg.forward_dir.as_deref())
+        .map(PathBuf::from)
+        .collect(),
         files,
         exe,
     }

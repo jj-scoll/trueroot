@@ -129,8 +129,13 @@ pub mod config_idx {
     /// return at once for an untagged opener, as before.
     pub const UNTAGGED_N_A: u32 = 8;
     pub const UNTAGGED_N_B: u32 = 9;
+    /// The size of `CONFIG`. An upgrade that changes it starts with an empty
+    /// one and loses the policy generation; a new value gets a map of its own.
     pub const LEN: u32 = 10;
 }
+
+/// The slots of `DAEMON_CGROUP`.
+pub const DAEMON_CGROUP_LEVELS: u32 = 8;
 
 /// One bit per policy hook, in `trueroot_policy::Hook::ALL` order.
 /// `RuleEntry.hooks` is a mask of them; `RawPolicyMatch.hook` is one of them.
@@ -244,11 +249,24 @@ pub mod self_hook {
     /// context; the `modprobe` it starts is outside every lineage. `target`
     /// and `arg` are 0.
     pub const KERNEL_MODULE_REQUEST: u32 = 12;
+    /// A signal the kernel sends the daemon because a file became ready
+    /// (`F_SETOWN`, `F_SETSIG`): `task_kill` is not asked for these.
+    /// `target` is the daemon's tgid, `arg` the signal.
+    pub const FILE_SEND_SIGIOTASK: u32 = 13;
+    /// An open for writing of a control file in the daemon's cgroup or one
+    /// above it, on the `file_open` hook. `target` is the daemon's tgid;
+    /// `arg` is the [`super::self_cgroup`] name index, with the levels above
+    /// the daemon's own from `self_cgroup::LEVEL_SHIFT` on.
+    pub const CGROUP_FILE_OPEN: u32 = 14;
+    /// The daemon was moved to another cgroup, seen after the fact on the
+    /// `cgroup_attach_task` tracepoint. `target` is its tgid, `arg` 0.
+    pub const CGROUP_ATTACH_TASK: u32 = 15;
 
     /// The name of value `i + 1`: its kernel hook's, except
-    /// `proc_file_open` (on `file_open`), named apart from the policy's
-    /// `file_open` because the name is also the link pin's.
-    pub const NAMES: [&str; 12] = [
+    /// `proc_file_open` and `cgroup_file_open` (on `file_open`), named apart
+    /// from the policy's `file_open` because the name is also the link
+    /// pin's.
+    pub const NAMES: [&str; 15] = [
         "task_kill",
         "ptrace_access_check",
         "bpf",
@@ -261,7 +279,49 @@ pub mod self_hook {
         "sb_mount",
         "proc_file_open",
         "kernel_module_request",
+        "file_send_sigiotask",
+        "cgroup_file_open",
+        "cgroup_attach_task",
     ];
+}
+
+/// The cgroup control files self-protection knows by name
+/// (`self_hook::CGROUP_FILE_OPEN`).
+pub mod self_cgroup {
+    use super::self_proc::key;
+
+    /// The first [`OPEN_ABOVE`] stay writable above the daemon's own cgroup:
+    /// a container tool writes them there for the cgroups it makes.
+    pub const NAMES: [&str; 5] = [
+        "cgroup.procs",
+        "cgroup.threads",
+        "cgroup.subtree_control",
+        "cgroup.freeze",
+        "cgroup.kill",
+    ];
+    pub const OPEN_ABOVE: u32 = 3;
+    pub const LEVEL_SHIFT: u32 = 8;
+
+    const KEYS: [[u64; 2]; 5] = [
+        key(NAMES[0]),
+        key(NAMES[1]),
+        key(NAMES[2]),
+        key(NAMES[3]),
+        key(NAMES[4]),
+    ];
+
+    /// The 1-based index in [`NAMES`] of the name keyed `k`; 0 for none.
+    #[inline(always)]
+    pub fn index(k: [u64; 2]) -> u32 {
+        let mut i = 0;
+        while i < KEYS.len() {
+            if KEYS[i][0] == k[0] && KEYS[i][1] == k[1] {
+                return i as u32 + 1;
+            }
+            i += 1;
+        }
+        0
+    }
 }
 
 /// `SelfId.kind` values.
@@ -438,6 +498,10 @@ pub mod maps {
     pub const XCOUNT: &str = "XCOUNT";
     pub const HEARTBEAT: &str = "HEARTBEAT";
     pub const CONFIG: &str = "CONFIG";
+    /// The inode numbers of the daemon's cgroup v2 directory and of those
+    /// above it, nearest first and without the root; 0 ends the list. The
+    /// daemon writes them at start, the kernel when somebody moves it.
+    pub const DAEMON_CGROUP: &str = "DAEMON_CGROUP";
     pub const POLICY_SEL: &str = "POLICY_SEL";
     pub const OBJ_CLASS_A: &str = "OBJ_CLASS_A";
     pub const OBJ_CLASS_B: &str = "OBJ_CLASS_B";
@@ -568,6 +632,7 @@ pub mod maps {
         XCOUNT,
         HEARTBEAT,
         CONFIG,
+        DAEMON_CGROUP,
         POLICY_SEL,
         OBJ_CLASS_A,
         OBJ_CLASS_B,
