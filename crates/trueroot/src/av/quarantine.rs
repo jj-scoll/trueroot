@@ -28,6 +28,7 @@ use trueroot_events::{EntityId, EventId, ecs::Rule};
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Sidecar {
     pub id: String,
+    #[serde(flatten, with = "path_serde")]
     pub path: PathBuf,
     #[serde(with = "key_serde")]
     pub key: InodeKey,
@@ -45,6 +46,57 @@ pub struct Sidecar {
     pub holders_remaining: u32,
     pub action: String,
     pub at: Timestamp,
+}
+
+/// A path as the fields `path` and, when it is not UTF-8, `path_hex`: its
+/// bytes. `path` is then the readable form, with U+FFFD for what does not
+/// decode, and is not read back.
+mod path_serde {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    use std::path::{Path, PathBuf};
+
+    use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
+
+    #[derive(Serialize, Deserialize)]
+    struct Mirror {
+        path: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path_hex: Option<String>,
+    }
+
+    fn unhex(s: &str) -> Option<Vec<u8>> {
+        let digit = |b: u8| char::from(b).to_digit(16);
+        s.as_bytes()
+            .chunks(2)
+            .map(|p| match *p {
+                [hi, lo] => u8::try_from(digit(hi)? * 16 + digit(lo)?).ok(),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub fn serialize<S: Serializer>(p: &Path, s: S) -> Result<S::Ok, S::Error> {
+        Mirror {
+            path: p.to_string_lossy().into_owned(),
+            path_hex: p
+                .to_str()
+                .is_none()
+                .then(|| super::hex(p.as_os_str().as_bytes())),
+        }
+        .serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<PathBuf, D::Error> {
+        let m = Mirror::deserialize(d)?;
+        Ok(match m.path_hex {
+            Some(h) => {
+                let bytes = unhex(&h).ok_or_else(|| D::Error::custom("path_hex is not hex"))?;
+                OsString::from_vec(bytes).into()
+            }
+            None => m.path.into(),
+        })
+    }
 }
 
 mod key_serde {

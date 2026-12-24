@@ -1,8 +1,10 @@
 //! W2 Task 14: quarantine store, safe name removal, restore.
 
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::fd::AsFd;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
@@ -118,6 +120,29 @@ fn sidecar_roundtrips() {
     let back: Sidecar = serde_json::from_str(&text).unwrap();
     assert_eq!(back, sc);
     assert_eq!(store.list().unwrap(), vec![sc]);
+}
+
+/// A file name is bytes: one that is not UTF-8 is stored, found and put back
+/// under the name it had.
+#[test]
+fn a_name_that_is_not_utf8_is_quarantined_and_restored() {
+    let d = tmp();
+    let store = open_store(d.path());
+    let p = d.path().join(OsStr::from_bytes(b"evil\xff"));
+    write_file(&p, b"payload", 0o644);
+    let id = quarantine(&store, &p, ts(AT));
+    assert!(!p.exists());
+    let sc = store.get(&id).expect("sidecar");
+    assert_eq!(sc.path, p);
+    assert_eq!(store.find(&sc.sha256, &p), Some(id.clone()));
+    // A reader of the file still finds a `path` to show.
+    let text = fs::read(d.path().join("q").join(format!("{id}.json"))).unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&text).unwrap();
+    assert_eq!(json["path"], p.to_string_lossy().as_ref());
+    let mut a = allow(d.path());
+    let to = restore(&store, &mut a, &id, None, false, |_| Ok(false)).unwrap();
+    assert_eq!(to, p);
+    assert_eq!(fs::read(&p).unwrap(), b"payload");
 }
 
 #[test]
