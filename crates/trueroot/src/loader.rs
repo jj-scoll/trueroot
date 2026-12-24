@@ -1962,6 +1962,9 @@ pub fn load_and_attach_with(
     // A mark in the pinned maps belonged to a daemon that is gone; the
     // fork deny would act on it as soon as it is attached below.
     crate::response::marks::clear_stale(pins);
+    // Before `on_core`, which can take seconds: the programs a previous
+    // daemon left attached protect this one from here on.
+    write_identity(&mut ebpf)?;
     on_core(&ebpf);
     // It may have taken seconds.
     heartbeat.beat()?;
@@ -2061,19 +2064,9 @@ pub fn load_and_attach_with(
         loaded.hooks_failed.push(name.to_string());
         loaded.hook_reasons.push((name.to_string(), reason));
     }
-    // Before the tgid, from which on a move updates them in the kernel.
-    let mut cgroups = crate::cgroup::own_ids().into_iter();
-    for level in 0..DAEMON_CGROUP_LEVELS {
-        let id = cgroups.next().unwrap_or(0);
-        set_slot(&mut loaded.ebpf, maps::DAEMON_CGROUP, level, id)?;
-    }
-    // The self-test's helper is our child: the guard recognises it by its
-    // parent's tgid.
-    set_config(
-        &mut loaded.ebpf,
-        config_idx::DAEMON_TGID,
-        u64::from(std::process::id()),
-    )?;
+    // Again: until the program that follows a move to another cgroup was
+    // attached above, nothing kept what was written before `on_core` current.
+    write_identity(&mut loaded.ebpf)?;
     // Armed only when the guard is attached, can read argv and passed its
     // self-test; written on every start (disarmed first), so a previous
     // daemon's value never carries over.
@@ -2738,6 +2731,19 @@ fn pin_fs_id(root: &Path) -> Option<trueroot_common::SelfId> {
         kind: trueroot_common::self_kind::BPFFS,
         id: u32::try_from(dev).ok()?,
     })
+}
+
+/// Tells the kernel which process is the daemon. Its cgroups come before its
+/// tgid, from which on a move updates them in the kernel. The guard also
+/// recognises the self-test's helper, our child, by its parent's tgid.
+fn write_identity(ebpf: &mut Ebpf) -> Result<(), LoadError> {
+    let mut cgroups = crate::cgroup::own_ids().into_iter();
+    for level in 0..DAEMON_CGROUP_LEVELS {
+        let id = cgroups.next().unwrap_or(0);
+        set_slot(ebpf, maps::DAEMON_CGROUP, level, id)?;
+    }
+    let tgid = u64::from(std::process::id());
+    set_config(ebpf, config_idx::DAEMON_TGID, tgid)
 }
 
 /// Zeroes `CONFIG[DAEMON_TGID]` at a clean exit: the links stay attached,

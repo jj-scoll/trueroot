@@ -270,14 +270,14 @@ reported.
   says so when it has read the record of forks 10 times in a row and each time
   found a parent it knew nothing of. A child of such a parent may then have a
   tag too many. Any user can cause this with a few forks at the right moments.
-- **The daemon's own process is protected only after seeding.** The other
-  programs load after it, and then the kernel is told which process is the
-  daemon. Until then a signal to it, a ptrace or a freeze of it is neither
-  refused nor recorded. On a restart that is so although the programs of the
-  earlier daemon are still attached; those keep protecting its pins and BPF
-  objects. Seeding takes its first pass over all processes, which has no time
-  limit, then at most 2 seconds, and what is left of the round and the
-  listing under way at that moment.
+- **On a first start the daemon's own process is protected only after
+  seeding.** The programs that do so load after it. Until then a signal to the
+  daemon, a ptrace or a freeze of it is neither refused nor recorded. The same
+  holds for a restart after the pinned programs were removed. On any other
+  restart the programs of the earlier daemon are still attached, and protect
+  the new one from just before seeding begins. Seeding takes its first pass
+  over all processes, which has no time limit, then at most 2 seconds, and
+  what is left of the round and the listing under way at that moment.
 - **A program on a mount the daemon does not see** (in another mount
   namespace) is matched by its name only, not by its file.
 - **Only the first thread is given tags.** A thread that holds no copy of its

@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command};
 use std::thread::sleep;
@@ -37,6 +38,16 @@ pub const SCENARIOS: &[Scenario] = &[
         "seed_sees_a_covered_proc_entry",
         seed_sees_a_covered_proc_entry,
     ),
+    Scenario {
+        name: "restart_protects_the_daemon_while_it_seeds",
+        distros: T2_LEGS,
+        run: restart_protects_the_daemon_while_it_seeds,
+    },
+    Scenario {
+        name: "daemon_moved_while_it_seeds",
+        distros: T2_LEGS,
+        run: daemon_moved_while_it_seeds,
+    },
 ];
 
 const fn s(name: &'static str, run: fn(&Ctx) -> Result<()>) -> Scenario {
@@ -397,9 +408,77 @@ fn recording() -> bool {
 
 /// Whether slot `idx` of a pinned array is not 0; `None` without the map.
 fn set(map: &str, idx: u32) -> Option<bool> {
+    slot(map, idx).map(|v| v != 0)
+}
+
+fn slot(map: &str, idx: u32) -> Option<u64> {
     let data = MapData::from_pin(Path::new(PIN_ROOT).join("maps").join(map)).ok()?;
     let slots = Array::<_, u64>::try_from(Map::Array(data)).ok()?;
-    Some(slots.get(&idx, 0).ok()? != 0)
+    slots.get(&idx, 0).ok()
+}
+
+/// After a clean stop the links stay attached. The programs behind them
+/// protect the next daemon as soon as they know its pid, which must not wait
+/// for the end of seeding.
+fn restart_protects_the_daemon_while_it_seeds(ctx: &Ctx) -> Result<()> {
+    fresh()?;
+    install_fixtures()?;
+    ctx.install_test_catalogue(CATALOGUE);
+    let (mut d, _) = start_ready(ctx, "", &[])?;
+    for start in 1..=10 {
+        let st = d.sigterm_and_wait(Duration::from_secs(20))?;
+        ensure!(st.success(), "daemon exit after SIGTERM: {st}");
+        let tgid = || slot(maps::CONFIG, config_idx::DAEMON_TGID);
+        ensure!(tgid() == Some(0), "after a clean stop: {:?}", tgid());
+        d = ctx.start_daemon_with("", &[]);
+        until_recording()?;
+        let named = tgid();
+        let seeding = recording();
+        let status = ctx.wait_status(d.pid(), Duration::from_secs(60))?;
+        if seeding {
+            println!("start {start}: daemon {}, tgid {named:?}", d.pid());
+            ensure!(
+                named == Some(u64::from(d.pid())),
+                "while daemon {} seeds, CONFIG[DAEMON_TGID] is {named:?}",
+                d.pid()
+            );
+            all_loaded(ctx, &status)?;
+            drop(d);
+            return fresh();
+        }
+        println!("start {start}: seeding was over before the look");
+    }
+    bail!("no look at CONFIG fell into seeding")
+}
+
+/// On a first start nothing follows the daemon to another cgroup until the
+/// programs that load after seeding are attached. A move before that must not
+/// leave the guard on the cgroup it came from.
+fn daemon_moved_while_it_seeds(ctx: &Ctx) -> Result<()> {
+    const CGROUP: &str = "/sys/fs/cgroup/trueroot-seed";
+    install_fixtures()?;
+    ctx.install_test_catalogue(CATALOGUE);
+    for start in 1..=10 {
+        fresh()?;
+        fs::create_dir_all(CGROUP)?;
+        let d = ctx.start_daemon_with("", &[]);
+        until_recording()?;
+        let before = slot(maps::DAEMON_CGROUP, 0);
+        fs::write(format!("{CGROUP}/cgroup.procs"), d.pid().to_string())?;
+        let seeding = recording();
+        let status = ctx.wait_status(d.pid(), Duration::from_secs(60))?;
+        let after = slot(maps::DAEMON_CGROUP, 0);
+        let want = fs::metadata(CGROUP)?.ino();
+        drop(d);
+        fs::remove_dir(CGROUP).with_context(|| format!("removing {CGROUP}"))?;
+        println!("start {start}: seeding {seeding}, {before:?} -> {after:?}, want {want}");
+        ensure!(after == Some(want), "the guard is on {after:?}, not {want}");
+        if seeding {
+            all_loaded(ctx, &status)?;
+            return fresh();
+        }
+    }
+    bail!("no move fell into seeding")
 }
 
 /// An empty directory mounted over `/proc/<pid>` until this is dropped.
