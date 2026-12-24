@@ -115,6 +115,7 @@ pub fn by_module() -> Vec<(&'static str, &'static [Scenario])> {
         ("response", response::SCENARIOS),
         ("web", web::SCENARIOS),
         ("install", install::SCENARIOS),
+        ("install_upgrade", install::upgrade::SCENARIOS),
         ("server_profile", server_profile::SCENARIOS),
         ("kernel_settings", kernel_settings::SCENARIOS),
         ("bundle", bundle::SCENARIOS),
@@ -124,9 +125,18 @@ pub fn by_module() -> Vec<(&'static str, &'static [Scenario])> {
 }
 
 /// Scenarios an `all` run leaves out because they need an input the run
-/// does not stage; run them by name. `upgrade_over_prev_pins` needs an
-/// earlier daemon build (`TRUEROOT_VMTEST_PREV_BIN`, see `xtask vmtest`).
-pub const BY_NAME_ONLY: &[&str] = &["upgrade_over_prev_pins"];
+/// does not stage; run them by name. `upgrade_over_prev_pins` and
+/// `selfprot_own_ids_over_rollback` need an earlier daemon build
+/// (`TRUEROOT_VMTEST_PREV_BIN`, see `xtask vmtest`), the
+/// `install_upgrade_*` ones two release archives (`install::upgrade`).
+pub const BY_NAME_ONLY: &[&str] = &[
+    "upgrade_over_prev_pins",
+    "selfprot_own_ids_over_rollback",
+    "install_upgrade_from_release",
+    "install_upgrade_short_stall",
+    "install_upgrade_lasting_fault",
+    "install_upgrade_crash",
+];
 
 /// Every registered scenario, in run order.
 pub fn all() -> Vec<Scenario> {

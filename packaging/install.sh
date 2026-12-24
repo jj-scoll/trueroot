@@ -20,7 +20,7 @@
 # `uninstall.sh --purge`. A rollback moves it back.
 #
 # The new version must come up healthy within 60 s and stay so for 15 s
-# with no restart. If it does not, the previous binary, units and packs are
+# without a crash. If it does not, the previous binary, units and packs are
 # put back; on a first install, trueroot is removed again (event data is kept).
 #
 # Ctrl-C or SIGTERM once files are being replaced also puts the previous
@@ -409,7 +409,8 @@ healthy() {
 restarts() { systemctl show -p NRestarts --value trueroot.service; }
 
 # One good poll does not catch a daemon that comes up and then crashes: 15 in
-# a row, with no restart since the first. A short bad spell, such as a feed
+# a row, with no crash since the first (NRestarts counts what systemd restarts
+# by itself, not a `systemctl restart`). A short bad spell, such as a feed
 # whose disk stalls, starts the 15 again, for up to 60 s after the first.
 wait_healthy() {
 	deadline=$(($(date +%s) + 60))
@@ -485,7 +486,7 @@ fi
 if [ -n "$stop" ]; then
 	log "interrupted before $version was healthy"
 else
-	log "$version is not healthy at $TIER (60 s to come up, then 15 s with no restart)"
+	log "$version is not healthy at $TIER (60 s to come up, then 15 s without a crash)"
 	timeout 10 "$BIN" status --json >&2 || true
 	journalctl -u trueroot.service -n 50 --no-pager >&2 || true
 fi

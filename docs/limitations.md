@@ -1557,13 +1557,14 @@ have denied".
   - `trueroot status` prints that reason but still exits 0, so `install.sh`
     accepts such a daemon. A script must read
     `status.self_protection.state` from `trueroot status --json`.
-  - After a rollback from 0.1.0-rc.4 to 0.1.0-rc.3, reboot. rc.3 writes its
-    ids before it deletes those of rc.4. With the server profile that takes
-    all 256 rows on Fedora (measured) and Ubuntu (computed). If rc.4 was
-    killed or crashed while it still kept the rows of the old links, there
-    are too few on every distro (computed, not run): rc.3 then leaves some
-    or all of its programs and links unguarded at every start until the
-    reboot, and its state still says `enforce`.
+  - After a rollback from 0.1.0-rc.4 to 0.1.0-rc.3, reboot. rc.3 writes its ids
+    before it deletes those of rc.4. With the server profile that takes all 256
+    rows on Fedora (measured), Ubuntu and Debian 13 (computed). If rc.4 was
+    killed or crashed while it still kept the rows of the old links, there are
+    too few on every distro (computed, not run): rc.3 then leaves some or all
+    of its programs and links unguarded at every start until the reboot, and
+    its state still says `enforce`. Also, a map of the newer version stays
+    pinned until the reboot.
 
 - **The bpffs holding the pins: its own mounts only, not yet run on any
   leg.** `sb_umount`, `move_mount` and `sb_mount` refuse, with `EPERM`, a
@@ -1801,8 +1802,11 @@ exit is `exit_missing`; two in a row are `missing`. The round state is in
   delivered). Runs of the exec or exit program that the kernel skipped
   (`drops.exec_skipped`, `drops.exit_skipped`) are not among those
   counters: an exit skipped for two canaries in a row, or one exec that its
-  recovery misses too, raises `canary_missing` on a healthy host. The
-  exception is the start: until the pipeline has taken the backlog, a
+  recovery misses too, raises `canary_missing` on a healthy host. A feed
+  that holds the pipeline back for longer than the deadline (see
+  [ECS feed](#ecs-feed)) could possibly do so too, if the decoder has to
+  wait but no queue overflows; this has not been seen. The exception is
+  the start: until the pipeline has taken the backlog, a
   round can be `late` with no loss reported (see
   [Records that wait in the ring](#records-that-wait-in-the-ring-at-start)).
 - **Only exec and exit are exercised**: not fork, file, net or FIM
@@ -2401,9 +2405,11 @@ number. Alerts come first: the oldest queued telemetry makes room for them.
   disk or mount that hangs or crawls, the ECS file and the forward feed each
   wait on a thread of their own, behind a queue of 8192 events and room for
   1024 alerts more ([memory](#memory-of-the-queues)). A full queue holds the
-  pipeline back at first, so that a short backlog arrives whole. Once one
-  write has taken 2 s, or the feed has held the pipeline back for 10 s in all
-  since its queue was last empty, events are dropped from that feed instead
+  pipeline back at first, so that a short backlog arrives whole. While it
+  does, a busy host can lose telemetry for all outputs, the event store
+  included; it is counted in `pipeline.queue_drops`. Once one write has taken
+  2 s, or the feed has held the pipeline back for 10 s in all since its queue
+  was last empty, events are dropped from that feed instead
   and counted in its `dropped_queue` (coverage `degraded`). Telemetry goes
   first: for an alert the oldest that is queued. Lost coverage events are
   counted in `dropped_coverage`. `status` says `STUCK` and exits 1, until the

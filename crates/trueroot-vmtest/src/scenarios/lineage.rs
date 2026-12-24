@@ -316,7 +316,7 @@ fn sh(script: &str) -> Result<u32> {
     run(&["/bin/sh", "-c", script])
 }
 
-fn is_exec(e: &Event) -> bool {
+pub(super) fn is_exec(e: &Event) -> bool {
     e.event.action == "exec"
 }
 
@@ -325,7 +325,7 @@ fn exe_name(e: &Event) -> Option<&str> {
     Path::new(&p.executable).file_name()?.to_str()
 }
 
-fn pid(e: &Event) -> Option<u32> {
+pub(super) fn pid(e: &Event) -> Option<u32> {
     e.process.as_ref().map(|p| p.pid)
 }
 

@@ -2,6 +2,8 @@
 //! the shipped units, the kernel holds the pins. The scripts' other paths
 //! are covered without a VM by `packaging/test-install.sh`.
 
+pub mod upgrade;
+
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
