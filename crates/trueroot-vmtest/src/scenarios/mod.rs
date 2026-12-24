@@ -111,6 +111,7 @@ pub fn by_module() -> Vec<(&'static str, &'static [Scenario])> {
         ("net_dns", net_dns::SCENARIOS),
         ("net_egress", net_egress::SCENARIOS),
         ("prevention", prevention::SCENARIOS),
+        ("gaps", prevention::gaps::SCENARIOS),
         ("response", response::SCENARIOS),
         ("web", web::SCENARIOS),
         ("install", install::SCENARIOS),

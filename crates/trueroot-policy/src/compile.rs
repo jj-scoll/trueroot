@@ -9,9 +9,9 @@ use std::path::{Path, PathBuf};
 use glob::{MatchOptions, Pattern};
 use trueroot_common::fsid::{self, Mounts};
 use trueroot_common::{
-    ANY_DIR_CHILD_DEV, ANY_DIR_DEV, ANY_DIR_MAX, CLASS_EXCLUDED, DIR_WALK_DEPTH, DirClass,
-    InodeKey, LAUNCH_PARENTS_MAX, LaunchCfg, MAX_RULES_PER_CLASS, NameKey, OpenerKey, RuleEntry,
-    RuleSet, SUFFIX_DEV, UntaggedEntry, dir_word, suffix, tags,
+    ANY_DIR_CHILD_DEV, ANY_DIR_DEV, ANY_DIR_MAX, CLASS_EXCLUDED, CLASS_UNPLACED, DIR_WALK_DEPTH,
+    DirClass, InodeKey, LAUNCH_PARENTS_MAX, LaunchCfg, MAX_RULES_PER_CLASS, NameKey, OpenerKey,
+    RuleEntry, RuleSet, SUFFIX_DEV, UntaggedEntry, dir_word, hook_bit, suffix, tags,
 };
 use trueroot_events::Mode;
 
@@ -27,6 +27,11 @@ use crate::model::{
 pub const SELF_CLASS: &str = "trueroot.self";
 /// The one rule on [`SELF_CLASS`].
 pub const SELF_RULE: &str = "self.protect";
+/// The built-in class [`CLASS_UNPLACED`]: a file reached by handle, whose
+/// name and directory the kernel does not know.
+pub const UNPLACED_CLASS: &str = "trueroot.unplaced";
+/// The one rule on [`UNPLACED_CLASS`].
+pub const UNPLACED_RULE: &str = "unplaced.file";
 
 /// The bytes of a name a [`NameKey`] holds (one is the terminator).
 const NAME_MAX: usize = 31;
@@ -339,7 +344,9 @@ fn exe_candidates(name: &str) -> Vec<PathBuf> {
 ///   `untagged_obj` entries, looked up only for an untagged opener.
 /// - [`SELF_CLASS`] and [`SELF_RULE`], when [`compile_with`] adds them, come
 ///   after every id from the file, so the file's ids are the same with and
-///   without them.
+///   without them. [`UNPLACED_RULE`] comes last; its class has the fixed id
+///   [`CLASS_UNPLACED`] and is in neither `class_ids` nor `class_hooks`, as
+///   it is no class of a file.
 ///
 /// Every vector is sorted, so the same policy and the same filesystem always
 /// compile to the same value, whatever order the file lists things in.
@@ -395,6 +402,10 @@ pub struct CompiledPolicy {
 impl CompiledPolicy {
     /// The id string for a 1-based class id; `None` for 0 or out of range.
     pub fn class_name(&self, class_id: u32) -> Option<&str> {
+        if class_id == CLASS_UNPLACED {
+            let known = self.rules.iter().any(|&(id, _)| id == class_id);
+            return known.then_some(UNPLACED_CLASS);
+        }
         let i = usize::try_from(class_id.checked_sub(1)?).ok()?;
         self.class_ids.get(i).map(String::as_str)
     }
@@ -415,6 +426,51 @@ const EMPTY_ENTRY: RuleEntry = RuleEntry {
     opener_set: 0,
     hooks: 0,
 };
+
+/// The rules of [`CLASS_UNPLACED`]: an audit deny for each tag on the hooks
+/// where some deny rule in `sets` covers that tag. Which file it was, and so
+/// which of those rules it would have met, is not known. Tags with the same
+/// hooks share an entry.
+fn unplaced_rules(sets: &BTreeMap<u32, RuleSet>, rule_idx: u32) -> RuleSet {
+    const _: () = assert!(tags::ALL.count_ones() as usize <= MAX_RULES_PER_CLASS);
+    let mut out = RuleSet {
+        n: 0,
+        suffix: 0,
+        rules: [EMPTY_ENTRY; MAX_RULES_PER_CLASS],
+    };
+    for tag in (0..u32::BITS)
+        .map(|i| 1 << i)
+        .filter(|t| tags::ALL & t != 0)
+    {
+        let hooks = sets
+            .values()
+            .flat_map(|set| &set.rules[..set.n as usize])
+            .filter(|e| e.action == ACTION_DENY && e.tag_mask & tag != 0)
+            // 0 is a version 1 class, which listens on `file_open`.
+            .fold(0, |all, e| match e.hooks {
+                0 => all | hook_bit::FILE_OPEN,
+                hooks => all | hooks,
+            });
+        if hooks == 0 {
+            continue;
+        }
+        let n = out.n as usize;
+        if let Some(e) = out.rules[..n].iter_mut().find(|e| e.hooks == hooks) {
+            e.tag_mask |= tag;
+            continue;
+        }
+        out.rules[n] = RuleEntry {
+            rule_idx,
+            tag_mask: tag,
+            action: ACTION_DENY,
+            mode: MODE_AUDIT,
+            opener_set: 0,
+            hooks,
+        };
+        out.n += 1;
+    }
+    out
+}
 
 fn wire_id(i: usize) -> u32 {
     u32::try_from(i).expect("fewer than 2^32 classes and rules")
@@ -538,6 +594,11 @@ pub fn compile(p: &Policy, r: &dyn Resolver) -> Result<CompiledPolicy, PolicyErr
 /// ([`SELF_RULE`]) for every tag but `PKG_MANAGER`. A file or directory of
 /// `s` that a class in the file also names stays in the self class, with no
 /// warning.
+///
+/// With the self class comes [`UNPLACED_CLASS`]: a file opened by handle
+/// whose name the kernel does not know is in no class, so a rule in audit
+/// mode ([`UNPLACED_RULE`]) records it for the tags and hooks that the deny
+/// rules cover.
 ///
 /// Version 2 classes:
 /// - a `dir/` or `dir/**` entry gives `dir_class` entries, not one entry per
@@ -1147,6 +1208,9 @@ pub fn compile_with(
         class_hooks.push((cid, hooks));
         class_ids.push(SELF_CLASS.into());
         rule_ids.push(SELF_RULE.into());
+        let unplaced = unplaced_rules(&sets, wire_id(rule_ids.len()));
+        sets.insert(CLASS_UNPLACED, unplaced);
+        rule_ids.push(UNPLACED_RULE.into());
     }
 
     Ok(CompiledPolicy {

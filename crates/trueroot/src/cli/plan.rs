@@ -475,8 +475,10 @@ fn render(r: &Report) -> String {
     let s = &r.replay.skipped;
     let _ = writeln!(
         out,
-        "skipped: {} on trueroot's own files, {} decode problems, {} unreadable",
+        "skipped: {} on trueroot's own files, {} on files opened by handle, {} decode problems, {} \
+         unreadable",
         s.self_class,
+        s.unplaced,
         s.decode_problem,
         s.unreadable + r.scan.unparsed
     );

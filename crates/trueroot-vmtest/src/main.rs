@@ -59,6 +59,8 @@
 //!   processes that each fork the next (`fork_chain.rs`).
 //! - `helper suffix-race <dir> <rounds>`: two processes on one CPU whose
 //!   names go through a rule's suffix scan (`suffix_race.rs`).
+//! - `helper gap <op> <path> [<arg>]`: the actions of the `gaps` scenarios
+//!   (`gap_op.rs`).
 
 use std::ffi::CString;
 use std::fs::File;
@@ -78,6 +80,7 @@ use trueroot_vmtest::soak;
 mod bomb;
 mod fim_op;
 mod fork_chain;
+mod gap_op;
 mod suffix_race;
 
 /// How long `expect-tag` waits for the exec to reach the ECS log.
@@ -121,7 +124,8 @@ const USAGE: &str = "usage: trueroot-vmtest run <scenario|all> --distro <leg> [-
                      trueroot-vmtest helper fork-probe <file>\n       \
                      trueroot-vmtest helper fork-fail <n> <file>\n       \
                      trueroot-vmtest helper fork-chain <dir> <stay|leave> <step_us> <max>\n       \
-                     trueroot-vmtest helper suffix-race <dir> <rounds>";
+                     trueroot-vmtest helper suffix-race <dir> <rounds>\n       \
+                     trueroot-vmtest helper gap <op> <path> [<arg>]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -257,6 +261,9 @@ fn main() -> ExitCode {
         }
         [helper, kind, op, path, rest @ ..] if helper == "helper" && kind == "fim-op" => {
             fim_op::cli(op, path, rest.first().map(String::as_str))
+        }
+        [helper, kind, op, path, rest @ ..] if helper == "helper" && kind == "gap" => {
+            gap_op::cli(op, path, rest.first().map(String::as_str))
         }
         _ => {
             eprintln!("{USAGE}");

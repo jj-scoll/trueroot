@@ -29,8 +29,10 @@ use trueroot_common::{
 use trueroot_events::{Effective, Event, EventId, Mode, Tag, Tamper, TamperRecord};
 use trueroot_policy::{
     ACTION_DENY, Action, CompiledPolicy, Decision, MODE_ENFORCE, Policy, SELF_CLASS,
-    class_in_any_dir, evaluate_name, evaluate_untagged, expand_web,
+    UNPLACED_CLASS, class_in_any_dir, evaluate_name, evaluate_untagged, expand_web,
 };
+
+use crate::loader::policy_hook_of;
 
 /// The key the replay evaluates with when the opener was not recorded: it is
 /// in no opener set.
@@ -66,6 +68,9 @@ pub enum Skip {
     DecodeProblem,
     /// On the built-in `trueroot.self` class, which no policy file defines.
     SelfClass,
+    /// On the built-in `trueroot.unplaced` class: a file whose path is not
+    /// known, so no class of the candidate can be tried on it.
+    Unplaced,
     /// No tags, no file or an unknown hook name.
     Unreadable,
 }
@@ -89,6 +94,9 @@ impl Recorded {
         }
         if l.object_class.as_deref() == Some(SELF_CLASS) {
             return Err(Skip::SelfClass);
+        }
+        if l.object_class.as_deref() == Some(UNPLACED_CLASS) {
+            return Err(Skip::Unplaced);
         }
         let file = e.file.as_ref().ok_or(Skip::Unreadable)?;
         let hook = match l.hook.as_deref() {
@@ -500,6 +508,8 @@ pub struct UnresolvedGroup {
 pub struct Skipped {
     /// On the built-in `trueroot.self` class.
     pub self_class: u64,
+    /// On the built-in `trueroot.unplaced` class.
+    pub unplaced: u64,
     pub decode_problem: u64,
     pub unreadable: u64,
 }
@@ -567,6 +577,7 @@ impl Tally {
         let r = match Recorded::from_event(e) {
             Ok(r) => r,
             Err(Skip::SelfClass) => return self.skipped.self_class += 1,
+            Err(Skip::Unplaced) => return self.skipped.unplaced += 1,
             Err(Skip::DecodeProblem) => return self.skipped.decode_problem += 1,
             Err(Skip::Unreadable) => return self.skipped.unreadable += 1,
         };
@@ -1013,8 +1024,10 @@ pub fn evidence(
         for k in kinds {
             *tamper.entry(k.as_str()).or_default() += 1;
         }
-        for h in hooks.iter().filter(|h| p.hooks_failed.contains(h)) {
-            *failed.entry(h).or_default() += 1;
+        for h in hooks {
+            if p.hooks_failed.iter().any(|f| policy_hook_of(f) == h) {
+                *failed.entry(h).or_default() += 1;
+            }
         }
     }
     let counts = |m: BTreeMap<&str, u64>| {
@@ -1725,6 +1738,8 @@ action = "deny"
         let mut own = e.clone();
         own.lineage.as_mut().unwrap().object_class = Some(SELF_CLASS.into());
         assert_eq!(Recorded::from_event(&own), Err(Skip::SelfClass));
+        own.lineage.as_mut().unwrap().object_class = Some("trueroot.unplaced".into());
+        assert_eq!(Recorded::from_event(&own), Err(Skip::Unplaced));
         let mut odd = e;
         odd.lineage.as_mut().unwrap().hook = Some("no_such_hook".into());
         assert_eq!(Recorded::from_event(&odd), Err(Skip::Unreadable));
@@ -2124,6 +2139,18 @@ action = "deny"
         let e = evidence(&points, since, until, 60, &rules, &hooks);
         assert_eq!(counts(&e.hooks_failed), [("inode_unlink", 1)]);
         assert!(!e.complete());
+
+        // A class lists an ACL hook by its attribute hook's name. A report
+        // with both failed counts once.
+        let hooks = ["inode_setxattr".to_owned()];
+        let mut points = clean.clone();
+        points[0].hooks_failed = vec!["inode_remove_acl".into()];
+        assert!(evidence(&points, since, until, 60, &rules, &hooks).complete());
+        points[1].hooks_failed = vec!["inode_set_acl".into()];
+        assert!(!evidence(&points, since, until, 60, &rules, &hooks).complete());
+        points[2].hooks_failed = vec!["inode_setxattr".into(), "inode_set_acl".into()];
+        let e = evidence(&points, since, until, 60, &rules, &hooks);
+        assert_eq!(counts(&e.hooks_failed), [("inode_setxattr", 2)]);
     }
 
     #[test]

@@ -75,6 +75,8 @@ pub const TEST_REJECT_HOOKS: &[&str] = &[
     "inode_setattr",
     "inode_setxattr",
     "inode_removexattr",
+    "inode_set_acl",
+    "inode_remove_acl",
     "bprm_check_security",
     RESP_TASK_ALLOC,
     INHERIT_TASK_ALLOC,
@@ -405,6 +407,62 @@ fn optional_groups(t: &TestSwitches) -> Vec<OptionalLsm> {
         .collect()
 }
 
+/// The groups whose hook not every supported kernel has, with the hook that
+/// kernels without it ask instead. A POSIX ACL has hooks of its own from 6.2
+/// on, and in some older kernels by backport.
+const NEWER_HOOKS: &[(&str, &str)] = &[
+    ("inode_set_acl", "inode_setxattr"),
+    ("inode_remove_acl", "inode_removexattr"),
+];
+
+/// The hook a policy class lists to cover `hook`: another one only for the
+/// hooks a policy has no name for ([`NEWER_HOOKS`]).
+pub fn policy_hook_of(hook: &str) -> &str {
+    NEWER_HOOKS
+        .iter()
+        .find(|(newer, _)| *newer == hook)
+        .map_or(hook, |(_, older)| older)
+}
+
+/// The groups of [`NEWER_HOOKS`] that a kernel whose BTF has the functions
+/// `funcs` has neither the hook nor the twin's function of. Such a kernel
+/// never asks the hook, so the group is left out, not failed. One with only
+/// one of the two functions is not `absent`: something is then missing.
+fn absent_groups<'a>(funcs: impl Iterator<Item = &'a str>) -> Vec<&'static OptionalLsm> {
+    let mut absent: Vec<&OptionalLsm> = OPTIONAL_LSM
+        .iter()
+        .filter(|g| NEWER_HOOKS.iter().any(|(hook, _)| *hook == g.name))
+        .collect();
+    for func in funcs {
+        let hook = func
+            .strip_prefix("bpf_lsm_")
+            .or_else(|| func.strip_prefix("security_"));
+        absent.retain(|g| hook != Some(g.name));
+    }
+    absent
+}
+
+/// Whether `global` is read by a group of `absent` and by no other, so that
+/// it being unresolved costs nothing.
+fn needed_only_by(absent: &[&OptionalLsm], global: &str) -> bool {
+    let reads = |g: &OptionalLsm| g.requires.contains(&global) || g.twin_requires.contains(&global);
+    absent.iter().any(|g| reads(g))
+        && !OPTIONAL_LSM
+            .iter()
+            .any(|g| reads(g) && !absent.iter().any(|a| a.name == g.name))
+}
+
+/// Takes the twins of the `absent` groups out of `twins`.
+fn leave_out(twins: &mut Twins, absent: &[&OptionalLsm]) {
+    let theirs = |name: &str| {
+        absent
+            .iter()
+            .any(|g| g.twins.iter().any(|twin| twin.name == name))
+    };
+    twins.attach.retain(|twin| !theirs(twin.name));
+    twins.skipped.retain(|(name, _)| !theirs(name));
+}
+
 /// The switches of the hidden `--test-*` daemon flags (VM tests only). The
 /// default is a normal start.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -679,6 +737,19 @@ const OPTIONAL_LSM: &[OptionalLsm] = &[
         "trueroot_irxa",
         &["ARG_INODE_REMOVEXATTR_DENTRY", "ARG_INODE_REMOVEXATTR_RET"],
         &["ARG_SEC_INODE_REMOVEXATTR_DENTRY"]
+    ),
+    // Not on every supported kernel ([`NEWER_HOOKS`]).
+    inode_hook!(
+        "inode_set_acl",
+        "trueroot_isac",
+        &["ARG_INODE_SET_ACL_DENTRY", "ARG_INODE_SET_ACL_RET"],
+        &["ARG_SEC_INODE_SET_ACL_DENTRY"]
+    ),
+    inode_hook!(
+        "inode_remove_acl",
+        "trueroot_irac",
+        &["ARG_INODE_REMOVE_ACL_DENTRY", "ARG_INODE_REMOVE_ACL_RET"],
+        &["ARG_SEC_INODE_REMOVE_ACL_DENTRY"]
     ),
     // W1 Task 9: the launch guard. No fentry twin: the exec-time fallback
     // (Task 10) is the audit path where this does not attach.
@@ -1949,6 +2020,7 @@ pub fn load_and_attach_with(
             .map_err(|e| e.to_string())
     });
     let integrity_sentinel = integrity::sentinel_names(raw_btf.func_names());
+    let absent = absent_groups(raw_btf.func_names());
     drop(raw_btf);
     #[cfg(feature = "vm-tests")]
     if let Some(global) = &t.unresolve_offset {
@@ -1957,6 +2029,16 @@ pub fn load_and_attach_with(
     // One list: a group `requires` globals of either kind. The argument
     // positions are not written into the object; they pick programs.
     offsets.unresolved.append(&mut args.unresolved);
+    for g in &absent {
+        log::info!(
+            "this kernel has no {} hook: {} covers it",
+            g.name,
+            policy_hook_of(g.name)
+        );
+    }
+    offsets
+        .unresolved
+        .retain(|(global, _)| !needed_only_by(&absent, global));
     for (_, why) in &offsets.unresolved {
         log::warn!("kernel offset unresolved (optional): {why}");
     }
@@ -2047,7 +2129,8 @@ pub fn load_and_attach_with(
     if !cfg.av_enabled {
         log::info!("antivirus disabled (av_enabled = false): the av group is not attached");
     }
-    let optional = optional_lsm_for(cfg, t);
+    let mut optional = optional_lsm_for(cfg, t);
+    optional.retain(|g| !absent.iter().any(|a| a.name == g.name));
     let lsm = attach_lsm(tier, &optional, &offsets.unresolved, |hook| {
         let reject = test_reject_for(hook.name, test_reject);
         let program = program_of(hook, reject, &args.values)?;
@@ -2077,7 +2160,8 @@ pub fn load_and_attach_with(
     loaded.hook_reasons.extend(lsm.hook_reasons);
     let lsm_attached: Vec<&str> = lsm.attached.iter().map(|(name, _)| *name).collect();
     let kernel = crate::probe::running_kernel();
-    let twins = twins_for(loaded.tier, &lsm_attached, &offsets.unresolved, kernel, t);
+    let mut twins = twins_for(loaded.tier, &lsm_attached, &offsets.unresolved, kernel, t);
+    leave_out(&mut twins, &absent);
     for reason in withheld_reasons(&twins, kernel) {
         log::info!("{reason}");
         loaded.reasons.push(reason);
@@ -3238,6 +3322,116 @@ mod tests {
         assert_eq!(real.attach.len(), want);
     }
 
+    /// The functions of a kernel's BTF that the ACL groups attach to.
+    const ACL_FUNCS: [&str; 4] = [
+        "bpf_lsm_inode_set_acl",
+        "security_inode_set_acl",
+        "bpf_lsm_inode_remove_acl",
+        "security_inode_remove_acl",
+    ];
+
+    /// A start at `tier` on a kernel whose BTF has the functions `funcs` and
+    /// does not resolve `unresolved`: what is attached and what is failed.
+    fn start_on(
+        tier: Tier,
+        funcs: &[&str],
+        unresolved: &[&'static str],
+    ) -> (Vec<&'static str>, Vec<String>) {
+        let absent = absent_groups(funcs.iter().copied());
+        let mut unresolved: Vec<(&'static str, String)> = unresolved
+            .iter()
+            .map(|g| (*g, format!("{g}: why")))
+            .collect();
+        unresolved.retain(|(global, _)| !needed_only_by(&absent, global));
+        let mut groups = OPTIONAL_LSM.to_vec();
+        groups.retain(|g| !absent.iter().any(|a| a.name == g.name));
+        let lsm = attach_lsm(tier, &groups, &unresolved, |_| Ok(()));
+        let mut hooks = names(&lsm.attached);
+        let mut twins = twins_needed(lsm.tier, &hooks, &unresolved);
+        leave_out(&mut twins, &absent);
+        hooks.extend(twins.attach.iter().map(|h| h.name));
+        let mut failed = lsm.failed;
+        failed.extend(twins.skipped.iter().map(|(name, _)| name.to_string()));
+        (hooks, failed)
+    }
+
+    /// The argument positions of the ACL groups: none resolves on a kernel
+    /// without the hooks.
+    const ACL_ARGS: [&str; 6] = [
+        "ARG_INODE_SET_ACL_DENTRY",
+        "ARG_INODE_SET_ACL_RET",
+        "ARG_SEC_INODE_SET_ACL_DENTRY",
+        "ARG_INODE_REMOVE_ACL_DENTRY",
+        "ARG_INODE_REMOVE_ACL_RET",
+        "ARG_SEC_INODE_REMOVE_ACL_DENTRY",
+    ];
+
+    /// A kernel without the ACL hooks asks the xattr hooks: the groups are
+    /// neither attached nor failed there, at any tier, so their absence
+    /// degrades nothing.
+    #[test]
+    fn acl_hooks_a_kernel_does_not_have_are_not_failed() {
+        for tier in [Tier::T2, Tier::T1, Tier::T0] {
+            let (attached, failed) = start_on(tier, &["bpf_lsm_file_open"], &ACL_ARGS);
+            assert_eq!(failed, [""; 0], "{tier}");
+            assert!(!attached.iter().any(|h| h.contains("_acl")), "{attached:?}");
+            let xattr = match tier {
+                Tier::T2 => "inode_setxattr",
+                _ => "security_inode_setxattr",
+            };
+            assert!(attached.contains(&xattr), "{tier}: {attached:?}");
+        }
+    }
+
+    /// Where the kernel has the ACL hooks, the programs attach at T2 and
+    /// the twins below it.
+    #[test]
+    fn acl_hooks_a_kernel_has_are_attached() {
+        for (tier, want) in [
+            (Tier::T2, ["inode_set_acl", "inode_remove_acl"]),
+            (
+                Tier::T1,
+                ["security_inode_set_acl", "security_inode_remove_acl"],
+            ),
+        ] {
+            let (attached, failed) = start_on(tier, &ACL_FUNCS, &[]);
+            assert_eq!(failed, [""; 0], "{tier}");
+            let acl: Vec<&str> = attached
+                .into_iter()
+                .filter(|h| h.contains("_acl"))
+                .collect();
+            assert_eq!(acl, want, "{tier}");
+        }
+    }
+
+    /// A kernel that has the hooks with arguments the programs do not read
+    /// records no ACL change, and says so.
+    #[test]
+    fn acl_hooks_with_another_prototype_are_failed() {
+        let (attached, failed) = start_on(Tier::T2, &ACL_FUNCS, &ACL_ARGS);
+        assert!(!attached.iter().any(|h| h.contains("_acl")), "{attached:?}");
+        assert_eq!(
+            failed,
+            [
+                "inode_set_acl",
+                "inode_remove_acl",
+                "security_inode_set_acl",
+                "security_inode_remove_acl"
+            ]
+        );
+    }
+
+    /// Only a group listed as newer than the oldest supported kernel can be
+    /// left out: any other missing hook is a failed one.
+    #[test]
+    fn only_newer_hooks_can_be_absent() {
+        let absent: Vec<&str> = absent_groups(std::iter::empty())
+            .iter()
+            .map(|g| g.name)
+            .collect();
+        assert_eq!(absent, ["inode_set_acl", "inode_remove_acl"]);
+    }
+
     /// Every twin stands for the hook at the same place in its group, under
     /// a different name (a hook's name is its link's pin name).
     #[test]
@@ -3963,6 +4157,20 @@ mod tests {
         }
     }
 
+    /// The policy walk of an open tells a file without a place from the root
+    /// of a filesystem by the flags of its dentry, at T2 and below it.
+    #[test]
+    fn the_file_open_programs_read_the_dentry_flags() {
+        let found = unguarded_optional_reads(EBPF_OBJ, &["OFF_DENTRY_FLAGS"], &[], &[]);
+        for program in ["trueroot_fopen ", "trueroot_fopenf "] {
+            assert!(
+                found.iter().any(|l| l.starts_with(program)),
+                "{program}does not read it:\n{}",
+                found.join("\n")
+            );
+        }
+    }
+
     /// Each variant names a hook of a group that requires the positions it
     /// is chosen by, rows of [`btf::LSM_ARGS`], and a program in the object.
     #[test]
@@ -4061,6 +4269,8 @@ mod tests {
             ("inode_setattr", "trueroot_isat"),
             ("inode_setxattr", "trueroot_isxa"),
             ("inode_removexattr", "trueroot_irxa"),
+            ("inode_set_acl", "trueroot_isac"),
+            ("inode_remove_acl", "trueroot_irac"),
         ];
         // Then the launch guard (Task 9) and the fourteen self-protection
         // groups (Task 11, the two kernel-code hooks, the three bpffs mount
@@ -4879,7 +5089,7 @@ mod tests {
                     .map(|h| h.program),
             )
             .collect();
-        assert_eq!(programs.len(), 35, "{programs:?}");
+        assert_eq!(programs.len(), 39, "{programs:?}");
         for p in programs {
             let maps_used = refs.get(p).cloned().unwrap_or_default();
             for m in [maps::FIM_INODE, maps::FIM_DIR] {

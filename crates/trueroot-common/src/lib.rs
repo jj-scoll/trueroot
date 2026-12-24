@@ -850,6 +850,12 @@ pub const DIR_WALK_DEPTH: u32 = 4;
 /// parents": an existing file a class's `exclude` matched.
 pub const CLASS_EXCLUDED: u32 = u32::MAX;
 
+/// The class of a file the kernel holds without its place in the tree: it
+/// was opened by handle (`open_by_handle_at`) while no name of it was
+/// cached, so its dentry is its own parent and has no name. No directory or
+/// name entry can match it. The daemon's policy has one built-in rule on it.
+pub const CLASS_UNPLACED: u32 = u32::MAX - 1;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub struct SessionRef {

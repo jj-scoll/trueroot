@@ -967,8 +967,42 @@ lines (`lineage.burst`). It never denies.
 - **Writes through a descriptor opened before tagging are not decided.**
   The hooks decide opens and name changes; a descriptor opened before the
   process was tagged (or passed to it) writes without a new decision.
-- **No hook is listed as failed on any leg at this build**
-  (`docs/spikes/w1-hooks.md`): no leg-specific hook gaps to state.
+- **A file opened by handle can be recorded without its name.** A process
+  with `CAP_DAC_READ_SEARCH` can open a file with `open_by_handle_at`. When
+  the kernel has no name of that file cached, it does not know which
+  directory the file is in, and no class that covers it by directory or by
+  name can match. The built-in rule `unplaced.file` on the class
+  `trueroot.unplaced` records such an open, or a change made through it, for
+  each tag on the hooks where a deny rule covers that tag. `file.path` is
+  `unplaced:[<inode>]`; the device and the inode say which file it was. What
+  this does not do:
+  - It only records. The operation is allowed in enforce mode too, also where
+    the rule for the file's own path would refuse it, and also on trueroot's
+    own files. A file that a class holds by inode (a path that named an
+    existing file when the policy was applied) is found as usual, and so is
+    any file whose name is cached.
+  - It cannot tell a guarded file from another. A tagged backup tool or file
+    server that opens by handle gives one record per such open, and
+    `except_openers` does not apply to this rule. The kernel's own NFS server
+    has no tag and gives none.
+  - An untagged process gives no record, except on a decoy.
+  - File integrity hears of a write through such a descriptor only for a file
+    it knows by inode; the next rescan finds the others.
+  - It is told apart by a kernel flag for entries made from a handle
+    (`DCACHE_DISCONNECTED`). An entry whose name the kernel finds later is
+    walked as usual.
+- **A POSIX ACL change is recorded as an attribute change.** Its record says
+  `inode_setxattr` or `inode_removexattr`, on kernels that ask `inode_set_acl`
+  and `inode_remove_acl` for it as well, and a class covers it with those
+  names or with `write`. On a kernel without the ACL hooks the xattr hooks
+  see the change, and the ACL hooks are in neither `hooks_attached` nor
+  `hooks_failed`. File integrity does not track ACLs: a change that leaves the
+  file's mode as it was is not reported by it. On XFS the ioctl
+  `XFS_IOC_ATTRMULTI_BY_HANDLE` (needs `CAP_SYS_ADMIN`) changes an ACL without
+  asking any LSM hook, so such a change is neither recorded nor refused.
+- **No hook was listed as failed on any leg in the recorded runs**
+  (`docs/spikes/w1-hooks.md`): no leg-specific hook gaps to state. The two ACL
+  hooks are newer than those runs.
 
 ## Plan (replay)
 
@@ -1013,7 +1047,9 @@ have denied".
   file of the built-in `trueroot.self` class, and every untagged rule
   excepts the daemon's executable. Both come from the daemon's
   configuration, not the policy, and `plan` compiles the candidate
-  without them. A file that was the daemon's own during the window and is
+  without them. Records of the built-in `trueroot.unplaced` class (files
+  opened by handle) name no path, so they are skipped and counted, not
+  replayed. A file that was the daemon's own during the window and is
   not any more (after a change of `state_dir`) was not recorded for the
   class that names it today, and `plan` does not notice.
 - **A store from before the signatures always reads as incomplete.**
@@ -1083,7 +1119,8 @@ have denied".
   decided), `tgid_map_full`, or
   `userspace_drops.telemetry`; a report with any `tamper` value, or
   whose `last_tamper` is from a tick in the window; a report whose
-  `hooks_failed` names a hook that a deny rule's class listens on; and a
+  `hooks_failed` names a hook that a deny rule's class listens on (an ACL
+  hook counts as its attribute hook); and a
   window with fewer than two reports, as a loss is a counter's rise
   between two. Some of these are coarse. `telemetry` is read less
   `detection.unevaluated` (exec events detection did not evaluate, which
