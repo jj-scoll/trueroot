@@ -2,10 +2,13 @@
 //!
 //! The sums are unsigned MD5, which dpkg itself does not call a security
 //! check: a match is a hint (`weak`) and never accepts a change on its own.
+//! A package that takes a file over from another leaves the old package's sum
+//! where it was; the packages' `*.list` files say whose the file is now.
 //! A conffile is not in `*.md5sums`; it is reported as owned by its package
 //! with no checksum to compare.
 
-use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsStr;
 use std::fs;
 use std::io;
@@ -74,6 +77,8 @@ impl Dpkg {
     }
 
     fn load(&mut self) -> io::Result<()> {
+        // The paths more than one package has a sum for, with each of them.
+        let mut shared: HashMap<PathBuf, Vec<(u128, u32)>> = HashMap::new();
         for entry in fs::read_dir(&self.info)? {
             let path = entry?.path();
             let kind = match path.extension().and_then(OsStr::to_str) {
@@ -89,10 +94,46 @@ impl Dpkg {
             for line in bytes.split(|b| *b == b'\n') {
                 if kind == "md5sums" {
                     if let Some((sum, p)) = md5sums_line(line) {
-                        self.sums.entry(p).or_insert((sum, idx));
+                        match self.sums.entry(p) {
+                            Entry::Vacant(e) => {
+                                e.insert((sum, idx));
+                            }
+                            Entry::Occupied(e) => shared
+                                .entry(e.key().clone())
+                                .or_insert_with(|| vec![*e.get()])
+                                .push((sum, idx)),
+                        }
                     }
                 } else if let Some(p) = conffiles_line(line) {
                     self.conffiles.entry(p).or_insert(idx);
+                }
+            }
+        }
+        self.settle(&shared)
+    }
+
+    /// Gives each path of `shared` the sum of a package whose `.list` names
+    /// it. A path that none of them lists keeps the sum it has.
+    fn settle(&mut self, shared: &HashMap<PathBuf, Vec<(u128, u32)>>) -> io::Result<()> {
+        let packages: BTreeSet<u32> = shared.values().flatten().map(|(_, idx)| *idx).collect();
+        let mut settled = BTreeSet::new();
+        for idx in packages {
+            let Some(package) = self.package(idx) else {
+                continue;
+            };
+            let list = match fs::read(self.info.join(format!("{package}.list"))) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                r => r?,
+            };
+            for line in list.split(|b| *b == b'\n') {
+                let path = Path::new(OsStr::from_bytes(line));
+                let sum = shared
+                    .get(path)
+                    .and_then(|all| all.iter().find(|(_, i)| *i == idx));
+                if let Some(sum) = sum
+                    && settled.insert(path.to_owned())
+                {
+                    self.sums.insert(path.to_owned(), *sum);
                 }
             }
         }
@@ -305,6 +346,72 @@ mod tests {
             s.lookup(p, &file(), Some(ABCD_MD5)),
             TruthAnswer::ConfigDiffers(t)
         );
+    }
+
+    /// `Replaces:`: dpkg takes the path out of the old package's `.list` and
+    /// leaves its `.md5sums` as it was.
+    #[test]
+    fn dpkg_file_taken_over_is_judged_by_its_new_owner() {
+        let d = root();
+        let info = d.path().join("var/lib/dpkg/info");
+        for i in 0..8 {
+            let mut files = [
+                (
+                    format!("old{i}.md5sums"),
+                    format!("{ABCD_MD5}  usr/bin/t{i}\n"),
+                ),
+                (
+                    format!("new{i}.md5sums"),
+                    format!("{ABC_MD5}  usr/bin/t{i}\n"),
+                ),
+                (format!("old{i}.list"), "/.\n/usr\n/usr/bin\n".to_owned()),
+                (
+                    format!("new{i}.list"),
+                    format!("/.\n/usr\n/usr/bin\n/usr/bin/t{i}\n"),
+                ),
+            ];
+            // Some file systems list by age: neither order may matter.
+            if i % 2 == 0 {
+                files.reverse();
+            }
+            for (name, text) in files {
+                fs::write(info.join(name), text).unwrap();
+            }
+        }
+        let s = dpkg(d.path());
+        for i in 0..8 {
+            let p = PathBuf::from(format!("/usr/bin/t{i}"));
+            let t = FimTruth {
+                package: Some(format!("new{i}")),
+                ..truth()
+            };
+            assert_eq!(
+                s.lookup(&p, &file(), Some(ABC_MD5)),
+                TruthAnswer::Match(t.clone())
+            );
+            assert_eq!(
+                s.lookup(&p, &file(), Some(ABCD_MD5)),
+                TruthAnswer::Mismatch(t)
+            );
+        }
+    }
+
+    /// Two packages with a sum for one path and no `.list` that names it:
+    /// one of the sums is still used.
+    #[test]
+    fn dpkg_path_in_no_list_keeps_a_sum() {
+        let d = root();
+        let info = d.path().join("var/lib/dpkg/info");
+        for name in ["a.md5sums", "b.md5sums"] {
+            fs::write(info.join(name), format!("{ABC_MD5}  usr/bin/shared\n")).unwrap();
+        }
+        fs::write(info.join("a.list"), "/usr/bin/other\n").unwrap();
+        let s = dpkg(d.path());
+        assert_eq!(s.state(), SourceState::Ok);
+        assert!(matches!(
+            s.lookup(Path::new("/usr/bin/shared"), &file(), Some(ABC_MD5)),
+            TruthAnswer::Match(_)
+        ));
     }
 
     #[test]
