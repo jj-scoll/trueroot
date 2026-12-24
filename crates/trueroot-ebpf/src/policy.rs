@@ -373,6 +373,14 @@ struct Best {
     void: u64,
 }
 
+/// What the record says was decided, for [`launder`].
+#[repr(C)]
+struct Said {
+    action: u32,
+    mode: u32,
+    effective: u32,
+}
+
 /// What every name of one invocation is decided against.
 struct Decide {
     sel: u32,
@@ -792,42 +800,10 @@ pub unsafe fn policy_hook(a: &HookArgs, lsm: bool) -> i32 {
             unsafe { consider(&ctx, &mut best, dentry_key(two), two) };
         }
     }
-    let (rule_idx, act, md, via, class) = match best.rank {
-        RANK_ENFORCE => (
-            best.rule_idx,
-            action::DENY,
-            mode::ENFORCE,
-            best.via,
-            best.class,
-        ),
-        RANK_DENY => (
-            best.rule_idx,
-            action::DENY,
-            mode::AUDIT,
-            best.via,
-            best.class,
-        ),
-        RANK_ALLOW => (
-            best.rule_idx,
-            action::ALLOW,
-            mode::AUDIT,
-            best.via,
-            best.class,
-        ),
-        RANK_EXCEPTED_ENFORCE => (
-            best.rule_idx,
-            action::DENY,
-            mode::ENFORCE,
-            best.via,
-            best.class,
-        ),
-        RANK_EXCEPTED => (
-            best.rule_idx,
-            action::DENY,
-            mode::AUDIT,
-            best.via,
-            best.class,
-        ),
+    let (action, mode) = match best.rank {
+        RANK_ENFORCE | RANK_EXCEPTED_ENFORCE => (action::DENY, mode::ENFORCE),
+        RANK_DENY | RANK_EXCEPTED => (action::DENY, mode::AUDIT),
+        RANK_ALLOW => (action::ALLOW, mode::AUDIT),
         _ => return 0,
     };
 
@@ -840,6 +816,17 @@ pub unsafe fn policy_hook(a: &HookArgs, lsm: bool) -> i32 {
     } else {
         EFF_AUDIT
     };
+    let mut said = Said {
+        action,
+        mode,
+        effective,
+    };
+    // One state from here: the record is verified once per ring already, and
+    // once per rank and `effective` on top of that took `inode_rename` past
+    // the 1,000,000 instruction limit on debian12's 6.1, which then loads
+    // without it and refuses no rename.
+    // SAFETY: `said` is on this stack.
+    unsafe { launder(&raw mut said) };
 
     if let Some((mut ev, ring)) = reserve_alert_raw::<RawPolicyMatch>() {
         let r = ev.as_mut_ptr();
@@ -866,18 +853,18 @@ pub unsafe fn policy_hook(a: &HookArgs, lsm: bool) -> i32 {
                 &l,
             );
             stamp_seq(&raw mut (*r).hdr, ring);
-            (*r).rule_idx = rule_idx;
-            (*r).class_id = class;
-            (*r).action = act;
-            (*r).mode = md;
-            (*r).effective = effective | best.void as u32;
+            (*r).rule_idx = best.rule_idx;
+            (*r).class_id = best.class;
+            (*r).action = said.action;
+            (*r).mode = said.mode;
+            (*r).effective = said.effective | best.void as u32;
             (*r).policy_gen = config(config_idx::POLICY_GEN_A + sel) as u32;
             // A write open reports `file_write`, an exec open `file_exec`,
             // when only that made the rule apply.
-            (*r).hook = if via & hook_bit::FILE_OPEN != 0 {
+            (*r).hook = if best.via & hook_bit::FILE_OPEN != 0 {
                 hook_bit::FILE_OPEN
             } else {
-                via
+                best.via
             };
             (*r).opener = opener;
             (*r).object = best.object;
@@ -891,5 +878,9 @@ pub unsafe fn policy_hook(a: &HookArgs, lsm: bool) -> i32 {
     } else {
         count_drop(drop_idx::POLICY_MATCH);
     }
-    if effective == EFF_DENIED { -EACCES } else { 0 }
+    if said.effective == EFF_DENIED {
+        -EACCES
+    } else {
+        0
+    }
 }
