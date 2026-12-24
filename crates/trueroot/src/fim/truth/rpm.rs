@@ -37,6 +37,7 @@ const TAG_RELEASE: u32 = 1002;
 const TAG_ARCH: u32 = 1022;
 const TAG_FILEDIGESTS: u32 = 1035;
 const TAG_FILEFLAGS: u32 = 1037;
+const TAG_FILEVERIFYFLAGS: u32 = 1045;
 const TAG_DIRINDEXES: u32 = 1116;
 const TAG_BASENAMES: u32 = 1117;
 const TAG_DIRNAMES: u32 = 1118;
@@ -49,6 +50,8 @@ const TYPE_I18NSTRING: u32 = 9;
 
 const FLAG_CONFIG: u32 = 1;
 const FLAG_GHOST: u32 = 1 << 6;
+/// `FILEVERIFYFLAGS`: `rpm -V` compares the file's digest.
+const VERIFY_FILEDIGEST: u32 = 1;
 /// `FILEDIGESTALGO` for SHA-256; a header without the tag uses MD5.
 const ALGO_SHA256: u32 = 8;
 
@@ -195,6 +198,7 @@ impl Rpm {
             return TruthAnswer::Unknown;
         }
         let flags = h.int32(TAG_FILEFLAGS, idx).unwrap_or(0);
+        let verify = h.int32(TAG_FILEVERIFYFLAGS, idx).unwrap_or(!0);
         let digest = h.string(TAG_FILEDIGESTS, idx).unwrap_or_default();
         if flags & FLAG_GHOST != 0 || digest.is_empty() {
             return TruthAnswer::Unknown;
@@ -210,6 +214,8 @@ impl Rpm {
             None => TruthAnswer::Owned(truth),
             Some(sha) if sha.as_bytes().eq_ignore_ascii_case(digest) => TruthAnswer::Match(truth),
             Some(_) if flags & FLAG_CONFIG != 0 => TruthAnswer::ConfigDiffers(truth),
+            // `%verify(not filedigest)`: the package expects other content.
+            Some(_) if verify & VERIFY_FILEDIGEST == 0 => TruthAnswer::Owned(truth),
             Some(_) => TruthAnswer::Mismatch(truth),
         }
     }
@@ -331,6 +337,7 @@ mod tests {
         name: &'static str,
         digest: &'static str,
         flags: u32,
+        verify: u32,
     }
 
     fn f(dir: &'static str, name: &'static str, digest: &'static str, flags: u32) -> File {
@@ -339,6 +346,7 @@ mod tests {
             name,
             digest,
             flags,
+            verify: !0,
         }
     }
 
@@ -372,6 +380,10 @@ mod tests {
                 strings(&dirs),
             ),
         ];
+        if files.iter().any(|f| f.verify != !0) {
+            let verify: Vec<u32> = files.iter().map(|f| f.verify).collect();
+            e.push((TAG_FILEVERIFYFLAGS, TYPE_INT32, n, ints(&verify)));
+        }
         if let Some(a) = algo {
             e.push((TAG_FILEDIGESTALGO, TYPE_INT32, 1, ints(&[a])));
         }
@@ -510,6 +522,49 @@ mod tests {
         assert_eq!(
             ask(&s, "/etc/tool.conf", &file(OTHER)),
             TruthAnswer::ConfigDiffers(truth("tool"))
+        );
+    }
+
+    /// `%verify(not filedigest)`: the package says its file changes after
+    /// the install, and `rpm -V` does not compare its content.
+    #[test]
+    fn rpm_file_not_verified_is_owned_not_a_mismatch() {
+        let d = tempfile::tempdir().unwrap();
+        let p = package(
+            "tool",
+            Some(8),
+            &[
+                File {
+                    verify: !VERIFY_FILEDIGEST,
+                    ..f("/var/lib/tool/", "state", ABC, 0)
+                },
+                f("/usr/bin/", "tool", ABC, 0),
+            ],
+        );
+        rpmdb(
+            &d.path().join("var/lib/rpm/rpmdb.sqlite"),
+            &[(p, &["state", "tool"])],
+        );
+        let s = rpm(d.path());
+        let state = "/var/lib/tool/state";
+        assert_eq!(
+            ask(&s, state, &file(OTHER)),
+            TruthAnswer::Owned(truth("tool"))
+        );
+        assert_eq!(
+            ask(&s, state, &file(ABC)),
+            TruthAnswer::Match(truth("tool"))
+        );
+        // Only the content is exempt.
+        let link = FimState {
+            r#type: Some("symlink".into()),
+            ..FimState::default()
+        };
+        assert_eq!(ask(&s, state, &link), TruthAnswer::Mismatch(truth("tool")));
+        // The file beside it is compared as before.
+        assert_eq!(
+            ask(&s, "/usr/bin/tool", &file(OTHER)),
+            TruthAnswer::Mismatch(truth("tool"))
         );
     }
 
