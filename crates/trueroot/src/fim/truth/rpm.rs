@@ -52,7 +52,8 @@ const FLAG_CONFIG: u32 = 1;
 const FLAG_GHOST: u32 = 1 << 6;
 /// `FILEVERIFYFLAGS`: `rpm -V` compares the file's digest.
 const VERIFY_FILEDIGEST: u32 = 1;
-/// `FILEDIGESTALGO` for SHA-256; a header without the tag uses MD5.
+/// `FILEDIGESTALGO`; a header without the tag uses MD5.
+const ALGO_MD5: u32 = 1;
 const ALGO_SHA256: u32 = 8;
 
 /// Larger than any real header's index; refuses a blob that claims more.
@@ -105,7 +106,10 @@ impl<'a> Header<'a> {
         if idx >= count {
             return None;
         }
-        self.data.get(off..)?.split(|b| *b == 0).nth(idx)
+        let mut strings = self.data.get(off..)?.split(|b| *b == 0);
+        let s = strings.nth(idx)?;
+        // Nothing after it: the data ended before the string's NUL.
+        strings.next().map(|_| s)
     }
 
     fn int32(&self, tag: u32, idx: usize) -> Option<u32> {
@@ -114,6 +118,12 @@ impl<'a> Header<'a> {
             return None;
         }
         be32(self.data, off.checked_add(idx.checked_mul(4)?)?)
+    }
+
+    /// `value`, read from `tag`, or `default` when the header has no such
+    /// tag. `None` when it has one and the value could not be read.
+    fn or_absent<T>(&self, tag: u32, value: Option<T>, default: T) -> Option<T> {
+        value.or_else(|| self.entry(tag).is_none().then_some(default))
     }
 
     /// The full path of file `idx`.
@@ -197,14 +207,21 @@ impl Rpm {
         if recorded != path.as_os_str().as_bytes() {
             return TruthAnswer::Unknown;
         }
-        let flags = h.int32(TAG_FILEFLAGS, idx).unwrap_or(0);
-        let verify = h.int32(TAG_FILEVERIFYFLAGS, idx).unwrap_or(!0);
-        let digest = h.string(TAG_FILEDIGESTS, idx).unwrap_or_default();
+        let int = |tag, idx, default| h.or_absent(tag, h.int32(tag, idx), default);
+        let digest = h.string(TAG_FILEDIGESTS, idx);
+        let (Some(flags), Some(verify), Some(digest), Some(algo)) = (
+            int(TAG_FILEFLAGS, idx, 0),
+            int(TAG_FILEVERIFYFLAGS, idx, !0),
+            h.or_absent(TAG_FILEDIGESTS, digest, b""),
+            int(TAG_FILEDIGESTALGO, 0, ALGO_MD5),
+        ) else {
+            return bad();
+        };
         if flags & FLAG_GHOST != 0 || digest.is_empty() {
             return TruthAnswer::Unknown;
         }
         let truth = truth_of(self, h.nevra());
-        if h.int32(TAG_FILEDIGESTALGO, 0) != Some(ALGO_SHA256) {
+        if algo != ALGO_SHA256 {
             return TruthAnswer::Owned(truth);
         }
         if new.r#type.as_deref() != Some("file") {
@@ -661,6 +678,44 @@ mod tests {
             rpm(d.path()).state(),
             SourceState::Unavailable("rpmdb backend not sqlite".into())
         );
+    }
+
+    /// A tag that is there and points outside the data is damage, not a
+    /// file without that tag.
+    #[test]
+    fn rpm_tag_outside_the_header_is_unavailable() {
+        let verified = File {
+            verify: 1,
+            ..f("/usr/bin/", "tool", ABC, 0)
+        };
+        let good = package("tool", Some(8), &[verified]);
+        let entries = be32(&good, 0).unwrap() as usize;
+        let end = be32(&good, 4).unwrap();
+        for tag in [
+            TAG_FILEDIGESTS,
+            TAG_FILEFLAGS,
+            TAG_FILEVERIFYFLAGS,
+            TAG_FILEDIGESTALGO,
+        ] {
+            let entry = (0..entries)
+                .map(|i| 8 + 16 * i)
+                .find(|at| be32(&good, *at) == Some(tag))
+                .unwrap();
+            for offset in [end, u32::MAX] {
+                let mut blob = good.clone();
+                blob[entry + 8..entry + 12].copy_from_slice(&offset.to_be_bytes());
+                let d = tempfile::tempdir().unwrap();
+                rpmdb(
+                    &d.path().join("var/lib/rpm/rpmdb.sqlite"),
+                    &[(blob, &["tool"])],
+                );
+                let a = ask(&rpm(d.path()), "/usr/bin/tool", &file(OTHER));
+                assert!(
+                    matches!(a, TruthAnswer::Unavailable(_)),
+                    "tag {tag} at {offset}: {a:?}"
+                );
+            }
+        }
     }
 
     /// A header that lies about its sizes is refused, never read out of
