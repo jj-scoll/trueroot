@@ -101,6 +101,9 @@ fn read(proc: &Procfs, mounts: &Mounts, id: Id) -> Read {
     }
     let cgroup = proc.read(pid, &file("cgroup")).ok();
     let cgroup = cgroup.as_deref().and_then(unified_cgroup);
+    // A process that was killed meanwhile may have had no `cmdline` any more.
+    // Without its `exe` it is read again, and counted if that finds nothing.
+    let ended = proc.exe_path(pid, &file("exe")).is_err();
     // The pid may have changed hands in between.
     let Some(s) = live(proc, id) else {
         return Read::Gone;
@@ -113,7 +116,7 @@ fn read(proc: &Procfs, mounts: &Mounts, id: Id) -> Read {
         exe_name: name.to_vec(),
         argv,
         cgroup: cgroup.unwrap_or_default().to_vec(),
-        exe_path: path,
+        exe_path: if ended { Vec::new() } else { path },
     })
 }
 
@@ -365,6 +368,39 @@ mod tests {
         assert_eq!(p.exe_path, exe.as_os_str().as_encoded_bytes());
         assert_eq!(p.exe, trueroot_common::fsid::inode_key_for(&exe).ok());
         assert!(!p.argv.is_empty());
+    }
+
+    /// A process with threads that is killed between two reads: `cmdline` is
+    /// empty and says nothing of what it ran, so it must not count as read.
+    #[test]
+    fn a_process_that_ends_while_it_is_read_has_no_exe() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("5");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("stat"), line(5, "node", "S", 0, 2)).unwrap();
+        std::fs::write(dir.join("cgroup"), "0::/a\n").unwrap();
+        let exe = dir.join("exe");
+        std::os::unix::fs::symlink("/bin/node", &exe).unwrap();
+        // A read of it waits for the writer, which is the kill.
+        let cmdline = dir.join("cmdline");
+        let path = std::ffi::CString::new(cmdline.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: `path` is NUL-terminated and outlives the call.
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        let kill = std::thread::spawn(move || {
+            let _writer = std::fs::OpenOptions::new().write(true).open(cmdline);
+            std::fs::remove_file(exe).unwrap();
+        });
+        let id = Id {
+            tgid: 5,
+            start_ticks: 4242,
+        };
+        let proc = Procfs::under(root.path()).unwrap();
+        let Read::Proc(p) = read(&proc, &Mounts::read().unwrap(), id) else {
+            panic!("not read");
+        };
+        kill.join().unwrap();
+        assert_eq!(p.argv, Vec::<Vec<u8>>::new());
+        assert_eq!(String::from_utf8_lossy(&p.exe_path), "");
     }
 
     /// Another process's directory mounted over this one's.

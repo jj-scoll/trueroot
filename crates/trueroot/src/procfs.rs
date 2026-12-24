@@ -28,6 +28,12 @@ impl Procfs {
         File::open("/proc").map(|f| Self { root: f.into() })
     }
 
+    /// A directory that stands in for it.
+    #[cfg(test)]
+    pub fn under(dir: &std::path::Path) -> io::Result<Self> {
+        File::open(dir).map(|f| Self { root: f.into() })
+    }
+
     /// One of its own; needs `CAP_SYS_ADMIN`. Since 5.8 each procfs mount is
     /// an instance with its own options, so this changes nothing for the one
     /// at `/proc`.
