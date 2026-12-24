@@ -37,6 +37,7 @@ const TAG_RELEASE: u32 = 1002;
 const TAG_ARCH: u32 = 1022;
 const TAG_FILEDIGESTS: u32 = 1035;
 const TAG_FILEFLAGS: u32 = 1037;
+const TAG_FILEVERIFYFLAGS: u32 = 1045;
 const TAG_DIRINDEXES: u32 = 1116;
 const TAG_BASENAMES: u32 = 1117;
 const TAG_DIRNAMES: u32 = 1118;
@@ -49,7 +50,10 @@ const TYPE_I18NSTRING: u32 = 9;
 
 const FLAG_CONFIG: u32 = 1;
 const FLAG_GHOST: u32 = 1 << 6;
-/// `FILEDIGESTALGO` for SHA-256; a header without the tag uses MD5.
+/// `FILEVERIFYFLAGS`: `rpm -V` compares the file's digest.
+const VERIFY_FILEDIGEST: u32 = 1;
+/// `FILEDIGESTALGO`; a header without the tag uses MD5.
+const ALGO_MD5: u32 = 1;
 const ALGO_SHA256: u32 = 8;
 
 /// Larger than any real header's index; refuses a blob that claims more.
@@ -102,7 +106,10 @@ impl<'a> Header<'a> {
         if idx >= count {
             return None;
         }
-        self.data.get(off..)?.split(|b| *b == 0).nth(idx)
+        let mut strings = self.data.get(off..)?.split(|b| *b == 0);
+        let s = strings.nth(idx)?;
+        // Nothing after it: the data ended before the string's NUL.
+        strings.next().map(|_| s)
     }
 
     fn int32(&self, tag: u32, idx: usize) -> Option<u32> {
@@ -111,6 +118,12 @@ impl<'a> Header<'a> {
             return None;
         }
         be32(self.data, off.checked_add(idx.checked_mul(4)?)?)
+    }
+
+    /// `value`, read from `tag`, or `default` when the header has no such
+    /// tag. `None` when it has one and the value could not be read.
+    fn or_absent<T>(&self, tag: u32, value: Option<T>, default: T) -> Option<T> {
+        value.or_else(|| self.entry(tag).is_none().then_some(default))
     }
 
     /// The full path of file `idx`.
@@ -194,13 +207,42 @@ impl Rpm {
         if recorded != path.as_os_str().as_bytes() {
             return TruthAnswer::Unknown;
         }
-        let flags = h.int32(TAG_FILEFLAGS, idx).unwrap_or(0);
-        let digest = h.string(TAG_FILEDIGESTS, idx).unwrap_or_default();
+        let int = |tag, idx, default| h.or_absent(tag, h.int32(tag, idx), default);
+        let digest = h.string(TAG_FILEDIGESTS, idx);
+        let flags = int(TAG_FILEFLAGS, idx, 0);
+        let verify = int(TAG_FILEVERIFYFLAGS, idx, !0);
+        let (Some(digest), Some(algo)) = (
+            h.or_absent(TAG_FILEDIGESTS, digest, b""),
+            int(TAG_FILEDIGESTALGO, 0, ALGO_MD5),
+        ) else {
+            return bad();
+        };
+        let damaged = flags.is_none() || verify.is_none();
+        let (flags, verify) = (flags.unwrap_or(0), verify.unwrap_or(!0));
+        let answer = self.compare(flags, verify, digest, algo, h.nevra(), new);
+        // Damaged flags do not hide a difference from a sound digest. Any
+        // other answer needs them.
+        if damaged && !matches!(answer, TruthAnswer::Mismatch(_)) {
+            return bad();
+        }
+        answer
+    }
+
+    /// What a file's flags and digest say about its new state.
+    fn compare(
+        &self,
+        flags: u32,
+        verify: u32,
+        digest: &[u8],
+        algo: u32,
+        nevra: Option<String>,
+        new: &FimState,
+    ) -> TruthAnswer {
         if flags & FLAG_GHOST != 0 || digest.is_empty() {
             return TruthAnswer::Unknown;
         }
-        let truth = truth_of(self, h.nevra());
-        if h.int32(TAG_FILEDIGESTALGO, 0) != Some(ALGO_SHA256) {
+        let truth = truth_of(self, nevra);
+        if algo != ALGO_SHA256 {
             return TruthAnswer::Owned(truth);
         }
         if new.r#type.as_deref() != Some("file") {
@@ -210,6 +252,8 @@ impl Rpm {
             None => TruthAnswer::Owned(truth),
             Some(sha) if sha.as_bytes().eq_ignore_ascii_case(digest) => TruthAnswer::Match(truth),
             Some(_) if flags & FLAG_CONFIG != 0 => TruthAnswer::ConfigDiffers(truth),
+            // `%verify(not filedigest)`: the package expects other content.
+            Some(_) if verify & VERIFY_FILEDIGEST == 0 => TruthAnswer::Owned(truth),
             Some(_) => TruthAnswer::Mismatch(truth),
         }
     }
@@ -331,6 +375,7 @@ mod tests {
         name: &'static str,
         digest: &'static str,
         flags: u32,
+        verify: u32,
     }
 
     fn f(dir: &'static str, name: &'static str, digest: &'static str, flags: u32) -> File {
@@ -339,6 +384,7 @@ mod tests {
             name,
             digest,
             flags,
+            verify: !0,
         }
     }
 
@@ -372,6 +418,10 @@ mod tests {
                 strings(&dirs),
             ),
         ];
+        if files.iter().any(|f| f.verify != !0) {
+            let verify: Vec<u32> = files.iter().map(|f| f.verify).collect();
+            e.push((TAG_FILEVERIFYFLAGS, TYPE_INT32, n, ints(&verify)));
+        }
         if let Some(a) = algo {
             e.push((TAG_FILEDIGESTALGO, TYPE_INT32, 1, ints(&[a])));
         }
@@ -513,6 +563,49 @@ mod tests {
         );
     }
 
+    /// `%verify(not filedigest)`: the package says its file changes after
+    /// the install, and `rpm -V` does not compare its content.
+    #[test]
+    fn rpm_file_not_verified_is_owned_not_a_mismatch() {
+        let d = tempfile::tempdir().unwrap();
+        let p = package(
+            "tool",
+            Some(8),
+            &[
+                File {
+                    verify: !VERIFY_FILEDIGEST,
+                    ..f("/var/lib/tool/", "state", ABC, 0)
+                },
+                f("/usr/bin/", "tool", ABC, 0),
+            ],
+        );
+        rpmdb(
+            &d.path().join("var/lib/rpm/rpmdb.sqlite"),
+            &[(p, &["state", "tool"])],
+        );
+        let s = rpm(d.path());
+        let state = "/var/lib/tool/state";
+        assert_eq!(
+            ask(&s, state, &file(OTHER)),
+            TruthAnswer::Owned(truth("tool"))
+        );
+        assert_eq!(
+            ask(&s, state, &file(ABC)),
+            TruthAnswer::Match(truth("tool"))
+        );
+        // Only the content is exempt.
+        let link = FimState {
+            r#type: Some("symlink".into()),
+            ..FimState::default()
+        };
+        assert_eq!(ask(&s, state, &link), TruthAnswer::Mismatch(truth("tool")));
+        // The file beside it is compared as before.
+        assert_eq!(
+            ask(&s, "/usr/bin/tool", &file(OTHER)),
+            TruthAnswer::Mismatch(truth("tool"))
+        );
+    }
+
     #[test]
     fn rpm_ghost_is_unknown() {
         let d = root();
@@ -606,6 +699,94 @@ mod tests {
             rpm(d.path()).state(),
             SourceState::Unavailable("rpmdb backend not sqlite".into())
         );
+    }
+
+    /// A tag that is there and points outside the data is damage, not a
+    /// file without that tag. Damaged flags still leave a digest to compare:
+    /// they do not hide content that differs from it.
+    #[test]
+    fn rpm_tag_outside_the_header_is_unavailable() {
+        let verified = File {
+            verify: 1,
+            ..f("/usr/bin/", "tool", ABC, 0)
+        };
+        let good = package("tool", Some(8), &[verified]);
+        let entries = be32(&good, 0).unwrap() as usize;
+        let end = be32(&good, 4).unwrap();
+        for tag in [
+            TAG_FILEDIGESTS,
+            TAG_FILEFLAGS,
+            TAG_FILEVERIFYFLAGS,
+            TAG_FILEDIGESTALGO,
+        ] {
+            let entry = (0..entries)
+                .map(|i| 8 + 16 * i)
+                .find(|at| be32(&good, *at) == Some(tag))
+                .unwrap();
+            for offset in [end, u32::MAX] {
+                let mut blob = good.clone();
+                blob[entry + 8..entry + 12].copy_from_slice(&offset.to_be_bytes());
+                let d = tempfile::tempdir().unwrap();
+                rpmdb(
+                    &d.path().join("var/lib/rpm/rpmdb.sqlite"),
+                    &[(blob, &["tool"])],
+                );
+                let s = rpm(d.path());
+                let a = ask(&s, "/usr/bin/tool", &file(ABC));
+                assert!(
+                    matches!(a, TruthAnswer::Unavailable(_)),
+                    "tag {tag} at {offset}: {a:?}"
+                );
+                let a = ask(&s, "/usr/bin/tool", &file(OTHER));
+                if matches!(tag, TAG_FILEFLAGS | TAG_FILEVERIFYFLAGS) {
+                    assert_eq!(
+                        a,
+                        TruthAnswer::Mismatch(truth("tool")),
+                        "tag {tag} at {offset}"
+                    );
+                } else {
+                    assert!(
+                        matches!(a, TruthAnswer::Unavailable(_)),
+                        "tag {tag} at {offset}: {a:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// One flags tag is damaged and the other says new content is expected:
+    /// not a mismatch.
+    #[test]
+    fn rpm_damaged_flags_keep_what_the_other_flag_excuses() {
+        for (damaged, flags, verify) in [
+            (TAG_FILEFLAGS, 0, !VERIFY_FILEDIGEST),
+            (TAG_FILEVERIFYFLAGS, FLAG_CONFIG, VERIFY_FILEDIGEST),
+            (TAG_FILEVERIFYFLAGS, FLAG_GHOST, VERIFY_FILEDIGEST),
+        ] {
+            let mut blob = package(
+                "tool",
+                Some(8),
+                &[File {
+                    verify,
+                    ..f("/etc/", "tool", ABC, flags)
+                }],
+            );
+            let entry = (8..)
+                .step_by(16)
+                .find(|at| be32(&blob, *at) == Some(damaged))
+                .unwrap();
+            blob[entry + 8..entry + 12].copy_from_slice(&u32::MAX.to_be_bytes());
+            let d = tempfile::tempdir().unwrap();
+            rpmdb(
+                &d.path().join("var/lib/rpm/rpmdb.sqlite"),
+                &[(blob, &["tool"])],
+            );
+            let a = ask(&rpm(d.path()), "/etc/tool", &file(OTHER));
+            assert!(
+                matches!(a, TruthAnswer::Unavailable(_)),
+                "tag {damaged}: {a:?}"
+            );
+        }
     }
 
     /// A header that lies about its sizes is refused, never read out of

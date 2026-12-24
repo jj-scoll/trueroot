@@ -2472,6 +2472,11 @@ File integrity (W3) is off unless `fim_enabled = true`.
   there. A match is reported as `truth.strength = weak` and counted in
   `weak_accepts`. rpm digests are stronger but the database is still a
   root-writable file; changes to either database are themselves watched.
+- **A file its rpm package says not to verify is not compared.** With
+  `%verify(not filedigest)` a package says that the content changes after the
+  install, and `rpm -V` skips it. New content there counts as owned with no
+  checksum to compare: accepted from a package manager, a finding from anyone
+  else.
 - **Kernel capture, as measured (K-F1 corpus).** On debian12, alma9 and
   ubuntu2404 each of 20 ways to change a file (write, truncate, mmap,
   rename over, link, symlink, unlink, chmod, chown, setxattr, removexattr,
