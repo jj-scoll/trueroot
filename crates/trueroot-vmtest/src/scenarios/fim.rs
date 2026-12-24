@@ -36,6 +36,8 @@ use super::policy::{LT_PMSH, catalogue, sh_in};
 use super::{LEGS, NIXOS, Scenario};
 use crate::ctx::{Ctx, DaemonGuard};
 
+mod busy;
+
 pub const SCENARIOS: &[Scenario] = &[
     Scenario {
         name: "fim_probe_host_facts",
@@ -140,6 +142,16 @@ pub const SCENARIOS: &[Scenario] = &[
         name: "fim_failed_open_does_not_stick",
         distros: &[],
         run: failed_open_does_not_stick,
+    },
+    Scenario {
+        name: "fim_busy_file_is_still_judged",
+        distros: &[],
+        run: busy::is_still_judged,
+    },
+    Scenario {
+        name: "fim_journal_bounded_while_busy",
+        distros: &[],
+        run: busy::journal_is_bounded,
     },
     Scenario {
         name: "fim_kf1_hook_corpus",
