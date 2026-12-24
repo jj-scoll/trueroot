@@ -112,20 +112,38 @@ fn head_args(r: impl io::Read) -> Vec<Vec<u8>> {
     argv
 }
 
+/// How often a process is read before it counts as one that execs all the
+/// time.
+const READS: u32 = 5;
+
+/// What `id` is and runs. Without its `exe` when that could not be told: it is
+/// read again later, and counted if that finds nothing either.
 fn read(proc: &Procfs, mounts: &Mounts, id: Id) -> Read {
+    let mut read = read_once(proc, mounts, id);
+    for _ in 1..READS {
+        if !matches!(read, (_, true)) {
+            break;
+        }
+        read = read_once(proc, mounts, id);
+    }
+    read.0
+}
+
+/// Also whether it exec'd meanwhile: then what was read is of two programs.
+fn read_once(proc: &Procfs, mounts: &Mounts, id: Id) -> (Read, bool) {
     let pid = id.tgid;
     let read_ns = crate::clock::boottime_ns().unwrap_or(0);
     match live(proc, id) {
-        None => return Read::Gone,
-        Some(s) if s.kernel => return Read::Kernel,
+        None => return (Read::Gone, false),
+        Some(s) if s.kernel => return (Read::Kernel, false),
         Some(_) => {}
     }
     let dir = proc.running(pid);
     let file = |name: &str| format!("{dir}{name}");
     // Empty when it cannot be read, which is counted.
-    let path = proc.exe_path(pid, &file("exe")).unwrap_or_default();
+    let first = proc.exe_path(pid, &file("exe")).unwrap_or_default();
     let image_ns = crate::clock::boottime_ns().unwrap_or(0);
-    let path = path.strip_suffix(b" (deleted)").unwrap_or(&path).to_vec();
+    let path = first.strip_suffix(b" (deleted)").unwrap_or(&first).to_vec();
     let name = path.rsplit(|&b| b == b'/').next().unwrap_or_default();
     let exe = proc.exe_key(pid, &file("exe"), mounts).ok();
     let argv = proc
@@ -134,13 +152,13 @@ fn read(proc: &Procfs, mounts: &Mounts, id: Id) -> Read {
     let cgroup = proc.read(pid, &file("cgroup")).ok();
     let cgroup = cgroup.as_deref().and_then(unified_cgroup);
     // A process that was killed meanwhile may have had no `cmdline` any more.
-    // Without its `exe` it is read again, and counted if that finds nothing.
-    let ended = proc.exe_path(pid, &file("exe")).is_err();
+    let last = proc.exe_path(pid, &file("exe"));
+    let same = last.as_ref().is_ok_and(|last| *last == first);
     // The pid may have changed hands in between.
     let Some(s) = live(proc, id) else {
-        return Read::Gone;
+        return (Read::Gone, false);
     };
-    Read::Proc(ProcInfo {
+    let info = ProcInfo {
         tgid: pid,
         ppid: s.ppid,
         start_ticks: id.start_ticks,
@@ -148,10 +166,11 @@ fn read(proc: &Procfs, mounts: &Mounts, id: Id) -> Read {
         exe_name: name.to_vec(),
         argv,
         cgroup: cgroup.unwrap_or_default().to_vec(),
-        exe_path: if ended { Vec::new() } else { path },
+        exe_path: if same { path } else { Vec::new() },
         read_ns,
         image_ns,
-    })
+    };
+    (Read::Proc(info), last.is_ok() && !same)
 }
 
 /// Writes the mirror row of a process whose storage was set to `l`. An exec
@@ -616,6 +635,45 @@ mod tests {
             None
         });
         assert_eq!(writes, 1, "the process is gone");
+    }
+
+    /// An exec between the reads of `exe` and `cmdline`: the program and the
+    /// arguments are of the same one.
+    #[test]
+    fn a_program_is_not_read_with_the_arguments_of_the_next() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("5");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("stat"), line(5, "node", "S", 0, 1)).unwrap();
+        std::fs::write(dir.join("cgroup"), "0::/a\n").unwrap();
+        std::os::unix::fs::symlink("/bin/node", dir.join("exe")).unwrap();
+        std::os::unix::fs::symlink("/bin/cat", dir.join("next")).unwrap();
+        std::fs::write(dir.join("args"), "cat\0cli.js\0").unwrap();
+        // A read of it waits for the writer, which is the exec.
+        let cmdline = dir.join("cmdline");
+        let path = std::ffi::CString::new(cmdline.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: `path` is NUL-terminated and outlives the call.
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        let exec = std::thread::spawn(move || {
+            let mut to = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&cmdline)
+                .unwrap();
+            std::fs::rename(dir.join("next"), dir.join("exe")).unwrap();
+            std::fs::rename(dir.join("args"), cmdline).unwrap();
+            std::io::Write::write_all(&mut to, b"cat\0cli.js\0").unwrap();
+        });
+        let id = Id {
+            tgid: 5,
+            start_ticks: 4242,
+        };
+        let proc = Procfs::under(root.path()).unwrap();
+        let Read::Proc(p) = read(&proc, &Mounts::read().unwrap(), id) else {
+            panic!("not read");
+        };
+        exec.join().unwrap();
+        assert_eq!(p.argv, [&b"cat"[..], b"cli.js"]);
+        assert_eq!(String::from_utf8_lossy(&p.exe_path), "/bin/cat");
     }
 
     /// Another process's directory mounted over this one's.
