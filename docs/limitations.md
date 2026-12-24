@@ -1940,14 +1940,19 @@ A failed sentinel raises `tamper: trace_view_filtered` or
   ECS chunks and quarantined files are dated by the wall clock, so a wrong
   clock makes all of them look old. Nothing is deleted for its age until the
   wall clock has run evenly with the boot clock for an hour
-  (`clock_step_keeps_alerts`); a suspend is not a step. The size limits still apply. A daemon that never runs for an
-  hour at a time deletes by size only, and nothing from quarantine, which
-  refuses new files at `quarantine_max_bytes`.
+  (`clock_step_keeps_alerts`). A suspend of a day or more starts the hour
+  again, because the kernel can take its length from a hardware clock that is
+  wrong; a shorter one does not. The size limits still apply. A daemon that
+  never runs for an hour at a time deletes by size only, and nothing from
+  quarantine, which refuses new files at `quarantine_max_bytes`.
 - **A clock that stays wrong for longer than an hour is believed.** If it is
   ahead by more than the retention, the files from before the daemon started
-  are deleted. What was stored since the start is kept for the full retention,
-  whatever its date; a restart forgets that. Quarantined files are deleted by
-  the same rule, and there is no other copy of them.
+  are deleted. What was stored since the start is kept for at least the full
+  retention, whatever its date; a restart forgets that. Quarantined files are
+  deleted by the same rule, and there is no other copy of them.
+- **What is dated in the future stays longer.** A file stored while the clock
+  was ahead is kept until that date plus the retention. The size limits can
+  take day files and ECS chunks earlier.
 - **Each file deleted has a log line and is counted** since the daemon
   started: `store.days_deleted` and `pipeline.ecs.chunks_deleted` in
   `status.json`, for age and for size alike.

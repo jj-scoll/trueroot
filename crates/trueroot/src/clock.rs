@@ -13,15 +13,20 @@ use jiff::tz::TimeZone;
 
 /// Nanoseconds since boot, including suspend.
 pub fn boottime_ns() -> io::Result<u64> {
+    clock_ns(libc::CLOCK_BOOTTIME)
+}
+
+/// Reads `CLOCK_BOOTTIME` or `CLOCK_MONOTONIC`.
+fn clock_ns(id: libc::clockid_t) -> io::Result<u64> {
     let mut ts = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,
     };
     // SAFETY: `ts` is a valid, writable timespec for the duration of the call.
-    if unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts) } != 0 {
+    if unsafe { libc::clock_gettime(id, &mut ts) } != 0 {
         return Err(io::Error::last_os_error());
     }
-    // Both fields are non-negative for CLOCK_BOOTTIME.
+    // Both fields are non-negative for these clocks.
     Ok((ts.tv_sec as u64) * 1_000_000_000 + ts.tv_nsec as u64)
 }
 
@@ -35,6 +40,11 @@ pub trait Clock: Send + Sync + 'static {
     /// fake) needs no extra method; [`Clock::wall`] is then `None` too.
     fn boot_ns(&self) -> Option<u64> {
         None
+    }
+
+    /// How long the host has been suspended since it booted, as far as known.
+    fn suspended(&self) -> Duration {
+        Duration::ZERO
     }
 
     /// Wall-clock time of a kernel `ts_boot_ns`:
@@ -61,6 +71,14 @@ impl Clock for SystemClock {
     fn boot_ns(&self) -> Option<u64> {
         boottime_ns().ok()
     }
+
+    fn suspended(&self) -> Duration {
+        // The monotonic clock stands still in a suspend, the boot clock not.
+        let awake = clock_ns(libc::CLOCK_MONOTONIC);
+        boottime_ns()
+            .and_then(|boot| Ok(Duration::from_nanos(boot.saturating_sub(awake?))))
+            .unwrap_or_default()
+    }
 }
 
 /// The UTC day of `ts`.
@@ -81,6 +99,9 @@ pub fn past_retention(day: Date, today: Date, retention_days: u32) -> bool {
 pub const STEADY_FOR: Duration = Duration::from_secs(3600);
 /// Wall and boot clock drifting apart by less than this is not a step.
 const STEP_NS: u128 = 60 * 1_000_000_000;
+/// A suspend this long is not believed at once. Shorter ones are, so that a
+/// host suspended every night still deletes on time.
+const LONG_SUSPEND: Duration = Duration::from_secs(86_400);
 
 /// Decides which days of stored data are past their retention, without
 /// believing a wall clock that has just been stepped.
@@ -90,8 +111,10 @@ const STEP_NS: u128 = 60 * 1_000_000_000;
 ///
 /// - Nothing is past its retention until the wall clock has run evenly with
 ///   the boot clock for [`STEADY_FOR`], counted from the start of the daemon
-///   (it cannot see a step before that) or from the last step. The boot clock
-///   counts suspend, so a suspend is not a step.
+///   (it cannot see a step before that), from the last step or from the last
+///   suspend of [`LONG_SUSPEND`]. The boot clock counts suspend, so a suspend
+///   is not a step; but its length can come from the RTC, and a wrong one sets
+///   both clocks ahead.
 /// - A day that was today while this process ran is as old as the boot clock
 ///   says. What was stored under a wrong date is not old when the date is put
 ///   right.
@@ -103,6 +126,8 @@ pub struct RetentionClock {
     what: &'static str,
     /// Wall minus boot time, and the boot time it was first seen at, in ns.
     steady: Option<(i128, u64)>,
+    /// [`Clock::suspended`] at the last look.
+    suspended: Duration,
     /// When each day was last today, in boot time ns.
     seen: BTreeMap<Date, u64>,
 }
@@ -113,6 +138,7 @@ impl RetentionClock {
             clock,
             what,
             steady: None,
+            suspended: Duration::ZERO,
             seen: BTreeMap::new(),
         };
         c.today();
@@ -147,18 +173,27 @@ impl RetentionClock {
 
     fn is_steady(&mut self, now: Timestamp, boot: u64) -> bool {
         let offset = now.as_nanosecond() - i128::from(boot);
+        let suspended = self.clock.suspended();
+        let slept = suspended.saturating_sub(self.suspended);
+        self.suspended = suspended;
         if let Some((was, since)) = self.steady {
             let step = offset - was;
-            if step.unsigned_abs() < STEP_NS {
+            let (what, hold) = (self.what, STEADY_FOR.as_secs());
+            if step.unsigned_abs() >= STEP_NS {
+                log::warn!(
+                    "{what}: the wall clock was stepped by {} s; nothing is deleted for its age \
+                     until it has been steady for {hold} s",
+                    step / 1_000_000_000
+                );
+            } else if slept >= LONG_SUSPEND {
+                log::info!(
+                    "{what}: the host was suspended for {} s; nothing is deleted for its age \
+                     until the wall clock has been steady for {hold} s",
+                    slept.as_secs()
+                );
+            } else {
                 return u128::from(boot.saturating_sub(since)) >= STEADY_FOR.as_nanos();
             }
-            log::warn!(
-                "{}: the wall clock was stepped by {} s; nothing is deleted for its age \
-                 until it has been steady for {} s",
-                self.what,
-                step / 1_000_000_000,
-                STEADY_FOR.as_secs()
-            );
         }
         self.steady = Some((offset, boot));
         false
@@ -166,19 +201,19 @@ impl RetentionClock {
 }
 
 /// A settable clock for tests: wall time, and boot time when made by
-/// [`FakeClock::booted`].
+/// [`FakeClock::booted`]; last the time suspended.
 #[derive(Debug)]
-pub struct FakeClock(std::sync::Mutex<(Timestamp, Option<u64>)>);
+pub struct FakeClock(std::sync::Mutex<(Timestamp, Option<u64>, Duration)>);
 
 impl FakeClock {
     /// Wall time only: `boot_ns` is `None`.
     pub fn new(at: Timestamp) -> Self {
-        Self(std::sync::Mutex::new((at, None)))
+        Self(std::sync::Mutex::new((at, None, Duration::ZERO)))
     }
 
     /// The clock of a host that booted at `at`.
     pub fn booted(at: Timestamp) -> Self {
-        Self(std::sync::Mutex::new((at, Some(0))))
+        Self(std::sync::Mutex::new((at, Some(0), Duration::ZERO)))
     }
 
     /// Steps the wall clock; boot time stays.
@@ -194,6 +229,12 @@ impl FakeClock {
             *boot += by.as_nanos() as u64;
         }
     }
+
+    /// Suspends the host for `by`, by its RTC.
+    pub fn suspend(&self, by: Duration) {
+        self.advance(by);
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).2 += by;
+    }
 }
 
 impl Clock for FakeClock {
@@ -203,5 +244,9 @@ impl Clock for FakeClock {
 
     fn boot_ns(&self) -> Option<u64> {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).1
+    }
+
+    fn suspended(&self) -> Duration {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).2
     }
 }

@@ -1199,16 +1199,17 @@ fn a_start_after_weeks_off_ages_out_after_an_hour() {
     assert!(!has(&f, &id));
 }
 
-/// Boot time counts suspend, so neither a long suspend nor plain uptime looks
-/// like a step.
 #[test]
-fn files_age_out_on_time_while_up_and_after_a_suspend() {
+fn files_age_out_on_time_on_a_host_suspended_every_night() {
     let (f, yesterday) = restarted(3);
     let now = store_alert(&f);
-    f.clock.advance(2 * DAY);
-    assert!(f.store.retention_sweep().unwrap().is_empty());
+    for _ in 0..3 {
+        assert!(f.store.retention_sweep().unwrap().is_empty());
+        f.clock.advance(12 * HOUR);
+        f.store.retention_sweep().unwrap();
+        f.clock.suspend(12 * HOUR);
+    }
     // The 28th: the 24th is four days back.
-    f.clock.advance(DAY);
     assert_eq!(f.store.retention_sweep().unwrap().len(), 1);
     assert!(!has(&f, &yesterday) && has(&f, &now));
 
@@ -1216,6 +1217,37 @@ fn files_age_out_on_time_while_up_and_after_a_suspend() {
     assert_eq!(f.store.retention_sweep().unwrap().len(), 1);
     assert!(!has(&f, &now));
     assert_eq!(f.store.days_deleted(), 2);
+}
+
+/// After a suspend the kernel can set both clocks ahead by what the RTC says,
+/// so a wrong RTC does not show as a step between them.
+#[test]
+fn a_resume_with_a_wrong_rtc_deletes_nothing() {
+    let (f, yesterday) = restarted(30);
+    let now = store_alert(&f);
+    f.clock.advance(2 * HOUR);
+    f.store.retention_sweep().unwrap();
+
+    f.clock.suspend(40 * DAY);
+    f.store.retention_sweep().unwrap();
+    f.clock.advance(HOUR / 2);
+    step(&f, -40);
+    f.clock.advance(HOUR);
+    f.store.retention_sweep().unwrap();
+    assert_eq!(f.store.days_deleted(), 0);
+    assert!(has(&f, &yesterday) && has(&f, &now));
+}
+
+#[test]
+fn files_age_out_an_hour_after_a_long_suspend() {
+    let (f, yesterday) = restarted(30);
+    f.clock.advance(2 * HOUR);
+    f.store.retention_sweep().unwrap();
+    f.clock.suspend(40 * DAY);
+    assert!(f.store.retention_sweep().unwrap().is_empty());
+    f.clock.advance(HOUR);
+    f.store.retention_sweep().unwrap();
+    assert!(!has(&f, &yesterday));
 }
 
 /// The size limit still deletes during a step. What it takes is recent, not
