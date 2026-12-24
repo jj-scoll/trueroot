@@ -23,6 +23,10 @@ Restart=always
 RestartSec=1
 RestartSteps=6
 RestartMaxDelaySec=15
+# A stop writes what the daemon has read: about 40 s when both file feeds are
+# slow, and some distributions kill after 45 s. Not a guarantee: the event
+# store's queue has no time limit.
+TimeoutStopSec=90
 # Provisional until a 7-day soak. It counts page cache too, which the kernel
 # reclaims before it kills anything; about 200 MB of the daemon's own memory
 # and 360 MB of cache were seen after 2.5 days, and scan workers and the file

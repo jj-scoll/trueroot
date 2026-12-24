@@ -30,8 +30,9 @@ pub const STALL_AFTER: Duration = Duration::from_secs(2);
 pub const BEHIND_AFTER: Duration = Duration::from_secs(10);
 
 /// What a stop gives a feed to write its queue and close its file. The feeds
-/// stop one after the other, within the 90 s that systemd gives a service by
-/// default (45 s on Fedora).
+/// stop one after the other. The units let a stop take 90 s
+/// (`TimeoutStopSec=`), then systemd kills. That is no guarantee: the store's
+/// queue has no time limit.
 pub const STOP_AFTER: Duration = Duration::from_secs(5);
 
 /// What a [`QueuedSink`] holds, and how long it holds the caller back.
@@ -180,8 +181,8 @@ impl Shared {
         loop {
             let Some(next) = q.remove(0) else {
                 q.waited = Duration::ZERO;
-                if q.closed {
                 self.stats.behind.store(false, Ordering::Relaxed);
+                if q.closed {
                     break;
                 }
                 q.events.shrink_to(QUEUE_KEEP);

@@ -412,8 +412,9 @@ const POLL_MS: libc::c_int = 100;
 const HELD_POLL_MS: libc::c_int = 5;
 
 /// How long after a stop the reader still takes records from the ring. The
-/// pipeline and the store write their queues after that, and systemd kills
-/// after 90 s by default.
+/// pipeline and the store write their queues after that. The units let a stop
+/// take 90 s (`TimeoutStopSec=`), then systemd kills. That is no guarantee:
+/// the store's queue has no time limit.
 const STOP_DRAIN_MAX: Duration = Duration::from_secs(10);
 
 /// The kernel's header before each ring record; both together are rounded up
