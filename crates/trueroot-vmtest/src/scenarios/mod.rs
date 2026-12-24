@@ -186,6 +186,8 @@ pub const SLOW: &[(&str, u32)] = &[
     ("av_exec_load_anon_bounded", 363),
     // Two health gates of 15 s and one of 60 s that must fail. Estimate.
     ("install_bad_upgrade_uninstall", 110),
+    // Five gates of 15 s and one of 60 s that must fail. Estimate.
+    ("install_upgrade_keeps_tier_and_policy", 150),
     ("fim_offline_change_reported_at_start", 75),
     ("boot_assess_fallback", 51),
     ("fim_owned_hooks_attach", 46),

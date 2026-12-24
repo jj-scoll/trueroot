@@ -10,14 +10,22 @@ use std::process::{Command, Output};
 use anyhow::{Context, Result, ensure};
 
 use super::loader::{fresh, settle};
-use super::{LEGS, Scenario};
+use super::policy::POLICY_DIR;
+use super::{LEGS, Scenario, T2_LEGS};
 use crate::ctx::{CONFIG_PATH, Ctx, PIN_ROOT, TRUEROOT_BIN, write_file};
 
-pub const SCENARIOS: &[Scenario] = &[Scenario {
-    name: "install_bad_upgrade_uninstall",
-    distros: LEGS,
-    run: install_bad_upgrade_uninstall,
-}];
+pub const SCENARIOS: &[Scenario] = &[
+    Scenario {
+        name: "install_bad_upgrade_uninstall",
+        distros: LEGS,
+        run: install_bad_upgrade_uninstall,
+    },
+    Scenario {
+        name: "install_upgrade_keeps_tier_and_policy",
+        distros: LEGS,
+        run: install_upgrade_keeps_tier_and_policy,
+    },
+];
 
 /// `packaging/` and the Sigma packs (`build.rs`): what `pack.sh` reads, laid
 /// out as in the repository.
@@ -92,7 +100,7 @@ impl Drop for Harness {
             eprintln!("restoring {TRUEROOT_BIN}: {e}");
         }
         let _ = fs::remove_file(CONFIG_PATH);
-        for dir in LEFT_BY_PROFILE {
+        for dir in LEFT_BY_PROFILE.iter().chain(&[POLICY_DIR]) {
             let _ = fs::remove_dir_all(dir);
         }
         let _ = fresh();
@@ -223,6 +231,61 @@ fn install_bad_upgrade_uninstall(ctx: &Ctx) -> Result<()> {
     ensure!(fs::read_to_string(&user_rule)? == USER_RULE);
     let left = settle(ctx, |n| n == 0);
     ensure!(left == 0, "{left} programs still loaded after uninstall");
+    Ok(())
+}
+
+/// An upgrade that loses the policy, or on a T2 leg the tier, that the host
+/// had is undone. `--expect-tier T1` accepts the lower tier.
+fn install_upgrade_keeps_tier_and_policy(ctx: &Ctx) -> Result<()> {
+    fresh()?;
+    let harness = Harness::set_aside()?;
+    for (path, text) in TREE.iter().chain(LICENCES) {
+        write_file(&Path::new(WORK).join(path), text)?;
+    }
+    let unit = Path::new(WORK).join("packaging/systemd/trueroot.service");
+    let unit_text = fs::read_to_string(&unit)?;
+    let good = release("good", &harness.kept)?;
+    write_file(&unit, &format!("{unit_text}# newer\n"))?;
+    let newer = release("newer", &harness.kept)?;
+    // The daemon cannot see that BPF-LSM is active, so it comes up at T1.
+    let hidden = "[Service]\nInaccessiblePaths=/sys/kernel/security/lsm\n";
+    write_file(&unit, &unit_text.replacen("[Service]\n", hidden, 1))?;
+    let lower = release("lower", &harness.kept)?;
+
+    let _ = fs::remove_file(CONFIG_PATH);
+    let _ = fs::remove_dir_all(POLICY_DIR);
+    let installed_unit = || fs::read_to_string(UNITS[0]);
+    let out = sh(&good.join("install.sh"), &[])?;
+    ensure!(out.status.success(), "install.sh: {}", out.status);
+    let status = ctx.status_json()?;
+    ensure!(
+        status["policy"]["last_error"].is_null(),
+        "{}",
+        status["policy"]
+    );
+
+    let active = Path::new(POLICY_DIR).join("active.toml");
+    write_file(&active, "not a policy\n")?;
+    let out = sh(&newer.join("install.sh"), &[])?;
+    let err = String::from_utf8_lossy(&out.stderr);
+    ensure!(out.status.code() == Some(1), "lost policy: {}", out.status);
+    ensure!(
+        err.contains("policy error: /var/lib/trueroot/policy/active.toml"),
+        "the error is not named"
+    );
+    ensure!(installed_unit()? == unit_text, "not rolled back");
+    fs::remove_file(&active)?;
+
+    if T2_LEGS.contains(&ctx.distro.as_str()) {
+        let out = sh(&lower.join("install.sh"), &[])?;
+        ensure!(out.status.code() == Some(1), "lower tier: {}", out.status);
+        ensure!(installed_unit()? == unit_text, "not rolled back");
+        ensure!(ctx.status_json()?["tier"] == "T2", "not back at T2");
+
+        let out = sh(&lower.join("install.sh"), &["--expect-tier", "T1"])?;
+        ensure!(out.status.success(), "--expect-tier T1: {}", out.status);
+        ensure!(ctx.status_json()?["tier"] == "T1", "not at T1");
+    }
     Ok(())
 }
 
