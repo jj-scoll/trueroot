@@ -20,7 +20,7 @@ Every timing field is an ordinary key with a production default. A value below i
 | `av_sweep_interval_s` | s | 3600 | 60 | 604800 | How often the watch dirs are swept. |
 | `av_dedup_interval_s` | s | 3600 | 1 | 604800 | One summary event per repeated match or skip per this interval. |
 | `av_strict_grace_s` | s | 30 | 5 | 3600 | With no scan worker alive for this long the scanner reads `down`. |
-| `fim_settle_ms` | ms | 2000 | 100 | - | Quiet time before a file whose content changed is read. A file whose extended attributes changed is read at once and again after it. |
+| `fim_settle_ms` | ms | 2000 | 100 | - | Quiet time before a file whose content changed is read. A file that is never quiet is judged after five times this, at least 10 s. A file whose extended attributes changed is read at once and again after it. |
 | `fim_txn_max_s` | s | 3600 | - | - | Longest a package transaction's changes wait for its end. |
 | `fim_rescan_interval_s` | s | 86400 | 1 | - | How often everything is rescanned, with or without the kernel hooks. |
 | `net_flow_window_s` | s | 60 | 1 | - | How often `NET_FLOWS` is drained into `net_flow` events. |
@@ -32,4 +32,4 @@ Retention keys are counted in days and have no minimum: `retention_days` (30), `
 
 The AV fields are clamped when `av_limits()` is read rather than in `parse`, so they apply to the daemon's scanner and not to a raw `Config` value. Defaults are unchanged by the minimums: a shorter value is opt-in, typically for tests (for example `heartbeat_timeout_s = 3`, `fim_settle_ms = 200`).
 
-Hard-coded timings are not configurable: `policy_maps::GRACE` (`policy_maps.rs`), the heartbeat `INTERVAL` (`heartbeat.rs`), the frozen-daemon limits (`watchdog.rs`), `BALLOON_DELAY` (`daemon.rs`), the fim `RETRY` (`fim/mod.rs`) and the catalogue `REFRESH_INTERVAL` (`catalogue.rs`).
+Hard-coded timings are not configurable: `policy_maps::GRACE` (`policy_maps.rs`), the heartbeat `INTERVAL` (`heartbeat.rs`), the frozen-daemon limits (`watchdog.rs`), `BALLOON_DELAY` (`daemon.rs`), the fim `RETRY` (`fim/mod.rs`), the waits for a busy file (`fim/settle.rs`) and the catalogue `REFRESH_INTERVAL` (`catalogue.rs`).

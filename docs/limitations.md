@@ -2508,6 +2508,18 @@ File integrity (W3) is off unless `fim_enabled = true`.
   longer than that is left to the next scan, and one that is done after the
   first read and taken back before the second is not seen. Neither is
   counted.
+- **A file that is written all the time is judged now and then, not at every
+  write.** One that is never quiet for `fim_settle_ms`, or changes whenever it
+  is read, is judged as it is after five times that, at least 10 seconds, and
+  once more when it is quiet. While each look reports another state the next
+  is twice as far off, up to 5 minutes. What such a file held only between two
+  looks is not seen, and not counted. A busy file larger than an eighth of
+  `fim_hash_bytes_per_s` (4 MiB by default) is not read: a change is reported
+  without a hash, from its size, times and attributes, and with the hash once
+  it is quiet. So a rewrite with the same content is reported too, and a second
+  change of the same size only when it is quiet. In an `append_only` set such a
+  file is reported when its old content is no longer its beginning. A file
+  that took long to read is not read again for three times as long.
 - **Only `security.*` extended attributes are tracked.** A file's
   `security.*` attributes (capabilities, SELinux label, IMA and EVM) are
   part of its state, so adding, changing or removing one is a change.
