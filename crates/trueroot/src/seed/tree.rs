@@ -142,7 +142,8 @@ impl Node {
             Read::Gone => Image::Gone,
             Read::Kernel => Image::Kernel,
             Read::Proc(mut p) => {
-                if let Some(parent) = self.parent.filter(|_| self.recorded) {
+                // Without a ppid its stat could not be read.
+                if let Some(parent) = self.parent.filter(|_| self.recorded || p.ppid == 0) {
                     p.ppid = parent.tgid;
                 }
                 self.fresh = true;

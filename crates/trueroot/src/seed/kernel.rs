@@ -51,13 +51,31 @@ pub(super) fn parse_stat(pid: u32, text: &[u8]) -> Option<Stat> {
     })
 }
 
-fn stat(proc: &Procfs, pid: u32) -> Option<Stat> {
-    parse_stat(pid, &proc.read(pid, "stat").ok()?)
+/// Whether `e`, from `/proc/<pid>` or `pidfd_open`, says that no process has
+/// the pid. A thread can have it: that is `EINVAL`, or `ENOENT` on newer
+/// kernels. Any other error says nothing about the process.
+fn no_process(e: &io::Error) -> bool {
+    matches!(
+        e.raw_os_error(),
+        Some(libc::ESRCH | libc::ENOENT | libc::EINVAL)
+    )
+}
+
+/// `None` when there is no such process.
+fn stat(proc: &Procfs, pid: u32) -> io::Result<Option<Stat>> {
+    match proc.read(pid, "stat") {
+        Ok(text) => match parse_stat(pid, &text) {
+            None => Err(io::Error::new(io::ErrorKind::InvalidData, "not its stat")),
+            s => Ok(s),
+        },
+        Err(e) if no_process(&e) => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// The process `id` is, if it still runs.
-fn live(proc: &Procfs, id: Id) -> Option<Stat> {
-    stat(proc, id.tgid).filter(|s| s.start_ticks == id.start_ticks && !s.dead)
+fn live(proc: &Procfs, id: Id) -> io::Result<Option<Stat>> {
+    Ok(stat(proc, id.tgid)?.filter(|s| s.start_ticks == id.start_ticks && !s.dead))
 }
 
 pub(super) fn list(proc: &Procfs, beat: &dyn Fn()) -> io::Result<Listing> {
@@ -66,7 +84,8 @@ pub(super) fn list(proc: &Procfs, beat: &dyn Fn()) -> io::Result<Listing> {
         beat();
         // Twice: a process that ends, or whose pid changes hands, fails to
         // read once.
-        match stat(proc, pid).or_else(|| stat(proc, pid)) {
+        let stat = || stat(proc, pid).ok().flatten();
+        match stat().or_else(stat) {
             Some(s) if s.dead => {}
             Some(s) => {
                 let start_ticks = s.start_ticks;
@@ -76,8 +95,10 @@ pub(super) fn list(proc: &Procfs, beat: &dyn Fn()) -> io::Result<Listing> {
                 };
                 out.procs.push((id, s.ppid));
             }
-            None if pidfd_open(pid).is_ok() => out.unreadable.push(pid),
-            None => {}
+            None => match pidfd_open(pid) {
+                Err(e) if no_process(&e) => {}
+                _ => out.unreadable.push(pid),
+            },
         }
     }
     Ok(out)
@@ -116,8 +137,9 @@ fn head_args(r: impl io::Read) -> io::Result<Vec<Vec<u8>>> {
 /// time.
 const READS: u32 = 5;
 
-/// What `id` is and runs. Without its `exe` when that could not be told: it is
-/// read again later, and counted if that finds nothing either.
+/// What `id` is and runs. Without its `exe_path` when that could not be told,
+/// or something else a match needs: it is read again later, and counted if
+/// that finds nothing either.
 fn read(proc: &Procfs, mounts: &Mounts, id: Id) -> Read {
     let mut read = read_once(proc, mounts, id);
     for _ in 1..READS {
@@ -133,10 +155,20 @@ fn read(proc: &Procfs, mounts: &Mounts, id: Id) -> Read {
 fn read_once(proc: &Procfs, mounts: &Mounts, id: Id) -> (Read, bool) {
     let pid = id.tgid;
     let read_ns = crate::clock::boottime_ns().unwrap_or(0);
+    // It may still run, and is counted then.
+    let unknown = || {
+        let info = ProcInfo {
+            tgid: pid,
+            start_ticks: id.start_ticks,
+            ..ProcInfo::default()
+        };
+        (Read::Proc(info), false)
+    };
     match live(proc, id) {
-        None => return (Read::Gone, false),
-        Some(s) if s.kernel => return (Read::Kernel, false),
-        Some(_) => {}
+        Err(_) => return unknown(),
+        Ok(None) => return (Read::Gone, false),
+        Ok(Some(s)) if s.kernel => return (Read::Kernel, false),
+        Ok(Some(_)) => {}
     }
     let dir = proc.running(pid);
     let file = |name: &str| format!("{dir}{name}");
@@ -154,11 +186,14 @@ fn read_once(proc: &Procfs, mounts: &Mounts, id: Id) -> (Read, bool) {
     // A process that was killed meanwhile may have had no `cmdline` any more.
     let last = proc.exe_path(pid, &file("exe"));
     let same = last.as_ref().is_ok_and(|last| *last == first);
+    let execd = last.is_ok() && !same;
     // The pid may have changed hands in between.
-    let Some(s) = live(proc, id) else {
-        return (Read::Gone, false);
+    let s = match live(proc, id) {
+        Err(_) => return unknown(),
+        Ok(None) => return (Read::Gone, false),
+        Ok(Some(s)) => s,
     };
-    let info = ProcInfo {
+    let mut info = ProcInfo {
         tgid: pid,
         ppid: s.ppid,
         start_ticks: id.start_ticks,
@@ -170,7 +205,11 @@ fn read_once(proc: &Procfs, mounts: &Mounts, id: Id) -> (Read, bool) {
         read_ns,
         image_ns,
     };
-    (Read::Proc(info), last.is_ok() && !same)
+    if execd {
+        // Of two programs: together they can match what neither is.
+        (info.exe, info.exe_name, info.argv) = (None, Vec::new(), Vec::new());
+    }
+    (Read::Proc(info), execd)
 }
 
 /// Writes the mirror row of a process whose storage was set to `l`. An exec
@@ -222,8 +261,8 @@ impl<'a, 'b> Kernel<'a, 'b> {
         self.fork_errors
     }
 
-    fn live(&self, id: Id) -> Option<Stat> {
-        live(&self.proc, id)
+    fn gone(&self, id: Id) -> bool {
+        matches!(live(&self.proc, id), Ok(None))
     }
 
     /// `None` when it is gone.
@@ -231,7 +270,8 @@ impl<'a, 'b> Kernel<'a, 'b> {
         let pidfd = pidfd_open(id.tgid);
         // The pidfd names whatever has this pid now: make sure it is still
         // the process that was read. If it is, an error is not its end.
-        self.live(id).map(|_| pidfd)
+        let live = live(&self.proc, id).transpose()?;
+        Some(live.and(pidfd))
     }
 
     fn mirror(&mut self, id: Id, l: &TaskLineage, flags: u64) {
@@ -243,13 +283,14 @@ impl<'a, 'b> Kernel<'a, 'b> {
                 self.unmirrored += 1;
             }
         }
-        if self.live(id).is_some() {
+        if !self.gone(id) {
             // The exit program is still to come and removes the row.
             return;
         }
         // It may have come before the row: nothing would remove it, and the
         // next process with this pid would take its tags from it.
-        let own = stat(&self.proc, id.tgid).filter(|s| s.start_ticks != id.start_ticks);
+        let own = stat(&self.proc, id.tgid).ok().flatten();
+        let own = own.filter(|s| s.start_ticks != id.start_ticks);
         let fix = mirror_fixes(&[(id.tgid, *l)], |tgid| {
             own?;
             let pidfd = pidfd_open(tgid).ok()?;
@@ -301,7 +342,7 @@ impl<'a, 'b> Kernel<'a, 'b> {
                 Ok(Some(k)) => Put::Exists(k),
                 _ => Put::Failed,
             },
-            Err(_) if self.live(id).is_none() => Put::Gone,
+            Err(_) if self.gone(id) => Put::Gone,
             Err(e) => {
                 log::warn!("seed: {}: {e}", id.tgid);
                 Put::Failed
@@ -711,6 +752,85 @@ mod tests {
         exec.join().unwrap();
         assert_eq!(p.argv, [&b"cat"[..], b"cli.js"]);
         assert_eq!(String::from_utf8_lossy(&p.exe_path), "/bin/cat");
+    }
+
+    /// It execs during each read: no two parts of one are sure to be of the
+    /// same program, so none is matched.
+    #[test]
+    fn a_process_that_execs_during_every_read_is_no_program() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("5");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("stat"), line(5, "node", "S", 0, 1)).unwrap();
+        std::fs::write(dir.join("cgroup"), "0::/a\n").unwrap();
+        // A read of `cmdline` waits for the writer, which is the exec. Each is
+        // a new file, so that no writer meets the reader before.
+        for n in 0..=READS {
+            let exe = dir.join(format!("exe{n}"));
+            std::os::unix::fs::symlink(format!("/bin/p{n}"), exe).unwrap();
+            let args = dir.join(format!("args{n}"));
+            let path = std::ffi::CString::new(args.as_os_str().as_encoded_bytes()).unwrap();
+            // SAFETY: `path` is NUL-terminated and outlives the call.
+            assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        }
+        let (exe, cmdline) = (dir.join("exe"), dir.join("cmdline"));
+        std::fs::rename(dir.join("exe0"), &exe).unwrap();
+        std::fs::rename(dir.join("args0"), &cmdline).unwrap();
+        let execs = std::thread::spawn(move || {
+            for n in 1..=READS {
+                let mut to = std::fs::OpenOptions::new()
+                    .write(true)
+                    .open(&cmdline)
+                    .unwrap();
+                std::fs::rename(dir.join(format!("exe{n}")), &exe).unwrap();
+                std::fs::rename(dir.join(format!("args{n}")), &cmdline).unwrap();
+                std::io::Write::write_all(&mut to, b"node\0cli.js\0").unwrap();
+            }
+        });
+        let id = Id {
+            tgid: 5,
+            start_ticks: 4242,
+        };
+        let proc = Procfs::under(root.path()).unwrap();
+        let Read::Proc(p) = read(&proc, &Mounts::read().unwrap(), id) else {
+            panic!("not read");
+        };
+        execs.join().unwrap();
+        assert_eq!(p.exe_path, b"");
+        assert_eq!((p.exe, p.exe_name, p.argv), (None, vec![], vec![]));
+    }
+
+    /// An error that does not say the process ended, as when the daemon has
+    /// no descriptor left: it is counted, not taken for one that is gone.
+    #[test]
+    fn a_process_whose_stat_cannot_be_read_is_not_gone() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("5");
+        std::fs::create_dir(&dir).unwrap();
+        let id = Id {
+            tgid: 5,
+            start_ticks: 4242,
+        };
+        let read = || {
+            let proc = Procfs::under(root.path()).unwrap();
+            read(&proc, &Mounts::read().unwrap(), id)
+        };
+        assert!(matches!(read(), Read::Gone), "no such file");
+        // Reading a directory fails with EISDIR.
+        std::fs::create_dir(dir.join("stat")).unwrap();
+        let Read::Proc(p) = read() else {
+            panic!("taken for gone");
+        };
+        assert_eq!(p.exe_path, b"");
+    }
+
+    #[test]
+    fn only_a_pid_without_a_process_is_gone() {
+        let gone = |e| no_process(&io::Error::from_raw_os_error(e));
+        assert!(gone(libc::ESRCH) && gone(libc::ENOENT) && gone(libc::EINVAL));
+        for e in [libc::EMFILE, libc::ENFILE, libc::ENOMEM, libc::EPERM] {
+            assert!(!gone(e), "{e}");
+        }
     }
 
     /// Without them a match can be missed: it is read again, and counted when
