@@ -104,6 +104,19 @@ impl Node {
             failed: false,
         }
     }
+
+    fn look(&mut self, read: Read) {
+        self.image = match read {
+            Read::Gone => Image::Gone,
+            Read::Kernel => Image::Kernel,
+            Read::Proc(mut p) => {
+                if let Some(parent) = self.parent.filter(|_| self.recorded) {
+                    p.ppid = parent.tgid;
+                }
+                Image::Read(p)
+            }
+        };
+    }
 }
 
 struct Tree<'a, W> {
@@ -142,8 +155,7 @@ pub(super) fn seed(
         fixups: 0,
     };
     let mut rounds = 0;
-    let mut incomplete = false;
-    let listing = loop {
+    let (last, incomplete) = loop {
         // The walk also finds a process whose fork is not on record.
         let listing = t.world.list()?;
         t.add_listed(&listing);
@@ -169,18 +181,43 @@ pub(super) fn seed(
             }
         }
         if !changed {
-            break listing;
+            let (last, read) = t.last()?;
+            break (last, !read);
         }
         rounds += 1;
         if rounds >= limit.rounds || t.late() {
-            incomplete = true;
-            break listing;
+            break (listing, true);
         }
     };
-    Ok(t.finish(&listing, incomplete))
+    Ok(t.finish(&last, incomplete))
 }
 
 impl<W: World> Tree<'_, W> {
+    /// One more look, for the count of what was missed: a process that was
+    /// cut off may have forked and exited since the last walk. The record is
+    /// read after the walk, for a child the walk was too early for. Returns
+    /// what is alive, and false when time was up before all of it was read.
+    fn last(&mut self) -> io::Result<(Listing, bool)> {
+        let mut listing = self.world.list()?;
+        self.add_listed(&listing);
+        let forks = self.world.forks();
+        self.add_forks(&forks);
+        let unread = |(id, n): (&Id, &Node)| matches!(n.image, Image::Unread).then_some(*id);
+        let ids: Vec<Id> = self.nodes.iter().filter_map(unread).collect();
+        for id in ids {
+            if self.late() {
+                return Ok((listing, false));
+            }
+            let image = self.world.read(id);
+            self.nodes.entry(id).and_modify(|n| n.look(image));
+        }
+        let listed: HashSet<Id> = listing.procs.iter().map(|(id, _)| *id).collect();
+        let missed = forks.iter().filter(|f| !listed.contains(&f.child));
+        let missed = missed.map(|f| (f.child, f.parent.tgid));
+        listing.procs.extend(missed);
+        Ok((listing, true))
+    }
+
     fn late(&self) -> bool {
         self.until.is_some_and(|t| self.world.elapsed() >= t)
     }
@@ -282,16 +319,7 @@ impl<W: World> Tree<'_, W> {
         // may have been forked while no program was attached.
         let from = parent.and_then(|p| if n.recorded { &p.gives } else { &p.rec }.clone());
         if !quick && matches!(n.image, Image::Unread) {
-            n.image = match self.world.read(id) {
-                Read::Gone => Image::Gone,
-                Read::Kernel => Image::Kernel,
-                Read::Proc(mut p) => {
-                    if let Some(parent) = n.parent.filter(|_| n.recorded) {
-                        p.ppid = parent.tgid;
-                    }
-                    Image::Read(p)
-                }
-            };
+            n.look(self.world.read(id));
         }
         let want = match &n.image {
             Image::Kernel => return false,
@@ -355,24 +383,8 @@ impl<W: World> Tree<'_, W> {
         wrote || again || n.gives.as_ref().map(|g| g.lineage) != had
     }
 
-    /// Whether an ancestor from before the start exited before it was read,
-    /// so that nothing says what `id` should have inherited.
-    fn cut_off(&self, id: Id) -> bool {
-        let mut seen = HashSet::new();
-        let mut at = Some(id);
-        while let Some((up, n)) = at.and_then(|up| Some((up, self.nodes.get(&up)?))) {
-            if !seen.insert(up) {
-                return false;
-            }
-            if matches!(n.image, Image::Gone) && !n.recorded {
-                return true;
-            }
-            at = n.parent;
-        }
-        false
-    }
-
     fn finish(self, last: &Listing, incomplete: bool) -> SeedStats {
+        let cut = cut_off(&self.nodes);
         let live = || last.procs.iter().filter_map(|(id, _)| self.nodes.get(id));
         let gaps = SeedGaps {
             unreadable: last.unreadable.len() as u64
@@ -382,12 +394,8 @@ impl<W: World> Tree<'_, W> {
             unresolved: last
                 .procs
                 .iter()
-                .filter(|(id, _)| {
-                    self.nodes
-                        .get(id)
-                        .is_some_and(|n| n.rec.is_none() && !matches!(n.image, Image::Gone))
-                })
-                .filter(|(id, _)| self.cut_off(*id))
+                .filter(|(id, _)| cut.contains(id))
+                .filter(|(id, _)| !matches!(self.nodes[id].image, Image::Gone))
                 .count() as u64,
             unwritten: live().filter(|n| n.failed).count() as u64,
             incomplete,
@@ -416,6 +424,34 @@ impl<W: World> Tree<'_, W> {
         }
         stats
     }
+}
+
+/// Those with an ancestor from before the start that exited before it was
+/// read, so that nothing says what they should have inherited. Every process
+/// is looked at once: anybody can start a deep chain.
+fn cut_off(nodes: &BTreeMap<Id, Node>) -> HashSet<Id> {
+    let (mut seen, mut cut) = (HashSet::new(), HashSet::new());
+    for &id in nodes.keys() {
+        let mut path = Vec::new();
+        let mut at = Some(id);
+        let is_cut = loop {
+            let Some((up, n)) = at.and_then(|up| Some((up, nodes.get(&up)?))) else {
+                break false;
+            };
+            if !seen.insert(up) {
+                break cut.contains(&up);
+            }
+            path.push(up);
+            if matches!(n.image, Image::Gone) && !n.recorded {
+                break true;
+            }
+            at = n.parent;
+        };
+        if is_cut {
+            cut.extend(path);
+        }
+    }
+    cut
 }
 
 /// What `id` holds by being forked from `parent`, before any exec.

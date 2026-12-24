@@ -151,7 +151,8 @@ pub const GAP_REASON: &str = "running processes were not all seeded";
 pub struct SeedGaps {
     /// Alive, and what it is or what it runs could not be read.
     pub unreadable: u64,
-    /// Untagged, with an ancestor that exited before it was read.
+    /// With an ancestor that exited before it was read: what that one held
+    /// may be missing.
     pub unresolved: u64,
     /// The kernel refused the value.
     pub unwritten: u64,

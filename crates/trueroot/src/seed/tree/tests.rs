@@ -27,6 +27,10 @@ struct Proc {
     /// An ancestor from before the start was gone before seeding could see
     /// who it was: nothing can tell what this process should hold.
     excused: bool,
+    /// Excused because an ancestor from before the start was gone before a
+    /// child of it was even listed. It looks like any orphan, so it is not
+    /// counted either.
+    orphaned: bool,
     listed: bool,
     read: bool,
     /// Something is mounted over its directory.
@@ -69,6 +73,7 @@ impl Sim {
             lineage: None,
             owed: 0,
             excused: false,
+            orphaned: false,
             listed: false,
             read: false,
             covered: false,
@@ -182,7 +187,8 @@ impl Sim {
                 start_ticks: p.start,
             };
             loop {
-                p.excused |= cut.contains(&at) || (unread && at == id);
+                p.orphaned |= cut.contains(&at);
+                p.excused |= p.orphaned || (unread && at == id);
                 match self.parents.get(&at) {
                     Some(&up) => at = up,
                     None => break,
@@ -225,6 +231,20 @@ impl Sim {
             .map(|(&pid, p)| (pid, p.owed, self.tags(pid), p.excused))
             .filter(|(_, owed, got, excused)| got & !owed != 0 || (owed != got && !excused))
             .map(|(pid, owed, got, _)| (pid, owed, got))
+            .collect()
+    }
+
+    /// Live processes that lack tags for a reason seeding can see, when
+    /// `stats` do not say that anything is missing.
+    fn silent(&self, stats: &SeedStats) -> Vec<(u32, u32, u32)> {
+        if stats.gaps.reason().is_some() {
+            return Vec::new();
+        }
+        self.procs
+            .iter()
+            .filter(|(_, p)| !p.orphaned)
+            .map(|(&pid, p)| (pid, p.owed, self.tags(pid)))
+            .filter(|(_, owed, got)| owed & !got != 0)
             .collect()
     }
 }
@@ -461,6 +481,7 @@ fn whatever_forks_and_exits_the_tags_are_those_of_fork_and_exec() {
         }));
         let stats = sim.run();
         assert_eq!(sim.wrong(), [], "seed {seed}, {stats:?}");
+        assert_eq!(sim.silent(&stats), [], "seed {seed}, {stats:?}");
     }
 }
 
@@ -494,6 +515,67 @@ fn a_live_child_of_a_parent_that_exited_unread_is_counted() {
     }));
     let stats = sim.run();
     assert_eq!(stats.gaps.unresolved, 1, "{stats:?}");
+}
+
+/// The agent exits unread at any step, and its child forks and exits at any
+/// later one: the grandchild that lives on is counted, however late in the
+/// run it was forked.
+#[test]
+fn a_late_child_of_a_process_that_was_cut_off_is_counted() {
+    for first in 1..=45 {
+        for then in first..=45 {
+            let mut sim = Sim::new();
+            let agent = with_agent(&mut sim, 3);
+            let kid = sim.fork(agent);
+            sim.exec(kid, "sh");
+            sim.script = Some(Box::new(move |s, n| {
+                if n == first {
+                    s.exit(agent);
+                }
+                if n == then {
+                    s.fork(kid);
+                    s.exit(kid);
+                }
+            }));
+            let stats = sim.run();
+            assert_eq!(sim.silent(&stats), [], "{first}, {then}: {stats:?}");
+        }
+    }
+}
+
+/// A tag of its own does not hide that it may lack an inherited one.
+#[test]
+fn a_process_that_was_cut_off_is_counted_whatever_it_runs() {
+    for at in 1..=45 {
+        let mut sim = Sim::new();
+        let agent = with_agent(&mut sim, 3);
+        let kid = sim.fork(agent);
+        sim.exec(kid, BUILD);
+        sim.script = Some(Box::new(move |s, n| {
+            if n == at {
+                s.exit(agent);
+            }
+        }));
+        let stats = sim.run();
+        assert_eq!(sim.silent(&stats), [], "{at}: {stats:?}");
+    }
+}
+
+/// Anybody can start a deep chain, and what comes after the time limit has
+/// to be short for it too.
+#[test]
+fn a_deep_chain_takes_no_time_to_judge() {
+    let mut sim = Sim::new();
+    let mut tip = 1;
+    for _ in 0..16_000 {
+        tip = sim.fork(tip);
+    }
+    let start = std::time::Instant::now();
+    sim.run();
+    // Well under a second; more than a minute when each process walks the
+    // whole chain.
+    let took = start.elapsed();
+    assert!(took < Duration::from_secs(10), "{took:?}");
 }
 
 /// A bomb that outruns seeding: the start still ends, and says so.
