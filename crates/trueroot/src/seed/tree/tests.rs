@@ -409,6 +409,54 @@ fn a_chain_whose_parents_exit_is_tagged_at_its_tip() {
     assert_eq!(stats.gaps.reason(), None);
 }
 
+/// A short chain of processes that are all gone when they are looked at. A
+/// round may end the seeding only when each of them is known to have been
+/// forked after its parent held the tags: one that was forked between two
+/// walks of the record was not.
+#[test]
+fn a_chain_that_is_gone_before_it_is_read_is_followed_from_any_step() {
+    for start in 1..=20 {
+        let mut sim = Sim::new();
+        let agent = with_agent(&mut sim, 0);
+        let mut tip = agent;
+        sim.script = Some(Box::new(move |s, n| {
+            if n >= start && n < start + 80 && (n - start) % 4 == 0 {
+                let next = s.fork(tip);
+                if tip != agent {
+                    s.exit(tip);
+                }
+                tip = next;
+            }
+        }));
+        let stats = sim.run();
+        assert_eq!(sim.wrong(), [], "from step {start}: {stats:?}");
+        assert_eq!(stats.gaps.reason(), None, "from step {start}");
+    }
+}
+
+/// Untagged processes from before the start that fork once each, one in
+/// every walk of the record: each walk names a parent it knows nothing of.
+/// Seeding does not read the record for ever, and says when it gave up.
+#[test]
+fn a_record_that_names_ever_more_parents_is_not_read_for_ever() {
+    for (forkers, incomplete) in [(WALKS - 1, false), (WALKS, true), (WALKS + 2, true)] {
+        let mut sim = Sim::new();
+        let old: Vec<u32> = (0..forkers).map(|_| sim.fork(1)).collect();
+        // The listing takes a step for each process, a walk takes four.
+        let first = sim.procs.len() as u64 + 1;
+        sim.script = Some(Box::new(move |s, n| {
+            let walk = n.checked_sub(first).filter(|n| n % 4 == 0);
+            if let Some(&pid) = walk.and_then(|n| old.get(n as usize / 4)) {
+                s.fork(pid);
+            }
+        }));
+        let stats = sim.run();
+        assert_eq!(sim.wrong(), []);
+        assert_eq!(stats.gaps.incomplete, incomplete, "{forkers}: {stats:?}");
+        assert!(sim.steps < 1_000, "{}", sim.steps);
+    }
+}
+
 /// An agent that runs one short command after another: what the kernel
 /// tagged by itself is no reason to go on.
 #[test]
@@ -481,7 +529,8 @@ fn what_a_process_forks_after_its_tags_were_written_over_is_followed() {
             l.tags = tags::PKG_INSTALL;
             l.agent_session = EMPTY.agent_session;
         }
-        if n >= 25 && (n - 25) % 6 == 0 {
+        // Not every 6: a quick round takes that long and would never catch up.
+        if n >= 25 && (n - 25) % 7 == 0 {
             let next = s.fork(tip);
             s.exit(tip);
             tip = next;
