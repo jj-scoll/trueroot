@@ -462,3 +462,63 @@ fn object_has_the_inherit_only_programs() {
     assert_eq!(fentry, ["trueroot_iforkf"]);
     assert!("trueroot_iforkf".len() <= 15);
 }
+
+/// The instructions of `program`, eight bytes each.
+fn instructions<'a>(file: &'a object::File<'a>, program: &str) -> Vec<&'a [u8]> {
+    let sym = file
+        .symbols()
+        .find(|s| s.name() == Ok(program) && s.is_definition())
+        .unwrap_or_else(|| panic!("{program} missing from embedded eBPF object"));
+    let section = file
+        .section_by_index(sym.section_index().unwrap())
+        .unwrap()
+        .data()
+        .unwrap();
+    let start = usize::try_from(sym.address()).unwrap();
+    let size = usize::try_from(sym.size()).unwrap();
+    section[start..start + size].chunks_exact(8).collect()
+}
+
+/// An ACL program is the attribute program for a dentry at position 1: it
+/// reads the same argument and has the same hook bit. Only
+/// `inode_set_acl` differs, in where the LSM program finds the return value
+/// of the program before it: it has four parameters, `inode_setxattr` six.
+#[test]
+fn acl_programs_are_the_attribute_programs() {
+    let file = object::File::parse(EBPF_OBJ).unwrap();
+    for (acl, xattr) in [
+        ("trueroot_isacf", "trueroot_isxa1f"),
+        ("trueroot_irac", "trueroot_irxa1"),
+        ("trueroot_iracf", "trueroot_irxa1f"),
+    ] {
+        assert!(
+            instructions(&file, acl) == instructions(&file, xattr),
+            "{acl} is not {xattr}"
+        );
+    }
+    let acl = instructions(&file, "trueroot_isac");
+    let xattr = instructions(&file, "trueroot_isxa1");
+    assert_eq!(acl.len(), xattr.len());
+    let differ: Vec<_> = acl.iter().zip(&xattr).filter(|(a, x)| a != x).collect();
+    let [(a, x)] = differ[..] else {
+        panic!("{} instructions differ", differ.len());
+    };
+    // Bytes 2 and 3 are the offset of a load: eight bytes a parameter.
+    assert_eq!((a[2], x[2]), (4 * 8, 6 * 8));
+    assert_eq!((a[0], a[1], &a[3..]), (x[0], x[1], &x[3..]));
+}
+
+/// The policy walk tests `DCACHE_DISCONNECTED`, 0x20 in the supported
+/// kernels, in the dentry's flags. An attribute program tests no other flag of that value.
+#[test]
+fn the_policy_walk_tests_the_disconnected_flag() {
+    const AND_IMM: [u8; 2] = [0x54, 0x57];
+    const JSET_IMM: [u8; 2] = [0x45, 0x46];
+    let file = object::File::parse(EBPF_OBJ).unwrap();
+    let tests = instructions(&file, "trueroot_isxa1f")
+        .into_iter()
+        .filter(|i| AND_IMM.contains(&i[0]) || JSET_IMM.contains(&i[0]))
+        .filter(|i| i[4..] == 0x20u32.to_le_bytes())
+        .count();
+    assert_eq!(tests, 1);
+}
