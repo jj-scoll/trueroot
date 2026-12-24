@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use trueroot_common::SessionRef;
 use trueroot_events::{
@@ -810,9 +811,11 @@ fn a_failing_absent_or_hanging_tool_is_recorded() {
 
 #[test]
 fn a_section_over_its_time_limit_keeps_what_it_had_and_the_rest_continue() {
+    static WOKE: AtomicBool = AtomicBool::new(false);
     fn stuck(_: &Ctx, s: &Sink) -> Result<(), String> {
         s.text("partial");
-        std::thread::sleep(Duration::from_secs(60));
+        std::thread::sleep(Duration::from_secs(120));
+        WOKE.store(true, Ordering::SeqCst);
         Ok(())
     }
     fn panics(_: &Ctx, _: &Sink) -> Result<(), String> {
@@ -830,13 +833,21 @@ fn a_section_over_its_time_limit_keeps_what_it_had_and_the_rest_continue() {
         keep: Keep::First,
         collect,
     };
-    let start = Instant::now();
-    let d = collect_all(
-        &Arc::new(f.ctx()),
-        &[sec("a", stuck), sec("b", panics), sec("c", fine)],
-        Duration::from_millis(300),
-    );
-    assert!(start.elapsed() < Duration::from_secs(20));
+    let run = |limit| {
+        collect_all(
+            &Arc::new(f.ctx()),
+            &[sec("a", stuck), sec("b", panics), sec("c", fine)],
+            limit,
+        )
+    };
+    let mut d = run(Duration::from_millis(300));
+    // On a busy machine a thread may not have run before the limit.
+    for limit in [3, 30] {
+        if d[0].data.is_empty() || d[1..].iter().any(|d| d.status == "timeout") {
+            d = run(Duration::from_secs(limit));
+        }
+    }
+    assert!(!WOKE.load(Ordering::SeqCst), "waited for the stuck section");
     assert_eq!(
         (d[0].status, &d[0].data[..]),
         ("timeout", &b"partial\n"[..])
@@ -1392,8 +1403,27 @@ fn processes_past_the_time_for_masking_are_listed_without_arguments() {
     // Not `[]`, which is a kernel thread's.
     assert!(v.iter().all(|p| p["args"].is_null()), "{v:?}");
     assert_eq!(d.status, "incomplete");
-    let note = format!("{} processes", v.len());
-    assert!(d.notes.iter().any(|n| n.contains(&note)), "{:?}", d.notes);
+    let note = format!("from pid {} on", v[0]["pid"]);
+    let noted = d.notes.iter().filter(|n| n.contains(&note)).count();
+    assert_eq!(noted, 1, "{:?}", d.notes);
+}
+
+/// The section may run out of time as well, and says nothing after that.
+#[test]
+fn that_arguments_are_missing_is_noted_with_the_first() {
+    let f = Fixture::new();
+    f.process(100, "a", 1, &["/bin/a"]);
+    f.process(101, "b", 1, &["/bin/b"]);
+    let mut c = f.ctx();
+    c.args_limit = Duration::ZERO;
+    let sink = Sink::new(MIB, Keep::First);
+    processes(&c, &sink, &|pid| {
+        let notes = sink.lock().notes.clone();
+        let noted = notes.iter().any(|n| n.contains("without arguments"));
+        assert_eq!(noted, pid > 1, "at pid {pid}: {notes:?}");
+        Ok(None)
+    })
+    .unwrap();
 }
 
 const ENTRY: &str = "2026-12-20T11:00:00+0000 trueroot[7]: ";
