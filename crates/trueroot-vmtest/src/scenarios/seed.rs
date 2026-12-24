@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command};
 use std::thread::sleep;
@@ -19,7 +20,7 @@ use super::lineage::{
 };
 use super::loader::{fresh, start_ready};
 use super::{Scenario, T2_LEGS};
-use crate::ctx::{Ctx, DaemonGuard, PIN_ROOT, wait_until};
+use crate::ctx::{Ctx, DaemonGuard, PIN_ROOT, losses_text, wait_until};
 
 pub const SCENARIOS: &[Scenario] = &[
     s("seed_follows_a_growing_tree", seed_follows_a_growing_tree),
@@ -48,8 +49,18 @@ const fn s(name: &'static str, run: fn(&Ctx) -> Result<()>) -> Scenario {
 const DIR: &str = "/run/trueroot-seed-test";
 const STEP_US: u32 = 2000;
 
-fn at(name: &str) -> PathBuf {
-    Path::new(DIR).join(name)
+/// A new directory in `base` for one chain. The earlier ones stay: a chain
+/// whose `stop` is gone before it looked grows on, into the next one's `pids`.
+fn own_dir(base: &Path) -> io::Result<PathBuf> {
+    fs::create_dir_all(base)?;
+    for n in 0.. {
+        let dir = base.join(n.to_string());
+        match fs::create_dir(&dir) {
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            made => return made.map(|()| dir),
+        }
+    }
+    unreachable!("the numbers do not end")
 }
 
 /// The chain of `fork_chain.rs` under a `lt-agent` that outlives it. Every
@@ -57,38 +68,47 @@ fn at(name: &str) -> PathBuf {
 struct Chain {
     agent: Child,
     _gate: ChildStdin,
+    dir: PathBuf,
 }
 
 impl Chain {
     fn new(mode: &str, max: u32) -> Result<Self> {
-        let _ = fs::remove_dir_all(DIR);
-        fs::create_dir_all(DIR)?;
+        let dir = own_dir(Path::new(DIR))?;
         let exe = std::env::current_exe().context("current_exe")?;
         let script = format!(
-            "{} helper fork-chain {DIR} {mode} {STEP_US} {max}; read -r _",
-            exe.display()
+            "{} helper fork-chain {} {mode} {STEP_US} {max}; read -r _",
+            exe.display(),
+            dir.display()
         );
         let (agent, gate) = spawn_gated(&[AGENT, "-c", &script])?;
         // lt-agent has to exec before anything is attached.
         sleep(Duration::from_millis(300));
-        Ok(Self { agent, _gate: gate })
+        Ok(Self {
+            agent,
+            _gate: gate,
+            dir,
+        })
+    }
+
+    fn start(&self) -> io::Result<()> {
+        fs::write(self.dir.join("start"), "")
     }
 
     fn pids(&self) -> Vec<u32> {
-        let log = fs::read_to_string(at("pids")).unwrap_or_default();
+        let log = fs::read_to_string(self.dir.join("pids")).unwrap_or_default();
         log.lines().filter_map(|l| l.parse().ok()).collect()
     }
 
     /// Ends the growth and has what lives exec; the pids, in fork order.
     fn finish(&self) -> Result<Vec<u32>> {
-        fs::write(at("stop"), "")?;
+        fs::write(self.dir.join("stop"), "")?;
         let mut n = 0;
         // Several steps without a new process: the tip saw `stop`.
         wait_until("the end of the chain", Duration::from_secs(10), || {
             let before = std::mem::replace(&mut n, self.pids().len());
             n == before
         })?;
-        fs::write(at("go"), "")?;
+        fs::write(self.dir.join("go"), "")?;
         Ok(self.pids())
     }
 }
@@ -96,7 +116,7 @@ impl Chain {
 impl Drop for Chain {
     fn drop(&mut self) {
         for name in ["start", "stop", "go"] {
-            let _ = fs::write(at(name), "");
+            let _ = fs::write(self.dir.join(name), "");
         }
         let _ = self.agent.kill();
         let _ = self.agent.wait();
@@ -128,10 +148,11 @@ fn all_loaded(ctx: &Ctx, status: &serde_json::Value) -> Result<()> {
     Ok(())
 }
 
-/// For each of `pids`, whether its exec of `true` had `AGENT`.
-fn execs(ctx: &Ctx, pids: &[u32]) -> Result<BTreeMap<u32, bool>> {
+/// For each of `pids`, whether its exec of `true` had `AGENT`. `before` is
+/// the status from before they were let go.
+fn execs(ctx: &Ctx, pids: &[u32], before: &serde_json::Value) -> Result<BTreeMap<u32, bool>> {
     let mut found = BTreeMap::new();
-    wait_until("an exec of every process", Duration::from_secs(60), || {
+    let all = wait_until("an exec of every process", Duration::from_secs(60), || {
         let events = ctx.events_matching(|e| {
             let p = e.process.as_ref();
             e.event.action == "exec" && p.is_some_and(|p| p.executable.ends_with("/true"))
@@ -143,8 +164,41 @@ fn execs(ctx: &Ctx, pids: &[u32]) -> Result<BTreeMap<u32, bool>> {
             .map(|(pid, e)| (pid, tags(e).contains(&Tag::Agent)))
             .collect();
         found.len() == pids.len()
-    })?;
+    });
+    all.with_context(|| unseen(ctx, pids, &found, before))?;
     Ok(found)
+}
+
+/// What tells one loss from another when execs are missing: which they are,
+/// whether the processes' exits were seen, and what the daemon counted.
+fn unseen(
+    ctx: &Ctx,
+    pids: &[u32],
+    found: &BTreeMap<u32, bool>,
+    before: &serde_json::Value,
+) -> String {
+    let missing: Vec<usize> = (0..pids.len())
+        .filter(|i| !found.contains_key(&pids[*i]))
+        .collect();
+    let lost: Vec<u32> = missing.iter().map(|i| pids[*i]).collect();
+    let exits = ctx.events_matching(|e| {
+        let pid = e.process.as_ref().map(|p| p.pid);
+        e.event.action == "exit" && pid.is_some_and(|p| lost.contains(&p))
+    });
+    let after = ctx.status_json().ok();
+    format!(
+        "{} of {} execs missing, at depths {missing:?}; {} exits of those seen; \
+         {} seen execs without AGENT; cross_hook before {}, after {}; {}",
+        missing.len(),
+        pids.len(),
+        exits.len(),
+        found.values().filter(|tagged| !**tagged).count(),
+        before["cross_hook"],
+        after
+            .as_ref()
+            .map_or(&serde_json::Value::Null, |s| &s["cross_hook"]),
+        losses_text(Some(before), after.as_ref())
+    )
 }
 
 /// An agent's tree that forks from before the start until after it. Several
@@ -155,11 +209,12 @@ fn seed_follows_a_growing_tree(ctx: &Ctx) -> Result<()> {
     for start in 1..=5 {
         fresh()?;
         let chain = Chain::new("stay", 4000)?;
-        fs::write(at("start"), "")?;
+        chain.start()?;
         sleep(Duration::from_millis(200));
         let (d, status) = start_ready(ctx, "", &[])?;
         all_loaded(ctx, &status)?;
         let ready = chain.pids().len();
+        let before = ctx.status_json()?;
         let pids = chain.finish()?;
         println!(
             "start {start}: {ready} processes when ready, {} at the end; gap {:?}",
@@ -170,7 +225,7 @@ fn seed_follows_a_growing_tree(ctx: &Ctx) -> Result<()> {
             ready < 4000,
             "the chain was complete before the daemon was ready"
         );
-        let tagged = execs(ctx, &pids)?;
+        let tagged = execs(ctx, &pids, &before)?;
         let bad: Vec<usize> = (0..pids.len()).filter(|i| !tagged[&pids[*i]]).collect();
         ensure!(
             bad.is_empty(),
@@ -197,7 +252,7 @@ fn seed_follows_parents_that_exit(ctx: &Ctx) -> Result<()> {
         let chain = Chain::new("leave", 60_000)?;
         let d = ctx.start_daemon_with("", &[]);
         until_recording()?;
-        fs::write(at("start"), "")?;
+        chain.start()?;
         // The second pid is there once the first process has forked.
         poll("a fork in the chain", || chain.pids().len() > 1)?;
         if recording() {
@@ -237,11 +292,11 @@ fn agent_gone_before_ready_tags_its_child(ctx: &Ctx) -> Result<()> {
     fresh()?;
     install_fixtures()?;
     ctx.install_test_catalogue(CATALOGUE);
-    let _ = fs::remove_dir_all(DIR);
-    fs::create_dir_all(DIR)?;
+    let go = own_dir(Path::new(DIR))?.join("go");
     let script = format!(
-        "sh -c 'while [ ! -e {DIR}/go ]; do sleep 0.2; done; exec /bin/true' \
-         </dev/null >/dev/null 2>&1 & echo $!"
+        "sh -c 'while [ ! -e {} ]; do sleep 0.2; done; exec /bin/true' \
+         </dev/null >/dev/null 2>&1 & echo $!",
+        go.display()
     );
     let d = ctx.start_daemon_with("", &[]);
     until_recording()?;
@@ -252,11 +307,11 @@ fn agent_gone_before_ready_tags_its_child(ctx: &Ctx) -> Result<()> {
         sleep(Duration::from_millis(20));
     }
     let status = ctx.wait_status(d.pid(), Duration::from_secs(60));
-    fs::write(at("go"), "")?;
+    fs::write(&go, "")?;
     let status = status?;
     println!("gap {:?}", gap(&status));
     all_loaded(ctx, &status)?;
-    let tagged = execs(ctx, &pids)?;
+    let tagged = execs(ctx, &pids, &status)?;
     let bad: Vec<_> = tagged.iter().filter(|(_, tagged)| !**tagged).collect();
     ensure!(
         bad.is_empty(),
@@ -302,7 +357,7 @@ struct Cover(String);
 
 impl Cover {
     fn new(pid: u32) -> Result<Self> {
-        let empty = at("empty");
+        let empty = Path::new(DIR).join("empty");
         fs::create_dir_all(&empty)?;
         let on = format!("/proc/{pid}");
         let st = Command::new("mount")
@@ -352,4 +407,21 @@ fn seed_sees_a_covered_proc_entry(ctx: &Ctx) -> Result<()> {
     ensure!(gap(&status).is_none(), "a gap: {:?}", gap(&status));
     drop(d);
     fresh()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_later_chain_leaves_an_earlier_one_its_stop() {
+        let base = tempfile::tempdir().unwrap();
+        let base = base.path().join("seed");
+        let first = own_dir(&base).unwrap();
+        fs::write(first.join("stop"), "").unwrap();
+        let second = own_dir(&base).unwrap();
+        assert!(first.join("stop").exists(), "it would grow for ever");
+        assert_ne!(first, second, "it would write into the later one's pids");
+        assert_eq!(fs::read_dir(&second).unwrap().count(), 0);
+    }
 }
