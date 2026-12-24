@@ -1291,9 +1291,10 @@ mod daemon_side {
         s.pipeline.decode_drops.version = 8;
         s.pipeline.decode_drops.zero_start = 16;
         s.store.dropped_telemetry = 32;
+        s.pipeline.live_evicted = 64;
         s.store.dropped_alerts = 7;
         let snap = snapshot_from_status(&s, (0, 0), vec![], Enforce::Off);
-        assert_eq!(snap.userspace_drops.telemetry, 63);
+        assert_eq!(snap.userspace_drops.telemetry, 127);
         assert_eq!(snap.userspace_drops.alerts, 7);
     }
 

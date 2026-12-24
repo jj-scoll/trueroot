@@ -1960,6 +1960,18 @@ A failed sentinel raises `tamper: trace_view_filtered` or
   the disk. A disk that stays full below the limit keeps telemetry off, past
   midnight too.
 
+## Process details
+
+- **The daemon remembers 65,536 processes.** Executable, ancestor chain and
+  tag origins of an event come from that table. Processes that ended make
+  room first, so a long-running one stays however many come and go. When
+  more than that are running, or were never seen to end because their exit
+  record was lost, the untagged one seen first goes, and tagged ones last.
+  Later events of such a process, and of its children, can lack those
+  fields. Tags and verdicts are the kernel's and stay right. Each eviction
+  of this kind is counted in `pipeline.live_evicted` and in the coverage
+  event's `userspace_drops.telemetry` (`degraded`).
+
 ## ECS feed
 
 - **The ECS JSON-lines feed is lossy by design.** Process start and exit

@@ -7,14 +7,16 @@
 //! exec'd (a subshell, say) is invisible: the pid-to-entity index has no row
 //! for it and the chain starts at its first catalogued descendant.
 //!
-//! Memory is bounded: at most `cap` entities are kept, oldest-first (FIFO by
-//! first sight). Evicting a long-lived ancestor shortens its descendants'
-//! chains; it never makes `observe` fail. A live web runtime is passed over
-//! (up to `RUNTIME_KEEP` per eviction), so the shells its workers run
-//! later still name it as their `WEB_RUNTIME` origin. A chain is at most
-//! [`MAX_CHAIN`] entities (self plus 63 ancestors).
+//! Memory is bounded: at most `cap` entities are kept. Those that ended go
+//! first ([`Keep`]), so uptime alone never evicts a running process: its
+//! later events keep their executable, chain and tag origins, and so do its
+//! children's. Evicting an ancestor shortens its descendants' chains; it
+//! never makes `observe` fail. Only more running processes than `cap` (or
+//! that many lost exit records) evict a live one, which is counted
+//! ([`EntityCache::live_evicted`]). A chain is at most [`MAX_CHAIN`] entities
+//! (self plus 63 ancestors).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io;
 use std::path::{Component, PathBuf};
@@ -47,9 +49,6 @@ use crate::seed::{SeedProc, SeedRecord};
 /// Longest `lineage.chain`, root to self.
 pub const MAX_CHAIN: usize = 64;
 
-/// Live web runtimes an eviction may pass over ([`EntityCache`]'s FIFO).
-const RUNTIME_KEEP: usize = 1024;
-
 /// kthreadd, the parent of every kernel thread (header pids are global).
 const KTHREADD_PID: u32 = 2;
 
@@ -70,8 +69,21 @@ type CwdResolver = Box<dyn Fn(u32, u64) -> Option<PathBuf> + Send>;
 /// A cached parent: its entity and the pid it had.
 type ParentRef = (EntityId, u32);
 
+/// How much an entry is worth keeping. The lowest is evicted first, and in
+/// each the one that has been in it the longest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Keep {
+    /// It exited, or its pid was seen again under another start time.
+    Ended,
+    Live,
+    /// Live, and an alert of its own or of its children needs it as the
+    /// origin of a tag.
+    LiveTagged,
+}
+
 /// What the cache remembers about one process.
 struct Entry {
+    place: Place,
     pid: u32,
     start_ns: u64,
     /// `ts_boot_ns` of the exit record; `None` while live. A pid link to an
@@ -94,10 +106,12 @@ struct Entry {
 }
 
 impl Entry {
-    /// A running web server process: `WEB_RUNTIME` without `WEB_SPAWN`.
-    fn live_web_runtime(&self) -> bool {
-        self.exit_ns.is_none()
-            && self.tags & (tagbits::WEB_RUNTIME | tagbits::WEB_SPAWN) == tagbits::WEB_RUNTIME
+    fn keep(&self) -> Keep {
+        match (self.exit_ns, self.tags) {
+            (Some(_), _) => Keep::Ended,
+            (None, 0) => Keep::Live,
+            (None, _) => Keep::LiveTagged,
+        }
     }
 
     /// The program this process ran from `first` to `last` (boot time);
@@ -121,12 +135,20 @@ impl Entry {
     }
 }
 
+/// Where an entry stands in the order of eviction. The number is unique.
+type Place = (Keep, u64);
+
+/// The place of an entry that [`EntityCache::remember`] has yet to put in.
+const UNPLACED: Place = (Keep::Live, 0);
+
 pub struct EntityCache {
     boot_id: String,
     cap: usize,
     by_entity: HashMap<EntityId, Entry>,
-    /// First-sight order, for eviction.
-    order: VecDeque<EntityId>,
+    /// Every entry once, the next to evict first.
+    order: BTreeMap<Place, EntityId>,
+    /// The number of the next [`Place`].
+    next_place: u64,
     /// Latest process (tgid) to its entity. An exited process stays mapped
     /// (its orphaned children still name it as their fork-time parent) until
     /// the pid is reused or the entity is evicted, so the map is bounded by
@@ -140,6 +162,8 @@ pub struct EntityCache {
     ns_per_tick: u64,
     /// Events stamped with `now` because `CLOCK_BOOTTIME` was unreadable.
     clock_fallbacks: Arc<AtomicU64>,
+    /// See [`Self::live_evicted`].
+    live_evicted: Arc<AtomicU64>,
     /// See [`Self::set_own_exe`].
     own_exe: Option<InodeKey>,
     /// W4: names learned for addresses, and the net counters.
@@ -327,7 +351,8 @@ impl EntityCache {
             boot_id,
             cap: cap.max(1),
             by_entity: HashMap::new(),
-            order: VecDeque::new(),
+            order: BTreeMap::new(),
+            next_place: 0,
             by_pid: HashMap::new(),
             catalogue: HashMap::new(),
             policy_names: PolicyNames::default(),
@@ -335,6 +360,7 @@ impl EntityCache {
             seeded: HashMap::new(),
             ns_per_tick: 10_000_000,
             clock_fallbacks: Arc::new(AtomicU64::new(0)),
+            live_evicted: Arc::default(),
             own_exe: None,
             net_names: NameTable::new(NET_NAMES_CAP),
             net_stats: Arc::default(),
@@ -518,6 +544,13 @@ impl EntityCache {
         self.clock_fallbacks.clone()
     }
 
+    /// Shared count of processes evicted although no record says that they
+    /// ended: later events of theirs, and of their children, lack the
+    /// executable, the chain or the tag origins that were cached.
+    pub fn live_evicted(&self) -> Arc<AtomicU64> {
+        self.live_evicted.clone()
+    }
+
     /// Wall time for a kernel timestamp; falls back to `now_utc` and counts
     /// it when `CLOCK_BOOTTIME` is unreadable.
     fn stamp(&self, clock: &dyn Clock, ts_boot_ns: u64) -> jiff::Timestamp {
@@ -569,8 +602,7 @@ impl EntityCache {
     /// by pid and tick and report its id, so a seeded process has one id in
     /// the stream (the same one `seed_origin` uses).
     ///
-    /// Seeded entries are the oldest in the FIFO, so they are the first
-    /// evicted. To leave room for live events, at most `cap / 2` entries
+    /// To leave room for the processes to come, at most `cap / 2` entries
     /// (counting those already cached) are held after seeding; the oldest
     /// processes are kept, being the likeliest ancestors. Returns how many
     /// of `procs` were not cached (over that limit, or pid already cached).
@@ -603,6 +635,7 @@ impl EntityCache {
             self.remember(
                 id,
                 Entry {
+                    place: UNPLACED,
                     pid: p.tgid,
                     start_ns,
                     exit_ns: None,
@@ -875,35 +908,55 @@ impl EntityCache {
             .flatten()
     }
 
-    fn remember(&mut self, id: EntityId, entry: Entry, pid: u32) {
-        self.by_pid.insert(pid, id.clone());
-        if self.by_entity.insert(id.clone(), entry).is_none() {
-            self.order.push_back(id);
-            // A live web runtime (master or worker) goes to the back
-            // instead: the shells it forks later need it to name their
-            // session (`detect::burst`). At most RUNTIME_KEEP per eviction,
-            // and never a full turn, so the cap always holds.
-            let mut kept = 0;
-            while self.by_entity.len() > self.cap {
-                let Some(old) = self.order.pop_front() else {
-                    break;
-                };
-                if kept < RUNTIME_KEEP.min(self.order.len())
-                    && self
-                        .by_entity
-                        .get(&old)
-                        .is_some_and(Entry::live_web_runtime)
-                {
-                    kept += 1;
-                    self.order.push_back(old);
-                    continue;
-                }
-                if let Some(e) = self.by_entity.remove(&old)
-                    && self.by_pid.get(&e.pid) == Some(&old)
-                {
-                    self.by_pid.remove(&e.pid);
+    fn remember(&mut self, id: EntityId, mut entry: Entry, pid: u32) {
+        let keep = entry.keep();
+        let former = self.by_pid.insert(pid, id.clone());
+        if let Some(former) = former.filter(|f| *f != id) {
+            self.move_to(&former, Keep::Ended);
+        }
+        if let Some(e) = self.by_entity.get_mut(&id) {
+            entry.place = e.place;
+            *e = entry;
+            self.move_to(&id, keep);
+            return;
+        }
+        while self.by_entity.len() >= self.cap {
+            let Some(((keep, _), old)) = self.order.pop_first() else {
+                break;
+            };
+            if keep != Keep::Ended {
+                let n = self.live_evicted.fetch_add(1, Ordering::Relaxed) + 1;
+                if n % 1024 == 1 {
+                    log::warn!("entity cache full: live process evicted ({n} so far)");
                 }
             }
+            if let Some(e) = self.by_entity.remove(&old)
+                && self.by_pid.get(&e.pid) == Some(&old)
+            {
+                self.by_pid.remove(&e.pid);
+            }
+        }
+        entry.place = self.place(keep);
+        self.order.insert(entry.place, id.clone());
+        self.by_entity.insert(id, entry);
+    }
+
+    fn place(&mut self, keep: Keep) -> Place {
+        self.next_place += 1;
+        (keep, self.next_place)
+    }
+
+    /// Moves `id` behind the others that are kept as `keep`; one that is
+    /// there already stays in its place.
+    fn move_to(&mut self, id: &EntityId, keep: Keep) {
+        let to = self.place(keep);
+        let Some(e) = self.by_entity.get_mut(id) else {
+            return;
+        };
+        if e.place.0 != keep {
+            self.order.remove(&e.place);
+            self.order.insert(to, id.clone());
+            e.place = to;
         }
     }
 
@@ -978,6 +1031,7 @@ impl EntityCache {
         self.remember(
             me.clone(),
             Entry {
+                place: UNPLACED,
                 pid: h.tgid,
                 start_ns: h.start_ns,
                 exit_ns: None,
@@ -1050,6 +1104,7 @@ impl EntityCache {
         self.remember(
             me,
             Entry {
+                place: UNPLACED,
                 pid: h.tgid,
                 start_ns: h.start_ns,
                 exit_ns: None,
@@ -1137,6 +1192,7 @@ impl EntityCache {
         // this process as their fork-time parent, within `exit_ns`.
         if let Some(e) = self.by_entity.get_mut(&process.entity_id) {
             e.exit_ns = Some(h.ts_boot_ns);
+            self.move_to(&process.entity_id, Keep::Ended);
         }
         let ts = self.stamp(clock, h.ts_boot_ns);
         Some(Event::process_exit(

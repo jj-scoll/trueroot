@@ -335,8 +335,13 @@ pub fn render(st: &Status, d: &TierDecision, age_ns: Option<u64>, timeout_s: u64
         let dd = &p.decode_drops;
         let _ = writeln!(
             out,
-            "pipeline: {alive}; decode drops truncated {}, unknown_kind {}, version {}; sink failures {}; clock fallbacks {}",
-            dd.truncated, dd.unknown_kind, dd.version, p.sink_failures, p.clock_fallbacks
+            "pipeline: {alive}; decode drops truncated {}, unknown_kind {}, version {}; sink failures {}; clock fallbacks {}; live processes forgotten {}",
+            dd.truncated,
+            dd.unknown_kind,
+            dd.version,
+            p.sink_failures,
+            p.clock_fallbacks,
+            p.live_evicted
         );
         let Some(e) = &p.ecs else {
             let _ = writeln!(out, "ecs: not reported (older daemon)");

@@ -41,6 +41,7 @@ pub const TABLE: &[(&str, Class)] = &[
     ("pipeline.decode_drops.version", Class::Loss),
     ("pipeline.decode_drops.zero_start", Class::Loss),
     ("pipeline.sink_failures", Class::Loss),
+    ("pipeline.live_evicted", Class::Loss),
     ("pipeline.queue_drops", Class::Loss),
     ("pipeline.queue_dropped_alerts", Class::Loss),
     ("pipeline.ecs.dropped_rate", Class::Loss),

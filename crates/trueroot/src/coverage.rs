@@ -767,6 +767,8 @@ pub fn snapshot_from_status(
                 .saturating_add(decode.zero_start)
                 .saturating_add(status.store.dropped_telemetry)
                 .saturating_add(status.pipeline.sink_failures)
+                // Not records, but what later ones lack.
+                .saturating_add(status.pipeline.live_evicted)
                 .saturating_add(status.pipeline.ecs.as_ref().map_or(0, EcsStatus::dropped))
                 // Exec events detection did not evaluate (W6).
                 .saturating_add(

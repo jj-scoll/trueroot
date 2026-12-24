@@ -2404,6 +2404,7 @@ fn status_publishes_pipeline_health_and_reads_old_files() {
         },
         sink_failures: 4,
         clock_fallbacks: 5,
+        live_evicted: 7,
         alive: true,
     };
     let s = PipelineStatus::from_snapshot(&snap);
@@ -2416,9 +2417,10 @@ fn status_publishes_pipeline_health_and_reads_old_files() {
             s.decode_drops.unknown_kind,
             s.decode_drops.zero_start,
             s.sink_failures,
-            s.clock_fallbacks
+            s.clock_fallbacks,
+            s.live_evicted
         ),
-        (2, 6, 4, 5)
+        (2, 6, 4, 5, 7)
     );
     let failed = PipelineStatus::failed("no dir".into());
     assert!(!failed.started);
@@ -2987,6 +2989,94 @@ fn live_web_runtimes_never_grow_the_cache_past_its_cap() {
         observe(&mut c, m, &*clock);
         assert!(c.len() <= 8, "{} after {i}", c.len());
     }
+}
+
+/// `n` short-lived processes: each execs and exits.
+fn churn(c: &mut EntityCache, clock: &dyn Clock, n: u32) {
+    for i in 0..n {
+        let start = 1_000 + u64::from(i);
+        observe(
+            c,
+            raw_exec(1000 + i, 1, start, 0, 0, "/bin/true", &["true"]),
+            clock,
+        );
+        observe_exit(c, 1000 + i, 1, start, clock);
+    }
+}
+
+/// A long-lived process, tagged or not, is not evicted for processes that
+/// have come and gone since: its own events keep their executable and
+/// origin, and its children their parent.
+#[test]
+fn a_live_process_outlives_cache_churn() {
+    let clock = FakeClock::at("2026-11-24T12:00:00Z");
+    for tag in [tags::AGENT, 0] {
+        let mut c = EntityCache::new(BOOT.to_owned(), 8);
+        let evicted = c.live_evicted();
+        let agent = raw_exec(10, 1, 100, tag, tag, "/usr/bin/agent", &["agent"]);
+        observe(&mut c, agent, &*clock);
+        churn(&mut c, &*clock, 50);
+        let me = EntityId::new(BOOT, 10, 100);
+        let mut child = raw_exec(20, 10, 5_000, tag, 0, "/bin/cat", &["cat"]);
+        child.hdr.lineage.parent_tgid_at_fork = 10;
+        let ev = observe(&mut c, child, &*clock);
+        let l = ev.lineage.unwrap();
+        assert_eq!(l.chain.first(), Some(&me), "tag {tag}: {:?}", l.chain);
+        assert_eq!(l.chain.len(), 2);
+        if tag != 0 {
+            assert_eq!(l.tag_origin[0].entity, me);
+        }
+        let own = observe_exit(&mut c, 10, 1, 100, &*clock);
+        assert_eq!(own.process.unwrap().executable, "/usr/bin/agent");
+        assert!(c.len() <= 8, "{}", c.len());
+        assert_eq!(evicted.load(Ordering::Relaxed), 0);
+    }
+}
+
+/// With more live processes than the cache holds, some must go: untagged
+/// ones first, and each is counted. One that exited is not.
+#[test]
+fn evicting_a_live_process_is_counted() {
+    let clock = FakeClock::at("2026-11-24T12:00:00Z");
+    let mut c = EntityCache::new(BOOT.to_owned(), 8);
+    let evicted = c.live_evicted();
+    let agent = raw_exec(10, 1, 100, tags::AGENT, tags::AGENT, "/bin/agent", &["a"]);
+    observe(&mut c, agent, &*clock);
+    churn(&mut c, &*clock, 20);
+    assert_eq!(evicted.load(Ordering::Relaxed), 0, "only exited ones went");
+    // Fills the cache with live ones; three do not fit.
+    for i in 0..10u32 {
+        let start = 9_000 + u64::from(i);
+        let e = raw_exec(3000 + i, 1, start, 0, 0, "/bin/sleep", &["sleep"]);
+        observe(&mut c, e, &*clock);
+    }
+    assert_eq!(c.len(), 8);
+    assert_eq!(evicted.load(Ordering::Relaxed), 3);
+    assert!(!c.chain(&EntityId::new(BOOT, 10, 100)).is_empty());
+    assert!(c.chain(&EntityId::new(BOOT, 3000, 9_000)).is_empty());
+}
+
+/// A pid seen again under another start time: its former owner is gone, even
+/// if its exit record was lost. It is evicted first, and not counted.
+#[test]
+fn a_reused_pid_ends_its_former_owner() {
+    let clock = FakeClock::at("2026-11-24T12:00:00Z");
+    let mut c = EntityCache::new(BOOT.to_owned(), 4);
+    let evicted = c.live_evicted();
+    observe(
+        &mut c,
+        raw_exec(5, 1, 50, 0, 0, "/bin/init", &["i"]),
+        &*clock,
+    );
+    for i in 0..10u64 {
+        // Seconds apart: starts in one clock tick are the same process.
+        let start = (i + 1) * 1_000_000_000;
+        let e = raw_exec(7, 1, start, tags::AGENT, tags::AGENT, "/bin/a", &["a"]);
+        observe(&mut c, e, &*clock);
+    }
+    assert_eq!(c.len(), 4);
+    assert_eq!(evicted.load(Ordering::Relaxed), 0);
+    assert!(!c.chain(&EntityId::new(BOOT, 5, 50)).is_empty());
 }
 
 /// I4: the new drop counters are optional in `status.json`, so a file

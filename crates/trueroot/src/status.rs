@@ -239,6 +239,11 @@ pub struct PipelineStatus {
     /// Events stamped with the daemon's `now` because the boot clock could
     /// not be read.
     pub clock_fallbacks: u64,
+    /// Processes the full entity cache forgot although no record says that
+    /// they ended. Their later events, and their children's, can lack the
+    /// executable, the chain and the tag origins; tags and rules are
+    /// unaffected.
+    pub live_evicted: u64,
     /// Telemetry from the ring buffer dropped because the pipeline queue was
     /// full.
     pub queue_drops: u64,
@@ -274,6 +279,7 @@ impl PipelineStatus {
             },
             sink_failures: s.sink_failures,
             clock_fallbacks: s.clock_fallbacks,
+            live_evicted: s.live_evicted,
             queue_drops: 0,
             queue_dropped_alerts: 0,
             ecs: None,
