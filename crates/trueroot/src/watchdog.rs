@@ -8,31 +8,34 @@
 //! already stops enforcement after `heartbeat_timeout_s`; this layer then
 //! removes the hooks entirely. Both fail open.
 //!
-//! A frozen daemon (SIGSTOP, a tracer, a hang) sends nothing and is not
-//! dead, so it is reported from here: the journal at ERR on every pass, and
-//! a coverage event in the feeds. A stopped daemon is resumed. A restart
-//! detaches and reattaches the programs, so it is the last resort and
-//! limited to one per [`RESTART_EVERY`].
+//! A frozen daemon (SIGSTOP, its cgroup, a tracer, a hang) sends nothing and
+//! is not dead, so it is reported from here: the journal at ERR on every
+//! pass, and a coverage event in the feeds. A stopped daemon is resumed, and
+//! one in a frozen cgroup is thawed. A restart detaches and reattaches the
+//! programs, so it is the last resort and limited to one per
+//! [`RESTART_EVERY`].
 
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use aya::maps::{Array, Map, MapData};
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use serde::{Deserialize, Serialize};
-use trueroot_common::{InodeKey, config_idx, fsid, maps};
+use trueroot_common::{config_idx, maps};
 use trueroot_events::{Coverage, CoverageStatus, Event, EventId, Tamper};
 
 use crate::clock::boottime_ns;
 use crate::config::Config;
 use crate::ecs_chunks::{ChunkKey, list_chunks};
-use crate::loader::{PinLayout, remove_dir_if_exists};
-use crate::{heartbeat, secure, sink, status};
+use crate::loader::{NET_CGROUP, PinLayout, remove_dir_if_exists};
+use crate::procfs::{ExeId, Procfs};
+use crate::{cgroup, heartbeat, secure, sink, status};
 
 /// How long a suspicious daemon is watched before the verdict. A running one
 /// beats in this time, however old its last beat looks after a suspend, a
@@ -56,7 +59,7 @@ pub enum WatchdogAction {
     Nothing,
     /// Remove the link pins of a dead daemon.
     Unpin,
-    /// SIGCONT a stopped daemon, and report it.
+    /// Thaw and SIGCONT a frozen daemon, and report it.
     Resume,
     /// Report a daemon that is silent or cannot be watched, and leave it be.
     Alert,
@@ -65,11 +68,13 @@ pub enum WatchdogAction {
     Restart,
 }
 
-/// What `/proc/<pid>/stat` says of the recorded daemon.
+/// What `/proc/<pid>/stat`, and its cgroup, say of the recorded daemon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DaemonState {
-    /// Any state not below. A daemon in a frozen cgroup reads so too.
+    /// Any state not below.
     Running,
+    /// Its cgroup v2 is frozen, itself or from above.
+    CgroupFrozen,
     /// `T`: stopped by a signal.
     Stopped,
     /// `t`: held by a tracer.
@@ -83,6 +88,11 @@ pub enum DaemonState {
 impl DaemonState {
     fn is_dead(self) -> bool {
         matches!(self, Self::Zombie | Self::Dead)
+    }
+
+    /// Held until somebody lets it go on, which a pass does.
+    fn is_held(self) -> bool {
+        matches!(self, Self::Stopped | Self::CgroupFrozen)
     }
 }
 
@@ -118,7 +128,8 @@ pub struct Recent {
 /// - A dead daemon is unpinned once its last beat is older than `timeout`,
 ///   whether or not the system slept.
 /// - A live daemon is left alone on the first pass after a suspend.
-/// - A stopped daemon is resumed whatever its heartbeat says: waiting for
+/// - A stopped daemon, or one in a frozen cgroup, is resumed whatever its
+///   heartbeat says: waiting for
 ///   `timeout` would let each resume buy the next stop another `timeout`,
 ///   and a beat during the look only shows that it ran in between.
 /// - Any other beating daemon is left alone.
@@ -134,7 +145,7 @@ pub fn decide(look: &Look, timeout: Duration, recent: &Recent) -> WatchdogAction
     if look.resumed {
         return Nothing;
     }
-    if look.daemon == DaemonState::Stopped {
+    if look.daemon.is_held() {
         return if recent.thaws >= MAX_THAWS && !recent.restarted {
             Restart
         } else {
@@ -274,6 +285,14 @@ fn within(then: Option<u64>, now: u64, window: Duration) -> bool {
 /// On unpin it removes every link directory and logs at ERR
 /// `trueroot watchdog: daemon dead for {N}s; links unpinned; host UNPROTECTED (fail open)`.
 pub fn run_once(cfg: &Config) -> io::Result<WatchdogAction> {
+    if PROC.get().is_none() {
+        match Procfs::detached() {
+            Ok(proc) => drop(PROC.set(proc)),
+            Err(e) => {
+                log::warn!("trueroot watchdog: no procfs of its own ({e}); reading /proc");
+            }
+        }
+    }
     let pins = PinLayout::default();
     let links = pins.link_dirs().iter().any(|d| d.exists());
     let pid_path = cfg.pid_path();
@@ -384,7 +403,8 @@ fn check_live(cfg: &Config, pins: &PinLayout, links: bool) -> io::Result<Watchdo
         resumed: false,
     };
     let suspicious = match (look.daemon, look.silent) {
-        (DaemonState::Stopped, _) | (DaemonState::Traced, None) => true,
+        (d, _) if d.is_held() => true,
+        (DaemonState::Traced, None) => true,
         (_, silent) => silent.is_some_and(|s| s > timeout),
     };
     if suspicious {
@@ -408,8 +428,8 @@ fn check_live(cfg: &Config, pins: &PinLayout, links: bool) -> io::Result<Watchdo
 
     let now = boottime_ns()?;
     let mut action = decide(&look, timeout, &history.recent(now));
-    let stopped = look.daemon == DaemonState::Stopped;
-    let mut event_due = history.note(action, stopped, now);
+    let held = look.daemon.is_held();
+    let mut event_due = history.note(action, held, now);
     if misnamed && action == WatchdogAction::Nothing {
         event_due = history.event_due(now);
     }
@@ -419,7 +439,7 @@ fn check_live(cfg: &Config, pins: &PinLayout, links: bool) -> io::Result<Watchdo
         log::warn!("trueroot watchdog: writing {}: {e}", path.display());
         // A restart that is not on record would be repeated on every pass.
         if action == WatchdogAction::Restart {
-            action = if stopped {
+            action = if held {
                 WatchdogAction::Resume
             } else {
                 WatchdogAction::Alert
@@ -456,6 +476,12 @@ fn check_live(cfg: &Config, pins: &PinLayout, links: bool) -> io::Result<Watchdo
         WatchdogAction::Restart => Some(libc::SIGKILL),
         _ => None,
     };
+    // A restarted daemon would start in the same frozen slice.
+    if signal.is_some()
+        && let Err(e) = cgroup::thaw(&daemon.cgroups())
+    {
+        log::error!("trueroot watchdog: thawing the daemon's cgroup failed: {e}");
+    }
     if let Some(sig) = signal
         && let Err(e) = daemon.signal(sig)
     {
@@ -463,7 +489,7 @@ fn check_live(cfg: &Config, pins: &PinLayout, links: bool) -> io::Result<Watchdo
     }
     if event_due {
         let mut tamper = match look.daemon {
-            DaemonState::Stopped | DaemonState::Traced => vec![Tamper::DaemonFrozen],
+            d if d.is_held() || d == DaemonState::Traced => vec![Tamper::DaemonFrozen],
             _ => Vec::new(),
         };
         tamper.extend(misnamed.then_some(Tamper::PidFileWrong));
@@ -509,6 +535,7 @@ fn last_beat(silent: Option<Duration>) -> String {
 fn report(daemon: DaemonState, action: WatchdogAction, silent: Option<Duration>) -> String {
     let what = match daemon {
         DaemonState::Stopped => "daemon frozen (stopped by a signal)",
+        DaemonState::CgroupFrozen => "daemon frozen (its cgroup is frozen)",
         DaemonState::Traced => "daemon frozen (held by a tracer)",
         _ => "daemon stalled (running or waiting, but not beating)",
     };
@@ -606,10 +633,31 @@ pub fn pid_record(pid: u32) -> io::Result<String> {
     Ok(format!("{pid} {start}\n"))
 }
 
-/// `/proc/<pid>/stat`: the state (field 3) and the starttime (field 22).
+/// The procfs a watchdog pass reads, which a mount over `/proc/<pid>` does
+/// not cover. Unset, as in every other command, `/proc` is read.
+static PROC: OnceLock<Procfs> = OnceLock::new();
+
+fn proc_read(pid: u32, name: &str) -> io::Result<Vec<u8>> {
+    match PROC.get() {
+        Some(proc) => proc.read(pid, name),
+        None => Procfs::mounted()?.read(pid, name),
+    }
+}
+
+/// The file `pid` runs.
+fn proc_exe(pid: u32) -> io::Result<ExeId> {
+    match PROC.get() {
+        Some(proc) => proc.exe(pid),
+        None => Procfs::mounted()?.exe(pid),
+    }
+}
+
+/// `/proc/<pid>/stat`: the state (field 3) and the starttime (field 22). The
+/// name in it can hold any byte; every other field is ASCII.
 fn proc_stat(pid: u32) -> io::Result<(char, u64)> {
-    let stat = crate::entity::read_stat(pid)?;
-    parse_stat(&stat).ok_or_else(|| io::Error::other(format!("unparsable /proc/{pid}/stat")))
+    let stat = proc_read(pid, "stat")?;
+    parse_stat(&String::from_utf8_lossy(&stat))
+        .ok_or_else(|| io::Error::other(format!("unparsable /proc/{pid}/stat")))
 }
 
 fn proc_starttime(pid: u32) -> io::Result<u64> {
@@ -701,8 +749,17 @@ impl Daemon {
             (Ok((_, got)), Some(want)) if got != want => DaemonState::Dead,
             (Ok(('T', _)), _) => DaemonState::Stopped,
             (Ok(('t', _)), _) => DaemonState::Traced,
+            _ if self.cgroups().first().is_some_and(|d| cgroup::frozen(d)) => {
+                DaemonState::CgroupFrozen
+            }
             _ => DaemonState::Running,
         }
+    }
+
+    /// Its cgroup v2 directories, nearest first; none when unreadable.
+    fn cgroups(&self) -> Vec<PathBuf> {
+        let text = proc_read(self.pid, "cgroup").unwrap_or_default();
+        cgroup::dirs(Path::new(NET_CGROUP), &text)
     }
 
     /// When the process started, in `CLOCK_BOOTTIME` ns; 0 when unknown.
@@ -755,14 +812,14 @@ struct Watched {
 /// outranks the pid file, which is easier to write to; but a crash leaves its
 /// pid there for another process to get, so it counts only while it runs
 /// trueroot's own executable.
-fn watched(pid_path: &Path, pinned: Option<u32>, own: Option<InodeKey>) -> Option<Watched> {
+fn watched(pid_path: &Path, pinned: Option<u32>, own: Option<ExeId>) -> Option<Watched> {
     let named = Daemon::open(pid_path).filter(|d| !d.state().is_dead());
     if let Some(pid) = pinned
         && named.as_ref().is_none_or(|d| d.pid != pid)
         && own.is_some()
         && let Ok(record) = pid_record(pid)
         && let Some(daemon) = Daemon::parse(&record)
-        && fsid::inode_key_for(Path::new(&format!("/proc/{pid}/exe"))).ok() == own
+        && proc_exe(pid).ok() == own
         && !daemon.state().is_dead()
     {
         return Some(Watched {
@@ -779,7 +836,7 @@ fn watched(pid_path: &Path, pinned: Option<u32>, own: Option<InodeKey>) -> Optio
 /// [`watched`] on this host.
 fn find_daemon(cfg: &Config, pins: &PinLayout) -> Option<Watched> {
     let pinned = pinned_pid(&pins.maps().join(maps::CONFIG));
-    let own = fsid::inode_key_for(Path::new("/proc/self/exe")).ok();
+    let own = proc_exe(std::process::id()).ok();
     watched(&cfg.pid_path(), pinned, own)
 }
 
@@ -937,7 +994,7 @@ mod tests {
         let spawn = |exe: &str| Child(std::process::Command::new(exe).arg("60").spawn().unwrap());
         let (daemon, other) = (spawn("sleep"), spawn("sleep"));
         let pid = daemon.0.id();
-        let exe = |pid: u32| fsid::inode_key_for(Path::new(&format!("/proc/{pid}/exe"))).ok();
+        let exe = |pid: u32| proc_exe(pid).ok();
         let mine = exe(std::process::id());
         // The child has run `sleep` once its executable is not this test's.
         while exe(pid) == mine {
@@ -954,7 +1011,7 @@ mod tests {
 
         // What the pid file says, the pinned pid, trueroot's executable; the
         // pid that is watched and whether the file was wrong about it.
-        type Row<'a> = (&'a str, Option<u32>, Option<InodeKey>, Option<(u32, bool)>);
+        type Row<'a> = (&'a str, Option<u32>, Option<ExeId>, Option<(u32, bool)>);
         let rows: [Row; 9] = [
             (&right, Some(pid), own, Some((pid, false))),
             ("1 1\n", Some(pid), own, Some((pid, true))),

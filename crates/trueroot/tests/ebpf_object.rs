@@ -388,15 +388,19 @@ fn object_has_the_fim_programs() {
 }
 
 /// Item 5 self-protection: the bpffs mount guards and the procfs open guard,
-/// each an LSM program on its own hook.
+/// the signal guard, and the cgroup guard with the tracepoint that follows
+/// the daemon.
 #[test]
-fn object_has_the_selfprot_mount_and_proc_programs() {
+fn object_has_the_selfprot_programs() {
     let file = object::File::parse(EBPF_OBJ).unwrap();
     for (sec, prog) in [
         ("lsm/sb_umount", "trueroot_spum"),
         ("lsm/move_mount", "trueroot_spmv"),
         ("lsm/sb_mount", "trueroot_spmnt"),
         ("lsm/file_open", "trueroot_spfo"),
+        ("lsm/file_send_sigiotask", "trueroot_sigio"),
+        ("lsm/file_open", "trueroot_spcg"),
+        ("tp_btf/cgroup_attach_task", "trueroot_spcm"),
     ] {
         let syms = symbols_in(&file, sec);
         assert!(syms.contains(&prog), "{sec}: {syms:?}");

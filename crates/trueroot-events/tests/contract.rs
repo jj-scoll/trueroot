@@ -1118,6 +1118,9 @@ fn self_protection_category_follows_the_hook() {
         ("sb_mount", "configuration"),
         ("proc_file_open", "process"),
         ("kernel_module_request", "driver"),
+        ("file_send_sigiotask", "process"),
+        ("cgroup_file_open", "process"),
+        ("cgroup_attach_task", "process"),
     ] {
         let e = self_protection_event_on(hook, "x", Effective::Denied);
         assert_eq!(e.event.category, vec![category], "{hook}");

@@ -532,3 +532,23 @@ one unknown state. "Before" is the right-hand value of the table above;
 
 ubuntu2404 was not measured. The largest program is still debian12's
 `file_open`, at 47.4 % of the limit.
+
+## The daemon's cgroup and file signals
+
+Three programs are new. The two that guard opens by file name,
+`proc_file_open` and `cgroup_file_open`, built the record's detail (file and
+level) from constants, so debian12 walked the verdict and record paths once
+per name: a first build of `cgroup_file_open` took 426,216 instructions there.
+The detail now goes through `launder` just before the verdict. "Before" is the
+value without this change; "after" is from local VM runs on
+2026-12-23 (one daemon start each):
+
+| hook | fedora 7.2 | alma9 5.14 | debian12 6.1 | ubuntu2404 6.8 |
+|---|---:|---:|---:|---:|
+| `proc_file_open` | 4,915 -> 4,891 | 4,935 -> 4,910 | 282,053 -> 16,299 | 4,935 -> 4,910 |
+| `cgroup_file_open` | 6,186 | 6,221 | 18,622 | 6,221 |
+| `cgroup_attach_task` | 7,710 | 8,065 | 17,675 | 8,065 |
+| `file_send_sigiotask` | 8,487 | 8,538 | 15,884 | 4,597 |
+
+`bpf`, `task_kill`, `move_mount` and the largest program of each kernel are
+unchanged.

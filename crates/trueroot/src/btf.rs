@@ -191,6 +191,7 @@ pub const OFFSETS: &[(&str, Need, &[MemberPath])] = &[
         Need::Optional,
         &[&[("super_block", "s_magic")]],
     ),
+    ("OFF_KN_ID", Need::Optional, &[&[("kernfs_node", "id")]]),
     (
         "OFF_PROC_INODE_PID",
         Need::Optional,
@@ -1184,7 +1185,8 @@ mod tests {
     /// optional: a kernel without one loses only that group.
     #[test]
     fn selfprot_mount_and_proc_offsets_are_optional() {
-        let want: [(&str, MemberPath); 6] = [
+        let want: [(&str, MemberPath); 7] = [
+            ("OFF_KN_ID", &[("kernfs_node", "id")]),
             ("OFF_VFSMOUNT_SB", &[("vfsmount", "mnt_sb")]),
             ("OFF_SB_MAGIC", &[("super_block", "s_magic")]),
             ("OFF_PROC_INODE_PID", &[("proc_inode", "pid")]),

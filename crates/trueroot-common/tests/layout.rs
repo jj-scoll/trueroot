@@ -221,8 +221,8 @@ fn response_constants_are_pinned() {
     assert_eq!(ISO_F_AUDIT, 1);
     assert_eq!(iso_stat::LEN, 8);
     assert_eq!(drop_idx::LEN, 16);
-    // Issue #83 appended UNTAGGED_N_A/B.
-    assert_eq!(config_idx::LEN, 10);
+    // Issue #83 appended UNTAGGED_N_A/B, then the daemon's cgroups.
+    assert_eq!(config_idx::LEN, 18);
     assert_eq!(
         [
             maps::RESP_ACTIVE,
@@ -362,9 +362,12 @@ fn w1_constants_are_pinned() {
             self_hook::MOVE_MOUNT,
             self_hook::SB_MOUNT,
             self_hook::PROC_FILE_OPEN,
-            self_hook::KERNEL_MODULE_REQUEST
+            self_hook::KERNEL_MODULE_REQUEST,
+            self_hook::FILE_SEND_SIGIOTASK,
+            self_hook::CGROUP_FILE_OPEN,
+            self_hook::CGROUP_ATTACH_TASK
         ],
-        [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+        [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
     );
     assert_eq!(self_hook::NAMES[0], "task_kill");
     assert_eq!(self_hook::NAMES[5], "kernel_read_file");
@@ -376,10 +379,32 @@ fn w1_constants_are_pinned() {
             "move_mount",
             "sb_mount",
             "proc_file_open",
-            "kernel_module_request"
+            "kernel_module_request",
+            "file_send_sigiotask",
+            "cgroup_file_open",
+            "cgroup_attach_task"
         ]
     );
-    assert_eq!(self_hook::NAMES.len(), 12);
+    assert_eq!(self_hook::NAMES.len(), 15);
+    use trueroot_common::{config_idx, self_cgroup, self_proc};
+    assert_eq!(
+        [config_idx::DAEMON_CGROUP, config_idx::DAEMON_CGROUP_LEVELS],
+        [10, 8]
+    );
+    // By their first 15 bytes, as the kernel side reads a name.
+    for (name, want) in [
+        ("cgroup.procs", 1),
+        ("cgroup.threads", 2),
+        ("cgroup.subtree_control", 3),
+        ("cgroup.freeze", 4),
+        ("cgroup.kill", 5),
+        ("cgroup.max.descendants", 0),
+        ("memory.max", 0),
+        ("", 0),
+    ] {
+        assert_eq!(self_cgroup::index(self_proc::key(name)), want, "{name}");
+    }
+    assert_eq!(self_cgroup::OPEN_ABOVE, 3);
     assert_eq!(
         [
             self_kind::MAP,
@@ -470,7 +495,7 @@ fn phase2_reserved_slots_are_pinned() {
     assert_eq!(config_idx::FIM_ENABLED, 5);
     assert_eq!(config_idx::DAEMON_TGID, 6);
     assert_eq!(config_idx::GUARD_ARMED, 7);
-    assert_eq!(config_idx::LEN, 10);
+    assert_eq!(config_idx::LEN, 18);
 }
 
 /// Issue #83 (B2): the untagged decoy map's value, its capacity, and the
@@ -485,7 +510,7 @@ fn untagged_decoy_layout_is_pinned() {
     assert_eq!(UNTAGGED_OBJ_MAX, 64);
     assert_eq!(config_idx::UNTAGGED_N_A, 8);
     assert_eq!(config_idx::UNTAGGED_N_B, 9);
-    assert_eq!(config_idx::LEN, 10);
+    assert_eq!(config_idx::LEN, 18);
     assert_eq!(
         [maps::UNTAGGED_OBJ_A, maps::UNTAGGED_OBJ_B],
         ["UNTAGGED_OBJ_A", "UNTAGGED_OBJ_B"]

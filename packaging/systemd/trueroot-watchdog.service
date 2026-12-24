@@ -1,6 +1,7 @@
 # Fail-open: a dead daemon leaves its BPF links pinned; this unpins them once
 # the daemon is dead and its heartbeat stale. A daemon that is alive but
-# frozen (SIGSTOP) is reported and resumed. Run by trueroot-watchdog.timer.
+# frozen (SIGSTOP, or its cgroup) is reported and resumed. Run by
+# trueroot-watchdog.timer.
 # WatchdogSec= is not used on trueroot.service: it cannot tell a slow daemon
 # from a stopped one, and it always kills.
 [Unit]

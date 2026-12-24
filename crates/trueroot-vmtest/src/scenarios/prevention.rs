@@ -27,6 +27,8 @@ use crate::bench::arms::alive;
 use crate::bench::workloads::net_storm::{ns_per_run, read_stats_of};
 use crate::ctx::{Ctx, DaemonGuard};
 
+mod daemon;
+
 pub const SCENARIOS: &[Scenario] = &[
     Scenario {
         name: "w1_hooks_attach_all_legs",
@@ -262,6 +264,36 @@ pub const SCENARIOS: &[Scenario] = &[
         name: "selfprot_untagged_recorded",
         distros: T2_LEGS,
         run: selfprot_untagged_recorded,
+    },
+    Scenario {
+        name: "run_dir_and_feeds_guarded",
+        distros: T2_LEGS,
+        run: daemon::run_dir_and_feeds_guarded,
+    },
+    Scenario {
+        name: "kernel_sent_signal_refused",
+        distros: T2_LEGS,
+        run: daemon::kernel_sent_signal_refused,
+    },
+    Scenario {
+        name: "daemon_cgroup_guarded",
+        distros: T2_LEGS,
+        run: daemon::daemon_cgroup_guarded,
+    },
+    Scenario {
+        name: "watchdog_ignores_wrong_pid_file",
+        distros: &[],
+        run: daemon::watchdog_ignores_wrong_pid_file,
+    },
+    Scenario {
+        name: "watchdog_thaws_daemon_cgroup",
+        distros: &[],
+        run: daemon::watchdog_thaws_daemon_cgroup,
+    },
+    Scenario {
+        name: "watchdog_sees_past_covered_proc",
+        distros: &[],
+        run: daemon::watchdog_sees_past_covered_proc,
     },
     Scenario {
         name: "stale_heartbeat_fails_open_w1",
@@ -3999,6 +4031,9 @@ fn selfprot_tagged_denied(ctx: &Ctx) -> Result<()> {
         "sb_mount",
         "proc_file_open",
         "kernel_module_request",
+        "file_send_sigiotask",
+        "cgroup_file_open",
+        "cgroup_attach_task",
     ] {
         ensure!(hooks.iter().any(|x| x == h), "{h} not attached: {sp}");
     }
@@ -4529,7 +4564,7 @@ fn selfprot_untagged_recorded(ctx: &Ctx) -> Result<()> {
     sp_end(d)
 }
 
-/// Below T2 the twelve hooks are not attached: `off` with the tier, and the
+/// Below T2 the fifteen hooks are not attached: `off` with the tier, and the
 /// self class reports through the inode twins.
 fn selfprot_below_t2(ctx: &Ctx) -> Result<()> {
     let d = sp_begin(ctx, "enforce_enabled = true\n")?;

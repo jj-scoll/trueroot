@@ -151,7 +151,7 @@ pub(crate) fn fresh() -> Result<()> {
     )
 }
 
-fn remove_file_if_present(p: &Path) -> Result<()> {
+pub(super) fn remove_file_if_present(p: &Path) -> Result<()> {
     match fs::remove_file(p) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),

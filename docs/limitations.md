@@ -1017,11 +1017,11 @@ have denied".
 ## Self-protection
 
 - **Freezing the daemon is reported and undone, not prevented.** Untagged
-  root can SIGSTOP the daemon. Until the watchdog's next pass (every 10 s)
+  root can SIGSTOP the daemon or freeze its cgroup. Until the watchdog's next pass (every 10 s)
   nothing is written, and events beyond what the ring buffers hold are lost.
   At T2 the signal itself is one of those records (next item): the daemon
   writes it if it runs again, not if it is killed first.
-  Every pass that finds it stopped says so in the journal, and the feeds get
+  Every pass that finds it stopped or frozen says so in the journal, and the feeds get
   an event about once a minute, but the daemon is restarted at most once an
   hour. Each pass is a sample of a few seconds at most: a freeze that falls
   between two passes is not reported. Whoever can stop the daemon can also
@@ -1030,15 +1030,16 @@ have denied".
   store, so `trueroot coverage` does not show it; it carries `tier`,
   `tier_reasons` and `tamper`, and its counters are zero because it has none.
 
-- **Untagged root is recorded in four places, never refused.** At T2, a
+- **Untagged root is recorded in five places, and refused in one.** At T2, a
   process outside every guarded lineage (no `AGENT`, `PKG_INSTALL`,
   `AGENT_UNSAFE_LAUNCH`, `ORPHAN_OF` or `HANDOFF` tag) that loads a kernel
-  module, a kexec image or a BPF program of the types below, or sends the
-  daemon a signal that stops it, leaves a `self_protection` record with
+  module, a kexec image or a BPF program of the types below, sends the
+  daemon a signal that stops it, or moves it to another cgroup, leaves a `self_protection` record with
   `record_only: true`, mode audit, severity low, or medium for a signal that
   neither systemd nor the watchdog sent
   (`selfprot_untagged_recorded`). The action goes ahead whatever
-  `enforce_enabled` says. The limits:
+  `enforce_enabled` says. The one refusal is a signal the kernel would send
+  the daemon for a file (next item). The limits:
   - It is an indicator, and it says what was asked for, not that it worked:
     the kernel can still refuse the load. Some kernels (6.8 and 7.0, by
     their source) ask the `bpf` hook before they check privileges, so an
@@ -1098,13 +1099,41 @@ have denied".
     also reads as medium when the executable is replaced while that watchdog
     pass runs.
   - Nothing else untagged root does is recorded by these hooks. No such
-    record is left by a write to `cgroup.kill` or `cgroup.freeze` of the
+    record is left by its write to `cgroup.kill` or `cgroup.freeze` of the
     daemon's cgroup, neither of which passes the signal hook (read in the
     kernel source at 5.14, 6.8 and 7.0; not tested), by a ptrace of the
     daemon, by opening its maps, programs or links, or by unmounting the
     bpffs that holds its pins. The watchdog and the tamper check may still
     report the effect (a daemon that is dead, traced or hung, a missing
     link pin), but not who caused it.
+
+- **Signals the kernel sends for a file are refused to everyone.** A process
+  can have the kernel signal another one when a file becomes ready
+  (`F_SETOWN`, `F_SETSIG`, `O_ASYNC`). The daemon uses none of that, so at T2
+  every such signal to it is refused (`file_send_sigiotask`). The record
+  names the process that was running when the file became ready: a kernel
+  worker for a terminal, any process at all for a device interrupt. It need
+  not be the one that set this up.
+
+- **The daemon's cgroup is guarded on cgroup v2 only.** At T2 a tagged
+  lineage cannot open for writing any control file of the daemon's cgroup,
+  nor those of the cgroups above it, except the three a container tool
+  writes there for its own cgroups (`cgroup.procs`, `cgroup.threads`,
+  `cgroup.subtree_control`). The limits:
+  - cgroup v1 hierarchies, the freezer among them, are not covered, neither
+    by the guard nor by the watchdog's thaw.
+  - Eight levels are covered: the daemon's own cgroup and seven above. A unit
+    started by systemd is two levels deep. The root cgroup is left out; it
+    has no freeze or kill file.
+  - The check is made when a file is opened. A descriptor opened before the
+    daemon started, or before it was moved into that cgroup, still writes.
+  - A move of the daemon is recorded, not refused: the kernel's hook for it
+    comes after the fact. The guard follows the daemon to the new cgroup.
+  - A kernel without `super_block.s_magic` or `kernfs_node.id` in its BTF
+    loses this guard and no other. If only the `cgroup_attach_task`
+    tracepoint cannot be attached, a move is not recorded and the guard stays
+    on the cgroup the daemon started in. Either way the hook is listed in
+    `hooks_failed` and coverage reads `degraded`.
 
 - **A hang shows only through the heartbeat.** At tier Tx the daemon has no
   heartbeat, so the watchdog reports it when it is stopped or traced, but not

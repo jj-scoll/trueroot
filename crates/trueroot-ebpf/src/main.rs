@@ -378,6 +378,31 @@ mod programs {
         unsafe { crate::selfprot::on_proc_file_open(ctx.arg(0)) }
     }
 
+    /// `selfprot.file_send_sigiotask` group; the previous verdict as above.
+    #[lsm(hook = "file_send_sigiotask")]
+    pub fn trueroot_sigio(ctx: LsmContext) -> i32 {
+        // SAFETY: arguments 0 and 2 of file_send_sigiotask are the target
+        // `struct task_struct *` and the signal.
+        unsafe { crate::selfprot::on_sigio(ctx.arg(0), ctx.arg(2)) }
+    }
+
+    /// `selfprot.cgroup` group, beside the other `file_open` programs; the
+    /// previous verdict as above.
+    #[lsm(hook = "file_open")]
+    pub fn trueroot_spcg(ctx: LsmContext) -> i32 {
+        // SAFETY: argument 0 of file_open is the `struct file *`.
+        unsafe { crate::selfprot::on_cgroup_file_open(ctx.arg(0)) }
+    }
+
+    /// `selfprot.cgroup` group: `cgroup_attach_task(dst_cgrp, path, task,
+    /// threadgroup)`, which runs in the mover's context after the move.
+    #[btf_tracepoint(function = "cgroup_attach_task")]
+    pub fn trueroot_spcm(ctx: BtfTracePointContext) -> i32 {
+        // SAFETY: argument 2 is the `struct task_struct *` that moved.
+        unsafe { crate::selfprot::on_cgroup_move(ctx.arg(2)) };
+        0
+    }
+
     /// `resp.task_alloc` group (W5 Task 10): the fork deny for a session
     /// that is being killed or frozen, and lineage for the new task.
     /// `task_alloc(task, clone_flags)` has had this prototype since the
