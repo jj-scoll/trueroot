@@ -23,9 +23,9 @@ pub const VERSION: u32 = 1;
 /// The socket's file name under `run_dir`.
 pub const SOCKET: &str = "response.sock";
 /// A request line longer than this is refused unread.
-const MAX_REQUEST: u64 = 4096;
+const MAX_REQUEST: usize = 4096;
 /// How long the daemon waits for a connected client to send its request.
-const READ_TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) const READ_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long the client waits for the next reply line. A kill runs up to
 /// `kill_deadline_s`; nothing the daemon does takes this long.
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(900);
@@ -109,6 +109,11 @@ pub struct Peer {
 pub trait Handler {
     /// Answers one request. `progress` sends a progress line.
     fn handle(&mut self, req: &Request, peer: Peer, progress: &mut dyn FnMut(&str)) -> Response;
+    /// How long `peer` may take to send its request. No other client is
+    /// served meanwhile.
+    fn patience(&self, _peer: Peer) -> Duration {
+        READ_TIMEOUT
+    }
     /// Periodic work; called at least every `tick` while idle.
     fn tick(&mut self);
 }
@@ -188,13 +193,41 @@ fn write_line(w: &mut impl Write, reply: &Reply) -> io::Result<()> {
     w.flush()
 }
 
+/// The request line, or what came before the client closed its side. All of
+/// it has to arrive within `wait`: a timeout per read would let a client that
+/// sends one byte at a time keep the thread for as long as it likes.
+fn read_request(mut stream: &UnixStream, wait: Duration) -> io::Result<String> {
+    let began = Instant::now();
+    let mut line = Vec::new();
+    let mut buf = [0u8; MAX_REQUEST];
+    while line.len() < MAX_REQUEST && !line.contains(&b'\n') {
+        let left = wait.saturating_sub(began.elapsed());
+        if left.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        stream.set_read_timeout(Some(left))?;
+        let room = MAX_REQUEST - line.len();
+        match stream.read(&mut buf[..room]) {
+            Ok(0) => break,
+            Ok(n) => line.extend_from_slice(&buf[..n]),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    if let Some(end) = line.iter().position(|&b| b == b'\n') {
+        line.truncate(end + 1);
+    }
+    String::from_utf8(line).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
 /// Serves one connection: reads the request, calls `handler`, writes the
 /// replies. A client that hangs up early loses its replies; the action
 /// still ran.
 pub fn handle_conn(stream: UnixStream, peer: Peer, handler: &mut dyn Handler) -> io::Result<()> {
-    stream.set_read_timeout(Some(READ_TIMEOUT))?;
-    let mut line = String::new();
-    BufReader::new(Read::by_ref(&mut &stream).take(MAX_REQUEST)).read_line(&mut line)?;
+    let line = read_request(&stream, handler.patience(peer))?;
     let mut out = &stream;
     let (action, response) = match parse_request(&line) {
         Ok(req) => {
@@ -402,6 +435,61 @@ mod tests {
         assert_eq!(r.phase, Phase::Refused);
         let why = r.reason.unwrap_or_default();
         assert!(why.contains("version 2"), "{why}");
+    }
+
+    /// Waits 300 ms for a request.
+    struct Hasty(Echo);
+
+    impl Handler for Hasty {
+        fn handle(&mut self, req: &Request, peer: Peer, p: &mut dyn FnMut(&str)) -> Response {
+            self.0.handle(req, peer, p)
+        }
+        fn patience(&self, _: Peer) -> Duration {
+            Duration::from_millis(300)
+        }
+        fn tick(&mut self) {}
+    }
+
+    /// The defect: every byte bought the client the whole wait again, and
+    /// the one response thread served nobody else.
+    #[test]
+    fn a_request_sent_a_byte_at_a_time_is_given_up() {
+        let (client, server) = UnixStream::pair().unwrap();
+        let slow = std::thread::spawn(move || {
+            for _ in 0..40 {
+                if (&client).write_all(b" ").is_err() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+        let mut h = Hasty(Echo { seen: Vec::new() });
+        let began = Instant::now();
+        let got = handle_conn(server, Peer { pid: 1, uid: 0 }, &mut h);
+        let took = began.elapsed();
+        slow.join().unwrap();
+        assert!(took < Duration::from_secs(1), "held for {took:?}: {got:?}");
+        assert!(got.is_err(), "{got:?}");
+        assert!(h.0.seen.is_empty());
+    }
+
+    /// A request in two pieces inside the wait is one request.
+    #[test]
+    fn a_request_in_two_pieces_is_served() {
+        let (client, server) = UnixStream::pair().unwrap();
+        let mut line = serde_json::to_vec(&kill_req(VERSION)).unwrap();
+        line.push(b'\n');
+        let sender = std::thread::spawn(move || {
+            let (a, b) = line.split_at(10);
+            (&client).write_all(a).unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+            (&client).write_all(b).unwrap();
+            client
+        });
+        let mut h = Hasty(Echo { seen: Vec::new() });
+        handle_conn(server, Peer { pid: 1, uid: 0 }, &mut h).unwrap();
+        drop(sender.join().unwrap());
+        assert_eq!(h.0.seen, vec![kill_req(VERSION)]);
     }
 
     #[test]

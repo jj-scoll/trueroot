@@ -15,7 +15,7 @@ use trueroot_events::{
     Response, ResponseAction,
 };
 
-use super::sock::{Command, Handler, Peer, Request, refused_unread};
+use super::sock::{self, Command, Handler, Peer, Request, refused_unread};
 use super::state::{ActionRecord, Actions};
 use super::target::{self, Refusal};
 use super::{Enumerator, Marks, MemberRec, Signaller, kill, lease, pidfd};
@@ -50,6 +50,8 @@ const NS: u64 = 1_000_000_000;
 /// With `Instant::now()` alone a kill that finished on a tick would say
 /// `partial`, its set never shown settled.
 const TICK_RUN: Duration = Duration::from_millis(100);
+/// How long a requester that will be refused may take to send its request.
+const REFUSED_PATIENCE: Duration = Duration::from_millis(100);
 
 /// Makes the signaller for one target session.
 pub type SignallerFor = Box<dyn FnMut(SessionRef) -> Result<Box<dyn Signaller>, String> + Send>;
@@ -233,6 +235,21 @@ impl Executor {
         }
     }
 
+    /// Refuses a requester inside a tagged session, and one whose lineage
+    /// cannot be read.
+    fn check_lineage(&self, pid: u32) -> Result<(), Refusal> {
+        match self.procs.lineage(pid) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Err(Refusal::RequesterExited),
+            Err(e) => Err(Refusal::Unavailable(format!(
+                "reading the requester's lineage: {e}"
+            ))),
+            Ok(Some(l)) if l.tags | l.child_tags | l.orphan_of != 0 => {
+                Err(Refusal::TaggedRequester)
+            }
+            Ok(_) => Ok(()),
+        }
+    }
+
     /// Fills `r` for a dry run, or says why the request is refused.
     fn answer(&mut self, req: &Request, peer: Peer, r: &mut Response) -> Result<(), Refusal> {
         let dry = !self.enabled || req.dry_run;
@@ -243,18 +260,7 @@ impl Executor {
         if self.enumerator.is_none() {
             return Err(Refusal::Unavailable("no sensor (Tx)".into()));
         }
-        match self.procs.lineage(peer.pid) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(Refusal::RequesterExited),
-            Err(e) => {
-                return Err(Refusal::Unavailable(format!(
-                    "reading the requester's lineage: {e}"
-                )));
-            }
-            Ok(Some(l)) if l.tags | l.child_tags | l.orphan_of != 0 => {
-                return Err(Refusal::TaggedRequester);
-            }
-            Ok(_) => {}
-        }
+        self.check_lineage(peer.pid)?;
         if req.cmd.on_session() {
             let s = target_of(&*self.procs, &self.boot_id, req)?;
             // Zero and the daemon's own session are refused before listing.
@@ -684,6 +690,14 @@ impl Handler for Executor {
         Executor::handle(self, req, peer)
     }
 
+    fn patience(&self, peer: Peer) -> Duration {
+        if peer.uid == 0 && self.check_lineage(peer.pid).is_ok() {
+            sock::READ_TIMEOUT
+        } else {
+            REFUSED_PATIENCE
+        }
+    }
+
     fn tick(&mut self) {
         Executor::tick(self);
     }
@@ -953,6 +967,30 @@ mod tests {
             Phase::Refused,
             "an unreadable requester is not trusted"
         );
+    }
+
+    /// A tagged requester is refused whatever it asks, so it does not get to
+    /// keep the thread from the others; nor does one whose lineage cannot be
+    /// read.
+    #[test]
+    fn a_requester_that_will_be_refused_is_hardly_waited_for() {
+        let wait = |uid: u32, l: L| {
+            let r = rig_with(true, false, 3, HashMap::from([(5150, l)]));
+            Handler::patience(&r.x, Peer { pid: 5150, uid })
+        };
+        let other = SessionRef { root_tgid: 77, ..T };
+        let honest = wait(0, L::Is(None));
+        assert!(honest >= Duration::from_secs(1), "{honest:?}");
+        for (what, got) in [
+            ("tagged", wait(0, L::Is(Some(lineage(1, 0, 0, other))))),
+            ("child tags", wait(0, L::Is(Some(lineage(0, 4, 0, ZERO))))),
+            ("orphan", wait(0, L::Is(Some(lineage(0, 0, 9, ZERO))))),
+            ("gone", wait(0, L::Gone)),
+            ("unreadable", wait(0, L::Err)),
+            ("not root", wait(1000, L::Is(None))),
+        ] {
+            assert!(got <= Duration::from_millis(100), "{what}: {got:?}");
+        }
     }
 
     #[test]

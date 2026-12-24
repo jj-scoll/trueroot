@@ -18,10 +18,11 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 
-use trueroot_common::maps;
+use trueroot_common::{config_idx, maps};
 use trueroot_events::{Event, Tamper};
 
 use super::coverage::{coverage, is_coverage};
+use super::policy::{POLICY_DIR, remove_dir, write};
 use super::{LEGS, Scenario, T1_LEGS, T2_LEGS};
 use crate::ctx::{CONFIG_PATH, Ctx, DaemonGuard, PIN_ROOT, STATUS_PATH, wait_until};
 
@@ -112,7 +113,8 @@ pub const SCENARIOS: &[Scenario] = &[
 /// Loading under QEMU on the 5.14 leg takes a few seconds; leave headroom.
 pub(crate) const READY: Duration = Duration::from_secs(60);
 /// After the last link to a program goes, the kernel frees it after an RCU
-/// grace period, so a count can lag the unpin briefly.
+/// grace period, so a count can lag the unpin briefly. Many at once go one
+/// after another: 36 took 3.4 s on ubuntu2404. See [`settle`].
 const SETTLE: Duration = Duration::from_secs(5);
 /// `heartbeat_timeout_s` for the scenarios that run `watchdog --once` after
 /// killing the daemon: the config's load-time minimum (three missed 1 s beats).
@@ -151,7 +153,7 @@ pub(crate) fn fresh() -> Result<()> {
     )
 }
 
-fn remove_file_if_present(p: &Path) -> Result<()> {
+pub(super) fn remove_file_if_present(p: &Path) -> Result<()> {
     match fs::remove_file(p) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -239,12 +241,21 @@ fn reasons(status: &serde_json::Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Polls the trueroot program count until `pred` holds or [`SETTLE`] passes.
+/// Polls the trueroot program count until `pred` holds, or it has not fallen
+/// for [`SETTLE`].
 pub(super) fn settle(ctx: &Ctx, pred: impl Fn(usize) -> bool) -> usize {
-    let deadline = Instant::now() + SETTLE;
+    settle_on(|| ctx.trueroot_prog_count(), SETTLE, pred)
+}
+
+/// [`settle`] on any count (the host test's seam).
+fn settle_on(count: impl Fn() -> usize, limit: Duration, pred: impl Fn(usize) -> bool) -> usize {
+    let (mut least, mut since) = (usize::MAX, Instant::now());
     loop {
-        let n = ctx.trueroot_prog_count();
-        if pred(n) || Instant::now() >= deadline {
+        let n = count();
+        if n < least {
+            (least, since) = (n, Instant::now());
+        }
+        if pred(n) || since.elapsed() >= limit {
             return n;
         }
         sleep(Duration::from_millis(50));
@@ -884,6 +895,39 @@ fn start_at_usual_tier(ctx: &Ctx, what: &str, log: &Path) -> Result<DaemonGuard>
     Ok(d)
 }
 
+/// `CONFIG[idx]`, as pinned.
+fn pinned_config(idx: u32) -> Result<u64> {
+    pinned_u64_array(maps::CONFIG)?
+        .get(&idx, 0)
+        .with_context(|| format!("reading CONFIG[{idx}]"))
+}
+
+/// [`start_at_usual_tier`], and what `CONFIG` held is still there: the
+/// daemon did not replace the map, and its policy has a generation above
+/// `generation`, the last one seen, which is then the new one. Alerts name
+/// their rule by it, and an empty map starts again at 1.
+fn start_with_config_kept(
+    ctx: &Ctx,
+    what: &str,
+    log: &Path,
+    generation: &mut u64,
+) -> Result<DaemonGuard> {
+    let d = start_at_usual_tier(ctx, what, log)?;
+    let now = pinned_config(config_idx::POLICY_GEN)?;
+    println!("{what}: policy generation {generation} -> {now}");
+    let text = fs::read_to_string(log).with_context(|| format!("reading {}", log.display()))?;
+    ensure!(
+        !text.contains("trueroot_state_reset: CONFIG"),
+        "{what} replaced the pinned CONFIG; log:\n{text}"
+    );
+    ensure!(
+        now > *generation,
+        "{what} has policy generation {now} after {generation}"
+    );
+    *generation = now;
+    Ok(d)
+}
+
 /// SIGTERM, as `systemctl stop` / `restart` sends it, and a clean exit.
 fn stop_cleanly(mut d: DaemonGuard, what: &str, log: &Path) -> Result<()> {
     let st = d.sigterm_and_wait(Duration::from_secs(20))?;
@@ -894,6 +938,15 @@ fn stop_cleanly(mut d: DaemonGuard, what: &str, log: &Path) -> Result<()> {
         "{what} panicked; see its log above"
     );
     Ok(())
+}
+
+/// `POLICY_SEL[0]`: 0 while policy set A is live, 1 while B is.
+fn live_policy_set() -> Result<u32> {
+    use aya::maps::{Array, Map, MapData};
+    let data =
+        MapData::from_pin(maps_dir().join(maps::POLICY_SEL)).context("opening POLICY_SEL")?;
+    let sel: Array<_, u32> = Array::try_from(Map::Array(data)).context("POLICY_SEL")?;
+    Ok(sel.get(&0, 0).context("reading POLICY_SEL")? & 1)
 }
 
 /// Runs `/bin/true` `n` times.
@@ -971,10 +1024,31 @@ fn sequenced_without_gap(ctx: &Ctx, what: &str, log: &Path) -> Result<()> {
     Ok(())
 }
 
+/// A file that no tagged process has to open, and a policy that audits it. In
+/// the words of v0.1.0-rc.2, which does not know all of today's.
+const UPGRADE_DECOY: &str = "/var/tmp/trueroot-upgrade/decoy";
+const UPGRADE_DECOY_POLICY: &str = r#"version = 1
+
+[[object_class]]
+id = "decoy"
+hook = "file_open"
+paths = ["/var/tmp/trueroot-upgrade/decoy"]
+
+[[rule]]
+id = "decoy.test"
+object_class = "decoy"
+untagged_paths = ["/var/tmp/trueroot-upgrade/decoy"]
+action = "deny"
+mode = "audit"
+"#;
+
 /// The dogfood upgrade (`deploy/dogfood/setup.sh` step 4: install the new
 /// binary, `systemctl restart`) over the pins of a daemon from before the
 /// `ALERTS` ring, then the downgrade and the upgrade back. Each start must
-/// reach the leg's usual tier and each SIGTERM exit cleanly.
+/// reach the leg's usual tier and each SIGTERM exit cleanly. `CONFIG` is kept
+/// throughout: the policy generation goes on from build to build, and the
+/// decoy count of the earlier build's policy is still there after the
+/// upgrade, which writes only the other set.
 ///
 /// Upgrade: `ALERTS` created and pinned, records stamped, no gap. Downgrade:
 /// the earlier build runs over pins that include `ALERTS` while this build's
@@ -990,19 +1064,35 @@ fn upgrade_over_prev_pins(ctx: &Ctx) -> Result<()> {
     let seq_pin = maps_dir().join(maps::SEQ);
     let alerts_pin = maps_dir().join(maps::ALERTS);
     let log = Path::new("/tmp/trueroot-upgrade.log");
+    let mut generation = 0;
     fresh()?;
 
-    let old = start_at_usual_tier(&prev, "the earlier build", log)?;
+    write(UPGRADE_DECOY, "x\n")?;
+    write(&format!("{POLICY_DIR}/active.toml"), UPGRADE_DECOY_POLICY)?;
+    let old = start_with_config_kept(&prev, "the earlier build", log, &mut generation)?;
     ensure!(
         !alerts_pin.exists(),
         "the earlier build pinned ALERTS: {PREV_BIN} is not from before the ALERTS ring"
     );
     run_true(5)?;
     stop_cleanly(old, "the earlier build", log)?;
+    let decoys = config_idx::UNTAGGED_N_A + live_policy_set()?;
+    ensure!(
+        pinned_config(decoys)? == 1,
+        "the earlier build counts {} decoys, not 1",
+        pinned_config(decoys)?
+    );
+    // From here on each build has its own shipped policy.
+    remove_dir(POLICY_DIR)?;
 
     // Upgrade.
     let what = "this build over the earlier pins";
-    let d = start_at_usual_tier(ctx, what, log)?;
+    let d = start_with_config_kept(ctx, what, log, &mut generation)?;
+    ensure!(
+        pinned_config(decoys)? == 1,
+        "{what}: the decoy count of the earlier policy is {}, not 1",
+        pinned_config(decoys)?
+    );
     ensure!(
         seq_pin.exists() && alerts_pin.exists(),
         "SEQ or ALERTS is not pinned after the upgrade"
@@ -1012,20 +1102,21 @@ fn upgrade_over_prev_pins(ctx: &Ctx) -> Result<()> {
 
     // Downgrade.
     let what = "the earlier build over pins with ALERTS";
-    let old = start_at_usual_tier(&prev, what, log)?;
+    let old = start_with_config_kept(&prev, what, log, &mut generation)?;
     println!("{what}: ALERTS pinned: {}", alerts_pin.exists());
     run_true(5)?;
     stop_cleanly(old, what, log)?;
 
     // And back.
     let what = "this build after the downgrade";
-    let d = start_at_usual_tier(ctx, what, log)?;
+    let d = start_with_config_kept(ctx, what, log, &mut generation)?;
     ensure!(
         seq_pin.exists() && alerts_pin.exists(),
         "SEQ or ALERTS is not pinned after the upgrade back"
     );
     sequenced_without_gap(ctx, what, log)?;
     stop_cleanly(d, what, log)?;
+    remove_dir("/var/tmp/trueroot-upgrade")?;
     fresh()
 }
 
@@ -1033,8 +1124,6 @@ fn upgrade_over_prev_pins(ctx: &Ctx) -> Result<()> {
 /// pinned: the Tx daemon must not beat `HEARTBEAT`, must not write
 /// `CONFIG`, and must remove the old links (logging the fail-open).
 fn core_reject_is_tx_and_unpins_old_links(ctx: &Ctx) -> Result<()> {
-    use trueroot_common::config_idx;
-
     fresh()?;
     let (mut a, _) = start_ready(ctx, "", &[])?;
     let initial = ctx.trueroot_prog_count();
@@ -1179,5 +1268,34 @@ mod tests {
         assert!(!ba.exists(), "boot-assess.json survived the reset");
         // Nothing left to remove is not an error.
         fresh_in(&pins, &status, &ba).unwrap();
+    }
+
+    #[test]
+    fn the_upgrade_policy_counts_one_decoy() {
+        let p = trueroot_policy::parse(UPGRADE_DECOY_POLICY).unwrap();
+        trueroot_policy::check(&p).unwrap();
+        assert_eq!(p.rule[0].untagged_paths, [UPGRADE_DECOY]);
+    }
+
+    #[test]
+    fn settle_waits_for_as_long_as_the_count_falls() {
+        let limit = Duration::from_millis(200);
+        let start = Instant::now();
+        let falling = || 10_usize.saturating_sub((start.elapsed().as_millis() / 60) as usize);
+        assert_eq!(settle_on(falling, limit, |n| n == 0), 0);
+        assert!(start.elapsed() > limit, "the count fell too fast to tell");
+    }
+
+    #[test]
+    fn settle_gives_up_on_a_count_that_does_not_fall() {
+        let limit = Duration::from_millis(200);
+        assert_eq!(settle_on(|| 6, limit, |n| n == 0), 6);
+        // Up and down again is no progress.
+        let calls = std::cell::Cell::new(0);
+        let wavers = || {
+            calls.set(calls.get() + 1);
+            6 + calls.get() % 2
+        };
+        assert!(settle_on(wavers, limit, |n| n == 0) >= 6);
     }
 }

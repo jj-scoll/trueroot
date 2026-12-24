@@ -87,6 +87,9 @@ offsets! {
     OFF_KN_NAME,
     /// `kernfs_node.__parent` (`parent` before 6.15).
     OFF_KN_PARENT,
+    /// `kernfs_node.id` (`u64`): the inode number of its directory
+    /// (self-protection, optional).
+    OFF_KN_ID,
     /// `linux_binprm.mm`: the new image's mm (launch guard, optional).
     OFF_BPRM_MM,
     /// `linux_binprm.p`: the user address of argv in that mm (optional).

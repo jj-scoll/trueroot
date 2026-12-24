@@ -1,9 +1,10 @@
-//! Self-protection (W1 Task 11): twelve LSM hooks that keep a tagged
+//! Self-protection (W1 Task 11): the hooks that keep a tagged
 //! lineage away from the daemon's process, its `/proc` files and its BPF
 //! objects, from unmounting, moving or covering the bpffs that holds its
 //! pins, and from loading kernel code (a tracing BPF program, a module, a
 //! kexec image, a module autoload) that could drop trueroot's events before
-//! userspace sees them. The daemon's files, and the tracefs probe-event
+//! userspace sees them. Its cgroup is guarded too, since freezing that
+//! stops it without a signal. The daemon's files, and the tracefs probe-event
 //! files, are the `trueroot.self` object class
 //! (`trueroot_policy::compile_with`), decided by the policy hooks.
 //!
@@ -14,10 +15,12 @@
 //! one of the daemon's own BPF objects) while `enforcing()` and
 //! enforcement is on, and reports otherwise; a stale heartbeat falls open.
 //!
-//! A lineage with none of them is never refused: every path for it returns
-//! 0. Four of its actions are recorded ([`record_only`]): a module or kexec
-//! load, the load of a [`KERNEL_PROG_TYPES`] program, and a signal that
-//! stops the daemon.
+//! A lineage with none of them is refused one thing, a signal the kernel
+//! would send for a file ([`on_sigio`]): who asked for that cannot be told.
+//! Every other path for it returns 0. Five of its actions are recorded
+//! ([`record_only`]): a module or kexec load, the load of a
+//! [`KERNEL_PROG_TYPES`] program, a signal that stops the daemon, and a move
+//! of the daemon to another cgroup.
 //!
 //! The record, never the verdict, is collapsed: a process repeating one
 //! refusal within `SELF_SEEN_WINDOW_NS` of its record is counted in
@@ -30,23 +33,28 @@ use aya_ebpf::helpers::generated::{
 };
 use core::ffi::c_void;
 use trueroot_common::{
-    KIND_SELF_PROTECTION, RawSelfProtection, SELF_RECORD_ONLY_BUDGET, SELF_SEEN_WINDOW_NS, SelfId,
-    SelfSeen, SelfSeenKey, TaskLineage, config_idx, drop_idx, self_flag, self_guarded, self_hook,
-    self_kind, self_proc, self_refuses, self_signal_stops,
+    DAEMON_CGROUP_LEVELS, KIND_SELF_PROTECTION, RawSelfProtection, SELF_RECORD_ONLY_BUDGET,
+    SELF_SEEN_WINDOW_NS, SelfId, SelfSeen, SelfSeenKey, TaskLineage, config_idx, drop_idx,
+    self_cgroup, self_flag, self_guarded, self_hook, self_kind, self_proc, self_refuses,
+    self_signal_stops,
 };
 
 use crate::events::{count_drop, fill_header, reserve_alert};
 use crate::lineage::{EMPTY, lineage_get};
-use crate::maps::{SELF_IDS, SELF_SEEN, config, enforcing};
+use crate::maps::{DAEMON_CGROUP, SELF_IDS, SELF_SEEN, config, enforcing};
 use crate::offsets::{
-    OFF_BPF_MAP_ID, OFF_BPF_PROG_AUX, OFF_BPF_PROG_AUX_ID, OFF_CRED_EUID, OFF_DENTRY_NAME,
-    OFF_FILE_DENTRY, OFF_FILE_INODE, OFF_FILE_MODE, OFF_INODE_SB, OFF_PATH_DENTRY, OFF_PID_TASKS,
-    OFF_PROC_INODE_PID, OFF_PROC_INODE_VFS, OFF_SB_DEV, OFF_SB_MAGIC, OFF_TASK_CRED,
-    OFF_TASK_PID_LINKS, OFF_VFSMOUNT_SB, dentry_key, off, rd, tgid_of,
+    OFF_BPF_MAP_ID, OFF_BPF_PROG_AUX, OFF_BPF_PROG_AUX_ID, OFF_CGROUP_KN, OFF_CRED_EUID,
+    OFF_CSS_SET_DFL_CGRP, OFF_DENTRY_INODE, OFF_DENTRY_NAME, OFF_DENTRY_PARENT, OFF_FILE_DENTRY,
+    OFF_FILE_INODE, OFF_FILE_MODE, OFF_INODE_INO, OFF_INODE_SB, OFF_KN_ID, OFF_KN_PARENT,
+    OFF_PATH_DENTRY, OFF_PID_TASKS, OFF_PROC_INODE_PID, OFF_PROC_INODE_VFS, OFF_SB_DEV,
+    OFF_SB_MAGIC, OFF_TASK_CGROUPS, OFF_TASK_CRED, OFF_TASK_PID_LINKS, OFF_VFSMOUNT_SB, dentry_key,
+    off, rd, tgid_of,
 };
+use crate::policy::launder;
 
 const EPERM: i32 = 1;
 const ENOENT: i32 = 2;
+const SIGIO: u32 = 29;
 /// `effective` values, as `RawPolicyMatch.effective`.
 const EFF_AUDIT: u32 = 0;
 const EFF_DENIED: u32 = 1;
@@ -301,6 +309,18 @@ fn record_only(act: &Act) {
     act.record(&key);
 }
 
+/// What a refusal comes to now.
+#[inline(always)]
+fn effective_now() -> u32 {
+    if config(config_idx::ENFORCE_ENABLED) != 1 {
+        EFF_AUDIT
+    } else if enforcing() {
+        EFF_DENIED
+    } else {
+        EFF_STALE
+    }
+}
+
 /// The verdict on the current task acting on the daemon: 0 for an unguarded
 /// lineage; otherwise a record (none for [`Rec::Quiet`], or for a repeat
 /// inside the window: [`first_in_window`]) and `-EPERM` while enforcing.
@@ -344,13 +364,7 @@ unsafe fn decide(hook: u32, target: u32, arg: u32, flags: u32, rec: Rec, watched
         // Allowed on every path, and the enforce setting is not read.
         return 0;
     }
-    act.effective = if config(config_idx::ENFORCE_ENABLED) != 1 {
-        EFF_AUDIT
-    } else if enforcing() {
-        EFF_DENIED
-    } else {
-        EFF_STALE
-    };
+    act.effective = effective_now();
     if rec != Rec::Quiet {
         act.record(&act.key(rec == Rec::ById));
     }
@@ -395,6 +409,44 @@ pub unsafe fn on_kill(p: u64, sig: i32) -> i32 {
     let watched = from != d && self_signal_stops(sig);
     // SAFETY: per the function contract.
     unsafe { decide(self_hook::TASK_KILL, d, sig, 0, Rec::Each, watched) }
+}
+
+/// `file_send_sigiotask`: a signal to a thread of the daemon because a file
+/// somebody pointed at it (`F_SETOWN`) became ready. The kernel checks only
+/// the credentials that set the owner, and sends it from whatever runs when
+/// the file becomes ready: a kernel worker for a terminal, any process for a
+/// device interrupt. So every one is refused, whatever the lineage, and the
+/// record names the process it was sent from. The daemon asks for none.
+///
+/// # Safety
+/// `p` must be the hook's `struct task_struct *`; LSM program only.
+#[inline(always)]
+pub unsafe fn on_sigio(p: u64, sig: i32) -> i32 {
+    let d = daemon();
+    if d == 0 || tgid_of(p) != d {
+        return 0;
+    }
+    // SAFETY: no arguments; LSM programs may call it.
+    let task = unsafe { bpf_get_current_task_btf() };
+    // SAFETY: a `bpf_get_current_task_btf` pointer, as `lineage_get` needs;
+    // a non-null lineage pointer is valid for this program run.
+    let l = unsafe { lineage_get(task).map_or(EMPTY, |p| *p) };
+    let act = Act {
+        task: task as u64,
+        l: &l,
+        hook: self_hook::FILE_SEND_SIGIOTASK,
+        target: d,
+        // 0 is `F_SETSIG`'s default.
+        arg: if sig == 0 { SIGIO } else { sig as u32 },
+        flags: 0,
+        effective: effective_now(),
+    };
+    act.record(&act.key(false));
+    if act.effective == EFF_DENIED {
+        -EPERM
+    } else {
+        0
+    }
 }
 
 /// `ptrace_access_check`: any mode against the daemon (ptrace, and the
@@ -563,6 +615,8 @@ pub unsafe fn on_kernel_load_data(id: u32) -> i32 {
 
 /// `PROC_SUPER_MAGIC`: `s_magic` of every procfs superblock.
 const PROC_SUPER_MAGIC: u64 = 0x9fa0;
+/// `CGROUP2_SUPER_MAGIC`: the same of cgroup v2.
+const CGROUP2_SUPER_MAGIC: u64 = 0x6367_7270;
 /// `FMODE_WRITE` in `file.f_mode`.
 const FMODE_WRITE: u32 = 0x2;
 /// `RawSelfProtection.arg` of a `move_mount`: which side is on the pins'
@@ -639,24 +693,24 @@ pub unsafe fn on_sb_mount(path: u64, flags: u64) -> i32 {
     unsafe { verdict(self_hook::SB_MOUNT, dev, flags as u32, 0, Rec::Each) }
 }
 
-/// The 1-based [`self_proc::NAMES`] index of `file`'s name; 0 for none.
+/// `file`'s name as [`self_proc::key`] has it; zeros when it has none.
 #[inline(always)]
-fn proc_name_index(file: u64) -> u32 {
+fn name_key(file: u64) -> [u64; 2] {
     let dentry = rd::<u64>(file, &OFF_FILE_DENTRY).unwrap_or(0);
     let name = rd::<u64>(dentry, &OFF_DENTRY_NAME).unwrap_or(0);
     if name == 0 {
-        return 0;
+        return [0; 2];
     }
     let mut buf = [0u8; 16];
     // SAFETY: `buf` is 16 bytes; the helper validates `name` and writes at
     // most 15 bytes and a NUL, leaving the rest zero.
     let n = unsafe { bpf_probe_read_kernel_str(buf.as_mut_ptr().cast(), 16, name as *const _) };
     if n <= 0 {
-        return 0;
+        return [0; 2];
     }
     // bpfel: the bytes in two little-endian words, as `self_proc::key`.
     // SAFETY: both types are 16 plain bytes.
-    self_proc::index(unsafe { core::mem::transmute::<[u8; 16], [u64; 2]>(buf) })
+    unsafe { core::mem::transmute::<[u8; 16], [u64; 2]>(buf) }
 }
 
 /// `file_open`: an open of a `/proc/<pid>/` or `/proc/<pid>/task/<tid>/`
@@ -695,13 +749,164 @@ pub unsafe fn on_proc_file_open(file: u64) -> i32 {
         return 0;
     }
     let write = rd::<u32>(file, &OFF_FILE_MODE).unwrap_or(0) & FMODE_WRITE != 0;
-    let idx = proc_name_index(file);
+    let idx = self_proc::index(name_key(file));
     if idx == 0 && !write {
         return 0;
     }
-    let arg = if write { idx | self_proc::WRITE } else { idx };
+    let mut arg = if write { idx | self_proc::WRITE } else { idx };
+    // One state for the verifier, not one per file name. A failed copy
+    // loses the name in the record, not the refusal.
+    // SAFETY: a value of this program's stack.
+    unsafe { launder(&raw mut arg) };
     // SAFETY: per the function contract.
     unsafe { verdict(self_hook::PROC_FILE_OPEN, d, arg, 0, Rec::Each) }
+}
+
+/// `DAEMON_CGROUP[level]`, 0 when unset.
+#[inline(always)]
+fn daemon_cgroup(level: u32) -> u64 {
+    DAEMON_CGROUP.get(level).copied().unwrap_or(0)
+}
+
+/// How far above the daemon's own cgroup the directory with inode number
+/// `ino` is: 0 for its own; `None` for any other directory.
+#[inline(always)]
+fn daemon_cgroup_level(ino: u64) -> Option<u32> {
+    let mut level = 0;
+    while level < DAEMON_CGROUP_LEVELS {
+        let at = daemon_cgroup(level);
+        if at == 0 {
+            return None;
+        }
+        if at == ino {
+            return Some(level);
+        }
+        level += 1;
+    }
+    None
+}
+
+/// Whether the cgroup directory `dentry` is below the daemon's own cgroup. A
+/// single thread can only be moved to a cgroup there.
+#[inline(always)]
+fn below_daemon_cgroup(mut dentry: u64) -> bool {
+    let own = daemon_cgroup(0);
+    let mut up = 0;
+    while own != 0 && up < DAEMON_CGROUP_LEVELS {
+        dentry = rd::<u64>(dentry, &OFF_DENTRY_PARENT).unwrap_or(0);
+        let inode = rd::<u64>(dentry, &OFF_DENTRY_INODE).unwrap_or(0);
+        if rd::<u64>(inode, &OFF_INODE_INO) == Some(own) {
+            return true;
+        }
+        up += 1;
+    }
+    false
+}
+
+/// `file_open`: an open for writing of a control file that acts on the
+/// daemon, in its own cgroup or in one above it (a freeze, a kill or a limit
+/// there reaches everything below), or on a thread of it, in a cgroup below.
+/// Above its own, the files a container tool writes for its own cgroups stay
+/// open to it ([`self_cgroup::OPEN_ABOVE`]). One below counts as its own.
+///
+/// # Safety
+/// `file` must be the hook's `struct file *`; LSM program only.
+#[inline(always)]
+pub unsafe fn on_cgroup_file_open(file: u64) -> i32 {
+    if rd::<u32>(file, &OFF_FILE_MODE).unwrap_or(0) & FMODE_WRITE == 0 {
+        return 0;
+    }
+    let d = daemon();
+    if d == 0 {
+        return 0;
+    }
+    let inode = rd::<u64>(file, &OFF_FILE_INODE).unwrap_or(0);
+    let sb = rd::<u64>(inode, &OFF_INODE_SB).unwrap_or(0);
+    if rd::<u64>(sb, &OFF_SB_MAGIC) != Some(CGROUP2_SUPER_MAGIC) {
+        return 0;
+    }
+    let dentry = rd::<u64>(file, &OFF_FILE_DENTRY).unwrap_or(0);
+    let dir = rd::<u64>(dentry, &OFF_DENTRY_PARENT).unwrap_or(0);
+    let inode = rd::<u64>(dir, &OFF_DENTRY_INODE).unwrap_or(0);
+    let level = match daemon_cgroup_level(rd::<u64>(inode, &OFF_INODE_INO).unwrap_or(0)) {
+        Some(level) => level,
+        None if below_daemon_cgroup(dir) => 0,
+        None => return 0,
+    };
+    let idx = self_cgroup::index(name_key(file));
+    if level > 0 && idx != 0 && idx <= self_cgroup::OPEN_ABOVE {
+        return 0;
+    }
+    let mut arg = idx | level << self_cgroup::LEVEL_SHIFT;
+    // As in `on_proc_file_open`: one state, not one per name and level.
+    // SAFETY: a value of this program's stack.
+    unsafe { launder(&raw mut arg) };
+    // SAFETY: per the function contract.
+    unsafe { verdict(self_hook::CGROUP_FILE_OPEN, d, arg, 0, Rec::Each) }
+}
+
+/// `cgroup_attach_task`: the daemon (`whole`), or one thread of it, was moved
+/// to another cgroup. `DAEMON_CGROUP` follows the whole daemon, so the
+/// guard on the control files does; a thread's cgroup is below and guarded
+/// there. The move is recorded. A tracepoint after the fact refuses nothing.
+/// A move in a v1 hierarchy leaves the v2 cgroup, read here, as it was.
+///
+/// # Safety
+/// `p` must be the tracepoint's `struct task_struct *`.
+#[inline(always)]
+pub unsafe fn on_cgroup_move(p: u64, whole: bool) {
+    let d = daemon();
+    if d == 0 || tgid_of(p) != d {
+        return;
+    }
+    let css = rd::<u64>(p, &OFF_TASK_CGROUPS).unwrap_or(0);
+    let cgrp = rd::<u64>(css, &OFF_CSS_SET_DFL_CGRP).unwrap_or(0);
+    let mut kn = rd::<u64>(cgrp, &OFF_CGROUP_KN).unwrap_or(0);
+    let mut moved = false;
+    let mut level = 0;
+    while level < DAEMON_CGROUP_LEVELS {
+        // The root has no parent, and ends the list.
+        let parent = rd::<u64>(kn, &OFF_KN_PARENT).unwrap_or(0);
+        let id = if parent == 0 {
+            0
+        } else {
+            rd::<u64>(kn, &OFF_KN_ID).unwrap_or(0)
+        };
+        if let Some(slot) = DAEMON_CGROUP.get_ptr_mut(level) {
+            // SAFETY: a value of a pinned array map, valid for this run.
+            unsafe {
+                moved |= level == 0 && *slot != id;
+                if whole {
+                    *slot = id;
+                }
+            }
+        }
+        kn = parent;
+        level += 1;
+    }
+    if !moved {
+        return;
+    }
+    // SAFETY: no arguments; tracing programs may call it.
+    let task = unsafe { bpf_get_current_task_btf() };
+    // SAFETY: a `bpf_get_current_task_btf` pointer, as `lineage_get` needs;
+    // a non-null lineage pointer is valid for this program run.
+    let l = unsafe { lineage_get(task).map_or(EMPTY, |p| *p) };
+    let guarded = self_guarded(l.tags);
+    let act = Act {
+        task: task as u64,
+        l: &l,
+        hook: self_hook::CGROUP_ATTACH_TASK,
+        target: d,
+        arg: 0,
+        flags: if guarded { 0 } else { self_flag::RECORD_ONLY },
+        effective: EFF_AUDIT,
+    };
+    if guarded {
+        act.record(&act.key(false));
+    } else {
+        record_only(&act);
+    }
 }
 
 /// `kernel_module_request`: a module autoload (`request_module`: a netdev
