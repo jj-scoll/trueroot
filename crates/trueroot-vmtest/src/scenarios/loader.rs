@@ -112,7 +112,8 @@ pub const SCENARIOS: &[Scenario] = &[
 /// Loading under QEMU on the 5.14 leg takes a few seconds; leave headroom.
 pub(crate) const READY: Duration = Duration::from_secs(60);
 /// After the last link to a program goes, the kernel frees it after an RCU
-/// grace period, so a count can lag the unpin briefly.
+/// grace period, so a count can lag the unpin briefly. Many at once go one
+/// after another: 36 took 3.4 s on ubuntu2404. See [`settle`].
 const SETTLE: Duration = Duration::from_secs(5);
 /// `heartbeat_timeout_s` for the scenarios that run `watchdog --once` after
 /// killing the daemon: the config's load-time minimum (three missed 1 s beats).
@@ -239,12 +240,21 @@ fn reasons(status: &serde_json::Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Polls the trueroot program count until `pred` holds or [`SETTLE`] passes.
+/// Polls the trueroot program count until `pred` holds, or it has not fallen
+/// for [`SETTLE`].
 pub(super) fn settle(ctx: &Ctx, pred: impl Fn(usize) -> bool) -> usize {
-    let deadline = Instant::now() + SETTLE;
+    settle_on(|| ctx.trueroot_prog_count(), SETTLE, pred)
+}
+
+/// [`settle`] on any count (the host test's seam).
+fn settle_on(count: impl Fn() -> usize, limit: Duration, pred: impl Fn(usize) -> bool) -> usize {
+    let (mut least, mut since) = (usize::MAX, Instant::now());
     loop {
-        let n = ctx.trueroot_prog_count();
-        if pred(n) || Instant::now() >= deadline {
+        let n = count();
+        if n < least {
+            (least, since) = (n, Instant::now());
+        }
+        if pred(n) || since.elapsed() >= limit {
             return n;
         }
         sleep(Duration::from_millis(50));
@@ -1179,5 +1189,27 @@ mod tests {
         assert!(!ba.exists(), "boot-assess.json survived the reset");
         // Nothing left to remove is not an error.
         fresh_in(&pins, &status, &ba).unwrap();
+    }
+
+    #[test]
+    fn settle_waits_for_as_long_as_the_count_falls() {
+        let limit = Duration::from_millis(200);
+        let start = Instant::now();
+        let falling = || 10_usize.saturating_sub((start.elapsed().as_millis() / 60) as usize);
+        assert_eq!(settle_on(falling, limit, |n| n == 0), 0);
+        assert!(start.elapsed() > limit, "the count fell too fast to tell");
+    }
+
+    #[test]
+    fn settle_gives_up_on_a_count_that_does_not_fall() {
+        let limit = Duration::from_millis(200);
+        assert_eq!(settle_on(|| 6, limit, |n| n == 0), 6);
+        // Up and down again is no progress.
+        let calls = std::cell::Cell::new(0);
+        let wavers = || {
+            calls.set(calls.get() + 1);
+            6 + calls.get() % 2
+        };
+        assert!(settle_on(wavers, limit, |n| n == 0) >= 6);
     }
 }
