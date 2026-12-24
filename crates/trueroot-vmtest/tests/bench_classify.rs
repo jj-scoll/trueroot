@@ -364,6 +364,7 @@ fn status_structs_are_destructured_exhaustively() {
         sink_failures: _,
         clock_fallbacks: _,
         live_evicted: _,
+        parents_unchecked: _,
         queue_drops: _,
         queue_dropped_alerts: _,
         ecs: _,

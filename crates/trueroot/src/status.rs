@@ -263,6 +263,10 @@ pub struct PipelineStatus {
     /// executable, the chain and the tag origins; tags and rules are
     /// unaffected.
     pub live_evicted: u64,
+    /// Events whose process has a cached parent that was not looked up in
+    /// `/proc`, because too many came at once. Not a loss: the parent is wrong only when its
+    /// exit record was lost and its pid is in use again.
+    pub parents_unchecked: u64,
     /// Telemetry from the ring buffer dropped because the pipeline queue was
     /// full.
     pub queue_drops: u64,
@@ -299,6 +303,7 @@ impl PipelineStatus {
             sink_failures: s.sink_failures,
             clock_fallbacks: s.clock_fallbacks,
             live_evicted: s.live_evicted,
+            parents_unchecked: s.parents_unchecked,
             queue_drops: 0,
             queue_dropped_alerts: 0,
             ecs: None,

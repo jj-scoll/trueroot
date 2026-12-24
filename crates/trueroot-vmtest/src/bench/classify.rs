@@ -108,6 +108,8 @@ pub const TABLE: &[(&str, Class)] = &[
     ("policy.untagged_entries", Class::Ignore),
     ("pipeline.error", Class::Ignore),
     ("pipeline.clock_fallbacks", Class::Ignore),
+    // A check that was skipped, not an event or a field that is missing.
+    ("pipeline.parents_unchecked", Class::Ignore),
     ("pipeline.ecs.error", Class::Ignore),
     // The next two are recorded as cost, not as loss.
     ("pipeline.ecs.bytes", Class::Ignore),

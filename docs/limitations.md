@@ -2010,12 +2010,19 @@ number. Alerts come first: the oldest queued telemetry makes room for them.
   of this kind is counted in `pipeline.live_evicted` and in the coverage
   event's `userspace_drops.telemetry` (`degraded`). A process that ended and
   made room is not counted, although a child that is still running then lacks
-  its ancestors: a daemon that forked twice has such a parent on every host,
-  and coverage would never be `ok`.
+  its ancestors: the table does not know whether an ended process has a child
+  that runs.
 - **A parent is confirmed before it is believed.** When the exit record of a
   process was lost and its pid is in use again, the start time in `/proc`
-  tells the two apart. At most 1000 parents a second are looked up; past that
-  rate the parent on record is taken as it is.
+  tells the two apart. Two cases are left, and both need that lost record:
+  - At most 1000 parents a second are looked up. Past that rate the parent on
+    record is taken as it is, and counted in `pipeline.parents_unchecked` (in
+    `trueroot status` too; no coverage event, since nearly all of them are
+    right). One process that forked without an exec can use the rate up with
+    file changes or policy matches of its own.
+  - When the later owner of the pid has ended too (a double fork), `/proc`
+    has nobody to compare with, and the former owner is named as the parent.
+    It cannot be told from a parent that has just ended.
 
 ## ECS feed
 

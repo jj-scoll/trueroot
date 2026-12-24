@@ -49,6 +49,8 @@ pub struct PipelineSnapshot {
     pub clock_fallbacks: u64,
     /// See [`EntityCache::live_evicted`].
     pub live_evicted: u64,
+    /// See [`EntityCache::parents_unchecked`].
+    pub parents_unchecked: u64,
     /// Both worker threads are still running. False after [`Pipeline::shutdown`]
     /// and when either thread has died (panicked) while the pipeline is live.
     pub alive: bool,
@@ -61,6 +63,7 @@ pub struct Pipeline {
     sink_failures: Arc<AtomicU64>,
     clock_fallbacks: Arc<AtomicU64>,
     live_evicted: Arc<AtomicU64>,
+    parents_unchecked: Arc<AtomicU64>,
     decoder: JoinHandle<()>,
     writer: JoinHandle<()>,
 }
@@ -125,6 +128,7 @@ impl Pipeline {
         let sink_failures = Arc::new(AtomicU64::new(0));
         let clock_fallbacks = cache.clock_fallbacks();
         let live_evicted = cache.live_evicted();
+        let parents_unchecked = cache.parents_unchecked();
         let events = ev_tx.clone();
         let c = decode.clone();
         let identity = taps.identity.take();
@@ -214,6 +218,7 @@ impl Pipeline {
             sink_failures,
             clock_fallbacks,
             live_evicted,
+            parents_unchecked,
             decoder,
             writer,
         }
@@ -239,6 +244,7 @@ impl Pipeline {
             sink_failures: self.sink_failures.load(Ordering::Relaxed),
             clock_fallbacks: self.clock_fallbacks.load(Ordering::Relaxed),
             live_evicted: self.live_evicted.load(Ordering::Relaxed),
+            parents_unchecked: self.parents_unchecked.load(Ordering::Relaxed),
             alive: !self.decoder.is_finished() && !self.writer.is_finished(),
         }
     }
@@ -255,6 +261,7 @@ impl Pipeline {
             sink_failures,
             clock_fallbacks,
             live_evicted,
+            parents_unchecked,
         } = self;
         drop(tx);
         drop(events);
@@ -269,6 +276,7 @@ impl Pipeline {
             sink_failures: sink_failures.load(Ordering::Relaxed),
             clock_fallbacks: clock_fallbacks.load(Ordering::Relaxed),
             live_evicted: live_evicted.load(Ordering::Relaxed),
+            parents_unchecked: parents_unchecked.load(Ordering::Relaxed),
             alive: false,
         }
     }

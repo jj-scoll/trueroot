@@ -175,6 +175,8 @@ pub struct EntityCache {
     clock_fallbacks: Arc<AtomicU64>,
     /// See [`Self::live_evicted`].
     live_evicted: Arc<AtomicU64>,
+    /// See [`Self::parents_unchecked`].
+    parents_unchecked: Arc<AtomicU64>,
     /// See [`Self::set_running`].
     running: Option<(Box<dyn Procs>, Duration)>,
     /// When [`Self::sweep`] last ran.
@@ -426,6 +428,7 @@ impl EntityCache {
             ns_per_tick: 10_000_000,
             clock_fallbacks: Arc::new(AtomicU64::new(0)),
             live_evicted: Arc::default(),
+            parents_unchecked: Arc::default(),
             running: None,
             swept: None,
             parent_reads: TokenBucket::new(PARENT_READS, PARENT_READS, Instant::now()),
@@ -617,6 +620,13 @@ impl EntityCache {
     /// executable, the chain or the tag origins that were cached.
     pub fn live_evicted(&self) -> Arc<AtomicU64> {
         self.live_evicted.clone()
+    }
+
+    /// Shared count of cached parents that were taken as they are because
+    /// [`PARENT_READS`] was used up. Only one whose exit record was lost and
+    /// whose pid is in use again is wrong.
+    pub fn parents_unchecked(&self) -> Arc<AtomicU64> {
+        self.parents_unchecked.clone()
     }
 
     /// Wall time for a kernel timestamp; falls back to `now_utc` and counts
@@ -878,8 +888,14 @@ impl EntityCache {
     /// Ends the cached parents of the process in `h` whose pid belongs to
     /// another process by now: their exit record was lost, or is still to
     /// come. The new owner need not have a record of its own (a fork without
-    /// lineage has none). Over [`PARENT_READS`] a second, which takes as many
-    /// new processes, the cached parent is trusted unseen.
+    /// lineage has none). Over [`PARENT_READS`] a second the cached parent is
+    /// trusted unseen, and counted. One process that is not in the cache can
+    /// use them up: each of its events asks again.
+    ///
+    /// When nobody has the pid any more, the cached owner is taken to have
+    /// ended just now and stays the parent. That is the common case, a parent
+    /// whose exit record is on its way; a second owner that has ended as well
+    /// looks the same.
     fn confirm_parents(&mut self, h: &EventHeader) {
         if self.running.is_none() {
             return;
@@ -898,6 +914,7 @@ impl EntityCache {
                 continue;
             }
             if !self.parent_reads.take(1, Instant::now()) {
+                self.parents_unchecked.fetch_add(1, Ordering::Relaxed);
                 return;
             }
             let by = self.by_entity.get(&id).and_then(|e| self.ended_by(e));

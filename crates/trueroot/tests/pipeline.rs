@@ -2406,6 +2406,7 @@ fn status_publishes_pipeline_health_and_reads_old_files() {
         sink_failures: 4,
         clock_fallbacks: 5,
         live_evicted: 7,
+        parents_unchecked: 8,
         alive: true,
     };
     let s = PipelineStatus::from_snapshot(&snap);
@@ -2419,7 +2420,8 @@ fn status_publishes_pipeline_health_and_reads_old_files() {
             s.decode_drops.zero_start,
             s.sink_failures,
             s.clock_fallbacks,
-            s.live_evicted
+            s.live_evicted,
+            s.parents_unchecked
         ),
         (2, 6, 4, 5, 7)
     );
@@ -3164,6 +3166,7 @@ fn process_churn_does_not_read_proc_for_every_event() {
         .collect();
     let proc = FakeProc::with(&all);
     c.set_running(Box::new(Proc(proc.clone())), Duration::from_secs(3600));
+    let unchecked = c.parents_unchecked();
     let begun = Instant::now();
     for (pid, tick) in all {
         // Each is the child of the one before.
@@ -3174,6 +3177,9 @@ fn process_churn_does_not_read_proc_for_every_event() {
     let read = proc.read.load(Ordering::Relaxed);
     let most = 64 + 1000 * (2 + begun.elapsed().as_secs());
     assert!(read > 0 && read <= most, "{read} reads, at most {most}");
+    // Every process but the first has a parent in the cache.
+    let unchecked = unchecked.load(Ordering::Relaxed);
+    assert!(read + unchecked >= 19_999, "{read} read, {unchecked} not");
 }
 
 /// A pid passed from G, whose exit record was lost, to a process that only
