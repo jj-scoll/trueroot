@@ -12,6 +12,7 @@
 //! The parser is bounds-checked throughout: malformed BTF is an error,
 //! never a panic.
 
+use std::collections::BTreeSet;
 use std::fmt;
 
 /// One member path, as `[(struct, member), ...]`: the offsets of a nested
@@ -483,9 +484,17 @@ impl RawBtf {
     }
 
     /// Bit offset of `member` in composite type `id`, descending into
-    /// anonymous struct and union members.
-    fn member_bits(&self, id: usize, member: &str, depth: u32) -> Option<u32> {
-        if depth > 8 {
+    /// anonymous struct and union members. `seen` holds the types already
+    /// searched: a type without the member is not searched again, so a type
+    /// that holds itself, or many of another, costs no more than its size.
+    fn member_bits(
+        &self,
+        id: usize,
+        member: &str,
+        depth: u32,
+        seen: &mut BTreeSet<usize>,
+    ) -> Option<u32> {
+        if depth > 8 || !seen.insert(id) {
             return None;
         }
         let p = *self.types.get(id)?;
@@ -501,7 +510,7 @@ impl RawBtf {
             if name_off == 0 {
                 let t = self.resolve(ty as usize)?;
                 if matches!(self.kind(t)?, KIND_STRUCT | KIND_UNION)
-                    && let Some(inner) = self.member_bits(t, member, depth + 1)
+                    && let Some(inner) = self.member_bits(t, member, depth + 1, seen)
                 {
                     return bits.checked_add(inner);
                 }
@@ -522,7 +531,7 @@ impl RawBtf {
             };
             if info & 0xffff != 0
                 && self.name(name) == strukt
-                && let Some(bits) = self.member_bits(id, member, 0)
+                && let Some(bits) = self.member_bits(id, member, 0, &mut BTreeSet::new())
             {
                 if bits % 8 != 0 {
                     return Err(err(format!("{strukt}.{member} is a bitfield")));
@@ -878,6 +887,29 @@ mod tests {
         b.composite(KIND_STRUCT, "outer", &[("", 2, u32::MAX - 7)]);
         let btf = RawBtf::parse(b.build()).unwrap();
         assert!(btf.offset("outer", "a").is_err());
+    }
+
+    /// Neither a struct that holds itself nor one that holds many of the
+    /// next, level after level, makes the search grow without bound.
+    #[test]
+    fn repeated_anonymous_members_are_searched_once() {
+        let mut b = Builder::new();
+        b.composite(KIND_STRUCT, "itself", &[("", 1, 0); 40]);
+        for level in 2..8 {
+            b.composite(KIND_STRUCT, "nest", &[("", level + 1, 0); 40]);
+        }
+        b.composite(KIND_STRUCT, "nest", &[("a", 1, 64)]);
+        let btf = RawBtf::parse(b.build()).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            tx.send((
+                btf.offset("itself", "m").is_err(),
+                btf.offset("nest", "m").is_err(),
+                btf.offset("nest", "a"),
+            ))
+        });
+        let got = rx.recv_timeout(std::time::Duration::from_secs(5));
+        assert_eq!(got, Ok((true, true, Ok(8))));
     }
 
     /// `bpf_iter__task {meta, task @task_bits}`, `bpf_iter_meta {seq @seq_bits}`.
