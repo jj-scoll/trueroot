@@ -2851,6 +2851,25 @@ pub fn selfprot_status(
 /// The time [`write_self_ids`] gives the kernel to free the old links.
 const OLD_LINKS_GONE: Duration = Duration::from_secs(2);
 
+/// The `wait` of [`self_ids::sync`]: a moment each time, false once `at_most`
+/// has gone by since this call. Beats the heartbeat, since the main loop does
+/// not do so yet.
+fn old_links_wait(at_most: Duration, beat: impl Fn()) -> impl FnMut() -> bool {
+    let start = Instant::now();
+    move || {
+        std::thread::sleep(Duration::from_millis(10));
+        beat();
+        let time_left = start.elapsed() < at_most;
+        if !time_left {
+            log::warn!(
+                "self-protection: links of the last daemon are still there \
+                 {at_most:?} after their pins went"
+            );
+        }
+        time_left
+    }
+}
+
 /// Writes the ids of the daemon's maps (read through their pins under
 /// `pins.maps()`), programs and links, and the device of the bpffs holding
 /// the pins ([`pin_fs_id`]), into `SELF_IDS`, and deletes every other key
@@ -2894,17 +2913,8 @@ pub fn write_self_ids(l: &mut Loaded, pins: &PinLayout) -> SelfIds {
     let refused = match map.map(aya::maps::HashMap::try_from) {
         Some(Ok(mut rows)) => {
             let start = Instant::now();
-            let refused = self_ids::sync(&mut rows, &ids, bpf_object_exists, || {
-                std::thread::sleep(Duration::from_millis(10));
-                let time_left = start.elapsed() < OLD_LINKS_GONE;
-                if !time_left {
-                    log::warn!(
-                        "self-protection: links of the last daemon are still there \
-                         {OLD_LINKS_GONE:?} after their pins went"
-                    );
-                }
-                time_left
-            });
+            let wait = old_links_wait(OLD_LINKS_GONE, || drop(l.heartbeat.beat()));
+            let refused = self_ids::sync(&mut rows, &ids, bpf_object_exists, wait);
             log::info!("self-protection: SELF_IDS took {:?}", start.elapsed());
             refused
         }
@@ -5685,6 +5695,19 @@ mod tests {
     /// tables.
     fn rc3_hooks(cfg: &Config) -> usize {
         41 + 3 * usize::from(cfg.fim_enabled) + usize::from(cfg.av_enabled)
+    }
+
+    /// Someone's fd can keep an old link for the whole wait, which is most of
+    /// the shortest `heartbeat_timeout_s`.
+    #[test]
+    fn the_heartbeat_goes_on_while_old_links_are_waited_for() {
+        let beats = std::cell::Cell::new(0);
+        let mut wait = old_links_wait(Duration::from_millis(50), || beats.set(beats.get() + 1));
+        let mut waits = 1;
+        while wait() {
+            waits += 1;
+        }
+        assert_eq!(beats.get(), waits, "beats in {waits} waits");
     }
 
     /// A rollback to 0.1.0-rc.3 fits in `SELF_IDS`. That release inserts its
