@@ -320,6 +320,11 @@ impl World for Kernel<'_, '_> {
     fn progress(&mut self) {
         (self.beat)();
     }
+
+    fn holds(&self, id: Id) -> bool {
+        self.open(id)
+            .is_none_or(|fd| !matches!(self.maps.task.get(fd.as_raw_fd()), Ok(None)))
+    }
 }
 
 #[cfg(test)]

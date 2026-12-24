@@ -359,6 +359,12 @@ impl World for Sim {
     fn progress(&mut self) {
         self.silent_reads.0 = 0;
     }
+
+    /// No step: an exec between this and the read is to seeding as one from
+    /// before both.
+    fn holds(&self, id: Id) -> bool {
+        self.is(id) && self.procs[&id.tgid].lineage.is_some()
+    }
 }
 
 /// init, a shell, `others` more shells, and an agent; returns the agent.
@@ -600,6 +606,56 @@ fn every_process_that_is_read_is_progress() {
     }
     sim.run();
     assert_eq!(sim.silent_reads.1, 1);
+}
+
+/// The agent from before the start runs another catalogued program in its
+/// place, at any step: once it was read as the agent, it keeps that tag.
+#[test]
+fn an_agent_that_execs_after_it_was_read_keeps_its_tag() {
+    let mut kept = 0;
+    for at in 1..=45 {
+        let mut sim = Sim::new();
+        let agent = with_agent(&mut sim, 3);
+        let kid = sim.fork(agent);
+        let read = std::rc::Rc::new(std::cell::Cell::new(false));
+        let seen = read.clone();
+        sim.script = Some(Box::new(move |s, n| {
+            if n == at {
+                seen.set(s.procs[&agent].read);
+                s.exec(agent, BUILD);
+            }
+        }));
+        let stats = sim.run();
+        if read.get() {
+            kept += 1;
+            let both = tags::AGENT | tags::PKG_INSTALL;
+            assert_eq!(sim.tags(agent), both, "at {at}: {stats:?}");
+            // It may have both: its fork is on no record, so it is taken for
+            // a child of what the parent runs now.
+            assert_ne!(sim.tags(kid) & tags::AGENT, 0, "at {at}: {stats:?}");
+        }
+    }
+    assert!(kept > 5, "{kept}");
+}
+
+/// It holds what it inherited when it is read again and found to run
+/// something catalogued itself.
+#[test]
+fn a_process_without_an_exe_at_first_gets_the_tag_of_its_program_too() {
+    let mut sim = Sim::new();
+    let agent = with_agent(&mut sim, 3);
+    let kid = sim.fork(agent);
+    sim.exec(kid, BUILD);
+    sim.procs.get_mut(&kid).unwrap().blank = true;
+    sim.script = Some(Box::new(move |s, n| {
+        // Once it has been read and written.
+        if n == 25 {
+            assert_eq!(s.tags(kid), tags::AGENT);
+            s.procs.get_mut(&kid).unwrap().blank = false;
+        }
+    }));
+    let stats = sim.run();
+    assert_eq!(sim.wrong(), [], "{stats:?}");
 }
 
 /// A child from before the start forks and exits before the walk gets to it:
