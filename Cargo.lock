@@ -1989,6 +1989,7 @@ name = "trueroot-policy"
 version = "0.1.0-rc.3"
 dependencies = [
  "glob",
+ "libc",
  "serde",
  "tempfile",
  "thiserror 2.0.21",

@@ -520,7 +520,8 @@ reported.
   `rails credentials:edit` that makes `master.key`) is not guarded until
   the next apply (`policy apply`, or a daemon restart). The plain names
   above are guarded before they exist, but a class can guard at most 8
-  such names, and the `NAMED` table bounds the homes (G-26).
+  such names in places that only root can write, and the `NAMED` table
+  bounds the homes (G-26).
 - **App config still not covered:** WebLogic's
   `security/SerializedSystemIni.dat`, which lives in the WebLogic domain
   directory, not under a document root (a glob there would need a
@@ -678,12 +679,42 @@ lines (`lineage.burst`). It never denies.
   process cannot do the replacing where the class lists `inode_rename` (the
   `namespace` alias): the rename hook also looks up the file being
   replaced.
-- **An `ObjectInTwoClasses` warning on a credential path is a possible
-  tamper signal.** A process that can write the user's files can run
-  `ln ~/.ssh/id_ed25519 ~/.aws/x`; at the next apply (every
-  `nixos-rebuild switch` reloads it) the key's inode is in two classes and
-  is excluded from both. Coverage `status` does not degrade for it today;
-  a follow-up is planned. Treat the warning as a finding.
+- **A file that two classes reach goes to the class with the better path,
+  and to neither when the paths are equal.** The kernel map holds one class
+  per file. When a policy is applied (every `nixos-rebuild switch` reloads
+  it), the best path is one that only root can change: every directory on it
+  is root's and writable by no one else (or sticky, where the next entry is
+  root's own), and so is every place where it passes a symlink. Next is a
+  path in a directory that others can write. Last is a path through a symlink
+  that others can replace. Directories, and names that do not exist yet, are
+  decided in the same way.
+  - A symlink that others make to a file or directory of root's therefore
+    takes nothing out of root's class, also where that class holds the file
+    only through a directory entry. The class that listed the link does not get
+    the file: `policy check`, the log, `policy.last_error` and the class's
+    coverage `reason` name the first such path and their number, and the
+    class reads `audit` at best.
+  - Two paths of the same kind cancel out: the file is in neither class.
+  - If one of the classes that lost a file has a deny rule, coverage has the
+    tamper kind `object_in_two_classes` and `status` is `degraded`. Treat it
+    as a finding.
+  - A hard link is a name like any other. List `inode_link` (the `namespace`
+    alias has it) in a class over a directory, so that the making of one is
+    recorded, and keep `fs.protected_hardlinks = 1`, the default of the
+    common distributions: users can then hard-link only files they own or can
+    write.
+  - List `file_open` or `inode_link` in a class over directories that users
+    can write.
+  - A very long symlink is not judged by its owner: the file goes to any
+    other class that holds it.
+  - Guard an important file by its path as well, not only by a class's
+    `names`.
+  - If a protected directory in a home, such as `~/.ssh`, is itself a symlink,
+    list the directory it leads to as well; `policy check` and the log name
+    it.
+  - For files below a bind mount, list the mounted directory itself or one
+    below it. The kernel goes on from there in the mount's source, not in the
+    directories above the mount point.
 - **An `except_openers` name that resolves to no executable excepts
   nothing.** Names resolve when a policy is applied, so a program
   installed later is not excepted until the next apply. Each apply logs
@@ -779,8 +810,69 @@ lines (`lineage.burst`). It never denies.
   21 empty homes fit besides it, or 19 with an empty `~/.aws`. Homes with
   those files present use fewer. Each `NAMED` map's locked memory went
   from 16 KiB to 28 KiB on debian12 and from 31 KiB to 61 KiB on alma9.
-  On a host over the limit the apply fails with a map-full error and the
-  previous policy stays loaded; nothing is dropped silently.
+  On a host over the limit the policy still loads, without the names that
+  do not fit (see the next entry).
+- **A policy that does not fit the kernel maps loads without the rest.**
+  Files, directories and names of files that do not exist take a row each
+  in `OBJ_CLASS` (4096), `DIR_CLASS` (1024) and `NAMED` (512). When there
+  are more, rows go in this order: trueroot's own files; what lies outside
+  every home where only root can write; the paths the policy spells out;
+  what its wildcards find; and last the files a class excludes. Within
+  one of these the homes take turns, so one home cannot use up the rows of
+  the others. What more than one home leads to has a turn in each of them,
+  and the first counts.
+  - That does not hold from one of them to the next: what wildcards find in
+    one home can take the rows of files excluded in another, which are then
+    guarded.
+  - The homes are `/root` and those `/etc/passwd` lists for users with a uid
+    of 1000 or more and for the web servers' accounts, wherever they are.
+    Everything else shares the turns of one more home, also the homes of
+    users that only a directory service (LDAP, SSSD) knows.
+  - An excluded file without a row is guarded like the rest of its class,
+    so an ordinary read of it can be recorded, or denied by a rule in
+    enforce.
+  - A file, directory or name without a row is not guarded, unless a
+    directory entry of its class covers it. Its class then reads `audit` in
+    coverage at best, never `enforce`.
+  - Both are reported with one count per class and map: as a warning by
+    `policy check` and in the daemon's log, in `policy.last_error` and in
+    the class's coverage `reason`. Nothing names the files. The count can
+    be too high where a file has more than one name.
+  - A policy that needs more rows than there are for what only root can
+    write is still refused, by `policy check` as by the daemon. 16 rows of
+    each of the three maps are kept for trueroot's own files, so that is
+    more than 4080, 1008 or 496 rows, the last less those its `suffixes`
+    take. A policy within those 16 rows of the limit may have loaded in
+    earlier versions and is refused now.
+  - A name of more than 31 bytes that does not exist cannot be guarded. In
+    a place that only root can write it refuses the policy; elsewhere it is
+    reported in the same way and guarded from the first apply after the
+    file exists.
+  - An `untagged_paths` entry that leads to a file its class does not
+    cover, or that another rule already names, audits nothing. It never
+    refuses the policy: `policy check` prints a warning and
+    `policy.last_error` names the entry.
+- **The time to load a policy grows with the files on the host, without a
+  bound.** Every directory that a wildcard or a directory entry of the
+  policy leads to is read to its end, and most of what matches is looked up
+  on disk.
+  - The daemon keeps its heartbeat while it loads a policy, so over a
+    restart the policy already in force stays so. After a reboot none is in
+    force until the load ends, however long that takes: nothing is denied
+    or recorded by it.
+  - The memory does not grow with the files. Of what a wildcard finds in a
+    home, and of the files a class excludes there, no more is held than the
+    map has rows, for each home and class; the rest is counted. It still
+    grows with the number of homes and classes, with what only root can
+    write, and with a pattern that has a `**` before its last component,
+    which holds the names of all it walks through. The shipped policy has
+    no such pattern.
+  - A daemon that still reaches its `MemoryMax` while it loads is killed,
+    starts again and loads again. With enforcement on, a boot is confirmed
+    only by `boot_assess_good_after_s` of heartbeats after the load. After
+    `boot_assess_max_failed` boots in a row (3 by default) that were not,
+    the daemon only observes until `trueroot enforce rearm`, also once the
+    cause is gone.
 - **The default AGENT rules stay audit.** K3 (`docs/spikes/k3.md`, outcome
   (b)) found 65 legitimate agent opens of these classes in one day, so
   `<class>.agent` rules ship in audit for the records and are not
@@ -998,9 +1090,9 @@ have denied".
   compare in more detail.
 - **Any change to any class makes every rule read as not recorded.** Which
   files a class holds depends on the other classes: a file or directory
-  that two classes reach is in neither, the nearest directory entry of any
-  class takes a file, an exclusion yields to another class's file, and
-  classes claim in id order. A policy that had such an overlap recorded
+  that two classes reach is in one of them or in neither, the nearest
+  directory entry of any class takes a file, an exclusion yields to another
+  class's file, and classes claim in id order. A policy that had such an overlap recorded
   nothing for those files, and a candidate without it would watch them.
   The signatures cannot tell which classes overlapped, so every rule's
   signature covers every class: a candidate that adds, drops or renames a
@@ -1124,9 +1216,10 @@ have denied".
   counter rises on every open that deep on the host. Such a file is never
   in the record and never denied.
 - **The two-class flag covers deny classes only.** `tamper` has
-  `object_in_two_classes` only while one of the two classes has a deny
-  rule (in any mode) in the recording policy. An inode that two classes
-  with only allow rules cancelled out left no record and no flag. A
+  `object_in_two_classes` only while a class that lost a file to the other
+  has a deny rule (in any mode) in the recording policy, or, where both lost
+  it, while one of the two has. An inode that two classes with only allow
+  rules cancelled out left no record and no flag. A
   candidate that adds a deny rule on either class has a signature no
   report lists and exits 1. One that turns the existing allow rule into a
   deny keeps its signature (the action is not in it): if the hard link

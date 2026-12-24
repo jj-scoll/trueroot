@@ -89,8 +89,9 @@ pub struct PolicyStatus {
     /// table. Not written to `status.json`: it decides `launch_guard`.
     #[serde(skip)]
     pub launch_mode: Option<u32>,
-    /// That policy put an inode in two classes, one of them with a deny
-    /// rule (`Warning::ObjectInTwoClasses`): reported as tamper. Not
+    /// Two classes of that policy reached one inode, and one with a deny
+    /// rule does not hold it (`Warning::ObjectInTwoClasses`,
+    /// `Warning::KeptByOtherClass`): reported as tamper. Not
     /// written to `status.json` itself; `tamper` carries it.
     #[serde(skip)]
     pub collision: bool,

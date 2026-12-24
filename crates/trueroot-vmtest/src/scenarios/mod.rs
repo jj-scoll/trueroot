@@ -205,6 +205,8 @@ pub const SLOW: &[(&str, u32)] = &[
     // 242 s at 20,000 execs per arm; 2,000 since, so about a tenth. Estimate.
     ("guard_exec_cost_reported", 25),
     ("egress_enforce_branch_is_gated", 22),
+    // Six loads, most of thousands of files, and three starts. Estimate.
+    ("policy_loads_past_map_capacity", 25),
     ("net_tagged_connect_is_per_event", 21),
 ];
 

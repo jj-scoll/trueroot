@@ -235,6 +235,25 @@ fn named_maps_hold_their_cap() {
     }
 }
 
+/// The compiler keeps a policy to these, so they have to be the maps' own.
+#[test]
+fn policy_maps_hold_what_the_compiler_allows() {
+    use trueroot_common::{DIR_CLASS_MAX, OBJ_CLASS_MAX, OPENERS_MAX, RULES_MAX};
+    let obj = aya_obj::Object::parse(EBPF_OBJ).unwrap();
+    for (map, max) in [
+        ("OBJ_CLASS", OBJ_CLASS_MAX),
+        ("DIR_CLASS", DIR_CLASS_MAX),
+        ("RULES", RULES_MAX),
+        ("OPENERS", OPENERS_MAX),
+    ] {
+        for set in ["A", "B"] {
+            let name = format!("{map}_{set}");
+            let m = obj.maps.get(&name).expect("map missing");
+            assert_eq!(m.max_entries() as usize, max, "{name}");
+        }
+    }
+}
+
 /// Web-runtime slice 4: `WEB_UNITS` holds `WEB_UNITS_MAX` (exe, unit)
 /// rows; `resolve` rejects the rows past it.
 #[test]

@@ -116,7 +116,7 @@ fn catalogue_and_policy_keys_agree() {
         .paths(&[link.to_str().unwrap().to_owned()], &[])
         .objects
         .into_iter()
-        .map(|(_, k)| k)
+        .map(|f| f.key)
         .collect();
     assert_eq!(cat_keys.len(), 1);
     assert_eq!(obj, cat_keys);

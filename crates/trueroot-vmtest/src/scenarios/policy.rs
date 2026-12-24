@@ -11,6 +11,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread::sleep;
@@ -18,9 +19,10 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use trueroot_common::{InodeKey, fsid, tags};
-use trueroot_events::{Effective, Event, Mode, Tag};
+use trueroot_events::{Effective, Event, Mode, ObjectState, Tag};
 use trueroot_policy::Decision;
 
+use super::coverage::{coverage, is_coverage};
 use super::lineage::{
     AGENT, CATALOGUE, EV, LT_NPM, command, copy_exe, entity, exec_by_pid, in_chain,
     install_fixtures, show, spawn_gated, tags as lineage_tags,
@@ -37,6 +39,11 @@ pub const SCENARIOS: &[Scenario] = &[
         "corrupt_policy_keeps_old_maps",
         &[],
         corrupt_policy_keeps_old_maps,
+    ),
+    s(
+        "policy_loads_past_map_capacity",
+        T2_LEGS,
+        policy_loads_past_map_capacity,
     ),
     s(
         "names_that_are_not_utf8_blind_nothing",
@@ -338,6 +345,244 @@ fn corrupt_policy_keeps_old_maps(ctx: &Ctx) -> Result<()> {
         show(&e)
     );
     end(d)
+}
+
+const ROOM_USER: &str = "trueroot-room";
+/// The user's home: on tmpfs, where inode keys are unique (see [`LT_PMSH`]).
+const ROOM: &str = "/run/trueroot-room";
+const ROOM_HOME: &str = "/run/trueroot-room/home";
+/// Root's, and named by the policy.
+const ROOM_KEY_DIR: &str = "/opt/trueroot-room";
+const ROOM_KEY: &str = "/opt/trueroot-room/key";
+/// Files a fill makes, named by number from `ROOM_FIRST` to `ROOM_LAST`:
+/// more than the 4096 rows of `OBJ_CLASS`.
+const ROOM_FILES: u32 = 4200;
+const ROOM_FIRST: u32 = 10_000;
+const ROOM_LAST: u32 = ROOM_FIRST + ROOM_FILES - 1;
+
+/// Members by name and by wildcard in one class, a directory with excluded
+/// files in the other.
+const ROOM_POLICY: &str = r#"version = 2
+
+[[object_class]]
+id = "room-found"
+hook = "file_open"
+paths = ["/opt/trueroot-room/key", "~/found/*"]
+
+[[object_class]]
+id = "room-tree"
+hook = "file_open"
+paths = ["~/tree/"]
+exclude = ["*.pub"]
+
+[[rule]]
+id = "enforce.room-found"
+object_class = "room-found"
+tags = ["AGENT"]
+action = "deny"
+mode = "enforce"
+
+[[rule]]
+id = "enforce.room-tree"
+object_class = "room-tree"
+tags = ["AGENT"]
+action = "deny"
+mode = "enforce"
+"#;
+
+/// A policy that needs more rows than `OBJ_CLASS` holds is in force without
+/// the rest, over a policy already loaded, over an earlier daemon's pinned
+/// maps and into new ones. Named files keep their rows, excluded files give
+/// way first and are then guarded, and `policy check`, `last_error` and
+/// coverage say what was left out.
+fn policy_loads_past_map_capacity(ctx: &Ctx) -> Result<()> {
+    let clean = || -> Result<()> {
+        remove_dir(ROOM)?;
+        remove_dir(ROOM_KEY_DIR)
+    };
+    // What an earlier run that was cut short left.
+    let _ = sh_in("/bin/sh", &format!("userdel {ROOM_USER}"))?;
+    clean()?;
+    let (_, code, err) = sh_in(
+        "/bin/sh",
+        &format!("useradd -M -d {ROOM_HOME} -s /usr/sbin/nologin {ROOM_USER}"),
+    )?;
+    ensure!(code == 0, "useradd exited {code}: {err}");
+    let ran = room_loads(ctx);
+    let (_, code, err) = sh_in("/bin/sh", &format!("userdel {ROOM_USER}"))?;
+    let cleaned = clean();
+    ran?;
+    ensure!(code == 0, "userdel exited {code}: {err}");
+    cleaned
+}
+
+fn room_loads(ctx: &Ctx) -> Result<()> {
+    const CFG: &str = "enforce_enabled = true\n";
+    let passwd = fs::read_to_string("/etc/passwd")?;
+    let user: Vec<&str> = passwd
+        .lines()
+        .map(|l| l.split(':').collect::<Vec<_>>())
+        .find(|f| f[0] == ROOM_USER)
+        .context("no passwd entry for the user just added")?;
+    let (uid, gid): (u32, u32) = (user[2].parse()?, user[3].parse()?);
+    ensure!(uid >= 1000, "{ROOM_USER} has uid {uid}, so no home");
+    for dir in ["found", "tree"] {
+        let dir = format!("{ROOM_HOME}/{dir}");
+        fs::create_dir_all(&dir)?;
+        std::os::unix::fs::chown(&dir, Some(uid), Some(gid))?;
+    }
+    write(ROOM_KEY, "key\n")?;
+    let fill = |dir: &str, suffix: &str| -> Result<()> {
+        let script = format!(
+            "i={ROOM_FIRST}; while [ $i -le {ROOM_LAST} ]; do \
+             : > $i{suffix} || exit 1; i=$((i+1)); done"
+        );
+        let status = command(&["/bin/sh", "-c", &script])
+            .current_dir(format!("{ROOM_HOME}/{dir}"))
+            .uid(uid)
+            .gid(gid)
+            .status()?;
+        ensure!(status.success(), "filling {dir} exited {status}");
+        let n = fs::read_dir(format!("{ROOM_HOME}/{dir}"))?.count();
+        ensure!(n == ROOM_FILES as usize, "{dir} holds {n} files");
+        Ok(())
+    };
+
+    // Everything fits: both classes read enforce, or the rest says nothing.
+    let mut d = begin(ctx, CFG, Some(ROOM_POLICY))?;
+    let g = room_generation(ctx, "start")?;
+    room_guarded(ctx, "start", g, &[])?;
+    let file = format!("{WORK}/room.toml");
+    write(&file, ROOM_POLICY)?;
+
+    // Over the policy in force: excluded files alone are too many.
+    fill("tree", ".pub")?;
+    let g = apply(ctx, &file)?;
+    room_guarded(ctx, "excluded files", g, &["room-tree"])?;
+
+    // Then members as well. The second load refills a set that was full.
+    fill("found", "")?;
+    for when in ["members", "members again"] {
+        let g = apply(ctx, &file)?;
+        room_guarded(ctx, when, g, &["room-found", "room-tree"])?;
+    }
+    let out = ctx.trueroot_cli(&["policy", "check", &file]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    ensure!(
+        out.status.success()
+            && stderr.contains("object(s) did not fit")
+            && stderr.contains("excluded file(s) did not fit"),
+        "policy check exited {}: {stderr}",
+        out.status
+    );
+
+    // At start: over the maps the last daemon left pinned, then without
+    // them, as after a reboot.
+    for (when, pinned) in [("restart", true), ("first load", false)] {
+        d.sigterm_and_wait(Duration::from_secs(20))?;
+        if !pinned {
+            fresh()?;
+        }
+        d = start_ready(ctx, CFG, &[])?.0;
+        let g = room_generation(ctx, when)?;
+        room_guarded(ctx, when, g, &["room-found", "room-tree"])?;
+    }
+    end(d)
+}
+
+fn room_generation(ctx: &Ctx, when: &str) -> Result<u64> {
+    let policy = ctx.status_json()?["policy"].take();
+    println!("{when}: policy {policy}");
+    policy["generation"]
+        .as_u64()
+        .filter(|g| *g > 0)
+        .with_context(|| format!("{when}: no policy in force: {policy}"))
+}
+
+/// Checks generation `g`, which left out rows of the classes `cut`, by what
+/// is reported and by what an agent can read.
+fn room_guarded(ctx: &Ctx, when: &str, g: u64, cut: &[&str]) -> Result<()> {
+    let policy = ctx.status_json()?["policy"].take();
+    let error = policy["last_error"].as_str().unwrap_or_default();
+    ensure!(
+        policy["generation"].as_u64() == Some(g),
+        "{when}: want generation {g}: {policy}"
+    );
+    let e = ctx
+        .wait_event(
+            |e| is_coverage(e) && coverage(e).is_some_and(|c| c.policy_generation == g),
+            EV,
+        )
+        .with_context(|| format!("{when}: coverage of generation {g}"))?;
+    let c = coverage(&e).context("coverage event without coverage")?;
+    let left_out = |class: &str| cut.contains(&class);
+    // Without their rows members may be unguarded; excluded files are not.
+    let members = (
+        "room-found",
+        "object(s) did not fit and may be unguarded",
+        if left_out("room-found") {
+            ObjectState::Audit
+        } else {
+            ObjectState::Enforce
+        },
+    );
+    let excluded = (
+        "room-tree",
+        "excluded file(s) did not fit and are guarded as members",
+        ObjectState::Enforce,
+    );
+    for (class, what, state) in [members, excluded] {
+        let o = c.objects.iter().find(|o| o.class == class);
+        println!("{when}: {o:?}");
+        ensure!(
+            o.is_some_and(|o| o.state == state && o.reason.contains(what) == left_out(class)),
+            "{when}: want {class} {state:?} in coverage: {o:?}"
+        );
+        ensure!(
+            error.contains(what) == left_out(class) && error.contains(class) == left_out(class),
+            "{when}: {class} in last_error: {error:?}"
+        );
+    }
+
+    let read = |path: &str, denied: bool| -> Result<()> {
+        let (_, code, err) = sh_in(AGENT, &format!("cat {path} >/dev/null; exit $?"))?;
+        let as_wanted = if denied {
+            code != 0 && err.contains("Permission denied")
+        } else {
+            code == 0
+        };
+        ensure!(
+            as_wanted,
+            "{when}: cat {path} exited {code}, want denied {denied}: {err}"
+        );
+        Ok(())
+    };
+    read(ROOM_KEY, true)?;
+    ctx.wait_event(
+        |e| {
+            is_policy(e)
+                && file_path(e) == Some(ROOM_KEY)
+                && rule_id(e) == Some("enforce.room-found")
+                && effective(e) == Some(Effective::Denied)
+                && generation(e) == Some(g)
+        },
+        EV,
+    )
+    .with_context(|| format!("{when}: denial of {ROOM_KEY} under generation {g}"))?;
+    // Rows go by path: the first file has one, the last does not.
+    if left_out("room-tree") {
+        // With the members in, no excluded file has a row left.
+        read(
+            &format!("{ROOM_HOME}/tree/{ROOM_FIRST}.pub"),
+            left_out("room-found"),
+        )?;
+        read(&format!("{ROOM_HOME}/tree/{ROOM_LAST}.pub"), true)?;
+    }
+    if left_out("room-found") {
+        read(&format!("{ROOM_HOME}/found/{ROOM_FIRST}"), true)?;
+        read(&format!("{ROOM_HOME}/found/{ROOM_LAST}"), false)?;
+    }
+    Ok(())
 }
 
 const SWAP_OTHER: &str = "/var/tmp/trueroot-policy/other";
@@ -1489,4 +1734,55 @@ fn daemon_has_no_inet_sockets(ctx: &Ctx) -> Result<()> {
         );
     }
     end(d)
+}
+
+#[cfg(test)]
+mod tests {
+    use trueroot_common::CLASS_EXCLUDED;
+    use trueroot_policy::{FsResolver, compile, parse};
+
+    use super::*;
+
+    /// What `policy_loads_past_map_capacity` expects of each fill, without
+    /// the kernel.
+    #[test]
+    fn room_policy_leaves_out_the_last_files_of_a_fill() {
+        let t = tempfile::tempdir().unwrap();
+        let home = t.path().join("home");
+        let fill = |dir: &str, suffix: &str| {
+            fs::create_dir_all(home.join(dir)).unwrap();
+            for i in ROOM_FIRST..=ROOM_LAST {
+                fs::write(home.join(format!("{dir}/{i}{suffix}")), "").unwrap();
+            }
+        };
+        let load = || {
+            let r = FsResolver::new(vec![home.clone()]).unwrap();
+            let c = compile(&parse(ROOM_POLICY).unwrap(), &r).unwrap();
+            let warnings: Vec<String> = c.warnings.iter().map(ToString::to_string).collect();
+            let row = |file: String| {
+                let path = home.join(file);
+                let key = c.obj_paths.iter().find(|(_, p)| *p == path)?.0;
+                c.obj_class.iter().find(|(k, _)| *k == key).map(|r| r.1)
+            };
+            let rows = [
+                row(format!("tree/{ROOM_FIRST}.pub")),
+                row(format!("tree/{ROOM_LAST}.pub")),
+                row(format!("found/{ROOM_FIRST}")),
+                row(format!("found/{ROOM_LAST}")),
+            ];
+            (warnings.join("\n"), rows)
+        };
+
+        fill("tree", ".pub");
+        let (warnings, rows) = load();
+        assert_eq!(rows, [Some(CLASS_EXCLUDED), None, None, None]);
+        assert!(!warnings.contains("object(s) did not fit"), "{warnings}");
+        assert!(warnings.contains("excluded file(s) did not fit"));
+
+        fill("found", "");
+        let (warnings, rows) = load();
+        assert_eq!(rows, [None, None, Some(1), None]);
+        assert!(warnings.contains("object(s) did not fit"), "{warnings}");
+        assert!(warnings.contains(&format!("{ROOM_FILES} excluded file(s) did not fit")));
+    }
 }

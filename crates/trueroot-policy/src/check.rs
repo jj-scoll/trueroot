@@ -58,7 +58,17 @@ pub enum CheckError {
     ReservedClassId,
     #[error("rule id {SELF_RULE} is reserved")]
     ReservedRuleId,
+    /// From `compile`: rows the policy needs in a map for what only root can
+    /// add. Rows for anything else are left out instead
+    /// ([`Warning::LeftOut`]).
+    #[error("the policy takes {count} rows of the kernel map {map}, which has room for {max}")]
+    TooManyRows {
+        map: &'static str,
+        count: usize,
+        max: usize,
+    },
     /// From `compile`: only files that do not exist are guarded by name.
+    /// Counts those that only root could create.
     #[error(
         "class {class} names {count} files that do not exist; at most {max} are guarded by name"
     )]
@@ -144,25 +154,6 @@ pub enum CheckError {
     UntaggedPathNotExplicit { rule: String, path: String },
     #[error("{count} untagged_paths in all; the kernel holds at most {max}")]
     TooManyUntaggedPaths { count: usize, max: usize },
-    /// From `compile`: a decoy must be a regular file the rule's own class
-    /// covers, so that `policy check` and coverage describe it.
-    #[error(
-        "rule {rule:?} untagged_paths entry {path:?} is not a file object_class {class:?} covers"
-    )]
-    UntaggedPathOutsideClass {
-        rule: String,
-        path: String,
-        class: String,
-    },
-    /// From `compile`: the kernel map holds one rule per decoy inode.
-    #[error(
-        "untagged_paths entry {path:?} names a file rule {first:?} already names (rule {second:?})"
-    )]
-    UntaggedPathInTwoRules {
-        path: String,
-        first: String,
-        second: String,
-    },
     #[error("object_class {class:?} has {count} rules; the kernel holds at most {max} per class")]
     TooManyRules {
         class: String,
@@ -250,10 +241,16 @@ pub enum Warning {
         rules: Vec<String>,
     },
     #[error(
-        "object_class {class:?}: {path:?} resolves outside its home; skipped (a symlink \
-         out of a user-writable home could add any file to the class)"
+        "object_class {class:?}: {path:?}{} resolves outside its home; skipped (a symlink \
+         out of a user-writable home could add any file to the class)",
+        others(*.count)
     )]
-    SymlinkEscapesHome { class: String, path: PathBuf },
+    SymlinkEscapesHome {
+        class: String,
+        /// The first in its home, of `count`.
+        path: PathBuf,
+        count: usize,
+    },
     #[error(
         "inode {}:{} is in both object classes {first:?} (as {}) and {second:?} (as {}); \
          excluded from both, so neither class guards it",
@@ -266,6 +263,34 @@ pub enum Warning {
         second: String,
         second_path: PathBuf,
     },
+    /// Paths of `class` that others than root can point elsewhere, and that
+    /// lead to what `kept` holds by a path they cannot. One warning per pair
+    /// of classes; `path` is the first of `count`.
+    #[error(
+        "object_class {class:?}: {count} path(s) that not only root can change lead to what \
+         object_class {kept:?} guards, and are left to it: {}{}",
+        .path.display(), if *.count > 1 { ", ..." } else { "" }
+    )]
+    KeptByOtherClass {
+        class: String,
+        kept: String,
+        count: usize,
+        path: PathBuf,
+    },
+    /// A directory entry of `class` that a link others than root can replace
+    /// leads to. It does not hold its files against other classes.
+    #[error(
+        "object_class {class:?}: {path:?}{} is a symlink, or behind one, that not only root can \
+         replace, so other classes come before this one for what is in it; list the directory \
+         it leads to as well",
+        others(*.count)
+    )]
+    LinkedDirectory {
+        class: String,
+        /// The first in its home, of `count`.
+        path: PathBuf,
+        count: usize,
+    },
     #[error(
         "rule {rule:?} except_openers entry {name:?} is on a filesystem without unique inode \
          keys (btrfs/bcachefs); the exception may also cover another executable with the same \
@@ -276,6 +301,57 @@ pub enum Warning {
     ParentAllowUnresolved { exe: String },
     #[error("rule {rule:?} untagged_paths entry {path:?} does not exist; it audits nothing")]
     UntaggedPathMissing { rule: String, path: String },
+    /// A decoy must be a regular file the rule's own class covers, so that
+    /// `policy check` and coverage describe it, and the kernel map holds one
+    /// rule per decoy inode.
+    #[error("rule {rule:?} untagged_paths entry {path:?} is {what}; it audits nothing")]
+    UntaggedPathSkipped {
+        rule: String,
+        path: String,
+        what: &'static str,
+    },
+    /// As [`CheckError::NameTooLong`], for a file that not only root could
+    /// create.
+    #[error(
+        "object_class {class:?}: {name:?} does not exist and is longer than the {max} bytes a \
+         name guarded before it exists may have; not guarded until it exists and the policy is \
+         applied again"
+    )]
+    NameNotGuarded {
+        class: String,
+        name: String,
+        max: usize,
+    },
+    /// Rows that did not fit a kernel map, one warning per class and map.
+    /// `excluded`: files the class excludes, which are then members of it.
+    #[error(
+        "object_class {class:?}: {}; the kernel map {map} holds {max}",
+        left_out(*.count, *.excluded)
+    )]
+    LeftOut {
+        class: String,
+        map: &'static str,
+        count: usize,
+        max: usize,
+        excluded: bool,
+    },
+}
+
+/// What [`Warning::SymlinkEscapesHome`] says of the rest of `count` paths.
+fn others(count: usize) -> String {
+    match count {
+        0 | 1 => String::new(),
+        _ => format!(", like {} more in that home,", count - 1),
+    }
+}
+
+/// What [`Warning::LeftOut`] says of `count` rows.
+fn left_out(count: usize, excluded: bool) -> String {
+    if excluded {
+        format!("{count} excluded file(s) did not fit and are guarded as members")
+    } else {
+        format!("{count} object(s) did not fit and may be unguarded")
+    }
 }
 
 /// `"a", "b"`, for a list in a one-line message.
