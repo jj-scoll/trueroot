@@ -1815,13 +1815,17 @@ A failed sentinel raises `tamper: trace_view_filtered` or
   another holder during or since the calls, the row has the pid only, with a
   start time of 0 in `process.entity_id`, and counts in
   `net.user.unattributed`. So does a row drained while the ring reader is more
-  than 5 s behind, or just before a stop.
+  than 5 s behind, or just before a stop. Rows wait for the reader in memory:
+  a `SIGKILL` of the daemon loses those of one drain, uncounted. A process
+  forked shortly before the daemon started, and not seen by the seeding, has
+  no program in its rows until it execs.
 - **A lost exec or exit record can still misname a flow row.** The times above
   come from the ring buffer. When an exec record is dropped, the process's
   rows name its program from before that exec, as its other events do. When an
   exit record is dropped and the pid goes to a process that never execs, its
   rows name the old process. `drops.exec`, `drops.exit` and
-  `pipeline.queue_drops` count such losses.
+  `pipeline.queue_drops` count such losses. Alerts that arrive faster than the
+  pipeline takes them cause the last one, and a user can cause such alerts.
 - **A connected UDP socket counts once.** `connect()` on a UDP socket is
   counted and evaluated; the `send()` calls that follow run no hook.
   Measured in `net_udp_sendmsg_counted`: ten sends on a connected socket
