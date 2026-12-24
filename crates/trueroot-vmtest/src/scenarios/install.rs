@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use anyhow::{Context, Result, ensure};
+use trueroot::policy_maps::SHIPPED;
 
 use super::loader::{fresh, settle};
 use super::policy::POLICY_DIR;
@@ -234,56 +235,85 @@ fn install_bad_upgrade_uninstall(ctx: &Ctx) -> Result<()> {
     Ok(())
 }
 
-/// An upgrade that loses the policy, or on a T2 leg the tier, that the host
-/// had is undone. `--expect-tier T1` accepts the lower tier.
+/// An upgrade whose daemon refuses the policy that the old one takes, or on a
+/// T2 leg one that loses the tier, is undone. A policy that both refuse does
+/// not undo one, and `--expect-tier T1` accepts the lower tier.
+///
+/// All releases hold the same binary; what differs is the unit, which shows
+/// the daemon another policy file or hides the LSM list from it. So this does
+/// not prove that a real pair of versions disagrees about a policy, only what
+/// `install.sh` does when the daemon in the new release refuses the host's.
 fn install_upgrade_keeps_tier_and_policy(ctx: &Ctx) -> Result<()> {
     fresh()?;
     let harness = Harness::set_aside()?;
     for (path, text) in TREE.iter().chain(LICENCES) {
         write_file(&Path::new(WORK).join(path), text)?;
     }
+    let active = Path::new(POLICY_DIR).join("active.toml");
+    let broken = Path::new(WORK).join("broken.toml");
+    write_file(&broken, "not a policy\n")?;
     let unit = Path::new(WORK).join("packaging/systemd/trueroot.service");
     let unit_text = fs::read_to_string(&unit)?;
-    let good = release("good", &harness.kept)?;
-    write_file(&unit, &format!("{unit_text}# newer\n"))?;
-    let newer = release("newer", &harness.kept)?;
-    // The daemon cannot see that BPF-LSM is active, so it comes up at T1.
-    let hidden = "[Service]\nInaccessiblePaths=/sys/kernel/security/lsm\n";
-    write_file(&unit, &unit_text.replacen("[Service]\n", hidden, 1))?;
-    let lower = release("lower", &harness.kept)?;
+    let release_with = |name: &str, setting: &str| {
+        let text = unit_text.replacen("[Service]\n", &format!("[Service]\n{setting}\n"), 1);
+        write_file(&unit, &text)?;
+        anyhow::Ok((release(name, &harness.kept)?, text))
+    };
+    let (good, good_unit) = release_with("good", "")?;
+    let bind = format!(
+        "BindReadOnlyPaths={}:{}",
+        broken.display(),
+        active.display()
+    );
+    let (refuses, _) = release_with("refuses", &bind)?;
+    let (newer, newer_unit) = release_with("newer", "# newer")?;
+    let (lower, lower_unit) = release_with("lower", "InaccessiblePaths=/sys/kernel/security/lsm")?;
+    let installed_is = |text: &str| anyhow::Ok(fs::read_to_string(UNITS[0])? == text);
+    let policy = || anyhow::Ok(ctx.status_json()?["policy"].clone());
 
     let _ = fs::remove_file(CONFIG_PATH);
     let _ = fs::remove_dir_all(POLICY_DIR);
-    let installed_unit = || fs::read_to_string(UNITS[0]);
+    write_file(&active, SHIPPED)?;
     let out = sh(&good.join("install.sh"), &[])?;
     ensure!(out.status.success(), "install.sh: {}", out.status);
-    let status = ctx.status_json()?;
-    ensure!(
-        status["policy"]["last_error"].is_null(),
-        "{}",
-        status["policy"]
-    );
+    ensure!(policy()?["rejected"] == false, "{}", policy()?);
 
-    let active = Path::new(POLICY_DIR).join("active.toml");
-    write_file(&active, "not a policy\n")?;
-    let out = sh(&newer.join("install.sh"), &[])?;
+    // Only the new release's daemon refuses it.
+    let out = sh(&refuses.join("install.sh"), &[])?;
     let err = String::from_utf8_lossy(&out.stderr);
     ensure!(out.status.code() == Some(1), "lost policy: {}", out.status);
     ensure!(
-        err.contains("policy error: /var/lib/trueroot/policy/active.toml"),
-        "the error is not named"
+        err.contains("policy error: /var/lib/trueroot/policy/active.toml")
+            && err.contains("which the version before it takes"),
+        "the reason is not said"
     );
-    ensure!(installed_unit()? == unit_text, "not rolled back");
+    ensure!(installed_is(&good_unit)?, "not rolled back");
+    ensure!(policy()?["rejected"] == false, "{}", policy()?);
+
+    // Both refuse it: broken on disk since the old daemon read it.
+    write_file(&active, "not a policy\n")?;
+    let out = sh(&newer.join("install.sh"), &[])?;
+    let err = String::from_utf8_lossy(&out.stderr);
+    ensure!(out.status.success(), "broken file: {}", out.status);
+    ensure!(err.contains("refuses it too"), "the reason is not said");
+    ensure!(installed_is(&newer_unit)?, "undone for the host's own file");
+    ensure!(policy()?["rejected"] == true, "{}", policy()?);
+    let code = ctx
+        .trueroot_cli(&["status", "--config", CONFIG_PATH, "--expect-tier", "T0"])
+        .status
+        .code();
+    ensure!(code == Some(1), "status: {code:?} with a refused policy");
     fs::remove_file(&active)?;
 
     if T2_LEGS.contains(&ctx.distro.as_str()) {
         let out = sh(&lower.join("install.sh"), &[])?;
         ensure!(out.status.code() == Some(1), "lower tier: {}", out.status);
-        ensure!(installed_unit()? == unit_text, "not rolled back");
+        ensure!(installed_is(&newer_unit)?, "not rolled back");
         ensure!(ctx.status_json()?["tier"] == "T2", "not back at T2");
 
         let out = sh(&lower.join("install.sh"), &["--expect-tier", "T1"])?;
         ensure!(out.status.success(), "--expect-tier T1: {}", out.status);
+        ensure!(installed_is(&lower_unit)?, "not installed");
         ensure!(ctx.status_json()?["tier"] == "T1", "not at T1");
     }
     Ok(())
