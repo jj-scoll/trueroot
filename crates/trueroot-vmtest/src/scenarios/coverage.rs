@@ -18,7 +18,8 @@ use trueroot_events::{Coverage, CoverageStatus, Event, Tamper};
 
 use super::Scenario;
 use super::loader::{READY, fresh, start_ready};
-use crate::ctx::{Ctx, DaemonGuard, PIN_ROOT, STALLED};
+use super::policy::in_pause;
+use crate::ctx::{Ctx, DaemonGuard, PIN_ROOT, STALLED, with_window};
 
 pub const SCENARIOS: &[Scenario] = &[
     Scenario {
@@ -102,7 +103,7 @@ pub const SCENARIOS: &[Scenario] = &[
 const EXECS: u32 = 20_000;
 /// The helper gives up after this long even if it has not run [`EXECS`]
 /// (a slow emulated guest); overflow only needs the first few hundred.
-const FLOOD_BUDGET: Duration = Duration::from_secs(60);
+pub(super) const FLOOD_BUDGET: Duration = Duration::from_secs(60);
 /// The consumer pause (`--test-pause-consumer-ms`).
 const PAUSE: Duration = Duration::from_millis(3000);
 /// A coverage event must appear this soon after the drops.
@@ -141,7 +142,8 @@ pub(super) fn flood(done: impl Fn() -> bool) -> Result<u32> {
 /// has slots, and few enough for the default 8 MiB ring to hold them all
 /// (under 1 MiB of it).
 const BACKLOG: usize = 8000;
-/// The consumer pause the backlog has to be made in.
+/// The consumer pause the backlog has to be made in, in the first attempt
+/// ([`with_window`]).
 const BACKLOG_PAUSE: Duration = Duration::from_secs(10);
 
 /// Forks a child that exits at once: one exit record.
@@ -161,30 +163,23 @@ fn fork_and_exit() -> Result<()> {
     }
 }
 
-/// A daemon whose paused consumer has [`BACKLOG`] exits of this process's
-/// children in front of it, all still in the ring.
-fn start_with_backlog(ctx: &Ctx) -> Result<DaemonGuard> {
+/// A daemon whose consumer, paused for `pause`, has [`BACKLOG`] exits of this
+/// process's children in front of it, all still in the ring. And when it was
+/// ready.
+fn start_with_backlog(ctx: &Ctx, pause: Duration) -> Result<(DaemonGuard, Instant)> {
     fresh()?;
     let (d, _) = start_ready(
         ctx,
         "coverage_interval_s = 3600\n",
-        &[
-            "--test-pause-consumer-ms",
-            &BACKLOG_PAUSE.as_millis().to_string(),
-        ],
+        &["--test-pause-consumer-ms", &pause.as_millis().to_string()],
     )?;
     let ready = Instant::now();
     for _ in 0..BACKLOG {
         fork_and_exit()?;
     }
-    let took = ready.elapsed();
-    // The pause began up to a second before `ready`.
-    ensure!(
-        took + Duration::from_secs(1) < BACKLOG_PAUSE,
-        "the backlog took {took:?}, longer than the pause: nothing is tested"
-    );
-    println!("{BACKLOG} exits in {took:?}, inside the pause");
-    Ok(d)
+    println!("{BACKLOG} exits in {:?}", ready.elapsed());
+    in_pause(ready, pause)?;
+    Ok((d, ready))
 }
 
 /// The exit of a child of this process.
@@ -201,10 +196,14 @@ fn mine(e: &Event) -> bool {
 /// once. The hooks run before the reader does, so a busy host makes such a
 /// backlog at every start; here the paused consumer does.
 fn start_backlog_reaches_the_pipeline(ctx: &Ctx) -> Result<()> {
-    let d = start_with_backlog(ctx)?;
+    with_window(BACKLOG_PAUSE, |pause| start_backlog_arrives(ctx, pause))
+}
+
+fn start_backlog_arrives(ctx: &Ctx, pause: Duration) -> Result<()> {
+    let (d, _) = start_with_backlog(ctx, pause)?;
     // Nothing arrives before the pause is over.
     let got = ctx
-        .wait_events("exits in the feed", BACKLOG, BACKLOG_PAUSE + STALLED, mine)
+        .wait_events("exits in the feed", BACKLOG, pause + STALLED, mine)
         .len();
     // Two status writes later the counters cover the whole drain.
     std::thread::sleep(Duration::from_secs(2));
@@ -237,8 +236,14 @@ fn start_backlog_reaches_the_pipeline(ctx: &Ctx) -> Result<()> {
 /// still paused) delivers what the ring holds before it exits. The record of
 /// the signal that stops it can be such a one.
 fn stop_delivers_what_the_ring_holds(ctx: &Ctx) -> Result<()> {
-    let mut d = start_with_backlog(ctx)?;
+    with_window(BACKLOG_PAUSE, |pause| stop_delivers_backlog(ctx, pause))
+}
+
+fn stop_delivers_backlog(ctx: &Ctx, pause: Duration) -> Result<()> {
+    let (mut d, ready) = start_with_backlog(ctx, pause)?;
     let before = ctx.events_matching(mine).len();
+    // Once the pause is over the reader delivers them without a stop.
+    in_pause(ready, pause)?;
     ensure!(
         before == 0,
         "{before} exits arrived during the pause: nothing is tested"
