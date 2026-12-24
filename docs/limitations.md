@@ -248,8 +248,10 @@ repeated when a later refresh succeeds. What it cannot know of is below.
 `forks were not recorded` includes each fork during seeding that the kernel
 skipped the fork program for. That count is host-wide, so it is an upper
 bound: such a child may have been found in `/proc` all the same, or have
-nothing to do with an agent. A kernel before 5.12 does not count them, and
-there they are not reported.
+nothing to do with an agent. On a busy host with a preemptible kernel the
+coverage can therefore be `degraded` until the next start although nothing
+was missed. A kernel before 5.12 does not count them, and there they are not
+reported.
 
 - **A process whose parent exited before seeding began looks like any
   orphan.** `/proc` names init as its parent and nothing links it to the
@@ -268,6 +270,14 @@ there they are not reported.
   says so when it has read the record of forks 10 times in a row and each time
   found a parent it knew nothing of. A child of such a parent may then have a
   tag too many. Any user can cause this with a few forks at the right moments.
+- **The daemon's own process is protected only after seeding.** The other
+  programs load after it, and then the kernel is told which process is the
+  daemon. Until then a signal to it, a ptrace or a freeze of it is neither
+  refused nor recorded. On a restart that is so although the programs of the
+  earlier daemon are still attached; those keep protecting its pins and BPF
+  objects. Seeding takes its first pass over all processes, which has no time
+  limit, then at most 2 seconds, and what is left of the round and the
+  listing under way at that moment.
 - **A program on a mount the daemon does not see** (in another mount
   namespace) is matched by its name only, not by its file.
 - **Only the first thread is given tags.** A thread that holds no copy of its
