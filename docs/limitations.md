@@ -251,10 +251,16 @@ until the next start. What it cannot know of is below.
   with another program before it was read is that other program. The other
   way round, a child forked before the start is taken as a child of what
   its parent runs now: it is tagged even if it was forked before its parent
-  ran the agent.
+  ran the agent. The same can happen to a child forked during the start, if
+  the daemon finds it in `/proc` in the instant before its fork is on record
+  and its parent then runs the agent before the daemon reads it. The tag too
+  many is not reported.
 - **A tree that forks faster than it can be tagged is not followed for
   ever.** Seeding ends when a round finds nothing left to tag. It gives up 2
-  seconds after its first pass, or after 1,000 rounds, and says so.
+  seconds after its first pass, or after 1,000 rounds, and says so. It also
+  says so when it has read the record of forks 10 times in a row and each time
+  found a parent it knew nothing of. A child of such a parent may then have a
+  tag too many. Any user can cause this with a few forks at the right moments.
 - **A program on a mount the daemon does not see** (in another mount
   namespace) is matched by its name only, not by its file.
 - **Only the first thread is given tags.** A thread that holds no copy of its
@@ -268,7 +274,11 @@ until the next start. What it cannot know of is below.
 - **An exec in the middle of a write.** Where a process holds tags from its
   own exec and lacks inherited ones, the daemon reads the value and writes it
   back with those added. What the kernel sets between the two calls (another
-  exec, the orphan mark) is lost for that process.
+  exec, the orphan mark) is lost for that process. The other way round, an exec
+  or an orphan mark that is under way during the daemon's write can store a
+  value without the tags just written. The daemon adds them again in its next
+  round. If the process has exited by then, what it forked in between can stay
+  untagged, and that is not reported.
 - **Without a procfs of its own the daemon reads `/proc`,** where root can
   mount something over a process's directory. A process that cannot be read
   is counted; one whose files are replaced by plausible ones is not. The use

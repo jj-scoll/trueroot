@@ -98,6 +98,7 @@ struct Node {
     held: Option<u32>,
     /// The record was read again after it named this process as a parent: a
     /// fork of its own that is not on record by then was before the start.
+    /// Of a process that no record names, that is not known.
     asked: bool,
     failed: bool,
 }
@@ -382,7 +383,9 @@ impl<W: World> Tree<'_, W> {
                 .is_some_and(|held| held + 2 <= n.batch);
         // A child on record that the kernel gave nothing was forked before
         // its parent held what the kernel knows of it now. Any other child
-        // is from before forks were recorded (see `forks`).
+        // is taken for one from before forks were recorded. That is wrong for
+        // one that was listed in the instant before its fork was on record:
+        // it can get a tag its parent has only from a later exec.
         let from = parent.and_then(|p| if n.recorded { &p.gives } else { &p.rec }.clone());
         if !quick && matches!(n.image, Image::Unread) {
             n.look(self.world.read(id));
