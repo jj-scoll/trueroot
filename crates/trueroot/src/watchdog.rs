@@ -25,7 +25,7 @@ use aya::maps::{Array, Map, MapData};
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use serde::{Deserialize, Serialize};
-use trueroot_common::maps;
+use trueroot_common::{InodeKey, config_idx, fsid, maps};
 use trueroot_events::{Coverage, CoverageStatus, Event, EventId, Tamper};
 
 use crate::clock::boottime_ns;
@@ -268,7 +268,8 @@ fn within(then: Option<u64>, now: u64, window: Duration) -> bool {
 /// holds the lock, and a starting one waits for it only so long, so a live
 /// daemon is looked at without it. Liveness is `pidfd_open` on the pid in
 /// `run_dir/trueroot.pid`, whose recorded starttime must match the process
-/// (see [`Daemon`]).
+/// (see [`Daemon`]), or on the pinned one when that file is wrong
+/// ([`watched`]).
 ///
 /// On unpin it removes every link directory and logs at ERR
 /// `trueroot watchdog: daemon dead for {N}s; links unpinned; host UNPROTECTED (fail open)`.
@@ -289,7 +290,7 @@ pub fn run_once(cfg: &Config) -> io::Result<WatchdogAction> {
     let lock = secure::open_lock(&cfg.lock_path(), secure::ROOT_UID)?;
     match lock.try_lock() {
         Ok(()) => {
-            let daemon = Daemon::open(&pid_path).map_or(DaemonState::Dead, |d| d.state());
+            let daemon = find_daemon(cfg, &pins).map_or(DaemonState::Dead, |w| w.daemon.state());
             if daemon.is_dead() {
                 if !links {
                     return no_links();
@@ -350,7 +351,7 @@ fn check_dead(
 /// A daemon that is alive: is it frozen? Sleeps for [`LOOK`] only when the
 /// first glance is suspicious.
 fn check_live(cfg: &Config, pins: &PinLayout, links: bool) -> io::Result<WatchdogAction> {
-    let Some(daemon) = Daemon::open(&cfg.pid_path()) else {
+    let Some(Watched { daemon, misnamed }) = find_daemon(cfg, pins) else {
         return Ok(check_unknown(cfg));
     };
     let timeout = Duration::from_secs(cfg.heartbeat_timeout_s);
@@ -408,7 +409,10 @@ fn check_live(cfg: &Config, pins: &PinLayout, links: bool) -> io::Result<Watchdo
     let now = boottime_ns()?;
     let mut action = decide(&look, timeout, &history.recent(now));
     let stopped = look.daemon == DaemonState::Stopped;
-    let event_due = history.note(action, stopped, now);
+    let mut event_due = history.note(action, stopped, now);
+    if misnamed && action == WatchdogAction::Nothing {
+        event_due = history.event_due(now);
+    }
     if history != before
         && let Err(e) = history.save(&path)
     {
@@ -422,7 +426,7 @@ fn check_live(cfg: &Config, pins: &PinLayout, links: bool) -> io::Result<Watchdo
             };
         }
     }
-    if action == WatchdogAction::Nothing {
+    if action == WatchdogAction::Nothing && !misnamed {
         log::info!(
             "trueroot watchdog: daemon {:?}, {}, timeout {}s: {action:?}",
             look.daemon,
@@ -432,7 +436,19 @@ fn check_live(cfg: &Config, pins: &PinLayout, links: bool) -> io::Result<Watchdo
         return Ok(action);
     }
 
-    let what = report(look.daemon, action, look.silent);
+    let mut what = Vec::new();
+    if action == WatchdogAction::Nothing {
+        action = WatchdogAction::Alert;
+    } else {
+        what.push(report(look.daemon, action, look.silent));
+    }
+    if misnamed {
+        what.push(format!(
+            "trueroot.pid does not name the running daemon, pid {}",
+            daemon.pid
+        ));
+    }
+    let what = what.join("; ");
     log::error!("trueroot watchdog: {what}");
     let signal = match action {
         WatchdogAction::Resume => Some(libc::SIGCONT),
@@ -446,10 +462,11 @@ fn check_live(cfg: &Config, pins: &PinLayout, links: bool) -> io::Result<Watchdo
         log::error!("trueroot watchdog: signal {sig} to the daemon failed: {e}");
     }
     if event_due {
-        let tamper = match look.daemon {
+        let mut tamper = match look.daemon {
             DaemonState::Stopped | DaemonState::Traced => vec![Tamper::DaemonFrozen],
             _ => Vec::new(),
         };
+        tamper.extend(misnamed.then_some(Tamper::PidFileWrong));
         publish(cfg, what, tamper);
     }
     Ok(action)
@@ -623,7 +640,11 @@ struct Daemon {
 impl Daemon {
     /// `None` when the file names no process, or one that is gone.
     fn open(pid_path: &Path) -> Option<Self> {
-        let raw = fs::read_to_string(pid_path).ok()?;
+        Self::parse(&fs::read_to_string(pid_path).ok()?)
+    }
+
+    /// The process a [`pid_record`] names.
+    fn parse(raw: &str) -> Option<Self> {
         let mut fields = raw.split_whitespace();
         let pid = fields
             .next()?
@@ -721,6 +742,54 @@ impl Daemon {
             Err(io::Error::last_os_error())
         }
     }
+}
+
+/// The daemon a pass watches.
+struct Watched {
+    daemon: Daemon,
+    /// The pid file does not name it.
+    misnamed: bool,
+}
+
+/// `pinned` is the daemon's pid in `CONFIG`, `own` this executable. `CONFIG`
+/// outranks the pid file, which is easier to write to; but a crash leaves its
+/// pid there for another process to get, so it counts only while it runs
+/// trueroot's own executable.
+fn watched(pid_path: &Path, pinned: Option<u32>, own: Option<InodeKey>) -> Option<Watched> {
+    let named = Daemon::open(pid_path).filter(|d| !d.state().is_dead());
+    if let Some(pid) = pinned
+        && named.as_ref().is_none_or(|d| d.pid != pid)
+        && own.is_some()
+        && let Ok(record) = pid_record(pid)
+        && let Some(daemon) = Daemon::parse(&record)
+        && fsid::inode_key_for(Path::new(&format!("/proc/{pid}/exe"))).ok() == own
+        && !daemon.state().is_dead()
+    {
+        return Some(Watched {
+            daemon,
+            misnamed: true,
+        });
+    }
+    named.map(|daemon| Watched {
+        daemon,
+        misnamed: false,
+    })
+}
+
+/// [`watched`] on this host.
+fn find_daemon(cfg: &Config, pins: &PinLayout) -> Option<Watched> {
+    let pinned = pinned_pid(&pins.maps().join(maps::CONFIG));
+    let own = fsid::inode_key_for(Path::new("/proc/self/exe")).ok();
+    watched(&cfg.pid_path(), pinned, own)
+}
+
+/// The running daemon's pid in the pinned `CONFIG`; `None` without the pin,
+/// and after a clean exit.
+fn pinned_pid(pin: &Path) -> Option<u32> {
+    let map = Map::Array(MapData::from_pin(pin).ok()?);
+    let config: Array<MapData, u64> = Array::try_from(map).ok()?;
+    let pid = config.get(&config_idx::DAEMON_TGID, 0).ok()?;
+    u32::try_from(pid).ok().filter(|&p| p != 0)
 }
 
 /// True when the pid file names a live process that is the one that wrote
@@ -859,6 +928,58 @@ mod tests {
         d.signal(0).unwrap();
         let age = boottime_ns().unwrap().checked_sub(d.started_ns()).unwrap();
         assert!(age < 3_600_000_000_000, "this test started {age} ns ago");
+    }
+
+    /// `CONFIG` is guarded and the pid file is not at every tier, so a pid
+    /// file that names nobody, or somebody else, does not hide the daemon.
+    #[test]
+    fn the_pinned_pid_outranks_a_wrong_pid_file() {
+        let spawn = |exe: &str| Child(std::process::Command::new(exe).arg("60").spawn().unwrap());
+        let (daemon, other) = (spawn("sleep"), spawn("sleep"));
+        let pid = daemon.0.id();
+        let exe = |pid: u32| fsid::inode_key_for(Path::new(&format!("/proc/{pid}/exe"))).ok();
+        let mine = exe(std::process::id());
+        // The child has run `sleep` once its executable is not this test's.
+        while exe(pid) == mine {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let own = exe(pid);
+        assert!(own.is_some());
+        let right = pid_record(pid).unwrap();
+        let wrong = pid_record(other.0.id()).unwrap();
+        let mut gone = spawn("sleep");
+        let dead = gone.0.id();
+        gone.0.kill().unwrap();
+        gone.0.wait().unwrap();
+
+        // What the pid file says, the pinned pid, trueroot's executable; the
+        // pid that is watched and whether the file was wrong about it.
+        type Row<'a> = (&'a str, Option<u32>, Option<InodeKey>, Option<(u32, bool)>);
+        let rows: [Row; 9] = [
+            (&right, Some(pid), own, Some((pid, false))),
+            ("1 1\n", Some(pid), own, Some((pid, true))),
+            ("", Some(pid), own, Some((pid, true))),
+            (&wrong, Some(pid), own, Some((pid, true))),
+            // An upgrade replaced the file the running daemon was started from.
+            (&right, Some(pid), mine, Some((pid, false))),
+            // A pinned pid that went to another program, or to nobody.
+            (&wrong, Some(pid), mine, Some((other.0.id(), false))),
+            (&right, Some(dead), own, Some((pid, false))),
+            // No pins (tier Tx), or a clean exit.
+            (&right, None, own, Some((pid, false))),
+            ("", None, own, None),
+        ];
+        for (file, pinned, own, want) in rows {
+            let (_dir, p) = pid_file(file);
+            let got = watched(&p, pinned, own);
+            let got = got.map(|w| (w.daemon.pid, w.misnamed));
+            assert_eq!(got, want, "file {file:?}, pinned {pinned:?}");
+        }
+        // It is certain enough to be signalled.
+        let (_dir, p) = pid_file("1 1\n");
+        let w = watched(&p, Some(pid), own).unwrap();
+        w.daemon.signal(libc::SIGSTOP).unwrap();
+        wait_state(&w.daemon, DaemonState::Stopped);
     }
 
     const S: u64 = 1_000_000_000;
