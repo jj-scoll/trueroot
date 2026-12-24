@@ -1445,8 +1445,15 @@ stop, whichever is first, so a host that keeps filling the rings cannot hold
 the stop up. What is left stays in the pinned rings for the next start, and
 is lost if the pins are removed first (a reboot does that). A stop at any
 time also waits until the event store has written its queue (at most 65,536
-events). If the service manager kills the daemon before all that is done,
-what the daemon had read and not yet written is lost and not counted.
+events), which has no time limit. The shipped units kill a stop after 90 s
+(`TimeoutStopSec=`). If the daemon is killed before all that is done, what it
+had read and not yet written is lost and not counted.
+
+Enforcement does not end with a stop: the pinned links go on until
+`heartbeat_timeout_s` after the last heartbeat, so that a restart leaves no
+gap. The heartbeat goes on while a stop writes its queues, for at most 90 s. A
+stop that takes longer than both together, with no service manager to kill it,
+fails open, and the watchdog reports a stalled daemon.
 
 If the event pipeline has died, a stop that still has a record to deliver
 logs `event pipeline disconnected` and the daemon exits with an error, so

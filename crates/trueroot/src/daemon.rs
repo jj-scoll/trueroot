@@ -850,6 +850,16 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
     }
 
     log::info!("stopping; pinned links stay attached until the next start or the watchdog");
+    let beating = loaded.as_ref().and_then(|l| {
+        let heartbeat = l.heartbeat.clone();
+        heartbeat::Beating::start(
+            move || heartbeat.beat(),
+            heartbeat::INTERVAL,
+            heartbeat::STOP_MAX,
+        )
+        .inspect_err(|e| log::warn!("no heartbeat during the stop: {e}"))
+        .ok()
+    });
     // The reader holds a pipeline sender: stop it first (context RULING 10).
     if let Some(r) = ring {
         r.stop();
@@ -890,6 +900,7 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
     }
     // Last: the pipeline's store sink must have drained first.
     drop(store);
+    drop(beating);
     // The links stay attached: a process that later gets this pid must not
     // be protected as the daemon.
     if let Some(l) = loaded.as_mut()

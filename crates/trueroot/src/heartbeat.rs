@@ -5,13 +5,17 @@
 
 use std::io;
 use std::sync::Mutex;
+use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use aya::maps::{Array, MapData};
 
 use crate::clock::boottime_ns;
 
-/// Beat interval. The daemon's main loop calls [`Heartbeat::beat`] this often.
-pub const INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+/// Beat interval. The daemon's main loop calls [`Heartbeat::beat`] this often,
+/// and [`Beating`] during a stop.
+pub const INTERVAL: Duration = Duration::from_secs(1);
 
 pub struct Heartbeat {
     map: Mutex<Array<MapData, u64>>,
@@ -31,5 +35,115 @@ impl Heartbeat {
         let mut map = self.map.lock().unwrap_or_else(|p| p.into_inner());
         map.set(0, &now, 0).map_err(io::Error::other)?;
         Ok(now)
+    }
+}
+
+/// How long a stop goes on beating: the stop timeout of the units, for a
+/// daemon that nothing kills after it.
+pub const STOP_MAX: Duration = Duration::from_secs(90);
+
+/// Beats from a thread of its own until it is dropped.
+///
+/// A stop does not end enforcement: the pinned links go on until the last beat
+/// is older than the timeout, which leaves a restart that long. Writing what
+/// is queued can take longer, so the beats go on meanwhile.
+pub struct Beating {
+    /// Dropped to end the thread.
+    stop: Option<Sender<()>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Beating {
+    /// Calls `beat` at once and then `every` so often, for `at_most` in all: a
+    /// stop that hangs must go silent, or the watchdog never reports it.
+    pub fn start(
+        mut beat: impl FnMut() -> io::Result<u64> + Send + 'static,
+        every: Duration,
+        at_most: Duration,
+    ) -> io::Result<Self> {
+        let (stop, stopped) = channel::<()>();
+        let thread = thread::Builder::new()
+            .name("trueroot-beat".into())
+            .spawn(move || {
+                let begun = Instant::now();
+                while begun.elapsed() < at_most {
+                    if let Err(e) = beat() {
+                        log::error!("heartbeat: {e}");
+                    }
+                    if stopped.recv_timeout(every) != Err(RecvTimeoutError::Timeout) {
+                        return;
+                    }
+                }
+                log::error!("still stopping after {at_most:?}; the heartbeat ends");
+            })?;
+        Ok(Self {
+            stop: Some(stop),
+            thread: Some(thread),
+        })
+    }
+}
+
+impl Drop for Beating {
+    fn drop(&mut self) {
+        self.stop.take();
+        if let Some(t) = self.thread.take()
+            && t.join().is_err()
+        {
+            log::error!("heartbeat thread panicked");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::*;
+
+    const EVERY: Duration = Duration::from_millis(5);
+    /// Longer than anything here takes, on a busy machine too.
+    const LONG: Duration = Duration::from_secs(60);
+
+    fn eventually(mut ok: impl FnMut() -> bool) -> bool {
+        let end = Instant::now() + LONG;
+        while !ok() {
+            if Instant::now() > end {
+                return false;
+            }
+            std::thread::sleep(EVERY);
+        }
+        true
+    }
+
+    /// A beat that is counted. Every second one fails: that must not end it.
+    fn counted(n: &Arc<AtomicU64>) -> impl FnMut() -> io::Result<u64> + Send + 'static {
+        let n = n.clone();
+        move || match n.fetch_add(1, Ordering::Relaxed) {
+            i if i % 2 == 0 => Ok(i),
+            _ => Err(io::Error::other("no beat")),
+        }
+    }
+
+    #[test]
+    fn a_stop_beats_until_it_is_done() {
+        let n = Arc::new(AtomicU64::new(0));
+        let beating = Beating::start(counted(&n), EVERY, LONG).unwrap();
+        assert!(eventually(|| n.load(Ordering::Relaxed) >= 5), "no beats");
+        drop(beating);
+        let at_end = n.load(Ordering::Relaxed);
+        std::thread::sleep(10 * EVERY);
+        assert_eq!(n.load(Ordering::Relaxed), at_end);
+    }
+
+    /// A stop that hangs goes silent, so the watchdog can see it.
+    #[test]
+    fn a_stop_that_hangs_does_not_beat_for_ever() {
+        let n = Arc::new(AtomicU64::new(0));
+        let beating = Beating::start(counted(&n), EVERY, 10 * EVERY).unwrap();
+        // The closure, and its count, go when the thread ends by itself.
+        assert!(eventually(|| Arc::strong_count(&n) == 1));
+        assert!(n.load(Ordering::Relaxed) > 0, "no beats");
+        drop(beating);
     }
 }
