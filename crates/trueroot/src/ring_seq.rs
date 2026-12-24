@@ -187,7 +187,7 @@ impl SeqCheck {
         }
         match read() {
             Ok(k) => self.prev = Some(k),
-            Err(e) => log::warn!("ring sequence: reading SEQ: {e}"),
+            Err(e) => log::warn!("ring sequence: {e}"),
         }
     }
 

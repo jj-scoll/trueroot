@@ -413,6 +413,10 @@ pub mod maps {
     pub const DROPS: &str = "DROPS";
     /// Per-CPU count of records stamped with a ring sequence (EDR item 4).
     pub const SEQ: &str = "SEQ";
+    /// The ring for alerts that `EVENTS` had no room for.
+    pub const ALERTS: &str = "ALERTS";
+    /// `SEQ` for the records in `ALERTS`.
+    pub const ALERT_SEQ: &str = "ALERT_SEQ";
     /// The cross-hook counts, indexed by [`xcount`](super::xcount) (item
     /// 8 C). Shared, not per-CPU.
     pub const XCOUNT: &str = "XCOUNT";
@@ -536,6 +540,8 @@ pub mod maps {
         EVENTS,
         DROPS,
         SEQ,
+        ALERTS,
+        ALERT_SEQ,
         XCOUNT,
         HEARTBEAT,
         CONFIG,
@@ -645,6 +651,10 @@ pub mod seq {
         (seq >> CTR_BITS, seq & CTR_MASK)
     }
 }
+
+/// Size of the `ALERTS` ring: 1,083 policy matches. Fixed;
+/// `Config::ringbuf_bytes` sizes `EVENTS` only.
+pub const ALERT_RING_BYTES: u32 = 1 << 20;
 
 pub const MAX_RULES_PER_CLASS: usize = 8;
 

@@ -14,17 +14,17 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use aya::Ebpf;
-use aya::maps::ring_buf::RingBufItem;
 use aya::maps::{Array, HashMap as BpfHashMap, Map, MapData, MapError, PerCpuArray, RingBuf};
 use trueroot_common::net::{RawNetConn, verdict};
 use trueroot_common::{
-    ArgKey, CatalogueEntry, FlagKey, InodeKey, KIND_AV_HIT, KIND_LAUNCH_GUARD, KIND_NET_CONN,
-    KIND_POLICY_MATCH, KIND_SELF_PROTECTION, WebUnitKey, drop_idx, maps, xcount,
+    ALERT_RING_BYTES, ArgKey, CatalogueEntry, FlagKey, InodeKey, KIND_AV_HIT, KIND_LAUNCH_GUARD,
+    KIND_NET_CONN, KIND_POLICY_MATCH, KIND_SELF_PROTECTION, WebUnitKey, drop_idx, maps, xcount,
 };
 
 use crate::catalogue::{CatalogueKeys, CatalogueMaps};
 use crate::decode::seq_of;
 use crate::pipeline::START_DONE;
+use crate::ring_merge::{Merge, Ring, Step};
 use crate::ring_seq::{CHECK_EVERY, SeqCheck};
 use crate::status::Drops;
 
@@ -174,22 +174,22 @@ impl DropCounters {
     }
 }
 
-/// `SEQ`: per CPU, the records stamped with a ring sequence (EDR item 4).
-pub struct SeqCounters(PerCpuArray<MapData, u64>);
+/// `SEQ` or `ALERT_SEQ`: per CPU, the records stamped with a ring sequence
+/// (EDR item 4).
+pub struct SeqCounters {
+    map: PerCpuArray<MapData, u64>,
+    name: &'static str,
+}
 
 impl SeqCounters {
-    pub fn take(ebpf: &mut Ebpf) -> io::Result<Self> {
-        Ok(Self(
-            PerCpuArray::try_from(take(ebpf, maps::SEQ)?).map_err(map_err(maps::SEQ))?,
-        ))
+    pub fn take(ebpf: &mut Ebpf, name: &'static str) -> io::Result<Self> {
+        let map = PerCpuArray::try_from(take(ebpf, name)?).map_err(map_err(name))?;
+        Ok(Self { map, name })
     }
 
     /// One value per possible CPU, indexed by CPU id.
     pub fn read(&self) -> io::Result<Vec<u64>> {
-        let v = self
-            .0
-            .get(&0, 0)
-            .map_err(|e| io::Error::other(format!("map {}: {e}", maps::SEQ)))?;
+        let v = self.map.get(&0, 0).map_err(map_err(self.name))?;
         Ok(v.iter().copied().collect())
     }
 }
@@ -289,16 +289,16 @@ impl Feed {
         }
     }
 
-    fn send(&mut self, rec: &[u8]) -> Result<(), Disconnected> {
+    fn send(&mut self, rec: Vec<u8>) -> Result<(), Disconnected> {
         self.flush()?;
         let rec = if self.held.is_empty() {
-            match self.tx.try_send(rec.to_vec()) {
+            match self.tx.try_send(rec) {
                 Ok(()) => return Ok(()),
                 Err(TrySendError::Full(rec)) => rec,
                 Err(TrySendError::Disconnected(_)) => return Err(Disconnected),
             }
         } else {
-            rec.to_vec()
+            rec
         };
         let (room, lost) = if is_alert(&rec) {
             (
@@ -350,19 +350,19 @@ impl Feed {
 
     /// The end, at a stop. Hands over what is still held (it is out of the
     /// ring, so nothing else would deliver or count it), then what `next`
-    /// takes from the ring, such as the record of the signal behind the
+    /// takes from the rings, such as the record of the signal behind the
     /// stop. Both wait for room, so nothing is dropped and nothing more is
-    /// held.
+    /// held. Returns the queue, for what the caller still has.
     ///
-    /// Other processes may keep filling the ring. It ends all the same after
-    /// `ring_bytes` of it, which covers all that was there at the call, or
-    /// at `until`; the rest stays in the pinned ring for the next start.
+    /// Other processes may keep filling the rings. It ends all the same after
+    /// `ring_bytes` of them, which covers all that was there at the call, or
+    /// at `until`; the rest stays in the pinned rings for the next start.
     fn finish(
         self,
         ring_bytes: usize,
         until: Instant,
         mut next: impl FnMut() -> Option<Vec<u8>>,
-    ) -> Result<(), Disconnected> {
+    ) -> Result<SyncSender<Vec<u8>>, Disconnected> {
         for rec in self.held {
             self.tx.send(rec).map_err(|_| Disconnected)?;
         }
@@ -372,7 +372,7 @@ impl Feed {
             taken += (RING_HDR + rec.len()).next_multiple_of(8);
             self.tx.send(rec).map_err(|_| Disconnected)?;
         }
-        Ok(())
+        Ok(self.tx)
     }
 }
 
@@ -392,33 +392,105 @@ const STOP_DRAIN_MAX: Duration = Duration::from_secs(10);
 /// to 8 bytes.
 const RING_HDR: usize = 8;
 
-/// Waits up to `ms` for the ring to have a record, committed or only
+/// Waits up to `ms` for one of the rings to have a record, committed or only
 /// reserved.
-fn poll_ring(fd: RawFd, ms: libc::c_int) -> bool {
-    let mut pfd = libc::pollfd {
+fn poll_rings<const N: usize>(fds: [RawFd; N], ms: libc::c_int) -> bool {
+    let mut pfds = fds.map(|fd| libc::pollfd {
         fd,
         events: libc::POLLIN,
         revents: 0,
-    };
-    // SAFETY: one valid pollfd for the call's duration.
-    unsafe { libc::poll(&mut pfd, 1, ms) > 0 }
+    });
+    // SAFETY: `N` valid pollfds for the call's duration.
+    unsafe { libc::poll(pfds.as_mut_ptr(), N as libc::nfds_t, ms) > 0 }
 }
 
-/// The next record, its sequence checked.
-fn read_ring<'a>(
-    ring: &'a mut RingBuf<MapData>,
-    check: &mut Option<SeqCheck>,
-) -> Option<RingBufItem<'a>> {
-    let item = ring.next()?;
-    if let (Some(c), Some(q)) = (check, seq_of(&item)) {
-        c.observe(q);
+/// `EVENTS` or `ALERTS`.
+struct KernelRing(RingBuf<MapData>);
+
+impl Ring for KernelRing {
+    fn next(&mut self) -> Option<Vec<u8>> {
+        self.0.next().map(|item| item.to_vec())
     }
-    Some(item)
+
+    fn pending(&self) -> bool {
+        poll_rings([self.0.as_raw_fd()], 0)
+    }
 }
 
-/// The thread that drains `EVENTS` into the pipeline.
+/// A ring whose records' sequences are checked as they leave it (EDR item 4,
+/// [`crate::ring_seq`]).
+struct Checked<R> {
+    ring: R,
+    check: Option<GapCheck>,
+}
+
+struct GapCheck {
+    seqs: SeqCheck,
+    /// Reads the ring's own counters, `SEQ` or `ALERT_SEQ`.
+    read: Box<dyn Fn() -> io::Result<Vec<u64>>>,
+}
+
+impl<R: Ring> Checked<R> {
+    /// Reads the counters once. Call it before the first record is taken:
+    /// what is in the ring already was stamped before this reading and is not
+    /// checked. When the reading fails, or with more CPUs than the sequence
+    /// can name, it logs why and does not check.
+    fn new(ring: R, read: impl Fn() -> io::Result<Vec<u64>> + 'static, now: Instant) -> Self {
+        let check = match read() {
+            Ok(k) => SeqCheck::new(&k, now, CHECK_EVERY).or_else(|| {
+                log::warn!(
+                    "ring sequence check off: {} CPUs, the sequence names {}",
+                    k.len(),
+                    trueroot_common::seq::MAX_CPUS
+                );
+                None
+            }),
+            Err(e) => {
+                log::warn!("ring sequence check off: {e}");
+                None
+            }
+        };
+        let check = check.map(|seqs| GapCheck {
+            seqs,
+            read: Box::new(read),
+        });
+        Self { ring, check }
+    }
+
+    /// Records reserved and never delivered. Call it when the ring is empty.
+    fn missing(&mut self, now: Instant) -> u64 {
+        let Some(GapCheck { seqs, read }) = &mut self.check else {
+            return 0;
+        };
+        seqs.drained(now, read);
+        seqs.gaps()
+    }
+}
+
+impl<R: Ring> Ring for Checked<R> {
+    fn next(&mut self) -> Option<Vec<u8>> {
+        let rec = self.ring.next()?;
+        if let (Some(c), Some(q)) = (&mut self.check, seq_of(&rec)) {
+            c.seqs.observe(q);
+        }
+        Some(rec)
+    }
+
+    fn pending(&self) -> bool {
+        self.ring.pending()
+    }
+}
+
+/// [`Checked::missing`] of both rings. Call it when both are empty.
+fn missing<E: Ring, A: Ring>(rings: &mut Merge<Checked<E>, Checked<A>>, now: Instant) -> u64 {
+    let (events, alerts) = rings.rings();
+    events.missing(now) + alerts.missing(now)
+}
+
+/// The thread that drains `EVENTS` and `ALERTS` into the pipeline, merged by
+/// time ([`Merge`]).
 ///
-/// It never waits for the pipeline, which would stall the ring and make the
+/// It never waits for the pipeline, which would stall the rings and make the
 /// kernel drop instead, uncounted per kind. When the queue is full, telemetry
 /// is dropped and counted in `queue_drops`. Held until there is room are only
 /// the backlog found at the start, bounded by the ring's size, and the
@@ -426,10 +498,9 @@ fn read_ring<'a>(
 /// for room ([`Feed::finish`]). A disconnected pipeline is fatal: the reader
 /// sets `fatal` and exits.
 ///
-/// Before sending, it checks each record's ring sequence (EDR item 4,
-/// [`crate::ring_seq`]) and keeps the count of records reserved and never
-/// delivered in `seq_gap`. Without the `SEQ` map, or with more CPUs than the
-/// sequence can name, it logs why and does not check.
+/// Before sending, it checks each record's ring sequence, per ring
+/// ([`Checked`]), and keeps the count of records reserved and never delivered
+/// in `seq_gap`.
 pub struct RingReader {
     handle: JoinHandle<()>,
     stop: Arc<AtomicBool>,
@@ -473,33 +544,27 @@ impl RingReader {
             fatal,
         } = counters;
         let mut feed = Feed::new(tx, queue_drops, queue_dropped_alerts, ring_bytes);
-        let mut ring =
-            RingBuf::try_from(take(ebpf, maps::EVENTS)?).map_err(map_err(maps::EVENTS))?;
-        let seq = SeqCounters::take(ebpf)
-            .inspect_err(|e| log::warn!("ring sequence check off: {e}"))
-            .ok();
+        let events = RingBuf::try_from(take(ebpf, maps::EVENTS)?).map_err(map_err(maps::EVENTS))?;
+        let alerts = RingBuf::try_from(take(ebpf, maps::ALERTS)?).map_err(map_err(maps::ALERTS))?;
+        let seq = SeqCounters::take(ebpf, maps::SEQ);
+        let alert_seq = SeqCounters::take(ebpf, maps::ALERT_SEQ);
         let stop = Arc::new(AtomicBool::new(false));
         let s = stop.clone();
         let handle = thread::Builder::new()
             .name("ring-reader".into())
             .spawn(move || {
-                let fd = ring.as_raw_fd();
-                // Before the first drain: what is in the ring already was
-                // stamped before this reading and is not checked.
-                let mut check = seq.as_ref().and_then(|m| match m.read() {
-                    Ok(k) => SeqCheck::new(&k, Instant::now(), CHECK_EVERY).or_else(|| {
-                        log::warn!(
-                            "ring sequence check off: {} CPUs, the sequence names {}",
-                            k.len(),
-                            trueroot_common::seq::MAX_CPUS
-                        );
-                        None
-                    }),
-                    Err(e) => {
-                        log::warn!("ring sequence check off: {e}");
-                        None
+                let fds = [events.as_raw_fd(), alerts.as_raw_fd()];
+                let counters = |m: io::Result<SeqCounters>| {
+                    move || match &m {
+                        Ok(m) => m.read(),
+                        Err(e) => Err(io::Error::other(e.to_string())),
                     }
-                });
+                };
+                let now = Instant::now();
+                let mut rings = Merge::new(
+                    Checked::new(KernelRing(events), counters(seq), now),
+                    Checked::new(KernelRing(alerts), counters(alert_seq), now),
+                );
                 let gone = || {
                     log::error!("event pipeline disconnected; ring reader stopping");
                     fatal.store(true, Ordering::Relaxed);
@@ -509,41 +574,52 @@ impl RingReader {
                     thread::sleep(Duration::from_millis(20));
                 }
                 while !s.load(Ordering::Acquire) {
-                    while let Some(item) = read_ring(&mut ring, &mut check) {
-                        if feed.send(&item).is_err() {
-                            return gone();
+                    loop {
+                        match rings.step() {
+                            Step::Record(rec) => {
+                                if feed.send(rec).is_err() {
+                                    return gone();
+                                }
+                            }
+                            Step::Wait => thread::sleep(Duration::from_millis(1)),
+                            // Everything committed is consumed.
+                            Step::Empty => break,
                         }
                     }
-                    // Drained: everything committed is consumed.
-                    if let (Some(c), Some(m)) = (check.as_mut(), seq.as_ref()) {
-                        c.drained(Instant::now(), || m.read());
-                        seq_gap.store(c.gaps(), Ordering::Relaxed);
-                    }
+                    seq_gap.store(missing(&mut rings, Instant::now()), Ordering::Relaxed);
                     let Ok(held) = feed.drained() else {
                         return gone();
                     };
-                    poll_ring(fd, if held { HELD_POLL_MS } else { POLL_MS });
+                    poll_rings(fds, if held { HELD_POLL_MS } else { POLL_MS });
                 }
                 // The stop can be seen before the records that came just
                 // ahead of it were read.
                 let mut waits = 0;
-                // The loader rounds the ring's size up to a power of two.
-                let size = ring_bytes.checked_next_power_of_two().unwrap_or(ring_bytes);
+                // The loader rounds the size of `EVENTS` up to a power of two.
+                let size = ring_bytes.checked_next_power_of_two().unwrap_or(ring_bytes)
+                    + ALERT_RING_BYTES as usize;
                 let last = feed.finish(size, Instant::now() + STOP_DRAIN_MAX, || {
                     loop {
-                        if let Some(item) = read_ring(&mut ring, &mut check) {
-                            return Some(item.to_vec());
+                        match rings.step() {
+                            Step::Record(rec) => return Some(rec),
+                            Step::Wait => {}
+                            // Not empty: a hook has reserved a record and not
+                            // committed it yet, and hides those behind it.
+                            Step::Empty if waits < POLL_MS && rings.pending() => waits += 1,
+                            Step::Empty => return None,
                         }
-                        // Not empty: a hook has reserved a record and not
-                        // committed it yet, and hides those behind it.
-                        if waits == POLL_MS || !poll_ring(fd, 0) {
-                            return None;
-                        }
-                        waits += 1;
                         thread::sleep(Duration::from_millis(1));
                     }
                 });
-                if last.is_err() {
+                // Out of the rings, so nothing else would deliver or count
+                // them.
+                let handed = last.and_then(|tx| {
+                    rings
+                        .into_held()
+                        .into_iter()
+                        .try_for_each(|rec| tx.send(rec).map_err(|_| Disconnected))
+                });
+                if handed.is_err() {
                     gone();
                 }
             })?;
@@ -617,12 +693,12 @@ mod tests {
         /// Telemetry, 4 bytes each.
         fn send(&mut self, ids: std::ops::Range<u16>) {
             for i in ids {
-                self.feed.send(&rec(KIND_EXIT, i, 4)).unwrap();
+                self.feed.send(rec(KIND_EXIT, i, 4)).unwrap();
             }
         }
 
         fn alert(&mut self, id: u16, len: usize) {
-            self.feed.send(&rec(KIND_POLICY_MATCH, id, len)).unwrap();
+            self.feed.send(rec(KIND_POLICY_MATCH, id, len)).unwrap();
         }
 
         /// Takes what is queued, as the decoder would.
@@ -888,7 +964,7 @@ mod tests {
         r.send(0..10);
         drop(r.rx);
         assert!(r.feed.drained().is_err());
-        assert!(r.feed.send(&[0; 4]).is_err());
+        assert!(r.feed.send(vec![0; 4]).is_err());
     }
 
     /// Stops `r` with `ring` still to be read and `ring_bytes` as the
@@ -901,9 +977,11 @@ mod tests {
     ) -> (Vec<u16>, Result<(), Disconnected>) {
         let Rig { feed, rx, .. } = r;
         let t = thread::spawn(move || {
-            feed.finish(ring_bytes, until, || {
+            let end = feed.finish(ring_bytes, until, || {
                 ring.next().map(|i| rec(KIND_EXIT, i, 4))
-            })
+            });
+            // The queue must close, or `rx` below never ends.
+            end.map(drop)
         });
         let got = rx
             .iter()
@@ -963,6 +1041,47 @@ mod tests {
         let (got, end) = stop(r, 1 << 20, Instant::now(), 50..);
         assert_eq!(got, (0..50).collect::<Vec<_>>());
         end.unwrap();
+    }
+
+    /// Records of one ring, all from CPU 0, by their sequence counters.
+    struct Fake(std::vec::IntoIter<u64>);
+
+    impl Ring for Fake {
+        fn next(&mut self) -> Option<Vec<u8>> {
+            let mut r = rec(KIND_EXIT, trueroot_common::RAW_VERSION, 64);
+            let at = std::mem::offset_of!(trueroot_common::EventHeader, seq);
+            let seq = trueroot_common::seq::pack(0, self.0.next()?);
+            r[at..at + 4].copy_from_slice(&seq.to_ne_bytes());
+            Some(r)
+        }
+        fn pending(&self) -> bool {
+            !self.0.as_slice().is_empty()
+        }
+    }
+
+    /// The gaps counted when `events` and `alerts` arrive from two rings with
+    /// the given counters at the start and `(102, 9)` afterwards.
+    fn gaps(events: &[u64], alerts: &[u64]) -> u64 {
+        let ring = |ctrs: &[u64], start: u64, end: u64, now| {
+            let reads = std::cell::Cell::new(0);
+            let read = move || Ok(vec![if reads.replace(1) == 0 { start } else { end }]);
+            Checked::new(Fake(ctrs.to_vec().into_iter()), read, now)
+        };
+        let t0 = Instant::now();
+        let mut rings = Merge::new(ring(events, 100, 102, t0), ring(alerts, 7, 9, t0));
+        while let Step::Record(_) = rings.step() {}
+        // The first check only takes the reading the second one flushes to.
+        assert_eq!(missing(&mut rings, t0 + CHECK_EVERY), 0);
+        missing(&mut rings, t0 + 2 * CHECK_EVERY)
+    }
+
+    /// Alerts left in `ALERTS` by the previous daemon are older than the
+    /// reading of `ALERT_SEQ` at the start, whatever `SEQ` says.
+    #[test]
+    fn both_rings_are_checked_from_their_own_baseline() {
+        assert_eq!(gaps(&[100, 101], &[5, 6, 7, 8]), 0);
+        assert_eq!(gaps(&[100], &[5, 6, 7, 8]), 1, "101 never arrived");
+        assert_eq!(gaps(&[100, 101], &[5, 6, 8]), 1, "alert 7 never arrived");
     }
 
     #[test]

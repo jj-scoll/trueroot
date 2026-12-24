@@ -27,8 +27,9 @@ fn object_declares_every_contract_map() {
     // 49 + LAUNCH_UNITS_A/B (K2 6(b)) + WEB_UNITS (web-runtime slice 4)
     // + SEQ (EDR item 4) + SELF_SEEN (self-protection
     // relief iii-b) + UNTAGGED_OBJ_A/B (issue #83) + XCOUNT (item 8 C)
-    // + AV_DENY, AV_CONFIG and AV_DROPS (W2) + ANY_DIR_A/B (W1 open item 7).
-    assert_eq!(maps::ALL.len(), 62);
+    // + AV_DENY, AV_CONFIG and AV_DROPS (W2) + ANY_DIR_A/B (W1 open item 7)
+    // + ALERTS and ALERT_SEQ (the overflow ring for alerts).
+    assert_eq!(maps::ALL.len(), 64);
     assert!(maps::ALL.contains(&maps::XCOUNT));
     assert!(maps::ALL.contains(&maps::SELF_SEEN));
     assert!(maps::ALL.contains(&maps::WEB_UNITS));
@@ -38,6 +39,22 @@ fn object_declares_every_contract_map() {
     assert!(!defined.contains(&"SUFFIX_KEY"));
     for m in [maps::FIM_INODE, maps::FIM_DIR] {
         assert!(maps::ALL.contains(&m), "{m} not in maps::ALL");
+    }
+}
+
+/// The overflow ring for alerts has a size of its own, and its own sequence:
+/// an alert in it would read as a gap among the records of `EVENTS`.
+#[test]
+fn object_has_the_alert_ring() {
+    assert_eq!(trueroot_common::ALERT_RING_BYTES, 1 << 20);
+    let obj = aya_obj::Object::parse(EBPF_OBJ).unwrap();
+    for (m, want) in [
+        (maps::ALERTS, trueroot_common::ALERT_RING_BYTES),
+        (maps::ALERT_SEQ, 1),
+    ] {
+        assert!(maps::ALL.contains(&m), "{m} not in maps::ALL");
+        let map = obj.maps.get(m).unwrap_or_else(|| panic!("{m} missing"));
+        assert_eq!(map.max_entries(), want, "{m}");
     }
 }
 
