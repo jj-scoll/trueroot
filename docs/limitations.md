@@ -2056,7 +2056,9 @@ number. Alerts come first: the oldest queued telemetry makes room for them.
   and counted in its `dropped_queue` (coverage `degraded`). Telemetry goes
   first: for an alert the oldest that is queued. Lost coverage events are
   counted in `dropped_coverage`. `status` says `STUCK` and exits 1, until the
-  write returns or a feed that was too slow has worked off half its queue.
+  write returns or the queue is half empty; after those 10 s, until it is
+  empty. A feed whose queue never runs empty gets the 10 s only once, however
+  long ago it used them.
   What is queued is written then. A stop gives each feed 5 s to write its
   queue and close its file. What is left then is given up: it is counted and
   its number logged, with the event being written, which can still arrive. The

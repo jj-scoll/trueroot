@@ -181,13 +181,18 @@ impl Shared {
             let Some(next) = q.remove(0) else {
                 q.waited = Duration::ZERO;
                 if q.closed {
+                self.stats.behind.store(false, Ordering::Relaxed);
                     break;
                 }
                 q.events.shrink_to(QUEUE_KEEP);
                 q = self.work.wait(q).unwrap_or_else(PoisonError::into_inner);
                 continue;
             };
-            if q.events.len() <= self.limits.depth / 2 && q.bytes <= self.limits.bytes / 2 {
+            // With the wait used up, a full queue drops until it was empty.
+            if q.waited < self.limits.behind
+                && q.events.len() <= self.limits.depth / 2
+                && q.bytes <= self.limits.bytes / 2
+            {
                 self.stats.behind.store(false, Ordering::Relaxed);
             }
             q.under_way = Some(is_coverage(&next.event));

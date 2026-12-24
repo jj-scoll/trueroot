@@ -3856,7 +3856,8 @@ fn a_sink_that_cannot_keep_up_stops_only_itself() {
     assert!(meanwhile < 500, "held back while {meanwhile} were written");
     let all = |sent| eventually(|| seen.lock().unwrap().len() as u64 + dropped() == sent);
     assert!(all(sent), "each event is written or counted");
-    assert!(!stalled(), "it has caught up since");
+    // The last write is noted before the queue is seen to be empty.
+    assert!(eventually(|| !stalled()), "it has caught up since");
     let before = dropped();
     for _ in 0..8 {
         q.write(&event).unwrap();
@@ -3864,6 +3865,41 @@ fn a_sink_that_cannot_keep_up_stops_only_itself() {
     }
     assert!(all(sent));
     assert_eq!(dropped(), before, "a short burst loses nothing");
+}
+
+/// While a feed that was too slow gets no more patience, its status says so:
+/// not only until half its queue is written.
+#[test]
+fn a_feed_reads_as_stuck_until_it_may_hold_others_back_again() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let stats = Arc::new(EcsStats::default());
+    let (step, release) = std::sync::mpsc::channel();
+    let sink = Stuck {
+        seen: seen.clone(),
+        release,
+    };
+    let limits = Limits {
+        behind: Duration::ZERO,
+        ..limits(4, LONG)
+    };
+    let mut q = QueuedSink::spawn("test-feed", sink, |_| true, stats.clone(), limits).unwrap();
+    let behind = || stats.behind.load(Ordering::Relaxed);
+    let writes = |n| eventually(|| seen.lock().unwrap().len() == n);
+    let event = sample_events(&FakeClock::at("2026-11-24T12:00:00Z"), 1).remove(0);
+    q.write(&event).unwrap();
+    assert!(writes(1));
+    for _ in 0..5 {
+        q.write(&event).unwrap();
+    }
+    assert!(behind(), "the last of them found no room");
+    // One is left in the queue.
+    for _ in 0..3 {
+        step.send(()).unwrap();
+    }
+    assert!(writes(4));
+    assert!(behind(), "the wait is still used up");
+    drop(step);
+    assert!(eventually(|| !behind()));
 }
 
 /// A stop does not wait until a slow feed has written a full queue. What is

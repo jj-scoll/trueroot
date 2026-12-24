@@ -103,7 +103,8 @@ pub struct EcsStats {
     pub dropped_coverage: AtomicU64,
     pub write_errors: AtomicU64,
     /// The queue filled up faster than the sink writes, and events have been
-    /// dropped since. Cleared once half of it is written.
+    /// dropped since. Cleared once half of it is written, or all of it when
+    /// the sink may not hold the pipeline back any more.
     pub behind: AtomicBool,
     /// When the write under way began. `None` between writes, and for a sink
     /// without a queue.
