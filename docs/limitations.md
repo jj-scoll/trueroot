@@ -591,6 +591,10 @@ lines (`lineage.burst`). It never denies.
 
 ## Policy
 
+- **A home directory whose path is not UTF-8 is not covered.** Classes with
+  `~/` and the sweeps of the home directories look for it under another
+  name, so they find nothing there, and nothing reports it. Only root can
+  give an account such a path. The other accounts of the host are covered.
 - **Policy-object inode keys can collide on btrfs and bcachefs.** The same
   (device, inode) weakness as the catalogue entry above applies to the
   inode keys of policy objects: files in different subvolumes can share a

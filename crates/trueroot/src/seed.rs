@@ -47,7 +47,7 @@ use trueroot_common::fsid::Mounts;
 use trueroot_common::{CatalogueEntry, InodeKey, SessionRef, TaskLineage, WebUnitKey, tags};
 
 use crate::catalogue::{self, ResolvedCatalogue};
-use crate::entity::stat_start_ticks;
+use crate::entity::{read_stat, stat_start_ticks};
 use crate::task_storage::{BPF_NOEXIST, TaskStorageMap};
 
 /// What seeding needs to know about one running process.
@@ -304,7 +304,7 @@ pub fn ns_per_tick() -> u64 {
 
 /// `ppid` (field 4) and `starttime` (field 22) from `/proc/<pid>/stat`.
 fn stat_fields(pid: u32) -> Option<(u32, u64)> {
-    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let stat = read_stat(pid).ok()?;
     let rest = &stat[stat.rfind(')')? + 1..];
     let ppid = rest.split_ascii_whitespace().nth(1)?.parse().ok()?;
     Some((ppid, stat_start_ticks(&stat)?))
@@ -526,6 +526,7 @@ mod tests {
     use trueroot_common::interp;
 
     use super::*;
+    use crate::entity::process_called;
 
     const NS: u64 = 10_000_000;
     const AGENT_EXE: InodeKey = InodeKey { dev: 1, ino: 10 };
@@ -936,5 +937,24 @@ mod tests {
         v[2].start_ticks = 100;
         sort_by_start(&mut v);
         assert_eq!(v.iter().map(|p| p.tgid).collect::<Vec<_>>(), [20, 25, 30]);
+    }
+
+    /// Whether a running process called `name` is in the list to seed.
+    fn listed(name: &[u8]) -> bool {
+        let c = process_called(name);
+        list_procs(&Mounts::read().unwrap())
+            .unwrap()
+            .iter()
+            .any(|p| p.tgid == c.0.id())
+    }
+
+    #[test]
+    fn control_a_running_process_with_an_ascii_name_is_listed() {
+        assert!(listed(b"agent"));
+    }
+
+    #[test]
+    fn a_running_process_whose_name_is_not_utf8_is_listed() {
+        assert!(listed(b"agent\xff"));
     }
 }

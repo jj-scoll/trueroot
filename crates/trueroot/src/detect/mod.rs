@@ -286,7 +286,7 @@ impl Worker {
         let root = std::path::absolute(&self.opts.rules_dir).unwrap_or_default();
         self.ids = set.rules.iter().map(|l| rule_id(l, &root)).collect();
         self.set = set;
-        self.users = match std::fs::read_to_string(&self.opts.passwd) {
+        self.users = match trueroot_common::fsid::read_lossy(&self.opts.passwd) {
             Ok(t) => Users::parse(&t),
             Err(e) => {
                 log::warn!(
@@ -859,6 +859,38 @@ mod tests {
         drop(alerts);
         det.stop();
         assert_eq!(load(&s.dropped_input), 2);
+    }
+
+    #[test]
+    fn a_user_name_that_is_not_utf8_leaves_the_others_known() {
+        let by_name = "\
+title: By user name
+id: 7c0a4f0e-3f55-4a0e-9d8f-2b1f6f0f7a11
+status: test
+level: high
+license: MIT
+logsource:
+  category: process_creation
+  product: linux
+detection:
+  selection:
+    User: root
+  condition: selection
+";
+        let (d, dir) = rules_dir(&[("u", by_name.into())]);
+        fs::write(
+            d.path().join("passwd"),
+            b"root:x:0:0::/root:/bin/sh\nbob:x:1001:1001:\xff:/home/bob:/bin/sh\n",
+        )
+        .unwrap();
+        let (mut tap, input) = channel(16);
+        let (atx, alerts) = sync_channel(64);
+        let engine = Box::new(engine::SigmaEval);
+        let det = Detector::spawn(input, atx, engine, clock(), opts(&dir, Duration::ZERO));
+        tap.write(&exec(1, "/bin/a")).unwrap();
+        let got = alerts.recv_timeout(Duration::from_secs(2));
+        det.stop();
+        assert_eq!(got.unwrap().event.action, "sigma_match");
     }
 
     #[test]

@@ -167,7 +167,7 @@ impl FsResolver {
 
     /// `from_passwd` on `/etc/passwd`.
     pub fn system() -> io::Result<Self> {
-        Self::from_passwd(&fs::read_to_string("/etc/passwd")?)
+        Self::from_passwd(&fsid::read_lossy("/etc/passwd")?)
     }
 
     /// Expand a leading `~/` once per home, paired with that home; other

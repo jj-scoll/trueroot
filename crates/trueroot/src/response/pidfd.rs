@@ -10,6 +10,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use trueroot_common::{SessionRef, TaskLineage};
 
 use super::{MemberRec, SignalResult, Signaller};
+use crate::entity::read_stat;
 use crate::task_storage::TaskStorageMap;
 
 /// What [`open_checked`] found.
@@ -63,13 +64,15 @@ pub fn open_checked(
     if start_ns != 0 {
         // Read after the pidfd is held: if the number was reused since,
         // the start time is the new process's and does not match.
-        let ticks = std::fs::read_to_string(format!("/proc/{tgid}/stat"))
-            .ok()
-            .and_then(|s| crate::entity::stat_start_ticks(&s));
-        match ticks {
-            Some(t) if t == start_ns / crate::seed::ns_per_tick() => {}
-            Some(_) => return Checked::Reused,
-            None => return Checked::Gone,
+        let stat = read_stat(tgid);
+        match stat.as_deref().map(crate::entity::stat_start_ticks) {
+            Ok(Some(t)) if t == start_ns / crate::seed::ns_per_tick() => {}
+            Ok(Some(_)) => return Checked::Reused,
+            // No start time was read. That alone does not say the process
+            // is gone: the pidfd does.
+            _ if exited(&fd) => return Checked::Gone,
+            Ok(None) => return Checked::Failed(format!("/proc/{tgid}/stat has no start time")),
+            Err(e) => return Checked::Failed(format!("/proc/{tgid}/stat: {e}")),
         }
     }
     Checked::Member(fd)
@@ -124,11 +127,12 @@ impl Signaller for PidfdSignaller {
 
     /// `Z` or `X` straight from `/proc` (nothing is ever sent to a dead
     /// process, so it needs no identity). Otherwise the state is read with
-    /// a checked pidfd held, and is `?` when the identity is not proven:
-    /// the member stays live, and [`Self::signal`] then says why.
+    /// a checked pidfd held, and is `?` when it cannot be read or the
+    /// identity is not proven: the member stays live, and [`Self::signal`]
+    /// then says why.
     fn state(&mut self, m: &MemberRec) -> Option<char> {
         let st = proc_state(m.tgid)?;
-        if matches!(st, 'Z' | 'X') {
+        if matches!(st, 'Z' | 'X' | '?') {
             return Some(st);
         }
         match open_checked(m.tgid, m.start_ns, self.target, &*self.lineage) {
@@ -165,14 +169,19 @@ fn send_signal(fd: &OwnedFd, sig: i32) -> io::Result<()> {
     }
 }
 
-/// Field 3 of `/proc/<pid>/stat`; `None` when there is no such process.
+/// Field 3 of `/proc/<pid>/stat`; `None` when there is no such process, `?`
+/// when there may be one and its state cannot be read.
 fn proc_state(pid: u32) -> Option<char> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    stat[stat.rfind(')')? + 1..]
-        .split_ascii_whitespace()
-        .next()?
-        .chars()
-        .next()
+    let stat = match read_stat(pid) {
+        Ok(stat) => stat,
+        // ESRCH: it was reaped between the open and the read.
+        Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ESRCH)) => return None,
+        Err(_) => return Some('?'),
+    };
+    let state = stat
+        .rsplit_once(')')
+        .and_then(|(_, rest)| rest.trim_start().chars().next());
+    Some(state.unwrap_or('?'))
 }
 
 #[cfg(test)]

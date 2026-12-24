@@ -1182,7 +1182,7 @@ fn rules_changed(sh: &Shared) {
 /// The sweeper: every file under the watch directories, at start, after a
 /// rule change and every `av_sweep_interval_s`.
 fn sweep_thread(sh: &Shared) {
-    let homes = fs::read_to_string("/etc/passwd")
+    let homes = trueroot_common::fsid::read_lossy("/etc/passwd")
         .map(|passwd| trueroot_policy::homes_from_passwd(&passwd))
         .unwrap_or_default();
     let mut next = Instant::now();

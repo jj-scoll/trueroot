@@ -21,6 +21,7 @@ use std::path::{Component, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use trueroot_common::fsid::read_lossy;
 use trueroot_common::{
     AUDIT_UNSET, EventHeader, InodeKey, RawAvHit, RawExec, RawExit, RawFork, RawLaunchGuard,
     RawPolicyMatch, RawSelfProtection, SessionRef, av_hit_kind, dirs, guard_flag, hook_bit,
@@ -120,6 +121,45 @@ pub struct EntityCache {
     net_stats: Arc<NetUserStats>,
 }
 
+/// `/proc/<pid>/stat`. The process chose its own name, so the name can hold
+/// any byte; every other field is ASCII.
+pub fn read_stat(pid: u32) -> io::Result<String> {
+    read_lossy(format!("/proc/{pid}/stat"))
+}
+
+/// Ends its process with the test.
+#[cfg(test)]
+pub(crate) struct Running(pub(crate) std::process::Child);
+
+#[cfg(test)]
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// A shell that waits on its input, with `name` as its process name.
+#[cfg(test)]
+pub(crate) fn process_called(name: &[u8]) -> Running {
+    use std::os::unix::ffi::OsStrExt;
+    let t = tempfile::tempdir().unwrap();
+    let link = t.path().join(std::ffi::OsStr::from_bytes(name));
+    let path = std::env::var_os("PATH").unwrap();
+    let sh = std::env::split_paths(&path)
+        .map(|d| d.join("sh"))
+        .find(|p| p.exists());
+    std::os::unix::fs::symlink(sh.unwrap(), &link).unwrap();
+    let child = std::process::Command::new(&link)
+        .args(["-c", "read x"])
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let comm = fs::read(format!("/proc/{}/comm", child.id())).unwrap();
+    assert_eq!(comm.strip_suffix(b"\n"), Some(name));
+    Running(child)
+}
+
 /// `starttime` (field 22, clock ticks since boot) from `/proc/<pid>/stat`
 /// text. The command name is in parentheses and may contain spaces and
 /// parentheses, so parsing starts after the last `)`.
@@ -137,7 +177,7 @@ pub fn clean_cwd(cwd: PathBuf) -> Option<PathBuf> {
 }
 
 fn start_ticks_of(tgid: u32) -> Option<u64> {
-    stat_start_ticks(&fs::read_to_string(format!("/proc/{tgid}/stat")).ok()?)
+    stat_start_ticks(&read_stat(tgid).ok()?)
 }
 
 /// `/proc/<tgid>/cwd`, but only if `tgid` is still the process that started

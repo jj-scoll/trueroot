@@ -29,6 +29,14 @@ pub const BTRFS_SUPER_MAGIC: i64 = 0x9123_683E;
 /// `statfs.f_type` of bcachefs.
 pub const BCACHEFS_SUPER_MAGIC: i64 = 0xca45_1a4e;
 
+/// A text file, with U+FFFD for the bytes that are not UTF-8. For the files
+/// that hold names somebody else chose (`/proc/<pid>/stat` and `maps`,
+/// mountinfo, `/etc/passwd`): a strict read fails as a whole on one such
+/// name. Only for fields that are ASCII, never for the names themselves.
+pub fn read_lossy(path: impl AsRef<Path>) -> io::Result<String> {
+    Ok(String::from_utf8_lossy(&fs::read(path)?).into_owned())
+}
+
 /// The kernel's internal `dev_t` encoding (`MKDEV`): `major << 20 | minor`.
 pub fn encode_kernel_dev(major: u32, minor: u32) -> u64 {
     (u64::from(major) << 20) | u64::from(minor)
@@ -62,7 +70,7 @@ impl Mounts {
     /// Reads `/proc/self/mountinfo`. An unreadable or empty table is an
     /// error, so a caller can never mistake "no mounts" for "no files".
     pub fn read() -> io::Result<Self> {
-        let m = Self::parse(&fs::read_to_string("/proc/self/mountinfo")?);
+        let m = Self::parse(&read_lossy("/proc/self/mountinfo")?);
         if m.devs.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
