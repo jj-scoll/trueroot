@@ -232,6 +232,8 @@ fn object_has_the_w1_file_hook_programs() {
         ("inode_setattr", "trueroot_isat"),
         ("inode_setxattr", "trueroot_isxa"),
         ("inode_removexattr", "trueroot_irxa"),
+        ("inode_set_acl", "trueroot_isac"),
+        ("inode_remove_acl", "trueroot_irac"),
     ] {
         let lsm = symbols_in(&file, &format!("lsm/{hook}"));
         assert!(lsm.contains(&prog), "lsm/{hook}: {lsm:?}");

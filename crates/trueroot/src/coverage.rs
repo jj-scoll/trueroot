@@ -31,6 +31,7 @@ use crate::clock::Clock;
 use crate::config::Config;
 use crate::fim::FimStatus;
 use crate::identity::Identity;
+use crate::loader::policy_hook_of;
 use crate::resources;
 use crate::status::{EcsStatus, PolicyStatus, SigmaStatus, Status, StoreStatus};
 use crate::store::{Store, StoreConfig, StoreHandle};
@@ -625,7 +626,8 @@ pub enum Enforce {
 /// - the tier is below T2 (no BPF-LSM; only the fentry audit hooks run);
 /// - `enforce` is not [`Enforce::Armed`];
 /// - a hook the class listens on is in `hooks_failed` (only that hook's
-///   fentry twin runs). `class_hooks` gives each class's hooks; a class
+///   fentry twin runs), or one it covers without naming it
+///   ([`policy_hook_of`]). `class_hooks` gives each class's hooks; a class
 ///   missing from it is left as it is.
 pub fn clamp_objects(
     objects: &[ObjectCoverage],
@@ -660,7 +662,7 @@ pub fn clamp_objects(
                 let (_, hooks) = class_hooks.iter().find(|(class, _)| *class == o.class)?;
                 let failed: Vec<&str> = hooks
                     .iter()
-                    .filter(|h| hooks_failed.contains(h))
+                    .flat_map(|h| hooks_failed.iter().filter(move |f| policy_hook_of(f) == h))
                     .map(String::as_str)
                     .collect();
                 (!failed.is_empty()).then(|| {

@@ -1707,6 +1707,35 @@ mod daemon_side {
         );
     }
 
+    /// An ACL change is an xattr change to the policy, so a class on the
+    /// xattr hooks is not enforced while the kernel's ACL hook is not
+    /// attached.
+    #[test]
+    fn failed_acl_hook_clamps_a_class_on_the_xattr_hook() {
+        for (failed, hook) in [
+            ("inode_set_acl", "inode_setxattr"),
+            ("inode_remove_acl", "inode_removexattr"),
+        ] {
+            let clamp = |listens: &str| {
+                clamp_objects(
+                    &[enforce_class("keys")],
+                    "T2",
+                    Enforce::Armed,
+                    &[failed.into()],
+                    &[("keys".into(), vec![listens.into()])],
+                )
+                .remove(0)
+            };
+            let c = clamp(hook);
+            assert_eq!(c.state, ObjectState::Audit);
+            assert_eq!(
+                c.reason,
+                format!("enforce rule, audited only on {failed}: hook not attached")
+            );
+            assert_eq!(clamp("inode_create").state, ObjectState::Enforce);
+        }
+    }
+
     #[test]
     fn boot_fallback_clamp_names_the_count() {
         let mut s = open_status();

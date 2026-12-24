@@ -841,6 +841,13 @@ lines (`lineage.burst`). It never denies.
 - **Writes through a descriptor opened before tagging are not decided.**
   The hooks decide opens and name changes; a descriptor opened before the
   process was tagged (or passed to it) writes without a new decision.
+- **A POSIX ACL change is recorded as an attribute change.** Its record says
+  `inode_setxattr` or `inode_removexattr`, on kernels that ask `inode_set_acl`
+  and `inode_remove_acl` for it as well, and a class covers it with those
+  names or with `write`. On a kernel without the ACL hooks the xattr hooks
+  see the change, and the ACL hooks are in neither `hooks_attached` nor
+  `hooks_failed`. File integrity does not track ACLs: a change that leaves the
+  file's mode as it was is not reported by it.
 - **No hook is listed as failed on any leg at this build**
   (`docs/spikes/w1-hooks.md`): no leg-specific hook gaps to state.
 

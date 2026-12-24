@@ -51,6 +51,25 @@ has one, so the LSM program and its twin need different positions on the
 same kernel. That is why the twins have their own rows in `btf::LSM_ARGS`
 (`ARG_SEC_*`) and their own `twin_requires`.
 
+## POSIX ACL hooks
+
+`inode_set_acl` and `inode_remove_acl` came with Linux 6.2, and some older
+kernels have them by backport. A kernel that has them does not ask
+`inode_setxattr` or `inode_removexattr` when an ACL changes. They are read at
+fixed positions, which the loader checks against kernel BTF
+(`ARG_INODE_SET_ACL_*`, `ARG_INODE_REMOVE_ACL_*` and their `ARG_SEC_` rows). A
+kernel with neither the hook nor its `security_` function is not missing
+anything, and the group is left out there (`loader::absent_groups`).
+
+| function | parameters, from the BTF of a 7.3 kernel |
+|---|---|
+| bpf_lsm_inode_set_acl, security_inode_set_acl | idmap, dentry: dentry, acl_name, kacl |
+| bpf_lsm_inode_remove_acl, security_inode_remove_acl | idmap, dentry: dentry, acl_name |
+
+The prototypes on the VM legs are in each run's log (`prototype
+bpf_lsm_inode_set_acl(...)`). A leg whose prototype differs lists the hook as
+failed.
+
 ## G-4: false. One program cannot pick the position from a rodata global
 
 The first build read the dentry with
