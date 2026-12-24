@@ -555,12 +555,12 @@ const OURS: &[Case] = &[
         &[MINER],
     ),
     // Both run by the web server: `lt-agent` has the attack on its own command
-    // line, which would match by itself. The `grep` keeps the shell from
-    // matching, so the alert is the miner's own.
+    // line, which would match by itself. The shell's line has the address only
+    // in two parts, so the alert is the miner's own.
     c(
         "renamed miner, by its pool",
         Web,
-        "grep -c x /etc/hosts; /var/tmp/trueroot-atomic/bin/kworkerds -o stratum+tcp://127.0.0.1:9 -u x\n",
+        "p=tcp; /var/tmp/trueroot-atomic/bin/kworkerds -o stratum+$p://127.0.0.1:9 -u x\n",
         &[MINER],
     ),
     Case {

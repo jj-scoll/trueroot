@@ -571,6 +571,28 @@ const ROWS: &[Row] = &[
             ("/tmp/a", "/tmp/a -o stratum+tcp://192.0.2.1:3333 -u w"),
             ("/opt/x/xmrig", "xmrig --config=c.json"),
             ("/bin/sh", "sh -c /tmp/a -o stratum+tcp://192.0.2.1:3333"),
+            // A dropper that writes the pool to the miner's config: the miner
+            // then runs without it on its command line.
+            (
+                "/bin/sh",
+                "sh -c echo '{\"url\":\"stratum+tcp://192.0.2.1:3333\"}' > c.json; ps aux | grep kinsing",
+            ),
+            (
+                "/bin/bash",
+                "bash -c ps aux | grep -v grep | grep kdevtmpfsi; /tmp/a -o stratum+tcp://192.0.2.1:3333",
+            ),
+            (
+                "/bin/sh",
+                "sh -c echo stratum+tcp://pool.example.org > c.txt",
+            ),
+            (
+                "/bin/sh",
+                "sh -c grep -q stratum+tcp:// c || echo stratum+tcp://192.0.2.1:3333 > c",
+            ),
+            (
+                "/bin/sh",
+                "sh -c grep -c x /etc/hosts\n/tmp/a -o stratum+tcp://192.0.2.1:3333",
+            ),
         ],
         &[
             ("/usr/bin/curl", "curl https://example.com/stratum"),
@@ -578,6 +600,14 @@ const ROWS: &[Row] = &[
             // How an agent runs either search.
             ("/bin/sh", "sh -c grep -r 'stratum+tcp://' /home"),
             ("/usr/bin/zsh", "zsh -c rg -n 'stratum+tcp://' src"),
+            (
+                "/usr/bin/zsh",
+                "zsh -c source /tmp/s.sh && eval 'rg -n stratum+tcp:// src' < /dev/null",
+            ),
+            (
+                "/bin/bash",
+                "bash -c cat notes | /usr/bin/grep stratum+ssl:// > out",
+            ),
             ("/usr/bin/ls", "ls /opt/x/xmrig"),
         ],
     ),
