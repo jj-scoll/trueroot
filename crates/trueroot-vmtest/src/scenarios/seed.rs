@@ -8,18 +8,18 @@ use std::process::{Child, ChildStdin, Command};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use aya::maps::{Array, Map, MapData};
 use trueroot::seed::GAP_REASON;
 use trueroot_common::{config_idx, maps, seed_ctl};
 use trueroot_events::{MatchKind, Tag};
 
-use super::Scenario;
 use super::lineage::{
     AGENT, CATALOGUE, exec_by_pid, install_fixtures, origin_kind, show, spawn_gated, tags,
 };
 use super::loader::{fresh, start_ready};
-use crate::ctx::{Ctx, PIN_ROOT, wait_until};
+use super::{Scenario, T2_LEGS};
+use crate::ctx::{Ctx, DaemonGuard, PIN_ROOT, wait_until};
 
 pub const SCENARIOS: &[Scenario] = &[
     s("seed_follows_a_growing_tree", seed_follows_a_growing_tree),
@@ -109,6 +109,25 @@ fn gap(status: &serde_json::Value) -> Option<String> {
     reasons.find(|r| r.starts_with(GAP_REASON)).map(Into::into)
 }
 
+/// Seeding runs before all but the core programs are loaded, and must leave
+/// them the maps they use. At T2 every optional program is attached or in
+/// `hooks_failed`.
+fn all_loaded(ctx: &Ctx, status: &serde_json::Value) -> Result<()> {
+    let want = if T2_LEGS.contains(&ctx.distro.as_str()) {
+        "T2"
+    } else {
+        "T1"
+    };
+    ensure!(
+        status["tier"] == want && status["hooks_failed"] == serde_json::json!([]),
+        "tier {} (want {want}), hooks_failed {}, reasons {}",
+        status["tier"],
+        status["hooks_failed"],
+        status["reasons"]
+    );
+    Ok(())
+}
+
 /// For each of `pids`, whether its exec of `true` had `AGENT`.
 fn execs(ctx: &Ctx, pids: &[u32]) -> Result<BTreeMap<u32, bool>> {
     let mut found = BTreeMap::new();
@@ -139,6 +158,7 @@ fn seed_follows_a_growing_tree(ctx: &Ctx) -> Result<()> {
         fs::write(at("start"), "")?;
         sleep(Duration::from_millis(200));
         let (d, status) = start_ready(ctx, "", &[])?;
+        all_loaded(ctx, &status)?;
         let ready = chain.pids().len();
         let pids = chain.finish()?;
         println!(
@@ -170,14 +190,27 @@ fn seed_follows_a_growing_tree(ctx: &Ctx) -> Result<()> {
 /// forks are recorded: when the tip is read, `/proc` names init as its
 /// parent, and only the record of the forks leads to the agent.
 fn seed_follows_parents_that_exit(ctx: &Ctx) -> Result<()> {
-    fresh()?;
     install_fixtures()?;
     ctx.install_test_catalogue(CATALOGUE);
-    let chain = Chain::new("leave", 60_000)?;
-    let d = ctx.start_daemon_with("", &[]);
-    until_recording()?;
-    fs::write(at("start"), "")?;
+    for start in 1..=10 {
+        fresh()?;
+        let chain = Chain::new("leave", 60_000)?;
+        let d = ctx.start_daemon_with("", &[]);
+        until_recording()?;
+        fs::write(at("start"), "")?;
+        // The second pid is there once the first process has forked.
+        poll("a fork in the chain", || chain.pids().len() > 1)?;
+        if recording() {
+            return tip_has_agent(ctx, chain, d);
+        }
+        println!("start {start}: seeding was over before the first fork");
+    }
+    bail!("no chain forked while forks were recorded")
+}
+
+fn tip_has_agent(ctx: &Ctx, chain: Chain, d: DaemonGuard) -> Result<()> {
     let status = ctx.wait_status(d.pid(), Duration::from_secs(60))?;
+    all_loaded(ctx, &status)?;
     let ready = chain.pids().len();
     let pids = chain.finish()?;
     println!(
@@ -220,7 +253,9 @@ fn agent_gone_before_ready_tags_its_child(ctx: &Ctx) -> Result<()> {
     }
     let status = ctx.wait_status(d.pid(), Duration::from_secs(60));
     fs::write(at("go"), "")?;
-    println!("gap {:?}", gap(&status?));
+    let status = status?;
+    println!("gap {:?}", gap(&status));
+    all_loaded(ctx, &status)?;
     let tagged = execs(ctx, &pids)?;
     let bad: Vec<_> = tagged.iter().filter(|(_, tagged)| !**tagged).collect();
     ensure!(
@@ -234,10 +269,14 @@ fn agent_gone_before_ready_tags_its_child(ctx: &Ctx) -> Result<()> {
 }
 
 fn until_recording() -> Result<()> {
+    poll("the record of forks", recording)
+}
+
+/// No `wait_until`: seeding can be over in less than its 50 ms steps.
+fn poll(what: &str, pred: impl Fn() -> bool) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(20);
-    // No `wait_until`: seeding can be over in less than its 50 ms steps.
-    while !recording() {
-        ensure!(Instant::now() < deadline, "no fork was ever recorded");
+    while !pred() {
+        ensure!(Instant::now() < deadline, "timeout waiting for {what}");
         sleep(Duration::from_millis(1));
     }
     Ok(())
@@ -298,6 +337,7 @@ fn seed_sees_a_covered_proc_entry(ctx: &Ctx) -> Result<()> {
             "/proc/{pid} is not covered"
         );
         let (d, status) = start_ready(ctx, "", &[])?;
+        all_loaded(ctx, &status)?;
         drop(cover);
         drop(gate);
         Ok((d, status, exec_by_pid(ctx, pid, "true")?))
