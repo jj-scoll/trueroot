@@ -1906,12 +1906,14 @@ skip, and trueroot reads those counts once a second.
   those while a kill without fork closure ran.
 - **After a skipped fork the child can lose its tags for good.** It has no
   fork event. Where `response.inheritance` lists a program besides the fork
-  program, that one gives the child its lineage, and only its network
-  traffic has no tags until it execs. Where it lists none, or lists the
-  fentry twin (`security_task_alloc`) and the kernel skipped that as well,
-  the child has no lineage at all: its next exec starts from an empty one,
-  and it and its descendants stay without every tag they should have
-  inherited. Only `drops.fork_skipped` hints at it.
+  program, that one gives the child its lineage. Until it execs, its network
+  traffic has no tags, and it is missing from a session that the response
+  path lists from the lineage table, as it does where it cannot use the task
+  iterator. Where `response.inheritance` lists none, or lists the fentry
+  twin (`security_task_alloc`) and the kernel skipped that as well, the
+  child has no lineage at all: its next exec starts from an empty one, and
+  it and its descendants stay without every tag they should have inherited.
+  Only `drops.fork_skipped` hints at it.
 - **After a skipped exit of a last thread there is no exit event**, and the
   process's row stays in the kernel's lineage table (65,536 rows, none is
   evicted) until a new process gets its pid: the fork program removes or
@@ -3052,8 +3054,10 @@ File integrity (W3) is off unless `fim_enabled = true`.
 - **Before 6.2 a lineage read can fail in the same way.** When the fork
   program removes the row a dead process left, it reads the new process's
   task storage, in case seeding has just tagged that process and the row
-  was its own. If that read fails the row stays removed, and the process's
-  network traffic has no tags until it execs. trueroot does not detect it.
+  was its own. If that read fails the row stays removed. Until the process
+  execs, its network traffic has no tags, and it is missing from a session
+  that the response path lists from that table, as it does where it cannot
+  use the task iterator. trueroot does not detect it.
 - **A kernel bug can discard a task's lineage storage: run a kernel with
   the fix.** trueroot keeps each task's lineage in task storage. On an
   affected kernel a fork that fails early can discard the forking task's
