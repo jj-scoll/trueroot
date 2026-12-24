@@ -2041,9 +2041,9 @@ fn kernel_thread_exit_is_not_an_event() {
     assert_eq!(ev.process.unwrap().executable, "/sbin/modprobe");
 }
 
-/// A program the kernel started itself has kthreadd as its parent, which no
-/// other program can have. The exec says so, and links to nothing: who made
-/// the kernel start it is not known.
+/// A program the kernel started itself has kthreadd as its parent, and so has
+/// a child that such a program starts with `CLONE_PARENT`. The exec says so,
+/// and links to nothing: who made the kernel start it is not known.
 #[test]
 fn a_kernel_started_helper_names_kthreadd_as_its_parent() {
     let clock = FakeClock::at("2026-11-24T12:00:00Z");

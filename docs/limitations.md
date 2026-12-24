@@ -746,8 +746,10 @@ lines (`lineage.burst`). It never denies.
   AppArmor's `.replace`, `.remove` and module parameters. They match by
   name, because the kernel makes these files' inodes as they are asked for
   and differently in every mount. So a write through a second
-  `mount -t proc`, or from inside a container, matches as well. What that
-  means for a record:
+  `mount -t proc`, or from inside a container, matches as well. A host that
+  has its own policy, `/var/lib/trueroot/policy/active.toml`, does not get
+  the two classes from an upgrade: that file is used in place of the shipped
+  policy, so they have to be copied into it. What a record means:
   - *It says that the file was opened for writing*, by which process and
     under which tags. It does not have the value, and does not say that the
     kernel took it: SELinux refuses `disable` once a policy is loaded.
@@ -760,21 +762,28 @@ lines (`lineage.burst`). It never denies.
     AppArmor profile, or registers a binfmt_misc handler. So can
     `sysctl --system`, and a container engine started from such a shell.
   - *A file with such a name elsewhere can match*: `enforce`, `disable`,
-    `load` or `register` directly in the root of any filesystem (`/tmp/load`
-    where `/tmp` is a mount), `release_agent` anywhere.
+    `load`, `register` or `release_agent` directly in the root of any
+    filesystem (`/tmp/load` where `/tmp` is a mount).
   - *Not recorded:* a release agent given as a mount option
     (`mount -t cgroup -o release_agent=...`), which only the exec of `mount`
     shows; a write through a descriptor that an untagged process opened; the
     helper path of a single driver (drbd's `usermode_helper`); SELinux
     booleans; AppArmor's `.load`, which only adds a profile, and the files
     of an AppArmor policy namespace; other security modules.
+  - *Files that set the same things at boot are not in these classes*:
+    `sysctl.d`, `modprobe.d`, `binfmt.d` and `apparmor.d` under `/etc`, and
+    `/etc/selinux/config`. A tagged process that writes one leaves no
+    `kernel.*` record, and neither does the untagged process that applies it
+    at the next boot. File integrity monitoring, which is off by default, has
+    the first two in its list.
 - **A program the kernel starts itself has no lineage.** The program named in
   `core_pattern` or `release_agent` is started by a kernel thread, not by the
   process that wrote the name or the one that crashed. So it carries no tag,
   no rule for a tagged process applies to it, and nothing in its records
   links it to the write. That it ran is on record: its exec event has the
-  path, the arguments and the user, and `process.parent.pid` 2 (kthreadd),
-  which a program that another one started does not have. That event is
+  path, the arguments and the user, and `process.parent.pid` 2 (kthreadd).
+  A program that has this parent was started by the kernel, or by such a
+  program that passed its own parent on (`CLONE_PARENT`). That event is
   not an alert: kernels start such programs in normal work, for example a
   distribution's core dump handler. A program the kernel waits for, as it does
   for `modprobe`, is the child of a kernel worker instead; its exec event has
