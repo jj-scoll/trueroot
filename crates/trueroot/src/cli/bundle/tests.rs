@@ -1403,8 +1403,27 @@ fn processes_past_the_time_for_masking_are_listed_without_arguments() {
     // Not `[]`, which is a kernel thread's.
     assert!(v.iter().all(|p| p["args"].is_null()), "{v:?}");
     assert_eq!(d.status, "incomplete");
-    let note = format!("{} processes", v.len());
-    assert!(d.notes.iter().any(|n| n.contains(&note)), "{:?}", d.notes);
+    let note = format!("from pid {} on", v[0]["pid"]);
+    let noted = d.notes.iter().filter(|n| n.contains(&note)).count();
+    assert_eq!(noted, 1, "{:?}", d.notes);
+}
+
+/// The section may run out of time as well, and says nothing after that.
+#[test]
+fn that_arguments_are_missing_is_noted_with_the_first() {
+    let f = Fixture::new();
+    f.process(100, "a", 1, &["/bin/a"]);
+    f.process(101, "b", 1, &["/bin/b"]);
+    let mut c = f.ctx();
+    c.args_limit = Duration::ZERO;
+    let sink = Sink::new(MIB, Keep::First);
+    processes(&c, &sink, &|pid| {
+        let notes = sink.lock().notes.clone();
+        let noted = notes.iter().any(|n| n.contains("without arguments"));
+        assert_eq!(noted, pid > 1, "at pid {pid}: {notes:?}");
+        Ok(None)
+    })
+    .unwrap();
 }
 
 const ENTRY: &str = "2026-12-20T11:00:00+0000 trueroot[7]: ";
