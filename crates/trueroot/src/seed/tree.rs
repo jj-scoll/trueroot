@@ -96,8 +96,15 @@ struct Node {
     /// been read, 0 when it did from the fork on. `None` when that was not
     /// seen: what it forked may lack `gives`.
     held: Option<u32>,
+    /// The record was read again after it named this process as a parent: a
+    /// fork of its own that is not on record by then was before the start.
+    asked: bool,
     failed: bool,
 }
+
+/// How often the record is read again at once because it names a parent whose
+/// own fork it did not have. Only something that forks all the time needs more.
+const WALKS: u32 = 10;
 
 impl Node {
     fn new(parent: Option<Id>, recorded: bool, image: Image) -> Self {
@@ -109,6 +116,7 @@ impl Node {
             gives: None,
             batch: 0,
             held: None,
+            asked: false,
             failed: false,
         }
     }
@@ -138,6 +146,8 @@ struct Tree<'a, W> {
     until: Option<Duration>,
     /// Batches of forks read so far.
     batches: u32,
+    /// [`WALKS`] were not enough: somebody's parent may be a wrong guess.
+    behind: bool,
     seeded: u64,
     fixups: u64,
 }
@@ -163,6 +173,7 @@ pub(super) fn seed(
         first_pass: true,
         until: None,
         batches: 0,
+        behind: false,
         seeded: 0,
         fixups: 0,
     };
@@ -235,11 +246,30 @@ impl<W: World> Tree<'_, W> {
         Ok((listing, changed))
     }
 
+    /// The forks recorded since the last call. A walk of the record can find
+    /// a child and miss its parent, when both were forked during the walk. The
+    /// parent was on record first, so the next walk finds it.
     fn forks(&mut self) -> Vec<Fork> {
-        self.batches += 1;
-        let forks = self.world.forks();
-        self.add_forks(&forks);
-        forks
+        let mut all = Vec::new();
+        for _ in 0..WALKS {
+            self.batches += 1;
+            let forks = self.world.forks();
+            self.add_forks(&forks);
+            let ups = forks.iter().flat_map(|f| [Some(f.parent), f.grandparent]);
+            let mut again = false;
+            for up in ups.flatten() {
+                self.nodes.entry(up).and_modify(|n| {
+                    again |= !n.recorded && !n.asked;
+                    n.asked = true;
+                });
+            }
+            all.extend(forks);
+            if !again {
+                return all;
+            }
+        }
+        self.behind = true;
+        all
     }
 
     fn late(&self) -> bool {
@@ -352,7 +382,7 @@ impl<W: World> Tree<'_, W> {
                 .is_some_and(|held| held + 2 <= n.batch);
         // A child on record that the kernel gave nothing was forked before
         // its parent held what the kernel knows of it now. Any other child
-        // may have been forked while no program was attached.
+        // is from before forks were recorded (see `forks`).
         let from = parent.and_then(|p| if n.recorded { &p.gives } else { &p.rec }.clone());
         if !quick && matches!(n.image, Image::Unread) {
             n.look(self.world.read(id));
@@ -444,7 +474,7 @@ impl<W: World> Tree<'_, W> {
                 .filter(|(id, _)| !matches!(self.nodes[id].image, Image::Gone))
                 .count() as u64,
             unwritten: live().filter(|n| n.failed).count() as u64,
-            incomplete,
+            incomplete: incomplete || self.behind,
             ..SeedGaps::default()
         };
         let mut stats = SeedStats {

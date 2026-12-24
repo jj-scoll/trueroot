@@ -300,7 +300,10 @@ impl World for Sim {
     }
 
     /// The walk of the record takes time: of the forks meanwhile it finds
-    /// some, and not always the parent's before the child's.
+    /// some, and not always the parent's before the child's. That it finds
+    /// every fork that was on record when it began is assumed here, not
+    /// tested: the kernel's hash map does that as long as nothing is deleted
+    /// during the walk.
     fn forks(&mut self) -> Vec<Fork> {
         self.step();
         let mut found = std::mem::take(&mut self.forks);
@@ -506,6 +509,64 @@ fn a_fork_by_a_parent_that_exits_unread_leads_to_the_agent() {
     }));
     let stats = sim.run();
     assert_eq!(sim.tags(next), tags::AGENT, "{stats:?}");
+}
+
+/// A walk of the fork record finds a child and misses its parent, forked
+/// during the same walk. The parent is no process from before the start: what
+/// its own parent becomes afterwards is not for it. In `twice` the next walk
+/// misses another one.
+#[test]
+fn a_parent_the_walk_of_the_record_missed_is_not_from_before_the_start() {
+    for twice in [false, true] {
+        let mut sim = Sim::new();
+        let mut top = sim.fork(1);
+        sim.script = Some(Box::new(move |s, n| {
+            // Two processes are listed, then a walk of the record takes four
+            // steps. Of the forks after its first it finds even pids only.
+            match n {
+                4 => assert_eq!(s.fork(top), 3),
+                5 => assert_eq!(s.fork(3), 4),
+                6 if !twice => s.exec(top, "agent"),
+                8 if twice => {
+                    top = 4;
+                    assert_eq!(s.fork(top), 5);
+                }
+                9 if twice => assert_eq!(s.fork(5), 6),
+                10 if twice => s.exec(top, "agent"),
+                _ => {}
+            }
+        }));
+        let stats = sim.run();
+        assert_eq!(sim.wrong(), [], "twice: {twice}, {stats:?}");
+        assert_eq!(stats.gaps.reason(), None, "twice: {twice}");
+    }
+}
+
+/// A shell's double fork, at any moment: the process in between is gone
+/// before it is read, and is no ancestor from before the start.
+#[test]
+fn a_double_fork_without_a_tag_is_no_gap() {
+    for others in [0, 1] {
+        for at in 1..=40 {
+            let mut sim = Sim::new();
+            let sh = sim.fork(1);
+            for _ in 0..others {
+                sim.fork(sh);
+            }
+            let mut kid = 0;
+            sim.script = Some(Box::new(move |s, n| {
+                if n == at {
+                    kid = s.fork(sh);
+                } else if n == at + 1 {
+                    s.fork(kid);
+                    s.exit(kid);
+                }
+            }));
+            let stats = sim.run();
+            assert_eq!(sim.wrong(), [], "{others}, {at}");
+            assert_eq!(stats.gaps.reason(), None, "{others}, {at}: {stats:?}");
+        }
+    }
 }
 
 /// The agent's child runs a catalogued program before seeding reaches it:
