@@ -2436,6 +2436,7 @@ fn seed_proc(tgid: u32, ppid: u32, start_ticks: u64, exe: &str) -> SeedProc {
         ppid,
         start_ticks,
         executable: exe.to_owned(),
+        read_ns: 0,
     }
 }
 

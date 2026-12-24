@@ -10,8 +10,8 @@ use trueroot::net_names::{NameTable, NetUserStats};
 use trueroot::seed::SeedProc;
 use trueroot_common::net::{RawDnsLearn, RawNetConn, grade, op, reason, v4_mapped, verdict};
 use trueroot_common::{
-    KIND_DNS_LEARN, KIND_EXEC, KIND_EXIT, KIND_NET_CONN, RAW_VERSION, RawExec, RawExit, match_kind,
-    tags,
+    KIND_DNS_LEARN, KIND_EXEC, KIND_EXIT, KIND_FORK, KIND_NET_CONN, RAW_VERSION, RawExec, RawExit,
+    RawFork, match_kind, tags,
 };
 use trueroot_events::{Effective, EntityId, Event, Mode, Tag};
 
@@ -211,11 +211,19 @@ fn flow_row_names_the_program_that_ran_during_its_calls() {
         (12, 22, "", "a and b share the row"),
         (10, 10, "", "forked, and no exec yet"),
         (10, 13, "", "partly before the first exec"),
+        (21, 12, "", "a and b share the row, stored out of order"),
     ] {
         let e = flow(&mut c, 50, first * S, last * S);
         assert_eq!(named(&e), (&me, want), "{why}");
         assert_eq!(e.lineage.unwrap().chain, [me.clone()], "{why}");
     }
+    // The same program again is no other program.
+    exec_at(&mut c, 50, 10 * S, 25 * S, "/bin/b");
+    assert_eq!(
+        named(&flow(&mut c, 50, 21 * S, 26 * S)),
+        (&me, "/bin/b"),
+        "b exec'd itself"
+    );
     // Only the last two programs are remembered.
     exec_at(&mut c, 50, 10 * S, 30 * S, "/bin/c");
     let e = flow(&mut c, 50, 12 * S, 13 * S);
@@ -265,25 +273,144 @@ fn flow_row_never_names_another_holder_of_the_pid() {
     assert_eq!(stats.unattributed.load(Ordering::Relaxed), 4);
 }
 
+/// A child of `ppid`, started at `start_ns`, that has not exec'd.
+fn fork_at(c: &mut EntityCache, tgid: u32, ppid: u32, start_ns: u64) {
+    c.fork(&fork_record(tgid, ppid, start_ns));
+}
+
+fn fork_record(tgid: u32, ppid: u32, start_ns: u64) -> RawFork {
+    let mut f: RawFork = zeroed();
+    f.hdr.kind = KIND_FORK;
+    f.hdr.version = RAW_VERSION;
+    f.hdr.len = size_of::<RawFork>() as u32;
+    f.hdr.tgid = tgid;
+    f.hdr.pid = tgid;
+    f.hdr.ppid = ppid;
+    f.hdr.start_ns = start_ns;
+    f.hdr.ts_boot_ns = start_ns;
+    f.hdr.lineage.parent_tgid_at_fork = ppid;
+    f
+}
+
+/// Seeds `(tgid, ppid, executable)`, each started in tick `tgid`, all read
+/// just now.
+fn seed(c: &mut EntityCache, procs: &[(u32, u32, &str)]) {
+    let read_ns = trueroot::clock::boottime_ns().unwrap();
+    let procs = procs.iter().map(|&(tgid, ppid, exe)| SeedProc {
+        tgid,
+        ppid,
+        start_ticks: u64::from(tgid),
+        executable: exe.into(),
+        read_ns,
+    });
+    assert_eq!(c.add_seeded_procs(procs.collect(), TICK), 0);
+}
+
+const TICK: u64 = 10_000_000;
+
+/// A child that never execs keeps the program its parent had at the fork.
+#[test]
+fn flow_row_of_a_forked_child_names_the_program_it_was_forked_with() {
+    let (mut c, _) = cache(16);
+    exec_at(&mut c, 50, 10 * S, 11 * S, "/bin/a");
+    fork_at(&mut c, 60, 50, 15 * S);
+    exec_at(&mut c, 50, 10 * S, 20 * S, "/bin/b");
+    let child = EntityId::new(BOOT, 60, 15 * S);
+    for (first, last) in [(15, 16), (21, 22)] {
+        let e = flow(&mut c, 60, first * S, last * S);
+        assert_eq!(named(&e), (&child, "/bin/a"), "{first} to {last}");
+    }
+}
+
+/// The parent ran a, forked and exec'd b. The seeding saw that, and the ring
+/// still held the fork.
+#[test]
+fn a_fork_from_before_the_seeding_does_not_give_the_parents_later_program() {
+    let (mut c, _) = cache(16);
+    seed(&mut c, &[(50, 1, "/bin/b"), (60, 50, "/bin/a")]);
+    // The kernel's start time is finer than a tick.
+    fork_at(&mut c, 60, 50, 60 * TICK + 123);
+    // Not seeded: started after `/proc` was read.
+    fork_at(&mut c, 70, 50, 70 * TICK + 123);
+    let now = trueroot::clock::boottime_ns().unwrap();
+    let seeded = EntityId::new(BOOT, 60, 60 * TICK);
+    assert_eq!(named(&flow(&mut c, 60, now, now)), (&seeded, "/bin/a"));
+    let other = EntityId::new(BOOT, 70, 70 * TICK + 123);
+    assert_eq!(named(&flow(&mut c, 70, now, now)), (&other, ""));
+}
+
+/// What the fork record says of a seeded child besides its program is kept.
+#[test]
+fn a_seeded_child_gets_its_tag_origin_from_the_fork_record() {
+    let (mut c, _) = cache(16);
+    seed(&mut c, &[(50, 1, "/bin/npm"), (60, 50, "/bin/npm")]);
+    let mut npm = exec_record(50, 50 * TICK, 50 * TICK + 1, "/bin/npm");
+    npm.hdr.lineage.tags = tags::PKG_INSTALL;
+    npm.tags_added = tags::PKG_INSTALL;
+    npm.match_kind = match_kind::EXE;
+    c.observe(RawEvent::Exec(npm), &clock());
+    let mut f = fork_record(60, 50, 60 * TICK + 123);
+    f.hdr.lineage.tags = tags::PKG_INSTALL;
+    c.fork(&f);
+    let e = c
+        .observe(RawEvent::NetConn(conn(60, [127, 0, 0, 1], 8080)), &clock())
+        .unwrap();
+    assert_eq!(named(&e).0, &EntityId::new(BOOT, 60, 60 * TICK));
+    let origins = e.lineage.unwrap().tag_origin;
+    assert_eq!(origins.len(), 1);
+    assert_eq!(origins[0].entity, EntityId::new(BOOT, 50, 50 * TICK));
+}
+
+/// The ring held the exec of a and had no room for the later one of b, which
+/// the seeding saw.
+#[test]
+fn an_exec_from_before_the_seeding_does_not_replace_a_later_program() {
+    let (mut c, _) = cache(16);
+    let before = trueroot::clock::boottime_ns().unwrap();
+    seed(&mut c, &[(50, 1, "/bin/b")]);
+    let me = EntityId::new(BOOT, 50, 50 * TICK);
+    exec_at(&mut c, 50, 50 * TICK, before - 10 * S, "/bin/a");
+    let now = trueroot::clock::boottime_ns().unwrap();
+    assert_eq!(named(&flow(&mut c, 50, now, now)), (&me, "/bin/b"));
+    let e = flow(&mut c, 50, before - 5 * S, before - 5 * S);
+    assert_eq!(named(&e), (&me, ""), "a or b");
+    // An exec after `/proc` was read is newer than what was read.
+    exec_at(&mut c, 50, 50 * TICK, now, "/bin/c");
+    assert_eq!(named(&flow(&mut c, 50, now, now)), (&me, "/bin/c"));
+}
+
+/// An exec between the reading of `/proc` and the start of the cache.
+#[test]
+fn an_exec_during_the_seeding_replaces_the_program_read_before_it() {
+    let (mut c, _) = cache(16);
+    let read_ns = trueroot::clock::boottime_ns().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(2));
+    let b = SeedProc {
+        tgid: 50,
+        ppid: 1,
+        start_ticks: 50,
+        executable: "/bin/b".into(),
+        read_ns,
+    };
+    assert_eq!(c.add_seeded_procs(vec![b], TICK), 0);
+    exec_at(&mut c, 50, 50 * TICK, read_ns + 1, "/bin/c");
+    let now = trueroot::clock::boottime_ns().unwrap();
+    assert_eq!(named(&flow(&mut c, 50, now, now)).1, "/bin/c");
+}
+
 /// The program of a seeded process is known from the seeding on.
 #[test]
 fn flow_row_from_before_the_seeding_has_no_program() {
     let (mut c, _) = cache(16);
-    let seeded = SeedProc {
-        tgid: 50,
-        ppid: 1,
-        start_ticks: 1,
-        executable: "/bin/b".into(),
-    };
-    assert_eq!(c.add_seeded_procs(vec![seeded], 10_000_000), 0);
+    seed(&mut c, &[(50, 1, "/bin/b")]);
     let now = trueroot::clock::boottime_ns().unwrap();
-    let me = EntityId::new(BOOT, 50, 10_000_000);
+    let me = EntityId::new(BOOT, 50, 50 * TICK);
     let e = flow(&mut c, 50, now - S, now - S);
     assert_eq!(named(&e), (&me, ""));
     let e = flow(&mut c, 50, now, now);
     assert_eq!(named(&e), (&me, "/bin/b"));
     // The ring still held the exec that the seeding saw the result of.
-    exec_at(&mut c, 50, 10_000_000, now - 10 * S, "/bin/b");
+    exec_at(&mut c, 50, 50 * TICK, now - 10 * S, "/bin/b");
     let e = flow(&mut c, 50, now - 20 * S, now - 20 * S);
     assert_eq!(named(&e), (&me, ""));
     let e = flow(&mut c, 50, now - S, now - S);

@@ -83,6 +83,8 @@ struct Entry {
     image_ns: u64,
     /// The program before that one, and since when it ran.
     image_before: Option<(u64, String)>,
+    /// `SeedProc::read_ns` of a seeded process, else 0.
+    seeded_ns: u64,
     /// Catalogue id of the last exec's match, 0 for none.
     catalogue_id: u32,
     tags: u32,
@@ -109,7 +111,11 @@ impl Entry {
             return Some(&self.executable);
         }
         Some(match &self.image_before {
-            Some((since, exe)) if *since <= first && last < self.image_ns => exe,
+            Some((since, exe))
+                if *since <= first && (last < self.image_ns || *exe == self.executable) =>
+            {
+                exe
+            }
             _ => "",
         })
     }
@@ -604,6 +610,7 @@ impl EntityCache {
                     executable: p.executable,
                     image_ns: read_ns,
                     image_before: None,
+                    seeded_ns: p.read_ns,
                     catalogue_id: 0,
                     tags: 0,
                     origins: Vec::new(),
@@ -952,10 +959,22 @@ impl EntityCache {
         );
         let (executable, path_relative) = self.executable(h.tgid, h.start_ns, &cstr(&raw.path));
         let args = parse_args(&raw.args, raw.argc);
-        // A seeded program can be the one this very record is about.
-        let image_before = prior
-            .filter(|p| p.image_ns < h.ts_boot_ns)
-            .map(|p| (p.image_ns, p.executable.clone()));
+        let (runs, image_ns, image_before) = match prior {
+            // The seeding saw another program later: its record comes next,
+            // or was lost.
+            Some(p) if h.ts_boot_ns < p.seeded_ns && p.executable != executable => {
+                (p.executable.clone(), p.image_ns.max(p.seeded_ns), None)
+            }
+            // A seeded program can be the one this very record is about.
+            _ => (
+                executable.clone(),
+                h.ts_boot_ns,
+                prior
+                    .filter(|p| p.image_ns < h.ts_boot_ns)
+                    .map(|p| (p.image_ns, p.executable.clone())),
+            ),
+        };
+        let seeded_ns = prior.map_or(0, |p| p.seeded_ns);
         self.remember(
             me.clone(),
             Entry {
@@ -963,9 +982,10 @@ impl EntityCache {
                 start_ns: h.start_ns,
                 exit_ns: None,
                 parent: parent.clone(),
-                executable: executable.clone(),
-                image_ns: h.ts_boot_ns,
+                executable: runs,
+                image_ns,
                 image_before,
+                seeded_ns,
                 catalogue_id: raw.catalogue_id,
                 tags: h.lineage.tags & tagbits::ALL,
                 origins: origins.clone(),
@@ -1000,22 +1020,32 @@ impl EntityCache {
 
     /// Records a process forked from one with lineage (context RULING 10).
     /// Nothing is emitted. The child is cached with its parent, the
-    /// parent's executable (a fork keeps the image) and origins for the
-    /// tags it inherited, so a child that never execs (a subshell) still
-    /// links its own descendants to the process that added their tags. A
-    /// child already cached (a duplicate record) is left as it is.
+    /// parent's executable at the fork (a fork keeps the image) and origins
+    /// for the tags it inherited, so a child that never execs (a subshell)
+    /// still links its own descendants to the process that added their tags.
+    /// A child already cached (a duplicate record) is left as it is; a
+    /// seeded one keeps its id and program.
     pub fn fork(&mut self, raw: &RawFork) {
         let h = &raw.hdr;
-        let me = EntityId::new(&self.boot_id, h.tgid, h.start_ns);
-        if self.by_entity.contains_key(&me) {
+        let me = self.entity_of(h);
+        let seeded = self.by_entity.get(&me);
+        if seeded.is_some_and(|e| e.seeded_ns == 0) {
             return;
         }
         let parent = self.parent_of(h, &me);
-        let executable = parent
-            .as_ref()
-            .and_then(|(p, _)| self.by_entity.get(p))
-            .map(|e| e.executable.clone())
-            .unwrap_or_default();
+        let (executable, image_ns) = match (seeded, &parent) {
+            (Some(e), _) => (e.executable.clone(), e.image_ns),
+            (None, Some((p, _))) => self.by_entity.get(p).map_or_else(Default::default, |e| {
+                match e.program_during(h.start_ns, h.start_ns) {
+                    Some(exe) if !exe.is_empty() => (exe.to_owned(), h.start_ns),
+                    // The parent may have exec'd since. The other events take
+                    // its program as the best guess; no flow row does.
+                    _ => (e.executable.clone(), u64::MAX),
+                }
+            }),
+            (None, None) => Default::default(),
+        };
+        let seeded_ns = seeded.map_or(0, |e| e.seeded_ns);
         let origins = self.origins(&me, h, (0, 0, 0), parent.as_ref().map(|p| &p.0), None);
         self.remember(
             me,
@@ -1025,8 +1055,9 @@ impl EntityCache {
                 exit_ns: None,
                 parent,
                 executable,
-                image_ns: h.start_ns,
+                image_ns,
                 image_before: None,
+                seeded_ns,
                 catalogue_id: 0,
                 tags: h.lineage.tags & tagbits::ALL,
                 origins,
