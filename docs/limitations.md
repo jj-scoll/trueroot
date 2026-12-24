@@ -453,7 +453,8 @@ deliberate trade-off of the Phase 1 design, not a bug. The tag catalogue is
   `rails credentials:edit` that makes `master.key`) is not guarded until
   the next apply (`policy apply`, or a daemon restart). The plain names
   above are guarded before they exist, but a class can guard at most 8
-  such names, and the `NAMED` table bounds the homes (G-26).
+  such names in places that only root can write, and the `NAMED` table
+  bounds the homes (G-26).
 - **App config still not covered:** WebLogic's
   `security/SerializedSystemIni.dat`, which lives in the WebLogic domain
   directory, not under a document root (a glob there would need a
@@ -712,8 +713,37 @@ lines (`lineage.burst`). It never denies.
   21 empty homes fit besides it, or 19 with an empty `~/.aws`. Homes with
   those files present use fewer. Each `NAMED` map's locked memory went
   from 16 KiB to 28 KiB on debian12 and from 31 KiB to 61 KiB on alma9.
-  On a host over the limit the apply fails with a map-full error and the
-  previous policy stays loaded; nothing is dropped silently.
+  On a host over the limit the policy still loads, without the names that
+  do not fit (see the next entry).
+- **A policy that does not fit the kernel maps loads without the rest.**
+  Files, directories and names of files that do not exist take a row each
+  in `OBJ_CLASS` (4096), `DIR_CLASS` (1024) and `NAMED` (512). When there
+  are more, rows go in this order: trueroot's own files; what lies outside
+  every home where only root can write; the paths the policy spells out;
+  what its wildcards find; and last the files a class excludes. Within
+  one of these the homes take turns, so one home cannot use up the rows of
+  the others; everything outside the homes counts as one more home.
+  - An excluded file without a row is guarded like the rest of its class,
+    so an ordinary read of it can be recorded, or denied by a rule in
+    enforce.
+  - A file, directory or name without a row is not guarded, unless a
+    directory entry of its class covers it. Its class then reads `audit` in
+    coverage at best, never `enforce`.
+  - Both are reported with one count per class and map: as a warning by
+    `policy check` and in the daemon's log, in `policy.last_error` and in
+    the class's coverage `reason`. Nothing names the files.
+  - A policy that needs more rows than there are for what only root can
+    write is still refused, by `policy check` as by the daemon. 16 rows of
+    each of the three maps are kept for trueroot's own files.
+  - A name of more than 31 bytes that does not exist cannot be guarded. In
+    a place that only root can write it refuses the policy; elsewhere it is
+    reported in the same way and guarded from the first apply after the
+    file exists.
+  - An `untagged_paths` entry in a place that others than root can write,
+    and that leads to a file its class does not cover or another rule
+    already names, audits nothing, with a warning in the log.
+- **The time to load a policy grows with the files its patterns match.**
+  Every match is looked up on disk, also those that then get no row.
 - **The default AGENT rules stay audit.** K3 (`docs/spikes/k3.md`, outcome
   (b)) found 65 legitimate agent opens of these classes in one day, so
   `<class>.agent` rules ship in audit for the records and are not

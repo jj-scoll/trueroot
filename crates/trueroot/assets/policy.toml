@@ -28,7 +28,8 @@
 #            "@web/../x" in each root's parent.
 #            Version 2: "dir/" is every name directly in dir, "dir/**" its
 #            descendants to depth 4; a plain file name that does not exist is
-#            still covered when it is created (at most 8 such names a class).
+#            still covered when it is created (at most 8 such names a class
+#            where only root can write; docs/limitations.md, "Policy").
 #   exclude  globs (with "/") or file names (without) removed from paths
 #   names    version 2, instead of paths: names guarded in every directory.
 #            "file", "dir/file" (dir at most 8 bytes), "/file" for that name

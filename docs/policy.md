@@ -33,6 +33,14 @@ exception does not hold for a process that mapped executable code from a file
 that not only root can write, such as a library preloaded from a home
 directory: the rule then applies to it as to any other program.
 
+`exclude` takes files out of a class. It works on the files that exist when
+the policy is loaded, and each takes a row in a kernel map of fixed size. If
+there are more rows than the map holds, excluded files are the first to go
+without one: they are then guarded like the rest of the class, and
+`policy.last_error` says how many. A policy that is too large by itself is
+refused
+([limits](limitations.md#policy)).
+
 To change policy, edit a copy, then check and load it:
 
 ```sh
