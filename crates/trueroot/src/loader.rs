@@ -5617,18 +5617,16 @@ mod tests {
         n
     }
 
-    /// `SELF_IDS` holds the new daemon's rows and the old links' at once in
-    /// every shipped configuration on every distro. When this fails, a hook
-    /// or a map too many was added: at a restart some of the daemon's own
-    /// objects would not be protected.
-    #[test]
-    fn a_restart_fits_in_self_ids_for_every_profile_and_distro() {
-        // What decides the hook count: (ACL hooks, exec recovery).
-        let distros = [
-            ("debian12, al2023", false, false),
-            ("alma9", true, false),
-            ("fedora, ubuntu2404, ubuntu2604", true, true),
-        ];
+    /// What decides the hook count on a T2 distro: (ACL hooks, exec recovery).
+    const T2_HOOK_SETS: [(&str, bool, bool); 3] = [
+        ("debian12, al2023", false, false),
+        ("alma9", true, false),
+        ("fedora, ubuntu2404, ubuntu2604, debian13", true, true),
+    ];
+
+    /// The server profile, and the defaults with each choice of the groups
+    /// that are off in them.
+    fn shipped_profiles() -> Vec<(String, Config)> {
         let server = Config::parse(include_str!("../../../packaging/profiles/server.toml"));
         let base = Config::default();
         let mut profiles = vec![("server".to_string(), server.unwrap())];
@@ -5642,10 +5640,19 @@ mod tests {
             };
             profiles.push((format!("defaults, fim {fim_enabled}, av {av_enabled}"), cfg));
         }
+        profiles
+    }
+
+    /// `SELF_IDS` holds the new daemon's rows and the old links' at once in
+    /// every shipped configuration on every distro. When this fails, a hook
+    /// or a map too many was added: at a restart some of the daemon's own
+    /// objects would not be protected.
+    #[test]
+    fn a_restart_fits_in_self_ids_for_every_profile_and_distro() {
         let maps = maps::ALL.len();
         let mut bad = Vec::new();
-        for (profile, cfg) in &profiles {
-            for (distro, acl, recover) in distros {
+        for (profile, cfg) in &shipped_profiles() {
+            for (distro, acl, recover) in T2_HOOK_SETS {
                 let hooks = hooks_at_t2(cfg, acl, recover);
                 let one = maps + 1 + 2 * hooks;
                 let needed = one + hooks;
@@ -5671,7 +5678,54 @@ mod tests {
         assert!(bad.is_empty(), "no room at a restart:\n{}", bad.join("\n"));
     }
 
-    /// The count above against the row counts daemons logged in VMs with the
+    /// The hooks 0.1.0-rc.3 attaches with `cfg`, the same on every T2 distro:
+    /// 41 with the defaults and 45 with the server profile, as its daemons
+    /// reported in VMs; `fim` is three of the four between them, `av` one.
+    /// Numbers of a published release: they do not follow this version's
+    /// tables.
+    fn rc3_hooks(cfg: &Config) -> usize {
+        41 + 3 * usize::from(cfg.fim_enabled) + usize::from(cfg.av_enabled)
+    }
+
+    /// A rollback to 0.1.0-rc.3 fits in `SELF_IDS`. That release inserts its
+    /// rows before it deletes this version's, and stops at the first one that
+    /// does not fit. It keeps this version's pinned maps, so its rows for
+    /// them and for the bpffs are there already; its programs and links are
+    /// new. A map of that release that this version drops, renames or defines
+    /// differently costs one row more, which only the VM scenario
+    /// `selfprot_own_ids_over_rollback` sees.
+    #[test]
+    fn a_rollback_to_rc3_fits_in_self_ids_for_every_profile_and_distro() {
+        let room = trueroot_common::SELF_IDS_ROWS as usize;
+        let maps = maps::ALL.len();
+        let mut bad = Vec::new();
+        for (profile, cfg) in &shipped_profiles() {
+            let rc3 = 2 * rc3_hooks(cfg);
+            for (distro, acl, recover) in T2_HOOK_SETS {
+                let hooks = hooks_at_t2(cfg, acl, recover);
+                let one = maps + 1 + 2 * hooks;
+                let needed = one + rc3;
+                let line = format!(
+                    "{profile} on {distro}: {needed} of {room} rows = {one} of this version \
+                     ({maps} maps, the bpffs, {hooks} programs, {hooks} links) + {rc3} new ones \
+                     of 0.1.0-rc.3"
+                );
+                println!("{line}");
+                if needed > room {
+                    bad.push(line);
+                }
+            }
+        }
+        assert!(
+            bad.is_empty(),
+            "a rollback to 0.1.0-rc.3 no longer fits in SELF_IDS: that release would leave some \
+             of its own programs or links without a row, open by id to a tagged process. A pinned \
+             map costs one row, a hook two (program and link):\n{}",
+            bad.join("\n")
+        );
+    }
+
+    /// [`hooks_at_t2`] against the row counts daemons logged in VMs with the
     /// default configuration ("N object ids in SELF_IDS").
     #[test]
     fn the_hook_count_agrees_with_what_daemons_logged() {
