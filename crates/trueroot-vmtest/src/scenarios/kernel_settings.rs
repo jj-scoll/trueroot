@@ -33,6 +33,9 @@ pub const SCENARIOS: &[Scenario] = &[
 const WORK: &str = "/run/trueroot-settings";
 const CORE_PATTERN: &str = "/proc/sys/kernel/core_pattern";
 const ENFORCE: &str = "/sys/fs/selinux/enforce";
+const APPARMOR: &str = "/sys/kernel/security/apparmor/.replace";
+const BINFMT: &str = "/run/trueroot-settings/binfmt_misc/register";
+const CGROUP: &str = "/run/trueroot-settings/cgroup/release_agent";
 /// What the kernel starts: a copy of `/bin/sh`, run as `-c : <mark>`.
 const HELPER: &str = "/usr/local/bin/trueroot-umh";
 const HELPER_MARK: &str = "lt-umh-mark";
@@ -51,12 +54,12 @@ const SETTINGS: &[(&str, &str, &str)] = &[
         "helper",
         "sys/kernel",
     ),
-    ("/run/trueroot-settings/binfmt_misc/register", "helper", "."),
-    ("/run/trueroot-settings/cgroup/release_agent", "helper", "."),
+    (BINFMT, "helper", "."),
+    (CGROUP, "helper", "."),
     (ENFORCE, "mac", "."),
     ("/sys/fs/selinux/disable", "mac", "."),
     ("/sys/fs/selinux/load", "mac", "."),
-    ("/sys/kernel/security/apparmor/.replace", "mac", "apparmor"),
+    (APPARMOR, "mac", "apparmor"),
     ("/sys/kernel/security/apparmor/.remove", "mac", "apparmor"),
     (
         "/sys/kernel/security/apparmor/policy/.replace",
@@ -82,6 +85,43 @@ const OTHERS: &[&str] = &[
     "/run/trueroot-settings/dir/enforce",
     "/run/trueroot-settings/dir/register",
 ];
+
+/// Legs whose image runs SELinux, and those of them where it enforces.
+const SELINUX_LEGS: &[&str] = &["fedora", "alma9", "al2023"];
+const ENFORCING_LEGS: &[&str] = &["fedora", "alma9"];
+/// Legs whose image runs AppArmor.
+const APPARMOR_LEGS: &[&str] = &[
+    "debian12",
+    "debian13",
+    "ubuntu2404",
+    "ubuntu2404-nolsm",
+    "ubuntu2604",
+];
+
+/// What `leg` leaves untested, given the settings it has and whether SELinux
+/// enforces there. An error where the leg should have it.
+fn untested(leg: &str, have: &[&str], enforcing: bool) -> Result<Vec<&'static str>> {
+    let mut out = Vec::new();
+    for (file, what, legs) in [
+        (ENFORCE, "SELinux settings", SELINUX_LEGS),
+        (APPARMOR, "AppArmor settings", APPARMOR_LEGS),
+        (BINFMT, "binfmt_misc register", &[]),
+        (CGROUP, "cgroup v1 release_agent", &[]),
+    ] {
+        if !have.contains(&file) {
+            ensure!(!legs.contains(&leg), "{leg} should have {what}: no {file}");
+            out.push(what);
+        }
+    }
+    if !enforcing {
+        ensure!(
+            !ENFORCING_LEGS.contains(&leg),
+            "SELinux should enforce on {leg}"
+        );
+        out.push("turning SELinux off");
+    }
+    Ok(out)
+}
 
 /// Filesystems mounted under [`WORK`], unmounted on every way out.
 struct Mounts(Vec<String>);
@@ -184,7 +224,9 @@ fn rows<'a>(events: impl Iterator<Item = &'a Event>) -> Vec<Row> {
 /// made after the policy was applied. An untagged shell and a package
 /// manager's that open the same files leave none, and neither does anyone
 /// for a file that is not listed. Nothing is written here, but for the last
-/// step: where SELinux enforces, the agent turns that off by hand.
+/// step: where SELinux enforces, the agent turns that off by hand. What the
+/// leg does not have is printed as not tested, and is a failure where the leg
+/// should have it ([`untested`]).
 fn kernel_setting_writes_recorded(ctx: &Ctx) -> Result<()> {
     let d = begin_with(ctx, "", None, &[])?;
     let mounts = Mounts::new(&[
@@ -211,6 +253,11 @@ fn kernel_setting_writes_recorded(ctx: &Ctx) -> Result<()> {
         "/run/trueroot-settings/proc/sys/kernel/core_pattern",
     ] {
         ensure!(have.iter().any(|s| s.0 == must), "no {must}");
+    }
+    let enforcing = fs::read_to_string(ENFORCE).is_ok_and(|s| s.trim() == "1");
+    let names: Vec<&str> = have.iter().map(|s| s.0).collect();
+    for what in untested(&ctx.distro, &names, enforcing)? {
+        println!("NOT TESTED on {}: {what}", ctx.distro);
     }
 
     // An open for appending with nothing written: no setting changes.
@@ -258,7 +305,7 @@ fn kernel_setting_writes_recorded(ctx: &Ctx) -> Result<()> {
         }
     }
 
-    if fs::read_to_string(ENFORCE).is_ok_and(|s| s.trim() == "1") {
+    if enforcing {
         let was = Restore::of(ENFORCE)?;
         let writer = run(AGENT, &format!("echo 0 > {ENFORCE}"))?;
         let now = fs::read_to_string(ENFORCE)?;
@@ -338,4 +385,49 @@ fn kernel_started_helper_recorded(ctx: &Ctx) -> Result<()> {
         show(&helper)
     );
     end(d)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scenarios::{LEGS, NIXOS};
+
+    #[test]
+    fn a_leg_names_what_it_does_not_test() {
+        let all = [ENFORCE, APPARMOR, BINFMT, CGROUP];
+        assert!(untested("fedora", &all, true).unwrap().is_empty());
+        assert_eq!(
+            untested(NIXOS, &[], false).unwrap(),
+            [
+                "SELinux settings",
+                "AppArmor settings",
+                "binfmt_misc register",
+                "cgroup v1 release_agent",
+                "turning SELinux off",
+            ]
+        );
+        assert_eq!(
+            untested("al2023", &[ENFORCE, BINFMT, CGROUP], false).unwrap(),
+            ["AppArmor settings", "turning SELinux off"]
+        );
+    }
+
+    /// Every Lima image has one of the two, so a leg without it is broken.
+    #[test]
+    fn a_leg_without_its_own_mac_fails() {
+        for leg in LEGS {
+            let (has, other) = if SELINUX_LEGS.contains(leg) {
+                (ENFORCE, APPARMOR)
+            } else {
+                (APPARMOR, ENFORCE)
+            };
+            let enforcing = ENFORCING_LEGS.contains(leg);
+            assert!(untested(leg, &[has], enforcing).is_ok(), "{leg}");
+            assert!(untested(leg, &[], enforcing).is_err(), "{leg}");
+            assert!(untested(leg, &[other], enforcing).is_err(), "{leg}");
+        }
+        for leg in ENFORCING_LEGS {
+            assert!(untested(leg, &[ENFORCE], false).is_err(), "{leg}");
+        }
+    }
 }
