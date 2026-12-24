@@ -555,11 +555,31 @@ pub(crate) fn env_tag() -> Result<Option<String>> {
     }
 }
 
+/// Where the binaries a run stages come from.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Binaries {
+    /// Built here first, with this profile.
+    Build(dist::Profile),
+    /// `trueroot` and `trueroot-vmtest` from this directory, built earlier
+    /// (CI builds them once for every leg).
+    Prebuilt(PathBuf),
+}
+
+impl Binaries {
+    /// From `--prebuilt <dir>` and `--fast`.
+    pub fn from_flags(prebuilt: Option<PathBuf>, fast: bool) -> Result<Self> {
+        match (prebuilt, fast) {
+            (Some(_), true) => bail!("--fast builds and --prebuilt does not: give one of them"),
+            (Some(dir), false) => Ok(Self::Prebuilt(dir)),
+            (None, true) => Ok(Self::Build(dist::Profile::VmTest)),
+            (None, false) => Ok(Self::Build(dist::Profile::Release)),
+        }
+    }
+}
+
 /// Runs `scenario` on the planned legs, up to `plan.jobs` at a time. Returns
 /// true when any leg failed; legs keep running after a failure so the report
 /// is complete.
-/// `prebuilt` names a directory holding `trueroot` and `trueroot-vmtest` to
-/// stage instead of building them (CI builds them once for every leg).
 /// `changed` is the `--changed` base ref: run only the modules its diff can
 /// affect (see [`changed_plan`]); nothing to run is a pass without a VM.
 pub fn run(
@@ -568,7 +588,7 @@ pub fn run(
     jobs: usize,
     shards: usize,
     keep: bool,
-    prebuilt: Option<&Path>,
+    binaries: &Binaries,
     changed: Option<&str>,
 ) -> Result<bool> {
     let root = std::fs::canonicalize(workspace_root()).context("canonicalizing the repo root")?;
@@ -592,12 +612,15 @@ pub fn run(
     if target != "x86_64-unknown-linux-musl" {
         bail!("vm/lima/*.yaml pin x86_64 images only; this host builds {target}");
     }
-    let bin_dir = match prebuilt {
-        Some(dir) => prebuilt_dir(dir)?,
-        None => {
-            // The scenarios pass the daemon's `--test-*` switches.
-            dist::build(target, true)?;
-            workspace_root().join("target").join(target).join("release")
+    // The scenarios pass the daemon's `--test-*` switches.
+    let bin_dir = match binaries {
+        Binaries::Prebuilt(dir) => prebuilt_dir(dir)?,
+        Binaries::Build(profile) => {
+            match profile {
+                dist::Profile::Release => dist::build(target, true)?,
+                dist::Profile::VmTest => dist::build_fast(target)?,
+            }
+            profile.dir(target)
         }
     };
 
@@ -1780,6 +1803,31 @@ mod tests {
         let r = timing_report("ubuntu", &[none], 5);
         assert!(r.contains("ready samples: 0"), "{r}");
         assert!(!r.contains("estimated start cost"), "{r}");
+    }
+
+    #[test]
+    fn binaries_are_built_with_release_unless_fast_is_given() {
+        let dir = PathBuf::from("target/vm");
+        assert_eq!(
+            Binaries::from_flags(None, false).unwrap(),
+            Binaries::Build(dist::Profile::Release)
+        );
+        assert_eq!(
+            Binaries::from_flags(None, true).unwrap(),
+            Binaries::Build(dist::Profile::VmTest)
+        );
+        assert_eq!(
+            Binaries::from_flags(Some(dir.clone()), false).unwrap(),
+            Binaries::Prebuilt(dir.clone())
+        );
+        // --prebuilt builds nothing, so --fast with it is a mistake.
+        let err = Binaries::from_flags(Some(dir), true)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("--fast") && err.contains("--prebuilt"),
+            "{err}"
+        );
     }
 
     #[test]

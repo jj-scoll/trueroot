@@ -48,3 +48,17 @@ seccompiler = "0.5.0"
 # Nix compiler wrapper's _FORTIFY_SOURCE warns, and configure fails.
 [profile.dev.package.tikv-jemalloc-sys]
 opt-level = 1
+
+# `cargo xtask vmtest --fast`: a quick rebuild after a small edit, for trying a
+# change in a VM. CI, `cargo xtask dist` and the nix package build `release`.
+# The eBPF object does not depend on this: aya-build always uses `release`.
+[profile.vmtest]
+inherits = "release"
+opt-level = 0
+incremental = true
+codegen-units = 256
+
+# The dependencies as `release` has them: an edit does not rebuild them.
+[profile.vmtest.package."*"]
+opt-level = 3
+codegen-units = 16
