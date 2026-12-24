@@ -1535,13 +1535,25 @@ have denied".
   group. Those resolved on the build host (7.3.7).
 
 - **trueroot's own BPF objects are guarded by id once the daemon has
-  written their ids** into `SELF_IDS`, right after it attached the hooks. In
-  the moments before, a tagged process can get its new maps, programs and
-  links by id. The links of the daemon before it keep their ids there until
+  written their ids** into `SELF_IDS`: those of its maps before it attaches
+  anything, of each link right after it is attached, of the four core
+  programs before seeding, and of its other programs once every hook is
+  attached. The links of the daemon before it keep their ids there until
   the kernel has freed them, for at most 2 s; its programs do not, since a
   program's fd detaches nothing. The map has room for 256 ids. If one does
   not fit or cannot be read, the log names it, `self_protection.state` is
   `partial` with the reason, and coverage reads `degraded`.
+  - At a restart the programs of the daemon before it refuse a tagged
+    process by these ids. At a first start nothing does until the
+    self-protection hooks are attached, after seeding.
+  - Each object can be had by id in the moment between its creation and the
+    write of its id.
+  - After seeding, until every hook is attached (1 to 6 s in our VM runs), a
+    tagged process can get the new programs outside the core group by id,
+    and the old programs whose place in the map the new links took. With the most hooks that includes core programs at the very end.
+    An fd of a program cannot detach it, but one of a tracepoint program can
+    attach it a second time (measured on Fedora): each of its records then
+    comes twice.
   - `trueroot status` prints that reason but still exits 0, so `install.sh`
     accepts such a daemon. A script must read
     `status.self_protection.state` from `trueroot status --json`.

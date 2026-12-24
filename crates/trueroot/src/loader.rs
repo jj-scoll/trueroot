@@ -2092,6 +2092,7 @@ pub fn load_and_attach_with(
     if !pins.link_dirs().iter().any(|d| d.exists()) {
         reconcile_mirror(&mut ebpf, pins);
     }
+    guard_maps(&mut ebpf, pins);
     let hb_map = ebpf
         .take_map(maps::HEARTBEAT)
         .ok_or(LoadError::Missing(maps::HEARTBEAT))?;
@@ -2108,7 +2109,12 @@ pub fn load_and_attach_with(
         {
             continue;
         }
-        let link = attach(&mut ebpf, &btf, hook, hook.program_for(test_reject))?;
+        let program = hook.program_for(test_reject);
+        let link = attach(&mut ebpf, &btf, hook, program)?;
+        // The programs of the other groups get their rows in
+        // `write_self_ids`: before that the map has no room for them.
+        let id = ebpf.program(program).and_then(|p| p.info().ok());
+        guard_now(&mut ebpf, self_kind::PROG, id.map(|i| i.id()));
         unpinned.push((hook.name, link));
         hooks_attached.push(hook.name.to_string());
     }
@@ -2610,6 +2616,7 @@ fn attach(
         }
     };
     log_verifier_count(prog, hook.name);
+    guard_now(ebpf, self_kind::LINK, link.info().ok().map(|i| i.id()));
     Ok(link)
 }
 
@@ -2865,13 +2872,9 @@ pub fn write_self_ids(l: &mut Loaded, pins: &PinLayout) -> SelfIds {
         Ok(id) => want.push((SelfId { kind, id }, what)),
         Err(e) => out.missing.push(format!("{what}: {e}")),
     };
-    for name in maps::ALL {
-        let id = pinned_id(&pins.maps().join(name), "map_id:");
-        let id = id.ok_or_else(|| "its pin cannot be read".to_string());
-        add(self_kind::MAP, format!("map {name}"), id);
+    for (kind, what, id) in map_ids(pins) {
+        add(kind, what, id);
     }
-    let fs = pin_fs_id(&pins.root).ok_or_else(|| "its device cannot be read".to_string());
-    add(self_kind::BPFFS, "the pins' bpffs".into(), fs);
     let links = l.pinned.iter().chain(&l.unpinned);
     for (hook, link) in links
         .map(|(hook, link)| (*hook, link))
@@ -2890,9 +2893,8 @@ pub fn write_self_ids(l: &mut Loaded, pins: &PinLayout) -> SelfIds {
         }
     }
     let ids: Vec<SelfId> = want.iter().map(|(id, _)| *id).collect();
-    let map = l.ebpf.map_mut(maps::SELF_IDS);
-    let refused = match map.map(aya::maps::HashMap::try_from) {
-        Some(Ok(mut rows)) => {
+    let refused = match self_id_rows(&mut l.ebpf) {
+        Ok(mut rows) => {
             let start = Instant::now();
             let refused = self_ids::sync(&mut rows, &ids, bpf_object_exists, || {
                 std::thread::sleep(Duration::from_millis(10));
@@ -2908,8 +2910,7 @@ pub fn write_self_ids(l: &mut Loaded, pins: &PinLayout) -> SelfIds {
             log::info!("self-protection: SELF_IDS took {:?}", start.elapsed());
             refused
         }
-        Some(Err(e)) => ids.iter().map(|id| (*id, e.to_string())).collect(),
-        None => ids.iter().map(|id| (*id, "no SELF_IDS".into())).collect(),
+        Err(e) => ids.iter().map(|id| (*id, e.clone())).collect(),
     };
     out.written = ids.len() - refused.len();
     for (id, e) in refused {
@@ -2919,7 +2920,62 @@ pub fn write_self_ids(l: &mut Loaded, pins: &PinLayout) -> SelfIds {
     out
 }
 
-impl self_ids::Rows for aya::maps::HashMap<&mut MapData, SelfId, u8> {
+fn self_id_rows(ebpf: &mut Ebpf) -> Result<SelfIdRows<'_>, String> {
+    let map = ebpf.map_mut(maps::SELF_IDS).ok_or("no SELF_IDS")?;
+    SelfIdRows::try_from(map).map_err(|e| e.to_string())
+}
+
+/// The kind, name and id of each pinned map and of the bpffs they are on.
+fn map_ids(pins: &PinLayout) -> Vec<(u32, String, Result<u32, String>)> {
+    let map = |name: &&str| {
+        let id = pinned_id(&pins.maps().join(name), "map_id:");
+        let id = id.ok_or_else(|| "its pin cannot be read".to_string());
+        (self_kind::MAP, format!("map {name}"), id)
+    };
+    let fs = pin_fs_id(&pins.root).ok_or_else(|| "its device cannot be read".to_string());
+    let fs = (self_kind::BPFFS, "the pins' bpffs".into(), fs);
+    maps::ALL.iter().map(map).chain([fs]).collect()
+}
+
+/// The rows of the maps, before anything is attached ([`self_ids::begin`]).
+fn guard_maps(ebpf: &mut Ebpf, pins: &PinLayout) {
+    let ids: Vec<SelfId> = map_ids(pins)
+        .into_iter()
+        .filter_map(|(kind, _, id)| Some(SelfId { kind, id: id.ok()? }))
+        .collect();
+    let refused =
+        self_id_rows(ebpf).map(|mut rows| self_ids::begin(&mut rows, &ids, bpf_object_exists));
+    log_not_yet(refused);
+}
+
+/// The row of an object just made: a tagged lineage must not get it by id
+/// while the rest loads. What fails here is tried again, and reported, by
+/// [`write_self_ids`].
+fn guard_now(ebpf: &mut Ebpf, kind: u32, id: Option<u32>) {
+    let Some(id) = id else { return };
+    let own: Vec<u32> = ebpf
+        .programs()
+        .filter_map(|(_, p)| Some(p.info().ok()?.id()))
+        .collect();
+    let refused =
+        self_id_rows(ebpf).map(|mut rows| self_ids::add(&mut rows, &[SelfId { kind, id }], &own));
+    log_not_yet(refused);
+}
+
+fn log_not_yet(refused: Result<Vec<(SelfId, String)>, String>) {
+    match refused {
+        Ok(refused) => {
+            for (id, e) in refused {
+                log::warn!("self-protection: {id:?} not in SELF_IDS yet: {e}");
+            }
+        }
+        Err(e) => log::warn!("self-protection: SELF_IDS not written yet: {e}"),
+    }
+}
+
+type SelfIdRows<'a> = aya::maps::HashMap<&'a mut MapData, SelfId, u8>;
+
+impl self_ids::Rows for SelfIdRows<'_> {
     fn keys(&self) -> Vec<SelfId> {
         aya::maps::HashMap::keys(self)
             .filter_map(Result::ok)
@@ -5655,15 +5711,22 @@ mod tests {
                     one + 2 * hooks
                 );
                 println!("{line}");
+                let mut loading = 0;
                 // One that goes at once, one after a while.
                 let whole = [0, 3].iter().all(|linger| {
                     let mut host = crate::self_ids::tests::Host::default();
                     (1..=4).all(|_| {
                         let s = host.start(maps, hooks, *linger, 100);
+                        loading = loading.max(s.loading);
                         (s.missing, s.exposed, s.rows) == (0, 0, one)
+                            && (s.open, s.old_core) == (0, 0)
                     })
                 });
-                if !whole || needed > trueroot_common::SELF_IDS_ROWS as usize {
+                println!("  at most {loading} while it loads");
+                if !whole
+                    || needed > trueroot_common::SELF_IDS_ROWS as usize
+                    || loading > self_ids::ROWS_WHILE_LOADING
+                {
                     bad.push(line);
                 }
             }
