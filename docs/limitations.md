@@ -1973,7 +1973,9 @@ skip, and trueroot reads those counts once a second.
   evicted) until a new process gets its pid: the fork program removes or
   overwrites it then. If that fork is skipped as well, the new process can
   take the dead one's tags. A restart clears such rows only when no
-  program stayed attached in between.
+  program stayed attached in between. The daemon's own table finds such a
+  process in `/proc` (see [Process details](#process-details)); that does not
+  touch the kernel's row.
 
 ## Hook-site integrity (EDR item 8 E)
 
