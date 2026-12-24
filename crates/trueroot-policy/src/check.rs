@@ -58,7 +58,17 @@ pub enum CheckError {
     ReservedClassId,
     #[error("rule id {SELF_RULE} is reserved")]
     ReservedRuleId,
+    /// From `compile`: rows the policy needs in a map for what only root can
+    /// add. Rows for anything else are left out instead
+    /// ([`Warning::LeftOut`]).
+    #[error("the policy takes {count} rows of the kernel map {map}, which has room for {max}")]
+    TooManyRows {
+        map: &'static str,
+        count: usize,
+        max: usize,
+    },
     /// From `compile`: only files that do not exist are guarded by name.
+    /// Counts those that only root could create.
     #[error(
         "class {class} names {count} files that do not exist; at most {max} are guarded by name"
     )]
@@ -276,6 +286,49 @@ pub enum Warning {
     ParentAllowUnresolved { exe: String },
     #[error("rule {rule:?} untagged_paths entry {path:?} does not exist; it audits nothing")]
     UntaggedPathMissing { rule: String, path: String },
+    /// As [`CheckError::UntaggedPathOutsideClass`] and
+    /// [`CheckError::UntaggedPathInTwoRules`], for a path that not only root
+    /// can change.
+    #[error("rule {rule:?} untagged_paths entry {path:?} is {what}; it audits nothing")]
+    UntaggedPathSkipped {
+        rule: String,
+        path: String,
+        what: &'static str,
+    },
+    /// As [`CheckError::NameTooLong`], for a file that not only root could
+    /// create.
+    #[error(
+        "object_class {class:?}: {name:?} does not exist and is longer than the {max} bytes a \
+         name guarded before it exists may have; not guarded until it exists and the policy is \
+         applied again"
+    )]
+    NameNotGuarded {
+        class: String,
+        name: String,
+        max: usize,
+    },
+    /// Rows that did not fit a kernel map, one warning per class and map.
+    /// `excluded`: files the class excludes, which are then members of it.
+    #[error(
+        "object_class {class:?}: {}; the kernel map {map} holds {max}",
+        left_out(*.count, *.excluded)
+    )]
+    LeftOut {
+        class: String,
+        map: &'static str,
+        count: usize,
+        max: usize,
+        excluded: bool,
+    },
+}
+
+/// What [`Warning::LeftOut`] says of `count` rows.
+fn left_out(count: usize, excluded: bool) -> String {
+    if excluded {
+        format!("{count} excluded file(s) did not fit and are guarded as members")
+    } else {
+        format!("{count} object(s) did not fit and may be unguarded")
+    }
 }
 
 /// `"a", "b"`, for a list in a one-line message.

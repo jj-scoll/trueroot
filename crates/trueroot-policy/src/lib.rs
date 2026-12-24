@@ -30,7 +30,9 @@
 //! - **Mode:** a rule without `mode` is audit.
 //! - **Overflow:** more than `MAX_RULES_PER_CLASS` rules on one class is a
 //!   [`check`] error, and [`compile`] runs `check`, so rules are never
-//!   silently truncated.
+//!   silently truncated. So is a policy that needs more rows than a kernel
+//!   map has; what others than root add to it is left out first
+//!   ([`Warning::LeftOut`]).
 //! - **Inode keys:** the kernel's `(i_sb->s_dev, ino)`, computed by
 //!   `trueroot_common::fsid` (shared with the catalogue), never `stat`'s
 //!   `st_dev`.

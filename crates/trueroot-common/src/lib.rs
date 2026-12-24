@@ -918,6 +918,13 @@ impl UnitKey {
     }
 }
 
+/// Capacities of the `OBJ_CLASS_*`, `DIR_CLASS_*`, `RULES_*` and `OPENERS_*`
+/// maps, which `compile` keeps a policy to.
+pub const OBJ_CLASS_MAX: usize = 4096;
+pub const DIR_CLASS_MAX: usize = 1024;
+pub const RULES_MAX: usize = 1024;
+pub const OPENERS_MAX: usize = 1024;
+
 /// Capacity of each `NAMED_*` map: `(directory, name)` rows for files a
 /// class guards before they exist, one per absent name per existing parent
 /// directory (G-26). Raised from 256 by owner ruling 2026-12-09; each row

@@ -4,14 +4,16 @@ use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use glob::{MatchOptions, Pattern};
 use trueroot_common::fsid::{self, Mounts};
 use trueroot_common::{
-    ANY_DIR_CHILD_DEV, ANY_DIR_DEV, ANY_DIR_MAX, CLASS_EXCLUDED, DIR_WALK_DEPTH, DirClass,
-    InodeKey, LAUNCH_PARENTS_MAX, LaunchCfg, MAX_RULES_PER_CLASS, NameKey, OpenerKey, RuleEntry,
-    RuleSet, SUFFIX_DEV, UntaggedEntry, dir_word, suffix, tags,
+    ANY_DIR_CHILD_DEV, ANY_DIR_DEV, ANY_DIR_MAX, CLASS_EXCLUDED, DIR_CLASS_MAX, DIR_WALK_DEPTH,
+    DirClass, InodeKey, LAUNCH_PARENTS_MAX, LaunchCfg, MAX_RULES_PER_CLASS, NAMED_MAX, NameKey,
+    OBJ_CLASS_MAX, OPENERS_MAX, OpenerKey, RULES_MAX, RuleEntry, RuleSet, SUFFIX_DEV,
+    UntaggedEntry, dir_word, suffix, tags,
 };
 use trueroot_events::Mode;
 
@@ -30,6 +32,10 @@ pub const SELF_RULE: &str = "self.protect";
 
 /// The bytes of a name a [`NameKey`] holds (one is the terminator).
 const NAME_MAX: usize = 31;
+
+/// Rows of each map kept for [`SELF_CLASS`], so that `policy check`, which
+/// compiles without it, refuses what the daemon would.
+const SELF_ROWS: usize = 16;
 
 /// Turns patterns and executable names into inode keys.
 pub trait Resolver {
@@ -50,6 +56,15 @@ pub trait Resolver {
     /// to `path`, for resolvers without a filesystem.
     fn canonical(&self, path: &Path) -> PathBuf {
         path.to_path_buf()
+    }
+    /// The home `path` is in, if it is in one.
+    fn home_of(&self, _path: &Path) -> Option<&Path> {
+        None
+    }
+    /// Whether only root can add or replace `path`. Defaults to true, for
+    /// resolvers without a filesystem.
+    fn root_only(&self, _path: &Path) -> bool {
+        true
     }
     /// The inodes an `except_openers` entry names.
     fn exe(&self, name: &str) -> Vec<InodeKey>;
@@ -289,6 +304,23 @@ impl Resolver for FsResolver {
         fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
     }
 
+    fn home_of(&self, path: &Path) -> Option<&Path> {
+        self.homes
+            .iter()
+            .filter(|h| path.starts_with(h))
+            .max_by_key(|h| h.components().count())
+            .map(PathBuf::as_path)
+    }
+
+    /// True if every directory above `path` is root's and writable by no one
+    /// else, with no link among them (whose target could be anyone's).
+    fn root_only(&self, path: &Path) -> bool {
+        path.ancestors().skip(1).all(|dir| {
+            fs::symlink_metadata(dir)
+                .is_ok_and(|m| m.is_dir() && m.uid() == 0 && m.mode() & 0o022 == 0)
+        })
+    }
+
     fn exe(&self, name: &str) -> Vec<InodeKey> {
         let mut keys: Vec<InodeKey> = Vec::new();
         for c in exe_candidates(name) {
@@ -445,10 +477,33 @@ pub struct SelfPaths {
     pub exe: Option<PathBuf>,
 }
 
+/// Which rows stay when a map cannot hold them all, first to last.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Rank {
+    /// The self class.
+    Daemon,
+    /// Only root can add it, outside every home: the operator's doing.
+    Root,
+    /// A path the policy spells out.
+    Literal,
+    /// Found by a wildcard.
+    Found,
+    /// A file the class excludes; without its row it is a member.
+    Excluded,
+}
+
+/// One row of a kernel map: the class it is for, and the path that led to it.
+struct Row<V> {
+    cid: u32,
+    value: V,
+    rank: Rank,
+    path: PathBuf,
+}
+
 /// The entries of one kernel map while classes claim them. A key holds one
 /// class, so a key two classes claim goes to neither.
 struct Claims<K, V> {
-    owner: BTreeMap<K, (u32, V, PathBuf)>,
+    owner: BTreeMap<K, Row<V>>,
     /// Keys two or more classes reached, with those classes.
     shared: BTreeMap<K, (Vec<u32>, PathBuf)>,
     /// The self class, whose keys no other class can take or share.
@@ -472,8 +527,9 @@ impl<K: Ord + Copy, V: Ord + Copy> Claims<K, V> {
     }
 
     /// Give `key` to class `cid`. The same class reaching a key again keeps
-    /// the larger `value`. Returns the collision to report, once per class.
-    fn claim(&mut self, key: K, cid: u32, value: V, path: PathBuf) -> Option<Shared> {
+    /// the larger `value` and the better `rank`. Returns the collision to
+    /// report, once per class.
+    fn claim(&mut self, key: K, cid: u32, value: V, rank: Rank, path: PathBuf) -> Option<Shared> {
         if let Some((seen, first_path)) = self.shared.get_mut(&key) {
             if seen.contains(&cid) {
                 return None;
@@ -487,16 +543,27 @@ impl<K: Ord + Copy, V: Ord + Copy> Claims<K, V> {
         }
         match self.owner.entry(key) {
             Entry::Vacant(v) => {
-                v.insert((cid, value, path));
+                v.insert(Row {
+                    cid,
+                    value,
+                    rank,
+                    path,
+                });
                 None
             }
-            Entry::Occupied(mut o) if o.get().0 == cid => {
-                o.get_mut().1 = o.get().1.max(value);
+            Entry::Occupied(mut o) if o.get().cid == cid => {
+                let row = o.get_mut();
+                row.value = row.value.max(value);
+                row.rank = row.rank.min(rank);
                 None
             }
-            Entry::Occupied(o) if Some(o.get().0) == self.fixed => None,
+            Entry::Occupied(o) if Some(o.get().cid) == self.fixed => None,
             Entry::Occupied(o) => {
-                let (first, _, first_path) = o.remove();
+                let Row {
+                    cid: first,
+                    path: first_path,
+                    ..
+                } = o.remove();
                 self.shared
                     .insert(key, (vec![first, cid], first_path.clone()));
                 Some(Shared {
@@ -507,6 +574,84 @@ impl<K: Ord + Copy, V: Ord + Copy> Claims<K, V> {
             }
         }
     }
+}
+
+/// Whether an entry names one path, not whatever a glob finds.
+fn is_literal(entry: &str) -> bool {
+    !entry.contains(['*', '?', '[', ']'])
+}
+
+/// Whether `path` is the operator's doing: outside every home, where only
+/// root can add it.
+fn is_roots(r: &dyn Resolver, path: &Path) -> bool {
+    r.home_of(path).is_none() && r.root_only(path)
+}
+
+/// Cuts `rows` to what `map` holds. What others than root can add gives way
+/// by [`Rank`], and within a rank the homes take turns, each in path order,
+/// so that one home cannot use up the rows of the others. The result depends
+/// on the paths only. `taken` rows of the map are the policy's already; with
+/// more of them and of [`Rank::Root`] than fit, it is an error.
+fn fit<K: Ord + Copy, V>(
+    rows: &mut BTreeMap<K, Row<V>>,
+    (map, max, taken): (&'static str, usize, usize),
+    r: &dyn Resolver,
+    class_ids: &[String],
+    warnings: &mut Vec<Warning>,
+) -> Result<(), PolicyError> {
+    let room = max - SELF_ROWS;
+    if taken + rows.len() <= room {
+        return Ok(());
+    }
+    let mut roots = taken;
+    for row in rows.values_mut() {
+        if matches!(row.rank, Rank::Literal | Rank::Found) && is_roots(r, &row.path) {
+            row.rank = Rank::Root;
+            roots += 1;
+        }
+    }
+    if roots > room {
+        return Err(PolicyError::Check(vec![CheckError::TooManyRows {
+            map,
+            count: roots,
+            max: room,
+        }]));
+    }
+    if taken + rows.len() <= max {
+        return Ok(());
+    }
+    let mut order: Vec<_> = rows
+        .iter()
+        .map(|(key, row)| (row.rank, r.home_of(&row.path), row.path.as_path(), *key))
+        .collect();
+    order.sort_unstable();
+    let mut turn = 0;
+    let mut turns = Vec::with_capacity(order.len());
+    for (i, &(rank, home, _, key)) in order.iter().enumerate() {
+        let same = i > 0 && (order[i - 1].0, order[i - 1].1) == (rank, home);
+        turn = if same { turn + 1 } else { 0 };
+        turns.push((rank, turn, home, key));
+    }
+    turns.sort_unstable();
+    let out: Vec<K> = turns[max - taken..].iter().map(|t| t.3).collect();
+    let mut count: BTreeMap<(u32, bool), usize> = BTreeMap::new();
+    for row in out.iter().filter_map(|key| rows.remove(key)) {
+        *count
+            .entry((row.cid, row.rank == Rank::Excluded))
+            .or_default() += 1;
+    }
+    warnings.extend(
+        count
+            .into_iter()
+            .map(|((cid, excluded), count)| Warning::LeftOut {
+                class: class_ids[(cid - 1) as usize].clone(),
+                map,
+                count,
+                max,
+                excluded,
+            }),
+    );
+    Ok(())
 }
 
 fn name_key(dir: InodeKey, name: &str) -> NameKey {
@@ -546,7 +691,9 @@ pub fn compile(p: &Policy, r: &dyn Resolver) -> Result<CompiledPolicy, PolicyErr
 /// - a file entry whose last component is a plain name gives a `named` entry
 ///   in each directory its parent pattern matches where the file does not
 ///   exist. More than `MAX_NAMED_CHILDREN` such names in one class, or one
-///   longer than the kernel key holds, is an error;
+///   longer than the kernel key holds, is an error where only root could
+///   create the file; elsewhere the names are not counted, and the long one
+///   is a [`Warning::NameNotGuarded`];
 /// - `exclude` cannot be evaluated by the kernel's walk, so each existing
 ///   regular file under a class's directories (to the entry's depth) that
 ///   `exclude` matches gets an `obj_class` entry of `CLASS_EXCLUDED`, unless
@@ -567,6 +714,13 @@ pub fn compile(p: &Policy, r: &dyn Resolver) -> Result<CompiledPolicy, PolicyErr
 /// into two classes' paths. The same inode reached twice within one class
 /// (hard links, overlapping globs) is kept once. Directories and names are
 /// treated the same way, each against its own kind.
+///
+/// `OBJ_CLASS`, `DIR_CLASS` and `NAMED` rows that do not fit are left out and
+/// counted in a [`Warning::LeftOut`] (see [`fit`]), for the same reason: how
+/// many there are is not up to root alone. Only a policy whose rows are all
+/// root's doing and still do not fit is an error
+/// ([`CheckError::TooManyRows`]), as are too many `RULES` or `OPENERS` rows,
+/// which nothing on the host adds to.
 pub fn compile_with(
     p: &Policy,
     r: &dyn Resolver,
@@ -609,7 +763,7 @@ pub fn compile_with(
             })
             .collect();
         for (path, key) in r.dirs(&globs) {
-            dirs.claim(key, cid, TREE_DEPTH, path);
+            dirs.claim(key, cid, TREE_DEPTH, Rank::Daemon, path);
         }
         for file in &s.files {
             let found = r.paths(&[Pattern::escape(&file.to_string_lossy())], &[]);
@@ -624,11 +778,11 @@ pub fn compile_with(
                         max: NAME_MAX,
                     });
                 } else {
-                    names.claim(name_key(dir, &name), cid, (), file.clone());
+                    names.claim(name_key(dir, &name), cid, (), Rank::Daemon, file.clone());
                 }
             }
             for (path, key) in found.objects {
-                objs.claim(key, cid, (), path);
+                objs.claim(key, cid, (), Rank::Daemon, path);
             }
         }
     }
@@ -669,6 +823,25 @@ pub fn compile_with(
         }
 
         let found = r.paths(&files, &exclude);
+        // The files an entry without a wildcard names: `~/` entries once per
+        // home, as `r` returns them.
+        let literal: BTreeSet<&str> = files
+            .iter()
+            .map(String::as_str)
+            .filter(|e| is_literal(e))
+            .collect();
+        let rank = |path: &Path| {
+            let named = |p: &str| literal.contains(p);
+            let in_home = r
+                .home_of(path)
+                .and_then(|h| path.strip_prefix(h).ok())
+                .is_some_and(|rest| named(&format!("~/{}", rest.to_string_lossy())));
+            if in_home || named(&path.to_string_lossy()) {
+                Rank::Literal
+            } else {
+                Rank::Found
+            }
+        };
         let mut empty = found.objects.is_empty() && class.names.is_empty();
         let empty_at = warnings.len();
         warnings.extend(
@@ -681,15 +854,22 @@ pub fn compile_with(
                 }),
         );
         for (path, key) in found.objects {
-            if let Some(c) = objs.claim(key, cid, (), path) {
+            if let Some(c) = objs.claim(key, cid, (), rank(&path), path) {
                 warnings.push(two_classes(key, c, &class_ids, &class.id));
             }
         }
 
+        let glob_rank = |glob: &str| {
+            if is_literal(glob) {
+                Rank::Literal
+            } else {
+                Rank::Found
+            }
+        };
         for (glob, depth) in &dir_globs {
             for (path, key) in r.dirs(std::slice::from_ref(glob)) {
                 empty = false;
-                if let Some(c) = dirs.claim(key, cid, *depth, path) {
+                if let Some(c) = dirs.claim(key, cid, *depth, glob_rank(glob), path) {
                     warnings.push(two_classes(key, c, &class_ids, &class.id));
                 }
             }
@@ -697,12 +877,12 @@ pub fn compile_with(
 
         if v2 {
             // Names of files that do not exist, in any directory.
-            let mut absent = BTreeSet::new();
+            let (mut absent, mut too_long) = (BTreeSet::new(), BTreeSet::new());
             for entry in &files {
                 let Some((parent, name)) = entry.rsplit_once('/') else {
                     continue;
                 };
-                if name.is_empty() || name.contains(['*', '?', '[', ']']) {
+                if name.is_empty() || !is_literal(name) {
                     continue;
                 }
                 for (dir, key) in r.dirs(&[format!("{parent}/")]) {
@@ -711,7 +891,8 @@ pub fn compile_with(
                     if !exists.objects.is_empty() {
                         continue;
                     }
-                    if absent.insert(name) && name.len() > NAME_MAX {
+                    let roots = is_roots(r, &path);
+                    if roots && absent.insert(name) && name.len() > NAME_MAX {
                         errs.push(CheckError::NameTooLong {
                             class: class.id.clone(),
                             name: name.to_string(),
@@ -719,10 +900,18 @@ pub fn compile_with(
                         });
                     }
                     if name.len() > NAME_MAX {
+                        if !roots && too_long.insert(name) {
+                            warnings.push(Warning::NameNotGuarded {
+                                class: class.id.clone(),
+                                name: name.to_string(),
+                                max: NAME_MAX,
+                            });
+                        }
                         continue;
                     }
                     empty = false;
-                    if let Some(c) = names.claim(name_key(key, name), cid, (), path) {
+                    let rank = glob_rank(parent);
+                    if let Some(c) = names.claim(name_key(key, name), cid, (), rank, path) {
                         warnings.push(two_classes(key, c, &class_ids, &class.id));
                     }
                 }
@@ -779,10 +968,10 @@ pub fn compile_with(
         let mut at = path.as_path();
         for level in 1..=DIR_WALK_DEPTH {
             let key = r.parent_of(at)?;
-            if let Some((cid, depth, _)) = dirs.owner.get(&key)
-                && *depth >= level
+            if let Some(row) = dirs.owner.get(&key)
+                && row.value >= level
             {
-                return Some(*cid);
+                return Some(row.cid);
             }
             at = at.parent()?;
         }
@@ -792,17 +981,21 @@ pub fn compile_with(
     // reaches another class's directory first (the self class's state
     // directory under a user's `/var/lib/**`) stays in that class.
     // `CLASS_EXCLUDED` would end the kernel's lookup before the walk.
-    let mut members: BTreeMap<InodeKey, (u32, PathBuf)> = non_members
+    let mut members: BTreeMap<InodeKey, Row<()>> = non_members
         .into_iter()
         .filter(|(_, (cid, path))| walk(path).is_none_or(|c| c == *cid))
-        .map(|(key, (_, path))| (key, (CLASS_EXCLUDED, path)))
+        .map(|(key, (cid, path))| {
+            let row = Row {
+                cid,
+                value: (),
+                rank: Rank::Excluded,
+                path,
+            };
+            (key, row)
+        })
         .collect();
     // A file a class owns is in that class, whatever another one excludes.
-    members.extend(
-        objs.owner
-            .into_iter()
-            .map(|(key, (cid, (), path))| (key, (cid, path))),
-    );
+    members.extend(objs.owner);
 
     // Issue #83 (B2): each untagged rule's decoys, by rule id. A decoy must
     // be a regular file its rule's own class covers (an `OBJ_CLASS` entry
@@ -828,9 +1021,22 @@ pub fn compile_with(
             }
             for (at, key) in found {
                 let covered = match members.get(&key) {
-                    Some((owner, _)) => *owner == cid,
+                    Some(row) => row.cid == cid && row.rank != Rank::Excluded,
                     None => walk(&at) == Some(cid),
                 };
+                // Only what root alone decides can refuse the policy; else
+                // the decoy is left out.
+                let skipped = |what| Warning::UntaggedPathSkipped {
+                    rule: rule.id.clone(),
+                    path: path.clone(),
+                    what,
+                };
+                let roots = is_roots(r, &at);
+                let collided = !objs.shared.is_empty() || !dirs.shared.is_empty();
+                if !covered && (!roots || collided) {
+                    warnings.push(skipped("not a file its object_class covers"));
+                    continue;
+                }
                 if !covered {
                     errs.push(CheckError::UntaggedPathOutsideClass {
                         rule: rule.id.clone(),
@@ -842,6 +1048,9 @@ pub fn compile_with(
                 match untagged.entry(key) {
                     Entry::Vacant(v) => {
                         v.insert((rule.id.as_str(), at));
+                    }
+                    Entry::Occupied(o) if o.get().0 != rule.id && !roots => {
+                        warnings.push(skipped("a file another rule names"));
                     }
                     Entry::Occupied(o) if o.get().0 != rule.id => {
                         errs.push(CheckError::UntaggedPathInTwoRules {
@@ -858,19 +1067,39 @@ pub fn compile_with(
     if !errs.is_empty() {
         return Err(PolicyError::Check(errs));
     }
+    // The suffix rows, added below, share `NAMED`.
+    let suffix_rows: usize = p
+        .object_class
+        .iter()
+        .map(|c| c.suffixes.iter().collect::<BTreeSet<_>>())
+        .collect::<BTreeSet<_>>()
+        .iter()
+        .map(BTreeSet::len)
+        .sum();
+    let mut left_out = Vec::new();
+    let w = &mut left_out;
+    let map = ("OBJ_CLASS", OBJ_CLASS_MAX, 0);
+    fit(&mut members, map, r, &class_ids, w)?;
+    let map = ("DIR_CLASS", DIR_CLASS_MAX, 0);
+    fit(&mut dirs.owner, map, r, &class_ids, w)?;
+    let map = ("NAMED", NAMED_MAX, suffix_rows);
+    fit(&mut names.owner, map, r, &class_ids, w)?;
+    warnings.extend(left_out);
+
     let mut obj_class = Vec::with_capacity(members.len());
     let mut obj_paths = Vec::with_capacity(members.len());
-    for (key, (cid, path)) in members {
-        obj_class.push((key, cid));
-        obj_paths.push((key, path));
+    for (key, row) in members {
+        let excluded = row.rank == Rank::Excluded;
+        obj_class.push((key, if excluded { CLASS_EXCLUDED } else { row.cid }));
+        obj_paths.push((key, row.path));
     }
     let mut dir_paths: BTreeMap<InodeKey, PathBuf> = dirs
         .owner
         .iter()
-        .map(|(key, (_, _, path))| (*key, path.clone()))
+        .map(|(key, row)| (*key, row.path.clone()))
         .collect();
-    for (key, (_, (), path)) in &names.owner {
-        if let Some(dir) = path.parent() {
+    for (key, row) in &names.owner {
+        if let Some(dir) = row.path.parent() {
             dir_paths
                 .entry(key.dir)
                 .or_insert_with(|| dir.to_path_buf());
@@ -879,12 +1108,18 @@ pub fn compile_with(
     let dir_class = dirs
         .owner
         .into_iter()
-        .map(|(key, (class_id, depth, _))| (key, DirClass { class_id, depth }))
+        .map(|(key, row)| {
+            let class = DirClass {
+                class_id: row.cid,
+                depth: row.value,
+            };
+            (key, class)
+        })
         .collect();
     let mut named: Vec<(NameKey, u32)> = names
         .owner
         .into_iter()
-        .map(|(key, (cid, (), _))| (key, cid))
+        .map(|(key, row)| (key, row.cid))
         .collect();
 
     let launch = p.launch_guard.as_ref().map(|guard| {
@@ -936,6 +1171,10 @@ pub fn compile_with(
     let mut rule_ids: Vec<String> = rules.iter().map(|r| r.id.clone()).collect();
     let mut sets: BTreeMap<u32, RuleSet> = BTreeMap::new();
     let mut openers: BTreeSet<(u32, u64, u64)> = BTreeSet::new();
+    // trueroot's own, one per untagged rule, and room for them in any case.
+    let mut own_openers = Vec::new();
+    let untagged_rules = rules.iter().filter(|r| !r.untagged_paths.is_empty());
+    let openers_max = OPENERS_MAX - untagged_rules.count();
     let (mut missing, mut missing_rules) = (Vec::<String>::new(), Vec::<String>::new());
     // An untagged rule always excepts trueroot's own executable.
     let opener_set = |i: usize, rule: &Rule| {
@@ -980,7 +1219,7 @@ pub fn compile_with(
             // rule takes no `RULES` slot.
             if let Some(exe) = &s.exe {
                 let exes = r.exe(&exe.to_string_lossy());
-                openers.extend(exes.iter().map(|k| (opener_set, k.dev, k.ino)));
+                own_openers.extend(exes.iter().map(|k| (opener_set, k.dev, k.ino)));
             }
             continue;
         }
@@ -1029,6 +1268,20 @@ pub fn compile_with(
             rules: missing_rules,
         });
     }
+    // One of `RULES` is the self class's.
+    for (map, count, max) in [
+        ("RULES", sets.len(), RULES_MAX - 1),
+        ("OPENERS", openers.len(), openers_max),
+    ] {
+        if count > max {
+            return Err(PolicyError::Check(vec![CheckError::TooManyRows {
+                map,
+                count,
+                max,
+            }]));
+        }
+    }
+    openers.extend(own_openers);
 
     // Name suffixes (web-runtime slice 5): each distinct list is a set with
     // a `NAMED` row per suffix, under the set's key; a class's rule set

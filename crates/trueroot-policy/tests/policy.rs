@@ -1117,7 +1117,8 @@ fn shipped_policy_guards_aws_credentials_like_aws_sso() {
 /// file per home whose parent directory exists. A home with an empty
 /// `~/.aws` is the worst case (its three `~/.aws` files are named too); a
 /// home without `~/.aws` is measured as well. Capacities are those of
-/// `crates/trueroot-ebpf/src/maps.rs`.
+/// `crates/trueroot-ebpf/src/maps.rs`. Homes past the limit do not refuse
+/// the policy; what does not fit is a `Warning::LeftOut`.
 ///
 /// Web-runtime slice 2: the `web` rows add a web server account's home
 /// (`www`, as `/var/www`) holding the one `[web] roots` entry (`www/html`)
@@ -1162,11 +1163,12 @@ fn shipped_policy_fits_the_maps_with_many_homes() {
                 let r = FsResolver::new(homes).unwrap();
                 let c = compile(&p, &r).unwrap();
                 let (o, d, m) = (c.obj_class.len(), c.dir_class.len(), c.named.len());
-                let ok = o <= OBJ_CLASS && d <= DIR_CLASS && m <= NAMED;
+                assert!(o <= OBJ_CLASS && d <= DIR_CLASS && m <= NAMED);
+                let ok = !left_out(&c);
                 println!(
                     "homes {n} (web home and root: {web}, empty ~/.aws: {empty_aws}): \
                      obj_class {o}/{OBJ_CLASS} dir_class {d}/{DIR_CLASS} named {m}/{NAMED} {}",
-                    if ok { "fits" } else { "OVER" }
+                    if ok { "fits" } else { "left out" }
                 );
                 if ok {
                     fits = n;
@@ -1226,7 +1228,7 @@ fn shipped_policy_fits_the_maps_with_many_agent_homes() {
             );
             if n <= 20 {
                 assert!(
-                    o <= 4096 && d <= 1024 && m <= trueroot_common::NAMED_MAX,
+                    !left_out(&c),
                     "{n} homes with every agent must fit (stored: {stored})"
                 );
             }
@@ -5771,4 +5773,285 @@ fn eval_untagged_matches_kernel_contract() {
         evaluate(&c, class_for(&c, "d"), 0, ik(99)),
         Decision::NoMatch
     );
+}
+
+// ------------------------------------------- more rows than a map holds
+
+const OBJ_CLASS_ROWS: usize = 4096;
+const DIR_CLASS_ROWS: usize = 1024;
+
+/// Whether a row of `c` did not fit its map.
+fn left_out(c: &CompiledPolicy) -> bool {
+    c.warnings
+        .iter()
+        .any(|w| matches!(w, Warning::LeftOut { .. }))
+}
+
+/// Creates `n` empty files `<i>.pub` in `dir`.
+fn pub_files(dir: &Path, n: usize) {
+    std::fs::create_dir_all(dir).unwrap();
+    for i in 0..n {
+        std::fs::write(dir.join(format!("{i:05}.pub")), "").unwrap();
+    }
+}
+
+/// Excluded files give way to members, and every home gets its share of
+/// what is left, the same on each compile.
+#[test]
+fn excluded_files_share_the_rows_members_leave() {
+    let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    pub_files(&a.path().join(".ssh"), OBJ_CLASS_ROWS + 100);
+    pub_files(&b.path().join(".ssh"), 3);
+    std::fs::write(a.path().join(".netrc"), "").unwrap();
+    let src = format!(
+        "version = 2\n{}{}",
+        class2("net", "hook = \"file_open\"", "\"~/.netrc\"", ""),
+        class2(
+            "ssh",
+            "hook = \"file_open\"",
+            "\"~/.ssh/\"",
+            "exclude = [\"*.pub\"]"
+        ),
+    );
+    let r = FsResolver::new(vec![a.path().into(), b.path().into()]).unwrap();
+    let c = compile(&parse_ok(&src), &r).unwrap();
+    assert_eq!(c.obj_class.len(), OBJ_CLASS_ROWS);
+    assert_eq!(c.obj_paths.len(), OBJ_CLASS_ROWS);
+    let class_of = |p: PathBuf| {
+        let key = fsid::inode_key_for(&p).unwrap();
+        c.obj_class.iter().find(|(k, _)| *k == key).map(|e| e.1)
+    };
+    assert_eq!(
+        class_of(a.path().join(".netrc")),
+        Some(class_for(&c, "net"))
+    );
+    for i in 0..3 {
+        let p = b.path().join(format!(".ssh/{i:05}.pub"));
+        assert_eq!(class_of(p), Some(CLASS_EXCLUDED), "{i}");
+    }
+    // Path order within a home.
+    let kept = OBJ_CLASS_ROWS - 1 - 3;
+    for (i, want) in [(kept - 1, Some(CLASS_EXCLUDED)), (kept, None)] {
+        let p = a.path().join(format!(".ssh/{i:05}.pub"));
+        assert_eq!(class_of(p), want, "{i}");
+    }
+    assert_eq!(c, compile(&parse_ok(&src), &r).unwrap());
+}
+
+/// What the policy names in full comes before what a wildcard finds.
+#[test]
+fn a_named_directory_comes_before_those_a_wildcard_finds() {
+    let home = tempfile::tempdir().unwrap();
+    for i in 0..DIR_CLASS_ROWS + 10 {
+        std::fs::create_dir_all(home.path().join(format!(".a/{i:05}"))).unwrap();
+    }
+    std::fs::create_dir(home.path().join(".z")).unwrap();
+    let src = format!(
+        "version = 2\n{}",
+        class2("c", "hook = \"file_open\"", "\"~/.a/*/\", \"~/.z/\"", "")
+    );
+    let r = FsResolver::new(vec![home.path().into()]).unwrap();
+    let c = compile(&parse_ok(&src), &r).unwrap();
+    assert_eq!(c.dir_class.len(), DIR_CLASS_ROWS);
+    let z = fsid::inode_key_for(&home.path().join(".z")).unwrap();
+    assert!(c.dir_class.iter().any(|(k, _)| *k == z));
+}
+
+/// How many names are absent in a home depends on the home, so neither
+/// their number nor a long one is a reason to refuse the policy.
+#[test]
+fn absent_names_in_a_home_do_not_refuse_the_policy() {
+    let home = tempfile::tempdir().unwrap();
+    let long = "n".repeat(32);
+    let mut paths: Vec<String> = (0..=MAX_NAMED_CHILDREN)
+        .map(|i| format!("\"~/.f{i}\""))
+        .collect();
+    paths.push(format!("\"~/{long}\""));
+    let src = format!(
+        "version = 2\n{}",
+        class2("c", "hook = \"file_open\"", &paths.join(", "), "")
+    );
+    let r = FsResolver::new(vec![home.path().into()]).unwrap();
+    let c = compile(&parse_ok(&src), &r).unwrap();
+    assert_eq!(c.named.len(), MAX_NAMED_CHILDREN + 1);
+    assert_eq!(c.warnings.len(), 1, "{:?}", c.warnings);
+    assert!(c.warnings[0].to_string().contains(&long));
+}
+
+/// A decoy in a home that its class does not cover, or that another rule
+/// names, is left out with a warning; the rest of the policy compiles.
+#[test]
+fn a_decoy_in_a_home_does_not_refuse_the_policy() {
+    let home = tempfile::tempdir().unwrap();
+    let d = home.path().join("d");
+    std::fs::create_dir(&d).unwrap();
+    std::fs::write(home.path().join("other"), "").unwrap();
+    std::fs::write(d.join("a"), "").unwrap();
+    std::os::unix::fs::symlink(home.path().join("other"), d.join("away")).unwrap();
+    std::os::unix::fs::symlink(d.join("a"), d.join("same")).unwrap();
+    let decoy = |id: &str, name: &str| {
+        format!(
+            "[[rule]]\nid = \"{id}\"\nobject_class = \"c\"\nuntagged_paths = [{:?}]\n\
+             action = \"deny\"\n",
+            d.join(name).display().to_string()
+        )
+    };
+    let src = format!(
+        "version = 2\n{}{}{}{}",
+        class2("c", "hook = \"file_open\"", "\"~/d/\"", ""),
+        decoy("d1", "a"),
+        decoy("d2", "away"),
+        decoy("d3", "same"),
+    );
+    let r = FsResolver::new(vec![home.path().into()]).unwrap();
+    let c = compile(&parse_ok(&src), &r).unwrap();
+    assert_eq!(c.untagged_obj.len(), 1);
+    assert_eq!(c.untagged_obj[0].1.rule_idx, rule_for(&c, "d1"));
+    assert_eq!(c.warnings.len(), 2, "{:?}", c.warnings);
+}
+
+/// More homes than `NAMED` has rows for: the policy loads, each home keeps
+/// its share of the names, and the suffix rows stay.
+#[test]
+fn the_shipped_policy_loads_with_more_homes_than_fit() {
+    let root = tempfile::tempdir().unwrap();
+    let homes: Vec<PathBuf> = (0..60).map(|i| root.path().join(format!("u{i}"))).collect();
+    for home in &homes {
+        std::fs::create_dir(home).unwrap();
+    }
+    let r = FsResolver::new(homes.clone()).unwrap();
+    let c = compile(&parse_ok(SHIPPED), &r).unwrap();
+    assert!(left_out(&c));
+    assert_eq!(c.named.len(), trueroot_common::NAMED_MAX);
+    let suffixes = |k: &NameKey| k.dir.dev == trueroot_common::SUFFIX_DEV;
+    assert_eq!(c.named.iter().filter(|(k, _)| suffixes(k)).count(), 15);
+    let share = |home: &PathBuf| {
+        let key = fsid::inode_key_for(home).unwrap();
+        c.named.iter().filter(|(k, _)| k.dir == key).count()
+    };
+    let shares: Vec<usize> = homes.iter().map(share).collect();
+    let (min, max) = (shares.iter().min().unwrap(), shares.iter().max().unwrap());
+    assert!(*min > 0 && max - min <= 1, "{shares:?}");
+}
+
+/// A file in two classes is in neither, so as a decoy it is left out.
+#[test]
+fn a_decoy_in_two_classes_does_not_refuse_the_policy() {
+    let r = FakeResolver::default()
+        .path("/d/a", &[ik(1)])
+        .path("/other/*", &[ik(1)]);
+    let class = |id: &str, path: &str| class2(id, "hook = \"file_open\"", path, "");
+    let c = compile2(
+        &format!(
+            "{}{}{}",
+            class("d", "\"/d/a\""),
+            class("o", "\"/other/*\""),
+            decoy_rule("")
+        ),
+        &r,
+    );
+    assert!(c.untagged_obj.is_empty());
+    assert!(
+        c.warnings
+            .iter()
+            .any(|w| matches!(w, Warning::UntaggedPathSkipped { .. })),
+        "{:?}",
+        c.warnings
+    );
+}
+
+/// The suffix lists alone can be more than `NAMED` holds.
+#[test]
+fn more_suffix_rows_than_named_holds_is_refused() {
+    let body: String = (0..100)
+        .map(|i| {
+            let list: Vec<String> = (0..6).map(|s| format!("\".s{i}x{s}\"")).collect();
+            class2(
+                &format!("c{i}"),
+                "hooks = [\"namespace\"]",
+                "\"/x\"",
+                &format!("suffixes = [{}]", list.join(", ")),
+            )
+        })
+        .collect();
+    match compile(
+        &parse_ok(&format!("version = 2\n{body}")),
+        &FakeResolver::default(),
+    ) {
+        Err(PolicyError::Check(errs)) => assert!(
+            matches!(
+                errs[..],
+                [CheckError::TooManyRows {
+                    map: "NAMED",
+                    count: 600,
+                    ..
+                }]
+            ),
+            "{errs:?}"
+        ),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// `root_only`: nothing in a temporary directory is, and `/etc` is.
+#[test]
+fn root_only_needs_every_directory_above_to_be_roots() {
+    let t = tempfile::tempdir().unwrap();
+    let r = FsResolver::new(vec![t.path().into()]).unwrap();
+    assert!(r.root_only(Path::new("/etc/x")));
+    assert!(!r.root_only(&t.path().join("x")));
+    assert!(!r.root_only(Path::new("/no/such/x")));
+    assert_eq!(r.home_of(&t.path().join("a/b")), Some(t.path()));
+    assert_eq!(r.home_of(Path::new("/etc/x")), None);
+}
+
+/// Rows only root can make are the operator's: too many of them refuse the
+/// policy, with or without the self class, so `policy check` and the daemon
+/// agree.
+#[test]
+fn a_policy_too_large_by_itself_is_refused() {
+    let refused = |src: &str, r: &FakeResolver, map: &str| {
+        for s in [SelfPaths::default(), self_paths()] {
+            match compile_with(&parse_ok(src), r, &s) {
+                Err(PolicyError::Check(errs)) => {
+                    assert_eq!(errs.len(), 1, "{errs:?}");
+                    assert!(errs[0].to_string().contains(map), "{errs:?}");
+                }
+                Err(e) => panic!("{map}: {e}"),
+                Ok(_) => panic!("{map}: compiled"),
+            }
+        }
+    };
+    let keys = |n: usize| (1000..1000 + n as u64).map(ik).collect::<Vec<_>>();
+    let one = |path: &str| {
+        format!(
+            "version = 2\n{}",
+            class2("c", "hook = \"file_open\"", path, "")
+        )
+    };
+    let r = self_resolver().path("/x/*", &keys(OBJ_CLASS_ROWS));
+    refused(&one("\"/x/*\""), &r, "OBJ_CLASS");
+    let r = self_resolver().dir("/x/*/", &keys(DIR_CLASS_ROWS));
+    refused(&one("\"/x/*/\""), &r, "DIR_CLASS");
+    refused(&one("\"/x/*/absent\""), &r, "NAMED");
+
+    let r = self_resolver()
+        .path("/x", &[ik(1)])
+        .exe("tool", &keys(1025));
+    let src = format!(
+        "{CLASS_X}{}",
+        rule("r", "\"AGENT\"", "deny", "except_openers = [\"tool\"]")
+    );
+    refused(&src, &r, "OPENERS");
+
+    let many: String = (0..1024)
+        .map(|i| {
+            format!(
+                "[[object_class]]\nid = \"c{i}\"\nhook = \"file_open\"\npaths = [\"/c{i}\"]\n\
+                 [[rule]]\nid = \"r{i}\"\nobject_class = \"c{i}\"\ntags = [\"AGENT\"]\n\
+                 action = \"deny\"\n"
+            )
+        })
+        .collect();
+    refused(&format!("version = 1\n{many}"), &self_resolver(), "RULES");
 }

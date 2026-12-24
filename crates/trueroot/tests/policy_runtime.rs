@@ -388,3 +388,96 @@ fn enforce_egress_in_pending_is_rejected_and_active_kept() {
     // The shipped rule is still the live one.
     assert_eq!(live(&rt).egress_rules[&1].tag_mask, tags::PKG_INSTALL);
 }
+
+// A policy that does not fit the kernel maps.
+
+/// A version 2 class `x` over `paths`, with one enforce rule.
+fn class_x(paths: &str, extra: &str) -> String {
+    format!(
+        "version = 2\n[[object_class]]\nid = \"x\"\nhook = \"file_open\"\n\
+         paths = [{paths}]\n{extra}\n[[rule]]\nid = \"r\"\nobject_class = \"x\"\n\
+         tags = [\"AGENT\"]\naction = \"deny\"\nmode = \"enforce\"\n"
+    )
+}
+
+/// Starts a runtime on `src` with maps that hold `capacity` rows each.
+fn start_with_capacity(state: &Path, src: &str, capacity: usize) -> PolicyRuntime<MemBackend> {
+    write(state, ACTIVE, src);
+    let backend = MemBackend {
+        capacity: Some(capacity),
+        ..MemBackend::default()
+    };
+    let mut rt = PolicyRuntime::new(backend, PolicyNames::default(), state, KEY);
+    rt.start();
+    rt
+}
+
+/// `last_error` and class `x`'s coverage, once a policy has applied.
+fn applied(rt: &PolicyRuntime<MemBackend>) -> (String, ObjectCoverage) {
+    let st = rt.status().lock().unwrap().clone();
+    assert_eq!(st.generation, 1, "not applied: {:?}", st.last_error);
+    let err = st.last_error.expect("what was left out is reported");
+    (err, rt.object_coverage()[0].clone())
+}
+
+#[test]
+fn excluded_files_that_do_not_fit_are_members() {
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path().join("d");
+    fs::create_dir(&dir).unwrap();
+    for i in 0..4100 {
+        fs::write(dir.join(format!("{i:04}.pub")), "").unwrap();
+    }
+    fs::write(dir.join("listed"), "").unwrap();
+    let d = dir.display();
+    let src = class_x(
+        &format!("\"{d}/\", \"{d}/listed\""),
+        "exclude = [\"*.pub\"]",
+    );
+    let rt = start_with_capacity(t.path(), &src, 4096);
+    let (err, cov) = applied(&rt);
+    assert_eq!(live(&rt).obj_class.len(), 4096);
+    assert!(live(&rt).obj_class.values().any(|&c| c == 1), "listed");
+    assert!(err.contains("5 excluded file(s)"), "{err}");
+    assert!(err.len() < 1000, "one line for all of them: {err}");
+    // More is guarded than the file asks for, not less.
+    assert_eq!(cov.state, trueroot_events::ObjectState::Enforce, "{cov:?}");
+    assert!(cov.reason.contains("5 excluded file(s)"), "{cov:?}");
+}
+
+#[test]
+fn objects_that_do_not_fit_are_left_out_and_reported() {
+    for (what, capacity) in [("OBJ_CLASS", 4096), ("DIR_CLASS", 1024), ("NAMED", 512)] {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("d");
+        fs::create_dir(&root).unwrap();
+        for i in 0..capacity + 4 {
+            let at = root.join(format!("{i:04}"));
+            match what {
+                "OBJ_CLASS" => fs::write(at, "").unwrap(),
+                _ => fs::create_dir(at).unwrap(),
+            }
+        }
+        let paths = match what {
+            "OBJ_CLASS" => format!("\"{}/*\"", root.display()),
+            "DIR_CLASS" => format!("\"{}/*/\"", root.display()),
+            _ => format!("\"{}/*/absent\"", root.display()),
+        };
+        let rt = start_with_capacity(t.path(), &class_x(&paths, ""), capacity);
+        let (err, cov) = applied(&rt);
+        let set = live(&rt);
+        let rows = set.obj_class.len() + set.dir_class.len() + set.named.len();
+        assert_eq!(rows, capacity, "{what}");
+        assert!(
+            err.contains(what) && err.contains("4 object(s)"),
+            "{what}: {err}"
+        );
+        // Not all of the class is guarded, so it cannot read `enforce`.
+        assert_eq!(
+            cov.state,
+            trueroot_events::ObjectState::Audit,
+            "{what}: {cov:?}"
+        );
+        assert!(cov.reason.contains("4 object(s)"), "{what}: {cov:?}");
+    }
+}
