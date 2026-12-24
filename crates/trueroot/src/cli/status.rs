@@ -235,7 +235,7 @@ pub fn render(st: &Status, d: &TierDecision, age_ns: Option<u64>, timeout_s: u64
         );
         let _ = writeln!(
             out,
-            "net drops: ring_full {} flow_full {} dns_full {} dns_budget {} dns_truncated {} dns_malformed {} dns_busy {} dns_sock_full {} unattributed {} name_table_evicted {}",
+            "net drops: ring_full {} flow_full {} dns_full {} dns_budget {} dns_truncated {} dns_malformed {} dns_busy {} dns_sock_full {} would_deny_lost {} unattributed {} name_table_evicted {}",
             k.ring_full,
             k.flow_full,
             k.dns_full,
@@ -244,6 +244,7 @@ pub fn render(st: &Status, d: &TierDecision, age_ns: Option<u64>, timeout_s: u64
             k.dns_malformed,
             k.dns_busy,
             k.dns_sock_full,
+            k.would_deny_lost,
             n.user.unattributed,
             n.user.name_table_evicted
         );

@@ -41,11 +41,12 @@ fn connects_reuse_the_former_pad() {
 
 #[test]
 fn net_stat_indices_are_pinned() {
-    assert_eq!(net_stat::LEN, 18);
+    assert_eq!(net_stat::LEN, 19);
     assert_eq!(net_stat::RING_FULL, 0);
     assert_eq!(net_stat::DNS_SEEN, 15);
     assert_eq!(net_stat::UDP_CONNECT_UNSPEC, 16);
     assert_eq!(net_stat::UDP_SEND_UNSPEC, 17);
+    assert_eq!(net_stat::WOULD_DENY_LOST, 18);
 }
 
 #[test]

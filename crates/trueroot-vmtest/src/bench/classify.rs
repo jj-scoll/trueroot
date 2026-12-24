@@ -201,6 +201,7 @@ pub const TABLE: &[(&str, Class)] = &[
     ("net.kernel.dns_malformed", Class::Loss),
     ("net.kernel.dns_busy", Class::Loss),
     ("net.kernel.dns_sock_full", Class::Loss),
+    ("net.kernel.would_deny_lost", Class::Loss),
     ("net.user.unattributed", Class::Loss),
     ("net.user.name_table_evicted", Class::Loss),
     ("net.kernel.dns_untrusted_source", Class::Ignore),

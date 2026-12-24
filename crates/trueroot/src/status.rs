@@ -745,8 +745,8 @@ pub struct LastAction {
     pub at: jiff::Timestamp,
 }
 
-/// `NET_STATS`, summed over CPUs. The first eight and `dns_sock_full` are
-/// losses; the rest are informational.
+/// `NET_STATS`, summed over CPUs. The first seven, `dns_sock_full` and
+/// `would_deny_lost` are losses; the rest are informational.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NetKernel {
@@ -768,6 +768,7 @@ pub struct NetKernel {
     pub dns_seen: u64,
     pub udp_connect_unspec: u64,
     pub udp_send_unspec: u64,
+    pub would_deny_lost: u64,
 }
 
 /// The daemon's own net counters (`net_names::NetUserStats`).

@@ -731,7 +731,11 @@ pub fn snapshot_from_status(
         kernel_drops: KernelDrops {
             exec: d.exec,
             exit: d.exit,
-            policy_match: d.policy_match,
+            // An egress alert is a policy match; the network programs count
+            // the ones they lost on their own.
+            policy_match: d
+                .policy_match
+                .saturating_add(status.net.as_ref().map_or(0, |n| n.kernel.would_deny_lost)),
             scratch_miss: d.scratch_miss,
             tgid_map_full: d.tgid_map_full,
             fork: d.fork,
