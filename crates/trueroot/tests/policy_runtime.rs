@@ -52,6 +52,7 @@ fn start_without_active_toml_uses_the_shipped_policy() {
     rt.start();
     let st = rt.status().lock().unwrap().clone();
     assert_eq!((st.generation, st.last_error), (1, None));
+    assert_eq!(st.rejected, Some(false));
     assert!(names.get(1).is_some(), "names published for generation 1");
     assert_eq!(rt.object_coverage(), coverage_of(SHIPPED).as_slice());
 }
@@ -64,6 +65,7 @@ fn start_does_not_substitute_the_shipped_policy_for_a_broken_active_toml() {
     rt.start();
     let st = rt.status().lock().unwrap().clone();
     assert_eq!(st.generation, 0, "nothing applied");
+    assert_eq!(st.rejected, Some(true));
     let err = st.last_error.expect("the failure is reported");
     assert!(
         err.contains("active.toml") && err.contains("line 1"),
@@ -104,7 +106,18 @@ fn reload_pending_accepts_to_active_and_rejects_to_rejected() {
     let st = rt.status().lock().unwrap().clone();
     assert_eq!(st.generation, 2);
     assert!(st.last_error.unwrap().contains("pending.toml"));
+    assert_eq!(st.rejected, Some(true));
     assert_eq!(rt.object_coverage(), good_cov.as_slice());
+
+    // The next one that applies clears it.
+    write(t.path(), PENDING, &good);
+    rt.reload_pending();
+    assert_eq!(rt.status().lock().unwrap().rejected, Some(false));
+
+    // One that cannot be read was asked for too.
+    fs::create_dir(dir.join(PENDING)).unwrap();
+    rt.reload_pending();
+    assert_eq!(rt.status().lock().unwrap().rejected, Some(true));
 }
 
 /// G3: a user hard-linking one file into two classes must not leave the
@@ -155,6 +168,7 @@ action = "deny"
     rt.start();
     let st = rt.status().lock().unwrap().clone();
     assert_eq!(st.generation, 1, "the policy applied: {:?}", st.last_error);
+    assert_eq!(st.rejected, Some(false), "in force, but not all of it");
     let err = st.last_error.expect("the collision is reported");
     for want in ["creds", "keys", "netrc", "key"] {
         assert!(err.contains(want), "{want:?} not in {err}");
@@ -358,6 +372,7 @@ fn load_without_a_hash_key_applies_file_rules_and_reports_egress_off() {
         "the file rules applied: {:?}",
         st.last_error
     );
+    assert_eq!(st.rejected, Some(false), "in force, but not all of it");
     assert_eq!(rt.object_coverage(), coverage_of(SHIPPED).as_slice());
     assert!(!names.get(1).unwrap().rule_ids.is_empty());
     let err = st

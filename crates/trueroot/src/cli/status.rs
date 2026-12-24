@@ -7,7 +7,8 @@
 //! dead, or Sigma rules that failed to load) or with an antivirus scanner
 //! that is configured and not running, 3 when it is not running (no status
 //! file, or its pid is dead). Drop and scanner counters never affect the
-//! exit code.
+//! exit code. Also 1 when the policy asked for last is not in force; one in
+//! force without some of its objects is a warning only.
 //!
 //! `--expect-tier` replaces the T2 in that rule: 0 at that tier or better.
 //! It also exits 1 until the daemon's first heartbeat.
@@ -101,7 +102,8 @@ pub fn run(cfg: &Config, json: bool, expect_tier: Option<Tier>) -> u8 {
     // A configured scanner that is not running; its counters never count.
     let scanner_unhealthy = st.scanner.as_ref().is_some_and(|s| s.state != "running");
     let below = rank(tier) < rank(expect_tier.unwrap_or(Tier::T2));
-    u8::from(below || stale || pipeline_unhealthy || scanner_unhealthy)
+    let no_policy = st.policy.not_in_force();
+    u8::from(below || stale || pipeline_unhealthy || scanner_unhealthy || no_policy)
 }
 
 /// Tiers in order, the best highest.
@@ -203,6 +205,14 @@ pub fn render(st: &Status, d: &TierDecision, age_ns: Option<u64>, timeout_s: u64
         "policy: generation {}, last error: {err}",
         st.policy.generation
     );
+    if st.policy.not_in_force() {
+        let _ = writeln!(
+            out,
+            "policy: REJECTED: the policy asked for last is not in force"
+        );
+    } else if st.policy.last_error.is_some() {
+        let _ = writeln!(out, "policy: warning: in force, but not all of it");
+    }
     if let Some(e) = &st.enforcement {
         let line = match (e.configured, e.armed, e.reason.as_deref()) {
             (false, ..) => "off (enforce_enabled = false)".to_owned(),

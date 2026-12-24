@@ -764,6 +764,49 @@ fn status_code_with(edit: impl FnOnce(&mut Status)) -> (i32, String) {
     (code(&out), stdout(&out))
 }
 
+/// Exit 1 only for a policy that is not in force. A status without
+/// `policy.rejected` is an older daemon's; `None` here writes it as one.
+#[test]
+fn status_exits_1_only_when_the_policy_is_not_in_force() {
+    const EXCLUDED: &str = "/p/active.toml: applied with excluded objects: /a in \"x\" and \"y\"";
+    const NO_EGRESS: &str =
+        "<shipped policy.toml>: egress rules not applied: the DNS name hash key is not set";
+    const BROKEN: &str = "/p/active.toml: line 1: applied with excluded objects: is no key";
+    for (rejected, error, want) in [
+        (Some(true), Some(BROKEN), 1),
+        (Some(true), Some(EXCLUDED), 1),
+        (Some(false), None, 0),
+        (Some(false), Some(EXCLUDED), 0),
+        (Some(false), Some("a text of a later version"), 0),
+        (None, None, 0),
+        (None, Some(EXCLUDED), 0),
+        (None, Some(NO_EGRESS), 0),
+        (None, Some(BROKEN), 1),
+        (None, Some("policy maps unavailable: no such map"), 1),
+    ] {
+        let env = Env::new();
+        let base = STATUS_T1.replace("\"T1\"", "\"T2\"");
+        env.write_status_with(&base, std::process::id(), 2_000_000_000, |st| {
+            st.policy.last_error = error.map(str::to_owned);
+            st.policy.rejected = rejected;
+        });
+        if rejected.is_none() {
+            let path = env.dir.path().join("run/status.json");
+            let mut v: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            v["policy"].as_object_mut().unwrap().remove("rejected");
+            fs::write(&path, v.to_string()).unwrap();
+        }
+        let out = env.trueroot(&["status"]);
+        let s = stdout(&out);
+        let what = format!("{rejected:?}, {error:?}:\n{s}");
+        assert_eq!(code(&out), want, "{what}");
+        assert_eq!(s.contains("policy: REJECTED"), want == 1, "{what}");
+        let warned = want == 0 && error.is_some();
+        assert_eq!(s.contains("policy: warning"), warned, "{what}");
+    }
+}
+
 #[test]
 fn status_text_shows_the_boot_fallback() {
     let (_, s) = status_code_with(|st| {

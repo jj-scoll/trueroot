@@ -16,6 +16,7 @@ use crate::av::manager::ScannerSnapshot;
 use crate::config::{AvMode, AvStrict, Config};
 use crate::detect::SigmaStats;
 use crate::kernel_fix::KernelCheck;
+use crate::policy_maps;
 use crate::sink::EcsStats;
 
 pub const FILE_NAME: &str = "status.json";
@@ -66,6 +67,12 @@ pub struct CatalogueStatus {
 pub struct PolicyStatus {
     pub generation: u64,
     pub last_error: Option<String>,
+    /// The policy asked for last is not in force: `last_error` says why.
+    /// `false` with a `last_error`: it is in force, but not all of it.
+    /// `None`: no policy was asked for, or an older daemon wrote the file
+    /// ([`Self::not_in_force`]).
+    #[serde(default)]
+    pub rejected: Option<bool>,
     /// Issue #83 (B2): decoy files of untagged rules in the policy in force
     /// (a missing one is a compile warning, not counted).
     #[serde(default)]
@@ -94,6 +101,18 @@ pub struct PolicyStatus {
     /// written to `status.json` itself; `tamper` carries it.
     #[serde(skip)]
     pub collision: bool,
+}
+
+impl PolicyStatus {
+    /// The policy asked for last is not in force. For the status of an older
+    /// daemon, which has no `rejected`, the error's text decides.
+    pub fn not_in_force(&self) -> bool {
+        self.rejected.unwrap_or_else(|| {
+            self.last_error
+                .as_deref()
+                .is_some_and(|e| !policy_maps::says_in_force(e))
+        })
+    }
 }
 
 /// Raw records `decode` dropped, by reason.

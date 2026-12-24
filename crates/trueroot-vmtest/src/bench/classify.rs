@@ -98,6 +98,7 @@ pub const TABLE: &[(&str, Class)] = &[
     ("catalogue.unmatchable", Class::Ignore),
     ("policy.generation", Class::Ignore),
     ("policy.last_error", Class::Ignore),
+    ("policy.rejected", Class::Ignore),
     ("policy.untagged_entries", Class::Ignore),
     ("pipeline.error", Class::Ignore),
     ("pipeline.clock_fallbacks", Class::Ignore),

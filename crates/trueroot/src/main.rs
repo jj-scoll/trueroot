@@ -21,7 +21,8 @@ Exit codes:
   0   daemon alive at tier T2 with a fresh heartbeat
       (with --expect-tier: at that tier or better)
   1   daemon alive but below T2 (with --expect-tier: below that tier, or before
-      its first heartbeat), or its heartbeat is older than heartbeat_timeout_s
+      its first heartbeat), or its heartbeat is older than heartbeat_timeout_s,
+      or the policy asked for last is not in force
   3   daemon not running (no status file, or its pid is dead)
   70  other error (unreadable or corrupt status file)
   77  permission denied reading the status file";

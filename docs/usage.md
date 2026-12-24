@@ -177,7 +177,9 @@ options and exit codes.
 `sudo trueroot status` exits 0 when the daemon is healthy at T2 and 3 when it
 is not running. It exits 1 below T2, with a stale heartbeat, or when a part
 that is turned on is not working: the event pipeline, a feed, the Sigma rules
-or the antivirus scanner. A stock Ubuntu 24.04 host starts at T1, so `status`
+or the antivirus scanner. It also exits 1 when the policy asked for last was
+rejected, so that it is not in force; a policy in force without some of its
+objects is only a warning. A stock Ubuntu 24.04 host starts at T1, so `status`
 exits 1 there until you [turn on BPF-LSM](requirements.md). It exits 70 when
 the status file cannot be read and 77 when you lack permission to read it.
 
