@@ -41,11 +41,21 @@ pub fn count_drop(idx: u32) {
 /// object's BPF CPU version (see [`stamp_seq`]).
 #[inline(always)]
 pub fn count_x(idx: u32) {
-    use core::intrinsics::{AtomicOrdering, atomic_xadd};
     if let Some(p) = XCOUNT.get_ptr_mut(idx) {
         // SAFETY: `p` is a valid, aligned map value for the program run.
-        let _ = unsafe { atomic_xadd::<u64, u64, { AtomicOrdering::Relaxed }>(p, 1) };
+        unsafe { add_one(p) };
     }
+}
+
+/// Adds one to a counter that CPUs share.
+///
+/// # Safety
+/// `p` must be a valid, aligned map value.
+#[inline(always)]
+pub unsafe fn add_one(p: *mut u64) {
+    use core::intrinsics::{AtomicOrdering, atomic_xadd};
+    // SAFETY: per the function contract.
+    let _ = unsafe { atomic_xadd::<u64, u64, { AtomicOrdering::Relaxed }>(p, 1) };
 }
 
 /// Which ring a record was reserved in, and so which map counts its

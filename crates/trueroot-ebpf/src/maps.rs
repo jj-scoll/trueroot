@@ -27,9 +27,9 @@ use trueroot_common::{
     ALERT_RING_BYTES, ANY_DIR_MAX, ArgKey, AvDenyEntry, CatalogueEntry, DAEMON_CGROUP_LEVELS,
     DirClass, EventHeader, ExecScratch, FimWatch, FlagKey, GuardTest, InodeKey, IsoAllowKey,
     IsolationState, LAUNCH_PARENTS_MAX, LAUNCH_UNITS_MAX, LaunchCfg, NAMED_MAX, NameKey, OpenerKey,
-    RuleSet, SelfId, SelfSeen, SelfSeenKey, SessionMark, SessionRef, TaskLineage, UNTAGGED_OBJ_MAX,
-    UnitKey, UntaggedEntry, WEB_UNITS_MAX, WebUnitKey, av_config_idx, av_drop_idx, config_idx,
-    drop_idx, iso_stat, xcount,
+    RuleSet, SEED_FORKS_MAX, SelfId, SelfSeen, SelfSeenKey, SessionMark, SessionRef, TaskLineage,
+    UNTAGGED_OBJ_MAX, UnitKey, UntaggedEntry, WEB_UNITS_MAX, WebUnitKey, av_config_idx,
+    av_drop_idx, config_idx, drop_idx, iso_stat, seed_ctl, xcount,
 };
 
 /// Lineage per task (BPF task storage). aya-ebpf 0.3 has no `TaskStorage`
@@ -74,6 +74,15 @@ pub static TASK_LINEAGE: TaskStorageDef = TaskStorageDef::new();
 /// never LRU).
 #[btf_map]
 pub static LINEAGE_BY_TGID: HashMap<u32, TaskLineage, 65536> = HashMap::new();
+
+/// Child process -> the process that forked it and that one's parent, while
+/// `SEED_CTL[ON]` is 1.
+#[btf_map]
+pub static SEED_FORKS: HashMap<SessionRef, [SessionRef; 2], SEED_FORKS_MAX> = HashMap::new();
+
+/// Indexed by `seed_ctl`. Shared, so its counter is bumped atomically.
+#[btf_map]
+pub static SEED_CTL: Array<u64, { seed_ctl::LEN as usize }> = Array::new();
 
 /// tgid -> the `mm` in which the process mapped code from a file that not
 /// only root can write (`foreign.rs`). As many as `LINEAGE_BY_TGID`: only

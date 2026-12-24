@@ -1,4 +1,4 @@
-//! The watchdog's own view of procfs.
+//! The daemon's and the watchdog's own view of procfs.
 //!
 //! Root can mount something over `/proc/<pid>`, and what is read there is
 //! then not the process's. A procfs instance that is mounted nowhere has no
@@ -7,8 +7,10 @@
 use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::io::{self, Read};
-use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::MetadataExt;
+
+mod walk;
 
 /// `linux/mount.h`.
 const FSOPEN_CLOEXEC: libc::c_long = 1;
@@ -29,6 +31,12 @@ impl Procfs {
     /// The one at `/proc`.
     pub fn mounted() -> io::Result<Self> {
         File::open("/proc").map(|f| Self { root: f.into() })
+    }
+
+    /// A directory that stands in for it.
+    #[cfg(test)]
+    pub fn under(dir: &std::path::Path) -> io::Result<Self> {
+        File::open(dir).map(|f| Self { root: f.into() })
     }
 
     /// One of its own; needs `CAP_SYS_ADMIN`. Since 5.8 each procfs mount is
@@ -66,37 +74,13 @@ impl Procfs {
     /// `<pid>/<name>`, as bytes: a process chooses its own name.
     pub fn read(&self, pid: u32, name: &str) -> io::Result<Vec<u8>> {
         let mut bytes = Vec::new();
-        self.at(pid, name, libc::O_RDONLY)?
-            .read_to_end(&mut bytes)?;
+        self.open(pid, name)?.read_to_end(&mut bytes)?;
         Ok(bytes)
     }
 
-    /// The ids of `pid`'s threads. Read from the descriptor, since std lists
-    /// a directory only by its path.
-    pub fn threads(&self, pid: u32) -> io::Result<Vec<u32>> {
-        let dir = self.at(pid, "task", libc::O_RDONLY | libc::O_DIRECTORY)?;
-        // SAFETY: an open directory; on success the stream owns the
-        // descriptor.
-        let stream = unsafe { libc::fdopendir(dir.as_raw_fd()) };
-        if stream.is_null() {
-            return Err(io::Error::last_os_error());
-        }
-        let _ = dir.into_raw_fd();
-        let mut tids = Vec::new();
-        loop {
-            // SAFETY: the stream is open until the end of this function.
-            let entry = unsafe { libc::readdir(stream) };
-            if entry.is_null() {
-                break;
-            }
-            // SAFETY: an entry, valid until the next readdir(3), whose name
-            // is NUL-terminated.
-            let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
-            tids.extend(name.to_str().ok().and_then(|n| n.parse::<u32>().ok()));
-        }
-        // SAFETY: the stream from above, not used again.
-        unsafe { libc::closedir(stream) };
-        Ok(tids)
+    /// For a file that a process can make as long as it likes.
+    pub fn open(&self, pid: u32, name: &str) -> io::Result<File> {
+        self.at(pid, name, libc::O_RDONLY)
     }
 
     /// The file `pid` runs.

@@ -234,6 +234,73 @@ deliberate trade-off of the Phase 1 design, not a bug. The tag catalogue is
   rejected (§6.3), and an untagged in-place `O_TRUNC` rewrite clears the
   taint (§14, owner decision 3). It is not planned to be closed.
 
+## Processes that run before the daemon
+
+At its start the daemon gives the processes that already run the tags they
+would have had (seeding). It does so as soon as its core programs are
+attached, and records every fork meanwhile, so a tree that forks all the
+time is followed to its tips. A process that seeding knows it may have
+missed is counted: `trueroot status` prints a reason that starts with
+`running processes were not all seeded`, and the coverage is `degraded`
+until the next start. The same line says so when the catalogue could not be
+read or applied at the start: seeding then matches no program, and is not
+repeated when a later refresh succeeds. What it cannot know of is below.
+`forks were not recorded` includes each fork during seeding that the kernel
+skipped the fork program for. That count is host-wide, so it is an upper
+bound: such a child may have been found in `/proc` all the same, or have
+nothing to do with an agent. On a busy host with a preemptible kernel the
+coverage can therefore be `degraded` until the next start although nothing
+was missed. A kernel before 5.12 does not count them, and there they are not
+reported.
+
+- **A process whose parent exited before seeding began looks like any
+  orphan.** `/proc` names init as its parent and nothing links it to the
+  agent it came from. It is neither tagged nor counted.
+- **Only what a process runs now is seen.** An agent that replaced itself
+  with another program before it was read is that other program. The other
+  way round, a child forked before the start is taken as a child of what
+  its parent runs now: it is tagged even if it was forked before its parent
+  ran the agent. The same can happen to a child forked during the start, if
+  the daemon finds it in `/proc` in the instant before its fork is on record
+  and its parent then runs the agent before the daemon reads it. The tag too
+  many is not reported.
+- **A tree that forks faster than it can be tagged is not followed for
+  ever.** Seeding ends when a round finds nothing left to tag. It gives up 2
+  seconds after its first pass, or after 1,000 rounds, and says so. It also
+  says so when it has read the record of forks 10 times in a row and each time
+  found a parent it knew nothing of. A child of such a parent may then have a
+  tag too many. Any user can cause this with a few forks at the right moments.
+- **The daemon's own process is protected only after seeding.** The other
+  programs load after it, and then the kernel is told which process is the
+  daemon. Until then a signal to it, a ptrace or a freeze of it is neither
+  refused nor recorded. On a restart that is so although the programs of the
+  earlier daemon are still attached; those keep protecting its pins and BPF
+  objects. Seeding takes its first pass over all processes, which has no time
+  limit, then at most 2 seconds, and what is left of the round and the
+  listing under way at that moment.
+- **A program on a mount the daemon does not see** (in another mount
+  namespace) is matched by its name only, not by its file.
+- **Only the first thread is given tags.** A thread that holds no copy of its
+  own uses those of its process. One that already holds a copy keeps it when
+  seeding adds inherited tags, and so does what it forks.
+- **What a value from an earlier daemon lacks is not all added.** Inherited
+  tags are; a tag of the program the process itself runs is not.
+- **Two events within one clock tick.** A process is told apart by its pid
+  and its start time in clock ticks (10 ms on most kernels). A pid that is
+  freed and used again within one tick is taken for the same process.
+- **An exec in the middle of a write.** Where a process holds tags from its
+  own exec and lacks inherited ones, the daemon reads the value and writes it
+  back with those added. What the kernel sets between the two calls (another
+  exec, the orphan mark) is lost for that process. The other way round, an exec
+  or an orphan mark that is under way during the daemon's write can store a
+  value without the tags just written. The daemon adds them again in its next
+  round. If the process has exited by then, what it forked in between can stay
+  untagged, and that is not reported.
+- **Without a procfs of its own the daemon reads `/proc`,** where root can
+  mount something over a process's directory. A process that cannot be read
+  is counted; one whose files are replaced by plausible ones is not. The use
+  of `/proc` is itself reported as a gap.
+
 ## Handoff (reserved, audit only)
 
 - **`HANDOFF` is never set.** The tag, its policy spelling, its
@@ -1920,9 +1987,11 @@ A failed sentinel raises `tamper: trace_view_filtered` or
   come from the ring buffer. When an exec record is dropped, the process's
   rows name its program from before that exec, as its other events do. When an
   exit record is dropped and the pid goes to a process that never execs, its
-  rows name the old process. `drops.exec`, `drops.exit` and
-  `pipeline.queue_drops` count such losses. Alerts that arrive faster than the
-  pipeline takes them cause the last one, and a user can cause such alerts.
+  rows name the old process. This includes the seconds in which the daemon
+  loads its programs at start: nothing reads the ring buffer yet.
+  `drops.exec`, `drops.exit` and `pipeline.queue_drops` count such losses.
+  Alerts that arrive faster than the pipeline takes them cause the last one,
+  and a user can cause such alerts.
 - **A connected UDP socket counts once.** `connect()` on a UDP socket is
   counted and evaluated; the `send()` calls that follow run no hook.
   Measured in `net_udp_sendmsg_counted`: ten sends on a connected socket

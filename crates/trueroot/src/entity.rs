@@ -577,9 +577,9 @@ impl EntityCache {
     /// of `procs` were not cached (over that limit, or pid already cached).
     pub fn add_seeded_procs(&mut self, mut procs: Vec<SeedProc>, ns_per_tick: u64) -> usize {
         self.ns_per_tick = ns_per_tick.max(1);
-        // The executables were read a moment ago. Without a clock, no
-        // earlier program is claimed for any of them.
-        let read_ns = crate::clock::boottime_ns().unwrap_or(u64::MAX);
+        // For those whose `image_ns` is not known. Without a clock, no earlier
+        // program is claimed for them.
+        let now = crate::clock::boottime_ns().unwrap_or(u64::MAX);
         procs.sort_by_key(|p| (p.start_ticks, p.tgid));
         let room = (self.cap / 2).saturating_sub(self.by_entity.len());
         let mut skipped = procs.len();
@@ -609,7 +609,9 @@ impl EntityCache {
                     exit_ns: None,
                     parent,
                     executable: p.executable,
-                    image_ns: read_ns,
+                    // Not the present: programs loaded since, for seconds,
+                    // and what it forked meanwhile has its program.
+                    image_ns: if p.image_ns == 0 { now } else { p.image_ns },
                     image_before: None,
                     seeded_ns: p.read_ns,
                     catalogue_id: 0,
