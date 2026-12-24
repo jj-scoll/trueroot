@@ -54,7 +54,7 @@
 //! - `helper fork-probe <file>`: forks every 100 ms and appends `ok` or
 //!   `errno <n>` to `file` (`bomb.rs`).
 //! - `helper fork-fail <n> <file>`: `n` forks that fail at the cgroup's
-//!   task limit; writes the count of failures to `file` (`bomb.rs`).
+//!   task limit; appends its progress to `file` (`bomb.rs`).
 //! - `helper fork-chain <dir> <stay|leave> <step_us> <max>`: a chain of
 //!   processes that each fork the next (`fork_chain.rs`).
 //! - `helper suffix-race <dir> <rounds>`: two processes on one CPU whose
