@@ -869,6 +869,7 @@ fn policy_match_opener_is_additive() {
     e.lineage.as_mut().unwrap().opener = Some(trueroot_events::Opener {
         device: "259".into(),
         inode: "18446744073709551615".into(),
+        foreign_code: false,
     });
     let v = serde_json::to_value(&e).unwrap();
     assert_eq!(v["lineage"]["opener"]["device"], "259");
@@ -1270,7 +1271,24 @@ fn effective_serialises_snake_case_and_matches_common() {
     assert_eq!(Effective::from_raw(1), Some(Effective::Denied));
     assert_eq!(Effective::from_raw(2), Some(Effective::AuditStaleHeartbeat));
     // 3 is W4's `DnsUnavailable` (`net::effective_from_raw_3_is_dns_unavailable`).
-    assert_eq!(Effective::from_raw(4), None);
+    assert_eq!(Effective::from_raw(4), Some(Effective::Excepted));
+    assert_eq!(
+        serde_json::to_string(&Effective::Excepted).unwrap(),
+        "\"excepted\""
+    );
+    assert_eq!(Effective::from_raw(5), None);
+}
+
+/// An excepted open is what the owner asked for: on record, and never more
+/// than informational.
+#[test]
+fn an_excepted_match_is_informational() {
+    let e = policy_event_with(Mode::Enforce, Effective::Excepted);
+    let v = serde_json::to_value(&e).unwrap();
+    assert_eq!(v["event"]["type"], serde_json::json!(["info"]));
+    assert_eq!(v["event"]["outcome"], "success");
+    assert_eq!(v["event"]["severity"], 1);
+    assert_eq!(v["lineage"]["effective"], "excepted");
 }
 
 #[test]
@@ -1927,7 +1945,6 @@ mod net {
     #[test]
     fn effective_from_raw_3_is_dns_unavailable() {
         assert_eq!(Effective::from_raw(3), Some(Effective::DnsUnavailable));
-        assert_eq!(Effective::from_raw(4), None);
         assert_eq!(
             serde_json::to_string(&Effective::DnsUnavailable).unwrap(),
             "\"dns_unavailable\""

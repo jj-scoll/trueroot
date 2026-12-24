@@ -27,17 +27,21 @@ pub enum Effective {
     /// W4, egress only: a name rule missed while DNS learning was not
     /// running, so the miss says nothing about the destination.
     DnsUnavailable,
+    /// A policy match only: a deny rule covers the operation, and its
+    /// `except_openers` let this program do it.
+    Excepted,
 }
 
 impl Effective {
-    /// Decode `RawPolicyMatch.effective` (0, 1, 2) or `RawNetConn.effective`
-    /// (the same, and 3); `None` for unknown values.
+    /// Decode `RawPolicyMatch.effective` (0, 1, 2 and 4) or
+    /// `RawNetConn.effective` (0 to 3); `None` for unknown values.
     pub fn from_raw(raw: u8) -> Option<Self> {
         match raw {
             0 => Some(Self::Audit),
             1 => Some(Self::Denied),
             2 => Some(Self::AuditStaleHeartbeat),
             3 => Some(Self::DnsUnavailable),
+            4 => Some(Self::Excepted),
             _ => None,
         }
     }
@@ -83,12 +87,14 @@ pub mod severity {
     /// A rule's decision has no level of its own, so it follows what
     /// happened: high for a denial, or one that failed open on a stale
     /// heartbeat; low for a miss that says nothing (DNS learning was off);
-    /// medium for the rest. The daemon lowers an allow to informational.
+    /// informational for what an exception let through; medium for the rest.
+    /// The daemon lowers an allow to informational.
     pub(super) fn of_effective(effective: Option<super::Effective>) -> u32 {
         use super::Effective::*;
         match effective {
             Some(Denied | AuditStaleHeartbeat) => HIGH,
             Some(DnsUnavailable) => LOW,
+            Some(Excepted) => INFORMATIONAL,
             Some(Audit) | None => MEDIUM,
         }
     }
@@ -543,6 +549,11 @@ pub struct Opener {
     /// Kernel `s_dev`.
     pub device: String,
     pub inode: String,
+    /// The rule excepts this program, but the exception was void: the
+    /// process had mapped code from a file that not only root can write.
+    /// Additive: absent when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub foreign_code: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

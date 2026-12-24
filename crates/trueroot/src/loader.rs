@@ -795,6 +795,30 @@ const OPTIONAL_LSM: &[OptionalLsm] = &[
         }],
         twin_requires: &[],
     },
+    // The mark that voids an opener exception (`foreign.rs`). With a twin:
+    // exceptions are honoured at every tier.
+    OptionalLsm {
+        name: "foreign_code",
+        requires: &[
+            "OFF_INODE_UID",
+            "OFF_INODE_MODE",
+            "ARG_MMAP_FILE_PROT",
+            "ARG_MMAP_FILE_RET",
+        ],
+        hooks: &[Hook {
+            name: "mmap_file",
+            program: "trueroot_fcode",
+            attach: Attach::Lsm("mmap_file"),
+            test_reject: None,
+        }],
+        twins: &[Hook {
+            name: "security_mmap_file",
+            program: "trueroot_fcodef",
+            attach: Attach::FEntry("security_mmap_file"),
+            test_reject: None,
+        }],
+        twin_requires: &["OFF_INODE_UID", "OFF_INODE_MODE", "ARG_SEC_MMAP_FILE_PROT"],
+    },
     // W5 Task 10: the fork deny for a session that is being killed or
     // frozen. No twin: nothing of it runs below T2, where kill-lineage is
     // stop-the-world. It reads no hook argument and no optional offset.
@@ -3295,6 +3319,34 @@ mod tests {
         assert!(!out.failed.iter().any(|h| h == "av_mmap_file"));
     }
 
+    /// The mark that voids an opener exception is made wherever exceptions
+    /// are honoured: at T2 by the LSM program, below it by the fentry twin,
+    /// and whether or not the antivirus, which has the same hook, is on.
+    #[test]
+    fn foreign_code_is_watched_at_every_tier() {
+        let groups = optional_lsm_for(&Config::default(), &TestSwitches::default());
+        let g = groups
+            .iter()
+            .find(|g| g.name == "foreign_code")
+            .expect("a foreign_code group");
+        let ([hook], [twin]) = (g.hooks, g.twins) else {
+            panic!("one hook and its twin");
+        };
+        assert_eq!((hook.name, hook.program), ("mmap_file", "trueroot_fcode"));
+        assert!(matches!(hook.attach, Attach::Lsm("mmap_file")));
+        assert_eq!(
+            (twin.name, twin.program),
+            ("security_mmap_file", "trueroot_fcodef")
+        );
+        assert!(matches!(twin.attach, Attach::FEntry("security_mmap_file")));
+        for file in ["OFF_INODE_UID", "OFF_INODE_MODE"] {
+            assert!(g.requires.contains(&file) && g.twin_requires.contains(&file));
+        }
+        let (out, tried) = fake_lsm_at(Tier::T2, &groups, &[], &[]);
+        assert!(tried.contains(&"mmap_file"), "{tried:?}");
+        assert!(out.failed.is_empty(), "{out:?}");
+    }
+
     /// W2 O-4: the `av` group is attached only while the antivirus is
     /// enabled. Off (the default), its program is not tried, and the hook
     /// is neither a failed hook nor a reason: a host that does not scan
@@ -3825,8 +3877,10 @@ mod tests {
         // has one readable position and a group requires it (the group's
         // program reads that position and loads on no other prototype).
         for (name, _, _, readable) in btf::LSM_ARGS {
-            let gates =
-                readable.len() == 1 && OPTIONAL_LSM.iter().any(|g| g.requires.contains(name));
+            let gates = readable.len() == 1
+                && OPTIONAL_LSM
+                    .iter()
+                    .any(|g| g.requires.contains(name) || g.twin_requires.contains(name));
             assert!(covered.contains(name) || gates, "{name} picks no program");
         }
     }
@@ -3896,10 +3950,11 @@ mod tests {
         // is the link pin's, so the procfs open is named apart from the
         // policy's `file_open`.
         // Then the `av` group (W2; `av_group_requires_its_offsets`), the
-        // `exec_target` group (issue #86), and the response group's fork
-        // deny (W5 Task 10), which has a test of its own. After it, the
-        // inherit-only group, also with a test of its own.
-        assert_eq!(OPTIONAL_LSM.len(), want.len() + 1 + 12 + 1 + 1 + 1 + 1);
+        // `exec_target` group (issue #86), the `foreign_code` group
+        // (`foreign_code_is_watched_at_every_tier`), and the response
+        // group's fork deny (W5 Task 10), which has a test of its own. After
+        // it, the inherit-only group, also with a test of its own.
+        assert_eq!(OPTIONAL_LSM.len(), want.len() + 1 + 12 + 1 + 1 + 1 + 1 + 1);
         let xt = &OPTIONAL_LSM[want.len() + 1 + 12 + 1];
         assert_eq!(
             (xt.name, xt.requires, xt.twin_requires),

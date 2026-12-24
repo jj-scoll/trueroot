@@ -3141,12 +3141,61 @@ fn except_opener_skips_deny() {
         &r,
     );
     let x = class_for(&c, "x");
-    assert_eq!(evaluate(&c, x, tags::AGENT, ik(50)), Decision::NoMatch);
+    // Not refused, and not unseen: the open is on record as excepted.
+    assert_eq!(
+        evaluate(&c, x, tags::AGENT, ik(50)),
+        Decision::Excepted {
+            rule: 0,
+            mode: Mode::Enforce
+        }
+    );
     assert_eq!(
         evaluate(&c, x, tags::AGENT, ik(51)),
         Decision::Deny {
             rule: 0,
             mode: Mode::Enforce
+        }
+    );
+    // The rule does not apply to this tag: there is nothing to except.
+    assert_eq!(
+        evaluate(&c, x, tags::WEB_RUNTIME, ik(50)),
+        Decision::NoMatch
+    );
+}
+
+/// An exception is the weakest answer: any rule that does apply is the one
+/// reported. Of two exceptions, the enforce-mode deny's.
+#[test]
+fn an_exception_is_reported_only_when_nothing_else_applies() {
+    let r = FakeResolver::default()
+        .path("/x", &[ik(1)])
+        .exe("ssh", &[ik(50)]);
+    let ssh = "except_openers = [\"ssh\"]";
+    let c = compile_x(
+        &[
+            rule("a.audit", "\"AGENT\"", "deny", ssh),
+            rule(
+                "b.enforce",
+                "\"AGENT\"",
+                "deny",
+                &format!("mode = \"enforce\"\n{ssh}"),
+            ),
+            rule("c.allow", "\"PKG_MANAGER\"", "allow", ""),
+        ],
+        &r,
+    );
+    let x = class_for(&c, "x");
+    assert_eq!(
+        evaluate(&c, x, tags::AGENT, ik(50)),
+        Decision::Excepted {
+            rule: rule_for(&c, "b.enforce"),
+            mode: Mode::Enforce
+        }
+    );
+    assert_eq!(
+        evaluate(&c, x, tags::AGENT | tags::PKG_MANAGER, ik(50)),
+        Decision::Allow {
+            rule: rule_for(&c, "c.allow")
         }
     );
 }
@@ -5209,7 +5258,8 @@ fn shipped_repo_rules_except_every_system_git() {
         for tag in [tags::AGENT, tags::PKG_INSTALL] {
             for (name, key) in gits {
                 let d = evaluate(&c, class_for(&c, id), tag, key);
-                assert_eq!(d == Decision::NoMatch, excepted, "{id} {tag} {name}: {d:?}");
+                let got = matches!(d, Decision::Excepted { .. });
+                assert_eq!(got, excepted, "{id} {tag} {name}: {d:?}");
             }
         }
     }

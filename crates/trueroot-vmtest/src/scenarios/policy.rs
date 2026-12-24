@@ -625,8 +625,9 @@ struct Combo {
     /// The opener's executable.
     tool: &'static str,
     class: &'static str,
-    /// The rule `evaluate` must pick (`None`: no match).
-    want: Option<(&'static str, Mode)>,
+    /// The rule `evaluate` must pick (`None`: no match), and what the
+    /// kernel does. Enforcement is not armed here.
+    want: Option<(&'static str, Mode, Effective)>,
 }
 
 const COMBOS: &[Combo] = &[
@@ -635,28 +636,28 @@ const COMBOS: &[Combo] = &[
         tags: tags::AGENT,
         tool: CAT,
         class: "pa",
-        want: Some(("pa.deny", Mode::Audit)),
+        want: Some(("pa.deny", Mode::Audit, Effective::Audit)),
     },
     Combo {
         shell: "agent",
         tags: tags::AGENT,
         tool: LT_HEAD,
         class: "pa",
-        want: None,
+        want: Some(("pa.deny", Mode::Audit, Effective::Excepted)),
     },
     Combo {
         shell: "pmsh",
         tags: tags::PKG_MANAGER,
         tool: CAT,
         class: "pa",
-        want: Some(("pa.allow", Mode::Audit)),
+        want: Some(("pa.allow", Mode::Audit, Effective::Audit)),
     },
     Combo {
         shell: "agent+pmsh",
         tags: tags::AGENT | tags::PKG_MANAGER,
         tool: LT_HEAD,
         class: "pa",
-        want: Some(("pa.allow", Mode::Audit)),
+        want: Some(("pa.allow", Mode::Audit, Effective::Audit)),
     },
     Combo {
         shell: "plain",
@@ -670,14 +671,14 @@ const COMBOS: &[Combo] = &[
         tags: tags::AGENT,
         tool: CAT,
         class: "pb",
-        want: Some(("pb.enforce", Mode::Enforce)),
+        want: Some(("pb.enforce", Mode::Enforce, Effective::Audit)),
     },
     Combo {
         shell: "npm",
         tags: tags::PKG_INSTALL,
         tool: CAT,
         class: "pb",
-        want: Some(("pb.audit", Mode::Audit)),
+        want: Some(("pb.audit", Mode::Audit, Effective::Audit)),
     },
     Combo {
         shell: "pmsh",
@@ -691,7 +692,7 @@ const COMBOS: &[Combo] = &[
         tags: tags::AGENT,
         tool: CAT,
         class: "pc",
-        want: Some(("pc.allow", Mode::Audit)),
+        want: Some(("pc.allow", Mode::Audit, Effective::Audit)),
     },
     Combo {
         shell: "plain",
@@ -751,14 +752,14 @@ fn kernel_matches_userspace_evaluator(ctx: &Ctx) -> Result<()> {
             .with_context(|| format!("{f} not in the compiled policy"))?;
         let expected = match trueroot_policy::evaluate(&compiled, class_id, c.tags, opener) {
             Decision::NoMatch => None,
-            Decision::Allow { rule } => {
-                Some((compiled.rule_ids[rule as usize].clone(), Mode::Audit))
-            }
-            Decision::Deny { rule, mode } => Some((compiled.rule_ids[rule as usize].clone(), mode)),
-        };
+            Decision::Allow { rule } => Some((rule, Mode::Audit, Effective::Audit)),
+            Decision::Deny { rule, mode } => Some((rule, mode, Effective::Audit)),
+            Decision::Excepted { rule, mode } => Some((rule, mode, Effective::Excepted)),
+        }
+        .map(|(rule, mode, did)| (compiled.rule_ids[rule as usize].clone(), mode, did));
         // Guard the table itself, so a drifted evaluator is noticed too.
         ensure!(
-            expected.as_ref().map(|(r, m)| (r.as_str(), *m)) == c.want,
+            expected.as_ref().map(|(r, m, d)| (r.as_str(), *m, *d)) == c.want,
             "combo {i}: evaluate says {expected:?}, the table {:?}",
             c.want
         );
@@ -768,6 +769,7 @@ fn kernel_matches_userspace_evaluator(ctx: &Ctx) -> Result<()> {
             [e] => Some((
                 rule_id(e).unwrap_or_default().to_owned(),
                 mode(e).context("no mode")?,
+                effective(e).context("no effect")?,
             )),
             many => bail!("combo {i}: {} events for one open", many.len()),
         };
