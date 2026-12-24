@@ -33,6 +33,16 @@ fn limits() -> EcsLimits {
         burst_bytes: u64::MAX / 4,
         reopen_every: Duration::ZERO,
         full_sweep_every: Duration::ZERO,
+        sweep_every: Duration::from_secs(300),
+    }
+}
+
+/// [`limits`] with a sweep at every write, which a fake clock cannot bring
+/// about.
+fn sweeping() -> EcsLimits {
+    EcsLimits {
+        sweep_every: Duration::ZERO,
+        ..limits()
     }
 }
 
@@ -208,6 +218,69 @@ fn rotation_sweeps_by_age_and_cap() {
         "{n:?}"
     );
     assert!(n.contains(&"keep.txt".to_owned()), "{n:?}");
+}
+
+fn booted_at(s: &str) -> Arc<FakeClock> {
+    Arc::new(FakeClock::booted(ts(s)))
+}
+
+/// The rotation to the stepped day must not age out the feed's history, nor
+/// must later sweeps age out what was written under the wrong date.
+#[test]
+fn a_clock_step_there_and_back_deletes_no_chunk() {
+    for during in ["2026-12-30T12:00:00Z", "2026-10-25T12:00:00Z"] {
+        let dir = tempfile::tempdir().unwrap();
+        filler(dir.path(), "events-2026-11-24.0.jsonl", 10);
+        let clock = booted_at("2026-11-25T12:00:00Z");
+        let mut sink = EcsSink::new(dir.path(), euid(), clock.clone(), sweeping());
+        sink.write(&event(1)).unwrap();
+        clock.advance(Duration::from_secs(7200));
+        sink.write(&event(2)).unwrap();
+
+        clock.set(ts(during));
+        sink.write(&event(3)).unwrap();
+        clock.advance(Duration::from_secs(5));
+        clock.set(ts("2026-11-25T14:00:05Z"));
+        sink.write(&event(4)).unwrap();
+        for i in 0..4 {
+            clock.advance(Duration::from_secs(3600));
+            sink.write(&event(5 + i)).unwrap();
+        }
+        assert_eq!(names(dir.path()).len(), 3, "{:?}", names(dir.path()));
+        assert_eq!(sink.stats().chunks_deleted.load(Ordering::Relaxed), 0);
+    }
+}
+
+/// After a start old chunks wait an hour, and then go without a rotation.
+#[test]
+fn old_chunks_age_out_an_hour_after_the_start() {
+    let dir = tempfile::tempdir().unwrap();
+    filler(dir.path(), "events-2026-11-01.0.jsonl", 10);
+    let clock = booted_at("2026-11-25T12:00:00Z");
+    let mut sink = EcsSink::new(dir.path(), euid(), clock.clone(), sweeping());
+    sink.write(&event(1)).unwrap();
+    assert_eq!(names(dir.path()).len(), 2, "{:?}", names(dir.path()));
+
+    clock.advance(Duration::from_secs(3600));
+    sink.write(&event(2)).unwrap();
+    assert_eq!(names(dir.path()), ["events-2026-11-25.0.jsonl"]);
+    assert_eq!(sink.stats().chunks_deleted.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn a_large_retention_deletes_no_chunk() {
+    for retention_days in [7_304_485, u32::MAX] {
+        let dir = tempfile::tempdir().unwrap();
+        filler(dir.path(), "events-2020-01-01.0.jsonl", 10);
+        let l = EcsLimits {
+            retention_days,
+            ..limits()
+        };
+        let clock = clock_at("2026-11-25T12:00:00Z");
+        let mut sink = EcsSink::new(dir.path(), euid(), clock, l);
+        sink.write(&event(1)).unwrap();
+        assert_eq!(names(dir.path()).len(), 2);
+    }
 }
 
 #[test]

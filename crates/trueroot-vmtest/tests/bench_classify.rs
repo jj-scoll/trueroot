@@ -391,6 +391,7 @@ fn status_structs_are_destructured_exhaustively() {
         dropped_alerts: _,
         dropped_coverage: _,
         evicted_alerts: _,
+        days_deleted: _,
     } = StoreStatus::default();
 }
 
