@@ -189,6 +189,14 @@ pub const CLAIMS: &[(&str, &[&str])] = &[
             "packaging/",
         ],
     ),
+    // The only scenarios that run two releases' own archives.
+    (
+        "install_upgrade",
+        &[
+            "crates/trueroot-vmtest/src/scenarios/install/",
+            "packaging/",
+        ],
+    ),
     // Starts the daemon from the profile with every pack installed.
     (
         "server_profile",

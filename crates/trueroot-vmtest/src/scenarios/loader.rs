@@ -1188,13 +1188,13 @@ fn sequenced_without_gap(ctx: &Ctx, what: &str, log: &Path) -> Result<()> {
 }
 
 const UPGRADE_CFG: &str = "enforce_enabled = true\n";
-const UPGRADE_DIR: &str = "/var/tmp/trueroot-upgrade";
+pub(super) const UPGRADE_DIR: &str = "/var/tmp/trueroot-upgrade";
 /// A file that no tagged process has to open; the policy audits it.
-const UPGRADE_DECOY: &str = "/var/tmp/trueroot-upgrade/decoy";
+pub(super) const UPGRADE_DECOY: &str = "/var/tmp/trueroot-upgrade/decoy";
 /// A file that the policy denies to an agent.
-const UPGRADE_SECRET: &str = "/var/tmp/trueroot-upgrade/secret";
+pub(super) const UPGRADE_SECRET: &str = "/var/tmp/trueroot-upgrade/secret";
 /// In the words of v0.1.0-rc.2, which does not know all of today's.
-const UPGRADE_POLICY: &str = r#"version = 1
+pub(super) const UPGRADE_POLICY: &str = r#"version = 1
 
 [[object_class]]
 id = "decoy"
@@ -1225,14 +1225,14 @@ mode = "enforce"
 /// is tagged is then written only in the sensor's maps: its program, its
 /// arguments and its parent say nothing, so a daemon that lost the tag cannot
 /// seed it again from `/proc`.
-struct TaggedShell {
+pub(super) struct TaggedShell {
     child: Child,
     ask: ChildStdin,
     answers: BufReader<ChildStdout>,
 }
 
 impl TaggedShell {
-    fn start() -> Result<Self> {
+    pub(super) fn start() -> Result<Self> {
         let script = format!(
             "exec /bin/sh -c 'while read -r _; do \
              if true < {UPGRADE_SECRET}; then echo opened; else echo refused; fi; done'"
@@ -1251,9 +1251,13 @@ impl TaggedShell {
         })
     }
 
+    pub(super) fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
     /// The shell itself, not a child of it, opens [`UPGRADE_SECRET`]. Whether
     /// it could.
-    fn opens_the_secret(&mut self) -> Result<bool> {
+    pub(super) fn opens_the_secret(&mut self) -> Result<bool> {
         self.ask
             .write_all(b"\n")
             .context("asking the tagged shell")?;
@@ -1289,7 +1293,7 @@ fn policy_holds(ctx: &Ctx, agent: &mut TaggedShell, what: &str) -> Result<()> {
     fs::read(UPGRADE_SECRET)
         .with_context(|| format!("{what}: an untagged read of {UPGRADE_SECRET}"))?;
     let opened = agent.opens_the_secret()?;
-    let pid = agent.child.id();
+    let pid = agent.pid();
     let e = ctx
         .wait_event(
             |e| {

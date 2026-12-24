@@ -21,7 +21,7 @@ use crate::ctx::Ctx;
 
 /// The Lima legs with BPF-LSM. Without it no hook reports a file change, and
 /// on NixOS `/bin/cat` does not exist.
-const LEGS: &[&str] = &["fedora", "debian12", "ubuntu2404", "alma9"];
+pub(super) const LEGS: &[&str] = &["fedora", "debian12", "ubuntu2404", "alma9"];
 
 pub const SCENARIOS: &[Scenario] = &[Scenario {
     name: "server_profile_alerts_once_each",

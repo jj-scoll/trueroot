@@ -245,6 +245,14 @@ const GUEST_STAGING: &str = "/tmp/trueroot-stage";
 /// `selfprot_own_ids_over_rollback`.
 const PREV_BIN_ENV: &str = "TRUEROOT_VMTEST_PREV_BIN";
 const GUEST_PREV_BIN: &str = "/usr/local/bin/trueroot-prev";
+/// Two release archives (`trueroot-<version>-<target>.tar.gz`), an earlier one
+/// and the one under test, for the by-name-only scenarios `install_upgrade_*`:
+/// installed in the guest as `prev.tar.gz` and `new.tar.gz`.
+const ARCHIVE_ENVS: &[(&str, &str)] = &[
+    ("TRUEROOT_VMTEST_PREV_ARCHIVE", "prev.tar.gz"),
+    ("TRUEROOT_VMTEST_NEW_ARCHIVE", "new.tar.gz"),
+];
+const GUEST_ARCHIVES: &str = "/usr/local/share/trueroot-vmtest";
 const REBOOT_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// Rejects a `--scenario` that is not `all` or fully matched by
@@ -896,6 +904,23 @@ pub(crate) fn stage(sink: &Sink, leg: &Leg, inst: &str, bin_dir: &Path) -> Resul
             sink,
             inst,
             &["sudo", "install", "-m", "0755", &staged, GUEST_PREV_BIN],
+        )?;
+    }
+    for (env, name) in ARCHIVE_ENVS {
+        let Some(archive) = std::env::var_os(env) else {
+            continue;
+        };
+        let staged = format!("{GUEST_STAGING}/{name}");
+        let mut copy = limactl();
+        copy.arg("copy")
+            .arg(&archive)
+            .arg(format!("{inst}:{staged}"));
+        check(sink, &mut copy, &format!("limactl copy ({env})"))?;
+        let to = format!("{GUEST_ARCHIVES}/{name}");
+        guest_ok(
+            sink,
+            inst,
+            &["sudo", "install", "-D", "-m", "0644", &staged, &to],
         )?;
     }
     if leg.enable_bpf_lsm {
