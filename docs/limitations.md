@@ -1759,7 +1759,11 @@ exit is `exit_missing`; two in a row are `missing`. The round state is in
   `late`, not `missing`, when any of those counters moved, so an attacker
   that also floods the ring hides one miss per round. The loss itself is
   still reported (`drops.*`, and `ring_gap` for records reserved and never
-  delivered). The exception is the start: until the pipeline has taken the backlog, a
+  delivered). Runs of the exec or exit program that the kernel skipped
+  (`drops.exec_skipped`, `drops.exit_skipped`) are not among those
+  counters: an exit skipped for two canaries in a row, or one exec that its
+  recovery misses too, raises `canary_missing` on a healthy host. The
+  exception is the start: until the pipeline has taken the backlog, a
   round can be `late` with no loss reported (see
   [Records that wait in the ring](#records-that-wait-in-the-ring-at-start)).
 - **Only exec and exit are exercised**: not fork, file, net or FIM
