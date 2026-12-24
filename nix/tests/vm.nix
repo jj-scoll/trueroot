@@ -147,6 +147,8 @@ testPkgs.testers.runNixOSTest {
         # untagged_decoy_read_audited hard-links and renames a decoy.
         "L+ /usr/bin/ln - - - - ${pkgs.coreutils}/bin/ln"
         "L+ /usr/bin/mv - - - - ${pkgs.coreutils}/bin/mv"
+        # daemon_cgroup_guarded's tagged shell makes a cgroup.
+        "L+ /usr/bin/mkdir - - - - ${pkgs.coreutils}/bin/mkdir"
         "L+ /usr/bin/sleep - - - - ${pkgs.coreutils}/bin/sleep"
         "L+ /usr/bin/setsid - - - - ${pkgs.util-linux}/bin/setsid"
         # unsafe_launch_without_tty_tagged starts its unattended agent in a
