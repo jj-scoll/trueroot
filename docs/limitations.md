@@ -1464,11 +1464,12 @@ What an overload can still do to an alert:
   - Behind a full queue, they count in `pipeline.queue_dropped_alerts` and in
     the coverage event's `userspace_drops.alerts`
     (`alerts_past_the_queue_room_are_counted`).
-  - With both rings full, they count in `drops.policy_match`; a connect
-    counts in `net.kernel.would_deny_lost` instead, an antivirus record in
+  - With both rings full, they count in `drops.policy_match`
+    (`alert_overflow_is_counted`); a connect counts in
+    `net.kernel.would_deny_lost` instead
+    (`egress_alert_overflow_is_counted`), an antivirus record in
     `scanner.unscanned.kernel_record_drops`. The coverage event's
-    `kernel_drops.policy_match` is the sum of the first two
-    (`alert_overflow_is_counted`).
+    `kernel_drops.policy_match` is the sum of the first two.
 - **A flood of alerts shuts telemetry out.** Records leave in the order they
   came, so while the reader holds an alert it drops all telemetry, from every
   process, and held alerts take each slot that comes free. A process that
@@ -1484,9 +1485,12 @@ What an overload can still do to an alert:
   went through `ALERTS`. The two rings are merged by timestamp, so an alert
   can overtake the exec record it follows when a hook, on any CPU, was
   interrupted between its reserve and its timestamp, or for more than 10 ms
-  before its commit.
+  before its commit. It then names the program before. The reverse happens
+  too: an alert behind one that is not committed yet can be read after the
+  process's next exec record, and then names the program that came next.
 - **Its loss changes no verdict.** A denial holds with both rings full
-  (`policy_deny_holds_in_full_ring`), and the process keeps its tags.
+  (`policy_deny_holds_in_full_ring`), and the process keeps its tags: the
+  egress rules still match it by them (`egress_alert_overflow_is_counted`).
 - **A Sigma alert may never exist.** Sigma rules are matched in userspace, on
   exec records, which are telemetry. An exec record dropped at the ring or at
   the queue is matched against no rule. Only the lost record is counted.
