@@ -7362,3 +7362,59 @@ fn directories_are_held_up_to_the_rows_of_the_map() {
     assert_eq!(absent.len(), NAMED_ROWS + 1);
     assert_eq!(more, DIR_CLASS_ROWS + 5 - NAMED_ROWS);
 }
+
+/// [`FsResolver`], with a file that appears or goes while it is asked.
+struct Meanwhile(FsResolver, PathBuf, std::cell::Cell<u32>);
+
+impl Meanwhile {
+    /// The change is between the first search and the second.
+    fn next(&self) {
+        self.2.set(self.2.get() + 1);
+        if self.2.get() == 2 && std::fs::remove_file(&self.1).is_err() {
+            std::fs::write(&self.1, "").unwrap();
+        }
+    }
+}
+
+impl Resolver for Meanwhile {
+    fn paths(&self, globs: &[String], exclude: &[String]) -> Matches {
+        self.next();
+        self.0.paths(globs, exclude)
+    }
+    fn dirs(&self, globs: &[String]) -> Matches {
+        self.0.dirs(globs)
+    }
+    fn dirs_without(&self, glob: &str, name: &str) -> (Vec<Found>, usize) {
+        self.next();
+        self.0.dirs_without(glob, name)
+    }
+    fn home_of(&self, path: &Path) -> Option<&Path> {
+        self.0.home_of(path)
+    }
+    fn root_only(&self, path: &Path) -> bool {
+        self.0.root_only(path)
+    }
+    fn exe(&self, name: &str) -> Vec<InodeKey> {
+        self.0.exe(name)
+    }
+}
+
+/// A file created or removed while the policy compiles has a row by its key
+/// or by its name.
+#[test]
+fn a_file_that_changes_during_the_compile_has_a_row() {
+    for exists in [false, true] {
+        let home = tempfile::tempdir().unwrap();
+        let file = home.path().join(".token");
+        if exists {
+            std::fs::write(&file, "").unwrap();
+        }
+        let r = FsResolver::new(vec![home.path().into()]).unwrap();
+        let r = Meanwhile(r, file.clone(), Default::default());
+        let class = class2("c", "hook = \"file_open\"", "\"~/.token\"", "");
+        let c = compile(&parse_ok(&format!("version = 2\n{class}")), &r).unwrap();
+        assert_ne!(file.exists(), exists);
+        let by_key = !exists && obj_class_of(&c, key_of(&file)).is_some();
+        assert!(by_key || !c.named.is_empty(), "exists: {exists}: {c:?}");
+    }
+}

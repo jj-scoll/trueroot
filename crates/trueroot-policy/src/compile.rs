@@ -1160,8 +1160,9 @@ fn is_roots(r: &dyn Resolver, path: &Path) -> bool {
 /// [`Held`], so that one home cannot use up the rows of the others. A row that
 /// more than one home leads to has a turn in each, and the first counts: a path
 /// from elsewhere costs it nothing, and is paid for with a turn of that home.
-/// The result depends on the paths only. `taken` rows of the map are the policy's already;
-/// with more of them and of [`Rank::Root`] than fit, it is an error.
+/// The result depends on the paths only. `taken` rows of the map are the
+/// policy's already; with more of them and of [`Rank::Root`] than fit, it is
+/// an error.
 fn fit<K: Ord + Copy, V>(
     rows: &mut BTreeMap<K, Row<V>>,
     (map, max): (&'static str, usize),
@@ -1402,6 +1403,17 @@ pub fn compile_with(
             }
         }
 
+        // The directories where a file that an entry names does not exist.
+        let absent_in = || {
+            let entries = files.iter().filter_map(|entry| entry.rsplit_once('/'));
+            entries
+                .filter(|(_, name)| v2 && !name.is_empty() && is_literal(name))
+                .map(|(parent, name)| (parent, name, r.dirs_without(&format!("{parent}/"), name)))
+                .collect::<Vec<_>>()
+        };
+        // Before the files and again after them: one that is created or
+        // removed meanwhile has a row by its key or by its name.
+        let before = absent_in();
         let found = r.paths(&files, &exclude);
         // The files an entry without a wildcard names: `~/` entries once per
         // home, as `r` returns them.
@@ -1462,17 +1474,13 @@ pub fn compile_with(
         if v2 {
             // Names of files that do not exist, in any directory.
             let (mut absent, mut too_long) = (BTreeSet::new(), BTreeSet::new());
-            for entry in &files {
-                let Some((parent, name)) = entry.rsplit_once('/') else {
-                    continue;
-                };
-                if name.is_empty() || !is_literal(name) {
-                    continue;
-                }
-                let (found, more) = r.dirs_without(&format!("{parent}/"), name);
+            let after = absent_in();
+            for (_, name, (_, more)) in &after {
                 if name.len() <= NAME_MAX {
-                    not_held.push((&class.id, NAMED, false, more));
+                    not_held.push((&class.id, NAMED, false, *more));
                 }
+            }
+            for (parent, name, (found, _)) in before.into_iter().chain(after) {
                 for mut dir in found {
                     let path = dir.path.join(name);
                     let roots = is_roots(r, &path);
