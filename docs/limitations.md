@@ -1869,11 +1869,30 @@ skip, and trueroot reads those counts once a second.
   three seconds later, and a rise reads `degraded`. These execs have no
   event, and the process keeps the tags from before the exec: a tag it
   would have gained there is missing from it and its descendants, so rules
-  for that tag do not apply to them. The launch guard still judges them:
-  it is an LSM program and runs before. Counted this way are an exec whose
-  recovery was skipped as well, one the recovery program has no record of
-  the start of, and every skipped exec where the kernel refused that
-  program (a line in `reasons` says so).
+  for that tag do not apply to them. The launch guard still judges them
+  while it is armed: it is an LSM program and runs before. While it is not
+  armed its audit record is lost too. Counted this way are:
+  - an exec whose recovery was skipped as well;
+  - an exec by a thread that is not the leader of its process, and any
+    other exec whose start the recovery program has no record of;
+  - on a first start, an exec between the attach of the exec program and
+    that of the recovery program, which comes last. Seeding is in between
+    and can take seconds;
+  - every skipped exec where the recovery program is not attached although
+    `bprm_execve` has one parameter: the kernel refused it, or the exec
+    count is not on `bprm_execve`. A line in `reasons` says which.
+- **Some skipped execs are not counted.** Those while no daemon runs: the
+  pinned programs go on, but a daemon counts only the skips of the programs
+  it loaded itself. And those in about the last three seconds before a
+  daemon stops.
+- **The count can hide a later loss.** An exec that a tracer holds for more
+  than three seconds after the skip is counted as lost and then recovered.
+  The count does not go down again, so the next exec that is really lost
+  does not raise it.
+- **A recovered exec of a thread can carry the wrong script.** If the
+  leader's own exec of the same file failed before, its record is still
+  there and is taken for the thread's: the script, and the tag that comes
+  from it, are then the leader's.
 - **An exec hidden without a skip can lower the count.** The recovery
   program records such an exec too, and trueroot subtracts what it
   recorded from what was skipped. `tamper: hook_starved` reports that
@@ -1881,12 +1900,23 @@ skip, and trueroot reads those counts once a second.
 - **`drops.fork_skipped` and `drops.exit_skipped` are upper bounds, and do
   not degrade coverage.** Both programs run for every thread, and only a
   new process of a tagged parent and the last thread of a process have a
-  record to lose; the count does not say which were skipped. After a
-  skipped fork the child has no fork event, and its network traffic has no
-  tags until it execs; its lineage for the file rules comes from another
-  program where `response.inheritance` lists one. After a skipped exit of
-  a last thread there is no exit event, and the process stays in
-  trueroot's tables until its pid is used again or the entry is evicted.
+  record to lose; the count does not say which were skipped.
+- **`drops.fork_skipped` is not `response.fork_skipped`.** The first counts
+  every skip since the daemon attached the fork program, the second only
+  those while a kill without fork closure ran.
+- **After a skipped fork the child can lose its tags for good.** It has no
+  fork event. Where `response.inheritance` lists a program besides the fork
+  program, that one gives the child its lineage, and only its network
+  traffic has no tags until it execs. Where it lists none, the child has no
+  lineage at all: its next exec starts from an empty one, and it and its
+  descendants stay without every tag they should have inherited. Only
+  `drops.fork_skipped` hints at it.
+- **After a skipped exit of a last thread there is no exit event**, and the
+  process's row stays in the kernel's lineage table (65,536 rows, none is
+  evicted) until a new process gets its pid: the fork program removes or
+  overwrites it then. If that fork is skipped as well, the new process can
+  take the dead one's tags. A restart clears such rows only when no
+  program stayed attached in between.
 
 ## Hook-site integrity (EDR item 8 E)
 
@@ -3106,9 +3136,10 @@ File integrity (W3) is off unless `fim_enabled = true`.
   kernel. It does not count these skips.
 - **A lineage row can outlive its process.** The lineage programs on fork
   and exec read a task's lineage from its task storage and, when it has
-  none, from its `LINEAGE_BY_TGID` row. The row is keyed by pid; when its
-  exit record was lost the row stays, and a later process with the same
-  pid and no task storage is given the earlier process's tags and session
+  none, from its `LINEAGE_BY_TGID` row. The row is keyed by pid; when the
+  exit program did not run the row stays until a fork gives the pid to a
+  new process. If the fork program does not run for that fork either, the
+  new process is given the earlier process's tags and session
   at its next fork or exec. The fork deny does not use the row (above);
   the lineage in events and the member list of a session can still be
   wrong for such a process.
