@@ -1792,6 +1792,24 @@ A failed sentinel raises `tamper: trace_view_filtered` or
   (aya has no lookup-and-delete for hash maps). A connect counted in
   between is in neither this window's row nor the next. It is not counted
   as a loss. Tagged connects are sent one by one and are not affected.
+- **Some flow rows name no program.** A row is up to one window old when it
+  is drained, and the kernel records only the pid. The daemon compares the
+  times of the row's first and last call with the exec and exit records of
+  that pid (`net_flow_names_program_before_exec`,
+  `net_flow_pid_reuse_not_misnamed`). `process.executable` is empty, and
+  `process.entity_id` still right, when one process called from two programs
+  in one window, connected before its first recorded exec, has exec'd more
+  than once since, or called before the daemon started. When the pid had
+  another holder during or since the calls, the row has the pid only, with a
+  start time of 0 in `process.entity_id`, and counts in
+  `net.user.unattributed`. So does a row drained while the ring reader is more
+  than 5 s behind, or just before a stop.
+- **A lost exec or exit record can still misname a flow row.** The times above
+  come from the ring buffer. When an exec record is dropped, the process's
+  rows name its program from before that exec, as its other events do. When an
+  exit record is dropped and the pid goes to a process that never execs, its
+  rows name the old process. `drops.exec`, `drops.exit` and
+  `pipeline.queue_drops` count such losses.
 - **A connected UDP socket counts once.** `connect()` on a UDP socket is
   counted and evaluated; the `send()` calls that follow run no hook.
   Measured in `net_udp_sendmsg_counted`: ten sends on a connected socket

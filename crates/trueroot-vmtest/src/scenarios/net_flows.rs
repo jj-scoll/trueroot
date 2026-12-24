@@ -4,6 +4,7 @@
 //! run untagged by [`client`] or as a `PKG_INSTALL` child by [`tagged`].
 
 use std::net::UdpSocket;
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::thread::sleep;
@@ -15,7 +16,9 @@ use trueroot_common::maps;
 use trueroot_common::net::{FlowKey, FlowVal, NET_FLOWS_MAX, net_stat as stat};
 use trueroot_events::{Event, Tag};
 
-use super::lineage::{CATALOGUE, EV, LT_NPM, command, install_fixtures, show};
+use super::lineage::{
+    CATALOGUE, EV, LT_NPM, command, copy_exe, exec_by_pid, install_fixtures, show,
+};
 use super::loader::{fresh, start_ready};
 use super::net::{listener, net_stat, network_of};
 use super::{LEGS, Scenario};
@@ -39,6 +42,18 @@ pub const SCENARIOS: &[Scenario] = &[
     ),
     s("net_ipv6_connect", net_ipv6_connect),
     s("net_flow_map_full_counted", net_flow_map_full_counted),
+    s(
+        "net_flow_names_program_before_exec",
+        net_flow_names_program_before_exec,
+    ),
+    s(
+        "net_flow_pid_reuse_not_misnamed",
+        net_flow_pid_reuse_not_misnamed,
+    ),
+    s(
+        "net_flow_waits_for_exec_records",
+        net_flow_waits_for_exec_records,
+    ),
 ];
 
 const fn s(name: &'static str, run: fn(&Ctx) -> Result<()>) -> Scenario {
@@ -632,6 +647,196 @@ fn net_flow_map_full_counted(ctx: &Ctx) -> Result<()> {
     ensure!(rose >= 1, "net.kernel.flow_full did not rise");
     ctx.wait_event(|e| network_of(e).is_some_and(|n| n.drops.flow_full > 0), EV)
         .context("no coverage event with network.drops.flow_full")?;
+    drop(d);
+    fresh()
+}
+
+/// A copy of `true`: it opens no socket, so no row may name it.
+const LATER: &str = "/usr/local/bin/lt-later";
+
+fn exe_of(e: &Event) -> &str {
+    e.process.as_ref().map_or("", |p| p.executable.as_str())
+}
+
+/// One TCP connect to 127.0.0.1:`port` with plain system calls: it runs
+/// between fork and exec, where nothing may allocate.
+fn raw_connect(port: u16) -> std::io::Result<()> {
+    // SAFETY: a zeroed sockaddr_in is valid; the calls get valid pointers.
+    // The exec closes the socket.
+    unsafe {
+        let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+        let mut a: libc::sockaddr_in = std::mem::zeroed();
+        a.sin_family = libc::AF_INET as libc::sa_family_t;
+        a.sin_port = port.to_be();
+        a.sin_addr.s_addr = u32::from_be_bytes([127, 0, 0, 1]).to_be();
+        let len = size_of::<libc::sockaddr_in>() as libc::socklen_t;
+        if fd >= 0 && libc::connect(fd, (&raw const a).cast(), len) == 0 {
+            return Ok(());
+        }
+    }
+    Err(std::io::Error::last_os_error())
+}
+
+/// A process connects and then execs [`LATER`] in place, before the drain.
+/// The row carries its entity id, and the program from before the exec: by
+/// name when trueroot saw that one start, else none.
+fn net_flow_names_program_before_exec(ctx: &Ctx) -> Result<()> {
+    let d = begin(ctx, FAST, &[])?;
+    copy_exe("/bin/true", LATER, 0o755)?;
+    let (_l, port) = listener("127.0.0.1:0")?;
+    let script = format!("exec 3<>/dev/tcp/127.0.0.1/{port}; exec {LATER}");
+    for round in 0..10 {
+        let mut bash = Command::new("/bin/bash");
+        bash.args(["-c", &script]);
+        // A fork of the harness, which has no exec record of its own.
+        let mut forked = Command::new(LATER);
+        // SAFETY: the closure only makes system calls.
+        unsafe { forked.pre_exec(move || raw_connect(port)) };
+        for (mut c, want) in [(bash, "/bin/bash"), (forked, "")] {
+            let mut child = c.stdin(Stdio::null()).spawn().context("the connector")?;
+            let pid = child.id();
+            ensure!(child.wait()?.success(), "the connector of {want:?} failed");
+            let row = &wait_flows(ctx, pid, port, 1)?[0];
+            let exec = exec_by_pid(ctx, pid, "lt-later")?;
+            if round == 0 {
+                println!("row: {}\nexec: {}", show(row), show(&exec));
+            }
+            ensure!(
+                exe_of(row) == want,
+                "round {round}: the row of a connect by {want:?} names {:?}",
+                exe_of(row)
+            );
+            ensure!(
+                row.process.as_ref().map(|p| &p.entity_id)
+                    == exec.process.as_ref().map(|p| &p.entity_id),
+                "the row lost its entity: {}",
+                show(row)
+            );
+            ensure!(
+                row.event.start <= row.event.end,
+                "the row starts after its end: {}",
+                show(row)
+            );
+        }
+    }
+    drop(d);
+    fresh()
+}
+
+const PID_MAX: &str = "/proc/sys/kernel/pid_max";
+
+/// A small pid space, so pids come round in seconds; the old size comes back
+/// on drop.
+struct PidMax(String);
+
+impl PidMax {
+    fn shrink() -> Result<Self> {
+        let old = std::fs::read_to_string(PID_MAX)?.trim().to_owned();
+        std::fs::write(PID_MAX, "4096").context("writing pid_max")?;
+        Ok(Self(old))
+    }
+}
+
+impl Drop for PidMax {
+    fn drop(&mut self) {
+        let _ = std::fs::write(PID_MAX, &self.0);
+    }
+}
+
+/// Forks children until one gets `pid`; that one execs [`LATER`], the others
+/// exit at once. False when the pid did not come round within `limit`.
+fn reuse(pid: u32, limit: Duration) -> Result<bool> {
+    let path = std::ffi::CString::new(LATER)?;
+    let argv = [path.as_ptr(), std::ptr::null()];
+    let envp = [std::ptr::null::<libc::c_char>()];
+    let began = Instant::now();
+    while began.elapsed() < limit {
+        // SAFETY: the child makes only async-signal-safe calls.
+        let child = unsafe { libc::fork() };
+        ensure!(child >= 0, "fork: {}", std::io::Error::last_os_error());
+        if child == 0 {
+            // SAFETY: as above; the pointers were made before the fork.
+            unsafe {
+                if libc::getpid().cast_unsigned() == pid {
+                    libc::execve(path.as_ptr(), argv.as_ptr(), envp.as_ptr());
+                }
+                libc::_exit(0);
+            }
+        }
+        let mut st = 0;
+        // SAFETY: reaping the child just made.
+        unsafe { libc::waitpid(child, &raw mut st, 0) };
+        if child.cast_unsigned() == pid {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// `net-client` connects and exits, and its pid goes to another process
+/// before the drain. The row names the client or nobody.
+fn net_flow_pid_reuse_not_misnamed(ctx: &Ctx) -> Result<()> {
+    // Longer than a round through the small pid space.
+    let d = begin(ctx, "net_flow_window_s = 10\n", &[])?;
+    copy_exe("/bin/true", LATER, 0o755)?;
+    let _small = PidMax::shrink()?;
+    let own = self_exe()?;
+    let (mut client_named, mut nobody) = (0, 0);
+    for round in 0..10 {
+        // A port of its own tells this round's row from an earlier one of
+        // the same pid.
+        let (_l, port) = listener("127.0.0.1:0")?;
+        let (pid, _) = client(&["--connect", &format!("127.0.0.1:{port}")])?;
+        if !reuse(pid, Duration::from_secs(8))? {
+            println!("round {round}: pid {pid} did not come round");
+            continue;
+        }
+        // The window is as long as `EV` may be: wait on top of it.
+        sleep(Duration::from_secs(10));
+        let row = &wait_flows(ctx, pid, port, 1)?[0];
+        match exe_of(row) {
+            "" => nobody += 1,
+            exe if exe == own => client_named += 1,
+            exe => bail!("round {round}: the client's row names {exe}: {}", show(row)),
+        }
+    }
+    println!("pid reuse: {client_named} rows name the client, {nobody} nobody");
+    ensure!(
+        client_named + nobody >= 5,
+        "only {} rounds reused the pid",
+        client_named + nobody
+    );
+    drop(d);
+    fresh()
+}
+
+/// A flow row drained while the ring reader is behind waits for it: the exec
+/// record of the program that connected is still in the ring, and until it is
+/// read the pid belongs to the shell from before.
+fn net_flow_waits_for_exec_records(ctx: &Ctx) -> Result<()> {
+    let (_l, port) = listener("127.0.0.1:0")?;
+    let script = format!(
+        "read x; exec {} net-client --connect 127.0.0.1:{port}",
+        self_exe()?
+    );
+    // Before the daemon, so that the seeding knows it as a shell.
+    let mut sh = Command::new("/bin/sh")
+        .args(["-c", &script])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .spawn()
+        .context("/bin/sh")?;
+    let pid = sh.id();
+    let d = begin(ctx, FAST, &["--test-pause-consumer-ms", "4000"])?;
+    std::io::Write::write_all(&mut sh.stdin.take().context("stdin")?, b"\n")?;
+    ensure!(sh.wait()?.success(), "net-client failed");
+    let row = &wait_flows(ctx, pid, port, 1)?[0];
+    println!("row: {}", show(row));
+    ensure!(
+        exe_of(row) == self_exe()?,
+        "the row of net-client names {:?}",
+        exe_of(row)
+    );
     drop(d);
     fresh()
 }
