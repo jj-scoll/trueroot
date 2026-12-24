@@ -33,14 +33,15 @@ use aya_ebpf::helpers::generated::{
 };
 use core::ffi::c_void;
 use trueroot_common::{
-    KIND_SELF_PROTECTION, RawSelfProtection, SELF_RECORD_ONLY_BUDGET, SELF_SEEN_WINDOW_NS, SelfId,
-    SelfSeen, SelfSeenKey, TaskLineage, config_idx, drop_idx, self_cgroup, self_flag, self_guarded,
-    self_hook, self_kind, self_proc, self_refuses, self_signal_stops,
+    DAEMON_CGROUP_LEVELS, KIND_SELF_PROTECTION, RawSelfProtection, SELF_RECORD_ONLY_BUDGET,
+    SELF_SEEN_WINDOW_NS, SelfId, SelfSeen, SelfSeenKey, TaskLineage, config_idx, drop_idx,
+    self_cgroup, self_flag, self_guarded, self_hook, self_kind, self_proc, self_refuses,
+    self_signal_stops,
 };
 
 use crate::events::{count_drop, fill_header, reserve_alert};
 use crate::lineage::{EMPTY, lineage_get};
-use crate::maps::{CONFIG, SELF_IDS, SELF_SEEN, config, enforcing};
+use crate::maps::{DAEMON_CGROUP, SELF_IDS, SELF_SEEN, config, enforcing};
 use crate::offsets::{
     OFF_BPF_MAP_ID, OFF_BPF_PROG_AUX, OFF_BPF_PROG_AUX_ID, OFF_CGROUP_KN, OFF_CRED_EUID,
     OFF_CSS_SET_DFL_CGRP, OFF_DENTRY_INODE, OFF_DENTRY_NAME, OFF_DENTRY_PARENT, OFF_FILE_DENTRY,
@@ -761,13 +762,19 @@ pub unsafe fn on_proc_file_open(file: u64) -> i32 {
     unsafe { verdict(self_hook::PROC_FILE_OPEN, d, arg, 0, Rec::Each) }
 }
 
+/// `DAEMON_CGROUP[level]`, 0 when unset.
+#[inline(always)]
+fn daemon_cgroup(level: u32) -> u64 {
+    DAEMON_CGROUP.get(level).copied().unwrap_or(0)
+}
+
 /// How far above the daemon's own cgroup the directory with inode number
 /// `ino` is: 0 for its own; `None` for any other directory.
 #[inline(always)]
 fn daemon_cgroup_level(ino: u64) -> Option<u32> {
     let mut level = 0;
-    while level < config_idx::DAEMON_CGROUP_LEVELS {
-        let at = config(config_idx::DAEMON_CGROUP + level);
+    while level < DAEMON_CGROUP_LEVELS {
+        let at = daemon_cgroup(level);
         if at == 0 {
             return None;
         }
@@ -783,9 +790,9 @@ fn daemon_cgroup_level(ino: u64) -> Option<u32> {
 /// single thread can only be moved to a cgroup there.
 #[inline(always)]
 fn below_daemon_cgroup(mut dentry: u64) -> bool {
-    let own = config(config_idx::DAEMON_CGROUP);
+    let own = daemon_cgroup(0);
     let mut up = 0;
-    while own != 0 && up < config_idx::DAEMON_CGROUP_LEVELS {
+    while own != 0 && up < DAEMON_CGROUP_LEVELS {
         dentry = rd::<u64>(dentry, &OFF_DENTRY_PARENT).unwrap_or(0);
         let inode = rd::<u64>(dentry, &OFF_DENTRY_INODE).unwrap_or(0);
         if rd::<u64>(inode, &OFF_INODE_INO) == Some(own) {
@@ -839,7 +846,7 @@ pub unsafe fn on_cgroup_file_open(file: u64) -> i32 {
 }
 
 /// `cgroup_attach_task`: the daemon (`whole`), or one thread of it, was moved
-/// to another cgroup. Its `CONFIG` slots follow the whole daemon, so the
+/// to another cgroup. `DAEMON_CGROUP` follows the whole daemon, so the
 /// guard on the control files does; a thread's cgroup is below and guarded
 /// there. The move is recorded. A tracepoint after the fact refuses nothing.
 /// A move in a v1 hierarchy leaves the v2 cgroup, read here, as it was.
@@ -857,7 +864,7 @@ pub unsafe fn on_cgroup_move(p: u64, whole: bool) {
     let mut kn = rd::<u64>(cgrp, &OFF_CGROUP_KN).unwrap_or(0);
     let mut moved = false;
     let mut level = 0;
-    while level < config_idx::DAEMON_CGROUP_LEVELS {
+    while level < DAEMON_CGROUP_LEVELS {
         // The root has no parent, and ends the list.
         let parent = rd::<u64>(kn, &OFF_KN_PARENT).unwrap_or(0);
         let id = if parent == 0 {
@@ -865,7 +872,7 @@ pub unsafe fn on_cgroup_move(p: u64, whole: bool) {
         } else {
             rd::<u64>(kn, &OFF_KN_ID).unwrap_or(0)
         };
-        if let Some(slot) = CONFIG.get_ptr_mut(config_idx::DAEMON_CGROUP + level) {
+        if let Some(slot) = DAEMON_CGROUP.get_ptr_mut(level) {
             // SAFETY: a value of a pinned array map, valid for this run.
             unsafe {
                 moved |= level == 0 && *slot != id;

@@ -129,14 +129,13 @@ pub mod config_idx {
     /// return at once for an untagged opener, as before.
     pub const UNTAGGED_N_A: u32 = 8;
     pub const UNTAGGED_N_B: u32 = 9;
-    /// The first of [`DAEMON_CGROUP_LEVELS`] slots: the inode numbers of the
-    /// daemon's cgroup v2 directory and of those above it, nearest first and
-    /// without the root; 0 ends the list. The daemon writes them at start,
-    /// the kernel when somebody moves it.
-    pub const DAEMON_CGROUP: u32 = 10;
-    pub const DAEMON_CGROUP_LEVELS: u32 = 8;
-    pub const LEN: u32 = DAEMON_CGROUP + DAEMON_CGROUP_LEVELS;
+    /// The size of `CONFIG`. An upgrade that changes it starts with an empty
+    /// one and loses the policy generation; a new value gets a map of its own.
+    pub const LEN: u32 = 10;
 }
+
+/// The slots of `DAEMON_CGROUP`.
+pub const DAEMON_CGROUP_LEVELS: u32 = 8;
 
 /// One bit per policy hook, in `trueroot_policy::Hook::ALL` order.
 /// `RuleEntry.hooks` is a mask of them; `RawPolicyMatch.hook` is one of them.
@@ -486,6 +485,10 @@ pub mod maps {
     pub const XCOUNT: &str = "XCOUNT";
     pub const HEARTBEAT: &str = "HEARTBEAT";
     pub const CONFIG: &str = "CONFIG";
+    /// The inode numbers of the daemon's cgroup v2 directory and of those
+    /// above it, nearest first and without the root; 0 ends the list. The
+    /// daemon writes them at start, the kernel when somebody moves it.
+    pub const DAEMON_CGROUP: &str = "DAEMON_CGROUP";
     pub const POLICY_SEL: &str = "POLICY_SEL";
     pub const OBJ_CLASS_A: &str = "OBJ_CLASS_A";
     pub const OBJ_CLASS_B: &str = "OBJ_CLASS_B";
@@ -610,6 +613,7 @@ pub mod maps {
         XCOUNT,
         HEARTBEAT,
         CONFIG,
+        DAEMON_CGROUP,
         POLICY_SEL,
         OBJ_CLASS_A,
         OBJ_CLASS_B,

@@ -37,7 +37,7 @@ use aya::programs::{
     Lsm, ProgramError,
 };
 use aya::{Btf, BtfError, Ebpf, EbpfError, EbpfLoader};
-use trueroot_common::{config_idx, maps};
+use trueroot_common::{DAEMON_CGROUP_LEVELS, config_idx, maps};
 use trueroot_events::Tamper;
 
 use crate::btf;
@@ -2054,12 +2054,9 @@ pub fn load_and_attach_with(
     }
     // Before the tgid, from which on a move updates them in the kernel.
     let mut cgroups = crate::cgroup::own_ids().into_iter();
-    for level in 0..config_idx::DAEMON_CGROUP_LEVELS {
-        set_config(
-            &mut loaded.ebpf,
-            config_idx::DAEMON_CGROUP + level,
-            cgroups.next().unwrap_or(0),
-        )?;
+    for level in 0..DAEMON_CGROUP_LEVELS {
+        let id = cgroups.next().unwrap_or(0);
+        set_slot(&mut loaded.ebpf, maps::DAEMON_CGROUP, level, id)?;
     }
     // The self-test's helper is our child: the guard recognises it by its
     // parent's tgid.
@@ -2236,15 +2233,15 @@ pub fn disarm_guard(l: &mut Loaded, reason: &str) {
 
 /// `CONFIG[idx] = value`.
 fn set_config(ebpf: &mut Ebpf, idx: u32, value: u64) -> Result<(), LoadError> {
-    let map_err = |source| LoadError::Map {
-        name: maps::CONFIG,
-        source,
-    };
-    let map = ebpf
-        .map_mut(maps::CONFIG)
-        .ok_or(LoadError::Missing(maps::CONFIG))?;
-    let mut config: Array<_, u64> = Array::try_from(map).map_err(map_err)?;
-    config.set(idx, &value, 0).map_err(map_err)
+    set_slot(ebpf, maps::CONFIG, idx, value)
+}
+
+/// `name[idx] = value`, in an array of `u64`.
+fn set_slot(ebpf: &mut Ebpf, name: &'static str, idx: u32, value: u64) -> Result<(), LoadError> {
+    let map_err = |source| LoadError::Map { name, source };
+    let map = ebpf.map_mut(name).ok_or(LoadError::Missing(name))?;
+    let mut slots: Array<_, u64> = Array::try_from(map).map_err(map_err)?;
+    slots.set(idx, &value, 0).map_err(map_err)
 }
 
 /// [`seed::reconcile_mirror`] on the loaded object's maps. Task storage is

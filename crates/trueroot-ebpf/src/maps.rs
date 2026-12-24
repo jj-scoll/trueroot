@@ -24,12 +24,12 @@ use trueroot_common::net::{
     NetCtl, RawDnsLearn, net_stat,
 };
 use trueroot_common::{
-    ALERT_RING_BYTES, ANY_DIR_MAX, ArgKey, AvDenyEntry, CatalogueEntry, DirClass, EventHeader,
-    ExecScratch, FimWatch, FlagKey, GuardTest, InodeKey, IsoAllowKey, IsolationState,
-    LAUNCH_PARENTS_MAX, LAUNCH_UNITS_MAX, LaunchCfg, NAMED_MAX, NameKey, OpenerKey, RuleSet,
-    SelfId, SelfSeen, SelfSeenKey, SessionMark, SessionRef, TaskLineage, UNTAGGED_OBJ_MAX, UnitKey,
-    UntaggedEntry, WEB_UNITS_MAX, WebUnitKey, av_config_idx, av_drop_idx, config_idx, drop_idx,
-    iso_stat, xcount,
+    ALERT_RING_BYTES, ANY_DIR_MAX, ArgKey, AvDenyEntry, CatalogueEntry, DAEMON_CGROUP_LEVELS,
+    DirClass, EventHeader, ExecScratch, FimWatch, FlagKey, GuardTest, InodeKey, IsoAllowKey,
+    IsolationState, LAUNCH_PARENTS_MAX, LAUNCH_UNITS_MAX, LaunchCfg, NAMED_MAX, NameKey, OpenerKey,
+    RuleSet, SelfId, SelfSeen, SelfSeenKey, SessionMark, SessionRef, TaskLineage, UNTAGGED_OBJ_MAX,
+    UnitKey, UntaggedEntry, WEB_UNITS_MAX, WebUnitKey, av_config_idx, av_drop_idx, config_idx,
+    drop_idx, iso_stat, xcount,
 };
 
 /// Lineage per task (BPF task storage). aya-ebpf 0.3 has no `TaskStorage`
@@ -145,6 +145,10 @@ pub static HEARTBEAT: Array<u64, 1> = Array::new();
 /// Daemon settings, indexed by `config_idx`.
 #[btf_map]
 pub static CONFIG: Array<u64, { config_idx::LEN as usize }> = Array::new();
+
+/// The cgroup directories the daemon is in, nearest first.
+#[btf_map]
+pub static DAEMON_CGROUP: Array<u64, { DAEMON_CGROUP_LEVELS as usize }> = Array::new();
 
 /// `POLICY_SEL[0]`: which policy set (0 = A, 1 = B) is live.
 #[btf_map]

@@ -221,8 +221,8 @@ fn response_constants_are_pinned() {
     assert_eq!(ISO_F_AUDIT, 1);
     assert_eq!(iso_stat::LEN, 8);
     assert_eq!(drop_idx::LEN, 16);
-    // Issue #83 appended UNTAGGED_N_A/B, then the daemon's cgroups.
-    assert_eq!(config_idx::LEN, 18);
+    // Issue #83 appended UNTAGGED_N_A/B.
+    assert_eq!(config_idx::LEN, 10);
     assert_eq!(
         [
             maps::RESP_ACTIVE,
@@ -386,11 +386,8 @@ fn w1_constants_are_pinned() {
         ]
     );
     assert_eq!(self_hook::NAMES.len(), 15);
-    use trueroot_common::{config_idx, self_cgroup, self_proc};
-    assert_eq!(
-        [config_idx::DAEMON_CGROUP, config_idx::DAEMON_CGROUP_LEVELS],
-        [10, 8]
-    );
+    use trueroot_common::{DAEMON_CGROUP_LEVELS, self_cgroup, self_proc};
+    assert_eq!(DAEMON_CGROUP_LEVELS, 8);
     // By their first 15 bytes, as the kernel side reads a name.
     for (name, want) in [
         ("cgroup.procs", 1),
@@ -495,7 +492,7 @@ fn phase2_reserved_slots_are_pinned() {
     assert_eq!(config_idx::FIM_ENABLED, 5);
     assert_eq!(config_idx::DAEMON_TGID, 6);
     assert_eq!(config_idx::GUARD_ARMED, 7);
-    assert_eq!(config_idx::LEN, 18);
+    assert_eq!(config_idx::LEN, 10);
 }
 
 /// Issue #83 (B2): the untagged decoy map's value, its capacity, and the
@@ -510,7 +507,7 @@ fn untagged_decoy_layout_is_pinned() {
     assert_eq!(UNTAGGED_OBJ_MAX, 64);
     assert_eq!(config_idx::UNTAGGED_N_A, 8);
     assert_eq!(config_idx::UNTAGGED_N_B, 9);
-    assert_eq!(config_idx::LEN, 18);
+    assert_eq!(config_idx::LEN, 10);
     assert_eq!(
         [maps::UNTAGGED_OBJ_A, maps::UNTAGGED_OBJ_B],
         ["UNTAGGED_OBJ_A", "UNTAGGED_OBJ_B"]

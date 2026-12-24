@@ -25,8 +25,8 @@ pub fn dirs(root: &Path, text: &[u8]) -> Vec<PathBuf> {
         .collect()
 }
 
-/// The inode numbers of this process's [`dirs`], as `CONFIG` holds them. A
-/// directory that cannot be read ends the list.
+/// The inode numbers of this process's [`dirs`], as `DAEMON_CGROUP` holds
+/// them. A directory that cannot be read ends the list.
 pub fn own_ids() -> Vec<u64> {
     let text = fs::read("/proc/self/cgroup").unwrap_or_default();
     dirs(Path::new(NET_CGROUP), &text)

@@ -394,9 +394,8 @@ fn check_live(cfg: &Config, pins: &PinLayout, links: bool) -> io::Result<Watchdo
     let before = History::load(&path);
     let mut history = before.clone();
 
-    // Something mounted over the daemon's cgroup can hide a freeze. A daemon
-    // that found no cgroup v2 at its start has nothing there to hide.
-    let in_v2 = pinned_config(pins, config_idx::DAEMON_CGROUP).is_some();
+    // Something mounted over the daemon's cgroup can hide a freeze.
+    let in_v2 = in_cgroup_v2(|map, slot| pinned_slot(pins, map, slot));
     let hidden = || {
         in_v2
             .then(|| cgroup::frozen(&daemon.cgroups()).err())
@@ -885,14 +884,21 @@ fn find_daemon(cfg: &Config, pins: &PinLayout) -> Option<Watched> {
 /// The running daemon's pid in the pinned `CONFIG`; `None` without the pin,
 /// and after a clean exit.
 fn pinned_pid(pins: &PinLayout) -> Option<u32> {
-    u32::try_from(pinned_config(pins, config_idx::DAEMON_TGID)?).ok()
+    u32::try_from(pinned_slot(pins, maps::CONFIG, config_idx::DAEMON_TGID)?).ok()
 }
 
-/// A slot of the pinned `CONFIG`, unless it is 0.
-fn pinned_config(pins: &PinLayout, slot: u32) -> Option<u64> {
-    let map = Map::Array(MapData::from_pin(pins.maps().join(maps::CONFIG)).ok()?);
-    let config: Array<MapData, u64> = Array::try_from(map).ok()?;
-    config.get(&slot, 0).ok().filter(|&v| v != 0)
+/// A slot of a pinned array of `u64`, unless it is 0.
+fn pinned_slot(pins: &PinLayout, map: &str, slot: u32) -> Option<u64> {
+    let map = Map::Array(MapData::from_pin(pins.maps().join(map)).ok()?);
+    let slots: Array<MapData, u64> = Array::try_from(map).ok()?;
+    slots.get(&slot, 0).ok().filter(|&v| v != 0)
+}
+
+/// Whether the daemon found itself in a cgroup v2 directory at its start, by
+/// the pinned maps that `slot` reads. One that did not has nothing there in
+/// which a freeze could be hidden.
+fn in_cgroup_v2(slot: impl Fn(&str, u32) -> Option<u64>) -> bool {
+    slot(maps::DAEMON_CGROUP, 0).is_some()
 }
 
 /// True when the pid file names a live process that is the one that wrote
@@ -918,6 +924,18 @@ mod tests {
         let (state, start) = proc_stat(c.0.id()).unwrap();
         assert!(matches!(state, 'S' | 'R'), "{state}");
         assert_ne!(start, 0);
+    }
+
+    /// `CONFIG` has a value in every slot here: none of them says that the
+    /// daemon is on cgroup v2.
+    #[test]
+    fn only_the_daemons_cgroup_map_says_it_is_on_cgroup_v2() {
+        let config = |map: &str, _| (map == maps::CONFIG).then_some(7);
+        assert!(!in_cgroup_v2(config));
+        let own = |map: &str, slot| ((map, slot) == ("DAEMON_CGROUP", 0)).then_some(7);
+        assert!(in_cgroup_v2(own));
+        let above = |map: &str, slot| ((map, slot) == ("DAEMON_CGROUP", 1)).then_some(7);
+        assert!(!in_cgroup_v2(above));
     }
 
     #[test]
