@@ -178,6 +178,59 @@ pub fn wait_progress(
     }
 }
 
+/// The work of a scenario took longer than a setting of the daemon (a pause,
+/// an interval) left for it. Such a run says nothing about the daemon.
+#[derive(Debug)]
+pub struct TooSlow {
+    took: Duration,
+    usable: Duration,
+}
+
+impl std::fmt::Display for TooSlow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (took, usable) = (self.took, self.usable);
+        write!(
+            f,
+            "the host was too slow: the work took {took:.1?} and had to be done in {usable:.1?}"
+        )
+    }
+}
+
+impl std::error::Error for TooSlow {}
+
+/// [`TooSlow`] unless what began at `start` was done within `usable`.
+pub fn in_time(start: Instant, usable: Duration) -> Result<()> {
+    let took = start.elapsed();
+    if took < usable {
+        return Ok(());
+    }
+    Err(TooSlow { took, usable }.into())
+}
+
+/// How often [`with_window`] tries, each time with twice the window.
+const WINDOWS: u32 = 3;
+
+/// Runs `attempt` with `first` as the pause or interval of the daemon that its
+/// work has to fit in, and again, from the start and with twice as long a
+/// one, when the work did not ([`TooSlow`]). Any other end is the scenario's.
+/// If the work never fits, that is an error too: nothing was tested.
+pub fn with_window(first: Duration, attempt: impl Fn(Duration) -> Result<()>) -> Result<()> {
+    let (mut n, mut window) = (1, first);
+    loop {
+        let end = attempt(window);
+        match &end {
+            Err(e) if e.is::<TooSlow>() => {
+                println!("attempt {n} of {WINDOWS}, window {window:?}: {e:#}");
+            }
+            _ => return end,
+        }
+        if n == WINDOWS {
+            return end.with_context(|| format!("nothing was tested in {WINDOWS} attempts"));
+        }
+        (n, window) = (n + 1, window * 2);
+    }
+}
+
 pub struct Ctx {
     /// The leg name passed with `--distro`.
     pub distro: String,
@@ -1036,6 +1089,65 @@ mod tests {
         assert!(!p.sample(TICK, 5_000).unwrap());
         assert!(!p.sample(TICK + 3 * STALLED, 5_000).unwrap());
         assert!(p.sample(TICK * 2 + 3 * STALLED, 300_000).unwrap());
+    }
+
+    fn too_slow() -> Result<()> {
+        in_time(Instant::now(), Duration::ZERO)
+    }
+
+    /// The windows `attempt` was given, and how it ended.
+    fn windows(attempt: impl Fn(usize) -> Result<()>) -> (Vec<u64>, Result<(), String>) {
+        let given = std::cell::RefCell::new(Vec::new());
+        let end = with_window(Duration::from_secs(10), |window| {
+            given.borrow_mut().push(window.as_secs());
+            attempt(given.borrow().len())
+        });
+        (given.into_inner(), end.map_err(|e| format!("{e:#}")))
+    }
+
+    #[test]
+    fn work_that_fits_its_window_is_done_once() {
+        in_time(Instant::now(), Duration::from_secs(60)).unwrap();
+        assert_eq!(windows(|_| Ok(())), (vec![10], Ok(())));
+    }
+
+    #[test]
+    fn a_missed_window_is_tried_again_with_a_longer_one() {
+        let slow_once = |n| if n == 1 { too_slow() } else { Ok(()) };
+        assert_eq!(windows(slow_once), (vec![10, 20], Ok(())));
+        // Also when the caller said what it was doing.
+        let named = |n| slow_once(n).context("filling the queue");
+        assert_eq!(windows(named), (vec![10, 20], Ok(())));
+    }
+
+    #[test]
+    fn a_window_that_is_always_missed_is_an_error_about_the_host() {
+        let (given, end) = windows(|_| too_slow());
+        assert_eq!(given, [10, 20, 40]);
+        let e = end.unwrap_err();
+        assert!(
+            e.starts_with("nothing was tested in 3 attempts: the host was too slow: "),
+            "{e}"
+        );
+    }
+
+    /// What the scenario finds wrong is never tried again, whatever came
+    /// before it.
+    #[test]
+    fn a_finding_ends_the_attempts() {
+        let (given, end) = windows(|_| bail!("an alert was lost"));
+        assert_eq!((given, end), (vec![10], Err("an alert was lost".into())));
+        let (given, end) = windows(|n| {
+            if n == 1 {
+                too_slow()
+            } else {
+                bail!("an alert was lost")
+            }
+        });
+        assert_eq!(
+            (given, end),
+            (vec![10, 20], Err("an alert was lost".into()))
+        );
     }
 
     #[test]

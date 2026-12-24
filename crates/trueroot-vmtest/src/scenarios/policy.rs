@@ -31,7 +31,7 @@ use super::lineage::{
 use super::loader::{HEARTBEAT_TIMEOUT_S, fresh, heartbeat_cfg, start_ready};
 use super::prevention::LT_HEAD;
 use super::{Scenario, T2_LEGS};
-use crate::ctx::{CONFIG_PATH, Ctx, DaemonGuard};
+use crate::ctx::{CONFIG_PATH, Ctx, DaemonGuard, in_time, with_window};
 
 pub const SCENARIOS: &[Scenario] = &[
     s("trivial_audit_rule_fires", &[], trivial_audit_rule_fires),
@@ -1100,27 +1100,40 @@ fn alert_overflow_is_counted(ctx: &Ctx) -> Result<()> {
     end(d)
 }
 
-/// How long the decoder takes no record in the full-queue scenarios. The
-/// flood and the opens that must meet a full queue happen within it.
+/// How long the decoder takes no record in the full-queue scenarios, in the
+/// first attempt ([`with_window`]). The flood and the opens that must meet a
+/// full queue happen within it.
 const QUEUE_PAUSE: Duration = Duration::from_secs(20);
-const QUEUE_PAUSE_ARGS: &[&str] = &["--test-pause-decoder-ms", "20000"];
 
-/// Floods execs until the pipeline queue, which the paused decoder does not
-/// empty, refuses a record. The reader keeps emptying the ring, so the ring
-/// is not what is full.
-fn fill_queue(ctx: &Ctx) -> Result<()> {
+/// A daemon whose decoder takes no record for `pause`, and when it was ready.
+fn begin_queue_pause(ctx: &Ctx, pause: Duration) -> Result<(DaemonGuard, Instant)> {
+    let ms = pause.as_millis().to_string();
+    let args = ["--test-pause-decoder-ms", &ms];
+    let d = begin_with(ctx, "coverage_interval_s = 3600\n", None, &args)?;
+    Ok((d, Instant::now()))
+}
+
+/// Floods execs until the pipeline queue, which the decoder does not empty
+/// for `pause` from `ready` on, refuses a record. The reader keeps emptying
+/// the ring, so the ring is not what is full.
+fn fill_queue(ctx: &Ctx, ready: Instant, pause: Duration) -> Result<()> {
     let full = |s: &serde_json::Value| s["pipeline"]["queue_drops"].as_u64() > Some(0);
     let start = Instant::now();
-    let ran = super::coverage::flood(|| ctx.status_json().is_ok_and(|s| full(&s)))?;
+    let ran = super::coverage::flood(|| {
+        ready.elapsed() >= pause || ctx.status_json().is_ok_and(|s| full(&s))
+    })?;
     let took = start.elapsed();
     let s = ctx.status_json()?;
     println!(
         "ran {ran} execs of /bin/true in {took:?}; queue_drops {}; drops {}",
         s["pipeline"]["queue_drops"], s["drops"]
     );
+    // Past the pause the queue is emptied again, and the flood ends after
+    // FLOOD_BUDGET: then the queue is not full because the host is slow.
+    in_pause(ready, pause.min(super::coverage::FLOOD_BUDGET))?;
     ensure!(
         full(&s),
-        "the queue did not fill: pipeline {}",
+        "{ran} execs did not fill the queue: pipeline {}",
         s["pipeline"]
     );
     ensure!(
@@ -1143,14 +1156,9 @@ fn open_in_pause(ready: Instant, pause: Duration, script: &str) -> Result<u32> {
 /// The pause of a daemon that was ready at `ready` is not over: what was
 /// done so far met a full ring or queue.
 pub(super) fn in_pause(ready: Instant, pause: Duration) -> Result<()> {
-    let took = ready.elapsed();
-    println!("done {took:?} after the daemon was ready");
+    println!("done {:?} after the daemon was ready", ready.elapsed());
     // The pause began up to a second before `ready`.
-    ensure!(
-        took + Duration::from_secs(1) < pause,
-        "the pause was over too early: {took:?}"
-    );
-    Ok(())
+    in_time(ready, pause.saturating_sub(Duration::from_secs(1)))
 }
 
 fn on_canary(e: &Event) -> bool {
@@ -1309,13 +1317,16 @@ fn denials_continue_during_slow_stop(ctx: &Ctx) -> Result<()> {
 /// An alert raised while the pipeline queue is full is still delivered. What
 /// the queue refuses is telemetry, and coverage reports it as that.
 fn policy_alert_survives_full_queue(ctx: &Ctx) -> Result<()> {
-    let d = begin_with(ctx, "coverage_interval_s = 3600\n", None, QUEUE_PAUSE_ARGS)?;
-    let ready = Instant::now();
-    fill_queue(ctx)?;
-    let agent_pid = open_in_pause(ready, QUEUE_PAUSE, CAT_CANARY)?;
+    with_window(QUEUE_PAUSE, |pause| alert_survives_full_queue(ctx, pause))
+}
+
+fn alert_survives_full_queue(ctx: &Ctx, pause: Duration) -> Result<()> {
+    let (d, ready) = begin_queue_pause(ctx, pause)?;
+    fill_queue(ctx, ready, pause)?;
+    let agent_pid = open_in_pause(ready, pause, CAT_CANARY)?;
 
     let e = ctx
-        .wait_event(on_canary, QUEUE_PAUSE.saturating_sub(ready.elapsed()) + EV)
+        .wait_event(on_canary, pause.saturating_sub(ready.elapsed()) + EV)
         .context("no policy event for the open that met a full queue")?;
     println!("after the pause: {}", show(&e));
     ensure!(
@@ -1386,12 +1397,17 @@ fn opens_past_room() -> String {
 /// Alerts past the room behind a full queue are lost, and reported as lost
 /// alerts, not as telemetry: every open is either delivered or counted.
 fn alerts_past_the_queue_room_are_counted(ctx: &Ctx) -> Result<()> {
-    let d = begin_with(ctx, "coverage_interval_s = 3600\n", None, QUEUE_PAUSE_ARGS)?;
-    let ready = Instant::now();
-    fill_queue(ctx)?;
-    open_in_pause(ready, QUEUE_PAUSE, &opens_past_room())?;
+    with_window(QUEUE_PAUSE, |pause| {
+        alerts_past_room_are_counted(ctx, pause)
+    })
+}
 
-    let deadline = ready + QUEUE_PAUSE + EV;
+fn alerts_past_room_are_counted(ctx: &Ctx, pause: Duration) -> Result<()> {
+    let (d, ready) = begin_queue_pause(ctx, pause)?;
+    fill_queue(ctx, ready, pause)?;
+    open_in_pause(ready, pause, &opens_past_room())?;
+
+    let deadline = ready + pause + EV;
     let (reported, lost, s) = loop {
         let s = ctx.status_json()?;
         let lost = s["pipeline"]["queue_dropped_alerts"].as_u64().unwrap_or(0);
