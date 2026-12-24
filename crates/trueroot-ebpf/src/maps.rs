@@ -75,6 +75,12 @@ pub static TASK_LINEAGE: TaskStorageDef = TaskStorageDef::new();
 #[btf_map]
 pub static LINEAGE_BY_TGID: HashMap<u32, TaskLineage, 65536> = HashMap::new();
 
+/// tgid -> the `mm` in which the process mapped code from a file that not
+/// only root can write (`foreign.rs`). As many as `LINEAGE_BY_TGID`: only
+/// processes with lineage are marked.
+#[btf_map]
+pub static FOREIGN_CODE: HashMap<u32, u64, 65536> = HashMap::new();
+
 /// pid -> bprm rounds between `security_bprm_check` and exec (plan: LRU,
 /// 16 384).
 #[btf_map]

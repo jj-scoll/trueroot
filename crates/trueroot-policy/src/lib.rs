@@ -15,10 +15,15 @@
 //!
 //! Semantics, in one place:
 //! - **Matching:** a rule matches when the process carries *any* of its tags
-//!   and its `mm->exe_file` is not in the rule's `except_openers`.
+//!   and its `mm->exe_file` is not in the rule's `except_openers`. The
+//!   kernel honours no exception for a process that mapped executable code
+//!   from a file that not only root can write.
 //! - **Precedence:** any matching deny beats every allow. Among denies,
 //!   enforce beats audit; within the same mode, the lowest rule index (rule id
 //!   order) is reported. See [`evaluate`].
+//! - **Excepted:** nothing matched and only `except_openers` kept a deny from
+//!   matching → [`Decision::Excepted`]: the open proceeds and is recorded,
+//!   without an alert.
 //! - **Default:** nothing matched → [`Decision::NoMatch`]: the open proceeds
 //!   and no event is emitted. An object in no class is class 0 and never
 //!   matches.

@@ -59,6 +59,11 @@ pub const SCENARIOS: &[Scenario] = &[
         run: g3_cred_read_denied,
     },
     Scenario {
+        name: "foreign_code_voids_an_exception",
+        distros: &[],
+        run: foreign_code_voids_an_exception,
+    },
+    Scenario {
         name: "g3_new_key_covered",
         distros: T2_LEGS,
         run: g3_new_key_covered,
@@ -1049,9 +1054,118 @@ fn w1_events(ctx: &Ctx) -> Vec<Event> {
     ctx.events_matching(|e| is_policy(e) && file_path(e).is_some_and(|p| p.starts_with(W)))
 }
 
+/// A copy of the guest's shell that [`foreign_code_voids_an_exception`]
+/// excepts beside [`LT_HEAD`]: a program that forks and execs.
+const LT_SH: &str = "/run/lt-pm/opener/sh";
+
+/// `except_openers` trusts a program, not what somebody loads into it. An
+/// open by an excepted program is let through and is on record as excepted;
+/// once the process mapped code from a file that not only root can write,
+/// the rule applies to it, and to what it forks, until it execs.
+///
+/// The library is the guest's own `libm`, copied: what it does is of no
+/// interest here, only who can write it.
+fn foreign_code_voids_an_exception(ctx: &Ctx) -> Result<()> {
+    use std::os::unix::fs::{PermissionsExt, chown};
+    let policy = W1_POLICY.replace("MODE", "enforce").replace(
+        "except_openers = [\"/run/lt-pm/opener/head\"]",
+        &format!("except_openers = [\"{LT_HEAD}\", \"{LT_SH}\"]"),
+    );
+    install_fixtures()?;
+    copy_exe("/bin/sh", LT_SH, 0o755)?;
+    let d = w1_begin_with(ctx, "enforce_enabled = true\n", &policy, &[])?;
+
+    let maps = std::process::Command::new(LT_HEAD)
+        .args(["-n", "500", "/proc/self/maps"])
+        .output()?;
+    let maps = String::from_utf8_lossy(&maps.stdout).into_owned();
+    let libm = maps
+        .lines()
+        .filter_map(|l| Some(std::path::Path::new(l.get(l.find('/')?..)?)))
+        .find(|p| p.file_name().is_some_and(|n| n == "libc.so.6"))
+        .with_context(|| format!("no libc.so.6 in\n{maps}"))?
+        .with_file_name("libm.so.6");
+    let library = |name: &str, uid: u32, mode: u32| -> Result<String> {
+        let to = w(name);
+        fs::copy(&libm, &to).with_context(|| format!("copying {}", libm.display()))?;
+        chown(&to, Some(uid), Some(uid))?;
+        fs::set_permissions(&to, fs::Permissions::from_mode(mode))?;
+        Ok(to)
+    };
+    let roots = library("roots.so", 0, 0o755)?;
+    let users = library("users.so", 1000, 0o755)?;
+    let shared = library("shared.so", 0, 0o775)?;
+
+    let key = w("cred/key");
+    let head = format!("{LT_HEAD} -c1 {key} >/dev/null");
+    let cases = [
+        ("the program alone", head.clone(), false),
+        (
+            "with root's library",
+            format!("LD_PRELOAD={roots} {head}"),
+            false,
+        ),
+        (
+            "with a user's library",
+            format!("LD_PRELOAD={users} {head}"),
+            true,
+        ),
+        (
+            "with a library a group can write",
+            format!("LD_PRELOAD={shared} {head}"),
+            true,
+        ),
+        (
+            "a child it forked",
+            format!("LD_PRELOAD={users} {LT_SH} -c '(read x < {key}); exit $?'"),
+            true,
+        ),
+        (
+            "a program it became",
+            format!("LD_PRELOAD={users} {LT_SH} -c 'unset LD_PRELOAD; exec {head}'"),
+            false,
+        ),
+    ];
+    // Below T2 the rule reports and refuses nothing.
+    let t2 = ctx.status_json()?["tier"] == "T2";
+    let mut failed = Vec::new();
+    for (name, script, void) in cases {
+        let (pid, code, err) = sh_in(AGENT, &format!("{script}; exit $?"))?;
+        let root = entity(&exec_by_pid(ctx, pid, "lt-agent")?)?;
+        let e = ctx.wait_event(
+            |e| is_policy(e) && file_path(e) == Some(key.as_str()) && in_chain(e, &root),
+            EV,
+        );
+        let want = match (void, t2) {
+            (false, _) => Effective::Excepted,
+            (true, true) => Effective::Denied,
+            (true, false) => Effective::Audit,
+        };
+        let foreign = |e: &Event| {
+            let l = e.lineage.as_ref()?;
+            Some(l.opener.as_ref()?.foreign_code)
+        };
+        let held = e.as_ref().is_ok_and(|e| {
+            rule_id(e) == Some("w1.cred") && effective(e) == Some(want) && foreign(e) == Some(void)
+        }) && (code == 0) == (want != Effective::Denied);
+        println!(
+            "{name}: exit {code} {:?}, want {want:?}: {}: {}",
+            err.trim(),
+            if held { "ok" } else { "FAILED" },
+            e.as_ref().map_or_else(|e| format!("{e:#}"), show)
+        );
+        if !held {
+            failed.push(name);
+        }
+    }
+    w1_end(d)?;
+    ensure!(failed.is_empty(), "did not hold: {failed:?}");
+    Ok(())
+}
+
 /// G3: a tagged read of a file in a `dir/` class is refused; an untagged
-/// reader and an excepted opener are not; the same rules in audit mode
-/// report and let the read through.
+/// reader and an excepted opener are not, and the excepted open is recorded
+/// as such; the same rules in audit mode report and let the read through.
 fn g3_cred_read_denied(ctx: &Ctx) -> Result<()> {
     let d = w1_begin(ctx, "enforce", &[])?;
     run_case(ctx, &CRED_READ, true)?;
@@ -1075,8 +1189,9 @@ fn g3_cred_read_denied(ctx: &Ctx) -> Result<()> {
     );
     let all = w1_events(ctx);
     ensure!(
-        all.len() == 2,
-        "want the denied and the audited read only, got {}: {}",
+        all.iter().filter_map(effective).collect::<Vec<_>>()
+            == [Effective::Denied, Effective::Excepted, Effective::Audit],
+        "want the denied, the excepted and the audited read only, got {}: {}",
         all.len(),
         all.iter().map(show).collect::<Vec<_>>().join("\n")
     );
@@ -1987,9 +2102,10 @@ fn persist_repo_files_by_lineage(ctx: &Ctx) -> Result<()> {
 /// it as two files, `/usr/bin/git` and `/usr/lib/git-core/git`, and `git
 /// worktree add` checks files out with the second. In an agent's and an
 /// install's session a `git worktree add` of a repository that tracks files
-/// of both classes, and a `git config`, leave no record; a shell's write of
-/// the same file still does. A control daemon that does not except the
-/// second file proves that it writes them on this leg.
+/// of both classes, and a `git config`, are recorded as excepted and as
+/// nothing else; a shell's write of the same file is a match. A control
+/// daemon that does not except the second file proves that it writes them on
+/// this leg.
 fn persist_repo_files_except_git(ctx: &Ctx) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
     const GIT_CORE: &str = "/usr/lib/git-core/git";
@@ -2057,7 +2173,22 @@ fn persist_repo_files_except_git(ctx: &Ctx) -> Result<()> {
         }
         super::policy::agent_opens_canary(ctx)?;
         let all = ctx.events_matching(on_repo_file);
-        ensure!(all.is_empty(), "git was recorded:\n{}", show_all(&all));
+        for (_, who) in sessions {
+            for class in ["persist.repo-tools", "persist.repo-settings"] {
+                let id = format!("{class}.{who}");
+                ensure!(
+                    all.iter().any(|e| rule_id(e) == Some(id.as_str())),
+                    "no {id} record of git:\n{}",
+                    show_all(&all)
+                );
+            }
+        }
+        ensure!(
+            all.iter()
+                .all(|e| effective(e) == Some(Effective::Excepted)),
+            "git was not excepted:\n{}",
+            show_all(&all)
+        );
         for (shell, who) in sessions {
             let script = format!("sh -c 'echo b > {REPOS}/{who}/.mcp.json' & wait $!");
             let (_, code, err) = sh_in(shell, &script)?;
@@ -2065,7 +2196,11 @@ fn persist_repo_files_except_git(ctx: &Ctx) -> Result<()> {
         }
         super::policy::agent_opens_canary(ctx)?;
         let all = ctx.events_matching(on_repo_file);
-        let ids: Vec<_> = all.iter().filter_map(rule_id).collect();
+        let ids: Vec<_> = all
+            .iter()
+            .filter(|e| effective(e) != Some(Effective::Excepted))
+            .filter_map(rule_id)
+            .collect();
         ensure!(
             ids == ["persist.repo-tools.agent", "persist.repo-tools.install"],
             "want one record per shell's write, got:\n{}",
@@ -2207,7 +2342,8 @@ fn cred_system_by_lineage(ctx: &Ctx) -> Result<()> {
     println!("control: {}", show(&e));
     super::policy::end(d)?;
 
-    // Shipped: sudo is excepted; the agent's cat after it still records.
+    // Shipped: sudo's read is recorded as excepted; the agent's cat after it
+    // is a match.
     let d = begin_with(ctx, "", None, &[])?;
     let (_, code, err) = sh_in(AGENT, "sudo -n true")?;
     ensure!(code == 0, "shipped: sudo -n true exited {code}: {err}");
@@ -2220,8 +2356,11 @@ fn cred_system_by_lineage(ctx: &Ctx) -> Result<()> {
     .context("shipped: no record of the agent's cat after sudo")?;
     let sudo = ctx.events_matching(is_sudo);
     ensure!(
-        sudo.is_empty(),
-        "shipped: sudo's read was recorded: {}",
+        !sudo.is_empty()
+            && sudo
+                .iter()
+                .all(|e| effective(e) == Some(Effective::Excepted)),
+        "shipped: sudo's read, want it recorded as excepted: {}",
         sudo.iter().map(show).collect::<Vec<_>>().join("\n")
     );
 
