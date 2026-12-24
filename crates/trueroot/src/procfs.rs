@@ -69,9 +69,13 @@ impl Procfs {
     /// `<pid>/<name>`, as bytes: a process chooses its own name.
     pub fn read(&self, pid: u32, name: &str) -> io::Result<Vec<u8>> {
         let mut bytes = Vec::new();
-        self.at(pid, name, libc::O_RDONLY)?
-            .read_to_end(&mut bytes)?;
+        self.open(pid, name)?.read_to_end(&mut bytes)?;
         Ok(bytes)
+    }
+
+    /// For a file that a process can make as long as it likes.
+    pub fn open(&self, pid: u32, name: &str) -> io::Result<File> {
+        self.at(pid, name, libc::O_RDONLY)
     }
 
     fn at(&self, pid: u32, name: &str, flags: libc::c_int) -> io::Result<File> {

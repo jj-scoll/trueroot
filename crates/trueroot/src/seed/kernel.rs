@@ -1,7 +1,7 @@
 //! The running system behind [`World`]: procfs, and the lineage and fork
 //! maps.
 
-use std::io;
+use std::io::{self, BufRead, BufReader, Read as _};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::time::{Duration, Instant};
 
@@ -11,6 +11,7 @@ use trueroot_common::{SessionRef, TaskLineage};
 
 use super::tree::{Fork, Id, Listing, Put, Read, World};
 use super::{MirrorFix, ProcInfo, SeedMaps, mirror_fixes, pidfd_open, unified_cgroup};
+use crate::catalogue;
 use crate::procfs::Procfs;
 use crate::task_storage::{BPF_ANY, BPF_NOEXIST};
 
@@ -80,6 +81,36 @@ pub(super) fn list(proc: &Procfs) -> io::Result<Listing> {
     Ok(out)
 }
 
+/// How many arguments the matches look at (`catalogue::argv_token`).
+const ARGS: usize = 5;
+/// As much of a command line as is read for them.
+const CMDLINE_MAX: usize = 128 << 10;
+
+/// The first [`ARGS`] arguments in the `/proc/<pid>/cmdline` text `r`. One that
+/// is longer than any key stays so, but is not kept whole.
+fn head_args(r: impl io::Read) -> Vec<Vec<u8>> {
+    let mut r = BufReader::new(r.take(CMDLINE_MAX as u64));
+    let mut argv = Vec::new();
+    while argv.len() < ARGS {
+        let mut arg = Vec::new();
+        match r.read_until(0, &mut arg) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(_) => return Vec::new(),
+        }
+        if arg.last() == Some(&0) {
+            arg.pop();
+        } else if r.get_ref().limit() == 0 {
+            // Cut off here: it could pass for another argument.
+            break;
+        }
+        arg.truncate(catalogue::ARG_MAX + 1);
+        arg.shrink_to_fit();
+        argv.push(arg);
+    }
+    argv
+}
+
 fn read(proc: &Procfs, mounts: &Mounts, id: Id) -> Read {
     let pid = id.tgid;
     let read_ns = crate::clock::boottime_ns().unwrap_or(0);
@@ -96,11 +127,9 @@ fn read(proc: &Procfs, mounts: &Mounts, id: Id) -> Read {
     let path = path.strip_suffix(b" (deleted)").unwrap_or(&path).to_vec();
     let name = path.rsplit(|&b| b == b'/').next().unwrap_or_default();
     let exe = proc.exe_key(pid, &file("exe"), mounts).ok();
-    let cmdline = proc.read(pid, &file("cmdline")).unwrap_or_default();
-    let mut argv: Vec<Vec<u8>> = cmdline.split(|&b| b == 0).map(<[u8]>::to_vec).collect();
-    if argv.last().is_some_and(Vec::is_empty) {
-        argv.pop();
-    }
+    let argv = proc
+        .open(pid, &file("cmdline"))
+        .map_or_else(|_| Vec::new(), head_args);
     let cgroup = proc.read(pid, &file("cgroup")).ok();
     let cgroup = cgroup.as_deref().and_then(unified_cgroup);
     // A process that was killed meanwhile may have had no `cmdline` any more.
@@ -453,6 +482,61 @@ mod tests {
         assert_eq!(p.exe_path, b"/bin/node");
         assert!((before..=during).contains(&p.read_ns), "{}", p.read_ns);
         assert!((during..=later).contains(&p.image_ns), "{}", p.image_ns);
+    }
+
+    /// The matches look at the first arguments, and at none longer than a
+    /// key. No more is read, however long the command line is.
+    #[test]
+    fn a_command_line_is_read_as_far_as_the_matches_look() {
+        assert_eq!(
+            head_args(&b"node\0\0cli.js\0"[..]),
+            [&b"node"[..], b"", b"cli.js"]
+        );
+        assert_eq!(head_args(&b"a title"[..]), [b"a title"]);
+        assert_eq!(head_args(&b""[..]), Vec::<Vec<u8>>::new());
+
+        let size = |argv: Vec<Vec<u8>>| argv.iter().map(|a| a.len() + 1).sum::<usize>();
+        let long = [vec![b'a'; 1000], b"\0cli.js\0".to_vec()].concat();
+        let argv = head_args(&long[..]);
+        assert_eq!(argv[1], b"cli.js");
+        let node = trueroot_common::interp::NODE;
+        assert_eq!(catalogue::arg_key(node, &argv[0]), None, "too long");
+        for byte in [b'a', 0] {
+            let endless = io::repeat(byte).take(64 << 20);
+            assert!(size(head_args(endless)) < 1000);
+        }
+        // Cut in the middle, an argument could pass for another one.
+        let cut = [vec![b'a'; CMDLINE_MAX - 4], b"\0cli.js\0".to_vec()].concat();
+        assert_eq!(head_args(&cut[..]).len(), 1);
+    }
+
+    #[test]
+    fn a_process_keeps_no_more_arguments_than_the_matches_look_at() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("5");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("stat"), line(5, "node", "S", 0, 1)).unwrap();
+        std::fs::write(dir.join("cgroup"), "0::/a\n").unwrap();
+        std::os::unix::fs::symlink("/bin/node", dir.join("exe")).unwrap();
+        let mut args = b"node\0cli.js\0".to_vec();
+        args.resize(1 << 20, 0);
+        std::fs::write(dir.join("cmdline"), args).unwrap();
+        let id = Id {
+            tgid: 5,
+            start_ticks: 4242,
+        };
+        let argv = || {
+            let proc = Procfs::under(root.path()).unwrap();
+            match read(&proc, &Mounts::read().unwrap(), id) {
+                Read::Proc(p) => p.argv,
+                _ => panic!("not read"),
+            }
+        };
+        let got = argv();
+        assert_eq!(got.len(), ARGS);
+        assert_eq!(got[..2], [&b"node"[..], b"cli.js"]);
+        std::fs::remove_file(dir.join("cmdline")).unwrap();
+        assert!(argv().is_empty(), "one that cannot be read has none");
     }
 
     /// Another process's directory mounted over this one's.
