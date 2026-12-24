@@ -871,9 +871,12 @@ lines (`lineage.burst`). It never denies.
   names or with `write`. On a kernel without the ACL hooks the xattr hooks
   see the change, and the ACL hooks are in neither `hooks_attached` nor
   `hooks_failed`. File integrity does not track ACLs: a change that leaves the
-  file's mode as it was is not reported by it.
-- **No hook is listed as failed on any leg at this build**
-  (`docs/spikes/w1-hooks.md`): no leg-specific hook gaps to state.
+  file's mode as it was is not reported by it. On XFS the ioctl
+  `XFS_IOC_ATTRMULTI_BY_HANDLE` (needs `CAP_SYS_ADMIN`) changes an ACL without
+  asking any LSM hook, so such a change is neither recorded nor refused.
+- **No hook was listed as failed on any leg in the recorded runs**
+  (`docs/spikes/w1-hooks.md`): no leg-specific hook gaps to state. The two ACL
+  hooks are newer than those runs.
 
 ## Plan (replay)
 
@@ -989,7 +992,8 @@ have denied".
   process may have gone untagged), `tgid_map_full`, or
   `userspace_drops.telemetry`; a report with any `tamper` value, or
   whose `last_tamper` is from a tick in the window; a report whose
-  `hooks_failed` names a hook that a deny rule's class listens on; and a
+  `hooks_failed` names a hook that a deny rule's class listens on (an ACL
+  hook counts as its attribute hook); and a
   window with fewer than two reports, as a loss is a counter's rise
   between two. Some of these are coarse. `telemetry` is read less
   `detection.unevaluated` (exec events detection did not evaluate, which

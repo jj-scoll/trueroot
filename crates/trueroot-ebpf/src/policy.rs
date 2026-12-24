@@ -115,7 +115,8 @@ fn excepted(sel: u32, set: u32, exe: InodeKey) -> bool {
 ///    the bound below the filesystem root counts `DIR_WALK_TRUNCATED`.
 /// 5. `CLASS_UNPLACED` for a dentry that is its own parent because it was
 ///    made from a file handle: none of 3 and 4 can match it. A pipe, a memfd
-///    and the root of a mount are their own parent too, without the flag.
+///    and the root of a filesystem are their own parent too, without the
+///    flag.
 ///
 /// # Safety
 /// `dentry` must be 0 or a `struct dentry *` from the running hook.
