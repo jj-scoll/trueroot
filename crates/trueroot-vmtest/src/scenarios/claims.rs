@@ -129,6 +129,15 @@ pub const CLAIMS: &[(&str, &[&str])] = &[
             "crates/trueroot-vmtest/src/bench/arms.rs",
         ],
     ),
+    // `gaps.rs` uses the tree, policy and helpers of `prevention.rs`.
+    (
+        "gaps",
+        &[
+            "crates/trueroot-vmtest/src/scenarios/prevention/gaps.rs",
+            "crates/trueroot-vmtest/src/scenarios/prevention.rs",
+            "crates/trueroot-vmtest/src/gap_op.rs",
+        ],
+    ),
     // The web scenarios start the `webd` fixture and install the web pack.
     (
         "response",

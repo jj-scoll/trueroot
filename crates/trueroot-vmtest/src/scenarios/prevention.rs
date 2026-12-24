@@ -27,6 +27,8 @@ use crate::bench::arms::alive;
 use crate::bench::workloads::net_storm::{ns_per_run, read_stats_of};
 use crate::ctx::{Ctx, DaemonGuard};
 
+pub mod gaps;
+
 pub const SCENARIOS: &[Scenario] = &[
     Scenario {
         name: "w1_hooks_attach_all_legs",
@@ -305,6 +307,18 @@ const HOOKS: [&str; 11] = [
     "inode_removexattr",
 ];
 
+/// The hooks not every kernel has: a kernel without them asks the xattr
+/// hooks about a POSIX ACL.
+const ACL_HOOKS: [&str; 2] = ["inode_set_acl", "inode_remove_acl"];
+
+/// Whether this kernel has the function `name`.
+fn kernel_has(name: &str) -> Result<bool> {
+    let symbols = fs::read_to_string("/proc/kallsyms").context("reading /proc/kallsyms")?;
+    Ok(symbols
+        .lines()
+        .any(|l| l.split_whitespace().nth(2) == Some(name)))
+}
+
 fn strings(v: &serde_json::Value) -> Vec<String> {
     v.as_array()
         .map(|a| {
@@ -323,7 +337,8 @@ fn print_hooks(status: &serde_json::Value) {
 }
 
 /// At T2 every inode hook's LSM program is attached and no twin is; below
-/// T2 (no BPF-LSM) every twin is attached instead.
+/// T2 (no BPF-LSM) every twin is attached instead. An ACL hook the kernel
+/// does not have is neither attached nor failed.
 fn w1_hooks_attach_all_legs(ctx: &Ctx) -> Result<()> {
     fresh()?;
     let (d, status) = start_ready(ctx, "", &[])?;
@@ -334,8 +349,13 @@ fn w1_hooks_attach_all_legs(ctx: &Ctx) -> Result<()> {
     if t2 {
         ensure!(has("file_open"), "file_open not attached: {attached:?}");
     }
-    for hook in HOOKS {
+    for hook in HOOKS.into_iter().chain(ACL_HOOKS) {
         let twin = format!("security_{hook}");
+        if ACL_HOOKS.contains(&hook) && !kernel_has(&twin)? {
+            println!("this kernel has no {twin}");
+            ensure!(!has(hook) && !has(&twin), "{hook} attached: {attached:?}");
+            continue;
+        }
         let (want, not) = if t2 {
             (hook, twin.as_str())
         } else {
