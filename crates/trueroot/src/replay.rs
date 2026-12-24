@@ -52,6 +52,10 @@ pub struct Recorded {
     pub class: Option<String>,
     pub executable: String,
     pub opener: Option<InodeKey>,
+    /// The kernel found the opener's exception void ([`Opener::foreign_code`]).
+    ///
+    /// [`Opener::foreign_code`]: trueroot_events::Opener::foreign_code
+    pub opener_void: bool,
     pub effective: Option<Effective>,
 }
 
@@ -112,6 +116,7 @@ impl Recorded {
                 .opener
                 .as_ref()
                 .and_then(|o| key_of(Some(&o.device), Some(&o.inode))),
+            opener_void: l.opener.as_ref().is_some_and(|o| o.foreign_code),
             effective: l.effective,
         })
     }
@@ -133,9 +138,19 @@ pub enum Unresolved {
 /// What the candidate decides for one record. Rules are 0-based `rule_idx`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Outcome {
-    WouldDeny { rule: u32 },
-    WouldAudit { rule: u32 },
-    Allow { rule: u32 },
+    WouldDeny {
+        rule: u32,
+    },
+    WouldAudit {
+        rule: u32,
+    },
+    Allow {
+        rule: u32,
+    },
+    /// Let through by the `except_openers` of a deny.
+    Excepted {
+        rule: u32,
+    },
     NoMatch,
     Unresolved(Unresolved),
 }
@@ -362,6 +377,10 @@ impl<'a> Replay<'a> {
             Box::new(move |opener| outcome(evaluate_name(view, class, tags, opener, Some(name))))
         };
         let assumed = eval(NO_OPENER);
+        if r.opener_void {
+            // No exception held, whatever the candidate lists.
+            return exact(assumed);
+        }
         if let Some(opener) = r.opener {
             let got = eval(opener);
             let basis = |opener| Decided {
@@ -415,6 +434,7 @@ fn outcome(d: Decision) -> Outcome {
     match d {
         Decision::NoMatch => Outcome::NoMatch,
         Decision::Allow { rule } => Outcome::Allow { rule },
+        Decision::Excepted { rule, .. } => Outcome::Excepted { rule },
         Decision::Deny {
             rule,
             mode: Mode::Enforce,
@@ -492,6 +512,8 @@ pub struct Replayed {
     /// Every deny rule of the candidate, with or without records.
     pub rules: Vec<RuleReport>,
     pub allowed: u64,
+    /// Let through by the `except_openers` of a deny.
+    pub excepted: u64,
     pub no_match: u64,
     pub unresolved: Vec<UnresolvedGroup>,
     pub skipped: Skipped,
@@ -512,6 +534,7 @@ pub struct Tally {
     records: u64,
     groups: BTreeMap<GroupKey, Group>,
     allowed: u64,
+    excepted: u64,
     no_match: u64,
     unresolved: BTreeMap<(Unresolved, String), UnresolvedGroup>,
     skipped: Skipped,
@@ -526,6 +549,7 @@ fn words(c: &CompiledPolicy, o: Outcome) -> String {
         Outcome::WouldDeny { rule } => format!("deny by rule {}", name(rule)),
         Outcome::WouldAudit { rule } => format!("audit by rule {}", name(rule)),
         Outcome::Allow { rule } => format!("allow by rule {}", name(rule)),
+        Outcome::Excepted { rule } => format!("excepted from rule {}", name(rule)),
         Outcome::NoMatch => "no match".to_owned(),
         Outcome::Unresolved(_) => "unresolved".to_owned(),
     }
@@ -552,6 +576,7 @@ impl Tally {
         let rule = match d.outcome {
             Outcome::WouldDeny { rule } | Outcome::WouldAudit { rule } => rule,
             Outcome::Allow { .. } => return self.allowed += 1,
+            Outcome::Excepted { .. } => return self.excepted += 1,
             Outcome::NoMatch => return self.no_match += 1,
             Outcome::Unresolved(reason) => {
                 self.unresolved
@@ -639,6 +664,7 @@ impl Tally {
             records: self.records,
             rules,
             allowed: self.allowed,
+            excepted: self.excepted,
             no_match: self.no_match,
             unresolved: self.unresolved.into_values().collect(),
             skipped: self.skipped,
@@ -1171,8 +1197,37 @@ action = "deny"
             class: Some("keys".into()),
             executable: "/usr/bin/cat".into(),
             opener: Some(CAT),
+            opener_void: false,
             effective: Some(Effective::Audit),
         }
+    }
+
+    /// The program is an exception of the candidate, so the open is one;
+    /// unless the kernel had found the exception void, which no key says.
+    #[test]
+    fn a_void_exception_replays_as_the_rule() {
+        let c = compiled();
+        let ssh = Recorded {
+            executable: "/usr/bin/ssh".into(),
+            opener: Some(SSH),
+            effective: Some(Effective::Excepted),
+            ..rec()
+        };
+        let rule = rule(&c, "keys.agent");
+        let of = |r: &Recorded| Replay::new(&c).decide(r, &|_| vec![SSH]);
+        assert_eq!(of(&ssh).outcome, Outcome::Excepted { rule });
+        let void = Recorded {
+            opener_void: true,
+            effective: Some(Effective::Denied),
+            ..ssh
+        };
+        assert_eq!(
+            of(&void),
+            Decided {
+                outcome: Outcome::WouldDeny { rule },
+                opener: OpenerBasis::NotNeeded
+            }
+        );
     }
 
     fn none(_: &str) -> Vec<InodeKey> {
@@ -1416,16 +1471,21 @@ action = "deny"
         let d = Replay::new(&c).decide(&ssh, &|_| vec![SSH]);
         assert_eq!(
             (d.outcome, d.opener),
-            (Outcome::NoMatch, OpenerBasis::Recorded)
+            (
+                Outcome::Excepted {
+                    rule: rule(&c, "keys.agent")
+                },
+                OpenerBasis::Recorded
+            )
         );
     }
 
     #[test]
     fn a_recorded_opener_that_todays_file_contradicts_is_uncertain() {
         let c = compiled();
-        let deny = Outcome::WouldDeny {
-            rule: rule(&c, "keys.agent"),
-        };
+        let agent = rule(&c, "keys.agent");
+        let deny = Outcome::WouldDeny { rule: agent };
+        let excepted = Outcome::Excepted { rule: agent };
         let ask = |r: &Recorded, today: Vec<InodeKey>| {
             let d = Replay::new(&c).decide(r, &|_| today.clone());
             (d.outcome, d.opener)
@@ -1442,7 +1502,7 @@ action = "deny"
             (
                 deny,
                 OpenerBasis::Uncertain {
-                    today: Some(Outcome::NoMatch)
+                    today: Some(excepted)
                 }
             )
         );
@@ -1466,14 +1526,11 @@ action = "deny"
         };
         assert_eq!(
             ask(&reused, vec![CAT]),
-            (
-                Outcome::NoMatch,
-                OpenerBasis::Uncertain { today: Some(deny) }
-            )
+            (excepted, OpenerBasis::Uncertain { today: Some(deny) })
         );
         assert_eq!(
             ask(&reused, vec![]),
-            (Outcome::NoMatch, OpenerBasis::Uncertain { today: None })
+            (excepted, OpenerBasis::Uncertain { today: None })
         );
         // A rule without exceptions does not read the opener.
         let install = Recorded {
@@ -1529,7 +1586,9 @@ action = "deny"
         assert_eq!(
             d.opener,
             OpenerBasis::Assumed {
-                today: Some(Outcome::NoMatch)
+                today: Some(Outcome::Excepted {
+                    rule: rule(&c, "keys.agent")
+                })
             }
         );
         // Today's file is no exception, or there is none: one answer.
@@ -1596,6 +1655,7 @@ action = "deny"
         l.opener = Some(Opener {
             device: CAT.dev.to_string(),
             inode: CAT.ino.to_string(),
+            foreign_code: false,
         });
         Event::policy_match(
             at,
@@ -1767,7 +1827,7 @@ action = "deny"
         assert!(g.opener_assumed);
         assert_eq!(
             g.if_opener_is_todays_executable.as_deref(),
-            Some("no match")
+            Some("excepted from rule keys.agent")
         );
     }
 
@@ -1787,21 +1847,23 @@ action = "deny"
             e.lineage.as_mut().unwrap().opener = Some(Opener {
                 device: opener.dev.to_string(),
                 inode: opener.ino.to_string(),
+                foreign_code: false,
             });
             t.add(&mut replay, &e, &|_| vec![today]);
         };
         // Listed as a deny that today's `ssh` would not get.
         by("/usr/bin/ssh", key(900), SSH);
-        // Not listed (no match), and as uncertain.
+        // Not listed (excepted), and as uncertain.
         by("/usr/bin/cat", SSH, CAT);
         let r = t.finish(&c);
+        assert_eq!((r.excepted, r.no_match), (1, 0));
         assert_eq!(r.opener_uncertain, 2);
         assert_eq!(r.opener_assumed, 0);
         let g = &r.rules[1].groups[0];
         assert!(g.opener_uncertain && !g.opener_assumed);
         assert_eq!(
             g.if_opener_is_todays_executable.as_deref(),
-            Some("no match")
+            Some("excepted from rule keys.agent")
         );
     }
 

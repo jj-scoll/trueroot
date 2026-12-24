@@ -240,6 +240,9 @@ pub const OFFSETS: &[(&str, Need, &[MemberPath])] = &[
         ],
     ),
     ("OFF_INODE_SIZE", Need::Optional, &[&[("inode", "i_size")]]),
+    // Who can write a file whose code a process maps.
+    ("OFF_INODE_UID", Need::Optional, &[&[("inode", "i_uid")]]),
+    ("OFF_INODE_MODE", Need::Optional, &[&[("inode", "i_mode")]]),
 ];
 
 /// How an LSM hook argument is picked out of the hook's prototype.
@@ -343,8 +346,8 @@ pub const LSM_ARGS: &[LsmArg] = &[
         FIRST_DENTRY,
         &[0, 1],
     ),
-    // W2: `mmap_file(file, reqprot, prot, flags)`. One program, so one
-    // position each; any other prototype leaves the `av` hook unattached.
+    // `mmap_file(file, reqprot, prot, flags)`. One position each: any other
+    // prototype leaves the `av` and `foreign_code` hooks unattached.
     (
         "ARG_MMAP_FILE_PROT",
         "bpf_lsm_mmap_file",
@@ -356,6 +359,13 @@ pub const LSM_ARGS: &[LsmArg] = &[
         "bpf_lsm_mmap_file",
         ArgSel::Count,
         &[4],
+    ),
+    // `security_mmap_file(file, prot, flags)`: the protection as asked for.
+    (
+        "ARG_SEC_MMAP_FILE_PROT",
+        "security_mmap_file",
+        ArgSel::Named("prot"),
+        &[1],
     ),
 ];
 
@@ -1099,6 +1109,24 @@ mod tests {
         let moved = proto(&[("file", 1), ("prot", 1), ("flags", 1)]);
         let args = resolve_args(&moved, &table);
         assert_eq!(args.unresolved.len(), 2, "{:?}", args.unresolved);
+    }
+
+    /// What the foreign-code programs read: who owns a mapped file and who
+    /// may write it, and where the twin's `prot` is.
+    #[test]
+    fn foreign_code_reads_the_owner_the_mode_and_prot() {
+        for (global, member) in [("OFF_INODE_UID", "i_uid"), ("OFF_INODE_MODE", "i_mode")] {
+            assert!(
+                OFFSETS.contains(&(global, Need::Optional, &[&[("inode", member)]])),
+                "{global}"
+            );
+        }
+        assert!(LSM_ARGS.contains(&(
+            "ARG_SEC_MMAP_FILE_PROT",
+            "security_mmap_file",
+            ArgSel::Named("prot"),
+            &[1]
+        )));
     }
 
     #[test]
