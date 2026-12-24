@@ -1,6 +1,7 @@
 //! `tp_btf/sched_process_exit(p)`: one `RawExit` per process, at
 //! thread-group death (context RULING 6), then the process's
-//! `LINEAGE_BY_TGID` row is deleted. Task storage is freed with the task.
+//! `LINEAGE_BY_TGID` and `FOREIGN_CODE` rows are deleted. Task storage is
+//! freed with the task.
 //!
 //! `do_exit` decrements `signal->live` before this tracepoint fires, so
 //! `live == 0` means the exiting thread is the group's last (true on 5.14
@@ -11,7 +12,7 @@ use trueroot_common::{KIND_EXIT, RawExit, drop_idx};
 
 use crate::events::{fill_header, reserve};
 use crate::lineage::{EMPTY, lineage_get};
-use crate::maps::LINEAGE_BY_TGID;
+use crate::maps::{FOREIGN_CODE, LINEAGE_BY_TGID};
 use crate::offsets::{OFF_SIGNAL_LIVE, OFF_TASK_EXIT_CODE, OFF_TASK_SIGNAL, rd, tgid_of};
 
 /// # Safety
@@ -37,5 +38,7 @@ pub unsafe fn on_exit(ctx: &BtfTracePointContext) {
         }
         e.submit(0);
     }
-    let _ = LINEAGE_BY_TGID.remove(&tgid_of(t));
+    let tgid = tgid_of(t);
+    let _ = LINEAGE_BY_TGID.remove(&tgid);
+    let _ = FOREIGN_CODE.remove(&tgid);
 }

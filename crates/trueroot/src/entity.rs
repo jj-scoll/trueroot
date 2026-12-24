@@ -1135,7 +1135,10 @@ impl EntityCache {
             1 => Some(Mode::Enforce),
             _ => None,
         };
-        let effective = u8::try_from(m.effective).ok().and_then(Effective::from_raw);
+        let foreign_code = m.effective & trueroot_common::effective::EXCEPTION_VOID != 0;
+        let effective = u8::try_from(m.effective & !trueroot_common::effective::EXCEPTION_VOID)
+            .ok()
+            .and_then(Effective::from_raw);
         // Decode problems keep their text, prefixed so they stay
         // distinguishable from the normal reason set below.
         // 0 is what a program from before the hook field wrote: `file_open`.
@@ -1145,6 +1148,7 @@ impl EntityCache {
         lineage.opener = (m.opener != InodeKey { dev: 0, ino: 0 }).then(|| Opener {
             device: m.opener.dev.to_string(),
             inode: m.opener.ino.to_string(),
+            foreign_code,
         });
         let problem = if effective.is_none() {
             Some(format!("unknown effective value {}", m.effective))
@@ -1195,7 +1199,13 @@ impl EntityCache {
                     _ if m.action == trueroot_common::action::ALLOW => "allow",
                     Some(Effective::Denied) => "deny",
                     Some(Effective::AuditStaleHeartbeat) => "audit (stale heartbeat, fail-open)",
+                    Some(Effective::Excepted) => "excepted",
                     _ => "audit",
+                };
+                let by = if e == Some(Effective::Excepted) {
+                    "from"
+                } else {
+                    "by"
                 };
                 let mode = if lineage.mode == Some(Mode::Enforce) {
                     "enforce"
@@ -1203,7 +1213,13 @@ impl EntityCache {
                     "audit"
                 };
                 let class = lineage.object_class.as_deref().unwrap_or_default();
-                format!("{decision} by rule {rule_id} on class {class}; mode {mode}")
+                let void = if foreign_code {
+                    "; its exception is void: the process mapped code from a file that not only \
+                     root can write"
+                } else {
+                    ""
+                };
+                format!("{decision} {by} rule {rule_id} on class {class}; mode {mode}{void}")
             }
         });
         let ts = self.stamp(clock, h.ts_boot_ns);
