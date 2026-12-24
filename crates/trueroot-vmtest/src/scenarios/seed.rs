@@ -21,6 +21,7 @@ use super::lineage::{
     AGENT, CATALOGUE, exec_by_pid, install_fixtures, origin_kind, show, spawn_gated, tags,
 };
 use super::loader::{READY, fresh, print_log, start_ready};
+use super::prevention::Sleepers;
 use super::{Scenario, T2_LEGS};
 use crate::ctx::{Ctx, DaemonGuard, PIN_ROOT, losses_text, wait_until};
 
@@ -453,28 +454,61 @@ fn restart_protects_the_daemon_while_it_seeds(ctx: &Ctx) -> Result<()> {
 
 /// On a first start nothing follows the daemon to another cgroup until the
 /// programs that load after seeding are attached. A move before that must not
-/// leave the guard on the cgroup it came from.
+/// leave the guard on the cgroup it came from. The move can take longer than
+/// all of an idle VM's seeding, so the daemon has a hundredth of a CPU
+/// meanwhile. The limit is on the parent of both cgroups: it holds through the
+/// move, and is all that is left to write once the daemon seeds.
 fn daemon_moved_while_it_seeds(ctx: &Ctx) -> Result<()> {
-    const CGROUP: &str = "/sys/fs/cgroup/trueroot-seed";
+    const ROOT: &str = "/sys/fs/cgroup";
+    const SLOW: &str = "/sys/fs/cgroup/trueroot-seed";
+    let [from, to] = ["from", "to"].map(|name| format!("{SLOW}/{name}"));
+    let max = format!("{SLOW}/cpu.max");
+    let own = fs::read_to_string("/proc/self/cgroup")?;
+    let home = own.lines().find_map(|l| l.strip_prefix("0::"));
+    let home = format!("{ROOT}{}", home.context("no cgroup v2")?);
+    let enter = |cgroup: &str, pid: u32| {
+        fs::write(format!("{cgroup}/cgroup.procs"), pid.to_string())
+            .with_context(|| format!("moving {pid} to {cgroup}"))
+    };
     install_fixtures()?;
     ctx.install_test_catalogue(CATALOGUE);
+    fs::write(format!("{ROOT}/cgroup.subtree_control"), "+cpu")?;
+    let sleepers = Sleepers::new(300)?;
     for start in 1..=10 {
         fresh()?;
-        fs::create_dir_all(CGROUP)?;
+        fs::create_dir_all(&from)?;
+        fs::create_dir_all(&to)?;
+        // A run that failed can have left its limit.
+        fs::write(&max, "max 100000")?;
+        // The daemon starts in the cgroup of its parent, this process.
+        enter(&from, std::process::id())?;
         let d = ctx.start_daemon_with("", &[]);
+        enter(&home, std::process::id())?;
         until_recording()?;
+        fs::write(&max, "1000 100000")?;
         let before = slot(maps::DAEMON_CGROUP, 0);
-        fs::write(format!("{CGROUP}/cgroup.procs"), d.pid().to_string())?;
+        let began = Instant::now();
+        enter(&to, d.pid())?;
+        let took = began.elapsed();
         let seeding = recording();
+        fs::write(&max, "max 100000")?;
         let status = ctx.wait_status(d.pid(), Duration::from_secs(60))?;
         let after = slot(maps::DAEMON_CGROUP, 0);
-        let want = fs::metadata(CGROUP)?.ino();
+        let (old, want) = (fs::metadata(&from)?.ino(), fs::metadata(&to)?.ino());
         drop(d);
-        fs::remove_dir(CGROUP).with_context(|| format!("removing {CGROUP}"))?;
-        println!("start {start}: seeding {seeding}, {before:?} -> {after:?}, want {want}");
+        for cgroup in [from.as_str(), &to, SLOW] {
+            fs::remove_dir(cgroup).with_context(|| format!("removing {cgroup}"))?;
+        }
+        println!(
+            "start {start}: seeding {seeding} after a move of {took:?}, \
+             {before:?} -> {after:?}, want {old} -> {want}"
+        );
         ensure!(after == Some(want), "the guard is on {after:?}, not {want}");
         if seeding {
+            // Else nothing was written before the move that it made wrong.
+            ensure!(before == Some(old), "before the move: {before:?}");
             all_loaded(ctx, &status)?;
+            drop(sleepers);
             return fresh();
         }
     }

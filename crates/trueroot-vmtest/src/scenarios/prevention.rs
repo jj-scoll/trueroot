@@ -5121,10 +5121,10 @@ fn stale_heartbeat_fails_open_w1(ctx: &Ctx) -> Result<()> {
 }
 
 /// Sleeping processes, for seeding to look at. Killed on drop.
-struct Sleepers(Vec<std::process::Child>);
+pub(super) struct Sleepers(Vec<std::process::Child>);
 
 impl Sleepers {
-    fn new(n: usize) -> Result<Self> {
+    pub(super) fn new(n: usize) -> Result<Self> {
         let mut all = Self(Vec::new());
         for _ in 0..n {
             let child = std::process::Command::new("sleep").arg("600").spawn();
