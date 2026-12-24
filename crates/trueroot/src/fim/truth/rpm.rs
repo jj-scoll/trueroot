@@ -209,18 +209,39 @@ impl Rpm {
         }
         let int = |tag, idx, default| h.or_absent(tag, h.int32(tag, idx), default);
         let digest = h.string(TAG_FILEDIGESTS, idx);
-        let (Some(flags), Some(verify), Some(digest), Some(algo)) = (
-            int(TAG_FILEFLAGS, idx, 0),
-            int(TAG_FILEVERIFYFLAGS, idx, !0),
+        let flags = int(TAG_FILEFLAGS, idx, 0);
+        let verify = int(TAG_FILEVERIFYFLAGS, idx, !0);
+        let (Some(digest), Some(algo)) = (
             h.or_absent(TAG_FILEDIGESTS, digest, b""),
             int(TAG_FILEDIGESTALGO, 0, ALGO_MD5),
         ) else {
             return bad();
         };
+        let damaged = flags.is_none() || verify.is_none();
+        let (flags, verify) = (flags.unwrap_or(0), verify.unwrap_or(!0));
+        let answer = self.compare(flags, verify, digest, algo, h.nevra(), new);
+        // Damaged flags do not hide a difference from a sound digest. Any
+        // other answer needs them.
+        if damaged && !matches!(answer, TruthAnswer::Mismatch(_)) {
+            return bad();
+        }
+        answer
+    }
+
+    /// What a file's flags and digest say about its new state.
+    fn compare(
+        &self,
+        flags: u32,
+        verify: u32,
+        digest: &[u8],
+        algo: u32,
+        nevra: Option<String>,
+        new: &FimState,
+    ) -> TruthAnswer {
         if flags & FLAG_GHOST != 0 || digest.is_empty() {
             return TruthAnswer::Unknown;
         }
-        let truth = truth_of(self, h.nevra());
+        let truth = truth_of(self, nevra);
         if algo != ALGO_SHA256 {
             return TruthAnswer::Owned(truth);
         }
@@ -681,7 +702,8 @@ mod tests {
     }
 
     /// A tag that is there and points outside the data is damage, not a
-    /// file without that tag.
+    /// file without that tag. Damaged flags still leave a digest to compare:
+    /// they do not hide content that differs from it.
     #[test]
     fn rpm_tag_outside_the_header_is_unavailable() {
         let verified = File {
@@ -709,12 +731,61 @@ mod tests {
                     &d.path().join("var/lib/rpm/rpmdb.sqlite"),
                     &[(blob, &["tool"])],
                 );
-                let a = ask(&rpm(d.path()), "/usr/bin/tool", &file(OTHER));
+                let s = rpm(d.path());
+                let a = ask(&s, "/usr/bin/tool", &file(ABC));
                 assert!(
                     matches!(a, TruthAnswer::Unavailable(_)),
                     "tag {tag} at {offset}: {a:?}"
                 );
+                let a = ask(&s, "/usr/bin/tool", &file(OTHER));
+                if matches!(tag, TAG_FILEFLAGS | TAG_FILEVERIFYFLAGS) {
+                    assert_eq!(
+                        a,
+                        TruthAnswer::Mismatch(truth("tool")),
+                        "tag {tag} at {offset}"
+                    );
+                } else {
+                    assert!(
+                        matches!(a, TruthAnswer::Unavailable(_)),
+                        "tag {tag} at {offset}: {a:?}"
+                    );
+                }
             }
+        }
+    }
+
+    /// One flags tag is damaged and the other says new content is expected:
+    /// not a mismatch.
+    #[test]
+    fn rpm_damaged_flags_keep_what_the_other_flag_excuses() {
+        for (damaged, flags, verify) in [
+            (TAG_FILEFLAGS, 0, !VERIFY_FILEDIGEST),
+            (TAG_FILEVERIFYFLAGS, FLAG_CONFIG, VERIFY_FILEDIGEST),
+            (TAG_FILEVERIFYFLAGS, FLAG_GHOST, VERIFY_FILEDIGEST),
+        ] {
+            let mut blob = package(
+                "tool",
+                Some(8),
+                &[File {
+                    verify,
+                    ..f("/etc/", "tool", ABC, flags)
+                }],
+            );
+            let entry = (8..)
+                .step_by(16)
+                .find(|at| be32(&blob, *at) == Some(damaged))
+                .unwrap();
+            blob[entry + 8..entry + 12].copy_from_slice(&u32::MAX.to_be_bytes());
+            let d = tempfile::tempdir().unwrap();
+            rpmdb(
+                &d.path().join("var/lib/rpm/rpmdb.sqlite"),
+                &[(blob, &["tool"])],
+            );
+            let a = ask(&rpm(d.path()), "/etc/tool", &file(OTHER));
+            assert!(
+                matches!(a, TruthAnswer::Unavailable(_)),
+                "tag {damaged}: {a:?}"
+            );
         }
     }
 
