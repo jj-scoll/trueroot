@@ -34,6 +34,7 @@ pub mod redact;
 pub mod replay;
 pub mod resources;
 pub mod response;
+pub mod ring_merge;
 pub mod ring_seq;
 pub mod secure;
 pub mod seed;
