@@ -272,6 +272,8 @@ pub struct EcsLimits {
     pub burst_bytes: u64,
     pub reopen_every: Duration,
     pub full_sweep_every: Duration,
+    /// How often a write looks for chunks past their retention.
+    pub sweep_every: Duration,
 }
 
 /// Three missed one-second heartbeats.
@@ -493,6 +495,7 @@ impl Config {
             burst_bytes,
             reopen_every: Duration::from_secs(5),
             full_sweep_every: Duration::from_secs(2),
+            sweep_every: Duration::from_secs(300),
         }
     }
 
@@ -523,6 +526,7 @@ impl Config {
             burst_bytes,
             reopen_every: Duration::from_secs(5),
             full_sweep_every: Duration::from_secs(2),
+            sweep_every: Duration::from_secs(300),
         }
     }
 

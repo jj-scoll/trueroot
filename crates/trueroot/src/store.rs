@@ -22,7 +22,8 @@
 //!
 //! [`Store::retention_sweep`] deletes whole day files, oldest first: those past
 //! `retention_days`, then as many as the size limit asks for. Today's file is
-//! never deleted.
+//! never deleted. The first hour after a start or a step of the wall clock
+//! nothing is deleted for its age (see [`RetentionClock`]).
 //!
 //! # Size limit
 //!
@@ -68,11 +69,11 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use jiff::{Timestamp, civil::Date, tz::TimeZone};
+use jiff::{Timestamp, civil::Date};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use trueroot_events::{EntityId, Event, EventId, Tag};
 
-use crate::clock::Clock;
+use crate::clock::{Clock, RetentionClock, day_of, past_retention};
 
 const SCHEMA: &str = include_str!("store/schema.sql");
 
@@ -170,10 +171,6 @@ fn alert_sql() -> String {
     )
 }
 
-fn day_of(ts: Timestamp) -> Date {
-    TimeZone::UTC.to_datetime(ts).date()
-}
-
 fn ts_ns(ts: Timestamp) -> i64 {
     // i64 nanoseconds cover years 1677..2262.
     ts.as_nanosecond() as i64
@@ -220,12 +217,10 @@ fn fs_full(dir: &Path) -> bool {
 /// older than retention would otherwise create a file the sweep deletes (or
 /// never deletes) behind the producer's back.
 fn clamp_day(day: Option<Date>, today: Date, retention_days: u32) -> Date {
-    let oldest = today
-        .checked_sub(jiff::Span::new().days(i64::from(retention_days)))
-        .unwrap_or(today);
-    // Older than retention goes to *today*, not `oldest`: the oldest retained
-    // file is the first one the size cap evicts.
-    day.filter(|d| *d >= oldest).map_or(today, |d| d.min(today))
+    // Older than retention goes to *today*, not to the oldest retained file:
+    // that is the first one the size cap evicts.
+    day.filter(|d| !past_retention(*d, today, retention_days))
+        .map_or(today, |d| d.min(today))
 }
 
 #[derive(Default)]
@@ -247,6 +242,7 @@ struct Shared {
     dropped_alerts: AtomicU64,
     dropped_coverage: AtomicU64,
     evicted_alerts: AtomicU64,
+    days_deleted: AtomicU64,
     degraded: AtomicBool,
     /// Writer batches that panicked. Non-zero means events were lost and the
     /// daemon should report the store as unhealthy.
@@ -285,6 +281,7 @@ struct Open {
     /// Event ids from here up hold no telemetry in the open file, so the next
     /// [`purge_telemetry`] starts below. `None`: not known.
     purged_to: Option<String>,
+    ages: RetentionClock,
 }
 
 impl Open {
@@ -381,6 +378,11 @@ impl StoreHandle {
         self.shared.evicted_alerts.load(Ordering::Relaxed)
     }
 
+    /// Day files deleted, for their age or to make room.
+    pub fn days_deleted(&self) -> u64 {
+        self.shared.days_deleted.load(Ordering::Relaxed)
+    }
+
     /// See `Store::store_degraded`.
     pub fn store_degraded(&self) -> bool {
         self.shared.degraded.load(Ordering::Relaxed)
@@ -444,6 +446,7 @@ impl Store {
             dropped_alerts: AtomicU64::new(0),
             dropped_coverage: AtomicU64::new(0),
             evicted_alerts: AtomicU64::new(0),
+            days_deleted: AtomicU64::new(0),
             degraded: AtomicBool::new(false),
             writer_failures: AtomicU64::new(0),
         });
@@ -451,6 +454,7 @@ impl Store {
             file: Some((today, conn)),
             closed: 0,
             purged_to: None,
+            ages: RetentionClock::new(clock.clone(), "store"),
         };
         open.recount(&cfg.dir);
         let inner = Arc::new(Inner {
@@ -492,6 +496,11 @@ impl Store {
     /// See [`StoreHandle::evicted_alerts`].
     pub fn evicted_alerts(&self) -> u64 {
         self.handle().evicted_alerts()
+    }
+
+    /// See [`StoreHandle::days_deleted`].
+    pub fn days_deleted(&self) -> u64 {
+        self.handle().days_deleted()
     }
 
     /// True while telemetry writes are stopped, by the size limit or a full
@@ -1052,7 +1061,7 @@ impl Inner {
     /// day file was opened.
     fn write_batch(&self, batch: &[Event]) -> bool {
         let mut opened_new = false;
-        let today = day_of(self.clock.now_utc());
+        let today = lock(&self.open).ages.today();
         let retention = self.cfg.retention_days;
         // A past day whose file is gone (evicted, or never written) is not
         // re-created: it would be the oldest file and the next sweep would
@@ -1255,13 +1264,14 @@ impl Inner {
             open.truncate_wal();
         }
         days.sort_unstable_by_key(|(d, _)| (*d > today, *d));
+        let expired = self.expired_days(open);
         let mut deleted = Vec::new();
         for (day, bytes) in days {
             if open.bytes(dir) < limit {
                 break;
             }
             // A file past its retention goes anyway; that is no loss.
-            let alerts = if self.expired(day, today) {
+            let alerts = if expired.contains(&day) {
                 Ok(0)
             } else {
                 stored_alerts(dir, day)
@@ -1274,7 +1284,7 @@ impl Inner {
                     Err(e) => format!("alerts included but not counted: {e}"),
                 }
             );
-            deleted.push(remove_day(dir, day)?);
+            deleted.push(self.delete_day(day)?);
             self.shared
                 .evicted_alerts
                 .fetch_add(alerts.unwrap_or(0), Ordering::Relaxed);
@@ -1283,11 +1293,21 @@ impl Inner {
         Ok(deleted)
     }
 
-    /// Whether `retention_days` alone is reason to delete this day's file.
-    fn expired(&self, day: Date, today: Date) -> bool {
-        today
-            .since(day)
-            .is_ok_and(|age| i64::from(age.get_days()) > i64::from(self.cfg.retention_days))
+    /// The days whose files `retention_days` alone is reason to delete.
+    fn expired_days(&self, open: &mut Open) -> Vec<Date> {
+        let expired = open.ages.expired(self.cfg.retention_days);
+        list_days(&self.cfg.dir)
+            .into_iter()
+            .map(|(d, _)| d)
+            .filter(|d| expired(*d))
+            .collect()
+    }
+
+    /// Deletes and counts one day file. The caller logs why.
+    fn delete_day(&self, day: Date) -> Result<PathBuf> {
+        let path = remove_day(&self.cfg.dir, day)?;
+        self.shared.days_deleted.fetch_add(1, Ordering::Relaxed);
+        Ok(path)
     }
 
     fn evict_or_log(&self, open: &mut Open, limit: u64) {
@@ -1305,12 +1325,12 @@ impl Inner {
             open.file = None;
         }
         let mut deleted = Vec::new();
-        for (day, _) in list_days(dir) {
-            // Sorted ascending: everything after this is younger.
-            if !self.expired(day, today) {
-                break;
-            }
-            deleted.push(remove_day(dir, day)?);
+        for day in self.expired_days(open) {
+            log::info!(
+                "store: deleting {day}, older than retention_days = {}",
+                self.cfg.retention_days
+            );
+            deleted.push(self.delete_day(day)?);
         }
         open.recount(dir);
         if !self.shared.degraded.load(Ordering::Relaxed) {

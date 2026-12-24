@@ -1,4 +1,4 @@
-use std::{path::Path, sync::Arc};
+use std::{path::Path, sync::Arc, time::Duration};
 
 use jiff::{SignedDuration, Timestamp};
 use trueroot::{
@@ -1089,4 +1089,211 @@ fn evicted_alerts_in_a_leftover_wal_are_counted() {
     assert!(day("2026-11-20", "-wal").metadata().unwrap().len() > 0);
     assert_eq!(f.store.retention_sweep().unwrap().len(), 1);
     assert_eq!(f.store.evicted_alerts(), 3);
+}
+
+const HOUR: Duration = Duration::from_secs(3600);
+const DAY: Duration = Duration::from_secs(24 * 3600);
+
+/// A store that was in use on the 24th and starts again on the 25th, on a
+/// clock that has boot time too. Returns the alert of the 24th.
+fn restarted(retention_days: u32) -> (Fixture, EventId) {
+    let f = fixture_with(AT, retention_days, u64::MAX);
+    let id = store_alert(&f);
+    let clock = Arc::new(FakeClock::booted(ts("2026-11-25T10:00:00Z")));
+    (reopen(Fixture { clock, ..f }, retention_days, u64::MAX), id)
+}
+
+/// Stores one alert stamped with the clock's time.
+fn store_alert(f: &Fixture) -> EventId {
+    let e = alert_at(f.clock.now_utc(), 7);
+    let id = e.event.id;
+    assert_eq!(f.store.handle().submit(e), SubmitResult::Queued);
+    f.store.flush();
+    id
+}
+
+/// Steps the wall clock by `days` and stores an alert there, which opens that
+/// day's file and sweeps.
+fn step(f: &Fixture, days: i64) -> EventId {
+    f.clock
+        .set(f.clock.now_utc() + SignedDuration::from_hours(24 * days));
+    let id = store_alert(f);
+    f.store.retention_sweep().unwrap();
+    id
+}
+
+fn has(f: &Fixture, id: &EventId) -> bool {
+    f.store.get_event(id).is_some()
+}
+
+#[test]
+fn a_clock_step_there_and_back_deletes_nothing() {
+    for days in [32, -32] {
+        let (f, yesterday) = restarted(30);
+        let now = store_alert(&f);
+        f.clock.advance(2 * HOUR);
+        f.store.retention_sweep().unwrap();
+
+        let during = step(&f, days);
+        f.clock.advance(Duration::from_secs(5));
+        let back = step(&f, -days);
+        for _ in 0..4 {
+            f.clock.advance(HOUR);
+            f.store.retention_sweep().unwrap();
+        }
+        assert_eq!(f.store.days_deleted(), 0, "{days}");
+        for id in [yesterday, now, during, back] {
+            assert!(has(&f, &id), "{days}");
+        }
+    }
+}
+
+/// A clock that was wrong and is set right: what was stored since the start
+/// under the old date is kept, older files go once the new time has lasted.
+#[test]
+fn a_clock_step_for_good_ages_out_only_what_is_old() {
+    let (f, yesterday) = restarted(30);
+    let now = store_alert(&f);
+    step(&f, 40);
+    f.clock.advance(HOUR - Duration::from_secs(1));
+    f.store.retention_sweep().unwrap();
+    assert!(has(&f, &yesterday), "kept for the first hour");
+
+    f.clock.advance(Duration::from_secs(1));
+    assert_eq!(f.store.retention_sweep().unwrap().len(), 1);
+    assert_eq!(f.store.days_deleted(), 1);
+    assert!(!has(&f, &yesterday));
+    assert!(has(&f, &now), "an hour old, whatever its date");
+
+    f.clock.advance(31 * DAY);
+    f.store.retention_sweep().unwrap();
+    assert!(!has(&f, &now), "31 days old");
+}
+
+/// Started while the clock is wrong, which nothing in the daemon can see.
+#[test]
+fn a_start_during_a_clock_step_deletes_nothing() {
+    let f = fixture(AT);
+    let id = store_alert(&f);
+    let clock = Arc::new(FakeClock::booted(ts("2027-01-24T10:00:00Z")));
+    let f = reopen(Fixture { clock, ..f }, 30, u64::MAX);
+    step(&f, 0);
+    f.clock.advance(Duration::from_secs(1800));
+    step(&f, -61);
+    f.clock.advance(2 * HOUR);
+    f.store.retention_sweep().unwrap();
+    assert_eq!(f.store.days_deleted(), 0);
+    assert!(has(&f, &id));
+}
+
+#[test]
+fn a_start_after_weeks_off_ages_out_after_an_hour() {
+    let f = fixture(AT);
+    let id = store_alert(&f);
+    let clock = Arc::new(FakeClock::booted(ts("2027-01-24T10:00:00Z")));
+    let f = reopen(Fixture { clock, ..f }, 30, u64::MAX);
+    assert!(f.store.retention_sweep().unwrap().is_empty());
+    f.clock.advance(HOUR);
+    assert_eq!(f.store.retention_sweep().unwrap().len(), 1);
+    assert_eq!(f.store.days_deleted(), 1);
+    assert!(!has(&f, &id));
+}
+
+#[test]
+fn files_age_out_on_time_on_a_host_suspended_every_night() {
+    let (f, yesterday) = restarted(3);
+    let now = store_alert(&f);
+    for _ in 0..3 {
+        assert!(f.store.retention_sweep().unwrap().is_empty());
+        f.clock.advance(12 * HOUR);
+        f.store.retention_sweep().unwrap();
+        f.clock.suspend(12 * HOUR);
+    }
+    // The 28th: the 24th is four days back.
+    assert_eq!(f.store.retention_sweep().unwrap().len(), 1);
+    assert!(!has(&f, &yesterday) && has(&f, &now));
+
+    f.clock.advance(40 * DAY);
+    assert_eq!(f.store.retention_sweep().unwrap().len(), 1);
+    assert!(!has(&f, &now));
+    assert_eq!(f.store.days_deleted(), 2);
+}
+
+/// After a suspend the kernel can set both clocks ahead by what the RTC says,
+/// so a wrong RTC does not show as a step between them.
+#[test]
+fn a_resume_with_a_wrong_rtc_deletes_nothing() {
+    let (f, yesterday) = restarted(30);
+    let now = store_alert(&f);
+    f.clock.advance(2 * HOUR);
+    f.store.retention_sweep().unwrap();
+
+    f.clock.suspend(40 * DAY);
+    f.store.retention_sweep().unwrap();
+    f.clock.advance(HOUR / 2);
+    step(&f, -40);
+    f.clock.advance(HOUR);
+    f.store.retention_sweep().unwrap();
+    assert_eq!(f.store.days_deleted(), 0);
+    assert!(has(&f, &yesterday) && has(&f, &now));
+}
+
+#[test]
+fn files_age_out_an_hour_after_a_long_suspend() {
+    let (f, yesterday) = restarted(30);
+    f.clock.advance(2 * HOUR);
+    f.store.retention_sweep().unwrap();
+    f.clock.suspend(40 * DAY);
+    assert!(f.store.retention_sweep().unwrap().is_empty());
+    f.clock.advance(HOUR);
+    f.store.retention_sweep().unwrap();
+    assert!(!has(&f, &yesterday));
+}
+
+/// Two steps, each too small to be one, across the midnight that ages a file
+/// out.
+#[test]
+fn small_clock_steps_add_up() {
+    let (f, yesterday) = restarted(3);
+    // To the 27th, 23:59.
+    f.clock.advance(62 * HOUR - Duration::from_secs(60));
+    for _ in 0..2 {
+        assert!(f.store.retention_sweep().unwrap().is_empty());
+        f.clock
+            .set(f.clock.now_utc() + SignedDuration::from_secs(40));
+    }
+    assert!(f.store.retention_sweep().unwrap().is_empty());
+    assert!(has(&f, &yesterday));
+    f.clock.advance(HOUR);
+    assert_eq!(f.store.retention_sweep().unwrap().len(), 1);
+}
+
+/// The size limit still deletes during a step. What it takes is recent, not
+/// expired, and counted so.
+#[test]
+fn alerts_evicted_during_a_clock_step_are_counted() {
+    let f = fixture(AT);
+    alerts(&f, 3);
+    f.store.flush();
+    let clock = Arc::new(FakeClock::booted(ts("2026-11-25T10:00:00Z")));
+    let f = reopen(Fixture { clock, ..f }, 30, 1);
+    f.clock.set(ts("2027-01-24T10:00:00Z"));
+    f.store.retention_sweep().unwrap();
+    assert_eq!(f.store.evicted_alerts(), 3);
+    assert!(f.store.days_deleted() >= 1);
+}
+
+/// "For ever", written as a number of days larger than a calendar has.
+#[test]
+fn an_event_is_stored_with_a_large_retention() {
+    for days in [7_304_485, u32::MAX] {
+        let f = fixture_with(AT, days, u64::MAX);
+        let old = alert_at(ts("2020-01-01T10:00:00Z"), 1);
+        f.store.handle().submit(old.clone());
+        let id = store_alert(&f);
+        f.store.retention_sweep().unwrap();
+        assert_eq!(f.store.writer_failures(), 0);
+        assert!(has(&f, &id));
+        assert_eq!(f.store.get_event(&old.event.id), Some(old));
+    }
 }
