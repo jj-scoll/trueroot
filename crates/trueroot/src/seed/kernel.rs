@@ -89,15 +89,13 @@ const CMDLINE_MAX: usize = 128 << 10;
 
 /// The first [`ARGS`] arguments in the `/proc/<pid>/cmdline` text `r`. One that
 /// is longer than any key stays so, but is not kept whole.
-fn head_args(r: impl io::Read) -> Vec<Vec<u8>> {
+fn head_args(r: impl io::Read) -> io::Result<Vec<Vec<u8>>> {
     let mut r = BufReader::new(r.take(CMDLINE_MAX as u64));
     let mut argv = Vec::new();
     while argv.len() < ARGS {
         let mut arg = Vec::new();
-        match r.read_until(0, &mut arg) {
-            Ok(0) => break,
-            Ok(_) => {}
-            Err(_) => return Vec::new(),
+        if r.read_until(0, &mut arg)? == 0 {
+            break;
         }
         if arg.last() == Some(&0) {
             arg.pop();
@@ -109,7 +107,7 @@ fn head_args(r: impl io::Read) -> Vec<Vec<u8>> {
         arg.shrink_to_fit();
         argv.push(arg);
     }
-    argv
+    Ok(argv)
 }
 
 /// How often a process is read before it counts as one that execs all the
@@ -146,11 +144,11 @@ fn read_once(proc: &Procfs, mounts: &Mounts, id: Id) -> (Read, bool) {
     let path = first.strip_suffix(b" (deleted)").unwrap_or(&first).to_vec();
     let name = path.rsplit(|&b| b == b'/').next().unwrap_or_default();
     let exe = proc.exe_key(pid, &file("exe"), mounts).ok();
-    let argv = proc
-        .open(pid, &file("cmdline"))
-        .map_or_else(|_| Vec::new(), head_args);
-    let cgroup = proc.read(pid, &file("cgroup")).ok();
-    let cgroup = cgroup.as_deref().and_then(unified_cgroup);
+    let argv = proc.open(pid, &file("cmdline")).and_then(head_args);
+    let cgroup = proc.read(pid, &file("cgroup"));
+    // Without either a match can be missed.
+    let whole = argv.is_ok() && cgroup.is_ok();
+    let cgroup = cgroup.as_deref().ok().and_then(unified_cgroup);
     // A process that was killed meanwhile may have had no `cmdline` any more.
     let last = proc.exe_path(pid, &file("exe"));
     let same = last.as_ref().is_ok_and(|last| *last == first);
@@ -164,9 +162,9 @@ fn read_once(proc: &Procfs, mounts: &Mounts, id: Id) -> (Read, bool) {
         start_ticks: id.start_ticks,
         exe,
         exe_name: name.to_vec(),
-        argv,
+        argv: argv.unwrap_or_default(),
         cgroup: cgroup.unwrap_or_default().to_vec(),
-        exe_path: if same { path } else { Vec::new() },
+        exe_path: if same && whole { path } else { Vec::new() },
         read_ns,
         image_ns,
     };
@@ -225,10 +223,11 @@ impl<'a, 'b> Kernel<'a, 'b> {
         live(&self.proc, id)
     }
 
-    fn open(&self, id: Id) -> Option<OwnedFd> {
-        let pidfd = pidfd_open(id.tgid).ok()?;
+    /// `None` when it is gone.
+    fn open(&self, id: Id) -> Option<io::Result<OwnedFd>> {
+        let pidfd = pidfd_open(id.tgid);
         // The pidfd names whatever has this pid now: make sure it is still
-        // the process that was read.
+        // the process that was read. If it is, an error is not its end.
         self.live(id).map(|_| pidfd)
     }
 
@@ -264,8 +263,13 @@ impl<'a, 'b> Kernel<'a, 'b> {
     }
 
     fn put(&mut self, id: Id, l: &TaskLineage, from: Option<&TaskLineage>) -> Put {
-        let Some(pidfd) = self.open(id) else {
-            return Put::Gone;
+        let pidfd = match self.open(id) {
+            None => return Put::Gone,
+            Some(Ok(pidfd)) => pidfd,
+            Some(Err(e)) => {
+                log::warn!("seed: opening {}: {e}", id.tgid);
+                return Put::Failed;
+            }
         };
         let fd = pidfd.as_raw_fd();
         let flags = match from {
@@ -359,8 +363,8 @@ impl World for Kernel<'_, '_> {
     }
 
     fn holds(&self, id: Id) -> bool {
-        self.open(id)
-            .is_none_or(|fd| !matches!(self.maps.task.get(fd.as_raw_fd()), Ok(None)))
+        let pidfd = self.open(id).and_then(Result::ok);
+        pidfd.is_none_or(|fd| !matches!(self.maps.task.get(fd.as_raw_fd()), Ok(None)))
     }
 }
 
@@ -545,26 +549,27 @@ mod tests {
     /// key. No more is read, however long the command line is.
     #[test]
     fn a_command_line_is_read_as_far_as_the_matches_look() {
+        let head_args = |r: &mut dyn io::Read| head_args(r).unwrap();
         assert_eq!(
-            head_args(&b"node\0\0cli.js\0"[..]),
+            head_args(&mut &b"node\0\0cli.js\0"[..]),
             [&b"node"[..], b"", b"cli.js"]
         );
-        assert_eq!(head_args(&b"a title"[..]), [b"a title"]);
-        assert_eq!(head_args(&b""[..]), Vec::<Vec<u8>>::new());
+        assert_eq!(head_args(&mut &b"a title"[..]), [b"a title"]);
+        assert_eq!(head_args(&mut &b""[..]), Vec::<Vec<u8>>::new());
 
         let size = |argv: Vec<Vec<u8>>| argv.iter().map(|a| a.len() + 1).sum::<usize>();
         let long = [vec![b'a'; 1000], b"\0cli.js\0".to_vec()].concat();
-        let argv = head_args(&long[..]);
+        let argv = head_args(&mut &long[..]);
         assert_eq!(argv[1], b"cli.js");
         let node = trueroot_common::interp::NODE;
         assert_eq!(catalogue::arg_key(node, &argv[0]), None, "too long");
         for byte in [b'a', 0] {
-            let endless = io::repeat(byte).take(64 << 20);
-            assert!(size(head_args(endless)) < 1000);
+            let mut endless = io::repeat(byte).take(64 << 20);
+            assert!(size(head_args(&mut endless)) < 1000);
         }
         // Cut in the middle, an argument could pass for another one.
         let cut = [vec![b'a'; CMDLINE_MAX - 4], b"\0cli.js\0".to_vec()].concat();
-        assert_eq!(head_args(&cut[..]).len(), 1);
+        assert_eq!(head_args(&mut &cut[..]).len(), 1);
     }
 
     #[test]
@@ -592,8 +597,6 @@ mod tests {
         let got = argv();
         assert_eq!(got.len(), ARGS);
         assert_eq!(got[..2], [&b"node"[..], b"cli.js"]);
-        std::fs::remove_file(dir.join("cmdline")).unwrap();
-        assert!(argv().is_empty(), "one that cannot be read has none");
     }
 
     #[test]
@@ -674,6 +677,35 @@ mod tests {
         exec.join().unwrap();
         assert_eq!(p.argv, [&b"cat"[..], b"cli.js"]);
         assert_eq!(String::from_utf8_lossy(&p.exe_path), "/bin/cat");
+    }
+
+    /// Without them a match can be missed: it is read again, and counted when
+    /// that fails too.
+    #[test]
+    fn a_process_without_its_arguments_or_cgroup_does_not_count_as_read() {
+        for lacks in ["cmdline", "cgroup"] {
+            let root = tempfile::tempdir().unwrap();
+            let dir = root.path().join("5");
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(dir.join("stat"), line(5, "node", "S", 0, 1)).unwrap();
+            std::fs::write(dir.join("cgroup"), "0::/a\n").unwrap();
+            std::fs::write(dir.join("cmdline"), "node\0").unwrap();
+            std::os::unix::fs::symlink("/bin/node", dir.join("exe")).unwrap();
+            let id = Id {
+                tgid: 5,
+                start_ticks: 4242,
+            };
+            let exe = || {
+                let proc = Procfs::under(root.path()).unwrap();
+                match read(&proc, &Mounts::read().unwrap(), id) {
+                    Read::Proc(p) => String::from_utf8(p.exe_path).unwrap(),
+                    _ => panic!("not read"),
+                }
+            };
+            assert_eq!(exe(), "/bin/node");
+            std::fs::remove_file(dir.join(lacks)).unwrap();
+            assert_eq!(exe(), "", "without {lacks}");
+        }
     }
 
     /// Another process's directory mounted over this one's.
