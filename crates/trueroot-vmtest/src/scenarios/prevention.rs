@@ -2659,6 +2659,8 @@ const DEFAULT_CLASSES: &[&str] = &[
     "persist.repo-hooks",
     "persist.repo-tools",
     "persist.repo-settings",
+    "kernel.helper",
+    "kernel.mac",
     "web.appcfg",
     "exec.web-deny",
     "exec.web-loader",
