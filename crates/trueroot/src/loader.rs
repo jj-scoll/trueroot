@@ -30,6 +30,7 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use aya::maps::{Array, MapData, MapError};
 use aya::programs::links::FdLink;
@@ -38,7 +39,7 @@ use aya::programs::{
     Lsm, ProgramError,
 };
 use aya::{Btf, BtfError, Ebpf, EbpfError, EbpfLoader};
-use trueroot_common::{DAEMON_CGROUP_LEVELS, config_idx, maps};
+use trueroot_common::{DAEMON_CGROUP_LEVELS, SelfId, config_idx, maps, self_kind};
 use trueroot_events::Tamper;
 
 use crate::btf;
@@ -48,6 +49,7 @@ use crate::heartbeat::Heartbeat;
 use crate::integrity;
 use crate::probe::{AttachKind, Tier};
 use crate::seed;
+use crate::self_ids::{self, SelfIds};
 use crate::status::{GuardStatus, SelfProtStatus};
 
 pub const PIN_ROOT: &str = "/sys/fs/bpf/trueroot";
@@ -1749,9 +1751,12 @@ impl Loaded {
 const BPF_PROG_LOAD: libc::c_long = 5;
 const BPF_OBJ_PIN: libc::c_long = 6;
 const BPF_OBJ_GET: libc::c_long = 7;
+const BPF_PROG_GET_NEXT_ID: libc::c_long = 11;
+const BPF_MAP_GET_NEXT_ID: libc::c_long = 12;
 const BPF_OBJ_GET_INFO_BY_FD: libc::c_long = 15;
 const BPF_RAW_TRACEPOINT_OPEN: libc::c_long = 17;
 const BPF_LINK_GET_FD_BY_ID: libc::c_long = 30;
+const BPF_LINK_GET_NEXT_ID: libc::c_long = 31;
 
 /// `union bpf_attr` as `BPF_OBJ_GET_INFO_BY_FD` reads it.
 #[repr(C)]
@@ -1761,7 +1766,8 @@ struct ObjInfoAttr {
     info: u64,
 }
 
-/// `union bpf_attr` as `BPF_LINK_GET_FD_BY_ID` reads it.
+/// `union bpf_attr` as `BPF_LINK_GET_FD_BY_ID` and the `*_GET_NEXT_ID`
+/// commands use it.
 #[repr(C)]
 struct GetFdByIdAttr {
     id: u32,
@@ -1809,6 +1815,17 @@ struct RawTracepointAttr {
     name: u64,
     prog_fd: u32,
     pad: u32,
+}
+
+/// [`bpf`] for a command that writes into its attribute.
+fn bpf_mut<T>(cmd: libc::c_long, attr: &mut T) -> io::Result<()> {
+    // SAFETY: as in `bpf`; the reference is exclusive, so the kernel may
+    // write to it.
+    let r = unsafe { libc::syscall(libc::SYS_bpf, cmd, attr as *mut T, size_of::<T>() as u32) };
+    if r < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 fn bpf<T>(cmd: libc::c_long, attr: &T) -> io::Result<libc::c_long> {
@@ -2804,101 +2821,159 @@ pub fn guard_status(i: &GuardInputs) -> Option<GuardStatus> {
 
 /// The `self_protection` status block: `enforce` with enforcement on and
 /// at least one of [`SELFPROT_HOOKS`] attached, `audit` attached with it
-/// off, `off` below T2 or with none attached, with the reason.
-pub fn selfprot_status(tier: Tier, attached: &[String], enforce_enabled: bool) -> SelfProtStatus {
+/// off, `partial` attached when `SELF_IDS` lacks some of the daemon's own
+/// objects (`short`, [`SelfIds::reason`]), `off` below T2 or with none
+/// attached; the last two with the reason.
+pub fn selfprot_status(
+    tier: Tier,
+    attached: &[String],
+    enforce_enabled: bool,
+    short: Option<&str>,
+) -> SelfProtStatus {
     let hooks: Vec<String> = attached
         .iter()
         .filter(|h| SELFPROT_HOOKS.contains(&h.as_str()))
         .cloned()
         .collect();
-    let reason = if tier != Tier::T2 {
+    let off = if tier != Tier::T2 {
         Some(format!("BPF-LSM not active (tier {tier})"))
     } else if hooks.is_empty() {
         Some("no self-protection hook attached".to_string())
     } else {
         None
     };
-    let state = match (&reason, enforce_enabled) {
-        (Some(_), _) => "off",
-        (None, true) => "enforce",
-        (None, false) => "audit",
+    let state = match (&off, short, enforce_enabled) {
+        (Some(_), _, _) => "off",
+        (None, Some(_), _) => "partial",
+        (None, None, true) => "enforce",
+        (None, None, false) => "audit",
     };
     SelfProtStatus {
         state: state.into(),
-        hooks: if reason.is_some() { Vec::new() } else { hooks },
-        reason,
+        hooks: if off.is_some() { Vec::new() } else { hooks },
+        reason: off.or(short.map(Into::into)),
     }
 }
 
+/// The time [`write_self_ids`] gives the kernel to free the old links.
+const OLD_LINKS_GONE: Duration = Duration::from_secs(2);
+
 /// Writes the ids of the daemon's maps (read through their pins under
 /// `pins.maps()`), programs and links, and the device of the bpffs holding
-/// the pins ([`pin_fs_id`]), into `SELF_IDS`, then deletes every
-/// key that is not one of them, so ids of a previous daemon cannot fill
-/// the map. Call after [`adopt_or_replace`]: the links are final then. A
-/// [`Loaded::repin`] pins the same links again, so their ids do not change.
-pub fn write_self_ids(l: &mut Loaded, pins: &PinLayout) -> io::Result<usize> {
-    use trueroot_common::{SelfId, self_kind};
-    let mut want: Vec<SelfId> = Vec::new();
+/// the pins ([`pin_fs_id`]), into `SELF_IDS`, and deletes every other key
+/// ([`crate::self_ids::sync`] has the order). Call after
+/// [`adopt_or_replace`]: the links are final then. A [`Loaded::repin`] pins
+/// the same links again, so their ids do not change.
+pub fn write_self_ids(l: &mut Loaded, pins: &PinLayout) -> SelfIds {
+    let mut out = SelfIds::default();
+    // Links before programs: only an fd of a link can detach a program.
+    let mut want: Vec<(SelfId, String)> = Vec::new();
+    let mut add = |kind: u32, what: String, id: Result<u32, String>| match id {
+        Ok(id) => want.push((SelfId { kind, id }, what)),
+        Err(e) => out.missing.push(format!("{what}: {e}")),
+    };
     for name in maps::ALL {
-        if let Some(id) = pinned_id(&pins.maps().join(name), "map_id:") {
-            want.push(SelfId {
-                kind: self_kind::MAP,
-                id,
-            });
-        }
+        let id = pinned_id(&pins.maps().join(name), "map_id:");
+        let id = id.ok_or_else(|| "its pin cannot be read".to_string());
+        add(self_kind::MAP, format!("map {name}"), id);
     }
-    for (_, prog) in l.ebpf.programs() {
-        if let Ok(info) = prog.info() {
-            want.push(SelfId {
-                kind: self_kind::PROG,
-                id: info.id(),
-            });
-        }
-    }
-    for link in l
-        .pinned
-        .iter()
-        .chain(&l.unpinned)
-        .map(|(_, link)| link)
-        .chain(&l.test_links)
+    let fs = pin_fs_id(&pins.root).ok_or_else(|| "its device cannot be read".to_string());
+    add(self_kind::BPFFS, "the pins' bpffs".into(), fs);
+    let links = l.pinned.iter().chain(&l.unpinned);
+    for (hook, link) in links
+        .map(|(hook, link)| (*hook, link))
+        .chain(l.test_links.iter().map(|link| ("(test)", link)))
     {
-        if let Ok(info) = link.info() {
-            want.push(SelfId {
-                kind: self_kind::LINK,
-                id: info.id(),
-            });
+        let id = link.info().map(|i| i.id()).map_err(|e| e.to_string());
+        add(self_kind::LINK, format!("link {hook}"), id);
+    }
+    for (name, prog) in l.ebpf.programs() {
+        match prog.info() {
+            Err(ProgramError::NotLoaded) => {}
+            r => {
+                let id = r.map(|i| i.id()).map_err(|e| e.to_string());
+                add(self_kind::PROG, format!("program {name}"), id);
+            }
         }
     }
-    want.extend(pin_fs_id(&pins.root));
-    let map = l
-        .ebpf
-        .map_mut(maps::SELF_IDS)
-        .ok_or_else(|| io::Error::other("SELF_IDS missing"))?;
-    let mut ids: aya::maps::HashMap<&mut MapData, SelfId, u8> =
-        aya::maps::HashMap::try_from(map).map_err(io::Error::other)?;
-    for id in &want {
-        ids.insert(id, &1, 0).map_err(io::Error::other)?;
+    let ids: Vec<SelfId> = want.iter().map(|(id, _)| *id).collect();
+    let map = l.ebpf.map_mut(maps::SELF_IDS);
+    let refused = match map.map(aya::maps::HashMap::try_from) {
+        Some(Ok(mut rows)) => {
+            let start = Instant::now();
+            let refused = self_ids::sync(&mut rows, &ids, bpf_object_exists, || {
+                std::thread::sleep(Duration::from_millis(10));
+                let time_left = start.elapsed() < OLD_LINKS_GONE;
+                if !time_left {
+                    log::warn!(
+                        "self-protection: links of the last daemon are still there \
+                         {OLD_LINKS_GONE:?} after their pins went"
+                    );
+                }
+                time_left
+            });
+            log::info!("self-protection: SELF_IDS took {:?}", start.elapsed());
+            refused
+        }
+        Some(Err(e)) => ids.iter().map(|id| (*id, e.to_string())).collect(),
+        None => ids.iter().map(|id| (*id, "no SELF_IDS".into())).collect(),
+    };
+    out.written = ids.len() - refused.len();
+    for (id, e) in refused {
+        let what = want.iter().find(|(w, _)| *w == id).map(|(_, what)| what);
+        out.missing.extend(what.map(|what| format!("{what}: {e}")));
     }
-    let stale: Vec<SelfId> = ids
-        .keys()
-        .filter_map(Result::ok)
-        .filter(|k| !want.contains(k))
-        .collect();
-    for k in &stale {
-        let _ = ids.remove(k);
+    out
+}
+
+impl self_ids::Rows for aya::maps::HashMap<&mut MapData, SelfId, u8> {
+    fn keys(&self) -> Vec<SelfId> {
+        aya::maps::HashMap::keys(self)
+            .filter_map(Result::ok)
+            .collect()
     }
-    Ok(want.len())
+
+    fn insert(&mut self, id: SelfId) -> io::Result<()> {
+        aya::maps::HashMap::insert(self, &id, &1, 0).map_err(|e| match e {
+            // Its text leaves the errno out.
+            MapError::SyscallError(e) => e.io_error,
+            e => io::Error::other(e),
+        })
+    }
+
+    fn remove(&mut self, id: SelfId) {
+        let _ = aya::maps::HashMap::remove(self, &id);
+    }
+}
+
+/// Whether the map, program or link still exists. Asks for the first id
+/// after the one before it, which opens no fd. A kernel that does not say
+/// counts as yes.
+fn bpf_object_exists(o: SelfId) -> bool {
+    let cmd = match o.kind {
+        self_kind::PROG => BPF_PROG_GET_NEXT_ID,
+        self_kind::MAP => BPF_MAP_GET_NEXT_ID,
+        self_kind::LINK => BPF_LINK_GET_NEXT_ID,
+        _ => return false,
+    };
+    // The kernel writes `next_id`.
+    let mut attr = GetFdByIdAttr {
+        id: o.id.saturating_sub(1),
+        next_id: 0,
+        open_flags: 0,
+    };
+    match bpf_mut(cmd, &mut attr) {
+        Ok(_) => attr.next_id == o.id,
+        Err(e) => e.raw_os_error() != Some(libc::ENOENT),
+    }
 }
 
 /// The `SELF_IDS` entry of the bpffs holding `root`: its superblock's
 /// kernel `s_dev` ([`trueroot_common::fsid::kernel_dev_for`]), which the
 /// mount guards compare against. None when `root` cannot be read.
-fn pin_fs_id(root: &Path) -> Option<trueroot_common::SelfId> {
+fn pin_fs_id(root: &Path) -> Option<u32> {
     let dev = trueroot_common::fsid::kernel_dev_for(root).ok()?;
-    Some(trueroot_common::SelfId {
-        kind: trueroot_common::self_kind::BPFFS,
-        id: u32::try_from(dev).ok()?,
-    })
+    u32::try_from(dev).ok()
 }
 
 /// Zeroes `CONFIG[DAEMON_TGID]` at a clean exit: the links stay attached,
@@ -4217,16 +4292,9 @@ mod tests {
     /// filesystem holding the pin root; none when the root cannot be read.
     #[test]
     fn pin_fs_id_is_the_kernel_dev_of_the_pin_root() {
-        use trueroot_common::{SelfId, self_kind};
         let t = tempfile::tempdir().unwrap();
         let dev = trueroot_common::fsid::kernel_dev_for(t.path()).unwrap();
-        assert_eq!(
-            pin_fs_id(t.path()),
-            Some(SelfId {
-                kind: self_kind::BPFFS,
-                id: u32::try_from(dev).unwrap(),
-            })
-        );
+        assert_eq!(pin_fs_id(t.path()), Some(u32::try_from(dev).unwrap()));
         assert_eq!(pin_fs_id(&t.path().join("missing")), None);
     }
 
@@ -5448,11 +5516,98 @@ mod tests {
         );
     }
 
+    /// The hooks a T2 daemon with `cfg` attaches, through the functions that
+    /// attach them, on a kernel with or without the ACL hooks
+    /// ([`NEWER_HOOKS`]) and the `bprm_execve` that [`RECOVER`] fits.
+    fn hooks_at_t2(cfg: &Config, acl: bool, recover: bool) -> usize {
+        let mut groups = optional_lsm_for(cfg, &TestSwitches::default());
+        groups.retain(|g| acl || !NEWER_HOOKS.iter().any(|(hook, _)| *hook == g.name));
+        let lsm = attach_lsm(Tier::T2, &groups, &[], |_| Ok(()));
+        let params = if recover { Ok(1) } else { Ok(4) };
+        let count = attach_xok(None, |_| params.clone(), |_, _| Ok(()));
+        let count_on = count.attached.map(|(name, ())| name);
+        let (recovery, _) = attach_recover(&params, count_on, |_, _| Ok(()));
+        let mut n = CORE.len() + lsm.attached.len();
+        n += usize::from(count_on.is_some()) + usize::from(recovery.is_some());
+        if cfg.fim_enabled {
+            n += attach_fim(Tier::T2, None, |_, _| Ok(())).attached.len();
+        }
+        if cfg.net_enabled {
+            n += attach_net(None, |_, _| Ok(())).attached.len();
+        }
+        n
+    }
+
+    /// `SELF_IDS` holds the new daemon's rows and the old links' at once in
+    /// every shipped configuration on every distro. When this fails, a hook
+    /// or a map too many was added: at a restart some of the daemon's own
+    /// objects would not be protected.
+    #[test]
+    fn a_restart_fits_in_self_ids_for_every_profile_and_distro() {
+        // What decides the hook count: (ACL hooks, exec recovery).
+        let distros = [
+            ("debian12, al2023", false, false),
+            ("alma9", true, false),
+            ("fedora, ubuntu2404, ubuntu2604", true, true),
+        ];
+        let server = Config::parse(include_str!("../../../packaging/profiles/server.toml"));
+        let base = Config::default();
+        let mut profiles = vec![("server".to_string(), server.unwrap())];
+        for (fim_enabled, av_enabled) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
+            let cfg = Config {
+                fim_enabled,
+                av_enabled,
+                ..base.clone()
+            };
+            profiles.push((format!("defaults, fim {fim_enabled}, av {av_enabled}"), cfg));
+        }
+        let maps = maps::ALL.len();
+        let mut bad = Vec::new();
+        for (profile, cfg) in &profiles {
+            for (distro, acl, recover) in distros {
+                let hooks = hooks_at_t2(cfg, acl, recover);
+                let one = maps + 1 + 2 * hooks;
+                let needed = one + hooks;
+                let line = format!(
+                    "{profile} on {distro}: {hooks} hooks, {one} rows, {needed} with the \
+                     old links, {} with all old objects",
+                    one + 2 * hooks
+                );
+                println!("{line}");
+                // One that goes at once, one after a while.
+                let whole = [0, 3].iter().all(|linger| {
+                    let mut host = crate::self_ids::tests::Host::default();
+                    (1..=4).all(|_| {
+                        let s = host.start(maps, hooks, *linger, 100);
+                        (s.missing, s.exposed, s.rows) == (0, 0, one)
+                    })
+                });
+                if !whole || needed > trueroot_common::SELF_IDS_ROWS as usize {
+                    bad.push(line);
+                }
+            }
+        }
+        assert!(bad.is_empty(), "no room at a restart:\n{}", bad.join("\n"));
+    }
+
+    /// The count above against the row counts daemons logged in VMs with the
+    /// default configuration ("N object ids in SELF_IDS").
+    #[test]
+    fn the_hook_count_agrees_with_what_daemons_logged() {
+        let rows =
+            |acl, recover| maps::ALL.len() + 1 + 2 * hooks_at_t2(&Config::default(), acl, recover);
+        assert_eq!(rows(false, false), 152, "debian12");
+        assert_eq!(rows(true, false), 156, "alma9");
+        assert_eq!(rows(true, true), 158, "fedora");
+    }
+
     #[test]
     fn selfprot_status_covers_every_case() {
         let some = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let attached = some(&["file_open", "task_kill", "bpf_map"]);
-        let s = selfprot_status(Tier::T2, &attached, true);
+        let s = selfprot_status(Tier::T2, &attached, true, None);
         assert_eq!(
             s,
             SelfProtStatus {
@@ -5461,14 +5616,26 @@ mod tests {
                 reason: None,
             }
         );
-        assert_eq!(selfprot_status(Tier::T2, &attached, false).state, "audit");
-        let below = selfprot_status(Tier::T1, &some(&["file_open"]), true);
+        assert_eq!(
+            selfprot_status(Tier::T2, &attached, false, None).state,
+            "audit"
+        );
+        // Rows missing in SELF_IDS: neither `enforce` nor `audit`.
+        for enforce in [true, false] {
+            let short = selfprot_status(Tier::T2, &attached, enforce, Some("why"));
+            assert_eq!(
+                (short.state.as_str(), short.reason.as_deref()),
+                ("partial", Some("why"))
+            );
+            assert_eq!(short.hooks, s.hooks);
+        }
+        let below = selfprot_status(Tier::T1, &some(&["file_open"]), true, Some("why"));
         assert_eq!(
             (below.state.as_str(), below.reason.as_deref()),
             ("off", Some("BPF-LSM not active (tier T1)"))
         );
         assert!(below.hooks.is_empty());
-        let none = selfprot_status(Tier::T2, &some(&["file_open"]), true);
+        let none = selfprot_status(Tier::T2, &some(&["file_open"]), true, None);
         assert_eq!(
             (none.state.as_str(), none.reason.as_deref()),
             ("off", Some("no self-protection hook attached"))

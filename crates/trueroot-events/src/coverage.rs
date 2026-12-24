@@ -182,6 +182,8 @@ pub struct GuardCoverage {
 /// How the daemon protects itself (`coverage.self_protection`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SelfProtCoverage {
+    /// `uncovered` with `hooks` listed: they run, and some of the daemon's
+    /// own BPF objects are not known to them (`tier_reasons` names them).
     pub state: ObjectState,
     /// The self-protection hooks that are attached.
     pub hooks: Vec<String>,

@@ -390,11 +390,12 @@ pub struct EnforcementStatus {
 /// Self-protection (W1 Task 11), as `loader::selfprot_status` derives it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SelfProtStatus {
-    /// `enforce`, `audit` or `off`.
+    /// `enforce`, `audit`, `off`, or `partial`: the hooks are attached, and
+    /// some of the daemon's own BPF objects are not known to them.
     pub state: String,
     /// The self-protection hooks attached; empty when `off`.
     pub hooks: Vec<String>,
-    /// Why it is `off`; none otherwise.
+    /// Why it is `off` or `partial`; none otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }

@@ -1517,6 +1517,15 @@ have denied".
   `super_block.s_magic`) from BTF; a kernel without one loses only this
   group. Those resolved on the build host (7.3.7).
 
+- **trueroot's own BPF objects are guarded by id once the daemon has
+  written their ids** into `SELF_IDS`, right after it attached the hooks. In
+  the moments before, a tagged process can get its new maps, programs and
+  links by id. The links of the daemon before it keep their ids there until
+  the kernel has freed them, for at most 2 s; its programs do not, since a
+  program's fd detaches nothing. The map has room for 256 ids. If one does
+  not fit or cannot be read, the log names it, `self_protection.state` is
+  `partial` with the reason, and coverage reads `degraded`.
+
 - **The bpffs holding the pins: its own mounts only, not yet run on any
   leg.** `sb_umount`, `move_mount` and `sb_mount` refuse, with `EPERM`, a
   tagged unmount of a mount of that bpffs (lazy too), a `move_mount(2)` of

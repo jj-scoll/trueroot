@@ -134,6 +134,9 @@ pub struct Snapshot {
     /// [`crate::seed::GAP_REASON`] line, which stays in `tier_reasons`).
     /// Makes the status `degraded`.
     pub seed_gap: bool,
+    /// `self_protection.state` is `partial`: tagged processes can reach some
+    /// of the daemon's own BPF objects by id. Makes the status `degraded`.
+    pub self_ids_short: bool,
 }
 
 /// W5 gap A: no fork closure for kill-lineage and freeze.
@@ -462,6 +465,7 @@ impl CoverageTracker {
                 || snapshot.cross_hook_unarmed > 0
                 || snapshot.cross_hook_off
                 || snapshot.seed_gap
+                || snapshot.self_ids_short
                 || new_thaw
                 || snapshot.response.as_ref().is_some_and(resp_degraded),
             !permanent_gaps.is_empty() || snapshot.network.as_ref().is_some_and(net_gap),
@@ -743,6 +747,10 @@ pub fn snapshot_from_status(
             .reasons
             .iter()
             .any(|r| r.starts_with(crate::xcheck::OFF_REASON)),
+        self_ids_short: status
+            .self_protection
+            .as_ref()
+            .is_some_and(|p| p.state == "partial"),
         seed_gap: status
             .reasons
             .iter()

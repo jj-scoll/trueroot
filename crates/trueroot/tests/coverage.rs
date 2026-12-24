@@ -992,6 +992,35 @@ mod daemon_side {
         );
     }
 
+    /// Hooks attached, and some of the daemon's own objects unknown to
+    /// them: coverage claims neither `enforce` nor `complete`.
+    #[test]
+    fn partial_self_protection_degrades_coverage() {
+        use trueroot::status::SelfProtStatus;
+        let mut s = open_status();
+        let coverage_of = |s: &_| {
+            let snap = snapshot_from_status(s, (0, 0), vec![], Enforce::Off);
+            CoverageTracker::new(INTERVAL, clock()).tick(snap).unwrap()
+        };
+        let state = |state: &str, reason: Option<&str>| {
+            Some(SelfProtStatus {
+                state: state.into(),
+                hooks: vec!["task_kill".into(), "bpf".into()],
+                reason: reason.map(Into::into),
+            })
+        };
+        s.self_protection = state("enforce", None);
+        let whole = cov(&coverage_of(&s)).status;
+        assert_ne!(whole, CoverageStatus::Degraded);
+        s.self_protection = state("partial", Some("2 missing"));
+        s.reasons.push("2 missing".into());
+        let e = coverage_of(&s);
+        assert_eq!(cov(&e).status, CoverageStatus::Degraded);
+        assert!(cov(&e).tier_reasons.iter().any(|r| r == "2 missing"));
+        let sp = cov(&e).self_protection.as_ref().unwrap();
+        assert_eq!((sp.state, sp.hooks.len()), (ObjectState::Uncovered, 2));
+    }
+
     /// W1 Task 11 (spec open item 11): a hard link that puts one inode in
     /// two classes, one of them with a deny rule, is tamper; the same
     /// collision between classes with only allow rules is not.
