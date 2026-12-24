@@ -154,6 +154,17 @@ fn read(proc: &Procfs, mounts: &Mounts, id: Id) -> Read {
     })
 }
 
+/// Writes the mirror row of a process whose storage was set to `l`. An exec
+/// between the two writes leaves a newer value in both, and the row would then
+/// lose it. `write` writes the row and returns what the storage holds after
+/// that; it is called again until the two are the same.
+fn until_level(l: &TaskLineage, mut write: impl FnMut(&TaskLineage) -> Option<TaskLineage>) {
+    let mut row = *l;
+    while let Some(held) = write(&row).filter(|held| *held != row) {
+        row = held;
+    }
+}
+
 pub(super) struct Kernel<'a, 'b> {
     maps: &'a mut SeedMaps<'b>,
     proc: Procfs,
@@ -250,7 +261,14 @@ impl<'a, 'b> Kernel<'a, 'b> {
         };
         match self.maps.task.insert_with(fd, l, flags) {
             Ok(()) => {
-                self.mirror(id, l, flags);
+                if from.is_none() {
+                    self.mirror(id, l, flags);
+                } else {
+                    until_level(l, |row| {
+                        self.mirror(id, row, flags);
+                        self.maps.task.get(fd).ok().flatten()
+                    });
+                }
                 Put::Written
             }
             Err(e) if e.raw_os_error() == Some(libc::EEXIST) => match self.maps.task.get(fd) {
@@ -571,6 +589,33 @@ mod tests {
         let beat = || beats.set(beats.get() + 1);
         let listing = list(&Procfs::under(root.path()).unwrap(), &beat).unwrap();
         assert_eq!((listing.procs.len(), beats.get()), (3, 3));
+    }
+
+    /// Execs between the write of the storage and that of the row: the last
+    /// row is what the storage holds.
+    #[test]
+    fn a_row_is_written_until_it_is_what_the_storage_holds() {
+        let l = |tags| TaskLineage {
+            tags,
+            ..super::super::EMPTY
+        };
+        for execs in 0..3 {
+            let (mut held, mut row) = (l(1), l(0));
+            until_level(&l(1), |r| {
+                if held.tags < 1 << execs {
+                    held.tags <<= 1;
+                }
+                row = *r;
+                Some(held)
+            });
+            assert_eq!(row, l(1 << execs), "{execs}");
+        }
+        let mut writes = 0;
+        until_level(&l(1), |_| {
+            writes += 1;
+            None
+        });
+        assert_eq!(writes, 1, "the process is gone");
     }
 
     /// Another process's directory mounted over this one's.
