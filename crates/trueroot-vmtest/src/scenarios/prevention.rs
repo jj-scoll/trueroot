@@ -3549,7 +3549,7 @@ fn sp_end(d: DaemonGuard) -> Result<()> {
 
 /// `shell -c "trueroot-vmtest helper <args>"`: (shell pid, the helper's
 /// stdout, trimmed). The helper prints `ok` or the errno's name.
-fn helper_in(shell: &str, args: &str) -> Result<(u32, String)> {
+pub(super) fn helper_in(shell: &str, args: &str) -> Result<(u32, String)> {
     let script = format!("{VMTEST} helper {args}; exit $?");
     let child = command(&[shell, "-c", &script])
         .stdout(std::process::Stdio::piped())
@@ -4067,7 +4067,7 @@ fn sp_status(ctx: &Ctx, state: &str) -> Result<serde_json::Value> {
 
 /// The ids of the running daemon's programs or links (`key` is `prog_id:` or
 /// `link_id:`), each with the hook, from its link pins.
-fn own_ids(key: &str) -> Result<Vec<(u32, String)>> {
+pub(super) fn own_ids(key: &str) -> Result<Vec<(u32, String)>> {
     let dir = super::loader::links_dir();
     let mut out = Vec::new();
     for entry in fs::read_dir(&dir).with_context(|| format!("listing {}", dir.display()))? {
@@ -4081,7 +4081,7 @@ fn own_ids(key: &str) -> Result<Vec<(u32, String)>> {
 
 /// The hooks whose `what` (`prog` or `link`) `shell` got an fd of by id, and
 /// the shell's pid. An answer other than an fd or `ENOENT` is an error.
-fn opened_by_id(shell: &str, what: &str) -> Result<(u32, Vec<String>, usize)> {
+pub(super) fn opened_by_id(shell: &str, what: &str) -> Result<(u32, Vec<String>, usize)> {
     let own = own_ids(&format!("{what}_id:"))?;
     let ids: Vec<String> = own.iter().map(|(id, _)| id.to_string()).collect();
     let (pid, got) = helper_in(shell, &format!("bpf-fds-by-id {what} {}", ids.join(" ")))?;
