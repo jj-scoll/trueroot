@@ -110,6 +110,11 @@ enum Cmd {
         #[cfg(feature = "vm-tests")]
         #[arg(long, hide = true, default_value_t = 0)]
         test_pause_consumer_ms: u64,
+        /// VM tests only: the decoder sleeps this long before its first
+        /// record, so the pipeline queue fills while the ring is still read.
+        #[cfg(feature = "vm-tests")]
+        #[arg(long, hide = true, default_value_t = 0)]
+        test_pause_decoder_ms: u64,
         /// VM tests only: exec and exit records are swallowed in the decoder,
         /// no loss counted, standing in for kernel-side blinding (item 8 D).
         #[cfg(feature = "vm-tests")]
@@ -967,6 +972,7 @@ fn main() -> ExitCode {
             config,
             test_reject_program,
             test_pause_consumer_ms,
+            test_pause_decoder_ms,
             test_blind_exec,
             test_no_fork_program,
             test_no_inherit_program,
@@ -985,6 +991,7 @@ fn main() -> ExitCode {
             &trueroot::loader::TestSwitches {
                 reject_program: test_reject_program,
                 pause_consumer_ms: test_pause_consumer_ms,
+                pause_decoder_ms: test_pause_decoder_ms,
                 blind_exec: test_blind_exec,
                 no_fork_program: test_no_fork_program,
                 no_inherit_program: test_no_inherit_program,

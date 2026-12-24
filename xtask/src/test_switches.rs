@@ -14,6 +14,7 @@ use anyhow::{Context, Result};
 pub const SWITCHES: &[&str] = &[
     "test-reject-program",
     "test-pause-consumer-ms",
+    "test-pause-decoder-ms",
     "test-blind-exec",
     "test-no-fork-program",
     "test-no-inherit-program",

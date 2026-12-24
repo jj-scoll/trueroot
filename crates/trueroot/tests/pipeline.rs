@@ -7,6 +7,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::TrySendError;
 use std::time::{Duration, Instant};
 
 use jiff::Timestamp;
@@ -3078,6 +3079,40 @@ fn the_start_mark_clears_the_catch_up_after_the_records_before_it() {
     );
     assert!(!catching_up.load(Ordering::SeqCst));
     assert_eq!(stats.decode, DecodeStats::default());
+}
+
+/// `Taps::pause` (`--test-pause-decoder-ms`): the decoder takes nothing
+/// while it sleeps, so the queue fills to its last slot, and what was queued
+/// is delivered afterwards.
+#[test]
+fn a_paused_decoder_leaves_the_queue_full() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let p = Pipeline::start_with_taps(
+        cache(),
+        vec![Box::new(Collect(seen.clone()))],
+        FakeClock::at("2026-11-24T12:00:00Z"),
+        4,
+        None,
+        Taps {
+            pause: Duration::from_millis(500),
+            ..Taps::default()
+        },
+    );
+    let tx = p.raw_sender();
+    let exec = |pid: u32| {
+        let start_ns = u64::from(pid) * 100;
+        bytes_of(&raw_exec(pid, 1, start_ns, 0, 0, "/bin/a", &["a"]))
+    };
+    for pid in 10..14 {
+        tx.try_send(exec(pid)).unwrap();
+    }
+    // Time for a decoder that does not pause to take them.
+    std::thread::sleep(Duration::from_millis(50));
+    let fifth = tx.try_send(exec(14));
+    assert!(matches!(fifth, Err(TrySendError::Full(_))), "{fifth:?}");
+    drop(tx);
+    p.shutdown();
+    assert_eq!(seen.lock().unwrap().len(), 4);
 }
 
 /// Every kind of event the daemon can write (one golden each), sent the way

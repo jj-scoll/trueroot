@@ -422,6 +422,7 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
     // The pipeline still has records from before the ring reader started.
     let catching_up = Arc::new(AtomicBool::new(true));
     let taps = Taps {
+        pause: Duration::from_millis(t.pause_decoder_ms),
         exec: cfg.av_enabled.then(|| exec_tap(av_jobs.clone())),
         canary: canary_tap,
         catching_up: Some(catching_up.clone()),
