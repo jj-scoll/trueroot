@@ -1,7 +1,7 @@
 //! Task 8: raw decode, entity cache, ECS JSON-lines sink. Raw records are
 //! byte buffers built here; nothing touches BPF.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
@@ -16,7 +16,7 @@ use trueroot::config::Config;
 use trueroot::decode::{
     DecodeCounters, DecodeError, DecodeStats, RawEvent, decode, decode_counted,
 };
-use trueroot::entity::EntityCache;
+use trueroot::entity::{EntityCache, ProcFs, Procs};
 use trueroot::pipeline::{EventSink, Pipeline, START_DONE, Taps};
 use trueroot::policy_maps::{GenNames, PolicyNames};
 use trueroot::seed::{SeedOrigin, SeedProc, SeedRecord};
@@ -3078,6 +3078,153 @@ fn a_reused_pid_ends_its_former_owner() {
     assert_eq!(c.len(), 4);
     assert_eq!(evicted.load(Ordering::Relaxed), 0);
     assert!(!c.chain(&EntityId::new(BOOT, 5, 50)).is_empty());
+}
+
+/// The processes that run, by pid and start tick, and how often each question
+/// was asked.
+#[derive(Default)]
+struct FakeProc {
+    ticks: Mutex<HashMap<u32, u64>>,
+    listed: AtomicU64,
+    read: AtomicU64,
+}
+
+impl FakeProc {
+    fn with(ticks: &[(u32, u64)]) -> Arc<Self> {
+        Arc::new(Self {
+            ticks: Mutex::new(ticks.iter().copied().collect()),
+            ..Self::default()
+        })
+    }
+}
+
+struct Proc(Arc<FakeProc>);
+
+impl Procs for Proc {
+    fn pids(&self) -> Option<HashSet<u32>> {
+        self.0.listed.fetch_add(1, Ordering::Relaxed);
+        Some(self.0.ticks.lock().unwrap().keys().copied().collect())
+    }
+    fn start_ticks(&self, pid: u32) -> std::io::Result<Option<u64>> {
+        self.0.read.fetch_add(1, Ordering::Relaxed);
+        Ok(self.0.ticks.lock().unwrap().get(&pid).copied())
+    }
+}
+
+/// The real `/proc`: this process is listed with the start time its own `stat`
+/// gives, a child that was waited for is not there.
+#[test]
+fn proc_tells_who_runs() {
+    let me = std::process::id();
+    assert!(ProcFs.pids().unwrap().contains(&me));
+    let stat = fs::read_to_string("/proc/self/stat").unwrap();
+    let ticks = trueroot::entity::stat_start_ticks(&stat);
+    assert!(ticks.is_some());
+    assert_eq!(ProcFs.start_ticks(me).unwrap(), ticks);
+    let mut child = std::process::Command::new("true").spawn().unwrap();
+    child.wait().unwrap();
+    assert_eq!(ProcFs.start_ticks(child.id()).unwrap(), None);
+}
+
+/// A process whose exit record was lost is not kept as if it ran: it goes
+/// before one that does, tagged or not, and is not counted. Its pid may belong
+/// to another process by then.
+#[test]
+fn a_lost_exit_record_does_not_push_out_a_live_process() {
+    let clock = FakeClock::at("2026-11-24T12:00:00Z");
+    for tag in [0, tags::AGENT] {
+        let mut c = EntityCache::new(BOOT.to_owned(), 8);
+        // Pid 1000 runs too, but as a later process than the one cached.
+        let proc = FakeProc::with(&[(10, 100), (1000, 999_999)]);
+        c.set_running(Box::new(Proc(proc)), Duration::ZERO);
+        let evicted = c.live_evicted();
+        let service = raw_exec(10, 1, 100 * SEED_NPT, 0, 0, "/usr/bin/served", &["s"]);
+        observe(&mut c, service, &*clock);
+        for i in 0..50u32 {
+            let start = (200 + u64::from(i)) * SEED_NPT;
+            let e = raw_exec(1000 + i, 1, start, tag, 0, "/bin/true", &["true"]);
+            observe(&mut c, e, &*clock);
+        }
+        let own = observe_exit(&mut c, 10, 1, 100 * SEED_NPT, &*clock);
+        assert_eq!(own.process.unwrap().executable, "/usr/bin/served", "{tag}");
+        assert_eq!(evicted.load(Ordering::Relaxed), 0, "{tag}");
+        assert_eq!(c.len(), 8);
+    }
+}
+
+/// `/proc` is not read for every event, however many processes come and go:
+/// not for an eviction, and not for the parent of each new process.
+#[test]
+fn process_churn_does_not_read_proc_for_every_event() {
+    let clock = FakeClock::at("2026-11-24T12:00:00Z");
+    let mut c = EntityCache::new(BOOT.to_owned(), 64);
+    // All of them run, so nothing can be marked as ended.
+    let all: Vec<(u32, u64)> = (0..20_000)
+        .map(|i| (1000 + i, 200 + u64::from(i)))
+        .collect();
+    let proc = FakeProc::with(&all);
+    c.set_running(Box::new(Proc(proc.clone())), Duration::from_secs(3600));
+    let begun = Instant::now();
+    for (pid, tick) in all {
+        // Each is the child of the one before.
+        let e = raw_exec(pid, pid - 1, tick * SEED_NPT, 0, 0, "/bin/sh", &["sh"]);
+        observe(&mut c, e, &*clock);
+    }
+    assert_eq!(proc.listed.load(Ordering::Relaxed), 1);
+    let read = proc.read.load(Ordering::Relaxed);
+    let most = 64 + 1000 * (2 + begun.elapsed().as_secs());
+    assert!(read > 0 && read <= most, "{read} reads, at most {most}");
+}
+
+/// A pid passed from G, whose exit record was lost, to a process that only
+/// forks and so has no record: that one's child is not a child of G.
+#[test]
+fn a_reused_pid_does_not_make_its_former_owner_a_parent() {
+    let clock = FakeClock::at("2026-11-24T12:00:00Z");
+    let g = EntityId::new(BOOT, 7, 100 * SEED_NPT);
+    // Whom pid 7 belongs to now, and whether G is the parent of a process
+    // started at tick 300. When nobody has it, G ended after that at the
+    // latest now: its exit record can still be on the way.
+    for (now, expect) in [
+        (Some(100), true),
+        (Some(200), false),
+        (Some(300), true),
+        (None, true),
+    ] {
+        let mut c = cache();
+        let proc = FakeProc::with(&now.map(|t| (7, t)).into_iter().collect::<Vec<_>>());
+        c.set_running(Box::new(Proc(proc)), Duration::ZERO);
+        let e = raw_exec(7, 1, 100 * SEED_NPT, 0, 0, "/bin/g", &["g"]);
+        observe(&mut c, e, &*clock);
+        let child = raw_exec(20, 7, 300 * SEED_NPT, 0, 0, "/bin/cat", &["cat"]);
+        let ev = observe(&mut c, child, &*clock);
+        let parent = ev.process.unwrap().parent.map(|p| p.entity_id);
+        assert_eq!(parent, expect.then(|| g.clone()), "pid 7 now: {now:?}");
+        // The same for a process that is known only by its exit.
+        let ev = observe_exit(&mut c, 21, 7, 300 * SEED_NPT, &*clock);
+        let parent = ev.process.unwrap().parent.map(|p| p.entity_id);
+        assert_eq!(
+            parent,
+            expect.then(|| g.clone()),
+            "exit, pid 7 now: {now:?}"
+        );
+    }
+}
+
+/// The exit of a pid's later owner says that the former one ended too.
+#[test]
+fn an_exit_record_ends_the_former_owner_of_its_pid() {
+    let clock = FakeClock::at("2026-11-24T12:00:00Z");
+    let mut c = cache();
+    let e = raw_exec(7, 1, 100 * SEED_NPT, 0, 0, "/bin/g", &["g"]);
+    observe(&mut c, e, &*clock);
+    observe_exit(&mut c, 7, 1, 200 * SEED_NPT, &*clock);
+    let parent_of = |c: &mut EntityCache, pid, tick| {
+        let e = raw_exec(pid, 7, tick * SEED_NPT, 0, 0, "/bin/cat", &["cat"]);
+        observe(c, e, &*clock).process.unwrap().parent
+    };
+    assert!(parent_of(&mut c, 20, 300).is_none());
+    assert!(parent_of(&mut c, 21, 150).is_some(), "started before that");
 }
 
 /// I4: the new drop counters are optional in `status.json`, so a file

@@ -36,7 +36,7 @@ use crate::clock::{Clock, SystemClock};
 use crate::config::Config;
 use crate::coverage::{self, CoverageEmitter, CoverageTracker};
 use crate::detect::{self, DetectOpts, Detector};
-use crate::entity::{self, EntityCache};
+use crate::entity::{self, EntityCache, ProcFs};
 use crate::fim;
 use crate::forward;
 use crate::heartbeat;
@@ -72,6 +72,10 @@ use trueroot_common::net::DnsHashKey;
 /// How long a starting daemon waits for `run_dir/lock` (a stopping daemon
 /// or a running watchdog pass may hold it briefly).
 const LOCK_WAIT: Duration = Duration::from_secs(10);
+
+/// How often the entity cache, once full, may look for processes that are gone
+/// although no exit record came.
+const PROC_SWEEP_EVERY: Duration = Duration::from_secs(1);
 
 /// Depth of each hand-off queue in the event pipeline.
 const PIPELINE_QUEUE: usize = 4096;
@@ -1199,6 +1203,7 @@ fn start_pipeline(
         .ok();
     cache.set_own_exe(own_exe);
     cache.set_net(NameTable::new(entity::NET_NAMES_CAP), net_user);
+    cache.set_running(Box::new(ProcFs), PROC_SWEEP_EVERY);
     let skipped = cache.add_seeded_procs(seeded_procs, seed::ns_per_tick());
     if skipped > 0 {
         log::warn!("{skipped} running processes not cached (entity cache seeding limit)");

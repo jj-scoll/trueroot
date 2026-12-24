@@ -16,12 +16,13 @@
 //! ([`EntityCache::live_evicted`]). A chain is at most [`MAX_CHAIN`] entities
 //! (self plus 63 ancestors).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Component, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use trueroot_common::fsid::read_lossy;
 use trueroot_common::{
@@ -45,9 +46,18 @@ use crate::decode::RawEvent;
 use crate::net_names::{NameTable, NetUserStats, wire_to_dotted};
 use crate::policy_maps::PolicyNames;
 use crate::seed::{SeedProc, SeedRecord};
+use crate::token_bucket::TokenBucket;
 
 /// Longest `lineage.chain`, root to self.
 pub const MAX_CHAIN: usize = 64;
+
+/// The most start times [`EntityCache::sweep`] reads at a time, some 10 us
+/// each.
+const SWEEP_READS: usize = 4096;
+
+/// Parents whose start time is read per second, at most; see
+/// [`EntityCache::confirm_parents`].
+const PARENT_READS: u64 = 1000;
 
 /// kthreadd, the parent of every kernel thread (header pids are global).
 const KTHREADD_PID: u32 = 2;
@@ -86,7 +96,8 @@ struct Entry {
     place: Place,
     pid: u32,
     start_ns: u64,
-    /// `ts_boot_ns` of the exit record; `None` while live. A pid link to an
+    /// `ts_boot_ns` of the exit record; `None` while live. When that record
+    /// was lost, the latest that the process can have ended. A pid link to an
     /// exited process is valid only for children forked before this.
     exit_ns: Option<u64>,
     parent: Option<ParentRef>,
@@ -164,6 +175,11 @@ pub struct EntityCache {
     clock_fallbacks: Arc<AtomicU64>,
     /// See [`Self::live_evicted`].
     live_evicted: Arc<AtomicU64>,
+    /// See [`Self::set_running`].
+    running: Option<(Box<dyn Procs>, Duration)>,
+    /// When [`Self::sweep`] last ran.
+    swept: Option<Instant>,
+    parent_reads: TokenBucket,
     /// See [`Self::set_own_exe`].
     own_exe: Option<InodeKey>,
     /// W4: names learned for addresses, and the net counters.
@@ -224,6 +240,48 @@ pub fn stat_start_ticks(stat: &str) -> Option<u64> {
     let rest = &stat[stat.rfind(')')? + 1..];
     // `rest` starts at field 3 (state); field 22 is the 20th token.
     rest.split_ascii_whitespace().nth(19)?.parse().ok()
+}
+
+/// Which processes run now: [`ProcFs`], or a test's own.
+pub trait Procs: Send {
+    /// The pid of every process; `None` when they cannot be listed.
+    fn pids(&self) -> Option<HashSet<u32>>;
+    /// When process `pid` started, in clock ticks since boot. `Ok(None)`: no
+    /// process has that pid.
+    fn start_ticks(&self, pid: u32) -> io::Result<Option<u64>>;
+}
+
+/// [`Procs`] from `/proc`.
+pub struct ProcFs;
+
+impl Procs for ProcFs {
+    fn pids(&self) -> Option<HashSet<u32>> {
+        let dir = fs::read_dir("/proc")
+            .inspect_err(|e| log::warn!("listing /proc: {e}"))
+            .ok()?;
+        let mut pids = HashSet::new();
+        for entry in dir {
+            // A listing cut short would make running processes look gone.
+            let name = entry.ok()?.file_name();
+            pids.extend(name.to_str().and_then(|n| n.parse::<u32>().ok()));
+        }
+        Some(pids)
+    }
+
+    fn start_ticks(&self, pid: u32) -> io::Result<Option<u64>> {
+        match read_stat(pid) {
+            Ok(stat) => stat_start_ticks(&stat)
+                .map(Some)
+                .ok_or_else(|| io::ErrorKind::InvalidData.into()),
+            // ESRCH: it ended between the open and the read.
+            Err(e)
+                if e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ESRCH) =>
+            {
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
 }
 
 /// Accepts a cwd only when it is an absolute path that is not a deleted
@@ -368,6 +426,9 @@ impl EntityCache {
             ns_per_tick: 10_000_000,
             clock_fallbacks: Arc::new(AtomicU64::new(0)),
             live_evicted: Arc::default(),
+            running: None,
+            swept: None,
+            parent_reads: TokenBucket::new(PARENT_READS, PARENT_READS, Instant::now()),
             own_exe: None,
             net_names: NameTable::new(NET_NAMES_CAP),
             net_stats: Arc::default(),
@@ -702,6 +763,14 @@ impl EntityCache {
         self.cwd_of = f;
     }
 
+    /// Lets the cache ask `running` about processes that no record says have
+    /// ended: their exit record may have been lost. Without it (the default)
+    /// it goes by the records alone. All of them are looked at at most once
+    /// per `every`, and only when one would have to be evicted.
+    pub fn set_running(&mut self, running: Box<dyn Procs>, every: Duration) {
+        self.running = Some((running, every));
+    }
+
     pub fn len(&self) -> usize {
         self.by_entity.len()
     }
@@ -752,7 +821,7 @@ impl EntityCache {
 
     /// The process in `h` as an event describes it, with its user and
     /// lineage: the writer of a file change.
-    pub fn writer(&self, h: &EventHeader) -> (Process, User, Lineage) {
+    pub fn writer(&mut self, h: &EventHeader) -> (Process, User, Lineage) {
         let (process, chain, origins) = self.existing(h);
         let lineage = self.lineage(h, chain, origins, false);
         (process, Self::user(h), lineage)
@@ -804,6 +873,95 @@ impl EntityCache {
                         && parent.exit_ns.is_none_or(|x| h.start_ns <= x));
                 (e != me && ordered).then(|| (e.clone(), pid))
             })
+    }
+
+    /// Ends the cached parents of the process in `h` whose pid belongs to
+    /// another process by now: their exit record was lost, or is still to
+    /// come. The new owner need not have a record of its own (a fork without
+    /// lineage has none). Over [`PARENT_READS`] a second, which takes as many
+    /// new processes, the cached parent is trusted unseen.
+    fn confirm_parents(&mut self, h: &EventHeader) {
+        if self.running.is_none() {
+            return;
+        }
+        let at_fork = h.lineage.parent_tgid_at_fork;
+        let now = (h.ppid != at_fork).then_some(h.ppid);
+        for pid in [Some(at_fork), now].into_iter().flatten() {
+            let Some(id) = self.by_pid.get(&pid).cloned() else {
+                continue;
+            };
+            let unsure = self
+                .by_entity
+                .get(&id)
+                .is_some_and(|e| e.exit_ns.is_none() && e.start_ns != 0 && e.start_ns < h.start_ns);
+            if !unsure {
+                continue;
+            }
+            if !self.parent_reads.take(1, Instant::now()) {
+                return;
+            }
+            let by = self.by_entity.get(&id).and_then(|e| self.ended_by(e));
+            if let Some(by) = by {
+                self.end(&id, by);
+            }
+        }
+    }
+
+    /// When the process of `e` had ended at the latest, if it no longer runs.
+    fn ended_by(&self, e: &Entry) -> Option<u64> {
+        match self.running.as_ref()?.0.start_ticks(e.pid) {
+            Ok(Some(t)) if t == e.start_ns / self.ns_per_tick => None,
+            Ok(Some(t)) => Some(t.saturating_mul(self.ns_per_tick)),
+            Ok(None) => Some(crate::clock::boottime_ns().unwrap_or(u64::MAX)),
+            Err(_) => None,
+        }
+    }
+
+    /// Notes that `id` ended, at `by` at the latest. An exit record that comes
+    /// later sets the time right.
+    fn end(&mut self, id: &EntityId, by: u64) {
+        if let Some(e) = self.by_entity.get_mut(id) {
+            e.exit_ns.get_or_insert(by);
+            self.move_to(id, Keep::Ended);
+        }
+    }
+
+    /// Ends every process that no longer runs although no record says so. One
+    /// listing finds the pids that are gone; the start time, which tells a
+    /// reused pid, is read for [`SWEEP_READS`] of the others, the next to be
+    /// evicted first. At most once per interval (see [`Self::set_running`]),
+    /// so that short-lived processes cannot make it run for each of them.
+    fn sweep(&mut self) {
+        let Some((running, every)) = &self.running else {
+            return;
+        };
+        if self.swept.is_some_and(|t| t.elapsed() < *every) {
+            return;
+        }
+        self.swept = Some(Instant::now());
+        let Some(pids) = running.pids() else {
+            return;
+        };
+        let now = crate::clock::boottime_ns().unwrap_or(u64::MAX);
+        let mut reads = SWEEP_READS;
+        let mut gone = Vec::new();
+        for id in self.order.range((Keep::Live, 0)..).map(|(_, id)| id) {
+            let Some(e) = self.by_entity.get(id) else {
+                continue;
+            };
+            let by = if !pids.contains(&e.pid) {
+                Some(now)
+            } else if reads > 0 && e.start_ns != 0 {
+                reads -= 1;
+                self.ended_by(e)
+            } else {
+                None
+            };
+            gone.extend(by.map(|by| (id.clone(), by)));
+        }
+        for (id, by) in gone {
+            self.end(&id, by);
+        }
     }
 
     fn user(h: &EventHeader) -> User {
@@ -928,6 +1086,10 @@ impl EntityCache {
             return;
         }
         while self.by_entity.len() >= self.cap {
+            let next = self.order.first_key_value();
+            if next.is_some_and(|((keep, _), _)| *keep != Keep::Ended) {
+                self.sweep();
+            }
             let Some(((keep, _), old)) = self.order.pop_first() else {
                 break;
             };
@@ -1004,6 +1166,7 @@ impl EntityCache {
 
     fn exec(&mut self, raw: &RawExec, clock: &dyn Clock) -> Event {
         let h = &raw.hdr;
+        self.confirm_parents(h);
         let me = self.entity_of(h);
         let prior = self.by_entity.get(&me);
         // A re-exec after reparenting must not lose the original parent.
@@ -1089,10 +1252,11 @@ impl EntityCache {
     pub fn fork(&mut self, raw: &RawFork) {
         let h = &raw.hdr;
         let me = self.entity_of(h);
-        let seeded = self.by_entity.get(&me);
-        if seeded.is_some_and(|e| e.seeded_ns == 0) {
+        if self.by_entity.get(&me).is_some_and(|e| e.seeded_ns == 0) {
             return;
         }
+        self.confirm_parents(h);
+        let seeded = self.by_entity.get(&me);
         let parent = self.parent_of(h, &me);
         let (executable, image_ns) = match (seeded, &parent) {
             (Some(e), _) => (e.executable.clone(), e.image_ns),
@@ -1136,8 +1300,11 @@ impl EntityCache {
     /// with: its cached parent's executable, as for [`Self::fork`]. With no
     /// cached parent the executable is unknown (empty). A dropped or evicted
     /// exec record makes this the parent's image instead of its own.
-    fn existing(&self, h: &EventHeader) -> (Process, Vec<EntityId>, Vec<TagOrigin>) {
+    fn existing(&mut self, h: &EventHeader) -> (Process, Vec<EntityId>, Vec<TagOrigin>) {
         let me = self.entity_of(h);
+        if !self.by_entity.contains_key(&me) {
+            self.confirm_parents(h);
+        }
         match self.by_entity.get(&me) {
             Some(e) => (
                 Process {
@@ -1200,6 +1367,18 @@ impl EntityCache {
         if let Some(e) = self.by_entity.get_mut(&process.entity_id) {
             e.exit_ns = Some(h.ts_boot_ns);
             self.move_to(&process.entity_id, Keep::Ended);
+        }
+        // The pid had an earlier owner whose exit record was lost.
+        if let Some(id) = self
+            .by_pid
+            .get(&h.tgid)
+            .filter(|id| **id != process.entity_id)
+            && self
+                .by_entity
+                .get(id)
+                .is_some_and(|e| e.start_ns < h.start_ns)
+        {
+            self.end(&id.clone(), h.start_ns);
         }
         let ts = self.stamp(clock, h.ts_boot_ns);
         Some(Event::process_exit(
