@@ -146,6 +146,9 @@ pub const CLAIMS: &[(&str, &[&str])] = &[
             "crates/trueroot-vmtest/src/suffix_race.rs",
             // `alive`, which `response.rs` uses too.
             "crates/trueroot-vmtest/src/bench/arms.rs",
+            // `selfprot_own_ids_after_restarts` runs its profile and packs.
+            "crates/trueroot-vmtest/src/scenarios/server_profile.rs",
+            "packaging/profiles/server.toml",
         ],
     ),
     // `gaps.rs` uses the tree, policy and helpers of `prevention.rs`.
@@ -274,6 +277,7 @@ pub const RUN_ALL: &[&str] = &[
     "crates/trueroot/src/secure.rs",
     "crates/trueroot/src/seed.rs",
     "crates/trueroot/src/seed/",
+    "crates/trueroot/src/self_ids.rs",
     "crates/trueroot/src/sink.rs",
     "crates/trueroot/src/sink_queue.rs",
     "crates/trueroot/src/status.rs",
