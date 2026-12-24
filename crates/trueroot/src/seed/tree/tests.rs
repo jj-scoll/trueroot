@@ -56,6 +56,8 @@ struct Sim {
     next_pid: u32,
     max_pid: u32,
     script: Option<Script>,
+    /// Processes read since [`World::progress`], and the most there were.
+    silent_reads: (u32, u32),
 }
 
 fn own_tags(exe: &str) -> u32 {
@@ -92,6 +94,7 @@ impl Sim {
             next_pid: 2,
             max_pid: u32::MAX,
             script: None,
+            silent_reads: (0, 0),
         }
     }
 
@@ -277,6 +280,8 @@ impl World for Sim {
 
     fn read(&mut self, id: Id) -> Read {
         self.step();
+        self.silent_reads.0 += 1;
+        self.silent_reads.1 = self.silent_reads.1.max(self.silent_reads.0);
         if !self.is(id) {
             return Read::Gone;
         }
@@ -349,6 +354,10 @@ impl World for Sim {
 
     fn elapsed(&self) -> Duration {
         Duration::from_micros(self.steps)
+    }
+
+    fn progress(&mut self) {
+        self.silent_reads.0 = 0;
     }
 }
 
@@ -575,6 +584,22 @@ fn a_process_without_an_exe_is_read_again() {
             assert_eq!(p.image_ns, p.read_ns + 1);
         }
     }
+}
+
+/// The heartbeat goes on with each process, in the first pass and in the last
+/// look, however many there are; one read that hangs stops it.
+#[test]
+fn every_process_that_is_read_is_progress() {
+    let mut sim = Sim::new();
+    let agent = with_agent(&mut sim, 20);
+    for _ in 0..20 {
+        sim.fork(agent);
+    }
+    for p in sim.procs.values_mut() {
+        p.blank = true;
+    }
+    sim.run();
+    assert_eq!(sim.silent_reads.1, 1);
 }
 
 /// A child from before the start forks and exits before the walk gets to it:

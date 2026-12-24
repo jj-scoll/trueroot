@@ -1839,7 +1839,7 @@ pub fn raise_memlock() -> io::Result<()> {
 
 /// [`load_and_attach_with`] without a test switch.
 pub fn load_and_attach(tier: Tier, cfg: &Config, pins: &PinLayout) -> Result<Loaded, LoadError> {
-    load_and_attach_with(tier, cfg, pins, &TestSwitches::default(), &mut |_| {})
+    load_and_attach_with(tier, cfg, pins, &TestSwitches::default(), &mut |_, _| {})
 }
 
 /// Loads the object with every map pinned under `pins.maps()`, loads and
@@ -1858,7 +1858,8 @@ pub fn load_and_attach(tier: Tier, cfg: &Config, pins: &PinLayout) -> Result<Loa
 /// `on_core` is called once the core group runs and `CONFIG` is written: what
 /// must not wait for the other groups, whose load takes seconds. It gets the
 /// object to read only: the programs of those groups name its maps by fd, so
-/// a map taken out of it here would make them fail to load.
+/// a map taken out of it here would make them fail to load. It beats the
+/// heartbeat itself if it can take long.
 ///
 /// `t.reject_program` names a hook (one of [`TEST_REJECT_HOOKS`]) whose
 /// program is replaced by one the verifier always rejects.
@@ -1878,7 +1879,7 @@ pub fn load_and_attach_with(
     cfg: &Config,
     pins: &PinLayout,
     t: &TestSwitches,
-    on_core: &mut dyn FnMut(&Ebpf),
+    on_core: &mut dyn FnMut(&Ebpf, &Heartbeat),
 ) -> Result<Loaded, LoadError> {
     let test_reject = t.reject_program.as_deref();
     fs::create_dir_all(pins.maps())?;
@@ -1965,8 +1966,7 @@ pub fn load_and_attach_with(
     // Before `on_core`, which can take seconds: the programs a previous
     // daemon left attached protect this one from here on.
     write_identity(&mut ebpf)?;
-    on_core(&ebpf);
-    // It may have taken seconds.
+    on_core(&ebpf, &heartbeat);
     heartbeat.beat()?;
 
     let mut loaded = Loaded {

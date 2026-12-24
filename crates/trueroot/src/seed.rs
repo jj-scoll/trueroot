@@ -511,17 +511,21 @@ fn ctl_map(dir: &Path) -> Result<Array<MapData, u64>, String> {
 }
 
 /// When seeding gives up on a tree that forks faster than it can be tagged.
-/// The daemon beats its heartbeat right before and right after seeding: with
-/// the first pass, which has no limit, this has to stay below
-/// `heartbeat_timeout_s` (30 s by default, 3 s at least).
+/// The first pass has no limit: it ends when every process listed was read.
 const LIMIT: Limit = Limit {
     rounds: 1000,
     time: Duration::from_secs(2),
 };
 
 /// Seeds every running process (see the module docs) through the pinned maps
-/// in `dir`.
-pub fn seed_existing(dir: &Path, resolved: &ResolvedCatalogue) -> Result<SeedStats, String> {
+/// in `dir`. `beat` beats the heartbeat, and is called for each process: all
+/// of them can take longer than `heartbeat_timeout_s`, one that hangs must
+/// not look alive.
+pub fn seed_existing(
+    dir: &Path,
+    resolved: &ResolvedCatalogue,
+    beat: &dyn Fn(),
+) -> Result<SeedStats, String> {
     let open = |name| Ok::<_, String>(Map::HashMap(pinned(dir, name)?));
     let task = TaskStorageMap::new(pinned(dir, maps::TASK_LINEAGE)?);
     let mut by_tgid =
@@ -532,10 +536,14 @@ pub fn seed_existing(dir: &Path, resolved: &ResolvedCatalogue) -> Result<SeedSta
         by_tgid: &mut by_tgid,
         forks: &mut forks,
     };
-    seed_with(&mut maps, resolved).map_err(|e| e.to_string())
+    seed_with(&mut maps, resolved, beat).map_err(|e| e.to_string())
 }
 
-fn seed_with(maps: &mut SeedMaps<'_>, resolved: &ResolvedCatalogue) -> io::Result<SeedStats> {
+fn seed_with(
+    maps: &mut SeedMaps<'_>,
+    resolved: &ResolvedCatalogue,
+    beat: &dyn Fn(),
+) -> io::Result<SeedStats> {
     let npt = ns_per_tick();
     let (proc, shared) = match Procfs::detached() {
         Ok(own) => (own, false),
@@ -544,7 +552,7 @@ fn seed_with(maps: &mut SeedMaps<'_>, resolved: &ResolvedCatalogue) -> io::Resul
             (Procfs::mounted()?, true)
         }
     };
-    let mut kernel = Kernel::new(maps, proc, npt)?;
+    let mut kernel = Kernel::new(maps, proc, npt, beat)?;
     let mut stats = tree::seed(&mut kernel, resolved, npt, LIMIT)?;
     stats.gaps.unwritten += kernel.unmirrored;
     stats.gaps.forks_unread = kernel.fork_errors();
@@ -963,7 +971,7 @@ mod tests {
     /// Whether a running process called `name` is in the list to seed.
     fn listed(name: &[u8]) -> bool {
         let c = process_called(name);
-        kernel::list(&Procfs::mounted().unwrap())
+        kernel::list(&Procfs::mounted().unwrap(), &|| {})
             .unwrap()
             .procs
             .iter()

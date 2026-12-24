@@ -39,7 +39,7 @@ use crate::detect::{self, DetectOpts, Detector};
 use crate::entity::{self, EntityCache};
 use crate::fim;
 use crate::forward;
-use crate::heartbeat;
+use crate::heartbeat::{self, Heartbeat};
 use crate::identity::Identity;
 use crate::integrity;
 use crate::kernel_fix::{self, Verdict};
@@ -217,10 +217,12 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
         }
         None
     } else {
-        let mut on_core = |ebpf: &aya::Ebpf| {
+        let mut on_core = |ebpf: &aya::Ebpf, heartbeat: &Heartbeat| {
             let skips = ForkSkips::of(ebpf);
             let skips = || skips.as_ref().and_then(ForkSkips::read);
-            seeded = Seeded::run(&pins, &cat_status, &skips);
+            // The loader beats next, and fails if that does.
+            let beat = || drop(heartbeat.beat());
+            seeded = Seeded::run(&pins, &cat_status, &skips, &beat);
         };
         match load_or_reprobe(&mut decision, &load_cfg, &pins, t, &mut on_core) {
             Ok(mut l) => {
@@ -930,7 +932,7 @@ fn load_or_reprobe(
     cfg: &Config,
     pins: &PinLayout,
     t: &TestSwitches,
-    on_core: &mut dyn FnMut(&aya::Ebpf),
+    on_core: &mut dyn FnMut(&aya::Ebpf, &Heartbeat),
 ) -> Result<Loaded, LoadError> {
     let first = loader::load_and_attach_with(decision.tier, cfg, pins, t, on_core);
     let Err(e) = &first else { return first };
@@ -1143,10 +1145,12 @@ impl Seeded {
     /// seeding, which matches against it too, need not look for the execs of
     /// a process whose fork is on record.
     /// `skips` reads how often the kernel has skipped the fork program.
+    /// `beat` beats the heartbeat.
     fn run(
         pins: &PinLayout,
         cat_status: &CatalogueCounters,
         skips: &dyn Fn() -> Option<u64>,
+        beat: &dyn Fn(),
     ) -> Self {
         let mut s = Self::new();
         let applied = match BpfCatalogueMaps::open(&pins.maps()) {
@@ -1160,7 +1164,7 @@ impl Seeded {
                 Err(e.to_string())
             }
         };
-        s.seed = seed_running(&pins.maps(), s.refresher.current(), applied, skips);
+        s.seed = seed_running(&pins.maps(), s.refresher.current(), applied, skips, beat);
         s
     }
 }
@@ -1176,10 +1180,11 @@ fn seed_running(
     resolved: &ResolvedCatalogue,
     applied: Result<(), String>,
     skips: &dyn Fn() -> Option<u64>,
+    beat: &dyn Fn(),
 ) -> SeedStats {
     let before = skips();
     let recording = seed::record_forks(maps);
-    let seeded = seed::seed_existing(maps, resolved);
+    let seeded = seed::seed_existing(maps, resolved, beat);
     // Also when seeding failed: nobody empties the record after this.
     let lost = recording.and(seed::stop_recording(maps));
     // Host-wide, so an upper bound; 0 on a kernel without the count.
@@ -1677,7 +1682,7 @@ mod tests {
         let pins = PinLayout {
             root: dir.path().into(),
         };
-        let gap = Seeded::run(&pins, &counters, &|| None)
+        let gap = Seeded::run(&pins, &counters, &|| None, &|| {})
             .seed
             .gaps
             .reason()
@@ -1691,7 +1696,13 @@ mod tests {
         let run = |before: Option<u64>, after: Option<u64>| {
             let counts = std::cell::RefCell::new(vec![after, before]);
             let skips = || counts.borrow_mut().pop().flatten();
-            seed_running(dir.path(), &ResolvedCatalogue::default(), Ok(()), &skips)
+            seed_running(
+                dir.path(),
+                &ResolvedCatalogue::default(),
+                Ok(()),
+                &skips,
+                &|| {},
+            )
         };
         assert_eq!(run(Some(2), Some(5)).gaps.forks_lost, 3);
         assert_eq!(run(Some(5), Some(5)).gaps.forks_lost, 0);

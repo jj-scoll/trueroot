@@ -61,6 +61,8 @@ pub(super) trait World {
     /// it holds another by now.
     fn replace(&mut self, id: Id, from: &TaskLineage, to: &TaskLineage) -> Put;
     fn elapsed(&self) -> Duration;
+    /// Called for each process that seeding comes to.
+    fn progress(&mut self);
 }
 
 /// When seeding stops although there may be more to do.
@@ -236,6 +238,7 @@ impl<W: World> Tree<'_, W> {
             if self.late() {
                 return Ok((listing, true));
             }
+            self.world.progress();
             let image = self.world.read(id);
             self.nodes.entry(id).and_modify(|n| n.look(image));
         }
@@ -360,6 +363,7 @@ impl<W: World> Tree<'_, W> {
     }
 
     fn settle_one(&mut self, id: Id, quick: bool) -> bool {
+        self.world.progress();
         let Some(mut n) = self.nodes.remove(&id) else {
             return false;
         };

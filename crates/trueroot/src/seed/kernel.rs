@@ -59,9 +59,10 @@ fn live(proc: &Procfs, id: Id) -> Option<Stat> {
     stat(proc, id.tgid).filter(|s| s.start_ticks == id.start_ticks && !s.dead)
 }
 
-pub(super) fn list(proc: &Procfs) -> io::Result<Listing> {
+pub(super) fn list(proc: &Procfs, beat: &dyn Fn()) -> io::Result<Listing> {
     let mut out = Listing::default();
     for pid in proc.pids()? {
+        beat();
         // Twice: a process that ends, or whose pid changes hands, fails to
         // read once.
         match stat(proc, pid).or_else(|| stat(proc, pid)) {
@@ -156,6 +157,8 @@ fn read(proc: &Procfs, mounts: &Mounts, id: Id) -> Read {
 pub(super) struct Kernel<'a, 'b> {
     maps: &'a mut SeedMaps<'b>,
     proc: Procfs,
+    /// Beats the daemon's heartbeat.
+    beat: &'a dyn Fn(),
     mounts: Mounts,
     npt: u64,
     began: Instant,
@@ -165,10 +168,16 @@ pub(super) struct Kernel<'a, 'b> {
 }
 
 impl<'a, 'b> Kernel<'a, 'b> {
-    pub fn new(maps: &'a mut SeedMaps<'b>, proc: Procfs, npt: u64) -> io::Result<Self> {
+    pub fn new(
+        maps: &'a mut SeedMaps<'b>,
+        proc: Procfs,
+        npt: u64,
+        beat: &'a dyn Fn(),
+    ) -> io::Result<Self> {
         Ok(Self {
             maps,
             proc,
+            beat,
             mounts: Mounts::read()?,
             npt,
             began: Instant::now(),
@@ -259,7 +268,7 @@ impl<'a, 'b> Kernel<'a, 'b> {
 
 impl World for Kernel<'_, '_> {
     fn list(&mut self) -> io::Result<Listing> {
-        list(&self.proc)
+        list(&self.proc, self.beat)
     }
 
     fn read(&mut self, id: Id) -> Read {
@@ -306,6 +315,10 @@ impl World for Kernel<'_, '_> {
 
     fn elapsed(&self) -> Duration {
         self.began.elapsed()
+    }
+
+    fn progress(&mut self) {
+        (self.beat)();
     }
 }
 
@@ -539,6 +552,20 @@ mod tests {
         assert_eq!(got[..2], [&b"node"[..], b"cli.js"]);
         std::fs::remove_file(dir.join("cmdline")).unwrap();
         assert!(argv().is_empty(), "one that cannot be read has none");
+    }
+
+    #[test]
+    fn the_heartbeat_goes_on_with_each_process_listed() {
+        let root = tempfile::tempdir().unwrap();
+        for pid in 5..8 {
+            let dir = root.path().join(pid.to_string());
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(dir.join("stat"), line(pid, "sh", "S", 0, 1)).unwrap();
+        }
+        let beats = std::cell::Cell::new(0);
+        let beat = || beats.set(beats.get() + 1);
+        let listing = list(&Procfs::under(root.path()).unwrap(), &beat).unwrap();
+        assert_eq!((listing.procs.len(), beats.get()), (3, 3));
     }
 
     /// Another process's directory mounted over this one's.
