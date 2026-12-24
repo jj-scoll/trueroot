@@ -1201,10 +1201,7 @@ impl<B: MapBackend> PolicyRuntime<B> {
                     lost.push(format!("{EXCLUDED}{}", collisions.join("; ")));
                 }
                 if !left_out.is_empty() {
-                    lost.push(format!(
-                        "applied with objects left out: {}",
-                        left_out.join("; ")
-                    ));
+                    lost.push(format!("{LEFT_OUT}{}", left_out.join("; ")));
                 }
                 if egress_skipped {
                     lost.push(EGRESS_KEY_UNSET.to_owned());

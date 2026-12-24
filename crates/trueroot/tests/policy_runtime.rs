@@ -83,6 +83,30 @@ fn a_policy_that_does_not_fit_the_kernel_maps_is_rejected() {
         err.contains("active.toml: policy map insert failed"),
         "{err}"
     );
+
+    // The same found by the compiler: more suffixes than `NAMED` has room for.
+    let mut src = "version = 2\n".to_owned();
+    for i in 0..100 {
+        let suffixes = [0, 1, 2, 3, 4, 5]
+            .map(|s| format!("\".s{i}x{s}\""))
+            .join(", ");
+        src += &format!(
+            "[[object_class]]\nid = \"c{i}\"\nhooks = [\"namespace\"]\n\
+             paths = [\"/nonexistent-trueroot-test\"]\nsuffixes = [{suffixes}]\n"
+        );
+    }
+    write(t.path(), ACTIVE, &src);
+    let (mut rt, _) = runtime(t.path());
+    rt.start();
+    let st = rt.status().lock().unwrap().clone();
+    assert_eq!((st.generation, st.rejected), (0, Some(true)));
+    let err = st.last_error.unwrap();
+    // 16 rows are kept for trueroot's own files.
+    let max = trueroot_common::NAMED_MAX - 16;
+    let want = format!(
+        "/active.toml: the policy takes 600 rows of the kernel map NAMED, which has room for {max}"
+    );
+    assert!(err.ends_with(&want), "{err}");
 }
 
 #[test]
@@ -460,6 +484,11 @@ fn applied(rt: &PolicyRuntime<MemBackend>) -> (String, ObjectCoverage) {
     let st = rt.status().lock().unwrap().clone();
     assert_eq!(st.generation, 1, "not applied: {:?}", st.last_error);
     let err = st.last_error.expect("what was left out is reported");
+    // `packaging/install.sh` and `trueroot status` look for this text.
+    assert!(
+        err.contains("/active.toml: applied with objects left out: "),
+        "{err}"
+    );
     (err, rt.object_coverage()[0].clone())
 }
 
