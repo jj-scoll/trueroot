@@ -84,8 +84,9 @@ pub(super) fn list(proc: &Procfs, beat: &dyn Fn()) -> io::Result<Listing> {
 
 /// How many arguments the matches look at (`catalogue::argv_token`).
 const ARGS: usize = 5;
-/// As much of a command line as is read for them.
-const CMDLINE_MAX: usize = 128 << 10;
+/// As much of a command line as is read for them: more than the kernel's walk
+/// gets to (`argv.rs`, 48 steps of 4 KiB).
+const CMDLINE_MAX: usize = 256 << 10;
 
 /// The first [`ARGS`] arguments in the `/proc/<pid>/cmdline` text `r`. One that
 /// is longer than any key stays so, but is not kept whole.
@@ -706,6 +707,15 @@ mod tests {
             std::fs::remove_file(dir.join(lacks)).unwrap();
             assert_eq!(exe(), "", "without {lacks}");
         }
+    }
+
+    /// The kernel walks up to 48 pages of the arguments. What it finds there
+    /// is found here.
+    #[test]
+    fn an_argument_is_found_as_far_in_as_the_kernel_looks() {
+        let argv = [vec![b'a'; 190_000], b"\0cli.js\0".to_vec()].concat();
+        let argv = head_args(&argv[..]).unwrap();
+        assert_eq!(argv.get(1).map(Vec::as_slice), Some(&b"cli.js"[..]));
     }
 
     /// Another process's directory mounted over this one's.
