@@ -732,7 +732,7 @@ struct PidMax(String);
 impl PidMax {
     fn shrink() -> Result<Self> {
         let old = std::fs::read_to_string(PID_MAX)?.trim().to_owned();
-        std::fs::write(PID_MAX, "4096").context("writing pid_max")?;
+        std::fs::write(PID_MAX, "2048").context("writing pid_max")?;
         Ok(Self(old))
     }
 }
