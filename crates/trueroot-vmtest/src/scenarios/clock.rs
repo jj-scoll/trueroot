@@ -15,7 +15,7 @@ use trueroot::ecs_chunks::list_chunks;
 
 use super::Scenario;
 use super::failure::exec_true;
-use super::policy::{agent_opens_canary, begin, end};
+use super::policy::{agent_opens_canary, begin, end, remove_dir};
 use crate::ctx::{CONFIG_PATH, Ctx, ECS_DIR};
 
 pub const SCENARIOS: &[Scenario] = &[Scenario {
@@ -133,30 +133,50 @@ fn stored(ctx: &Ctx, id: &str) -> bool {
         .success()
 }
 
-fn clock_step_keeps_alerts(ctx: &Ctx) -> Result<()> {
-    let d = begin(ctx, "", None)?;
+/// Raises an alert and waits until the store has it; its id.
+fn stored_alert(ctx: &Ctx) -> Result<String> {
     let id = agent_opens_canary(ctx)?.event.id.to_string();
     let deadline = Instant::now() + Duration::from_secs(10);
     while !stored(ctx, &id) {
         ensure!(Instant::now() < deadline, "alert {id} was never stored");
         sleep(Duration::from_millis(200));
     }
+    Ok(id)
+}
+
+/// Prints what a failure is judged by. Never fails, so as not to hide one.
+fn print_state(ctx: &Ctx, when: &str, w: &WallClock) {
+    let status = ctx.status_json().unwrap_or_default();
+    println!(
+        "{when} the step: {:?} days ahead, day files {:?}, store {}, chunks_deleted {}",
+        w.now_ahead().ok(),
+        store_days().unwrap_or_default(),
+        status["store"],
+        status["pipeline"]["ecs"]["chunks_deleted"]
+    );
+}
+
+fn clock_step_keeps_alerts(ctx: &Ctx) -> Result<()> {
+    // A VM's disk outlives a run, and a run that failed leaves the file of the
+    // day it stepped to. The step must make that file itself.
+    remove_dir(STORE_DIR)?;
+    let d = begin(ctx, "", None)?;
+    let id = stored_alert(ctx)?;
     let days = store_days()?;
     let chunks = list_chunks(Path::new(ECS_DIR))?;
 
     let w = WallClock::take()?;
+    print_state(ctx, "before", &w);
     w.ahead(FAR)?;
-    // Until something is stored under the new date, which also sweeps.
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while store_days()?.iter().all(|x| days.contains(x)) {
-        ensure!(
-            Instant::now() < deadline,
-            "nothing was stored during the step"
-        );
-        exec_true(3)?;
-        sleep(Duration::from_millis(500));
-    }
+    // The first event stored under the new date also sweeps.
+    let during = stored_alert(ctx);
     sleep(Duration::from_secs(2));
+    print_state(ctx, "during", &w);
+    let during = during.context("an alert raised during the step")?;
+    ensure!(
+        store_days()?.iter().any(|x| !days.contains(x)),
+        "nothing was stored under the stepped date"
+    );
     ensure!(
         w.now_ahead()? == FAR,
         "something else set the clock during the step"
@@ -165,16 +185,15 @@ fn clock_step_keeps_alerts(ctx: &Ctx) -> Result<()> {
     exec_true(3)?;
     // The status file is rewritten once a second.
     sleep(Duration::from_secs(2));
+    print_state(ctx, "after", &w);
 
     let status = ctx.status_json()?;
     let ecs = &status["pipeline"]["ecs"];
-    println!(
-        "store days {days:?} -> {:?}, days_deleted {}, chunks_deleted {}",
-        store_days()?,
-        status["store"]["days_deleted"],
-        ecs["chunks_deleted"]
-    );
     ensure!(stored(ctx, &id), "alert {id} is gone after the step");
+    ensure!(
+        stored(ctx, &during),
+        "alert {during}, raised during the step, is gone after it"
+    );
     ensure!(
         status["store"]["days_deleted"] == 0 && ecs["chunks_deleted"] == 0,
         "deleted for a clock step: store {} ecs {ecs}",
@@ -184,5 +203,6 @@ fn clock_step_keeps_alerts(ctx: &Ctx) -> Result<()> {
         ensure!(c.path.exists(), "{} is gone", c.path.display());
     }
     drop(w);
-    end(d)
+    end(d)?;
+    remove_dir(STORE_DIR)
 }
