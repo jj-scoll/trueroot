@@ -61,16 +61,8 @@ const SETTINGS: &[(&str, &str, &str)] = &[
     ("/sys/fs/selinux/load", "mac", "."),
     (APPARMOR, "mac", "apparmor"),
     ("/sys/kernel/security/apparmor/.remove", "mac", "apparmor"),
-    (
-        "/sys/kernel/security/apparmor/policy/.replace",
-        "mac",
-        ".",
-    ),
-    (
-        "/sys/kernel/security/apparmor/policy/.remove",
-        "mac",
-        ".",
-    ),
+    ("/sys/kernel/security/apparmor/policy/.replace", "mac", "."),
+    ("/sys/kernel/security/apparmor/policy/.remove", "mac", "."),
     (
         "/sys/module/apparmor/parameters/mode",
         "mac",
