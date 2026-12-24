@@ -524,7 +524,7 @@ mod tests {
             assert!(Instant::now() < deadline, "the first thread did not end");
             std::thread::sleep(Duration::from_millis(5));
         }
-        let start_ticks = stat(&proc, pid).unwrap().start_ticks;
+        let start_ticks = stat(&proc, pid).unwrap().unwrap().start_ticks;
         let id = Id {
             tgid: pid,
             start_ticks,
