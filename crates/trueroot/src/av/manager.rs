@@ -341,8 +341,9 @@ struct Inner {
     ready: VecDeque<Prepared>,
     delayed: Vec<(Instant, Job)>,
     overflowed: Vec<Job>,
-    /// Jobs a thread holds: being opened, being scanned or carried over a
-    /// worker restart.
+    /// Jobs a thread holds: being opened, being scanned, carried over a
+    /// worker restart, or done with an event still to send. The opener's
+    /// events of one pass count as one.
     busy: usize,
     requeues: BTreeMap<InodeKey, u8>,
     /// Execs of each queued file. The queue keeps one job per file; this
@@ -549,14 +550,15 @@ impl Shared {
         self.counters.count(reason);
         let mut out = Vec::new();
         let mut g = self.lock();
-        g.busy -= 1;
         g.requeues.remove(&p.job.key);
         g.cache
             .record(p.job.key, p.cookie, epoch, Verdict::Failed(reason));
         self.report_skip(&mut g, &p.job, reason, Some(p.cookie), &mut out);
         drop(g);
-        self.cv.notify_all();
+        // As in `finish`: busy until the event is out.
         self.send(out);
+        self.lock().busy -= 1;
+        self.cv.notify_all();
     }
 
     /// Records a worker's answer about `p`.
@@ -1065,6 +1067,7 @@ fn opener_thread(sh: &Shared) {
                     }
                 }
                 if !out.is_empty() {
+                    g.busy += 1;
                     break Step::Flush;
                 }
                 if now.duration_since(housekept) >= HOUSEKEEPING {
@@ -1092,6 +1095,9 @@ fn opener_thread(sh: &Shared) {
                     }
                 }
                 g.prune_bases();
+                if !out.is_empty() {
+                    g.busy += 1;
+                }
                 drop(g);
                 let id = manifest_id(&sh.sigs_dir);
                 if id != manifest {
@@ -1118,7 +1124,6 @@ fn opener_thread(sh: &Shared) {
                     opened = open(&view);
                 }
                 let mut g = sh.lock();
-                g.busy -= 1;
                 match opened {
                     Opened::Skip(reason) => {
                         sh.counters.count(reason);
@@ -1148,11 +1153,20 @@ fn opener_thread(sh: &Shared) {
                         }
                     }
                 }
+                if out.is_empty() {
+                    g.busy -= 1;
+                }
                 drop(g);
                 sh.cv.notify_all();
             }
         }
-        sh.send(out);
+        // Every step that leaves an event to send also leaves `busy` raised:
+        // an idle scanner has reported everything.
+        if !out.is_empty() {
+            sh.send(out);
+            sh.lock().busy -= 1;
+            sh.cv.notify_all();
+        }
     }
 }
 
