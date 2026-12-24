@@ -55,7 +55,7 @@ use crate::fim::maps::FimMaps;
 use crate::fim::scan::{Observed, PathIndex, ScanResult, Within};
 use crate::fim::settle::{Pending, Settler};
 use crate::fim::truth::TruthSource;
-use crate::fim::watch::{Judge, WatchFile};
+use crate::fim::watch::{Content, Judge, WatchFile};
 use crate::secure;
 use crate::token_bucket::TokenBucket;
 
@@ -66,6 +66,16 @@ const SETTLE_CAP: usize = 65_536;
 /// Baseline records kept in memory while the state directory cannot be
 /// written.
 const UNWRITTEN_CAP: usize = 4_096;
+
+/// The least names of one pending inode at which those it lost are dropped.
+const NAMES_MIN: usize = 64;
+/// How many of the largest files that are read while busy a second's worth
+/// of hashing covers: larger ones are read when they are quiet.
+const BUSY_READS_PER_S: u64 = 8;
+/// How long busy files are judged in one go, and how many times as long as
+/// that took it is until the next go.
+const BUSY_SLICE: Duration = Duration::from_millis(100);
+const BUSY_SHARE: u32 = 5;
 
 /// Entries of a new directory taken one by one; more and it is scanned.
 const NEW_DIR_CAP: usize = 1_024;
@@ -635,6 +645,37 @@ enum Turn {
     Over,
 }
 
+/// How [`Worker::settle_one`] read an inode.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Read {
+    Whole,
+    /// It changed meanwhile: not judged yet.
+    Changed,
+    /// Judged without its content. Whether that reported something.
+    Judged(bool),
+}
+
+/// `keys` with the first of each owner's files first, then the second of
+/// each, beginning with the owner after `last`, whose file was judged last:
+/// nobody's many files make another's wait for all of them, also when there
+/// is time for only one.
+fn in_turn(
+    keys: Vec<InodeKey>,
+    owner: impl Fn(InodeKey) -> Option<u32>,
+    last: Option<u32>,
+) -> Vec<InodeKey> {
+    let mut seen: BTreeMap<Option<u32>, usize> = BTreeMap::new();
+    let mut turns = Vec::with_capacity(keys.len());
+    for key in keys {
+        let owner = owner(key);
+        let n = seen.entry(owner).or_default();
+        turns.push(((*n, owner <= last, owner), key));
+        *n += 1;
+    }
+    turns.sort_by_key(|(turn, _)| *turn);
+    turns.into_iter().map(|(_, k)| k).collect()
+}
+
 /// The names (directory and leaf) an operation makes or takes away.
 fn changed_names(r: &RawFileChange) -> [Option<(InodeKey, &[u8])>; 2] {
     let known = |dir: InodeKey| dir != NO_INODE;
@@ -728,6 +769,12 @@ pub struct Worker {
     dirty: DirtySet,
     /// Paths that changed while they were read: scanned again.
     unstable: BTreeSet<PathBuf>,
+    /// Those a scan leaves to the settler at the next tick.
+    doubted: Vec<(InodeKey, PathBuf)>,
+    /// Busy files were read: no more of them before this.
+    busy_after: Instant,
+    /// Whose busy file was judged last: the next owner's turn comes first.
+    turn: Option<u32>,
     sources: Vec<Box<dyn TruthSource>>,
     /// The truth databases' sizes and times when they were last read.
     truth_stamp: Vec<Option<(u64, i128)>>,
@@ -800,6 +847,9 @@ impl Worker {
                 roots: DirtySet::load(&dir).roots,
             },
             unstable: BTreeSet::new(),
+            doubted: Vec::new(),
+            busy_after: now,
+            turn: None,
             truth_stamp: Vec::new(),
             bucket: TokenBucket::new(rate, rate, now),
             unwritten: Vec::new(),
@@ -1083,6 +1133,7 @@ impl Worker {
         let deleted = obs.new.is_none();
         let mut md5 = None;
         let mut skipped = false;
+        let mut unread = false;
         let mut stamp = None;
         let state = match &obs.new {
             None => None,
@@ -1101,10 +1152,25 @@ impl Worker {
                         skipped = true;
                         m
                     }
+                    HashOutcome::Unread(m) => {
+                        unread = true;
+                        m
+                    }
                     HashOutcome::MetaOnly(m) | HashOutcome::Symlink { meta: m, .. } => m,
                     _ => meta,
                 };
-                stamp = Some(read_at.stamp());
+                if unread
+                    && (obs.grew_only
+                        || self
+                            .current(&path)
+                            .is_some_and(|r| scan::unwritten_since(r, read_at)))
+                {
+                    // The baseline keeps the hash it has.
+                    self.c.noop += 1;
+                    return None;
+                }
+                // Without times, every scan reads it until it has a hash.
+                stamp = (!unread).then(|| read_at.stamp());
                 Some(st)
             }
         };
@@ -1141,7 +1207,11 @@ impl Worker {
         if matches!(truth, TruthAnswer::Unavailable(_)) {
             self.c.truth_errors += 1;
         }
-        let d = judge::judge(&set, writer, reconcile, &truth);
+        let mut d = judge::judge(&set, writer, reconcile, &truth);
+        if unread {
+            d.reason
+                .push_str("; it is being written and its content is not known yet");
+        }
         if d.weak_accept {
             self.c.weak_accepts += 1;
         }
@@ -1208,8 +1278,9 @@ impl Worker {
         self.emit(batch.into_iter().filter_map(|j| j.emit).collect());
     }
 
-    /// What `path` is now, when that differs from the baseline.
-    fn read(&mut self, path: &Path) -> Option<Observed> {
+    /// What `path` is now, when that differs from the baseline. A file of
+    /// more than `max_bytes` is not read.
+    fn read(&mut self, path: &Path, max_bytes: u64) -> Option<Observed> {
         let set = self.watch.set_for(path, &self.opts.homes)?;
         let mut out = ScanResult::default();
         let md5 = truth::wants_md5(&self.sources, path);
@@ -1218,7 +1289,7 @@ impl Worker {
             set,
             &self.watch,
             &self.baseline,
-            self.cfg.fim_max_hash_bytes,
+            max_bytes,
             &mut self.bucket,
             true,
             md5,
@@ -1643,8 +1714,9 @@ impl Worker {
             self.mark_dirty(self.root_of(raw));
             return;
         }
+        self.forget_old_names(key, &paths);
         let side = self.side.entry(key).or_default();
-        let fresh = side.ops.is_empty();
+        let fresh = side.ops.is_empty() && !side.mixed;
         if !side.ops.contains(&op) {
             side.ops.push(op);
         }
@@ -1677,60 +1749,266 @@ impl Worker {
         if let Err(e) = self.journal.append(&line) {
             self.write_failed("the journal", &e.to_string());
         }
+        if self.journal.grown() {
+            self.compact_journal();
+        }
     }
 
-    /// Reads and judges every inode that has settled.
-    fn settle(&mut self, now: Instant) {
-        let due = self.settler.due(now);
-        if due.is_empty() {
+    /// Before `more` names are added to a pending inode that has many: those
+    /// it lost again and that the baseline does not have are nothing to judge.
+    fn forget_old_names(&mut self, key: InodeKey, more: &[PathBuf]) {
+        let Some(side) = self.side.get_mut(&key) else {
+            return;
+        };
+        // Past 64, 128, ...: what stays is not looked at for each one added.
+        let n = side.paths.len();
+        let new = more.iter().filter(|p| !side.paths.contains(*p)).count();
+        if n + new <= n.max(NAMES_MIN).next_power_of_two() {
             return;
         }
-        // What was held for a package manager comes last: what another
-        // writer did to the same name is recorded by then, and not accepted.
-        let (held, free): (Vec<_>, Vec<_>) = due.into_iter().partition(|p| p.txn.is_some());
-        self.settle_these(free);
-        self.settle_these(held);
+        let mut paths = std::mem::take(&mut side.paths);
+        paths.retain(|p| {
+            hasher::lstat_key(p).is_ok_and(|k| k == key)
+                || self
+                    .current(p.as_os_str().as_bytes())
+                    .is_some_and(|r| !r.deleted)
+        });
+        self.side.entry(key).or_default().paths = paths;
+    }
+
+    /// Leaves in the journal only what is still pending.
+    fn compact_journal(&mut self) {
         let left: Vec<Journalled> = self.side.iter().map(|(k, s)| s.journalled(*k)).collect();
         if let Err(e) = self.journal.compact(&left) {
             self.write_failed("the journal", &e.to_string());
         }
     }
 
-    fn settle_these(&mut self, due: Vec<Pending>) {
+    /// Reads and judges every inode that has settled, then those that were
+    /// busy for too long.
+    fn settle(&mut self, now: Instant) {
+        let began = Instant::now();
+        let due = self.settler.due(now);
+        let none = due.is_empty();
+        // What was held for a package manager comes last: what another
+        // writer did to the same name is recorded by then, and not accepted.
+        let (held, free): (Vec<_>, Vec<_>) = due.into_iter().partition(|p| p.txn.is_some());
+        self.settle_these(free, now);
+        self.settle_these(held, now + began.elapsed());
+        if self.settle_busy(now + began.elapsed()) || !none {
+            self.compact_journal();
+        }
+    }
+
+    fn settle_these(&mut self, due: Vec<Pending>, now: Instant) {
+        let began = Instant::now();
+        let others = self.names_of_others(due.iter().any(|p| p.txn.is_some()));
         let mut batch = Vec::new();
         for p in due {
-            let side = if self.settler.has(p.key) {
-                self.side.get(&p.key).cloned() // read once more later
+            let key = p.key;
+            let later = self.settler.has(key); // read once more later
+            let side = if later {
+                self.side.get(&key).cloned()
             } else {
-                self.side.remove(&p.key)
+                self.side.remove(&key)
             }
             .unwrap_or_default();
-            let op = headline(&p.ops);
-            for path in &side.paths {
-                let Some(obs) = self.read(path) else {
-                    self.c.noop += 1;
-                    continue;
-                };
-                if p.txn.is_some() && self.came_undecided(&obs) {
-                    // Another process put it there: the late scan reports it.
-                    continue;
-                }
-                // Attribution is at open (`Pending::opener`).
-                let who = match p.opener {
-                    Some(_) => side.opener.clone().or_else(|| side.who.clone()),
-                    None => side.who.clone(),
-                };
-                batch.extend(self.judge_obs(
-                    obs,
-                    op,
-                    who,
-                    p.writer.as_ref(),
-                    p.txn.as_ref(),
-                    false,
-                ));
+            let start = Instant::now();
+            let read = self.settle_one(&p, &side, &others, Some(now + began.elapsed()), &mut batch);
+            let at = now + began.elapsed();
+            self.settler.judged(key, start.elapsed(), at);
+            match read {
+                Read::Whole => self.settler.read(key),
+                Read::Judged(reported) => self.settler.judged_busy(key, reported, at),
+                Read::Changed => {}
+            }
+            if read != Read::Whole && !later {
+                let rest = (read != Read::Changed).then_some(fim_op::OPEN_WRITE);
+                self.carry(p, side, 0, rest, at);
             }
         }
         self.commit(batch);
+    }
+
+    /// Judges those that were not quiet for too long, whoever's files they
+    /// are in turn. Whether there were any. One read is short, and they get a
+    /// part of the time: what settles does not wait for them.
+    fn settle_busy(&mut self, now: Instant) -> bool {
+        if now < self.busy_after {
+            return false;
+        }
+        let began = Instant::now();
+        let keys = in_turn(self.settler.busy(now), |k| self.owner(k), self.turn);
+        if keys.is_empty() {
+            return false;
+        }
+        let others = self.names_of_others(true);
+        let mut batch = Vec::new();
+        for key in keys {
+            let undone = self.settler.undone(key, now);
+            let Some((p, opens)) = self.settler.take(key) else {
+                continue;
+            };
+            self.turn = self.owner(key);
+            let side = self.side.remove(&key).unwrap_or_default();
+            let (start, before) = (Instant::now(), batch.len());
+            let read = self.settle_one(&p, &side, &others, None, &mut batch);
+            let at = now + began.elapsed();
+            self.settler.judged(key, start.elapsed(), at);
+            let reported = batch[before..].iter().any(|j: &Judged| j.emit.is_some());
+            self.settler.judged_busy(key, reported, at);
+            if read == Read::Whole {
+                self.settler.read(key);
+            }
+            // Written on through a descriptor it has: still that opener's.
+            if read != Read::Whole || opens > 0 {
+                self.carry(p, side, opens, Some(fim_op::OPEN_WRITE), at);
+            } else if undone.is_some() {
+                self.carry(p, side, opens, undone, at);
+            }
+            if began.elapsed() >= BUSY_SLICE {
+                break;
+            }
+        }
+        self.commit(batch);
+        let spent = began.elapsed();
+        if spent >= BUSY_SLICE {
+            self.busy_after = now + spent * BUSY_SHARE;
+        }
+        true
+    }
+
+    /// Who owns the file of a pending inode.
+    fn owner(&self, key: InodeKey) -> Option<u32> {
+        let paths = &self.side.get(&key)?.paths;
+        let meta = paths.iter().find_map(|p| fs::symlink_metadata(p).ok())?;
+        Some(meta.uid())
+    }
+
+    /// The names of what is pending and not held for a package manager alone:
+    /// one does not vouch for what is there. Empty unless `wanted`.
+    fn names_of_others(&self, wanted: bool) -> BTreeSet<PathBuf> {
+        self.side
+            .values()
+            .filter(|s| wanted && s.txn.is_none())
+            .flat_map(|s| s.paths.iter().cloned())
+            .collect()
+    }
+
+    /// Puts an inode back that has to be read again when it is quiet; once it
+    /// was judged, only for what operation `rest` does from now on.
+    fn carry(
+        &mut self,
+        mut p: Pending,
+        mut side: Side,
+        opens: u32,
+        rest: Option<u8>,
+        now: Instant,
+    ) {
+        if let Some(op) = rest {
+            side.paths
+                .retain(|path| hasher::lstat_key(path).is_ok_and(|k| k == p.key));
+            if side.paths.is_empty() {
+                return;
+            }
+            p.ops = vec![op];
+            side.ops.clone_from(&p.ops);
+        }
+        side.mixed = p.txn.is_none();
+        side.txn.clone_from(&p.txn);
+        self.side.insert(p.key, side);
+        self.settler.carry(p, opens, now);
+    }
+
+    /// Reads and judges the names of one inode. With `settled` (the time) it
+    /// is read whole, and judged as it is only when that failed for long;
+    /// without, it is busy, and judged as it is unless it is small.
+    fn settle_one(
+        &mut self,
+        p: &Pending,
+        side: &Side,
+        others: &BTreeSet<PathBuf>,
+        settled: Option<Instant>,
+        batch: &mut Vec<Judged>,
+    ) -> Read {
+        let most = self.cfg.fim_max_hash_bytes;
+        let max_bytes = match settled {
+            Some(_) => most,
+            None => most.min(self.cfg.fim_hash_bytes_per_s / BUSY_READS_PER_S),
+        };
+        let op = headline(&p.ops);
+        let mut read = Read::Whole;
+        for path in &side.paths {
+            let Some(mut obs) = self.read(path, max_bytes) else {
+                self.c.noop += 1;
+                continue;
+            };
+            if p.txn.is_some() && obs.key != Some(p.key) && others.contains(path) {
+                continue; // judged for the other
+            }
+            if p.txn.is_some() && self.came_undecided(&obs) {
+                // Another process put it there: the late scan reports it.
+                continue;
+            }
+            let unread = match &obs.new {
+                Some((m, HashOutcome::ChangedWhileHashing)) => Some(*m),
+                Some((_, HashOutcome::SkippedBySize(m))) if m.size <= most => Some(*m),
+                _ => None,
+            };
+            if let Some(m) = unread {
+                if settled.is_some_and(|now| !self.settler.unread(p.key, now)) {
+                    read = Read::Changed;
+                    continue;
+                }
+                obs.grew_only = self.grew_only(&obs, &m);
+                obs.new = Some((m, HashOutcome::Unread(m)));
+            }
+            // Attribution is at open (`Pending::opener`).
+            let who = match p.opener {
+                Some(_) => side.opener.clone().or_else(|| side.who.clone()),
+                None => side.who.clone(),
+            };
+            let judged = self.judge_obs(obs, op, who, p.writer.as_ref(), p.txn.as_ref(), false);
+            if unread.is_some() {
+                let reported = judged.as_ref().is_some_and(|j| j.emit.is_some());
+                read = match read {
+                    Read::Whole => Read::Judged(reported),
+                    Read::Judged(before) => Read::Judged(before || reported),
+                    Read::Changed => Read::Changed,
+                };
+            }
+            batch.extend(judged);
+        }
+        read
+    }
+
+    /// Whether a file of an `append_only` set that is not read whole begins
+    /// as the baseline has it. One that was not written is not looked into.
+    fn grew_only(&mut self, obs: &Observed, meta: &hasher::Meta) -> bool {
+        let set = self.watch.set.get(obs.set);
+        let Some(prev) = self.current(obs.path.as_os_str().as_bytes()) else {
+            return false;
+        };
+        let (same, state) = (scan::unwritten_since(prev, meta), prev.state.clone());
+        set.is_some_and(|s| s.content == Content::AppendOnly)
+            && (same || scan::begins_as(&obs.path, meta.size, state.as_ref(), &mut self.bucket))
+    }
+
+    /// Hands the settler what a scan could not read whole.
+    fn settle_doubted(&mut self, now: Instant) {
+        for (key, path) in std::mem::take(&mut self.doubted) {
+            if self.settler.doubt(key, now).is_err() {
+                self.shared.lose(LossReason::HasherOverflow);
+                return;
+            }
+            let side = self.side.entry(key).or_default();
+            side.paths.insert(path);
+            if !side.mixed {
+                (side.writer, side.who, side.opener) = (None, None, None);
+            }
+            side.mixed = true;
+            side.txn = None;
+        }
     }
 
     /// Whether what is at the path now is there by an operation left undecided
@@ -1857,6 +2135,15 @@ impl Worker {
             let known = self.current(obs.path.as_os_str().as_bytes()).is_some();
             if !known && !self.baseline.ok() {
                 self.c.held += 1;
+                continue;
+            }
+            // Scans of a file that is written all the time would never end.
+            if self.started
+                && !adopt
+                && let (Some(key), Some((_, HashOutcome::ChangedWhileHashing))) =
+                    (obs.key, &obs.new)
+            {
+                self.doubted.push((key, obs.path));
                 continue;
             }
             let own = obs.path == active && recorded.is_some();
@@ -2065,6 +2352,7 @@ impl Worker {
             self.lost_at = Some(now);
         }
         self.take_unmade(now, None);
+        self.settle_doubted(now);
         let late = self.take_late(now);
         self.settle(now);
         let dirty = !self.dirty.is_clean() && now >= self.next_retry;
@@ -2190,7 +2478,7 @@ impl Worker {
                 let (w, digest, err) = load_watch(&self.cfg, self.opts.built_ins);
                 (self.watch, self.digest, self.watch_error) = (w, digest, err);
                 // The new active file is what root asked for, not a finding.
-                if let Some(obs) = self.read(&active)
+                if let Some(obs) = self.read(&active, self.cfg.fim_max_hash_bytes)
                     && let Some(mut j) =
                         self.judge_obs(obs, FimOp::Reconcile, None, None, None, true)
                 {

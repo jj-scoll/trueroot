@@ -95,6 +95,7 @@ pub const CLAIMS: &[(&str, &[&str])] = &[
         "fim",
         &[
             "crates/trueroot-vmtest/src/scenarios/fim.rs",
+            "crates/trueroot-vmtest/src/scenarios/fim/",
             "crates/trueroot-vmtest/src/fim_op.rs",
             "crates/trueroot/src/fim/",
             "crates/trueroot/src/cli/fim.rs",
@@ -171,6 +172,12 @@ pub const CLAIMS: &[(&str, &[&str])] = &[
             "packaging/profiles/",
             "crates/trueroot/assets/sigma/",
         ],
+    ),
+    // The classes it tests are in the shipped policy, which every scenario
+    // loads.
+    (
+        "kernel_settings",
+        &["crates/trueroot-vmtest/src/scenarios/kernel_settings.rs"],
     ),
     (
         "bundle",

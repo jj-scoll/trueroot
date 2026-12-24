@@ -50,8 +50,9 @@ pub const MAX_CHAIN: usize = 64;
 /// Live web runtimes an eviction may pass over ([`EntityCache`]'s FIFO).
 const RUNTIME_KEEP: usize = 1024;
 
-/// kthreadd, the parent of every kernel thread (header pids are global).
-const KTHREADD_PID: u32 = 2;
+/// kthreadd, the parent of every kernel thread and of most programs the
+/// kernel starts itself (header pids are global).
+pub(crate) const KTHREADD_PID: u32 = 2;
 
 /// Addresses the name table keeps (W4).
 pub const NET_NAMES_CAP: usize = 8192;
@@ -79,6 +80,12 @@ struct Entry {
     exit_ns: Option<u64>,
     parent: Option<ParentRef>,
     executable: String,
+    /// Since when (boot time) the process is known to run `executable`.
+    image_ns: u64,
+    /// The program before that one, and since when it ran.
+    image_before: Option<(u64, String)>,
+    /// `SeedProc::read_ns` of a seeded process, else 0.
+    seeded_ns: u64,
     /// Catalogue id of the last exec's match, 0 for none.
     catalogue_id: u32,
     tags: u32,
@@ -92,6 +99,26 @@ impl Entry {
     fn live_web_runtime(&self) -> bool {
         self.exit_ns.is_none()
             && self.tags & (tagbits::WEB_RUNTIME | tagbits::WEB_SPAWN) == tagbits::WEB_RUNTIME
+    }
+
+    /// The program this process ran from `first` to `last` (boot time);
+    /// empty when it ran more than one, or when no record says which.
+    /// `None` when the pid was not this process's for all of that time.
+    fn program_during(&self, first: u64, last: u64) -> Option<&str> {
+        if first < self.start_ns || self.exit_ns.is_some_and(|x| x < last) {
+            return None;
+        }
+        if self.image_ns <= first {
+            return Some(&self.executable);
+        }
+        Some(match &self.image_before {
+            Some((since, exe))
+                if *since <= first && (last < self.image_ns || *exe == self.executable) =>
+            {
+                exe
+            }
+            _ => "",
+        })
     }
 }
 
@@ -339,20 +366,33 @@ impl EntityCache {
     /// A connect, an unconnected send, or a drained flow row. The header
     /// has no start time, so the process is the one the cache last saw
     /// under that pid; an unknown pid gives a process with the pid only.
+    ///
+    /// A flow row is up to a window old. Its process and program are those
+    /// that had the pid during its calls ([`Entry::program_during`]), or
+    /// unknown: a process with the pid only, or an empty executable.
     fn net_conn(&mut self, n: &RawNetConn, clock: &dyn Clock) -> Event {
         let began = std::time::Instant::now();
         let h = &n.hdr;
         let stats = self.net_stats.clone();
-        let known = self
-            .by_pid
-            .get(&h.tgid)
-            .and_then(|id| self.by_entity.get(id).map(|e| (id.clone(), e)));
-        let (process, chain, origins) = match known {
-            Some((id, e)) => (
+        let is_flow = matches!(n.op, net::op::FLOW_ROW | net::op::FLOW_ROW_LATE);
+        let known = self.by_pid.get(&h.tgid).and_then(|id| {
+            let e = self.by_entity.get(id)?;
+            let program = match n.op {
+                // Two CPUs can store their calls in either order.
+                net::op::FLOW_ROW => {
+                    e.program_during(n.first_ns.min(h.ts_boot_ns), n.first_ns.max(h.ts_boot_ns))?
+                }
+                net::op::FLOW_ROW_LATE => return None,
+                _ => &e.executable,
+            };
+            Some((id.clone(), e, program.to_owned()))
+        });
+        let (process, chain, mut origins) = match known {
+            Some((id, e, executable)) => (
                 Process {
                     entity_id: id.clone(),
                     pid: h.tgid,
-                    executable: e.executable.clone(),
+                    executable,
                     args: Vec::new(),
                     parent: e
                         .parent
@@ -379,6 +419,10 @@ impl EntityCache {
                 )
             }
         };
+        if is_flow {
+            // An exec after the calls can have added tags.
+            origins.retain(|o| h.lineage.tags & o.tag.bit() != 0);
+        }
         let lineage = self.lineage(h, chain, origins, false);
         let names = self.net_names.names(&n.daddr);
         let v4 = n.family == 4;
@@ -403,13 +447,16 @@ impl EntityCache {
         };
         let ts = self.stamp(clock, h.ts_boot_ns);
         let id = EventId::new_at(ts);
-        let event = if n.op == net::op::FLOW_ROW {
+        let event = if is_flow {
             stats.flow_rows_emitted.fetch_add(1, Ordering::Relaxed);
+            // From `ts`, not from the clocks again: they move between two
+            // readings, and a single call would start after its end.
+            let span = i128::from(h.ts_boot_ns.saturating_sub(n.first_ns));
             let flow = NetFlow {
                 dest,
                 network,
                 count: u64::from(n.count),
-                start: self.stamp(clock, n.first_ns),
+                start: jiff::Timestamp::from_nanosecond(ts.as_nanosecond() - span).unwrap_or(ts),
                 end: ts,
                 // UDP only: a TCP connect is the handshake leaving (#42).
                 connect_only: n.proto == 17 && n.connects != 0 && n.connects >= n.count,
@@ -530,6 +577,9 @@ impl EntityCache {
     /// of `procs` were not cached (over that limit, or pid already cached).
     pub fn add_seeded_procs(&mut self, mut procs: Vec<SeedProc>, ns_per_tick: u64) -> usize {
         self.ns_per_tick = ns_per_tick.max(1);
+        // The executables were read a moment ago. Without a clock, no
+        // earlier program is claimed for any of them.
+        let read_ns = crate::clock::boottime_ns().unwrap_or(u64::MAX);
         procs.sort_by_key(|p| (p.start_ticks, p.tgid));
         let room = (self.cap / 2).saturating_sub(self.by_entity.len());
         let mut skipped = procs.len();
@@ -559,6 +609,9 @@ impl EntityCache {
                     exit_ns: None,
                     parent,
                     executable: p.executable,
+                    image_ns: read_ns,
+                    image_before: None,
+                    seeded_ns: p.read_ns,
                     catalogue_id: 0,
                     tags: 0,
                     origins: Vec::new(),
@@ -907,6 +960,22 @@ impl EntityCache {
         );
         let (executable, path_relative) = self.executable(h.tgid, h.start_ns, &cstr(&raw.path));
         let args = parse_args(&raw.args, raw.argc);
+        let (runs, image_ns, image_before) = match prior {
+            // The seeding saw another program later: its record comes next,
+            // or was lost.
+            Some(p) if h.ts_boot_ns < p.seeded_ns && p.executable != executable => {
+                (p.executable.clone(), p.image_ns.max(p.seeded_ns), None)
+            }
+            // A seeded program can be the one this very record is about.
+            _ => (
+                executable.clone(),
+                h.ts_boot_ns,
+                prior
+                    .filter(|p| p.image_ns < h.ts_boot_ns)
+                    .map(|p| (p.image_ns, p.executable.clone())),
+            ),
+        };
+        let seeded_ns = prior.map_or(0, |p| p.seeded_ns);
         self.remember(
             me.clone(),
             Entry {
@@ -914,7 +983,10 @@ impl EntityCache {
                 start_ns: h.start_ns,
                 exit_ns: None,
                 parent: parent.clone(),
-                executable: executable.clone(),
+                executable: runs,
+                image_ns,
+                image_before,
+                seeded_ns,
                 catalogue_id: raw.catalogue_id,
                 tags: h.lineage.tags & tagbits::ALL,
                 origins: origins.clone(),
@@ -927,6 +999,12 @@ impl EntityCache {
             h.tgid,
         );
         let chain = self.chain(&me);
+        // Named, though never cached: a program the kernel started itself
+        // then differs from one whose parent is unknown.
+        let parent = parent.or_else(|| {
+            (h.ppid == KTHREADD_PID)
+                .then(|| (EntityId::new(&self.boot_id, KTHREADD_PID, 0), KTHREADD_PID))
+        });
         let ts = self.stamp(clock, h.ts_boot_ns);
         Event::process_exec(
             ts,
@@ -949,22 +1027,32 @@ impl EntityCache {
 
     /// Records a process forked from one with lineage (context RULING 10).
     /// Nothing is emitted. The child is cached with its parent, the
-    /// parent's executable (a fork keeps the image) and origins for the
-    /// tags it inherited, so a child that never execs (a subshell) still
-    /// links its own descendants to the process that added their tags. A
-    /// child already cached (a duplicate record) is left as it is.
+    /// parent's executable at the fork (a fork keeps the image) and origins
+    /// for the tags it inherited, so a child that never execs (a subshell)
+    /// still links its own descendants to the process that added their tags.
+    /// A child already cached (a duplicate record) is left as it is; a
+    /// seeded one keeps its id and program.
     pub fn fork(&mut self, raw: &RawFork) {
         let h = &raw.hdr;
-        let me = EntityId::new(&self.boot_id, h.tgid, h.start_ns);
-        if self.by_entity.contains_key(&me) {
+        let me = self.entity_of(h);
+        let seeded = self.by_entity.get(&me);
+        if seeded.is_some_and(|e| e.seeded_ns == 0) {
             return;
         }
         let parent = self.parent_of(h, &me);
-        let executable = parent
-            .as_ref()
-            .and_then(|(p, _)| self.by_entity.get(p))
-            .map(|e| e.executable.clone())
-            .unwrap_or_default();
+        let (executable, image_ns) = match (seeded, &parent) {
+            (Some(e), _) => (e.executable.clone(), e.image_ns),
+            (None, Some((p, _))) => self.by_entity.get(p).map_or_else(Default::default, |e| {
+                match e.program_during(h.start_ns, h.start_ns) {
+                    Some(exe) if !exe.is_empty() => (exe.to_owned(), h.start_ns),
+                    // The parent may have exec'd since. The other events take
+                    // its program as the best guess; no flow row does.
+                    _ => (e.executable.clone(), u64::MAX),
+                }
+            }),
+            (None, None) => Default::default(),
+        };
+        let seeded_ns = seeded.map_or(0, |e| e.seeded_ns);
         let origins = self.origins(&me, h, (0, 0, 0), parent.as_ref().map(|p| &p.0), None);
         self.remember(
             me,
@@ -974,6 +1062,9 @@ impl EntityCache {
                 exit_ns: None,
                 parent,
                 executable,
+                image_ns,
+                image_before: None,
+                seeded_ns,
                 catalogue_id: 0,
                 tags: h.lineage.tags & tagbits::ALL,
                 origins,

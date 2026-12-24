@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use trueroot_common::{DIR_WALK_DEPTH, InodeKey};
 use trueroot_events::FimState;
 
-use crate::fim::baseline::Baseline;
+use crate::fim::baseline::{Baseline, Record};
 use crate::fim::hasher::{self, HashOutcome, Kind, Meta};
 use crate::fim::watch::{Content, Expanded, WatchFile};
 use crate::token_bucket::TokenBucket;
@@ -188,7 +188,9 @@ pub fn state_of(meta: &Meta, outcome: &HashOutcome) -> Option<FimState> {
             sha256: Some(sha256.clone()),
             ..cheap_state(meta)
         }),
-        HashOutcome::SkippedBySize(m) | HashOutcome::MetaOnly(m) => Some(cheap_state(m)),
+        HashOutcome::SkippedBySize(m) | HashOutcome::MetaOnly(m) | HashOutcome::Unread(m) => {
+            Some(cheap_state(m))
+        }
         HashOutcome::Symlink { target, meta } => Some(FimState {
             target_path: Some(String::from_utf8_lossy(target).into_owned()),
             ..cheap_state(meta)
@@ -196,6 +198,37 @@ pub fn state_of(meta: &Meta, outcome: &HashOutcome) -> Option<FimState> {
         HashOutcome::Unreadable(_) => Some(cheap_state(meta)),
         HashOutcome::InodeChanged(_) | HashOutcome::ChangedWhileHashing | HashOutcome::Gone => None,
     }
+}
+
+/// Whether `r` is of the same file as `meta`, by size, times and attributes:
+/// it was not written since.
+pub fn unwritten_since(r: &Record, meta: &Meta) -> bool {
+    r.stat == Some(meta.stamp())
+        && r.state.as_ref().is_some_and(|s| {
+            FimState {
+                sha256: None,
+                ..s.clone()
+            } == cheap_state(meta)
+        })
+}
+
+/// Whether the file at `path`, now of `size`, still begins with the content
+/// `prev` is of.
+pub fn begins_as(
+    path: &Path,
+    size: u64,
+    prev: Option<&FimState>,
+    bucket: &mut TokenBucket,
+) -> bool {
+    let Some(FimState {
+        sha256: Some(old),
+        size: Some(old_size),
+        ..
+    }) = prev
+    else {
+        return false;
+    };
+    size >= *old_size && hasher::hash_prefix(path, *old_size, bucket).as_ref() == Some(old)
 }
 
 /// Compares one existing object with `baseline` and pushes what differs to
@@ -243,13 +276,7 @@ pub fn observe_one(
         if over {
             out.skipped_by_size += 1;
         }
-        let same = prev.is_some_and(|r| r.stat == Some(meta.stamp()))
-            && prev_state.is_some_and(|s| {
-                FimState {
-                    sha256: None,
-                    ..s.clone()
-                } == cheap_state(&meta)
-            });
+        let same = prev.is_some_and(|r| unwritten_since(r, &meta));
         if left_out || (same && !full_hash) {
             return true;
         }
@@ -262,15 +289,9 @@ pub fn observe_one(
                 && let HashOutcome::Hashed {
                     sha256, meta: now, ..
                 } = &o
-                && let Some(FimState {
-                    sha256: Some(old),
-                    size: Some(old_size),
-                    ..
-                }) = prev_state
-                && now.size >= *old_size
-                && sha256 != old
+                && prev_state.is_some_and(|s| s.sha256.as_ref() != Some(sha256))
             {
-                grew_only = hasher::hash_prefix(path, *old_size, bucket).as_ref() == Some(old);
+                grew_only = begins_as(path, now.size, prev_state, bucket);
             }
             o
         }
@@ -373,7 +394,7 @@ pub fn scan(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fim::baseline::{Record, RecordKind};
+    use crate::fim::baseline::RecordKind;
 
     #[test]
     fn cheap_state_carries_the_xattr_digest() {

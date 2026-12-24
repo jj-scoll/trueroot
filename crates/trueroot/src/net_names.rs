@@ -104,7 +104,8 @@ pub fn wire_to_dotted(wire: &[u8]) -> Option<String> {
 /// inputs of `resolver_grade`.
 #[derive(Debug, Default)]
 pub struct NetUserStats {
-    /// Net records whose process the entity cache did not know.
+    /// Net records whose process the entity cache did not know, and flow
+    /// rows whose pid it could not give to one process.
     pub unattributed: AtomicU64,
     pub name_table_evicted: AtomicU64,
     pub flow_rows_emitted: AtomicU64,

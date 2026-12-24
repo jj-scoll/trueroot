@@ -182,8 +182,8 @@ pub struct EgressSet {
 
 /// One connect or unconnected send by a tagged lineage ([`op::CONNECT`],
 /// [`op::SENDMSG`]), or one drained `NET_FLOWS` row synthesised by the
-/// daemon ([`op::FLOW_ROW`]). `hdr.start_ns` is 0: userspace resolves
-/// `hdr.tgid`.
+/// daemon ([`op::FLOW_ROW`], [`op::FLOW_ROW_LATE`]). `hdr.start_ns` is 0:
+/// userspace resolves `hdr.tgid`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub struct RawNetConn {
@@ -236,6 +236,9 @@ pub mod op {
     pub const CONNECT: u8 = 0;
     pub const SENDMSG: u8 = 1;
     pub const FLOW_ROW: u8 = 2;
+    /// A flow row sent although the exec and exit records from before its
+    /// drain may not have been: nothing can say whose pid it was.
+    pub const FLOW_ROW_LATE: u8 = 3;
 }
 
 /// `RawNetConn.grade` values: whose socket asked for the learned address.

@@ -11,6 +11,14 @@
 //! An `OPEN_WRITE` whose `CLOSE_WRITE` has not arrived when the settle time
 //! has passed is expired: the inode is handed out and judged as it is, and
 //! `expired_opens` counts it. A close that comes later is a new change.
+//!
+//! A file that is written again and again is never quiet. It is judged all
+//! the same, after [`BUSY_SETTLES`] settle times ([`Settler::busy`]). So is
+//! one that looks quiet, held open, and changes whenever it is read
+//! ([`Settler::unread`]). While each judgement reports another state, the
+//! next waits twice as long, up to [`BUSY_MAX`]. An inode that took long to
+//! read rests before it is read again, busy or not, so that one file cannot
+//! keep the worker to itself.
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -19,6 +27,16 @@ use trueroot_common::{InodeKey, fim_op};
 use trueroot_events::EntityId;
 
 use crate::fim::judge::Writer;
+
+/// How many settle times a file may go without a quiet moment before it is
+/// judged as it is, and the least time for that.
+const BUSY_SETTLES: u32 = 5;
+const BUSY_MIN: Duration = Duration::from_secs(10);
+/// The longest a busy file waits between two judgements.
+const BUSY_MAX: Duration = Duration::from_secs(300);
+/// An inode that took this long to judge rests for [`REST`] times as long.
+const LONG_READ: Duration = Duration::from_millis(100);
+const REST: u32 = 3;
 
 /// The settler is full: the caller marks the root dirty for a scan.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,6 +76,11 @@ struct Entry {
     fresh: bool,
     first: Instant,
     last: Instant,
+    /// Since when it could have been judged but for not being quiet: `first`,
+    /// or the end of its hold.
+    since: Instant,
+    /// The last [`early`] operation, and when it was seen.
+    early: Option<(u8, Instant)>,
 }
 
 fn needs_quiet(op: u8) -> bool {
@@ -71,16 +94,50 @@ fn read_again(op: u8) -> bool {
     matches!(op, fim_op::SETXATTR | fim_op::REMOVEXATTR)
 }
 
+/// Its record comes before what it does, and nothing tells when that is done:
+/// the settle time is what it gets.
+fn early(op: u8) -> bool {
+    op == fim_op::TRUNCATE || read_again(op)
+}
+
 impl Entry {
     fn saw(&mut self, op: u8, now: Instant) {
         if !self.ops.contains(&op) {
             self.ops.push(op);
+        }
+        if early(op) {
+            self.early = Some((op, now));
         }
         self.last = now;
         self.fresh = true;
         self.quiet |= needs_quiet(op);
         self.again |= read_again(op);
     }
+
+    /// Another writer than the one package manager may have written it.
+    fn end_hold(&mut self, now: Instant) {
+        self.mixed = true;
+        if self.hold.take().is_some() {
+            self.since = now;
+        }
+    }
+
+    fn held(&self, txn_max: Duration, now: Instant) -> bool {
+        self.hold.is_some() && !self.released && now.saturating_duration_since(self.first) < txn_max
+    }
+}
+
+/// When an inode that was judged may be judged again.
+#[derive(Debug)]
+struct Pace {
+    /// It took long to read: not before this, quiet or not.
+    rests_until: Instant,
+    /// While it is busy: not before this.
+    busy_at: Instant,
+    /// How long the last wait for `busy_at` was.
+    wait: Duration,
+    /// Since when no read of it was of one state.
+    unread: Option<Instant>,
 }
 
 #[derive(Debug)]
@@ -89,6 +146,7 @@ pub struct Settler {
     txn_max: Duration,
     cap: usize,
     entries: BTreeMap<InodeKey, Entry>,
+    pace: BTreeMap<InodeKey, Pace>,
     expired_opens: u64,
 }
 
@@ -99,6 +157,7 @@ impl Settler {
             txn_max,
             cap,
             entries: BTreeMap::new(),
+            pace: BTreeMap::new(),
             expired_opens: 0,
         }
     }
@@ -139,6 +198,8 @@ impl Settler {
             fresh: true,
             first: now,
             last: now,
+            since: now,
+            early: None,
         }))
     }
 
@@ -150,7 +211,7 @@ impl Settler {
         now: Instant,
     ) -> Result<(), Overflow> {
         let e = self.entry(key, now)?;
-        let fresh = e.ops.is_empty();
+        let fresh = e.ops.is_empty() && !e.mixed;
         e.saw(op, now);
         match op {
             fim_op::OPEN_WRITE => e.opens = e.opens.saturating_add(1),
@@ -175,8 +236,7 @@ impl Settler {
             if !keep {
                 e.writer = writer;
             }
-            e.mixed = true;
-            e.hold = None;
+            e.end_hold(now);
         }
         Ok(())
     }
@@ -214,32 +274,160 @@ impl Settler {
                 opens: 0,
                 first: now,
                 last: now,
+                since: now,
+                early: None,
             },
         );
     }
 
+    /// Puts back an inode that was just judged but not for the last time:
+    /// it is read again when it is quiet, or still busy. `opens` is how many
+    /// write opens are outstanding.
+    pub fn carry(&mut self, p: Pending, opens: u32, now: Instant) {
+        let key = p.key;
+        self.restore(p, now);
+        if let Some(e) = self.entries.get_mut(&key) {
+            e.released = true;
+            e.quiet = true;
+            e.opens = opens;
+        }
+    }
+
+    /// A scan saw the inode change while it was read: it is judged here. No
+    /// package manager vouches for it, since the scan may be for a writer
+    /// that was not seen.
+    pub fn doubt(&mut self, key: InodeKey, now: Instant) -> Result<(), Overflow> {
+        let e = self.entry(key, now)?;
+        if !e.mixed {
+            (e.writer, e.opener) = (None, None);
+        }
+        e.end_hold(now);
+        e.quiet = true;
+        e.last = now;
+        Ok(())
+    }
+
     /// The transaction's process has exited: what was held for it may go.
-    pub fn exit(&mut self, entity: &EntityId, _now: Instant) {
+    pub fn exit(&mut self, entity: &EntityId, now: Instant) {
         for e in self.entries.values_mut() {
-            if e.hold.as_ref() == Some(entity) {
+            if e.hold.as_ref() == Some(entity) && !e.released {
                 e.released = true;
+                e.since = now;
             }
         }
+    }
+
+    /// Notes at `now` that judging the inode took `took`.
+    pub fn judged(&mut self, key: InodeKey, took: Duration, now: Instant) {
+        if took >= LONG_READ {
+            self.pace_of(key, now).rests_until = now + took * REST;
+        }
+    }
+
+    /// Notes that the inode changed while it was read. Whether it has done so
+    /// for as long as a busy one waits, and is to be judged as it is.
+    pub fn unread(&mut self, key: InodeKey, now: Instant) -> bool {
+        let after = self.busy_after();
+        let p = self.pace_of(key, now);
+        let since = *p.unread.get_or_insert(now);
+        now.saturating_duration_since(since) >= after && now >= p.busy_at
+    }
+
+    /// Notes that the inode was read whole.
+    pub fn read(&mut self, key: InodeKey) {
+        if let Some(p) = self.pace.get_mut(&key) {
+            p.unread = None;
+        }
+    }
+
+    /// Notes at `now` that the inode was judged while busy, and whether that
+    /// reported something.
+    pub fn judged_busy(&mut self, key: InodeKey, reported: bool, now: Instant) {
+        let least = self.busy_after();
+        let p = self.pace_of(key, now);
+        p.wait = if reported {
+            (p.wait * 2).min(BUSY_MAX.max(least))
+        } else {
+            least
+        };
+        p.busy_at = now + p.wait;
+    }
+
+    fn pace_of(&mut self, key: InodeKey, now: Instant) -> &mut Pace {
+        let wait = self.busy_after();
+        if self.pace.len() >= self.cap && !self.pace.contains_key(&key) {
+            // Forgotten, one is judged sooner than it had to be.
+            self.pace.pop_first();
+        }
+        self.pace.entry(key).or_insert(Pace {
+            rests_until: now,
+            busy_at: now,
+            wait,
+            unread: None,
+        })
+    }
+
+    fn busy_after(&self) -> Duration {
+        (self.settle * BUSY_SETTLES).max(BUSY_MIN)
+    }
+
+    /// The inodes that have waited too long for a quiet moment, the longest
+    /// wait first.
+    pub fn busy(&self, now: Instant) -> Vec<InodeKey> {
+        let after = self.busy_after();
+        let mut keys: Vec<(Instant, InodeKey)> = self
+            .entries
+            .iter()
+            .filter(|(k, e)| {
+                e.quiet
+                    && !e.held(self.txn_max, now)
+                    && now.saturating_duration_since(e.since) >= after
+                    && self
+                        .pace
+                        .get(k)
+                        .is_none_or(|p| now >= p.rests_until && now >= p.busy_at)
+            })
+            .map(|(k, e)| (e.since, *k))
+            .collect();
+        keys.sort_unstable();
+        keys.into_iter().map(|(_, k)| k).collect()
+    }
+
+    /// The operation on the inode that may still be under way at `now`.
+    pub fn undone(&self, key: InodeKey, now: Instant) -> Option<u8> {
+        let (op, at) = self.entries.get(&key)?.early?;
+        (now.saturating_duration_since(at) < self.settle).then_some(op)
+    }
+
+    /// Takes one of [`Settler::busy`] out, with how many write opens are
+    /// outstanding.
+    pub fn take(&mut self, key: InodeKey) -> Option<(Pending, u32)> {
+        let e = self.entries.remove(&key)?;
+        let p = Pending {
+            key,
+            ops: e.ops,
+            writer: e.writer,
+            txn: e.hold,
+            opener: e.opener,
+        };
+        Some((p, e.opens))
     }
 
     /// Returns what is ready, in key order, and removes it unless it is to
     /// be read again.
     pub fn due(&mut self, now: Instant) -> Vec<Pending> {
+        let entries = &self.entries;
+        self.pace.retain(|k, p| {
+            entries.contains_key(k) || now < p.rests_until || now < p.busy_at + p.wait
+        });
         let (settle, txn_max) = (self.settle, self.txn_max);
         let settled = |e: &Entry| now.saturating_duration_since(e.last) >= settle;
         let ready: Vec<InodeKey> = self
             .entries
             .iter()
-            .filter(|(_, e)| {
-                let held = e.hold.is_some()
-                    && !e.released
-                    && now.saturating_duration_since(e.first) < txn_max;
-                !held && (settled(e) || (e.fresh && !e.quiet))
+            .filter(|(k, e)| {
+                let rests = self.pace.get(k).is_some_and(|p| now < p.rests_until);
+                !e.held(txn_max, now) && !rests && (settled(e) || (e.fresh && !e.quiet))
             })
             .map(|(k, _)| *k)
             .collect();
@@ -624,5 +812,166 @@ mod tests {
         s.observe_anon(key(2), op::CLOSE_WRITE, t0).unwrap();
         let due = s.due(t0 + SETTLE);
         assert_eq!((due[0].writer.clone(), due[0].txn.clone()), (None, None));
+    }
+
+    /// Written again and again, with a close for each open.
+    fn write(s: &mut Settler, n: u64, w: Option<Writer>, now: Instant) {
+        s.observe(key(n), op::OPEN_WRITE, w, now).unwrap();
+        s.observe_anon(key(n), op::CLOSE_WRITE, now).unwrap();
+    }
+
+    #[test]
+    fn what_is_never_quiet_is_busy_after_a_while() {
+        let t = Instant::now();
+        let mut s = settler();
+        let mut now = t;
+        while now < t + BUSY_MIN {
+            assert!(s.busy(now).is_empty());
+            write(&mut s, 1, task(1), now);
+            assert!(s.due(now).is_empty());
+            now += SETTLE / 2;
+        }
+        // Another that has waited less long, and one that is held.
+        write(&mut s, 0, task(1), t + MS);
+        write(&mut s, 2, pkg(7), t);
+        assert_eq!(s.busy(t + BUSY_MIN), [key(1)]);
+        assert_eq!(s.busy(t + BUSY_MIN + MS), [key(1), key(0)]);
+        let (p, opens) = s.take(key(1)).unwrap();
+        assert_eq!((p.opener, opens), (id(1), 0));
+        assert!(!s.has(key(1)));
+        // A longer settle time makes it longer.
+        let mut s = Settler::new(BUSY_MIN, TXN_MAX, 8);
+        write(&mut s, 1, None, t);
+        assert!(s.busy(t + BUSY_MIN * BUSY_SETTLES - MS).is_empty());
+        assert_eq!(s.busy(t + BUSY_MIN * BUSY_SETTLES), [key(1)]);
+    }
+
+    #[test]
+    fn a_hold_ends_before_the_wait_of_a_busy_inode_begins() {
+        let t = Instant::now();
+        let later = t + BUSY_MIN * 9;
+        let mut s = settler();
+        write(&mut s, 1, pkg(7), t);
+        write(&mut s, 2, pkg(8), t);
+        s.exit(&txn(7), later);
+        write(&mut s, 2, plain(), later);
+        assert!(s.busy(later + BUSY_MIN - MS).is_empty());
+        // A second exit does not start it again.
+        s.exit(&txn(7), later + MS);
+        assert_eq!(s.busy(later + BUSY_MIN), [key(1), key(2)]);
+    }
+
+    #[test]
+    fn each_report_of_a_busy_inode_doubles_the_wait_for_the_next() {
+        let t = Instant::now();
+        let mut s = settler();
+        let mut waits = Vec::new();
+        let mut now = t;
+        for reported in [true, true, true, true, true, true, false, true] {
+            write(&mut s, 1, task(1), now);
+            let from = now;
+            while s.busy(now).is_empty() {
+                now += Duration::from_secs(1);
+            }
+            waits.push((now - from).as_secs());
+            let (p, opens) = s.take(key(1)).unwrap();
+            s.judged_busy(key(1), reported, now);
+            s.carry(p, opens, now);
+        }
+        assert_eq!(waits, [10, 20, 40, 80, 160, 300, 300, 10]);
+        // Quiet, it does not wait for that; forgotten when it is long past.
+        assert_eq!(keys(&s.due(now + SETTLE)), [1]);
+        assert_eq!(s.pace.len(), 1);
+        s.due(now + BUSY_MAX);
+        assert!(s.pace.is_empty());
+    }
+
+    #[test]
+    fn an_inode_that_took_long_to_read_rests_and_others_do_not() {
+        let t = Instant::now();
+        let mut s = settler();
+        write(&mut s, 1, task(1), t);
+        write(&mut s, 2, task(1), t);
+        s.judged(key(1), Duration::from_secs(30), t);
+        s.judged(key(2), LONG_READ - MS, t);
+        assert_eq!(keys(&s.due(t + SETTLE)), [2]);
+        let rested = t + Duration::from_secs(90);
+        assert!(s.due(rested - MS).is_empty());
+        assert!(s.busy(rested - MS).is_empty());
+        assert_eq!(s.busy(rested), [key(1)]);
+        assert_eq!(keys(&s.due(rested)), [1]);
+    }
+
+    #[test]
+    fn what_is_carried_waits_for_quiet_and_is_not_held_again() {
+        let t = Instant::now();
+        let mut s = settler();
+        write(&mut s, 1, pkg(7), t);
+        s.observe(key(1), op::OPEN_WRITE, pkg(7), t).unwrap();
+        s.exit(&txn(7), t);
+        let (p, opens) = s.take(key(1)).unwrap();
+        assert_eq!(opens, 1);
+        s.carry(p, opens, t);
+        assert!(s.due(t + SETTLE - MS).is_empty());
+        let due = s.due(t + SETTLE);
+        assert_eq!((keys(&due), due[0].txn.clone()), (vec![1], Some(txn(7))));
+        assert_eq!(s.expired_opens(), 1);
+    }
+
+    #[test]
+    fn what_may_still_be_under_way_is_known_for_the_settle_time() {
+        let t = Instant::now();
+        let mut s = settler();
+        write(&mut s, 1, task(1), t);
+        assert_eq!(s.undone(key(1), t), None);
+        for op in [op::TRUNCATE, op::SETXATTR, op::REMOVEXATTR] {
+            s.observe_anon(key(1), op, t).unwrap();
+            assert_eq!(s.undone(key(1), t + SETTLE - MS), Some(op));
+        }
+        // Written on since: that does not make it later.
+        write(&mut s, 1, task(1), t + SETTLE);
+        assert_eq!(s.undone(key(1), t + SETTLE), None);
+        assert_eq!(s.undone(key(2), t), None);
+    }
+
+    /// It looks quiet, held open, and changes under every read.
+    #[test]
+    fn an_inode_no_read_of_which_is_whole_is_judged_as_it_is_after_a_while() {
+        let t = Instant::now();
+        let mut s = settler();
+        assert!(!s.unread(key(1), t));
+        assert!(!s.unread(key(1), t + BUSY_MIN - MS));
+        assert!(s.unread(key(1), t + BUSY_MIN));
+        // Reported: the next is later, however often it is read.
+        s.judged_busy(key(1), true, t + BUSY_MIN);
+        assert!(!s.unread(key(1), t + BUSY_MIN * 3 - MS));
+        assert!(s.unread(key(1), t + BUSY_MIN * 3));
+        s.read(key(1));
+        assert!(!s.unread(key(1), t + BUSY_MIN * 4), "read in between");
+    }
+
+    #[test]
+    fn what_is_remembered_of_judged_inodes_is_bounded() {
+        let t = Instant::now();
+        let mut s = settler();
+        for n in 0..100 {
+            s.judged_busy(key(n), true, t);
+        }
+        assert_eq!(s.pace.len(), 8);
+    }
+
+    /// A package manager must not vouch for what a scan found.
+    #[test]
+    fn an_inode_in_doubt_has_no_package_manager_as_its_writer() {
+        let t = Instant::now();
+        let mut s = settler();
+        write(&mut s, 1, pkg(7), t);
+        s.doubt(key(1), t).unwrap();
+        s.doubt(key(2), t).unwrap();
+        write(&mut s, 2, pkg(7), t);
+        assert!(s.due(t + SETTLE - MS).is_empty());
+        let due = s.due(t + SETTLE);
+        assert_eq!(keys(&due), [1, 2]);
+        assert!(due.iter().all(|p| p.writer.is_none() && p.txn.is_none()));
     }
 }
