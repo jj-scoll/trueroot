@@ -12,7 +12,7 @@ use trueroot_common::{
 };
 use trueroot_events::{Mode, Tag};
 
-use crate::compile::{SELF_CLASS, SELF_RULE};
+use crate::compile::{SELF_CLASS, SELF_RULE, UNPLACED_CLASS, UNPLACED_RULE};
 use crate::model::{Action, AnyDirName, Hook, ObjectClass, Policy, Rule, WEB_PREFIX, parse_name};
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -58,6 +58,11 @@ pub enum CheckError {
     ReservedClassId,
     #[error("rule id {SELF_RULE} is reserved")]
     ReservedRuleId,
+    /// Nor can the built-in class of files without a place.
+    #[error("class id {UNPLACED_CLASS} is reserved")]
+    ReservedUnplacedClassId,
+    #[error("rule id {UNPLACED_RULE} is reserved")]
+    ReservedUnplacedRuleId,
     /// From `compile`: only files that do not exist are guarded by name.
     #[error(
         "class {class} names {count} files that do not exist; at most {max} are guarded by name"
@@ -302,7 +307,7 @@ fn quoted(items: &[String]) -> String {
 ///   map holds that many, and a unit that does not fit is an error, never a
 ///   failed apply or a dropped unit;
 /// - a duplicate class or rule id, or the reserved `trueroot.self` /
-///   `self.protect`;
+///   `self.protect` and `trueroot.unplaced` / `unplaced.file`;
 /// - a rule naming an undefined `object_class`;
 /// - a rule with empty `tags` and no `untagged_paths`;
 /// - a rule with `untagged_paths` (issue #83) that also has `tags`, is not
@@ -387,6 +392,9 @@ pub fn check(p: &Policy) -> Result<Vec<Warning>, Vec<CheckError>> {
         }
         if class.id == SELF_CLASS {
             errs.push(CheckError::ReservedClassId);
+        }
+        if class.id == UNPLACED_CLASS {
+            errs.push(CheckError::ReservedUnplacedClassId);
         }
         match (&class.hook, class.hooks.is_empty()) {
             (Some(_), false) => errs.push(CheckError::HookAndHooks {
@@ -489,6 +497,9 @@ pub fn check(p: &Policy) -> Result<Vec<Warning>, Vec<CheckError>> {
         }
         if rule.id == SELF_RULE {
             errs.push(CheckError::ReservedRuleId);
+        }
+        if rule.id == UNPLACED_RULE {
+            errs.push(CheckError::ReservedUnplacedRuleId);
         }
         if !classes.contains(rule.object_class.as_str()) {
             errs.push(CheckError::DanglingObjectClass {

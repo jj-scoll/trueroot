@@ -29,7 +29,7 @@ use trueroot_common::{
 use trueroot_events::{Effective, Event, EventId, Mode, Tag, Tamper, TamperRecord};
 use trueroot_policy::{
     ACTION_DENY, Action, CompiledPolicy, Decision, MODE_ENFORCE, Policy, SELF_CLASS,
-    class_in_any_dir, evaluate_name, evaluate_untagged, expand_web,
+    UNPLACED_CLASS, class_in_any_dir, evaluate_name, evaluate_untagged, expand_web,
 };
 
 /// The key the replay evaluates with when the opener was not recorded: it is
@@ -66,6 +66,9 @@ pub enum Skip {
     DecodeProblem,
     /// On the built-in `trueroot.self` class, which no policy file defines.
     SelfClass,
+    /// On the built-in `trueroot.unplaced` class: a file whose path is not
+    /// known, so no class of the candidate can be tried on it.
+    Unplaced,
     /// No tags, no file or an unknown hook name.
     Unreadable,
 }
@@ -89,6 +92,9 @@ impl Recorded {
         }
         if l.object_class.as_deref() == Some(SELF_CLASS) {
             return Err(Skip::SelfClass);
+        }
+        if l.object_class.as_deref() == Some(UNPLACED_CLASS) {
+            return Err(Skip::Unplaced);
         }
         let file = e.file.as_ref().ok_or(Skip::Unreadable)?;
         let hook = match l.hook.as_deref() {
@@ -500,6 +506,8 @@ pub struct UnresolvedGroup {
 pub struct Skipped {
     /// On the built-in `trueroot.self` class.
     pub self_class: u64,
+    /// On the built-in `trueroot.unplaced` class.
+    pub unplaced: u64,
     pub decode_problem: u64,
     pub unreadable: u64,
 }
@@ -567,6 +575,7 @@ impl Tally {
         let r = match Recorded::from_event(e) {
             Ok(r) => r,
             Err(Skip::SelfClass) => return self.skipped.self_class += 1,
+            Err(Skip::Unplaced) => return self.skipped.unplaced += 1,
             Err(Skip::DecodeProblem) => return self.skipped.decode_problem += 1,
             Err(Skip::Unreadable) => return self.skipped.unreadable += 1,
         };
@@ -1720,6 +1729,8 @@ action = "deny"
         let mut own = e.clone();
         own.lineage.as_mut().unwrap().object_class = Some(SELF_CLASS.into());
         assert_eq!(Recorded::from_event(&own), Err(Skip::SelfClass));
+        own.lineage.as_mut().unwrap().object_class = Some("trueroot.unplaced".into());
+        assert_eq!(Recorded::from_event(&own), Err(Skip::Unplaced));
         let mut odd = e;
         odd.lineage.as_mut().unwrap().hook = Some("no_such_hook".into());
         assert_eq!(Recorded::from_event(&odd), Err(Skip::Unreadable));

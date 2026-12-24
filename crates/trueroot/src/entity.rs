@@ -1114,10 +1114,13 @@ impl EntityCache {
         let rule_id = n
             .and_then(|n| n.rule(m.rule_idx))
             .map_or_else(|| format!("rule-{}", m.rule_idx), str::to_owned);
+        // Opened by handle with no name cached: the dentry is called "/" and
+        // is its own parent, which says nothing about where the file is.
+        let unplaced = m.class_id == trueroot_common::CLASS_UNPLACED;
         // The directory a name-based hook acted in, when the names of this
         // generation have its path; a zero key means the hook has none.
         let directory = n
-            .filter(|_| m.parent != InodeKey { dev: 0, ino: 0 })
+            .filter(|_| m.parent != InodeKey { dev: 0, ino: 0 } && !unplaced)
             .and_then(|n| n.paths.get(&m.parent).cloned());
         // The kernel sends the basename; compile knows the full path of a
         // file that existed then, and the directory gives it for one that
@@ -1125,6 +1128,9 @@ impl EntityCache {
         let path = n
             .and_then(|n| n.paths.get(&m.object).cloned())
             .unwrap_or_else(|| {
+                if unplaced {
+                    return format!("unplaced:[{}]", m.object.ino);
+                }
                 let name = cstr(&m.path);
                 match &directory {
                     Some(d) => format!("{}/{name}", d.trim_end_matches('/')),
@@ -1133,7 +1139,7 @@ impl EntityCache {
             });
         // A file guarded by name in any directory: compile knows neither it
         // nor its directory, so `path` is a bare name.
-        if directory.is_none() && n.is_none_or(|n| !n.paths.contains_key(&m.object)) {
+        if !unplaced && directory.is_none() && n.is_none_or(|n| !n.paths.contains_key(&m.object)) {
             lineage.fs_directory = fs_directory(m);
         }
         // Spec P4: every policy_match says what was decided, by which rule,
@@ -1166,7 +1172,12 @@ impl EntityCache {
                 } else {
                     ""
                 };
-                format!("{decision} {by} rule {rule_id} on class {class}; mode {mode}{void}")
+                let place = if unplaced {
+                    "; the file was reached by handle, so its path is not known"
+                } else {
+                    ""
+                };
+                format!("{decision} {by} rule {rule_id} on class {class}; mode {mode}{void}{place}")
             }
         });
         let ts = self.stamp(clock, h.ts_boot_ns);

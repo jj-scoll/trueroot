@@ -56,7 +56,8 @@ mod model;
 pub use check::{CheckError, Warning, check};
 pub use compile::{
     CompiledLaunch, CompiledPolicy, FsResolver, Matches, Resolver, SELF_CLASS, SELF_RULE,
-    SelfPaths, WEB_SERVICE_USERS, compile, compile_with, homes_from_passwd,
+    SelfPaths, UNPLACED_CLASS, UNPLACED_RULE, WEB_SERVICE_USERS, compile, compile_with,
+    homes_from_passwd,
 };
 pub use egress::{CompiledEgress, EgressDecision, EgressQuery, compile_egress, evaluate_egress};
 pub use eval::{

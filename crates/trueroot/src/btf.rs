@@ -143,6 +143,7 @@ pub const OFFSETS: &[(&str, Need, &[MemberPath])] = &[
         &[&[("dentry", "d_parent")]],
     ),
     ("OFF_DENTRY_INODE", Need::Core, &[&[("dentry", "d_inode")]]),
+    ("OFF_DENTRY_FLAGS", Need::Core, &[&[("dentry", "d_flags")]]),
     // `parent_allow` by unit (K2 6(b)): the exec'ing task's cgroup v2 path.
     // Core because the exec program's terminal walk reads it too.
     (

@@ -310,7 +310,12 @@ fn object_has_the_task13_policy_programs() {
 fn object_has_the_phase2_shared_offsets() {
     let file = object::File::parse(EBPF_OBJ).unwrap();
     let names: Vec<&str> = file.symbols().filter_map(|s| s.name().ok()).collect();
-    for g in ["OFF_DENTRY_PARENT", "OFF_DENTRY_INODE", "OFF_FILE_MODE"] {
+    for g in [
+        "OFF_DENTRY_PARENT",
+        "OFF_DENTRY_INODE",
+        "OFF_DENTRY_FLAGS",
+        "OFF_FILE_MODE",
+    ] {
         assert!(names.contains(&g), "{g} missing from the eBPF object");
         assert!(
             trueroot::btf::OFFSETS.iter().any(|(o, ..)| *o == g),

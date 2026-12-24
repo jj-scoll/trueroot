@@ -4037,6 +4037,20 @@ mod tests {
         }
     }
 
+    /// The policy walk of an open tells a file without a place from the root
+    /// of a filesystem by the flags of its dentry, at T2 and below it.
+    #[test]
+    fn the_file_open_programs_read_the_dentry_flags() {
+        let found = unguarded_optional_reads(EBPF_OBJ, &["OFF_DENTRY_FLAGS"], &[], &[]);
+        for program in ["trueroot_fopen ", "trueroot_fopenf "] {
+            assert!(
+                found.iter().any(|l| l.starts_with(program)),
+                "{program}does not read it:\n{}",
+                found.join("\n")
+            );
+        }
+    }
+
     /// Each variant names a hook of a group that requires the positions it
     /// is chosen by, rows of [`btf::LSM_ARGS`], and a program in the object.
     #[test]

@@ -1000,6 +1000,43 @@ fn policy_match_by_bare_name_says_where_the_file_is() {
     assert_eq!(fs_directory(m), at("hooks", true));
 }
 
+/// A file opened by handle whose name the kernel does not know: its dentry
+/// is called "/" and is its own parent. The record says so, rather than
+/// name the root directory.
+#[test]
+fn policy_match_on_a_file_without_a_place_says_so() {
+    let clock = FakeClock::at("2026-11-24T12:00:00Z");
+    let mut m = raw_repo_file("/", &[], dirs::ROOT);
+    m.policy_gen = 5;
+    m.class_id = trueroot_common::CLASS_UNPLACED;
+    m.rule_idx = 0;
+    m.parent = m.object;
+    let ino = m.object.ino.to_string();
+    let mut c = cache();
+    let names = PolicyNames::default();
+    names.publish(
+        5,
+        GenNames {
+            rule_ids: vec!["unplaced.file".into()],
+            ..GenNames::default()
+        },
+    );
+    c.set_policy_names(names);
+    let ev = c.observe(RawEvent::PolicyMatch(m), &*clock).unwrap();
+    let file = ev.file.unwrap();
+    assert_eq!(file.path, format!("unplaced:[{ino}]"));
+    assert_eq!((file.inode, file.directory), (Some(ino), None));
+    let l = ev.lineage.unwrap();
+    assert_eq!(l.object_class.as_deref(), Some("trueroot.unplaced"));
+    assert_eq!(l.fs_directory, None);
+    let reason = l.reason.unwrap();
+    assert!(
+        reason.contains("by rule unplaced.file on class trueroot.unplaced")
+            && reason.ends_with("; the file was reached by handle, so its path is not known"),
+        "{reason}"
+    );
+}
+
 /// The kernel sends the directory names with every policy match. Where a
 /// compiled path names the file or its directory, `file.path` is a full path
 /// and says where the file is, so they are left out.

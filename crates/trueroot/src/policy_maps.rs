@@ -22,11 +22,13 @@ use trueroot_common::net::{
     SET_CIDRS_MAX, SET_NAMES_MAX, SET_PORTS_MAX,
 };
 use trueroot_common::{
-    DirClass, InodeKey, LaunchCfg, NameKey, OpenerKey, RuleSet, UnitKey, UntaggedEntry, config_idx,
-    hook_bit, maps,
+    CLASS_UNPLACED, DirClass, InodeKey, LaunchCfg, NameKey, OpenerKey, RuleSet, UnitKey,
+    UntaggedEntry, config_idx, hook_bit, maps,
 };
 use trueroot_events::ObjectCoverage;
-use trueroot_policy::{CompiledPolicy, FsResolver, Policy, PolicyError, SelfPaths, Warning};
+use trueroot_policy::{
+    CompiledPolicy, FsResolver, Policy, PolicyError, SelfPaths, UNPLACED_CLASS, Warning,
+};
 
 use crate::status::PolicyStatus;
 
@@ -856,6 +858,9 @@ impl GenNames {
     }
 
     pub fn class(&self, class_id: u32) -> Option<&str> {
+        if class_id == CLASS_UNPLACED {
+            return Some(UNPLACED_CLASS);
+        }
         let i = class_id.checked_sub(1)? as usize;
         self.class_ids.get(i).map(String::as_str)
     }
