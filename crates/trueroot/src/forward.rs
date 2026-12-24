@@ -7,8 +7,9 @@ use trueroot_events::{Effective, Event};
 use crate::entity::policy_match_is_allow;
 
 /// A positive list: an alert that is not a policy match the policy lets
-/// through (an allow, an excepted opener), or a coverage event. Exec, exit and every other `kind = "event"` stay off the
-/// feed, so a filtered event is never a drop.
+/// through (an allow, an excepted opener), or a coverage event. Exec, exit
+/// and every other `kind = "event"` stay off the feed, so a filtered event
+/// is never a drop.
 pub fn wanted(e: &Event) -> bool {
     (e.event.kind == "alert" && !is_let_through(e)) || e.event.action == "coverage"
 }

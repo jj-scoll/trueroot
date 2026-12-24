@@ -1459,10 +1459,10 @@ holds all it may, and `canary_missing` is not raised.
 
 ## Alerts under load
 
-The kernel's alerts are policy matches, allowed ones too, the records of the
-launch guard, of self-protection and of the antivirus check, and connects
-that the egress rules would deny. Telemetry is dropped before them in two
-places:
+The kernel's alerts are policy matches, allowed and excepted ones too, the
+records of the launch guard, of self-protection and of the antivirus check,
+and connects that the egress rules would deny. Telemetry is dropped before
+them in two places:
 
 - When the ring buffer (`EVENTS`) is full, the kernel writes an alert to a
   second ring of 1 MiB, `ALERTS`
