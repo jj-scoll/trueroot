@@ -31,6 +31,18 @@ mod daemon;
 pub mod gaps;
 pub(super) use daemon::Cover;
 
+/// Where the by-id guard is tested over restarts: every T2 leg but NixOS, as
+/// the server profile's packs have no test there.
+const OWN_IDS_LEGS: &[&str] = &[
+    "fedora",
+    "debian12",
+    "ubuntu2404",
+    "alma9",
+    "ubuntu2604",
+    "al2023",
+    "debian13",
+];
+
 pub const SCENARIOS: &[Scenario] = &[
     Scenario {
         name: "w1_hooks_attach_all_legs",
@@ -244,8 +256,14 @@ pub const SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         name: "selfprot_own_ids_after_restarts",
-        distros: super::server_profile::LEGS,
+        distros: OWN_IDS_LEGS,
         run: selfprot_own_ids_after_restarts,
+    },
+    // By name only (`super::BY_NAME_ONLY`): needs TRUEROOT_VMTEST_PREV_BIN.
+    Scenario {
+        name: "selfprot_own_ids_over_rollback",
+        distros: OWN_IDS_LEGS,
+        run: selfprot_own_ids_over_rollback,
     },
     Scenario {
         name: "suffix_rule_survives_preemption",
@@ -4101,12 +4119,8 @@ fn opened_by_id(shell: &str, what: &str) -> Result<(u32, Vec<String>, usize)> {
 /// most hooks: the rows of two daemons do not fit in `SELF_IDS`. The second
 /// daemon follows a clean stop, the third a kill, the fourth a clean stop.
 fn selfprot_own_ids_after_restarts(ctx: &Ctx) -> Result<()> {
-    use super::server_profile::{PROFILE, clean, install_packs};
-    let cfg = PROFILE.replacen("enforce_enabled = false", "enforce_enabled = true", 1);
-    ensure!(
-        cfg != PROFILE,
-        "the profile sets no enforce_enabled = false"
-    );
+    use super::server_profile::{clean, install_packs};
+    let cfg = enforcing_profile()?;
     clean()?;
     install_packs()?;
     let boot_assess = std::path::Path::new(super::loader::BOOT_ASSESS_PATH);
@@ -4123,24 +4137,92 @@ fn selfprot_own_ids_after_restarts(ctx: &Ctx) -> Result<()> {
             super::loader::remove_file_if_present(boot_assess)?;
             d = start_ready(ctx, &cfg, &[])?.0;
         }
-        let state = ctx.status_json()?["self_protection"]["state"].clone();
-        for (what, hook) in [("prog", "bpf_prog"), ("link", "bpf")] {
-            let (_, open, n) = opened_by_id("/bin/sh", what)?;
-            ensure!(open.len() == n && n > 0, "untagged: {} of {n}", open.len());
-            let (pid, open, _) = opened_by_id(AGENT, what)?;
-            println!(
-                "start {start}, {state}: tagged got {} of {n} {what} ids {open:?}",
-                open.len()
-            );
-            if open.is_empty() {
-                self_record(ctx, pid, Some(hook))?;
-            } else {
-                failed.push(format!("start {start}: {} of {n} {what}s", open.len()));
-            }
+        failed.extend(own_ids_in_reach(ctx, &format!("start {start}"))?);
+    }
+    ensure!(
+        failed.is_empty(),
+        "a tagged process reached the daemon's own objects by id: {failed:?}"
+    );
+    sp_end(d)?;
+    clean()
+}
+
+/// The server profile with enforcement on.
+fn enforcing_profile() -> Result<String> {
+    use super::server_profile::PROFILE;
+    let cfg = PROFILE.replacen("enforce_enabled = false", "enforce_enabled = true", 1);
+    ensure!(
+        cfg != PROFILE,
+        "the profile sets no enforce_enabled = false"
+    );
+    Ok(cfg)
+}
+
+/// What is wrong with the by-id guard of the running daemon, `at` in each
+/// line: its programs and links a tagged process opened by id, and a
+/// self-protection state other than `enforce`.
+fn own_ids_in_reach(ctx: &Ctx, at: &str) -> Result<Vec<String>> {
+    let mut failed = Vec::new();
+    let state = ctx.status_json()?["self_protection"]["state"].clone();
+    for (what, hook) in [("prog", "bpf_prog"), ("link", "bpf")] {
+        let (_, open, n) = opened_by_id("/bin/sh", what)?;
+        ensure!(open.len() == n && n > 0, "untagged: {} of {n}", open.len());
+        let (pid, open, _) = opened_by_id(AGENT, what)?;
+        println!(
+            "{at}, {state}: tagged got {} of {n} {what} ids {open:?}",
+            open.len()
+        );
+        if open.is_empty() {
+            self_record(ctx, pid, Some(hook))?;
+        } else {
+            failed.push(format!("{at}: {} of {n} {what}s", open.len()));
         }
-        if state != "enforce" {
-            failed.push(format!("start {start}: self_protection.state is {state}"));
-        }
+    }
+    if state != "enforce" {
+        failed.push(format!("{at}: self_protection.state is {state}"));
+    }
+    Ok(failed)
+}
+
+/// The keys of the pinned `SELF_IDS`.
+fn self_id_rows() -> Result<std::collections::BTreeSet<trueroot_common::SelfId>> {
+    use aya::maps::{HashMap, Map, MapData};
+    use trueroot_common::SelfId;
+    let pin = super::loader::maps_dir().join(trueroot_common::maps::SELF_IDS);
+    let data = MapData::from_pin(&pin).with_context(|| format!("opening {}", pin.display()))?;
+    let map: HashMap<_, SelfId, u8> = HashMap::try_from(Map::HashMap(data))?;
+    Ok(map.keys().collect::<std::result::Result<_, _>>()?)
+}
+
+/// The same after a rollback: this build with the server profile, then the
+/// earlier release twice. 0.1.0-rc.3 inserts its rows before it deletes this
+/// build's, so both must fit in `SELF_IDS` at once
+/// (`a_rollback_to_rc3_fits_in_self_ids_for_every_profile_and_distro` counts
+/// them on the host).
+fn selfprot_own_ids_over_rollback(ctx: &Ctx) -> Result<()> {
+    use super::server_profile::{clean, install_packs};
+    let (prev, earlier, this) = super::loader::earlier_release(ctx)?;
+    println!("rollback from {this} to {earlier}");
+    let cfg = enforcing_profile()?;
+    clean()?;
+    install_packs()?;
+    let boot_assess = std::path::Path::new(super::loader::BOOT_ASSESS_PATH);
+    let mut d = sp_begin(ctx, &cfg)?;
+    let mut failed = own_ids_in_reach(ctx, "this build")?;
+    for start in 1..=2 {
+        d.sigterm_and_wait(std::time::Duration::from_secs(20))?;
+        // The starts would count as boots that never confirmed.
+        super::loader::remove_file_if_present(boot_assess)?;
+        let before = self_id_rows()?;
+        d = start_ready(&prev, &cfg, &[])?.0;
+        let after = self_id_rows()?;
+        println!(
+            "rollback start {start}: {} rows before, {} after, {} at once",
+            before.len(),
+            after.len(),
+            before.union(&after).count()
+        );
+        failed.extend(own_ids_in_reach(&prev, &format!("rollback start {start}"))?);
     }
     ensure!(
         failed.is_empty(),
@@ -5232,7 +5314,15 @@ fn stale_heartbeat_fails_open_w1(ctx: &Ctx) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{DEFAULT_CLASSES, SHIPPED_POLICY, cpu_flag};
+    use super::super::{NIXOS, T2_LEGS};
+    use super::{DEFAULT_CLASSES, OWN_IDS_LEGS, SHIPPED_POLICY, cpu_flag};
+
+    /// A new T2 leg gets the restart and rollback scenarios too.
+    #[test]
+    fn own_ids_legs_are_the_t2_legs_but_nixos() {
+        let t2 = T2_LEGS.iter().filter(|d| **d != NIXOS);
+        assert!(t2.eq(OWN_IDS_LEGS), "{OWN_IDS_LEGS:?}");
+    }
 
     /// `default_policy_loads_clean` matches the coverage event by its object
     /// count, so a class added to the shipped policy and not here makes it

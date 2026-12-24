@@ -241,7 +241,8 @@ const LSM_ORIG: &str = "/var/lib/trueroot-test/lsm.orig";
 const GUEST_STAGING: &str = "/tmp/trueroot-stage";
 /// The `trueroot` of an earlier release (x86_64 musl, as `cargo zigbuild`
 /// makes it), installed in the guest as [`GUEST_PREV_BIN`] for the
-/// by-name-only scenario `upgrade_over_prev_pins`.
+/// by-name-only scenarios `upgrade_over_prev_pins` and
+/// `selfprot_own_ids_over_rollback`.
 const PREV_BIN_ENV: &str = "TRUEROOT_VMTEST_PREV_BIN";
 const GUEST_PREV_BIN: &str = "/usr/local/bin/trueroot-prev";
 const REBOOT_TIMEOUT: Duration = Duration::from_secs(600);
@@ -885,7 +886,7 @@ pub(crate) fn stage(sink: &Sink, leg: &Leg, inst: &str, bin_dir: &Path) -> Resul
             "/usr/local/bin/",
         ],
     )?;
-    // An earlier build for `upgrade_over_prev_pins`, when one is given.
+    // An earlier build for the by-name-only scenarios, when one is given.
     if let Some(prev) = std::env::var_os(PREV_BIN_ENV) {
         let staged = format!("{GUEST_STAGING}/trueroot-prev");
         let mut copy = limactl();

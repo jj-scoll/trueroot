@@ -139,7 +139,7 @@ pub(super) fn links_dir() -> std::path::PathBuf {
     Path::new(PIN_ROOT).join("links")
 }
 
-fn maps_dir() -> std::path::PathBuf {
+pub(super) fn maps_dir() -> std::path::PathBuf {
     Path::new(PIN_ROOT).join("maps")
 }
 
@@ -1332,6 +1332,18 @@ fn version(ctx: &Ctx) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
 
+/// `ctx` with the daemon of [`PREV_BIN`], its version, and this build's.
+pub(super) fn earlier_release(ctx: &Ctx) -> Result<(Ctx, String, String)> {
+    ensure!(
+        Path::new(PREV_BIN).exists(),
+        "{PREV_BIN} is missing: run with TRUEROOT_VMTEST_PREV_BIN=<the musl trueroot of an earlier release>"
+    );
+    let prev = ctx.with_bin(Path::new(PREV_BIN));
+    let (from, to) = (version(&prev)?, version(ctx)?);
+    ensure!(from != to, "{PREV_BIN} is this build: {to}");
+    Ok((prev, from, to))
+}
+
 /// The dogfood upgrade (`deploy/dogfood/setup.sh` step 4: install the new
 /// binary, `systemctl restart`) over the pins of an earlier release, then the
 /// downgrade and the upgrade back. Each start must reach the leg's usual tier
@@ -1355,14 +1367,8 @@ fn version(ctx: &Ctx) -> Result<String> {
 /// reads. After the upgrade back those records, and whatever the earlier
 /// build's programs left in the ring, must not read as a gap.
 fn upgrade_over_prev_pins(ctx: &Ctx) -> Result<()> {
-    ensure!(
-        Path::new(PREV_BIN).exists(),
-        "{PREV_BIN} is missing: run with TRUEROOT_VMTEST_PREV_BIN=<the musl trueroot of an earlier release>"
-    );
-    let prev = ctx.with_bin(Path::new(PREV_BIN));
-    let (from, to) = (version(&prev)?, version(ctx)?);
+    let (prev, from, to) = earlier_release(ctx)?;
     println!("upgrade from {from} to {to}");
-    ensure!(from != to, "{PREV_BIN} is this build: {to}");
     let log = Path::new("/tmp/trueroot-upgrade.log");
     let mut generation = 0;
     fresh()?;

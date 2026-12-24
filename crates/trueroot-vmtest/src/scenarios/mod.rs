@@ -124,9 +124,9 @@ pub fn by_module() -> Vec<(&'static str, &'static [Scenario])> {
 }
 
 /// Scenarios an `all` run leaves out because they need an input the run
-/// does not stage; run them by name. `upgrade_over_prev_pins` needs an
-/// earlier daemon build (`TRUEROOT_VMTEST_PREV_BIN`, see `xtask vmtest`).
-pub const BY_NAME_ONLY: &[&str] = &["upgrade_over_prev_pins"];
+/// does not stage; run them by name. Both need an earlier daemon build
+/// (`TRUEROOT_VMTEST_PREV_BIN`, see `xtask vmtest`) and fail without it.
+pub const BY_NAME_ONLY: &[&str] = &["upgrade_over_prev_pins", "selfprot_own_ids_over_rollback"];
 
 /// Every registered scenario, in run order.
 pub fn all() -> Vec<Scenario> {
