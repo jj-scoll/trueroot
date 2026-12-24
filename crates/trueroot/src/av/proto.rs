@@ -32,6 +32,7 @@ pub enum ProtoError {
     BadRuleIndex(u32),
     BadResult,
     BadString,
+    BadFlag(u8),
 }
 
 impl std::fmt::Display for ProtoError {
@@ -45,6 +46,7 @@ impl std::fmt::Display for ProtoError {
             Self::BadRuleIndex(i) => write!(f, "rule index {i} out of range"),
             Self::BadResult => f.write_str("inconsistent result"),
             Self::BadString => f.write_str("string is not UTF-8"),
+            Self::BadFlag(b) => write!(f, "flag byte {b} is neither 0 nor 1"),
         }
     }
 }
@@ -172,6 +174,13 @@ impl<'a> Reader<'a> {
     fn u8(&mut self) -> Result<u8, ProtoError> {
         Ok(self.array::<1>()?[0])
     }
+    fn flag(&mut self) -> Result<bool, ProtoError> {
+        match self.u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            b => Err(ProtoError::BadFlag(b)),
+        }
+    }
     fn u16(&mut self) -> Result<u16, ProtoError> {
         Ok(u16::from_le_bytes(self.array()?))
     }
@@ -189,10 +198,7 @@ impl<'a> Reader<'a> {
         String::from_utf8(self.take(n)?.to_vec()).map_err(|_| ProtoError::BadString)
     }
     fn opt(&mut self) -> Result<Option<String>, ProtoError> {
-        match self.u8()? {
-            0 => Ok(None),
-            _ => Ok(Some(self.string(MAX_STRING)?)),
-        }
+        self.flag()?.then(|| self.string(MAX_STRING)).transpose()
     }
     fn end(self) -> Result<(), ProtoError> {
         if self.0.is_empty() {
@@ -318,7 +324,7 @@ pub fn decode_from_worker(buf: &[u8], rule_count: u32) -> Result<FromWorker, Pro
     let msg = match r.u8()? {
         FROM_READY => {
             let landlock_abi = i32::from_le_bytes(r.array()?);
-            let seccomp = r.u8()? != 0;
+            let seccomp = r.flag()?;
             let uid = r.u32()?;
             let total = r.u32()?;
             let n = usize::from(r.u16()?);
@@ -676,6 +682,36 @@ mod tests {
             }
             .encode();
             assert_eq!(decode_from_worker(&m, 6), Err(ProtoError::BadResult));
+        }
+    }
+
+    #[test]
+    fn flag_byte_other_than_0_or_1_is_rejected() {
+        let good = FromWorker::Ready {
+            landlock_abi: 4,
+            seccomp: true,
+            uid: 65534,
+            total: 1,
+            rules: vec![RuleMeta {
+                identifier: "r".into(),
+                namespace: "n".into(),
+                author: None,
+                license: None,
+            }],
+        }
+        .encode();
+        assert!(decode_from_worker(&good, 0).is_ok());
+        // The seccomp byte, and the two that say whether a string follows.
+        for at in [5, good.len() - 2, good.len() - 1] {
+            for flag in [2, 0xff] {
+                let mut bad = good.clone();
+                bad[at] = flag;
+                assert_eq!(
+                    decode_from_worker(&bad, 0),
+                    Err(ProtoError::BadFlag(flag)),
+                    "byte {at}"
+                );
+            }
         }
     }
 
