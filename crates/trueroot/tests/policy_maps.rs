@@ -250,7 +250,7 @@ impl Resolver for OnePerClass {
         let ino = globs[0].len() as u64;
         Matches {
             objects: vec![(PathBuf::from(&globs[0]), ik(ino))],
-            escaped: vec![],
+            ..Matches::default()
         }
     }
     fn exe(&self, _name: &str) -> Vec<InodeKey> {

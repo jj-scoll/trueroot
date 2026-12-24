@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
@@ -92,11 +92,11 @@ impl Resolver for FakeResolver {
             .collect();
         Matches {
             objects,
-            escaped: vec![],
+            ..Matches::default()
         }
     }
-    fn dirs(&self, globs: &[String]) -> Vec<(PathBuf, InodeKey)> {
-        globs
+    fn dirs(&self, globs: &[String]) -> (Vec<(PathBuf, InodeKey)>, usize) {
+        let found = globs
             .iter()
             .flat_map(|g| {
                 let at = g.strip_suffix('/').expect("a directory glob ends in /");
@@ -106,7 +106,8 @@ impl Resolver for FakeResolver {
                     .flatten()
                     .map(move |k| (PathBuf::from(format!("{at}#{}", k.ino)), *k))
             })
-            .collect()
+            .collect();
+        (found, 0)
     }
     fn excluded_files(
         &self,
@@ -1986,6 +1987,7 @@ paths = ["~/.ssh/*"]
         c.warnings.contains(&Warning::SymlinkEscapesHome {
             class: "ssh-private-keys".into(),
             path: home.path().join(".ssh/libc.so.6"),
+            count: 1,
         }),
         "{:?}",
         c.warnings
@@ -2019,7 +2021,7 @@ fn symlinked_home_file_pointing_outside_is_dropped() {
     ];
     want.sort_by_key(|k| (k.dev, k.ino));
     assert_eq!(got, want);
-    assert_eq!(m.escaped, vec![ssh.join("x")]);
+    assert_eq!(m.escaped, vec![(ssh.join("x"), 1)]);
 }
 
 #[test]
@@ -3113,7 +3115,7 @@ paths = ["~/.bashrc", "~/.zshrc"]
     assert_eq!(c.dir_paths, dirs);
     assert!(c.warnings.is_empty(), "{:?}", c.warnings);
 
-    assert_eq!(r.dirs(&["~/.ssh/*/".into()]).len(), 1, "sockets only");
+    assert_eq!(r.dirs(&["~/.ssh/*/".into()]).0.len(), 1, "sockets only");
     assert_eq!(r.parent_of(&ssh.join("nope")), Some(key(&ssh)));
     assert_eq!(r.parent_of(&home.path().join("no/such/file")), None);
 }
@@ -5920,8 +5922,8 @@ impl Resolver for Growing {
             ..Matches::default()
         }
     }
-    fn dirs(&self, _globs: &[String]) -> Vec<(PathBuf, InodeKey)> {
-        vec![("/d".into(), ik(99))]
+    fn dirs(&self, _globs: &[String]) -> (Vec<(PathBuf, InodeKey)>, usize) {
+        (vec![("/d".into(), ik(99))], 0)
     }
     fn exe(&self, _name: &str) -> Vec<InodeKey> {
         vec![]
@@ -6223,4 +6225,263 @@ fn a_policy_too_large_by_itself_is_refused() {
         })
         .collect();
     refused(&format!("version = 1\n{many}"), &self_resolver(), "RULES");
+}
+
+const NAMED_ROWS: usize = 512;
+
+/// What `c` leaves out, as (class, map, count), sorted.
+fn counts(c: &CompiledPolicy) -> Vec<(&str, &str, usize)> {
+    let left_out = |w| match w {
+        &Warning::LeftOut {
+            ref class,
+            map,
+            count,
+            ..
+        } => Some((class.as_str(), map, count)),
+        _ => None,
+    };
+    let mut counts: Vec<_> = c.warnings.iter().filter_map(left_out).collect();
+    counts.sort_unstable();
+    counts
+}
+
+/// Of what a wildcard finds in a home, no more is held than the map has
+/// rows, in path order; what is spelled out, and other homes, are held
+/// besides.
+#[test]
+fn what_wildcards_find_is_held_up_to_the_rows_of_the_map() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+    pub_files(&a.join("t"), OBJ_CLASS_ROWS + 5);
+    pub_files(&b.join("t"), 2);
+    std::fs::write(a.join("t/z"), "").unwrap();
+    // Another name of the last file is the first path: it takes its row.
+    std::fs::hard_link(
+        a.join(format!("t/{:05}.pub", OBJ_CLASS_ROWS + 4)),
+        a.join("t/00000"),
+    )
+    .unwrap();
+    let r = FsResolver::new(vec![a.clone(), b.clone()]).unwrap();
+    let m = r.paths(&["~/t/*".into(), "~/t/z".into()], &[]);
+    assert_eq!(m.more, 5);
+    let paths: BTreeSet<_> = m.objects.iter().map(|(p, _)| p.clone()).collect();
+    assert_eq!(paths.len(), m.objects.len());
+    let mut want: BTreeSet<_> = (0..OBJ_CLASS_ROWS - 1)
+        .map(|i| a.join(format!("t/{i:05}.pub")))
+        .collect();
+    want.extend([a.join("t/00000"), a.join("t/z")]);
+    want.extend([b.join("t/00000.pub"), b.join("t/00001.pub")]);
+    assert_eq!(paths, want);
+}
+
+/// What is not held is part of what the policy reports as left out.
+#[test]
+fn what_is_not_held_is_reported_as_left_out() {
+    let home = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    std::fs::create_dir(other.path().join("d")).unwrap();
+    for i in 0..DIR_CLASS_ROWS + 3 {
+        std::fs::create_dir_all(home.path().join(format!("t/{i:05}"))).unwrap();
+    }
+    pub_files(&home.path().join("f"), OBJ_CLASS_ROWS + 7);
+    let body = [
+        class2("d", "hook = \"file_open\"", "\"~/t/*/\"", ""),
+        class2("f", "hook = \"file_open\"", "\"~/f/*\"", ""),
+        class2("n", "hook = \"file_open\"", "\"~/t/*/absent\"", ""),
+    ]
+    .concat();
+    let homes = vec![home.path().into(), other.path().into()];
+    let r = FsResolver::new(homes).unwrap();
+    let c = compile(&parse_ok(&format!("version = 2\n{body}")), &r).unwrap();
+    assert_eq!(
+        counts(&c),
+        [
+            ("d", "DIR_CLASS", 3),
+            ("f", "OBJ_CLASS", 7),
+            ("n", "NAMED", DIR_CLASS_ROWS + 3 - NAMED_ROWS),
+        ]
+    );
+    // The rows of `n` are for the first directories.
+    assert_eq!(c.named.len(), NAMED_ROWS);
+}
+
+/// Directories that hold the file do not use up the names of those that
+/// do not.
+#[test]
+fn a_name_is_guarded_behind_any_number_of_directories_that_have_it() {
+    let home = tempfile::tempdir().unwrap();
+    for i in 0..DIR_CLASS_ROWS + 1 {
+        pub_files(&home.path().join(format!("t/{i:05}")), 1);
+    }
+    let last = home.path().join("t/z");
+    std::fs::create_dir(&last).unwrap();
+    let r = FsResolver::new(vec![home.path().into()]).unwrap();
+    let found = r.dirs_without("~/t/*/", "00000.pub");
+    assert_eq!(
+        found,
+        (vec![(last.clone(), fsid::inode_key_for(&last).unwrap())], 0)
+    );
+}
+
+/// Links that leave their home: one entry for each home, the first path
+/// with the count.
+#[test]
+fn links_that_leave_a_home_are_counted() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+    std::fs::write(dir.path().join("o"), "").unwrap();
+    for (home, names) in [(&a, &["3", "1", "2"][..]), (&b, &["9"])] {
+        std::fs::create_dir(home).unwrap();
+        for name in names {
+            std::os::unix::fs::symlink(dir.path().join("o"), home.join(name)).unwrap();
+        }
+    }
+    let r = FsResolver::new(vec![a.clone(), b.clone()]).unwrap();
+    let m = r.paths(&["~/*".into()], &[]);
+    assert_eq!(m.escaped, [(a.join("1"), 3), (b.join("9"), 1)]);
+    let warning = |count| Warning::SymlinkEscapesHome {
+        class: "x".into(),
+        path: "/h/1".into(),
+        count,
+    };
+    assert!(!warning(1).to_string().contains("more"));
+    let three = warning(3).to_string();
+    assert!(
+        three.contains("\"/h/1\", like 2 more in that home,"),
+        "{three}"
+    );
+}
+
+/// The resolver's own walk finds what `glob` does.
+#[test]
+fn patterns_match_what_glob_matches() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path().join("d[1]");
+    for sub in ["a/x", "a/.y", "b/x", ".c/x"] {
+        std::fs::create_dir_all(d.join(sub)).unwrap();
+        std::fs::write(d.join(sub).join("f.k"), "").unwrap();
+    }
+    std::fs::write(d.join("a/file"), "").unwrap();
+    std::os::unix::fs::symlink("a", d.join("link")).unwrap();
+    std::os::unix::fs::symlink("nowhere", d.join("dangling")).unwrap();
+    let r = FsResolver::new(vec![]).unwrap();
+    let options = glob::MatchOptions {
+        require_literal_separator: true,
+        ..Default::default()
+    };
+    for tail in [
+        "*",
+        "*/",
+        "a/*",
+        "*/*",
+        "*/x/f.k",
+        "*/*/*",
+        "?/x/*.k",
+        ".*",
+        ".*/x",
+        ".*/",
+        "[ab]/x/f.k",
+        "a/./x/f.k",
+        "a/../b/*/*",
+        "nowhere/*",
+        "a/file/*",
+        "a/file/",
+        "a//x/*",
+        "link/*/f.k",
+        "**/f.k",
+        "[",
+        "a/***",
+    ] {
+        let pattern = format!("{}/{tail}", glob::Pattern::escape(d.to_str().unwrap()));
+        let all: BTreeSet<PathBuf> = glob::glob_with(&pattern, options)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .collect();
+        let globs = [pattern];
+        // By key: of two paths to one directory the first stands for both.
+        let of = |want: fn(&Path) -> bool| -> BTreeSet<InodeKey> {
+            let key = |p: &PathBuf| fsid::inode_key_for(p).unwrap();
+            all.iter().filter(|p| want(p)).map(key).collect()
+        };
+        let got = |found: Vec<(PathBuf, InodeKey)>| -> BTreeSet<InodeKey> {
+            found.into_iter().map(|(_, key)| key).collect()
+        };
+        let files = got(r.paths(&globs, &[]).objects);
+        assert_eq!(files, of(Path::is_file), "{tail}");
+        assert_eq!(got(r.dirs(&globs).0), of(Path::is_dir), "{tail}");
+    }
+}
+
+/// A resolver that notes how many excluded files it may return.
+struct Asked(std::cell::Cell<usize>);
+
+impl Resolver for Asked {
+    fn paths(&self, _globs: &[String], _exclude: &[String]) -> Matches {
+        Matches::default()
+    }
+    fn excluded_files(
+        &self,
+        _globs: &[(String, u32)],
+        _exclude: &[String],
+        max: usize,
+    ) -> (Vec<(PathBuf, InodeKey)>, usize) {
+        self.0.set(max);
+        (Vec::new(), 2)
+    }
+    fn exe(&self, _name: &str) -> Vec<InodeKey> {
+        vec![]
+    }
+}
+
+#[test]
+fn compile_asks_for_no_more_excluded_files_than_rows() {
+    let body = class2(
+        "x",
+        "hook = \"file_open\"",
+        "\"/d/\"",
+        "exclude = [\"*.pub\"]",
+    );
+    let r = Asked(0.into());
+    let c = compile(
+        &parse_ok(&format!(
+            "version = 2
+{body}"
+        )),
+        &r,
+    )
+    .unwrap();
+    assert_eq!(r.0.get(), OBJ_CLASS_ROWS);
+    assert_eq!(counts(&c), [("x", "OBJ_CLASS", 2)]);
+}
+
+/// The last row root may use, and the one after it.
+#[test]
+fn roots_rows_fit_up_to_those_kept_for_the_self_class() {
+    for (map, paths, max) in [
+        ("OBJ_CLASS", "/d/*", 4080),
+        ("DIR_CLASS", "/d/*/", 1008),
+        ("NAMED", "/d/*/absent", 496),
+    ] {
+        for count in [max, max + 1] {
+            let keys: Vec<_> = (1..=count as u64).map(ik).collect();
+            let r = FakeResolver::default()
+                .path("/d/*", &keys)
+                .dir("/d/*/", &keys);
+            let body = class2("x", "hook = \"file_open\"", &format!("\"{paths}\""), "");
+            let got = compile(&parse_ok(&format!("version = 2\n{body}")), &r);
+            let want = CheckError::TooManyRows { map, count, max };
+            match got {
+                Ok(c) => {
+                    let rows = c.obj_class.len() + c.dir_class.len() + c.named.len();
+                    assert_eq!((rows, counts(&c)), (max, vec![]), "{map}");
+                    assert_eq!(count, max, "{map}");
+                }
+                Err(PolicyError::Check(e)) => {
+                    assert_eq!((count, e), (max + 1, vec![want]), "{map}");
+                }
+                Err(e) => panic!("{map}: {e}"),
+            }
+        }
+    }
 }

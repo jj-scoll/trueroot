@@ -2,6 +2,7 @@
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
 use std::fs::{self, FileType};
 use std::io;
 use std::os::unix::fs::MetadataExt;
@@ -37,15 +38,29 @@ const NAME_MAX: usize = 31;
 /// compiles without it, refuses what the daemon would.
 const SELF_ROWS: usize = 16;
 
+/// The maps whose rows files on the host add to, and how many they hold.
+const OBJ_CLASS: (&str, usize) = ("OBJ_CLASS", OBJ_CLASS_MAX);
+const DIR_CLASS: (&str, usize) = ("DIR_CLASS", DIR_CLASS_MAX);
+const NAMED: (&str, usize) = ("NAMED", NAMED_MAX);
+
 /// Turns patterns and executable names into inode keys.
 pub trait Resolver {
     /// Every object `globs` match, minus those `exclude` matches.
     fn paths(&self, globs: &[String], exclude: &[String]) -> Matches;
-    /// The directories `globs` match, each with its key. `compile` passes
-    /// globs that end in `/`. Defaults to none, for resolvers that predate
-    /// version 2.
-    fn dirs(&self, _globs: &[String]) -> Vec<(PathBuf, InodeKey)> {
-        Vec::new()
+    /// The directories `globs` match, each with its key, and how many more
+    /// there are. `compile` passes globs that end in `/`. Defaults to none,
+    /// for resolvers that predate version 2.
+    fn dirs(&self, _globs: &[String]) -> (Vec<(PathBuf, InodeKey)>, usize) {
+        (Vec::new(), 0)
+    }
+    /// As `dirs`, those `glob` matches that hold no file `name`.
+    fn dirs_without(&self, glob: &str, name: &str) -> (Vec<(PathBuf, InodeKey)>, usize) {
+        let (mut dirs, more) = self.dirs(&[glob.to_string()]);
+        dirs.retain(|(dir, _)| {
+            let file = Pattern::escape(&dir.join(name).to_string_lossy());
+            self.paths(&[file], &[]).objects.is_empty()
+        });
+        (dirs, more)
     }
     /// The key of the directory holding `path`, whether or not `path` exists.
     fn parent_of(&self, _path: &Path) -> Option<InodeKey> {
@@ -94,9 +109,12 @@ pub trait Resolver {
 pub struct Matches {
     /// Regular files with their kernel keys.
     pub objects: Vec<(PathBuf, InodeKey)>,
-    /// `~/` matches dropped because they resolve outside their home;
-    /// [`compile`] reports each as [`Warning::SymlinkEscapesHome`].
-    pub escaped: Vec<PathBuf>,
+    /// `~/` matches dropped because they resolve outside their home: for
+    /// each home the first path and how many there are. [`compile`] reports
+    /// each as [`Warning::SymlinkEscapesHome`].
+    pub escaped: Vec<(PathBuf, usize)>,
+    /// How many files there are besides `objects`.
+    pub more: usize,
 }
 
 /// The real resolver.
@@ -108,6 +126,8 @@ pub struct Matches {
 /// - `*` matches dotfiles (`glob`'s default), so a hidden key is still covered.
 /// - Unreadable directories are skipped silently, because `Resolver` has no
 ///   error channel. The daemon runs as root, so this should be rare.
+/// - What wildcards find where others than root can add to it is held only
+///   up to the rows of the map it is for, for each home; the rest is counted.
 /// - Every key is the kernel's `(i_sb->s_dev, ino)` from
 ///   [`trueroot_common::fsid`], the same code the catalogue uses. The mount
 ///   table is read once, at construction, so build one `FsResolver` per
@@ -233,13 +253,79 @@ impl FsResolver {
         }
     }
 
+    /// What `globs` match, of the paths that `keep` takes and that lead to
+    /// what `want` takes. A `~/` match is kept only if it stays inside its
+    /// home (links are followed, and the user, or an agent running as them,
+    /// controls the home); others go to `Matches::escaped`. Absolute patterns
+    /// are root's choice and follow links freely.
+    ///
+    /// What entries without a wildcard name and what is root's is all
+    /// returned. Of the rest it is the first `max` for each home (see
+    /// [`Held`]).
+    fn search(
+        &self,
+        globs: &[String],
+        max: usize,
+        keep: &dyn Fn(&Path) -> bool,
+        want: fn(&Handle) -> bool,
+    ) -> Matches {
+        let mut out = Matches::default();
+        let mut seen = BTreeSet::new();
+        let mut held = Held::new(max);
+        let mut escaped: BTreeMap<&Path, (PathBuf, usize)> = BTreeMap::new();
+        let (literal, wild): (Vec<_>, Vec<_>) = globs.iter().partition(|g| is_literal(g));
+        for glob in literal.iter().chain(&wild) {
+            for (pattern, home) in self.expand(glob) {
+                let home = home.map(|h| (h, self.canonical(h)));
+                each_match(&pattern, &mut |path| {
+                    if !keep(&path) || seen.contains(&path) {
+                        return;
+                    }
+                    // One object, whatever takes its name meanwhile. If it
+                    // dangles there is no file to protect.
+                    let Ok(found) = Handle::follow(&path) else {
+                        return;
+                    };
+                    let Ok(at) = found.path() else {
+                        return;
+                    };
+                    if let Some((home, real)) = &home
+                        && !at.starts_with(real)
+                    {
+                        let (first, count) =
+                            escaped.entry(*home).or_insert_with(|| (path.clone(), 0));
+                        *count += 1;
+                        if path < *first {
+                            *first = path;
+                        }
+                        return;
+                    }
+                    let Some(key) = found.key(&self.mounts).ok().filter(|_| want(&found)) else {
+                        return;
+                    };
+                    if is_literal(glob) || is_roots(self, &path) {
+                        seen.insert(path.clone());
+                        out.objects.push((path, key));
+                    } else {
+                        held.add(self.home_of(&path), path, key);
+                    }
+                });
+            }
+        }
+        out.more = held.more;
+        out.escaped = escaped.into_values().collect();
+        let held = held.into_objects().filter(|(path, _)| !seen.contains(path));
+        out.objects.extend(held);
+        out
+    }
+
     /// Calls `f` for whatever is not a directory in the directories `globs`
     /// name, each to its depth, with its path, that path without links, and
     /// its type. Links to directories are not followed: the kernel's walk
     /// goes up a file's own path.
     fn each_child(&self, globs: &[(String, u32)], mut f: impl FnMut(PathBuf, &Path, FileType)) {
         for (glob, depth) in globs {
-            for (dir, key) in self.dirs(std::slice::from_ref(glob)) {
+            for (dir, key) in self.dirs(std::slice::from_ref(glob)).0 {
                 // The directory that `dirs` checked, wherever it is by now.
                 if let Ok(found) = Handle::follow(&dir)
                     && found.key(&self.mounts).is_ok_and(|k| k == key)
@@ -316,6 +402,56 @@ impl FsResolver {
                 held.remove(&key);
             }
         });
+    }
+}
+
+/// Calls `f` for each path `pattern` matches, in no particular order, as
+/// [`glob::glob_with`] finds them. That holds the names of everything in a
+/// directory at once; this reads one after the other. Only a pattern with a
+/// `**`, or a relative one, is left to it.
+fn each_match(pattern: &str, f: &mut dyn FnMut(PathBuf)) {
+    let parts: Result<Vec<Pattern>, _> = pattern
+        .split('/')
+        .filter(|part| !part.is_empty())
+        .map(Pattern::new)
+        .collect();
+    match parts {
+        Ok(parts) if pattern.starts_with('/') && parts.iter().all(|p| p.as_str() != "**") => {
+            descend(PathBuf::from("/"), &parts, pattern.ends_with('/'), f);
+        }
+        _ => glob::glob_with(pattern, MATCH)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .for_each(f),
+    }
+}
+
+/// [`each_match`] for the components `parts` below `at`. With `dir`, only
+/// directories match.
+fn descend(at: PathBuf, parts: &[Pattern], dir: bool, f: &mut dyn FnMut(PathBuf)) {
+    let Some((part, rest)) = parts.split_first() else {
+        if !dir || at.is_dir() {
+            f(at);
+        }
+        return;
+    };
+    let name = part.as_str();
+    if !name.contains(['*', '?', '[']) {
+        let path = at.join(name);
+        if path.symlink_metadata().is_ok() {
+            descend(path, rest, dir, f);
+        }
+        return;
+    }
+    // Not in the listing; `glob` finds them only for a pattern with a dot.
+    let dots = [".", ".."].map(OsString::from).into_iter();
+    let dots = dots.filter(|_| name.starts_with('.') && at.is_dir());
+    let listed = fs::read_dir(&at).into_iter().flatten().flatten();
+    for entry in dots.chain(listed.map(|e| e.file_name())) {
+        if entry.to_str().is_some_and(|n| part.matches_with(n, MATCH)) {
+            descend(at.join(entry), rest, dir, f);
+        }
     }
 }
 
@@ -400,80 +536,27 @@ impl<'a> Held<'a> {
 }
 
 impl Resolver for FsResolver {
-    /// A `~/` match is canonicalised and kept only if it stays inside its
-    /// home (glob follows symlinked files and directories, and the user, or
-    /// an agent running as them, controls the home). Escapes go to
-    /// `Matches::escaped`. Absolute patterns are root's choice and follow
-    /// links freely.
     fn paths(&self, globs: &[String], exclude: &[String]) -> Matches {
         let excluded = self.excluder(exclude);
-        let mut seen = BTreeSet::new();
-        let mut out = Matches::default();
-        for (pattern, home) in globs.iter().flat_map(|g| self.expand(g)) {
-            let Ok(matches) = glob::glob_with(&pattern, MATCH) else {
-                continue;
-            };
-            let home = home.map(|h| fs::canonicalize(h).unwrap_or_else(|_| h.to_path_buf()));
-            for path in matches.flatten() {
-                if excluded(&path) || !seen.insert(path.clone()) {
-                    continue;
-                }
-                // Key the checked target, not the link, so retargeting the
-                // link after the check is not followed. Replacing a directory
-                // on the canonical path in that window still is (a narrow
-                // race; closing it needs openat2 RESOLVE_BENEATH).
-                let target = match &home {
-                    None => path.clone(),
-                    Some(home) => match fs::canonicalize(&path) {
-                        Ok(c) if c.starts_with(home) => c,
-                        Ok(_) => {
-                            out.escaped.push(path);
-                            continue;
-                        }
-                        // Dangling: there is no file to protect.
-                        Err(_) => continue,
-                    },
-                };
-                if fs::metadata(&target).is_ok_and(|m| m.is_file())
-                    && let Ok(key) = self.mounts.inode_key_for(&target)
-                {
-                    out.objects.push((path, key));
-                }
-            }
-        }
-        out
+        self.search(globs, OBJ_CLASS_MAX, &|p| !excluded(p), Handle::is_file)
     }
 
-    /// As `paths`, for directories: a `~/` match that resolves outside its
-    /// home is dropped. It is dropped silently, because this method has no
-    /// way to report it.
-    fn dirs(&self, globs: &[String]) -> Vec<(PathBuf, InodeKey)> {
-        let mut seen = BTreeSet::new();
-        let mut out = Vec::new();
-        for (pattern, home) in globs.iter().flat_map(|g| self.expand(g)) {
-            let Ok(matches) = glob::glob_with(&pattern, MATCH) else {
-                continue;
-            };
-            let home = home.map(|h| fs::canonicalize(h).unwrap_or_else(|_| h.to_path_buf()));
-            for path in matches.flatten() {
-                if !seen.insert(path.clone()) {
-                    continue;
-                }
-                let target = match &home {
-                    None => path.clone(),
-                    Some(home) => match fs::canonicalize(&path) {
-                        Ok(c) if c.starts_with(home) => c,
-                        _ => continue,
-                    },
-                };
-                if fs::metadata(&target).is_ok_and(|m| m.is_dir())
-                    && let Ok(key) = self.mounts.inode_key_for(&target)
-                {
-                    out.push((path, key));
-                }
-            }
-        }
-        out
+    /// A `~/` match that resolves outside its home is dropped silently,
+    /// because this method has no way to report it.
+    fn dirs(&self, globs: &[String]) -> (Vec<(PathBuf, InodeKey)>, usize) {
+        let found = self.search(globs, DIR_CLASS_MAX, &|_| true, Handle::is_dir);
+        (found.objects, found.more)
+    }
+
+    /// Bounded by the names there is room for, not by the directories: the
+    /// first ones may all hold the file.
+    fn dirs_without(&self, glob: &str, name: &str) -> (Vec<(PathBuf, InodeKey)>, usize) {
+        let absent = |dir: &Path| {
+            !Handle::follow(&dir.join(name))
+                .is_ok_and(|f| f.is_file() && f.key(&self.mounts).is_ok())
+        };
+        let found = self.search(&[glob.to_string()], NAMED_MAX, &absent, Handle::is_dir);
+        (found.objects, found.more)
     }
 
     fn parent_of(&self, path: &Path) -> Option<InodeKey> {
@@ -796,7 +879,8 @@ fn is_roots(r: &dyn Resolver, path: &Path) -> bool {
 /// more of them and of [`Rank::Root`] than fit, it is an error.
 fn fit<K: Ord + Copy, V>(
     rows: &mut BTreeMap<K, Row<V>>,
-    (map, max, taken): (&'static str, usize, usize),
+    (map, max): (&'static str, usize),
+    taken: usize,
     r: &dyn Resolver,
     class_ids: &[String],
     warnings: &mut Vec<Warning>,
@@ -958,7 +1042,7 @@ pub fn compile_with(
                 format!("{}/", Pattern::escape(d.trim_end_matches('/')))
             })
             .collect();
-        for (path, key) in r.dirs(&globs) {
+        for (path, key) in r.dirs(&globs).0 {
             dirs.claim(key, cid, TREE_DEPTH, Rank::Daemon, path);
         }
         for file in &s.files {
@@ -992,10 +1076,11 @@ pub fn compile_with(
             second_path: c.second_path,
         }
     };
-    // Files an `exclude` takes out of a directory class, with that class,
-    // and how many more each class has than `OBJ_CLASS` could hold.
+    // Files an `exclude` takes out of a directory class, with that class.
     let mut non_members: BTreeMap<InodeKey, (u32, PathBuf)> = BTreeMap::new();
-    let mut not_held: Vec<(&str, usize)> = Vec::new();
+    // What `r` only counted: the class, the map, whether it is excluded
+    // files, and how many.
+    let mut not_held: Vec<(&str, (&'static str, usize), bool, usize)> = Vec::new();
     for (i, class) in classes.iter().enumerate() {
         let cid = wire_id(i + 1);
         // `@web/` entries, once per `[web] roots` entry.
@@ -1044,15 +1129,14 @@ pub fn compile_with(
         };
         let mut empty = found.objects.is_empty() && class.names.is_empty();
         let empty_at = warnings.len();
-        warnings.extend(
-            found
-                .escaped
-                .into_iter()
-                .map(|path| Warning::SymlinkEscapesHome {
-                    class: class.id.clone(),
-                    path,
-                }),
-        );
+        warnings.extend(found.escaped.into_iter().map(|(path, count)| {
+            Warning::SymlinkEscapesHome {
+                class: class.id.clone(),
+                path,
+                count,
+            }
+        }));
+        not_held.push((&class.id, OBJ_CLASS, false, found.more));
         for (path, key) in found.objects {
             if let Some(c) = objs.claim(key, cid, (), rank(&path), path) {
                 warnings.push(two_classes(key, c, &class_ids, &class.id));
@@ -1069,7 +1153,9 @@ pub fn compile_with(
             }
         };
         for (glob, depth) in &dir_globs {
-            for (path, key) in r.dirs(std::slice::from_ref(glob)) {
+            let (found, more) = r.dirs(std::slice::from_ref(glob));
+            not_held.push((&class.id, DIR_CLASS, false, more));
+            for (path, key) in found {
                 empty = false;
                 let rank = glob_rank(glob, is_roots(r, &path));
                 if let Some(c) = dirs.claim(key, cid, *depth, rank, path) {
@@ -1088,12 +1174,12 @@ pub fn compile_with(
                 if name.is_empty() || !is_literal(name) {
                     continue;
                 }
-                for (dir, key) in r.dirs(&[format!("{parent}/")]) {
+                let (found, more) = r.dirs_without(&format!("{parent}/"), name);
+                if name.len() <= NAME_MAX {
+                    not_held.push((&class.id, NAMED, false, more));
+                }
+                for (dir, key) in found {
                     let path = dir.join(name);
-                    let exists = r.paths(&[Pattern::escape(&path.to_string_lossy())], &[]);
-                    if !exists.objects.is_empty() {
-                        continue;
-                    }
                     let roots = is_roots(r, &path);
                     if roots && absent.insert(name) && name.len() > NAME_MAX {
                         errs.push(CheckError::NameTooLong {
@@ -1132,9 +1218,7 @@ pub fn compile_with(
                 for (path, key) in files {
                     non_members.entry(key).or_insert((cid, path));
                 }
-                if more > 0 {
-                    not_held.push((&class.id, more));
-                }
+                not_held.push((&class.id, OBJ_CLASS, true, more));
             }
         }
 
@@ -1251,33 +1335,34 @@ pub fn compile_with(
         .sum();
     let mut left_out = Vec::new();
     let w = &mut left_out;
-    let map = ("OBJ_CLASS", OBJ_CLASS_MAX, 0);
-    fit(&mut members, map, r, &class_ids, w)?;
-    for (id, more) in not_held {
-        let counted = w.iter_mut().find_map(|w| match w {
+    fit(&mut members, OBJ_CLASS, 0, r, &class_ids, w)?;
+    fit(&mut dirs.owner, DIR_CLASS, 0, r, &class_ids, w)?;
+    fit(&mut names.owner, NAMED, suffix_rows, r, &class_ids, w)?;
+    for (id, (name, max), of_excluded, more) in not_held {
+        if more == 0 {
+            continue;
+        }
+        let counted = left_out.iter_mut().find_map(|w| match w {
             Warning::LeftOut {
                 class,
+                map,
                 count,
-                excluded: true,
+                excluded,
                 ..
-            } if class == id => Some(count),
+            } if (class.as_str(), *map, *excluded) == (id, name, of_excluded) => Some(count),
             _ => None,
         });
         match counted {
             Some(count) => *count += more,
-            None => w.push(Warning::LeftOut {
+            None => left_out.push(Warning::LeftOut {
                 class: id.to_string(),
-                map: map.0,
+                map: name,
                 count: more,
-                max: map.1,
-                excluded: true,
+                max,
+                excluded: of_excluded,
             }),
         }
     }
-    let map = ("DIR_CLASS", DIR_CLASS_MAX, 0);
-    fit(&mut dirs.owner, map, r, &class_ids, w)?;
-    let map = ("NAMED", NAMED_MAX, suffix_rows);
-    fit(&mut names.owner, map, r, &class_ids, w)?;
     warnings.extend(left_out);
 
     let mut obj_class = Vec::with_capacity(members.len());

@@ -241,10 +241,16 @@ pub enum Warning {
         rules: Vec<String>,
     },
     #[error(
-        "object_class {class:?}: {path:?} resolves outside its home; skipped (a symlink \
-         out of a user-writable home could add any file to the class)"
+        "object_class {class:?}: {path:?}{} resolves outside its home; skipped (a symlink \
+         out of a user-writable home could add any file to the class)",
+        others(*.count)
     )]
-    SymlinkEscapesHome { class: String, path: PathBuf },
+    SymlinkEscapesHome {
+        class: String,
+        /// The first in its home, of `count`.
+        path: PathBuf,
+        count: usize,
+    },
     #[error(
         "inode {}:{} is in both object classes {first:?} (as {}) and {second:?} (as {}); \
          excluded from both, so neither class guards it",
@@ -301,6 +307,14 @@ pub enum Warning {
         max: usize,
         excluded: bool,
     },
+}
+
+/// What [`Warning::SymlinkEscapesHome`] says of the rest of `count` paths.
+fn others(count: usize) -> String {
+    match count {
+        0 | 1 => String::new(),
+        _ => format!(", like {} more in that home,", count - 1),
+    }
 }
 
 /// What [`Warning::LeftOut`] says of `count` rows.

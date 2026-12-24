@@ -1099,15 +1099,17 @@ mod tests {
                     .filter(|(p, _)| hit(globs, p) && !hit(exclude, p))
                     .map(|(p, k)| (PathBuf::from(p), *k))
                     .collect(),
-                escaped: Vec::new(),
+                ..Matches::default()
             }
         }
 
-        fn dirs(&self, globs: &[String]) -> Vec<(PathBuf, InodeKey)> {
-            DIRS.iter()
+        fn dirs(&self, globs: &[String]) -> (Vec<(PathBuf, InodeKey)>, usize) {
+            let found = DIRS
+                .iter()
                 .filter(|(d, _)| globs.iter().any(|g| g.trim_end_matches('/') == *d))
                 .map(|(d, k)| (PathBuf::from(d), *k))
-                .collect()
+                .collect();
+            (found, 0)
         }
 
         fn excluded_files(

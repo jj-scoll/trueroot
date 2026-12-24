@@ -45,7 +45,8 @@
 //!   per-user profiles need absolute paths (see `compile.rs` `EXE_DIRS`).
 //! - **Homes:** a `~/` match that resolves (through a symlinked file or
 //!   directory) outside its home is dropped and reported as
-//!   [`Warning::SymlinkEscapesHome`]. Absolute patterns follow links.
+//!   [`Warning::SymlinkEscapesHome`], one for each class and home. Absolute
+//!   patterns follow links.
 //! - **Unknown keys:** rejected at every level of the policy file
 //!   (`deny_unknown_fields`, as the plan specifies for this file).
 
