@@ -1403,14 +1403,25 @@ const RECOVER: Hook = Hook {
     test_reject: None,
 };
 
-/// Attaches [`RECOVER`] where it fits. The link, or why skipped execs are
-/// only counted; neither where the kernel has the other prototype.
+/// Attaches [`RECOVER`] where it fits and the exec count is on the same
+/// function (`count_on`): the count's reader has the map that says how many
+/// were recovered. The link, or why skipped execs are only counted; neither
+/// where the kernel has the other prototype.
 fn attach_recover<L>(
     params: &Result<usize, String>,
+    count_on: Option<&str>,
     attach: impl FnOnce(&Hook, &'static str) -> Result<L, LoadError>,
 ) -> (Option<L>, Option<String>) {
     if *params != Ok(1) {
         return (None, None);
+    }
+    if count_on != Some(XOK_FUNCS[0]) {
+        let why = format!(
+            "skipped execs are counted, not recovered (tier unchanged): \
+             the exec count is not on {}",
+            XOK_FUNCS[0]
+        );
+        return (None, Some(why));
     }
     match attach(&RECOVER, RECOVER.program) {
         Ok(link) => (Some(link), None),
@@ -2202,20 +2213,16 @@ pub fn load_and_attach_with(
         loaded.exec_recovered_before =
             crate::kernel_maps::exec_recovered(&xcount).unwrap_or_default();
     }
-    // Only beside the count on the same function: its reader has the map
-    // that says how many were recovered.
-    if loaded.cross_hook == Some(XOK_FUNCS[0]) {
-        let (link, why) = attach_recover(&xok_params[0], |hook, program| {
-            attach(&mut loaded.ebpf, &btf, hook, program)
-        });
-        if let Some(link) = link {
-            loaded.unpinned.push((RECOVER.name, link));
-            loaded.hooks_attached.push(RECOVER.name.to_string());
-        }
-        if let Some(why) = why {
-            log::warn!("{why}");
-            loaded.reasons.push(why);
-        }
+    let (link, why) = attach_recover(&xok_params[0], loaded.cross_hook, |hook, program| {
+        attach(&mut loaded.ebpf, &btf, hook, program)
+    });
+    if let Some(link) = link {
+        loaded.unpinned.push((RECOVER.name, link));
+        loaded.hooks_attached.push(RECOVER.name.to_string());
+    }
+    if let Some(why) = why {
+        log::warn!("{why}");
+        loaded.reasons.push(why);
     }
     Ok(loaded)
 }
@@ -5394,14 +5401,32 @@ mod tests {
 
     #[test]
     fn exec_recovery_attaches_to_the_one_parameter_prototype_only() {
-        let (link, why) = attach_recover(&Ok(1), |h, p| {
+        let (link, why) = attach_recover(&Ok(1), Some("bprm_execve"), |h, p| {
             assert_eq!((h.name, p), ("bprm_execve_recover", "trueroot_xrec"));
             Ok(())
         });
         assert_eq!((link, why), (Some(()), None));
         for params in [Ok(4), Ok(2), Err("no such function".to_string())] {
-            let out = attach_recover::<()>(&params, |_, _| panic!("{params:?}: loaded"));
-            assert_eq!(out, (None, None));
+            for count_on in [Some("bprm_execve"), Some("begin_new_exec"), None] {
+                let out =
+                    attach_recover::<()>(&params, count_on, |_, _| panic!("{params:?}: loaded"));
+                assert_eq!(out, (None, None));
+            }
+        }
+    }
+
+    /// Where the count is not on `bprm_execve` although recovery would fit,
+    /// recovery is not tried, and that is a reason too.
+    #[test]
+    fn exec_recovery_not_tried_is_a_reason() {
+        for count_on in [Some("begin_new_exec"), None] {
+            let (link, why) = attach_recover::<()>(&Ok(1), count_on, |_, _| panic!("loaded"));
+            assert!(link.is_none());
+            let why = why.expect("a reason");
+            assert!(
+                why.starts_with("skipped execs are counted, not recovered (tier unchanged): "),
+                "{why}"
+            );
         }
     }
 
@@ -5409,7 +5434,8 @@ mod tests {
     /// it, and execs that are skipped are still counted.
     #[test]
     fn exec_recovery_rejected_is_a_reason() {
-        let (link, why) = attach_recover::<()>(&Ok(1), |h, _| Err(rejected(h)));
+        let (link, why) =
+            attach_recover::<()>(&Ok(1), Some("bprm_execve"), |h, _| Err(rejected(h)));
         assert!(link.is_none());
         let why = why.expect("a reason");
         assert!(
