@@ -8,12 +8,14 @@
 //! A call that lands between the read and the delete of its row is lost
 //! from the count (the map has no read-and-delete on the 5.14 floor).
 //!
+//! The rows wait for the ring reader first ([`deliver`]).
+//!
 //! The same thread sweeps the DNS maps once per window ([`DnsSweep`]):
 //! `DNS_LEARNED` rows past their expiry and `DNS_SOCK` rows not sent
 //! from for two windows.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::thread::{self, JoinHandle, sleep};
 use std::time::{Duration, Instant};
@@ -26,6 +28,10 @@ use trueroot_common::net::{DnsKey, DnsSockVal, DnsVal, FlowKey, FlowVal, RawNetC
 use trueroot_common::{EventHeader, KIND_NET_CONN, RAW_VERSION, SessionRef, TaskLineage};
 
 use crate::clock::{Clock, SystemClock};
+
+/// How long drained rows wait for the ring reader. It is behind by its poll
+/// interval, 0.1 s, unless the host makes records faster than it reads them.
+const RING_WAIT_MAX: Duration = Duration::from_secs(5);
 
 const NO_SESSION: SessionRef = SessionRef {
     root_tgid: 0,
@@ -93,21 +99,53 @@ pub fn record_bytes(r: &RawNetConn) -> Vec<u8> {
     .to_vec()
 }
 
-/// Reads then deletes every row and sends each as a record. A full raw
-/// channel blocks; a closed one ends the drain. Returns the rows sent.
-fn drain(flows: &mut HashMap<MapData, FlowKey, FlowVal>, raw: &SyncSender<Vec<u8>>) -> usize {
+/// Reads then deletes every row: the records they become.
+fn drain(flows: &mut HashMap<MapData, FlowKey, FlowVal>) -> Vec<RawNetConn> {
     let keys: Vec<FlowKey> = flows.keys().filter_map(Result::ok).collect();
     let now = SystemClock.boot_ns().unwrap_or(0);
-    let mut sent = 0;
+    let mut rows = Vec::with_capacity(keys.len());
     for k in keys {
         let Ok(v) = flows.get(&k, 0) else { continue };
         let _ = flows.remove(&k);
-        if raw.send(record_bytes(&row_to_record(&k, &v, now))).is_err() {
+        rows.push(row_to_record(&k, &v, now));
+    }
+    rows
+}
+
+/// Sends `rows`, drained by `drained_ns`, once the ring reader has handed over
+/// every record from before that. The exec of the program that connected is
+/// one of them, and so is the exit of the pid's last holder: a row that
+/// overtook them would be named after the program or process from before.
+/// After `limit`, or at a stop, the rows go as [`op::FLOW_ROW_LATE`], which
+/// names nobody.
+///
+/// A full raw channel blocks; a closed one ends it.
+fn deliver(
+    mut rows: Vec<RawNetConn>,
+    drained_ns: u64,
+    raw: &SyncSender<Vec<u8>>,
+    ring_read_ns: &AtomicU64,
+    limit: Duration,
+    stop: &AtomicBool,
+) {
+    if rows.is_empty() {
+        return;
+    }
+    let began = Instant::now();
+    while ring_read_ns.load(Ordering::Acquire) < drained_ns {
+        if stop.load(Ordering::Relaxed) || began.elapsed() >= limit {
+            for r in &mut rows {
+                r.op = op::FLOW_ROW_LATE;
+            }
             break;
         }
-        sent += 1;
+        sleep(Duration::from_millis(10));
     }
-    sent
+    for r in rows {
+        if raw.send(record_bytes(&r)).is_err() {
+            break;
+        }
+    }
 }
 
 /// Whether a learned row's time is up.
@@ -172,11 +210,13 @@ impl DnsSweep {
 }
 
 /// Starts the `trueroot-net` thread: one drain, and one sweep of `dns`,
-/// per `window` until `stop`.
+/// per `window` until `stop`. `ring_read_ns` is the ring reader's
+/// (`RingCounters::read_ns`).
 pub fn spawn_drain(
     mut flows: HashMap<MapData, FlowKey, FlowVal>,
     mut dns: Option<DnsSweep>,
     raw: SyncSender<Vec<u8>>,
+    ring_read_ns: Arc<AtomicU64>,
     window: Duration,
     stop: Arc<AtomicBool>,
 ) -> std::io::Result<JoinHandle<()>> {
@@ -191,7 +231,10 @@ pub fn spawn_drain(
                 if stop.load(Ordering::Relaxed) {
                     break;
                 }
-                drain(&mut flows, &raw);
+                let rows = drain(&mut flows);
+                // Read after the rows, so it is later than every call in them.
+                let drained_ns = SystemClock.boot_ns().unwrap_or(u64::MAX);
+                deliver(rows, drained_ns, &raw, &ring_read_ns, RING_WAIT_MAX, &stop);
                 if let Some(d) = dns.as_mut() {
                     d.sweep(window);
                 }
@@ -228,6 +271,44 @@ mod tests {
         assert!(sock_stale(&sock, 12_000_000_001, window));
         // A send stamped after `now` (two clock reads) is not stale.
         assert!(!sock_stale(&sock, 1, window));
+    }
+
+    /// Delivers one row drained at 1,000 while `ring_read_ns` goes from 999
+    /// to `then` after 100 ms: the ops that arrived, and whether they came
+    /// after that change.
+    fn delivered(then: u64, limit: Duration, stopped: bool) -> (Vec<u8>, bool) {
+        let (k, v) = row();
+        let (tx, rx) = std::sync::mpsc::sync_channel(4);
+        let read = AtomicU64::new(999);
+        let changed = AtomicBool::new(false);
+        let stop = AtomicBool::new(stopped);
+        thread::scope(|s| {
+            s.spawn(|| {
+                sleep(Duration::from_millis(100));
+                changed.store(true, Ordering::SeqCst);
+                read.store(then, Ordering::SeqCst);
+            });
+            let rows = vec![row_to_record(&k, &v, 0)];
+            deliver(rows, 1_000, &tx, &read, limit, &stop);
+            let after = changed.load(Ordering::SeqCst);
+            let ops = rx.try_iter().map(|b| match decode(&b) {
+                Ok(RawEvent::NetConn(n)) => n.op,
+                other => panic!("not a net record: {other:?}"),
+            });
+            (ops.collect(), after)
+        })
+    }
+
+    /// The exec records from before the drain go first, or the row says
+    /// that they may be missing.
+    #[test]
+    fn rows_wait_for_the_ring_reader() {
+        let long = Duration::from_secs(60);
+        assert_eq!(delivered(1_000, long, false), (vec![op::FLOW_ROW], true));
+        let short = Duration::from_millis(300);
+        let late = vec![op::FLOW_ROW_LATE];
+        assert_eq!(delivered(999, short, false), (late.clone(), true));
+        assert_eq!(delivered(1_000, long, true), (late, false), "a stop");
     }
 
     fn row() -> (FlowKey, FlowVal) {

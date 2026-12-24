@@ -504,6 +504,7 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
     let ring_fatal = Arc::new(AtomicBool::new(false));
     // EDR item 4: ring records reserved and never delivered.
     let seq_gap = Arc::new(AtomicU64::new(0));
+    let ring_read_ns = Arc::new(AtomicU64::new(0));
     let ring = match (loaded.as_mut(), &pipeline) {
         (Some(l), Some(p)) => RingReader::start_paused(
             &mut l.ebpf,
@@ -512,6 +513,7 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
                 queue_drops: queue_drops.clone(),
                 queue_dropped_alerts: queue_dropped_alerts.clone(),
                 seq_gap: seq_gap.clone(),
+                read_ns: ring_read_ns.clone(),
                 fatal: ring_fatal.clone(),
             },
             usize::try_from(cfg.ringbuf_bytes).unwrap_or(usize::MAX),
@@ -532,7 +534,7 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
     // W4: the flow drain feeds the same raw channel as the ring reader.
     let net_stop = Arc::new(AtomicBool::new(false));
     let net_thread = match (loaded.as_mut().filter(|_| cfg.net_enabled), &pipeline) {
-        (Some(l), Some(p)) => start_net_drain(&cfg, l, &pins, p, net_stop.clone())
+        (Some(l), Some(p)) => start_net_drain(&cfg, l, &pins, p, ring_read_ns, net_stop.clone())
             .inspect_err(|e| log::error!("flow drain not started; no net_flow events: {e:#}"))
             .ok(),
         _ => None,
@@ -889,6 +891,7 @@ fn start_net_drain(
     l: &mut Loaded,
     pins: &PinLayout,
     pipeline: &Pipeline,
+    ring_read_ns: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
 ) -> Result<JoinHandle<()>> {
     let name = trueroot_common::maps::NET_FLOWS;
@@ -901,7 +904,8 @@ fn start_net_drain(
     let dns = net_flows::DnsSweep::open(&pins.maps())
         .inspect_err(|e| log::warn!("DNS maps not swept: {e}"))
         .ok();
-    net_flows::spawn_drain(flows, dns, pipeline.raw_sender(), window, stop)
+    let raw = pipeline.raw_sender();
+    net_flows::spawn_drain(flows, dns, raw, ring_read_ns, window, stop)
         .context("spawning the trueroot-net thread")
 }
 

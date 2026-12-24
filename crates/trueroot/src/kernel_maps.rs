@@ -22,6 +22,7 @@ use trueroot_common::{
 };
 
 use crate::catalogue::{CatalogueKeys, CatalogueMaps};
+use crate::clock::boottime_ns;
 use crate::decode::seq_of;
 use crate::pipeline::START_DONE;
 use crate::ring_merge::{Merge, Ring, Step};
@@ -514,6 +515,9 @@ pub struct RingCounters {
     pub queue_dropped_alerts: Arc<AtomicU64>,
     /// The ring sequence check's count.
     pub seq_gap: Arc<AtomicU64>,
+    /// Boot time up to which every record is read from the rings and handed
+    /// to the pipeline (or dropped, and counted); 0 at first.
+    pub read_ns: Arc<AtomicU64>,
     pub fatal: Arc<AtomicBool>,
 }
 
@@ -541,6 +545,7 @@ impl RingReader {
             queue_drops,
             queue_dropped_alerts,
             seq_gap,
+            read_ns,
             fatal,
         } = counters;
         let mut feed = Feed::new(tx, queue_drops, queue_dropped_alerts, ring_bytes);
@@ -574,6 +579,7 @@ impl RingReader {
                     thread::sleep(Duration::from_millis(20));
                 }
                 while !s.load(Ordering::Acquire) {
+                    let began = boottime_ns();
                     loop {
                         match rings.step() {
                             Step::Record(rec) => {
@@ -590,6 +596,14 @@ impl RingReader {
                     let Ok(held) = feed.drained() else {
                         return gone();
                     };
+                    // A record that is reserved and not committed hides the
+                    // ones behind it.
+                    if !held
+                        && !rings.pending()
+                        && let Ok(t) = began
+                    {
+                        read_ns.store(t, Ordering::Release);
+                    }
                     poll_rings(fds, if held { HELD_POLL_MS } else { POLL_MS });
                 }
                 // The stop can be seen before the records that came just
