@@ -122,12 +122,16 @@ pub struct EcsStatus {
     pub dropped_rate: u64,
     pub dropped_full: u64,
     pub dropped_closed: u64,
-    /// Lines that found the feed's queue full while a write was stuck.
+    /// Lines that found the feed's queue full while a write was stuck or the
+    /// feed too far behind, or that waited there at such a stop.
     pub dropped_queue: u64,
+    /// Coverage events refused the same way. Not in [`Self::dropped`], nor in
+    /// the coverage event's drop counters.
+    pub dropped_coverage: u64,
     pub write_errors: u64,
-    /// The write under way has not returned for `sink_queue::STALL_AFTER`: a
-    /// frozen file system, or a disk or mount that hangs. The other feeds go
-    /// on.
+    /// The write under way has not returned for `sink_queue::STALL_AFTER` (a
+    /// frozen file system, or a disk or mount that hangs), or the feed is so
+    /// slow that events are dropped. The other feeds go on.
     pub stalled: bool,
     /// Secrets masked in command lines; always 0 for `ecs_dir`.
     pub redacted: u64,
@@ -158,11 +162,12 @@ impl EcsStatus {
             dropped_full: s.dropped_full.load(Ordering::Relaxed),
             dropped_closed: s.dropped_closed.load(Ordering::Relaxed),
             dropped_queue: s.dropped_queue.load(Ordering::Relaxed),
-            stalled: s
-                .writing_since
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .is_some_and(|t| t.elapsed() >= STALL_AFTER),
+            dropped_coverage: s.dropped_coverage.load(Ordering::Relaxed),
+            stalled: s.behind.load(Ordering::Relaxed)
+                || s.writing_since
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .is_some_and(|t| t.elapsed() >= STALL_AFTER),
             write_errors: s.write_errors.load(Ordering::Relaxed),
             redacted: s.redacted.load(Ordering::Relaxed),
         }

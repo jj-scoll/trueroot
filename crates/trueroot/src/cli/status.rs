@@ -438,7 +438,7 @@ fn render_sigma(out: &mut String, s: &SigmaStatus) {
     );
 }
 
-/// A JSON-lines feed that is closed, out of space or stuck in a write.
+/// A JSON-lines feed that is closed, out of space, stuck or too slow.
 fn feed_unhealthy(e: &EcsStatus) -> bool {
     !e.open || e.last_write_full || e.stalled
 }
@@ -464,7 +464,7 @@ fn render_feed(out: &mut String, name: &str, e: &EcsStatus) {
     } else if e.stalled {
         let _ = writeln!(
             out,
-            "{name}: STUCK: a write to its directory does not return"
+            "{name}: STUCK: writes to its directory do not return, or are too slow"
         );
         let _ = writeln!(out, "{name} drops: {counters}");
     } else if e.last_write_full {

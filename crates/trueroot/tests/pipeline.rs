@@ -21,7 +21,7 @@ use trueroot::pipeline::{EventSink, Pipeline, START_DONE, Taps};
 use trueroot::policy_maps::{GenNames, PolicyNames};
 use trueroot::seed::{SeedOrigin, SeedProc, SeedRecord};
 use trueroot::sink::{EcsSink, EcsStats};
-use trueroot::sink_queue::{QueuedSink, STALL_AFTER};
+use trueroot::sink_queue::{Limits, QueuedSink, STALL_AFTER};
 use trueroot_common::{
     AUDIT_UNSET, EventHeader, InodeKey, KIND_EXEC, KIND_EXIT, KIND_FORK, KIND_LAUNCH_GUARD,
     KIND_POLICY_MATCH, KIND_SELF_PROTECTION, RAW_VERSION, RawExec, RawExit, RawFork,
@@ -3659,6 +3659,42 @@ impl EventSink for Stuck {
 
 const STALL: Duration = Duration::from_millis(100);
 
+/// A queue of `depth` events for a sink that must not take longer than
+/// `patience`, in one write or over the whole queue.
+fn limits(depth: usize, patience: Duration) -> Limits {
+    Limits {
+        depth,
+        bytes: 64 << 20,
+        stall: patience,
+        behind: patience,
+    }
+}
+
+/// Takes `each` for a write, and panics on the pids in `panics`.
+struct Slow {
+    each: Duration,
+    panics: &'static [u32],
+    seen: Arc<Mutex<Vec<Event>>>,
+}
+
+impl EventSink for Slow {
+    fn write(&mut self, e: &Event) -> std::io::Result<()> {
+        std::thread::sleep(self.each);
+        let pid = e.process.as_ref().unwrap().pid;
+        assert!(!self.panics.contains(&pid), "a bug in the sink");
+        self.seen.lock().unwrap().push(e.clone());
+        Ok(())
+    }
+}
+
+fn pids(events: &Mutex<Vec<Event>>) -> Vec<u32> {
+    let events = events.lock().unwrap();
+    events
+        .iter()
+        .map(|e| e.process.as_ref().unwrap().pid)
+        .collect()
+}
+
 /// True once `ok` holds, false after 5 s.
 fn within_5s(mut ok: impl FnMut() -> bool) -> bool {
     let end = Instant::now() + Duration::from_secs(5);
@@ -3684,7 +3720,8 @@ fn a_stuck_sink_stops_only_itself() {
         seen: Arc::clone(&stuck),
         release,
     };
-    let queued = QueuedSink::spawn("test-feed", sink, |_| true, stats.clone(), 4, STALL).unwrap();
+    let queued =
+        QueuedSink::spawn("test-feed", sink, |_| true, stats.clone(), limits(4, STALL)).unwrap();
     let clock = FakeClock::at("2026-11-24T12:00:00Z");
     let p = Pipeline::start(
         cache(),
@@ -3716,7 +3753,8 @@ fn a_stuck_sink_stops_only_itself() {
     assert_eq!(stuck[5].event.action, "policy_match");
 }
 
-/// A coverage event is never counted as a drop, on a stuck feed either.
+/// A coverage event is never counted as a drop, on a stuck feed either; it
+/// has a counter of its own.
 #[test]
 fn a_stuck_sink_does_not_count_coverage_events() {
     let stats = Arc::new(EcsStats::default());
@@ -3725,13 +3763,18 @@ fn a_stuck_sink_does_not_count_coverage_events() {
         seen: Arc::default(),
         release,
     };
-    let mut q = QueuedSink::spawn("test-feed", sink, |_| true, stats.clone(), 1, STALL).unwrap();
+    let mut q =
+        QueuedSink::spawn("test-feed", sink, |_| true, stats.clone(), limits(1, STALL)).unwrap();
     let mut e = sample_events(&FakeClock::at("2026-11-24T12:00:00Z"), 1).remove(0);
     e.event.action = "coverage".into();
     for _ in 0..1_100 {
         q.write(&e).unwrap();
     }
     assert_eq!(stats.dropped_queue.load(Ordering::Relaxed), 0);
+    let status = trueroot::status::EcsStatus::from_stats(&stats);
+    // One is being written, 1 + 1024 are queued.
+    assert_eq!(status.dropped_coverage, 74);
+    assert_eq!(status.dropped(), 0);
     e.event.action = "policy_match".into();
     q.write(&e).unwrap();
     assert_eq!(stats.dropped_queue.load(Ordering::Relaxed), 1);
@@ -3742,19 +3785,15 @@ fn a_stuck_sink_does_not_count_coverage_events() {
 /// loses nothing: a backlog at start or stop reaches the file whole.
 #[test]
 fn a_slow_sink_loses_nothing() {
-    struct Slow(Arc<Mutex<Vec<Event>>>);
-    impl EventSink for Slow {
-        fn write(&mut self, e: &Event) -> std::io::Result<()> {
-            std::thread::sleep(Duration::from_millis(1));
-            self.0.lock().unwrap().push(e.clone());
-            Ok(())
-        }
-    }
     let seen = Arc::new(Mutex::new(Vec::new()));
     let stats = Arc::new(EcsStats::default());
-    let slow = Slow(seen.clone());
-    let stall = Duration::from_secs(10);
-    let queued = QueuedSink::spawn("test-feed", slow, |_| true, stats.clone(), 4, stall).unwrap();
+    let slow = Slow {
+        each: Duration::from_millis(1),
+        panics: &[],
+        seen: seen.clone(),
+    };
+    let limits = limits(4, Duration::from_secs(10));
+    let queued = QueuedSink::spawn("test-feed", slow, |_| true, stats.clone(), limits).unwrap();
     let clock = FakeClock::at("2026-11-24T12:00:00Z");
     let p = Pipeline::start(cache(), vec![Box::new(queued)], clock, 4, None);
     let tx = p.raw_sender();
@@ -3764,14 +3803,172 @@ fn a_slow_sink_loses_nothing() {
     }
     drop(tx);
     p.shutdown();
-    let pids: Vec<u32> = seen
-        .lock()
-        .unwrap()
-        .iter()
-        .map(|e| e.process.as_ref().unwrap().pid)
-        .collect();
-    assert_eq!(pids, (10..210).collect::<Vec<_>>());
+    assert_eq!(pids(&seen), (10..210).collect::<Vec<_>>());
     assert_eq!(stats.dropped_queue.load(Ordering::Relaxed), 0);
+}
+
+/// A feed that falls ever further behind does not hold the others back for
+/// good, although none of its writes is stuck. What it misses is counted, its
+/// status says so, and an alert takes the place of telemetry.
+#[test]
+fn a_sink_that_cannot_keep_up_stops_only_itself() {
+    let (seen, others) = (Arc::default(), Arc::new(Mutex::new(Vec::new())));
+    let stats = Arc::new(EcsStats::default());
+    let slow = Slow {
+        each: Duration::from_millis(50),
+        panics: &[],
+        seen: Arc::clone(&seen),
+    };
+    let limits = Limits {
+        stall: Duration::from_secs(10),
+        ..limits(4, STALL)
+    };
+    let queued = QueuedSink::spawn("test-feed", slow, |_| true, stats.clone(), limits).unwrap();
+    let clock = FakeClock::at("2026-11-24T12:00:00Z");
+    let sinks: Vec<Box<dyn EventSink + Send>> =
+        vec![Box::new(queued), Box::new(Collect(others.clone()))];
+    let p = Pipeline::start(cache(), sinks, clock.clone(), 64, None);
+    let tx = p.raw_sender();
+    let begun = Instant::now();
+    for pid in 100..200 {
+        let e = raw_exec(pid, 1, u64::from(pid), 0, 0, "/bin/a", &["a"]);
+        tx.send(bytes_of(&e)).unwrap();
+    }
+    assert!(within_5s(|| others.lock().unwrap().len() == 100));
+    let took = begun.elapsed();
+    let stuck = trueroot::status::EcsStatus::from_stats(&stats).stalled;
+    drop(tx);
+    p.shutdown();
+    // 100 writes take 5 s.
+    assert!(took < Duration::from_millis(2500), "held back for {took:?}");
+    assert!(stuck, "the status says so");
+    let dropped = stats.dropped_queue.load(Ordering::Relaxed);
+    assert_eq!(dropped + seen.lock().unwrap().len() as u64, 100);
+    let status = trueroot::status::EcsStatus::from_stats(&stats);
+    assert!(!status.stalled, "it has caught up since");
+}
+
+/// On a feed that is stuck an alert finds room as long as telemetry is queued.
+#[test]
+fn an_alert_takes_the_place_of_queued_telemetry() {
+    let clock = FakeClock::at("2026-11-24T12:00:00Z");
+    let stats = Arc::new(EcsStats::default());
+    let (hold, release) = std::sync::mpsc::channel();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = Stuck {
+        seen: seen.clone(),
+        release,
+    };
+    let mut q =
+        QueuedSink::spawn("test-feed", sink, |_| true, stats.clone(), limits(4, STALL)).unwrap();
+    for e in sample_events(&clock, 5) {
+        q.write(&e).unwrap();
+        assert!(within_5s(|| !seen.lock().unwrap().is_empty()));
+    }
+    let mut alert = sample_events(&clock, 1).remove(0);
+    alert.event.action = "policy_match".into();
+    for _ in 0..1024 + 4 {
+        q.write(&alert).unwrap();
+    }
+    let dropped = stats.dropped_queue.load(Ordering::Relaxed);
+    drop(hold);
+    drop(q);
+    let seen = seen.lock().unwrap();
+    let alerts = seen.iter().filter(|e| e.event.action == "policy_match");
+    assert_eq!(alerts.count(), 1024 + 4);
+    assert_eq!(dropped, 4, "the queued telemetry");
+}
+
+/// The queue is bounded by memory too: large events fill it sooner.
+#[test]
+fn a_feed_queue_is_bounded_by_bytes() {
+    let clock = FakeClock::at("2026-11-24T12:00:00Z");
+    let stats = Arc::new(EcsStats::default());
+    let (hold, release) = std::sync::mpsc::channel();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = Stuck {
+        seen: seen.clone(),
+        release,
+    };
+    let limits = Limits {
+        bytes: 100_000,
+        ..limits(4096, STALL)
+    };
+    let mut q = QueuedSink::spawn("test-feed", sink, |_| true, stats.clone(), limits).unwrap();
+    let mut e = sample_events(&clock, 1).remove(0);
+    e.process.as_mut().unwrap().args = vec![String::new(); 512];
+    for _ in 0..101 {
+        q.write(&e).unwrap();
+        assert!(within_5s(|| !seen.lock().unwrap().is_empty()));
+    }
+    let queued = 100 - stats.dropped_queue.load(Ordering::Relaxed);
+    drop(hold);
+    drop(q);
+    // Each takes some 16 KB.
+    assert!((4..=7).contains(&queued), "{queued} queued");
+}
+
+/// A panic in a sink costs the event that caused it, which is counted. The
+/// feed and the others go on.
+#[test]
+fn a_panic_in_a_queued_sink_is_counted_and_survived() {
+    let (seen, others) = (Arc::default(), Arc::new(Mutex::new(Vec::new())));
+    let stats = Arc::new(EcsStats::default());
+    let sink = Slow {
+        each: Duration::ZERO,
+        panics: &[12],
+        seen: Arc::clone(&seen),
+    };
+    let limits = limits(4, STALL);
+    let queued = QueuedSink::spawn("test-feed", sink, |_| true, stats.clone(), limits).unwrap();
+    let clock = FakeClock::at("2026-11-24T12:00:00Z");
+    let sinks: Vec<Box<dyn EventSink + Send>> =
+        vec![Box::new(queued), Box::new(Collect(others.clone()))];
+    let p = Pipeline::start(cache(), sinks, clock, 64, None);
+    let tx = p.raw_sender();
+    for pid in 10..50 {
+        let e = raw_exec(pid, 1, u64::from(pid), 0, 0, "/bin/a", &["a"]);
+        tx.send(bytes_of(&e)).unwrap();
+    }
+    drop(tx);
+    p.shutdown();
+    assert_eq!(others.lock().unwrap().len(), 40);
+    let expect: Vec<u32> = (10..50).filter(|p| *p != 12).collect();
+    assert_eq!(pids(&seen), expect);
+    let status = trueroot::status::EcsStatus::from_stats(&stats);
+    assert_eq!((status.write_errors, status.dropped_queue), (1, 0));
+    assert!(!status.stalled);
+}
+
+/// A stop does not wait for a write that never returns, and what is queued
+/// behind it is counted.
+#[test]
+fn a_stop_with_a_stuck_write_counts_the_queue() {
+    let stats = Arc::new(EcsStats::default());
+    let (hold, release) = std::sync::mpsc::channel();
+    let sink = Stuck {
+        seen: Arc::default(),
+        release,
+    };
+    let limits = limits(16, STALL);
+    let mut q = QueuedSink::spawn("test-feed", sink, |_| true, stats.clone(), limits).unwrap();
+    let mut events = sample_events(&FakeClock::at("2026-11-24T12:00:00Z"), 8);
+    events[7].event.action = "coverage".into();
+    for e in &events {
+        q.write(e).unwrap();
+    }
+    let (done, stopped) = std::sync::mpsc::channel();
+    let stop = std::thread::spawn(move || {
+        drop(q);
+        done.send(()).unwrap();
+    });
+    let in_time = stopped.recv_timeout(Duration::from_secs(5)).is_ok();
+    let status = trueroot::status::EcsStatus::from_stats(&stats);
+    drop(hold);
+    stop.join().unwrap();
+    assert!(in_time, "the stop did not wait for the write");
+    assert_eq!(status.dropped_queue, 6, "one of the seven is being written");
+    assert_eq!(status.dropped_coverage, 1);
 }
 
 /// The status of a feed says that its write is stuck once that has lasted.

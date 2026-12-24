@@ -351,6 +351,7 @@ fn status_structs_are_destructured_exhaustively() {
         dropped_full: _,
         dropped_closed: _,
         dropped_queue: _,
+        dropped_coverage: _,
         stalled: _,
         write_errors: _,
         redacted: _,

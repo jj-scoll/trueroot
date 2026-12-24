@@ -52,7 +52,7 @@ use crate::response::skips::ForkSkips;
 use crate::secure;
 use crate::seed::{self, SeedMaps, SeedProc, SeedRecord, SeedStats};
 use crate::sink::{EcsSink, EcsStats};
-use crate::sink_queue::{QueuedSink, STALL_AFTER};
+use crate::sink_queue::{BEHIND_AFTER, Limits, QueuedSink, STALL_AFTER};
 use crate::status::{
     CatalogueStatus, EcsStatus, EnforcementStatus, PipelineStatus, ResponseStatus, ScannerStatus,
     SigmaStatus, Status, StatusFile, StoreStatus,
@@ -78,11 +78,19 @@ const LOCK_WAIT: Duration = Duration::from_secs(10);
 const PROC_SWEEP_EVERY: Duration = Duration::from_secs(1);
 
 /// Depth of each hand-off queue in the event pipeline.
-const PIPELINE_QUEUE: usize = 4096;
+pub const PIPELINE_QUEUE: usize = 4096;
 
 /// Events that may wait for one file feed: as many as the two pipeline queues
 /// hold, so a short freeze of its file system loses none of them.
 const FEED_QUEUE: usize = 2 * PIPELINE_QUEUE;
+/// What one file feed may hold. The worst case of every queue together is in
+/// docs/limitations.md ("Memory of the queues").
+pub const FEED: Limits = Limits {
+    depth: FEED_QUEUE,
+    bytes: 48 << 20,
+    stall: STALL_AFTER,
+    behind: BEHIND_AFTER,
+};
 
 /// `--test-alloc-balloon` waits this long before it allocates, so a VM
 /// scenario can count the attached programs while the daemon still lives.
@@ -1195,6 +1203,7 @@ fn start_pipeline(
     );
     let ecs_stats = sink.stats();
     let mut cache = EntityCache::new(boot_id, 65_536);
+    cache.set_running(Box::new(ProcFs), PROC_SWEEP_EVERY);
     cache.set_catalogue(resolved);
     cache.add_seeded(seeded, seed::ns_per_tick());
     cache.set_policy_names(policy_names);
@@ -1203,7 +1212,6 @@ fn start_pipeline(
         .ok();
     cache.set_own_exe(own_exe);
     cache.set_net(NameTable::new(entity::NET_NAMES_CAP), net_user);
-    cache.set_running(Box::new(ProcFs), PROC_SWEEP_EVERY);
     let skipped = cache.add_seeded_procs(seeded_procs, seed::ns_per_tick());
     if skipped > 0 {
         log::warn!("{skipped} running processes not cached (entity cache seeding limit)");
@@ -1213,15 +1221,8 @@ fn start_pipeline(
     cfg.check()?;
     // The two file feeds each have a queue and a thread, so that a stuck write
     // to one stops neither the other nor the store.
-    let ecs = QueuedSink::spawn(
-        "trueroot-ecs",
-        sink,
-        |_| true,
-        ecs_stats.clone(),
-        FEED_QUEUE,
-        STALL_AFTER,
-    )
-    .context("starting the ECS feed's thread")?;
+    let ecs = QueuedSink::spawn("trueroot-ecs", sink, |_| true, ecs_stats.clone(), FEED)
+        .context("starting the ECS feed's thread")?;
     let mut sinks: Vec<Box<dyn EventSink + Send>> = vec![Box::new(ecs)];
     // Alerts and coverage only, for a log shipper, so with known secrets
     // masked; like the ECS sink it prepares its directory itself and starts
@@ -1232,15 +1233,8 @@ fn start_pipeline(
             .with_filters(forward::wanted, forward::rate_limited)
             .redacting();
         let stats = f.stats();
-        let f = QueuedSink::spawn(
-            "trueroot-fwd",
-            f,
-            forward::wanted,
-            stats.clone(),
-            FEED_QUEUE,
-            STALL_AFTER,
-        )
-        .context("starting the forward feed's thread")?;
+        let f = QueuedSink::spawn("trueroot-fwd", f, forward::wanted, stats.clone(), FEED)
+            .context("starting the forward feed's thread")?;
         sinks.push(Box::new(f));
         forward_stats = Some(stats);
     }

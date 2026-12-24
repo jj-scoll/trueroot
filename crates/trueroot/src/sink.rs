@@ -95,10 +95,16 @@ pub struct EcsStats {
     pub dropped_rate: AtomicU64,
     pub dropped_full: AtomicU64,
     pub dropped_closed: AtomicU64,
-    /// Lines refused because the queue in front of the sink was full and the
-    /// write under way was stuck (see [`crate::sink_queue::QueuedSink`]).
+    /// Lines that the queue in front of the sink had no room for, because a
+    /// write was stuck or the sink too slow (see
+    /// [`crate::sink_queue::QueuedSink`]).
     pub dropped_queue: AtomicU64,
+    /// Coverage events lost the same way; in no other counter.
+    pub dropped_coverage: AtomicU64,
     pub write_errors: AtomicU64,
+    /// The queue filled up faster than the sink writes, and events have been
+    /// dropped since. Cleared once half of it is written.
+    pub behind: AtomicBool,
     /// When the write under way began. `None` between writes, and for a sink
     /// without a queue.
     pub writing_since: Mutex<Option<Instant>>,
