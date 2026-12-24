@@ -573,6 +573,7 @@ pub struct KnownBad {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KnownBadItem {
+    #[serde(flatten, with = "path_serde")]
     pub path: PathBuf,
     pub sha256: String,
 }

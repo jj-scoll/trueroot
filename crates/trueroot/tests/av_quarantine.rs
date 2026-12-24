@@ -477,6 +477,23 @@ fn known_bad_round_trips() {
     assert_eq!(all, vec![PathBuf::from("/tmp/a")]);
 }
 
+#[test]
+fn known_bad_keeps_a_path_that_is_not_utf8() {
+    let d = tmp();
+    let path = d.path().join("known-bad.json");
+    let odd = Path::new(OsStr::from_bytes(b"/tmp/\xff"));
+    // What an entry looks like without such a path, and always did.
+    fs::write(&path, r#"[{"path": "/srv/one", "sha256": "aa"}]"#).unwrap();
+    let mut kb = KnownBad::open(&path).unwrap();
+    kb.add(odd, "bb").unwrap();
+    kb.add(Path::new("/srv/two"), "cc").unwrap();
+    let mut kb = KnownBad::open(&path).unwrap();
+    let all: Vec<_> = kb.all().iter().map(|i| i.path.as_path()).collect();
+    assert_eq!(all, [Path::new("/srv/one"), odd, Path::new("/srv/two")]);
+    kb.remove(odd).unwrap();
+    assert_eq!(KnownBad::open(&path).unwrap().all().len(), 2);
+}
+
 /// A small deterministic generator (xorshift64*), so the round trip covers
 /// many shapes without a `rand` dependency.
 struct Gen(u64);
