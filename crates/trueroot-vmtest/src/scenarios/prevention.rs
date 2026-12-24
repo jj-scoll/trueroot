@@ -3182,7 +3182,7 @@ fn guard_selftest_passes(ctx: &Ctx) -> Result<()> {
         "launch_guard.selftest {got:?}, want \"passed\""
     );
     let daemon = ctx.status_json()?["pid"].as_u64().unwrap_or(0);
-    let runs = ctx.events_matching(|e| {
+    let by_daemon = |e: &Event| {
         e.event.action == "exec"
             && e.process.as_ref().is_some_and(|p| {
                 p.args.get(1).map(String::as_str) == Some("guard-selftest")
@@ -3190,7 +3190,11 @@ fn guard_selftest_passes(ctx: &Ctx) -> Result<()> {
                         .as_ref()
                         .is_some_and(|q| u64::from(q.pid) == daemon)
             })
-    });
+    };
+    // The status can be out before the exec record is written.
+    ctx.wait_event(by_daemon, EV)
+        .context("no exec of `trueroot guard-selftest` by the daemon")?;
+    let runs = ctx.events_matching(by_daemon);
     ensure!(
         runs.len() == 1,
         "want one exec of `trueroot guard-selftest` by the daemon ({daemon}), got {}",
