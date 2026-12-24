@@ -144,7 +144,7 @@ fn maps_dir() -> std::path::PathBuf {
 }
 
 /// The daemon's default `state_dir/boot-assess.json`.
-const BOOT_ASSESS_PATH: &str = "/var/lib/trueroot/boot-assess.json";
+pub(super) const BOOT_ASSESS_PATH: &str = "/var/lib/trueroot/boot-assess.json";
 
 /// Removes every pin, the status file and `boot-assess.json`. The last is
 /// removed because every daemon start on one VM counts as a boot assessment,

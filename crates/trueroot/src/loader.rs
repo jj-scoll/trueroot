@@ -1915,7 +1915,7 @@ pub fn pinned_link_id(path: &Path) -> Option<u32> {
 /// The id a pinned BPF object's fdinfo gives on its `key` line
 /// (`link_id:`, `map_id:` or `prog_id:`); `None` when `path` cannot be
 /// opened as a pinned BPF object or is another kind.
-fn pinned_id(path: &Path, key: &str) -> Option<u32> {
+pub fn pinned_id(path: &Path, key: &str) -> Option<u32> {
     let c = CString::new(path.as_os_str().as_bytes()).ok()?;
     let fd = bpf(
         BPF_OBJ_GET,

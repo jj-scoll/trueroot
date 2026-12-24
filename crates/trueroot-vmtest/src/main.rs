@@ -105,6 +105,7 @@ const USAGE: &str = "usage: trueroot-vmtest run <scenario|all> --distro <leg> [-
                      trueroot-vmtest helper bpf-obj-get <path> [rdwr|rdonly|wronly]\n       \
                      trueroot-vmtest helper bpf-obj-get-own <rdwr|rdonly|wronly>\n       \
                      trueroot-vmtest helper bpf-walk <prog|map|link>\n       \
+                     trueroot-vmtest helper bpf-fds-by-id <prog|link> <id>...\n       \
                      trueroot-vmtest helper bpf-prog-load <kprobe|kprobe-probe|kprobe-named|kprobe-16|socket|...>\n       \
                      trueroot-vmtest helper open-repeat <path> <n> <pause_s>\n       \
                      trueroot-vmtest helper finit-module <path>\n       \
@@ -193,6 +194,9 @@ fn main() -> ExitCode {
             report(obj_get_own(mode))
         }
         [helper, kind, what] if helper == "helper" && kind == "bpf-walk" => report(bpf_walk(what)),
+        [helper, kind, what, ids @ ..] if helper == "helper" && kind == "bpf-fds-by-id" => {
+            bpf_fds_by_id(what, ids)
+        }
         [helper, kind, ty] if helper == "helper" && kind == "bpf-prog-load" => {
             report(prog_load(ty))
         }
@@ -583,6 +587,31 @@ fn bpf_walk(what: &str) -> std::io::Result<()> {
             Err(e) => return Err(e),
         }
     }
+}
+
+/// Opens each program or link of `ids` by id and prints one `<id>=ok` or
+/// `<id>=<errno>` for each, on one line.
+fn bpf_fds_by_id(what: &str, ids: &[String]) -> ExitCode {
+    let cmd = match what {
+        "prog" => 13,
+        "link" => 30,
+        _ => return usage(),
+    };
+    let mut out = Vec::new();
+    for id in ids {
+        let Ok(n) = id.parse::<u32>() else {
+            return usage();
+        };
+        let mut a = [0u8; 128];
+        a[0..4].copy_from_slice(&n.to_ne_bytes());
+        let got = match bpf(cmd, &mut a) {
+            Ok(_) => "ok".to_string(),
+            Err(e) => e.raw_os_error().unwrap_or(-1).to_string(),
+        };
+        out.push(format!("{id}={got}"));
+    }
+    println!("{}", out.join(" "));
+    ExitCode::SUCCESS
 }
 
 const BPF_PROG_LOAD: libc::c_long = 5;

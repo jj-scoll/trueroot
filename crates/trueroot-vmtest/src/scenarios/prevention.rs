@@ -243,6 +243,11 @@ pub const SCENARIOS: &[Scenario] = &[
         run: selfprot_tagged_denied,
     },
     Scenario {
+        name: "selfprot_own_ids_after_restarts",
+        distros: super::server_profile::LEGS,
+        run: selfprot_own_ids_after_restarts,
+    },
+    Scenario {
         name: "suffix_rule_survives_preemption",
         distros: T2_LEGS,
         run: suffix_rule_survives_preemption,
@@ -4051,6 +4056,95 @@ fn sp_status(ctx: &Ctx, state: &str) -> Result<serde_json::Value> {
         "self_protection.state, want {state}: {sp}"
     );
     Ok(sp)
+}
+
+/// The ids of the running daemon's programs or links (`key` is `prog_id:` or
+/// `link_id:`), each with the hook, from its link pins.
+fn own_ids(key: &str) -> Result<Vec<(u32, String)>> {
+    let dir = super::loader::links_dir();
+    let mut out = Vec::new();
+    for entry in fs::read_dir(&dir).with_context(|| format!("listing {}", dir.display()))? {
+        let p = entry?.path();
+        let id = trueroot::loader::pinned_id(&p, key)
+            .with_context(|| format!("no {key} for {}", p.display()))?;
+        out.push((id, p.file_name().unwrap_or_default().display().to_string()));
+    }
+    Ok(out)
+}
+
+/// The hooks whose `what` (`prog` or `link`) `shell` got an fd of by id, and
+/// the shell's pid. An answer other than an fd or `ENOENT` is an error.
+fn opened_by_id(shell: &str, what: &str) -> Result<(u32, Vec<String>, usize)> {
+    let own = own_ids(&format!("{what}_id:"))?;
+    let ids: Vec<String> = own.iter().map(|(id, _)| id.to_string()).collect();
+    let (pid, got) = helper_in(shell, &format!("bpf-fds-by-id {what} {}", ids.join(" ")))?;
+    let mut opened = Vec::new();
+    for (id, hook) in &own {
+        let answer = got
+            .split(' ')
+            .find_map(|w| w.strip_prefix(&format!("{id}=")))
+            .with_context(|| format!("no answer for {what} {id}: {got:?}"))?;
+        if answer == "ok" {
+            opened.push(hook.clone());
+        } else {
+            ensure!(
+                answer == libc::ENOENT.to_string(),
+                "{what} {id} of {hook}: errno {answer}"
+            );
+        }
+    }
+    Ok((pid, opened, own.len()))
+}
+
+/// Every program and link of the daemon stays out of a tagged lineage's
+/// reach by id over restarts, with the server profile, which attaches the
+/// most hooks: the rows of two daemons do not fit in `SELF_IDS`. The second
+/// daemon follows a clean stop, the third a kill, the fourth a clean stop.
+fn selfprot_own_ids_after_restarts(ctx: &Ctx) -> Result<()> {
+    use super::server_profile::{PROFILE, clean, install_packs};
+    let cfg = PROFILE.replacen("enforce_enabled = false", "enforce_enabled = true", 1);
+    ensure!(cfg != PROFILE, "the profile sets no enforce_enabled = false");
+    clean()?;
+    install_packs()?;
+    let boot_assess = std::path::Path::new(super::loader::BOOT_ASSESS_PATH);
+    let mut d = sp_begin(ctx, &cfg)?;
+    let mut failed = Vec::new();
+    for start in 1..=4 {
+        if start > 1 {
+            if start == 3 {
+                d.sigkill();
+            } else {
+                d.sigterm_and_wait(std::time::Duration::from_secs(20))?;
+            }
+            // The starts would count as boots that never confirmed.
+            super::loader::remove_file_if_present(boot_assess)?;
+            d = start_ready(ctx, &cfg, &[])?.0;
+        }
+        let state = ctx.status_json()?["self_protection"]["state"].clone();
+        for (what, hook) in [("prog", "bpf_prog"), ("link", "bpf")] {
+            let (_, open, n) = opened_by_id("/bin/sh", what)?;
+            ensure!(open.len() == n && n > 0, "untagged: {} of {n}", open.len());
+            let (pid, open, _) = opened_by_id(AGENT, what)?;
+            println!(
+                "start {start}, {state}: tagged got {} of {n} {what} ids {open:?}",
+                open.len()
+            );
+            if open.is_empty() {
+                self_record(ctx, pid, Some(hook))?;
+            } else {
+                failed.push(format!("start {start}: {} of {n} {what}s", open.len()));
+            }
+        }
+        if state != "enforce" {
+            failed.push(format!("start {start}: self_protection.state is {state}"));
+        }
+    }
+    ensure!(
+        failed.is_empty(),
+        "a tagged process reached the daemon's own objects by id: {failed:?}"
+    );
+    sp_end(d)?;
+    clean()
 }
 
 /// G-18..G-22 by use: a tagged lineage is refused every route to the daemon
