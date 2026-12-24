@@ -36,7 +36,7 @@ use crate::clock::{Clock, SystemClock};
 use crate::config::Config;
 use crate::coverage::{self, CoverageEmitter, CoverageTracker};
 use crate::detect::{self, DetectOpts, Detector};
-use crate::entity::{self, EntityCache};
+use crate::entity::{self, EntityCache, ProcFs};
 use crate::fim;
 use crate::forward;
 use crate::heartbeat;
@@ -52,6 +52,7 @@ use crate::response::skips::ForkSkips;
 use crate::secure;
 use crate::seed::{self, SeedGaps, SeedProc, SeedRecord, SeedStats};
 use crate::sink::{EcsSink, EcsStats};
+use crate::sink_queue::{BEHIND_AFTER, Limits, QueuedSink, STALL_AFTER, STOP_AFTER};
 use crate::status::{
     CatalogueStatus, EcsStatus, EnforcementStatus, PipelineStatus, ResponseStatus, ScannerStatus,
     SigmaStatus, Status, StatusFile, StoreStatus,
@@ -72,8 +73,25 @@ use trueroot_common::net::DnsHashKey;
 /// or a running watchdog pass may hold it briefly).
 const LOCK_WAIT: Duration = Duration::from_secs(10);
 
+/// How often the entity cache, once full, may look for processes that are gone
+/// although no exit record came.
+const PROC_SWEEP_EVERY: Duration = Duration::from_secs(1);
+
 /// Depth of each hand-off queue in the event pipeline.
-const PIPELINE_QUEUE: usize = 4096;
+pub const PIPELINE_QUEUE: usize = 4096;
+
+/// Events that may wait for one file feed: as many as the two pipeline queues
+/// hold, so a short freeze of its file system loses none of them.
+const FEED_QUEUE: usize = 2 * PIPELINE_QUEUE;
+/// What one file feed may hold. The worst case of every queue together is in
+/// docs/limitations.md ("Memory of the queues").
+pub const FEED: Limits = Limits {
+    depth: FEED_QUEUE,
+    bytes: 48 << 20,
+    stall: STALL_AFTER,
+    behind: BEHIND_AFTER,
+    stop: STOP_AFTER,
+};
 
 /// `--test-alloc-balloon` waits this long before it allocates, so a VM
 /// scenario can count the attached programs while the daemon still lives.
@@ -836,6 +854,16 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
     }
 
     log::info!("stopping; pinned links stay attached until the next start or the watchdog");
+    let beating = loaded.as_ref().and_then(|l| {
+        let heartbeat = l.heartbeat.clone();
+        heartbeat::Beating::start(
+            move || heartbeat.beat(),
+            heartbeat::INTERVAL,
+            heartbeat::STOP_MAX,
+        )
+        .inspect_err(|e| log::warn!("no heartbeat during the stop: {e}"))
+        .ok()
+    });
     // The reader holds a pipeline sender: stop it first (context RULING 10).
     if let Some(r) = ring {
         r.stop();
@@ -876,6 +904,7 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
     }
     // Last: the pipeline's store sink must have drained first.
     drop(store);
+    drop(beating);
     // The links stay attached: a process that later gets this pid must not
     // be protected as the daemon.
     if let Some(l) = loaded.as_mut()
@@ -1254,6 +1283,7 @@ fn start_pipeline(
     );
     let ecs_stats = sink.stats();
     let mut cache = EntityCache::new(boot_id, 65_536);
+    cache.set_running(Box::new(ProcFs), PROC_SWEEP_EVERY);
     cache.set_catalogue(resolved);
     cache.add_seeded(seeded, seed::ns_per_tick());
     cache.set_policy_names(policy_names);
@@ -1269,18 +1299,25 @@ fn start_pipeline(
     // Again now that the ECS sink has created `ecs_dir`: a `forward_dir`
     // that is a symlink to it is only visible once both exist.
     cfg.check()?;
-    let mut sinks: Vec<Box<dyn EventSink + Send>> = vec![Box::new(sink)];
+    // The two file feeds each have a queue and a thread, so that a stuck write
+    // to one stops neither the other nor the store.
+    let ecs = QueuedSink::spawn("trueroot-ecs", sink, |_| true, ecs_stats.clone(), FEED)
+        .context("starting the ECS feed's thread")?;
+    let mut sinks: Vec<Box<dyn EventSink + Send>> = vec![Box::new(ecs)];
     // Alerts and coverage only, for a log shipper, so with known secrets
     // masked; like the ECS sink it prepares its directory itself and starts
     // closed if it cannot.
-    let forward_stats = cfg.forward_dir.as_ref().map(|d| {
+    let mut forward_stats = None;
+    if let Some(d) = &cfg.forward_dir {
         let f = EcsSink::new(d, secure::ROOT_UID, clock.clone(), cfg.forward_limits())
             .with_filters(forward::wanted, forward::rate_limited)
             .redacting();
         let stats = f.stats();
+        let f = QueuedSink::spawn("trueroot-fwd", f, forward::wanted, stats.clone(), FEED)
+            .context("starting the forward feed's thread")?;
         sinks.push(Box::new(f));
-        stats
-    });
+        forward_stats = Some(stats);
+    }
     if let Some(h) = store {
         sinks.push(Box::new(h));
     }

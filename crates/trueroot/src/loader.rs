@@ -29,6 +29,7 @@ use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use aya::maps::{Array, MapData, MapError};
 use aya::programs::links::FdLink;
@@ -1511,7 +1512,7 @@ pub struct Loaded {
     pub cross_hook: Option<&'static str>,
     /// Maps whose incompatible pin was replaced by a fresh map.
     pub state_resets: Vec<String>,
-    pub heartbeat: Heartbeat,
+    pub heartbeat: Arc<Heartbeat>,
     /// [`guard_readiness`] on this host: the address of `page_offset_base`
     /// written into the object, or why the guard cannot read argv.
     pub guard_readiness: Result<u64, String>,
@@ -1976,7 +1977,7 @@ pub fn load_and_attach_with(
         close_observer: None,
         cross_hook: None,
         state_resets,
-        heartbeat,
+        heartbeat: Arc::new(heartbeat),
         guard_readiness,
         guard_selftest: None,
         integrity_sentinel,

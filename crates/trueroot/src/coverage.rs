@@ -762,8 +762,8 @@ pub fn snapshot_from_status(
         // refused; `sink_failures` (sink writes
         // that returned an error; the ECS sink counts its own failed writes
         // in `ecs.write_errors` instead); and the ECS sink's counted drops
-        // (rate limit, cap, closed sink, write errors; the store may still
-        // hold those lines). The store's `writer_failures` is not added: a
+        // (rate limit, cap, closed sink, stuck write, write errors; the store
+        // may still hold those lines). The store's `writer_failures` is not added: a
         // panicked batch is already counted in `dropped_*` (store.rs writer
         // loop).
         userspace_drops: UserspaceDrops {
@@ -776,6 +776,8 @@ pub fn snapshot_from_status(
                 .saturating_add(decode.zero_start)
                 .saturating_add(status.store.dropped_telemetry)
                 .saturating_add(status.pipeline.sink_failures)
+                // Not records, but what later ones lack.
+                .saturating_add(status.pipeline.live_evicted)
                 .saturating_add(status.pipeline.ecs.as_ref().map_or(0, EcsStatus::dropped))
                 // Exec events detection did not evaluate (W6).
                 .saturating_add(
@@ -787,9 +789,10 @@ pub fn snapshot_from_status(
                 ),
             // Kernel alerts the pipeline queue had no room for, alerts the
             // store refused, and alerts the forward feed did not get (rate,
-            // full, closed, write errors; the store may still hold those).
-            // Coverage lines are never counted in either; the store has
-            // `dropped_coverage` for them, in `status.json` only.
+            // full, closed, stuck write, write errors; the store may still hold
+            // those).
+            // Coverage lines are never counted in either; the store and
+            // each feed have `dropped_coverage` for them, in the status only.
             alerts: status
                 .pipeline
                 .queue_dropped_alerts

@@ -7,19 +7,22 @@
 //! exec'd (a subshell, say) is invisible: the pid-to-entity index has no row
 //! for it and the chain starts at its first catalogued descendant.
 //!
-//! Memory is bounded: at most `cap` entities are kept, oldest-first (FIFO by
-//! first sight). Evicting a long-lived ancestor shortens its descendants'
-//! chains; it never makes `observe` fail. A live web runtime is passed over
-//! (up to `RUNTIME_KEEP` per eviction), so the shells its workers run
-//! later still name it as their `WEB_RUNTIME` origin. A chain is at most
-//! [`MAX_CHAIN`] entities (self plus 63 ancestors).
+//! Memory is bounded: at most `cap` entities are kept. Those that ended go
+//! first ([`Keep`]), so uptime alone never evicts a running process: its
+//! later events keep their executable, chain and tag origins, and so do its
+//! children's. Evicting an ancestor shortens its descendants' chains; it
+//! never makes `observe` fail. Only more running processes than `cap` (or
+//! that many lost exit records) evict a live one, which is counted
+//! ([`EntityCache::live_evicted`]). A chain is at most [`MAX_CHAIN`] entities
+//! (self plus 63 ancestors).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Component, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use trueroot_common::fsid::read_lossy;
 use trueroot_common::{
@@ -43,12 +46,18 @@ use crate::decode::RawEvent;
 use crate::net_names::{NameTable, NetUserStats, wire_to_dotted};
 use crate::policy_maps::PolicyNames;
 use crate::seed::{SeedProc, SeedRecord};
+use crate::token_bucket::TokenBucket;
 
 /// Longest `lineage.chain`, root to self.
 pub const MAX_CHAIN: usize = 64;
 
-/// Live web runtimes an eviction may pass over ([`EntityCache`]'s FIFO).
-const RUNTIME_KEEP: usize = 1024;
+/// The most start times [`EntityCache::sweep`] reads at a time, some 10 us
+/// each.
+const SWEEP_READS: usize = 4096;
+
+/// Parents whose start time is read per second, at most; see
+/// [`EntityCache::confirm_parents`].
+const PARENT_READS: u64 = 1000;
 
 /// kthreadd, the parent of every kernel thread and of most programs the
 /// kernel starts itself (header pids are global).
@@ -71,11 +80,25 @@ type CwdResolver = Box<dyn Fn(u32, u64) -> Option<PathBuf> + Send>;
 /// A cached parent: its entity and the pid it had.
 type ParentRef = (EntityId, u32);
 
+/// How much an entry is worth keeping. The lowest is evicted first, and in
+/// each the one that has been in it the longest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Keep {
+    /// It exited, or its pid was seen again under another start time.
+    Ended,
+    Live,
+    /// Live, and an alert of its own or of its children needs it as the
+    /// origin of a tag.
+    LiveTagged,
+}
+
 /// What the cache remembers about one process.
 struct Entry {
+    place: Place,
     pid: u32,
     start_ns: u64,
-    /// `ts_boot_ns` of the exit record; `None` while live. A pid link to an
+    /// `ts_boot_ns` of the exit record; `None` while live. When that record
+    /// was lost, the latest that the process can have ended. A pid link to an
     /// exited process is valid only for children forked before this.
     exit_ns: Option<u64>,
     parent: Option<ParentRef>,
@@ -95,10 +118,12 @@ struct Entry {
 }
 
 impl Entry {
-    /// A running web server process: `WEB_RUNTIME` without `WEB_SPAWN`.
-    fn live_web_runtime(&self) -> bool {
-        self.exit_ns.is_none()
-            && self.tags & (tagbits::WEB_RUNTIME | tagbits::WEB_SPAWN) == tagbits::WEB_RUNTIME
+    fn keep(&self) -> Keep {
+        match (self.exit_ns, self.tags) {
+            (Some(_), _) => Keep::Ended,
+            (None, 0) => Keep::Live,
+            (None, _) => Keep::LiveTagged,
+        }
     }
 
     /// The program this process ran from `first` to `last` (boot time);
@@ -122,12 +147,20 @@ impl Entry {
     }
 }
 
+/// Where an entry stands in the order of eviction. The number is unique.
+type Place = (Keep, u64);
+
+/// The place of an entry that [`EntityCache::remember`] has yet to put in.
+const UNPLACED: Place = (Keep::Live, 0);
+
 pub struct EntityCache {
     boot_id: String,
     cap: usize,
     by_entity: HashMap<EntityId, Entry>,
-    /// First-sight order, for eviction.
-    order: VecDeque<EntityId>,
+    /// Every entry once, the next to evict first.
+    order: BTreeMap<Place, EntityId>,
+    /// The number of the next [`Place`].
+    next_place: u64,
     /// Latest process (tgid) to its entity. An exited process stays mapped
     /// (its orphaned children still name it as their fork-time parent) until
     /// the pid is reused or the entity is evicted, so the map is bounded by
@@ -141,6 +174,15 @@ pub struct EntityCache {
     ns_per_tick: u64,
     /// Events stamped with `now` because `CLOCK_BOOTTIME` was unreadable.
     clock_fallbacks: Arc<AtomicU64>,
+    /// See [`Self::live_evicted`].
+    live_evicted: Arc<AtomicU64>,
+    /// See [`Self::parents_unchecked`].
+    parents_unchecked: Arc<AtomicU64>,
+    /// See [`Self::set_running`].
+    running: Option<(Box<dyn Procs>, Duration)>,
+    /// When [`Self::sweep`] last ran.
+    swept: Option<Instant>,
+    parent_reads: TokenBucket,
     /// See [`Self::set_own_exe`].
     own_exe: Option<InodeKey>,
     /// W4: names learned for addresses, and the net counters.
@@ -167,6 +209,10 @@ impl Drop for Running {
 }
 
 /// A shell that waits on its input, with `name` as its process name.
+///
+/// `spawn` returns when the child's exec has let go of this process's memory.
+/// The kernel sets the new name a little after that, so until the shell has
+/// said something its name can still be this thread's.
 #[cfg(test)]
 pub(crate) fn process_called(name: &[u8]) -> Running {
     use std::os::unix::ffi::OsStrExt;
@@ -177,11 +223,14 @@ pub(crate) fn process_called(name: &[u8]) -> Running {
         .map(|d| d.join("sh"))
         .find(|p| p.exists());
     std::os::unix::fs::symlink(sh.unwrap(), &link).unwrap();
-    let child = std::process::Command::new(&link)
-        .args(["-c", "read x"])
+    let mut child = std::process::Command::new(&link)
+        .args(["-c", "echo; read x"])
         .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
         .spawn()
         .unwrap();
+    let said = child.stdout.as_mut().unwrap();
+    io::Read::read_exact(said, &mut [0]).unwrap();
     let comm = fs::read(format!("/proc/{}/comm", child.id())).unwrap();
     assert_eq!(comm.strip_suffix(b"\n"), Some(name));
     Running(child)
@@ -194,6 +243,48 @@ pub fn stat_start_ticks(stat: &str) -> Option<u64> {
     let rest = &stat[stat.rfind(')')? + 1..];
     // `rest` starts at field 3 (state); field 22 is the 20th token.
     rest.split_ascii_whitespace().nth(19)?.parse().ok()
+}
+
+/// Which processes run now: [`ProcFs`], or a test's own.
+pub trait Procs: Send {
+    /// The pid of every process; `None` when they cannot be listed.
+    fn pids(&self) -> Option<HashSet<u32>>;
+    /// When process `pid` started, in clock ticks since boot. `Ok(None)`: no
+    /// process has that pid.
+    fn start_ticks(&self, pid: u32) -> io::Result<Option<u64>>;
+}
+
+/// [`Procs`] from `/proc`.
+pub struct ProcFs;
+
+impl Procs for ProcFs {
+    fn pids(&self) -> Option<HashSet<u32>> {
+        let dir = fs::read_dir("/proc")
+            .inspect_err(|e| log::warn!("listing /proc: {e}"))
+            .ok()?;
+        let mut pids = HashSet::new();
+        for entry in dir {
+            // A listing cut short would make running processes look gone.
+            let name = entry.ok()?.file_name();
+            pids.extend(name.to_str().and_then(|n| n.parse::<u32>().ok()));
+        }
+        Some(pids)
+    }
+
+    fn start_ticks(&self, pid: u32) -> io::Result<Option<u64>> {
+        match read_stat(pid) {
+            Ok(stat) => stat_start_ticks(&stat)
+                .map(Some)
+                .ok_or_else(|| io::ErrorKind::InvalidData.into()),
+            // ESRCH: it ended between the open and the read.
+            Err(e)
+                if e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(libc::ESRCH) =>
+            {
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
 }
 
 /// Accepts a cwd only when it is an absolute path that is not a deleted
@@ -328,7 +419,8 @@ impl EntityCache {
             boot_id,
             cap: cap.max(1),
             by_entity: HashMap::new(),
-            order: VecDeque::new(),
+            order: BTreeMap::new(),
+            next_place: 0,
             by_pid: HashMap::new(),
             catalogue: HashMap::new(),
             policy_names: PolicyNames::default(),
@@ -336,6 +428,11 @@ impl EntityCache {
             seeded: HashMap::new(),
             ns_per_tick: 10_000_000,
             clock_fallbacks: Arc::new(AtomicU64::new(0)),
+            live_evicted: Arc::default(),
+            parents_unchecked: Arc::default(),
+            running: None,
+            swept: None,
+            parent_reads: TokenBucket::new(PARENT_READS, PARENT_READS, Instant::now()),
             own_exe: None,
             net_names: NameTable::new(NET_NAMES_CAP),
             net_stats: Arc::default(),
@@ -519,6 +616,20 @@ impl EntityCache {
         self.clock_fallbacks.clone()
     }
 
+    /// Shared count of processes evicted although no record says that they
+    /// ended: later events of theirs, and of their children, lack the
+    /// executable, the chain or the tag origins that were cached.
+    pub fn live_evicted(&self) -> Arc<AtomicU64> {
+        self.live_evicted.clone()
+    }
+
+    /// Shared count of cached parents that were taken as they are because
+    /// [`PARENT_READS`] was used up. Only one whose exit record was lost and
+    /// whose pid is in use again is wrong.
+    pub fn parents_unchecked(&self) -> Arc<AtomicU64> {
+        self.parents_unchecked.clone()
+    }
+
     /// Wall time for a kernel timestamp; falls back to `now_utc` and counts
     /// it when `CLOCK_BOOTTIME` is unreadable.
     fn stamp(&self, clock: &dyn Clock, ts_boot_ns: u64) -> jiff::Timestamp {
@@ -570,8 +681,7 @@ impl EntityCache {
     /// by pid and tick and report its id, so a seeded process has one id in
     /// the stream (the same one `seed_origin` uses).
     ///
-    /// Seeded entries are the oldest in the FIFO, so they are the first
-    /// evicted. To leave room for live events, at most `cap / 2` entries
+    /// To leave room for the processes to come, at most `cap / 2` entries
     /// (counting those already cached) are held after seeding; the oldest
     /// processes are kept, being the likeliest ancestors. Returns how many
     /// of `procs` were not cached (over that limit, or pid already cached).
@@ -604,6 +714,7 @@ impl EntityCache {
             self.remember(
                 id,
                 Entry {
+                    place: UNPLACED,
                     pid: p.tgid,
                     start_ns,
                     exit_ns: None,
@@ -665,6 +776,14 @@ impl EntityCache {
         self.cwd_of = f;
     }
 
+    /// Lets the cache ask `running` about processes that no record says have
+    /// ended: their exit record may have been lost. Without it (the default)
+    /// it goes by the records alone. All of them are looked at at most once
+    /// per `every`, and only when one would have to be evicted.
+    pub fn set_running(&mut self, running: Box<dyn Procs>, every: Duration) {
+        self.running = Some((running, every));
+    }
+
     pub fn len(&self) -> usize {
         self.by_entity.len()
     }
@@ -715,7 +834,7 @@ impl EntityCache {
 
     /// The process in `h` as an event describes it, with its user and
     /// lineage: the writer of a file change.
-    pub fn writer(&self, h: &EventHeader) -> (Process, User, Lineage) {
+    pub fn writer(&mut self, h: &EventHeader) -> (Process, User, Lineage) {
         let (process, chain, origins) = self.existing(h);
         let lineage = self.lineage(h, chain, origins, false);
         (process, Self::user(h), lineage)
@@ -767,6 +886,102 @@ impl EntityCache {
                         && parent.exit_ns.is_none_or(|x| h.start_ns <= x));
                 (e != me && ordered).then(|| (e.clone(), pid))
             })
+    }
+
+    /// Ends the cached parents of the process in `h` whose pid belongs to
+    /// another process by now: their exit record was lost, or is still to
+    /// come. The new owner need not have a record of its own (a fork without
+    /// lineage has none). Over [`PARENT_READS`] a second the cached parent is
+    /// trusted unseen, and counted. One process that is not in the cache can
+    /// use them up: each of its events asks again.
+    ///
+    /// When nobody has the pid any more, the cached owner is taken to have
+    /// ended just now and stays the parent. That is the common case, a parent
+    /// whose exit record is on its way; a second owner that has ended as well
+    /// looks the same.
+    fn confirm_parents(&mut self, h: &EventHeader) {
+        if self.running.is_none() {
+            return;
+        }
+        let at_fork = h.lineage.parent_tgid_at_fork;
+        let now = (h.ppid != at_fork).then_some(h.ppid);
+        for pid in [Some(at_fork), now].into_iter().flatten() {
+            let Some(id) = self.by_pid.get(&pid).cloned() else {
+                continue;
+            };
+            let unsure = self
+                .by_entity
+                .get(&id)
+                .is_some_and(|e| e.exit_ns.is_none() && e.start_ns != 0 && e.start_ns < h.start_ns);
+            if !unsure {
+                continue;
+            }
+            if !self.parent_reads.take(1, Instant::now()) {
+                self.parents_unchecked.fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            let by = self.by_entity.get(&id).and_then(|e| self.ended_by(e));
+            if let Some(by) = by {
+                self.end(&id, by);
+            }
+        }
+    }
+
+    /// When the process of `e` had ended at the latest, if it no longer runs.
+    fn ended_by(&self, e: &Entry) -> Option<u64> {
+        match self.running.as_ref()?.0.start_ticks(e.pid) {
+            Ok(Some(t)) if t == e.start_ns / self.ns_per_tick => None,
+            Ok(Some(t)) => Some(t.saturating_mul(self.ns_per_tick)),
+            Ok(None) => Some(crate::clock::boottime_ns().unwrap_or(u64::MAX)),
+            Err(_) => None,
+        }
+    }
+
+    /// Notes that `id` ended, at `by` at the latest. An exit record that comes
+    /// later sets the time right.
+    fn end(&mut self, id: &EntityId, by: u64) {
+        if let Some(e) = self.by_entity.get_mut(id) {
+            e.exit_ns.get_or_insert(by);
+            self.move_to(id, Keep::Ended);
+        }
+    }
+
+    /// Ends every process that no longer runs although no record says so. One
+    /// listing finds the pids that are gone; the start time, which tells a
+    /// reused pid, is read for [`SWEEP_READS`] of the others, the next to be
+    /// evicted first. At most once per interval (see [`Self::set_running`]),
+    /// so that short-lived processes cannot make it run for each of them.
+    fn sweep(&mut self) {
+        let Some((running, every)) = &self.running else {
+            return;
+        };
+        if self.swept.is_some_and(|t| t.elapsed() < *every) {
+            return;
+        }
+        self.swept = Some(Instant::now());
+        let Some(pids) = running.pids() else {
+            return;
+        };
+        let now = crate::clock::boottime_ns().unwrap_or(u64::MAX);
+        let mut reads = SWEEP_READS;
+        let mut gone = Vec::new();
+        for id in self.order.range((Keep::Live, 0)..).map(|(_, id)| id) {
+            let Some(e) = self.by_entity.get(id) else {
+                continue;
+            };
+            let by = if !pids.contains(&e.pid) {
+                Some(now)
+            } else if reads > 0 && e.start_ns != 0 {
+                reads -= 1;
+                self.ended_by(e)
+            } else {
+                None
+            };
+            gone.extend(by.map(|by| (id.clone(), by)));
+        }
+        for (id, by) in gone {
+            self.end(&id, by);
+        }
     }
 
     fn user(h: &EventHeader) -> User {
@@ -878,35 +1093,59 @@ impl EntityCache {
             .flatten()
     }
 
-    fn remember(&mut self, id: EntityId, entry: Entry, pid: u32) {
-        self.by_pid.insert(pid, id.clone());
-        if self.by_entity.insert(id.clone(), entry).is_none() {
-            self.order.push_back(id);
-            // A live web runtime (master or worker) goes to the back
-            // instead: the shells it forks later need it to name their
-            // session (`detect::burst`). At most RUNTIME_KEEP per eviction,
-            // and never a full turn, so the cap always holds.
-            let mut kept = 0;
-            while self.by_entity.len() > self.cap {
-                let Some(old) = self.order.pop_front() else {
-                    break;
-                };
-                if kept < RUNTIME_KEEP.min(self.order.len())
-                    && self
-                        .by_entity
-                        .get(&old)
-                        .is_some_and(Entry::live_web_runtime)
-                {
-                    kept += 1;
-                    self.order.push_back(old);
-                    continue;
-                }
-                if let Some(e) = self.by_entity.remove(&old)
-                    && self.by_pid.get(&e.pid) == Some(&old)
-                {
-                    self.by_pid.remove(&e.pid);
+    fn remember(&mut self, id: EntityId, mut entry: Entry, pid: u32) {
+        let keep = entry.keep();
+        let former = self.by_pid.insert(pid, id.clone());
+        if let Some(former) = former.filter(|f| *f != id) {
+            self.move_to(&former, Keep::Ended);
+        }
+        if let Some(e) = self.by_entity.get_mut(&id) {
+            entry.place = e.place;
+            *e = entry;
+            self.move_to(&id, keep);
+            return;
+        }
+        while self.by_entity.len() >= self.cap {
+            let next = self.order.first_key_value();
+            if next.is_some_and(|((keep, _), _)| *keep != Keep::Ended) {
+                self.sweep();
+            }
+            let Some(((keep, _), old)) = self.order.pop_first() else {
+                break;
+            };
+            if keep != Keep::Ended {
+                let n = self.live_evicted.fetch_add(1, Ordering::Relaxed) + 1;
+                if n % 1024 == 1 {
+                    log::warn!("entity cache full: live process evicted ({n} so far)");
                 }
             }
+            if let Some(e) = self.by_entity.remove(&old)
+                && self.by_pid.get(&e.pid) == Some(&old)
+            {
+                self.by_pid.remove(&e.pid);
+            }
+        }
+        entry.place = self.place(keep);
+        self.order.insert(entry.place, id.clone());
+        self.by_entity.insert(id, entry);
+    }
+
+    fn place(&mut self, keep: Keep) -> Place {
+        self.next_place += 1;
+        (keep, self.next_place)
+    }
+
+    /// Moves `id` behind the others that are kept as `keep`; one that is
+    /// there already stays in its place.
+    fn move_to(&mut self, id: &EntityId, keep: Keep) {
+        let to = self.place(keep);
+        let Some(e) = self.by_entity.get_mut(id) else {
+            return;
+        };
+        if e.place.0 != keep {
+            self.order.remove(&e.place);
+            self.order.insert(to, id.clone());
+            e.place = to;
         }
     }
 
@@ -947,6 +1186,7 @@ impl EntityCache {
 
     fn exec(&mut self, raw: &RawExec, clock: &dyn Clock) -> Event {
         let h = &raw.hdr;
+        self.confirm_parents(h);
         let me = self.entity_of(h);
         let prior = self.by_entity.get(&me);
         // A re-exec after reparenting must not lose the original parent.
@@ -981,6 +1221,7 @@ impl EntityCache {
         self.remember(
             me.clone(),
             Entry {
+                place: UNPLACED,
                 pid: h.tgid,
                 start_ns: h.start_ns,
                 exit_ns: None,
@@ -1037,10 +1278,11 @@ impl EntityCache {
     pub fn fork(&mut self, raw: &RawFork) {
         let h = &raw.hdr;
         let me = self.entity_of(h);
-        let seeded = self.by_entity.get(&me);
-        if seeded.is_some_and(|e| e.seeded_ns == 0) {
+        if self.by_entity.get(&me).is_some_and(|e| e.seeded_ns == 0) {
             return;
         }
+        self.confirm_parents(h);
+        let seeded = self.by_entity.get(&me);
         let parent = self.parent_of(h, &me);
         let (executable, image_ns) = match (seeded, &parent) {
             (Some(e), _) => (e.executable.clone(), e.image_ns),
@@ -1059,6 +1301,7 @@ impl EntityCache {
         self.remember(
             me,
             Entry {
+                place: UNPLACED,
                 pid: h.tgid,
                 start_ns: h.start_ns,
                 exit_ns: None,
@@ -1083,8 +1326,11 @@ impl EntityCache {
     /// with: its cached parent's executable, as for [`Self::fork`]. With no
     /// cached parent the executable is unknown (empty). A dropped or evicted
     /// exec record makes this the parent's image instead of its own.
-    fn existing(&self, h: &EventHeader) -> (Process, Vec<EntityId>, Vec<TagOrigin>) {
+    fn existing(&mut self, h: &EventHeader) -> (Process, Vec<EntityId>, Vec<TagOrigin>) {
         let me = self.entity_of(h);
+        if !self.by_entity.contains_key(&me) {
+            self.confirm_parents(h);
+        }
         match self.by_entity.get(&me) {
             Some(e) => (
                 Process {
@@ -1146,6 +1392,19 @@ impl EntityCache {
         // this process as their fork-time parent, within `exit_ns`.
         if let Some(e) = self.by_entity.get_mut(&process.entity_id) {
             e.exit_ns = Some(h.ts_boot_ns);
+            self.move_to(&process.entity_id, Keep::Ended);
+        }
+        // The pid had an earlier owner whose exit record was lost.
+        if let Some(id) = self
+            .by_pid
+            .get(&h.tgid)
+            .filter(|id| **id != process.entity_id)
+            && self
+                .by_entity
+                .get(id)
+                .is_some_and(|e| e.start_ns < h.start_ns)
+        {
+            self.end(&id.clone(), h.start_ns);
         }
         let ts = self.stamp(clock, h.ts_boot_ns);
         Some(Event::process_exit(

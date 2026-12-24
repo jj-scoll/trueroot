@@ -17,6 +17,7 @@ use crate::config::{AvMode, AvStrict, Config};
 use crate::detect::SigmaStats;
 use crate::kernel_fix::KernelCheck;
 use crate::sink::EcsStats;
+use crate::sink_queue::STALL_AFTER;
 
 pub const FILE_NAME: &str = "status.json";
 
@@ -121,17 +122,28 @@ pub struct EcsStatus {
     pub dropped_rate: u64,
     pub dropped_full: u64,
     pub dropped_closed: u64,
+    /// Lines that found the feed's queue full while a write was stuck or the
+    /// feed too slow, or that a stop did not get written in time.
+    pub dropped_queue: u64,
+    /// Coverage events refused the same way. Not in [`Self::dropped`], nor in
+    /// the coverage event's drop counters.
+    pub dropped_coverage: u64,
     pub write_errors: u64,
+    /// The write under way has not returned for `sink_queue::STALL_AFTER` (a
+    /// frozen file system, or a disk or mount that hangs), or the feed is so
+    /// slow that events are dropped. The other feeds go on.
+    pub stalled: bool,
     /// Secrets masked in command lines; always 0 for `ecs_dir`.
     pub redacted: u64,
 }
 
 impl EcsStatus {
-    /// Events the ECS feed did not get: the four drop counters, summed.
+    /// Events the ECS feed did not get: the five drop counters, summed.
     pub fn dropped(&self) -> u64 {
         self.dropped_rate
             .saturating_add(self.dropped_full)
             .saturating_add(self.dropped_closed)
+            .saturating_add(self.dropped_queue)
             .saturating_add(self.write_errors)
     }
 
@@ -149,6 +161,13 @@ impl EcsStatus {
             dropped_rate: s.dropped_rate.load(Ordering::Relaxed),
             dropped_full: s.dropped_full.load(Ordering::Relaxed),
             dropped_closed: s.dropped_closed.load(Ordering::Relaxed),
+            dropped_queue: s.dropped_queue.load(Ordering::Relaxed),
+            dropped_coverage: s.dropped_coverage.load(Ordering::Relaxed),
+            stalled: s.behind.load(Ordering::Relaxed)
+                || s.writing_since
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .is_some_and(|t| t.elapsed() >= STALL_AFTER),
             write_errors: s.write_errors.load(Ordering::Relaxed),
             redacted: s.redacted.load(Ordering::Relaxed),
         }
@@ -239,6 +258,15 @@ pub struct PipelineStatus {
     /// Events stamped with the daemon's `now` because the boot clock could
     /// not be read.
     pub clock_fallbacks: u64,
+    /// Processes the full entity cache forgot although no record says that
+    /// they ended. Their later events, and their children's, can lack the
+    /// executable, the chain and the tag origins; tags and rules are
+    /// unaffected.
+    pub live_evicted: u64,
+    /// Events whose process has a cached parent that was not looked up in
+    /// `/proc`, because too many came at once. Not a loss: the parent is wrong only when its
+    /// exit record was lost and its pid is in use again.
+    pub parents_unchecked: u64,
     /// Telemetry from the ring buffer dropped because the pipeline queue was
     /// full.
     pub queue_drops: u64,
@@ -274,6 +302,8 @@ impl PipelineStatus {
             },
             sink_failures: s.sink_failures,
             clock_fallbacks: s.clock_fallbacks,
+            live_evicted: s.live_evicted,
+            parents_unchecked: s.parents_unchecked,
             queue_drops: 0,
             queue_dropped_alerts: 0,
             ecs: None,
