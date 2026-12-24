@@ -19,17 +19,23 @@
 //! what an earlier process with its pid left in `LINEAGE_BY_TGID`.
 //! While the daemon seeds, that fork is recorded (`record_for_seeding`).
 
+use core::ptr;
+
 use aya_ebpf::{
     bindings::{BPF_NOEXIST, task_struct},
+    helpers::generated::bpf_task_storage_get,
     programs::BtfTracePointContext,
 };
 use trueroot_common::{KIND_FORK, RawFork, SessionRef, TaskLineage, drop_idx, seed_ctl};
 
-use crate::events::{add_one, fill_header, reserve};
+use crate::events::{add_one, count_drop, fill_header, reserve};
 use crate::foreign;
 use crate::lineage::{EMPTY, is_empty, lineage_get, lineage_store, mirror, orphan_check};
-use crate::maps::{LINEAGE_BY_TGID, SEED_CTL, SEED_FORKS};
+use crate::maps::{LINEAGE_BY_TGID, SEED_CTL, SEED_FORKS, TASK_LINEAGE};
 use crate::offsets::{OFF_TASK_PID, OFF_TASK_REAL_PARENT, process_start_ns, rd, tgid_of};
+
+/// The kernel's `EEXIST`.
+const EEXIST: i32 = 17;
 
 /// # Safety
 /// Must be called from the `sched_process_fork` BTF tracepoint.
@@ -82,6 +88,9 @@ pub unsafe fn on_fork(ctx: &BtfTracePointContext) {
 /// removed here therefore has its value there, and is written again; not over
 /// a row that seeding wrote since, which is at least as new.
 ///
+/// Only task storage is read, not [`lineage_get`]: its fallback is the map
+/// itself, where a row found now can be the last process's, written late.
+///
 /// # Safety
 /// As for [`lineage_get`].
 #[inline(always)]
@@ -89,8 +98,13 @@ unsafe fn drop_stale_row(child: *mut task_struct, c_tgid: u32) {
     let _ = LINEAGE_BY_TGID.remove(&c_tgid);
     // SAFETY: per the function contract; a non-null result is a valid map
     // value for the program run.
-    if let Some(l) = unsafe { lineage_get(child) } {
-        let _ = LINEAGE_BY_TGID.insert(&c_tgid, unsafe { &*l }, BPF_NOEXIST.into());
+    let l = unsafe { bpf_task_storage_get(TASK_LINEAGE.as_ptr(), child, ptr::null_mut(), 0) }
+        .cast::<TaskLineage>();
+    if !l.is_null()
+        && let Err(e) = LINEAGE_BY_TGID.insert(&c_tgid, unsafe { &*l }, BPF_NOEXIST.into())
+        && e != -EEXIST
+    {
+        count_drop(drop_idx::TGID_MAP_FULL);
     }
 }
 
