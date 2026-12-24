@@ -28,8 +28,9 @@ fn object_declares_every_contract_map() {
     // + SEQ (EDR item 4) + SELF_SEEN (self-protection
     // relief iii-b) + UNTAGGED_OBJ_A/B (issue #83) + XCOUNT (item 8 C)
     // + AV_DENY, AV_CONFIG and AV_DROPS (W2) + ANY_DIR_A/B (W1 open item 7)
-    // + ALERTS and ALERT_SEQ (the overflow ring for alerts).
-    assert_eq!(maps::ALL.len(), 64);
+    // + ALERTS and ALERT_SEQ (the overflow ring for alerts)
+    // + SEED_FORKS and SEED_CTL (forks during seeding).
+    assert_eq!(maps::ALL.len(), 66);
     assert!(maps::ALL.contains(&maps::XCOUNT));
     assert!(maps::ALL.contains(&maps::SELF_SEEN));
     assert!(maps::ALL.contains(&maps::WEB_UNITS));
@@ -55,6 +56,22 @@ fn object_has_the_alert_ring() {
         assert!(maps::ALL.contains(&m), "{m} not in maps::ALL");
         let map = obj.maps.get(m).unwrap_or_else(|| panic!("{m} missing"));
         assert_eq!(map.max_entries(), want, "{m}");
+    }
+}
+
+/// The fork program records the forks seeding has to know about.
+#[test]
+fn object_has_the_seeding_fork_record() {
+    use trueroot_common::{SEED_FORKS_MAX, seed_ctl};
+    let obj = aya_obj::Object::parse(EBPF_OBJ).unwrap();
+    for (m, key, value, max) in [
+        (maps::SEED_FORKS, 16, 32, SEED_FORKS_MAX as u32),
+        (maps::SEED_CTL, 4, 8, seed_ctl::LEN),
+    ] {
+        assert!(maps::ALL.contains(&m), "{m} not in maps::ALL");
+        let map = obj.maps.get(m).unwrap_or_else(|| panic!("{m} missing"));
+        let got = (map.key_size(), map.value_size(), map.max_entries());
+        assert_eq!(got, (key, value, max), "{m}");
     }
 }
 

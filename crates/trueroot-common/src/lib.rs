@@ -385,6 +385,19 @@ pub mod drop_idx {
     pub const LEN: u32 = 16;
 }
 
+/// `SEED_CTL` slots.
+pub mod seed_ctl {
+    /// 1 while the fork program records forks in `SEED_FORKS`.
+    pub const ON: u32 = 0;
+    /// Forks it had no room for.
+    pub const LOST: u32 = 1;
+    pub const LEN: u32 = 2;
+}
+
+/// Rows in `SEED_FORKS`: the forks during one walk of `/proc`, after which it
+/// is emptied.
+pub const SEED_FORKS_MAX: usize = 16384;
+
 /// `XCOUNT` slots: the cross-hook counts (blinding detection, item 8 C).
 /// Each pair counts the same events on two dispatch paths; userspace
 /// compares them.
@@ -482,6 +495,12 @@ pub mod maps {
     pub const RESP_ACTIVE: &str = "RESP_ACTIVE";
     /// [`SessionRef`](super::SessionRef) -> [`SessionMark`](super::SessionMark).
     pub const RESP_SESSIONS: &str = "RESP_SESSIONS";
+    /// Child -> its parent and whose child that was, each a
+    /// [`SessionRef`](super::SessionRef) that names a process: the forks
+    /// while seeding runs.
+    pub const SEED_FORKS: &str = "SEED_FORKS";
+    /// Indexed by [`seed_ctl`](super::seed_ctl).
+    pub const SEED_CTL: &str = "SEED_CTL";
     /// `ISOLATION[0]`: one [`IsolationState`](super::IsolationState).
     pub const ISOLATION: &str = "ISOLATION";
     /// [`IsoAllowKey`](super::IsoAllowKey) -> 1: what isolation lets through.
@@ -587,6 +606,8 @@ pub mod maps {
         FIM_DIR,
         RESP_ACTIVE,
         RESP_SESSIONS,
+        SEED_FORKS,
+        SEED_CTL,
         ISOLATION,
         ISO_ALLOW,
         ISO_STATS,

@@ -14,13 +14,15 @@
 //!   process that never execs still has a cache entry (RULING 10).
 //!
 //! A parent without lineage is left alone: the child gets none either.
+//! While the daemon seeds, that fork is recorded (`record_for_seeding`).
 
 use aya_ebpf::{bindings::task_struct, programs::BtfTracePointContext};
-use trueroot_common::{KIND_FORK, RawFork, TaskLineage, drop_idx};
+use trueroot_common::{KIND_FORK, RawFork, SessionRef, TaskLineage, drop_idx, seed_ctl};
 
-use crate::events::{fill_header, reserve};
+use crate::events::{add_one, fill_header, reserve};
 use crate::lineage::{is_empty, lineage_get, lineage_store, mirror, orphan_check};
-use crate::offsets::{OFF_TASK_PID, rd, tgid_of};
+use crate::maps::{SEED_CTL, SEED_FORKS};
+use crate::offsets::{OFF_TASK_PID, OFF_TASK_REAL_PARENT, process_start_ns, rd, tgid_of};
 
 /// # Safety
 /// Must be called from the `sched_process_fork` BTF tracepoint.
@@ -28,6 +30,7 @@ use crate::offsets::{OFF_TASK_PID, rd, tgid_of};
 pub unsafe fn on_fork(ctx: &BtfTracePointContext) {
     let parent: *mut task_struct = ctx.arg(0);
     let child: *mut task_struct = ctx.arg(1);
+    record_for_seeding(parent as u64, child as u64);
     // SAFETY: tracepoint arguments are trusted task pointers.
     let Some(pp) = (unsafe { lineage_get(parent) }) else {
         return;
@@ -57,6 +60,39 @@ pub unsafe fn on_fork(ctx: &BtfTracePointContext) {
     if c_tgid != p_tgid {
         mirror(c_tgid, &c);
         emit(ct, &c);
+    }
+}
+
+/// While the daemon seeds, every fork is recorded, whatever the parent
+/// holds. This comes before the lookup of the parent's lineage: a child that
+/// gets none because its parent was not seeded yet is then on record by the
+/// time the parent is. The parent's own parent is recorded too: a parent
+/// that exits before the daemon reads it would leave no other trace of it.
+#[inline(always)]
+fn record_for_seeding(parent: u64, child: u64) {
+    if SEED_CTL.get(seed_ctl::ON).copied().unwrap_or(0) == 0 {
+        return;
+    }
+    let (p, c) = (process(parent), process(child));
+    if p.root_tgid == c.root_tgid {
+        return;
+    }
+    let up = process(rd::<u64>(parent, &OFF_TASK_REAL_PARENT).unwrap_or(0));
+    if SEED_FORKS.insert(&c, &[p, up], 0).is_ok() {
+        return;
+    }
+    if let Some(lost) = SEED_CTL.get_ptr_mut(seed_ctl::LOST) {
+        // SAFETY: `lost` is a valid, aligned map value for the program run.
+        unsafe { add_one(lost) };
+    }
+}
+
+#[inline(always)]
+fn process(task: u64) -> SessionRef {
+    SessionRef {
+        root_tgid: tgid_of(task),
+        _pad: 0,
+        root_start_ns: process_start_ns(task),
     }
 }
 
