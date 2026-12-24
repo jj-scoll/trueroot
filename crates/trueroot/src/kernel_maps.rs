@@ -65,7 +65,7 @@ pub struct BpfCatalogueMaps {
 
 impl BpfCatalogueMaps {
     /// By their pins in `dir`: the loaded object keeps its own handles, which
-    /// the launch guard's self-test uses after the catalogue is written.
+    /// the programs that load after this, and the launch guard's self-test, use.
     pub fn open(dir: &Path) -> io::Result<Self> {
         let open = |name: &'static str| {
             MapData::from_pin(dir.join(name))

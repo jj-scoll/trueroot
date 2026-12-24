@@ -50,10 +50,10 @@
 
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
+use std::path::Path;
 use std::time::Duration;
 
-use aya::Ebpf;
-use aya::maps::{Array, HashMap as BpfHashMap, MapData};
+use aya::maps::{Array, HashMap as BpfHashMap, Map, MapData};
 use trueroot_common::{
     CatalogueEntry, InodeKey, SessionRef, TaskLineage, WebUnitKey, maps, seed_ctl, tags,
 };
@@ -391,6 +391,13 @@ pub struct SeedMaps<'a> {
     pub forks: &'a mut BpfHashMap<MapData, SessionRef, [SessionRef; 2]>,
 }
 
+/// The map `name` by its pin in `dir`. Never from the loaded object: the
+/// programs that load after seeding name its maps by the object's own fds,
+/// which a map that is taken out of it closes.
+fn pinned(dir: &Path, name: &str) -> Result<MapData, String> {
+    MapData::from_pin(dir.join(name)).map_err(|e| format!("{name}: {e}"))
+}
+
 /// A correction to one `LINEAGE_BY_TGID` row (see [`mirror_fixes`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MirrorFix {
@@ -459,10 +466,9 @@ pub fn reconcile_mirror(
 
 /// Empties `SEED_FORKS` and has the fork program fill it, until
 /// [`stop_recording`]. The core programs must be attached: a recorded
-/// process is one whose every exec they see.
-pub fn record_forks(ebpf: &mut Ebpf) -> Result<(), String> {
-    let map = ebpf.map_mut(maps::SEED_FORKS);
-    let map = map.ok_or_else(|| format!("{} missing", maps::SEED_FORKS))?;
+/// process is one whose every exec they see. `dir` has the pinned maps.
+pub fn record_forks(dir: &Path) -> Result<(), String> {
+    let map = Map::HashMap(pinned(dir, maps::SEED_FORKS)?);
     let mut forks: BpfHashMap<_, SessionRef, [SessionRef; 2]> =
         BpfHashMap::try_from(map).map_err(|e| e.to_string())?;
     // Of an earlier start that did not get to the end of seeding.
@@ -470,24 +476,22 @@ pub fn record_forks(ebpf: &mut Ebpf) -> Result<(), String> {
     for child in &old {
         let _ = forks.remove(child);
     }
-    let mut ctl = ctl_map(ebpf)?;
+    let mut ctl = ctl_map(dir)?;
     ctl.set(seed_ctl::LOST, &0, 0)
         .and_then(|()| ctl.set(seed_ctl::ON, &1, 0))
         .map_err(|e| e.to_string())
 }
 
 /// Ends [`record_forks`]; the number of forks that were not recorded.
-pub fn stop_recording(ebpf: &mut Ebpf) -> Result<u64, String> {
-    let mut ctl = ctl_map(ebpf)?;
+pub fn stop_recording(dir: &Path) -> Result<u64, String> {
+    let mut ctl = ctl_map(dir)?;
     ctl.set(seed_ctl::ON, &0, 0)
         .and_then(|()| ctl.get(&seed_ctl::LOST, 0))
         .map_err(|e| e.to_string())
 }
 
-fn ctl_map(ebpf: &mut Ebpf) -> Result<Array<&mut MapData, u64>, String> {
-    let map = ebpf.map_mut(maps::SEED_CTL);
-    let map = map.ok_or_else(|| format!("{} missing", maps::SEED_CTL))?;
-    Array::try_from(map).map_err(|e| e.to_string())
+fn ctl_map(dir: &Path) -> Result<Array<MapData, u64>, String> {
+    Array::try_from(Map::Array(pinned(dir, maps::SEED_CTL)?)).map_err(|e| e.to_string())
 }
 
 /// When seeding gives up on a tree that forks faster than it can be tagged.
@@ -498,11 +502,23 @@ const LIMIT: Limit = Limit {
     time: Duration::from_secs(2),
 };
 
-/// Seeds every running process (see the module docs).
-pub fn seed_existing(
-    maps: &mut SeedMaps<'_>,
-    resolved: &ResolvedCatalogue,
-) -> io::Result<SeedStats> {
+/// Seeds every running process (see the module docs) through the pinned maps
+/// in `dir`.
+pub fn seed_existing(dir: &Path, resolved: &ResolvedCatalogue) -> Result<SeedStats, String> {
+    let open = |name| Ok::<_, String>(Map::HashMap(pinned(dir, name)?));
+    let task = TaskStorageMap::new(pinned(dir, maps::TASK_LINEAGE)?);
+    let mut by_tgid =
+        BpfHashMap::try_from(open(maps::LINEAGE_BY_TGID)?).map_err(|e| e.to_string())?;
+    let mut forks = BpfHashMap::try_from(open(maps::SEED_FORKS)?).map_err(|e| e.to_string())?;
+    let mut maps = SeedMaps {
+        task: &task,
+        by_tgid: &mut by_tgid,
+        forks: &mut forks,
+    };
+    seed_with(&mut maps, resolved).map_err(|e| e.to_string())
+}
+
+fn seed_with(maps: &mut SeedMaps<'_>, resolved: &ResolvedCatalogue) -> io::Result<SeedStats> {
     let npt = ns_per_tick();
     let (proc, shared) = match Procfs::detached() {
         Ok(own) => (own, false),
