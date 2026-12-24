@@ -1086,7 +1086,7 @@ fn ends_with_ignore_case(s: &str, end: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     /// The vector after masking, and the count.
     fn vector(a: &[&str]) -> (Vec<String>, u64) {
@@ -2186,8 +2186,21 @@ mod tests {
         untouched(&["passwd", "root"]);
     }
 
-    /// No shape makes the scan more than linear: a megabyte of each, where
-    /// a quadratic scan would take minutes.
+    /// The CPU time this thread has used. Time it spent waiting for a CPU does
+    /// not count.
+    fn cpu_time() -> Duration {
+        let mut t = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `t` is a valid, writable timespec for the duration of the call.
+        let rc = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut t) };
+        assert_eq!(rc, 0);
+        Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
+    }
+
+    /// No shape makes the scan more than linear: 16 times the text costs about
+    /// 16 times as much, where a quadratic scan costs 256 times as much.
     #[test]
     fn long_arguments_are_fast() {
         let t = token("ghp_");
@@ -2259,11 +2272,22 @@ mod tests {
             &format!("{t} "),
         ] {
             for kind in [Text::Argument, Text::Script, Text::Joined] {
-                let mut a = unit.repeat((1 << 20) / unit.len());
-                let start = Instant::now();
-                Scan::new(kind).run(&mut a);
-                let took = start.elapsed();
-                assert!(took < Duration::from_secs(5), "{unit:?}: {took:?}");
+                let cost = |len: usize| {
+                    let mut a = unit.repeat(len / unit.len());
+                    let start = cpu_time();
+                    Scan::new(kind).run(&mut a);
+                    cpu_time() - start
+                };
+                // A shared cache or core can make one try dearer, not all.
+                // The millisecond is for shapes that end after a few steps.
+                let mut tries = Vec::new();
+                while !tries
+                    .last()
+                    .is_some_and(|&(short, long)| long < short * 64 + Duration::from_millis(1))
+                {
+                    assert!(tries.len() < 3, "{unit:?}: {tries:?}");
+                    tries.push((cost(4 << 10), cost(64 << 10)));
+                }
             }
         }
     }
