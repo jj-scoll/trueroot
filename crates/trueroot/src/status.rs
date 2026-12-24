@@ -310,6 +310,8 @@ pub struct StoreStatus {
     /// `retention_days` was up. Not in the coverage event either: they were
     /// stored, and on a busy host this is how the store stays in its limit.
     pub evicted_alerts: u64,
+    /// Day files deleted, for their age or to make room.
+    pub days_deleted: u64,
 }
 
 /// The launch guard (W1), as `loader::guard_status` derives it.

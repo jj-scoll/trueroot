@@ -1,9 +1,15 @@
 //! `CLOCK_BOOTTIME`, the clock `bpf_ktime_get_boot_ns()` reads in the kernel,
-//! and the [`Clock`] seam that maps it to wall-clock time.
+//! the [`Clock`] seam that maps it to wall-clock time, and the
+//! [`RetentionClock`] that says which stored days are old enough to delete.
 
+use std::collections::BTreeMap;
 use std::io;
+use std::sync::Arc;
+use std::time::Duration;
 
 use jiff::Timestamp;
+use jiff::civil::Date;
+use jiff::tz::TimeZone;
 
 /// Nanoseconds since boot, including suspend.
 pub fn boottime_ns() -> io::Result<u64> {
@@ -57,23 +63,145 @@ impl Clock for SystemClock {
     }
 }
 
-/// A settable clock for tests. Wall time only: `boot_ns` keeps the trait
-/// default (`None`).
-#[derive(Debug)]
-pub struct FakeClock(std::sync::Mutex<Timestamp>);
+/// The UTC day of `ts`.
+pub fn day_of(ts: Timestamp) -> Date {
+    TimeZone::UTC.to_datetime(ts).date()
+}
 
-impl FakeClock {
-    pub fn new(at: Timestamp) -> Self {
-        Self(std::sync::Mutex::new(at))
+/// Whether `day` is more than `retention_days` before `today`.
+pub fn past_retention(day: Date, today: Date, retention_days: u32) -> bool {
+    today
+        .since(day)
+        .is_ok_and(|age| i64::from(age.get_days()) > i64::from(retention_days))
+}
+
+/// How long the wall clock must have run evenly with the boot clock before
+/// anything is deleted for its age. Longer than the longest usual interval
+/// between two NTP polls (2048 s), so that a wrong time can be put right.
+pub const STEADY_FOR: Duration = Duration::from_secs(3600);
+/// Wall and boot clock drifting apart by less than this is not a step.
+const STEP_NS: u128 = 60 * 1_000_000_000;
+
+/// Decides which days of stored data are past their retention, without
+/// believing a wall clock that has just been stepped.
+///
+/// Files are named by the wall clock's day, so a clock that is wrong for a
+/// few seconds would age out everything stored. Two rules prevent that:
+///
+/// - Nothing is past its retention until the wall clock has run evenly with
+///   the boot clock for [`STEADY_FOR`], counted from the start of the daemon
+///   (it cannot see a step before that) or from the last step. The boot clock
+///   counts suspend, so a suspend is not a step.
+/// - A day that was today while this process ran is as old as the boot clock
+///   says. What was stored under a wrong date is not old when the date is put
+///   right.
+///
+/// Without a boot clock (see [`Clock::boot_ns`]) the wall clock is believed.
+pub struct RetentionClock {
+    clock: Arc<dyn Clock>,
+    /// Whose files these are, for the log.
+    what: &'static str,
+    /// Wall minus boot time, and the boot time it was first seen at, in ns.
+    steady: Option<(i128, u64)>,
+    /// When each day was last today, in boot time ns.
+    seen: BTreeMap<Date, u64>,
+}
+
+impl RetentionClock {
+    pub fn new(clock: Arc<dyn Clock>, what: &'static str) -> Self {
+        let mut c = Self {
+            clock,
+            what,
+            steady: None,
+            seen: BTreeMap::new(),
+        };
+        c.today();
+        let _ = c.expired(0);
+        c
     }
 
+    /// The UTC day to store something under now.
+    pub fn today(&mut self) -> Date {
+        let day = day_of(self.clock.now_utc());
+        if let Some(boot) = self.clock.boot_ns() {
+            self.seen.insert(day, boot);
+        }
+        day
+    }
+
+    /// Reads the clocks once and returns the test for days that
+    /// `retention_days` alone is reason to delete.
+    pub fn expired(&mut self, retention_days: u32) -> impl Fn(Date) -> bool + use<> {
+        let now = self.clock.now_utc();
+        let boot = self.clock.boot_ns();
+        let steady = boot.is_none_or(|boot| self.is_steady(now, boot));
+        let seen = self.seen.clone();
+        move |day| {
+            let recent = boot.zip(seen.get(&day)).is_some_and(|(boot, at)| {
+                let age = Duration::from_nanos(boot.saturating_sub(*at));
+                age.as_secs() < u64::from(retention_days) * 86_400
+            });
+            steady && !recent && past_retention(day, day_of(now), retention_days)
+        }
+    }
+
+    fn is_steady(&mut self, now: Timestamp, boot: u64) -> bool {
+        let offset = now.as_nanosecond() - i128::from(boot);
+        if let Some((was, since)) = self.steady {
+            let step = offset - was;
+            if step.unsigned_abs() < STEP_NS {
+                return u128::from(boot.saturating_sub(since)) >= STEADY_FOR.as_nanos();
+            }
+            log::warn!(
+                "{}: the wall clock was stepped by {} s; nothing is deleted for its age \
+                 until it has been steady for {} s",
+                self.what,
+                step / 1_000_000_000,
+                STEADY_FOR.as_secs()
+            );
+        }
+        self.steady = Some((offset, boot));
+        false
+    }
+}
+
+/// A settable clock for tests: wall time, and boot time when made by
+/// [`FakeClock::booted`].
+#[derive(Debug)]
+pub struct FakeClock(std::sync::Mutex<(Timestamp, Option<u64>)>);
+
+impl FakeClock {
+    /// Wall time only: `boot_ns` is `None`.
+    pub fn new(at: Timestamp) -> Self {
+        Self(std::sync::Mutex::new((at, None)))
+    }
+
+    /// The clock of a host that booted at `at`.
+    pub fn booted(at: Timestamp) -> Self {
+        Self(std::sync::Mutex::new((at, Some(0))))
+    }
+
+    /// Steps the wall clock; boot time stays.
     pub fn set(&self, at: Timestamp) {
-        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = at;
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).0 = at;
+    }
+
+    /// Lets time pass on both clocks.
+    pub fn advance(&self, by: Duration) {
+        let mut t = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        t.0 += by;
+        if let Some(boot) = &mut t.1 {
+            *boot += by.as_nanos() as u64;
+        }
     }
 }
 
 impl Clock for FakeClock {
     fn now_utc(&self) -> Timestamp {
-        *self.0.lock().unwrap_or_else(|e| e.into_inner())
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).0
+    }
+
+    fn boot_ns(&self) -> Option<u64> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).1
     }
 }
