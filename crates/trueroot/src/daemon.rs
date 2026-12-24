@@ -1091,6 +1091,12 @@ fn start_policy(
     if let Err(e) = policy_maps::ensure_canary(&cfg.state_dir) {
         log::warn!("creating the canary under {}: {e}", cfg.state_dir.display());
     }
+    // The policy guards these by inode, and their sinks open after it.
+    for dir in std::iter::once(&cfg.ecs_dir).chain(&cfg.forward_dir) {
+        if let Err(e) = secure::ensure_dir(dir, secure::ROOT_UID) {
+            log::warn!("preparing {}: {e}", dir.display());
+        }
+    }
     let backend = AyaBackend::take(&mut l.ebpf)
         .inspect_err(|e| log::error!("policy maps unavailable; no policy applies: {e}"))
         .map_err(|e| format!("policy maps unavailable: {e}"))?;
