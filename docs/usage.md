@@ -37,6 +37,18 @@ the Sigma rule packs, starts the daemon and waits until it is healthy:
 ./install.sh [--expect-tier T2|T1|T0] [--config FILE]
 ```
 
+`--expect-tier` is the lowest [tier](requirements.md) that counts as healthy.
+Without it, that is T1, which cannot block. On an upgrade it is T2 if the
+version that is running has T2; if none is running, the script says that it
+does not know the tier. To accept an upgrade that can no longer block, pass
+`--expect-tier T1`.
+
+The script also logs `policy error:` and the error if the daemon reports one,
+for example for an `active.toml` that does not compile. After a reboot, no
+policy would then be in force. If the version before the upgrade ran without an
+error, the upgrade counts as failed. Otherwise the install goes on: read the
+log.
+
 For a server, use the profile in the archive. It turns on Sigma detection,
 file integrity, the antivirus and the forward feed, and blocks nothing; its
 comments explain each value:

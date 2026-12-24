@@ -497,23 +497,57 @@ fn expect_tier_exits_3_when_the_daemon_is_not_running() {
     assert_eq!(code(&env.trueroot(&["status", "--expect-tier", "T0"])), 3);
 }
 
+/// These functions of `packaging/install.sh`, as they are in it.
+fn install_sh_functions(names: &[&str]) -> String {
+    let script = include_str!("../../../packaging/install.sh");
+    names
+        .iter()
+        .map(|name| {
+            let from = script.find(&format!("\n{name}() {{\n")).expect(name) + 1;
+            let len = script[from..].find("\n}\n").expect(name) + 3;
+            &script[from..from + len]
+        })
+        .collect()
+}
+
+/// What `packaging/install.sh` reads from this binary's `status --json` about
+/// the tier and the policy.
+#[test]
+fn install_sh_reads_the_tier_and_the_policy_error() {
+    let read = |env: &Env| {
+        let functions = install_sh_functions(&["status_tier", "policy_error"]);
+        let json = env.dir.path().join("json");
+        fs::write(&json, stdout(&env.trueroot(&["status", "--json"]))).unwrap();
+        ["status_tier", "policy_error"].map(|f| {
+            let out = Command::new("sh")
+                .args(["-c", &format!("{functions}{f}")])
+                .stdin(fs::File::open(&json).unwrap())
+                .output()
+                .unwrap();
+            stdout(&out)
+        })
+    };
+    let env = Env::new();
+    assert_eq!(read(&env), ["", ""], "no daemon");
+    for tier in ["T0", "T1", "T2"] {
+        env.write_status_with(STATUS_T1, std::process::id(), 2_000_000_000, |st| {
+            st.tier = tier.into();
+        });
+        assert_eq!(read(&env), [format!("{tier}\n"), String::new()]);
+    }
+    env.write_status_with(STATUS_T1, std::process::id(), 2_000_000_000, |st| {
+        st.policy.last_error = Some("active.toml: bad \"names\"\nline 2".into());
+    });
+    let want = "active.toml: bad \\\"names\\\"\\nline 2\n";
+    assert_eq!(read(&env), ["T1\n", want]);
+}
+
 /// The health gate of `packaging/install.sh`, run against this binary: both
 /// the way that uses `--expect-tier`, and the way for older binaries that
 /// reads `status --json`, agree with `status --expect-tier`.
 #[test]
 fn install_sh_health_gate_agrees_with_status() {
-    let script = include_str!("../../../packaging/install.sh");
-    let functions = |names: &[&str]| -> String {
-        names
-            .iter()
-            .map(|name| {
-                let from = script.find(&format!("\n{name}() {{\n")).expect(name) + 1;
-                let len = script[from..].find("\n}\n").expect(name) + 3;
-                &script[from..from + len]
-            })
-            .collect()
-    };
-    let gate = functions(&["status_json_healthy", "healthy"]);
+    let gate = install_sh_functions(&["status_json_healthy", "healthy"]);
     let agree = |what: &str, env: &Env, tier: &str| {
         // `install.sh` has no config to name: a wrapper adds this one.
         let bin = env.dir.path().join("trueroot");

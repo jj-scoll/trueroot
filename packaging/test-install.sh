@@ -123,9 +123,10 @@ STUB
 chmod +x "$T"/bin/*
 export PATH="$T/bin:$PATH"
 
-# fake_bin <file> <version> <tier> [NO_FLAG] [CRASHES] [HANGS]: a trueroot
-# that is healthy at <tier> while its service runs. NO_FLAG: `status` lacks
-# --expect-tier, as before that option existed. HANGS: `status` takes 10 s.
+# fake_bin <file> <version> <tier> [NO_FLAG] [CRASHES] [HANGS] [BADPOLICY]: a
+# trueroot that is healthy at <tier> while its service runs. NO_FLAG: `status`
+# lacks --expect-tier, as before that option existed. HANGS: `status` takes
+# 10 s. BADPOLICY: the host's policy does not compile with it.
 fake_bin() {
 	cat >"$1" <<BIN
 #!/bin/sh
@@ -149,7 +150,9 @@ case "$*" in
 		echo '{"reason":"no status file","running":false}'
 		exit 3
 	}
-	sed "s/@TIER@/$tier/" "${STATUS_JSON:-$T/status.json}"
+	err=null
+	! grep -q '^# .*BADPOLICY' "$0" || err='"active.toml: bad \\"names\\""'
+	sed "s/@TIER@/$tier/; s/@ERR@/$err/" "${STATUS_JSON:-$T/status.json}"
 	;;
 "enable-bpf-lsm --revert") rm "$TRUEROOT_INSTALL_ROOT/etc/default/grub.d/99-trueroot-lsm.cfg" ;;
 *) exit 64 ;;
@@ -176,6 +179,11 @@ cat >"$T/status.json" <<'JSON'
       },
       "started": true
     },
+    "policy": {
+      "generation": 1,
+      "last_error": @ERR@,
+      "untagged_entries": 0
+    },
     "scanner": null,
     "tier": "@TIER@"
   },
@@ -198,6 +206,10 @@ archive crashes 4.0.0 T1 CRASHES
 archive old 0.9.0 T1 NO_FLAG
 archive oldbad 0.9.1 Tx NO_FLAG
 archive hangs 5.0.0 Tx HANGS
+archive blocks 1.1.0 T2
+archive blocks2 1.2.0 T2
+archive badpolicy 6.0.0 T1 BADPOLICY
+archive badpolicy2 6.1.0 T1 BADPOLICY
 
 # One this host cannot run.
 printf '#!/nonexistent\n' >"$T/alien.bin"
@@ -1270,6 +1282,72 @@ json_gate_rejects json_gate_dead_pipeline 's/"alive": true/"alive": false/'
 json_gate_rejects json_gate_closed_feed 's/"open": true/"open": false/'
 json_gate_rejects json_gate_full_disk 's/"last_write_full": false/"last_write_full": true/'
 json_gate_rejects json_gate_stopped_scanner 's/"scanner": null,/"scanner": {\n      "state": "failed"\n    },/'
+
+# An upgrade must not take away what the host had: the tier that blocks, and a
+# policy that compiles.
+new_root
+run blocks install.sh
+begin an_upgrade_that_no_longer_blocks_rolls_back
+run v2 install.sh
+check "exit $rc" rc_is 1
+check binary installed_is blocks
+check "did not say why" said 'the host had T2'
+check leftovers no_leftovers
+end
+
+begin an_upgrade_that_still_blocks_is_accepted
+run blocks2 install.sh
+check "exit $rc" rc_is 0
+check binary installed_is blocks2
+end
+
+# The version that a kill left in place is not what the host had.
+begin rerun_after_a_kill_knows_the_tier_from_before
+rm -f "$T/signalled"
+SIGNAL=KILL sh -c 'sh "$1"' sh "$T/v2/install.sh" >"$T/err" 2>&1 || :
+check "the kill did not leave the new version" installed_is v2
+run v2 install.sh
+check "exit $rc" rc_is 1
+check binary installed_is blocks2
+check leftovers no_leftovers
+end
+
+begin a_lower_tier_can_be_asked_for
+run v2 install.sh --expect-tier T1
+check "exit $rc" rc_is 0
+check binary installed_is v2
+end
+
+begin an_upgrade_of_a_stopped_daemon_says_the_tier_is_unknown
+rm "$T/active"
+run v1 install.sh
+check "exit $rc" rc_is 0
+check "did not say so" said 'tier the host had is unknown'
+end
+
+begin an_upgrade_that_loses_the_policy_rolls_back
+run badpolicy install.sh
+check "exit $rc" rc_is 1
+check binary installed_is v1
+check "did not name the error" said 'policy error: active.toml: bad .*names'
+check leftovers no_leftovers
+end
+
+# There was no policy to lose, or the host's daemon could not load it either.
+new_root
+begin a_policy_error_on_a_first_install_is_said
+run badpolicy install.sh
+check "exit $rc" rc_is 0
+check "did not name the error" said 'policy error: active.toml: bad .*names'
+check "unknown tier on a first install" [ -z "$(grep 'is unknown' "$T/err")" ]
+end
+
+begin a_policy_error_from_before_the_upgrade_is_said
+run badpolicy2 install.sh
+check "exit $rc" rc_is 0
+check binary installed_is badpolicy2
+check "did not name the error" said 'policy error: active.toml: bad .*names'
+end
 
 # A host with data, pins and a symlinked log directory.
 populate() {
