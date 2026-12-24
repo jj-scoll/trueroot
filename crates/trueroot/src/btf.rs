@@ -503,7 +503,7 @@ impl RawBtf {
                 if matches!(self.kind(t)?, KIND_STRUCT | KIND_UNION)
                     && let Some(inner) = self.member_bits(t, member, depth + 1)
                 {
-                    return Some(bits + inner);
+                    return bits.checked_add(inner);
                 }
             }
         }
@@ -868,6 +868,16 @@ mod tests {
         // Inside the anonymous member at bit 64: b is at 64 + 64.
         assert_eq!(btf.offset("outer", "b"), Ok(16));
         assert_eq!(btf.offset("inner", "b"), Ok(8));
+    }
+
+    #[test]
+    fn nested_offsets_that_pass_u32_are_an_error() {
+        let mut b = Builder::new();
+        b.int("long");
+        b.composite(KIND_STRUCT, "inner", &[("a", 1, 16)]);
+        b.composite(KIND_STRUCT, "outer", &[("", 2, u32::MAX - 7)]);
+        let btf = RawBtf::parse(b.build()).unwrap();
+        assert!(btf.offset("outer", "a").is_err());
     }
 
     /// `bpf_iter__task {meta, task @task_bits}`, `bpf_iter_meta {seq @seq_bits}`.
