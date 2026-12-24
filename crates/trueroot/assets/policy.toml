@@ -11,8 +11,8 @@
 # be switched to enforce. They ship so that the records exist (owner ruling,
 # 2026-12-02). The install and orphan rules (`<class>.install`) are the
 # enforce-ready part of the profile, except cred.agent-tokens.install (it
-# could break an agent's own installer) and the three persist.repo-*.install
-# (no audit period yet; docs/limitations.md).
+# could break an agent's own installer), the three persist.repo-*.install and
+# the two kernel.*.install (no audit period yet; docs/limitations.md).
 #
 # [[object_class]] fields:
 #   id       name, referenced by rules
@@ -31,11 +31,13 @@
 #            still covered when it is created (at most 8 such names a class).
 #   exclude  globs (with "/") or file names (without) removed from paths
 #   names    version 2, instead of paths: names guarded in every directory.
-#            "file", "dir/file" (dir at most 8 bytes) or "dir/sub/" for what
-#            is directly inside; literal, no globs. exclude then holds plain
-#            file names. Only the hooks that write or change names see them,
-#            and a file some class guards by paths stays in that class. A
-#            policy holds 64 of them, exclusions included ("dir/sub/" is 2).
+#            "file", "dir/file" (dir at most 8 bytes), "/file" for that name
+#            in the root of any filesystem, wherever it is mounted, or
+#            "dir/sub/" for what is directly inside; literal, no globs.
+#            exclude then holds plain file names. Only the hooks that write
+#            or change names see them, and a file some class guards by paths
+#            stays in that class. A policy holds 64 of them, exclusions
+#            included ("dir/sub/" is 2).
 #
 # [[rule]] fields:
 #   id              name, reported as rule.id in events
@@ -1151,6 +1153,109 @@ mode = "audit"
 id = "persist.logs.install"
 object_class = "persist.logs"
 tags = ["PKG_INSTALL", "ORPHAN_OF"]
+action = "deny"
+mode = "audit"
+
+# Kernel settings that name a program to run. The kernel starts these itself,
+# as root and outside every lineage: the core dump handler, the module loader,
+# the uevent helper ("hotplug" is its older name), the power-off command and
+# the release agent of a version 1 cgroup hierarchy. A binfmt_misc handler
+# runs in place of a program that someone else starts. By name: the
+# kernel makes these files' inodes as they are asked for, others in every
+# mount and container, so a path rule would hold for one mount until the next
+# apply. "/register" is the root of binfmt_misc, "kernel/..." is in
+# /proc/sys/kernel or /sys/kernel. The record means the file was opened for
+# writing; the value is not in it (docs/limitations.md).
+[[object_class]]
+id = "kernel.helper"
+hooks = ["file_write"]
+paths = []
+names = [
+    "kernel/core_pattern",
+    "kernel/modprobe",
+    "kernel/hotplug",
+    "kernel/uevent_helper",
+    "kernel/poweroff_cmd",
+    "/register",
+    "release_agent",
+]
+
+[[rule]]
+id = "kernel.helper.agent"
+object_class = "kernel.helper"
+tags = ["AGENT"]
+action = "deny"
+mode = "audit"
+
+[[rule]]
+id = "kernel.helper.install"
+object_class = "kernel.helper"
+tags = ["PKG_INSTALL", "ORPHAN_OF"]
+action = "deny"
+mode = "audit"
+
+[[rule]]
+id = "kernel.helper.web"
+object_class = "kernel.helper"
+tags = ["WEB_RUNTIME", "WEB_SPAWN"]
+action = "deny"
+mode = "audit"
+
+[[rule]]
+id = "kernel.helper.handoff"
+object_class = "kernel.helper"
+tags = ["HANDOFF"]
+action = "deny"
+mode = "audit"
+
+# What turns SELinux or AppArmor off, or replaces what they enforce, whatever
+# program writes it. SELinux (the root of selinuxfs): "enforce", "load" (a
+# new policy can make any domain permissive) and "disable", which a kernel
+# refuses once a policy is loaded: that record is an attempt. AppArmor:
+# replacing or removing a profile, through securityfs or its own filesystem,
+# and its module parameters ("mode" is complain for every profile). ".load"
+# only adds a profile. A package that ships a policy module or a profile loads
+# it the same way, so installing one from a tagged shell is recorded.
+[[object_class]]
+id = "kernel.mac"
+hooks = ["file_write"]
+paths = []
+names = [
+    "/enforce",
+    "/disable",
+    "/load",
+    "apparmor/.replace",
+    "apparmor/.remove",
+    ".policy/.replace",
+    ".policy/.remove",
+    "apparmor/parameters/",
+]
+
+[[rule]]
+id = "kernel.mac.agent"
+object_class = "kernel.mac"
+tags = ["AGENT"]
+action = "deny"
+mode = "audit"
+
+[[rule]]
+id = "kernel.mac.install"
+object_class = "kernel.mac"
+tags = ["PKG_INSTALL", "ORPHAN_OF"]
+action = "deny"
+mode = "audit"
+
+[[rule]]
+id = "kernel.mac.web"
+object_class = "kernel.mac"
+tags = ["WEB_RUNTIME", "WEB_SPAWN"]
+action = "deny"
+mode = "audit"
+
+[[rule]]
+id = "kernel.mac.handoff"
+object_class = "kernel.mac"
+tags = ["HANDOFF"]
 action = "deny"
 mode = "audit"
 

@@ -134,7 +134,8 @@ fn suffix_hit(c: &CompiledPolicy, word: u32, name: &str) -> bool {
     })
 }
 
-/// The class whose `names` hold `path` (absolute), for a file no class holds
+/// The class whose `names` hold `path` (absolute; for a `/file` entry, from the
+/// root of the file's own filesystem), for a file no class holds
 /// by its inode, its directory's or an absent file's name: the kernel looks
 /// `names` up last, and only for a write or a change of names. In order, the
 /// name with its directory's name, the name alone, and the directory with
@@ -142,7 +143,11 @@ fn suffix_hit(c: &CompiledPolicy, word: u32, name: &str) -> bool {
 /// class".
 pub fn class_in_any_dir(c: &CompiledPolicy, path: &str) -> Option<u32> {
     let mut up = path.rsplit('/');
-    let mut part = || up.next().unwrap_or("").as_bytes();
+    // The kernel calls the root of a filesystem `/`, and it is its own parent.
+    let mut part = || match up.next() {
+        None | Some("") => b"/".as_slice(),
+        Some(p) => p.as_bytes(),
+    };
     let (name, parent, grandparent) = (part(), part(), part());
     let row = |dev, ino, name: &[u8]| {
         let mut key = NameKey {

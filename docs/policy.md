@@ -6,8 +6,8 @@ rules it ships with.
 The shipped policy is `crates/trueroot/assets/policy.toml`. It is compiled
 into the binary and loaded when `/var/lib/trueroot/policy/active.toml` does
 not exist. It defines object classes (credential files, persistence paths,
-web-app paths) and rules that pair a class with lineage tags. Every rule in
-it is `mode = "audit"`: it records, it never denies.
+web-app paths, kernel settings) and rules that pair a class with lineage
+tags. Every rule in it is `mode = "audit"`: it records, it never denies.
 
 One credential class and one of its rules:
 
@@ -76,8 +76,8 @@ The shipped `AGENT` rules are meant to stay audit-only. A day of audit on a
 real desktop found 65 legitimate lineage, class and opener combinations.
 The `PKG_INSTALL` and `ORPHAN_OF` rules are the enforce-ready part of the
 policy, except `cred.agent-tokens.install`, which could break an agent's own
-installer, and the `persist.repo-*.install` rules, which have had no audit
-period and of which two match an agent whose parent exited. The web-runtime
-rules ship audit-only and are not yet meant to be switched to enforce
-([docs/limitations.md](limitations.md)). The `.handoff` rules match nothing
-yet.
+installer, and the `persist.repo-*.install` and `kernel.*.install` rules,
+which have had no audit period and most of which match an agent whose parent
+exited. The web-runtime rules ship audit-only and are not yet meant to be
+switched to enforce ([docs/limitations.md](limitations.md)). The `.handoff`
+rules match nothing yet.
