@@ -753,8 +753,14 @@ lines (`lineage.burst`). It never denies.
     cover, or that another rule already names, audits nothing. It never
     refuses the policy: `policy check` prints a warning and
     `policy.last_error` names the entry.
-- **The time to load a policy grows with the files its patterns match.**
-  Every match is looked up on disk, also those that then get no row.
+- **The time and memory to load a policy grow with the files on the host.**
+  Every file a wildcard matches is held in memory and looked up on disk,
+  also those that then get no row, and with it the names of everything else
+  in its directory. Of the files a class excludes, no more are held than the
+  map has rows, for each home. The daemon keeps its heartbeat while it loads
+  a policy, so over a restart the policy already in force stays so. After a
+  reboot none is in force until the load ends, and a daemon that reaches its
+  `MemoryMax` meanwhile is killed and starts again.
 - **The default AGENT rules stay audit.** K3 (`docs/spikes/k3.md`, outcome
   (b)) found 65 legitimate agent opens of these classes in one day, so
   `<class>.agent` rules ship in audit for the records and are not
