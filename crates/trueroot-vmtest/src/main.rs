@@ -52,6 +52,8 @@
 //!   `errno <n>` to `file` (`bomb.rs`).
 //! - `helper fork-fail <n> <file>`: `n` forks that fail at the cgroup's
 //!   task limit; writes the count of failures to `file` (`bomb.rs`).
+//! - `helper fork-chain <dir> <stay|leave> <step_us> <max>`: a chain of
+//!   processes that each fork the next (`fork_chain.rs`).
 //! - `helper suffix-race <dir> <rounds>`: two processes on one CPU whose
 //!   names go through a rule's suffix scan (`suffix_race.rs`).
 
@@ -72,6 +74,7 @@ use trueroot_vmtest::soak;
 
 mod bomb;
 mod fim_op;
+mod fork_chain;
 mod suffix_race;
 
 /// How long `expect-tag` waits for the exec to reach the ECS log.
@@ -113,6 +116,7 @@ const USAGE: &str = "usage: trueroot-vmtest run <scenario|all> --distro <leg> [-
                      trueroot-vmtest helper clone-loop <vfork|clone3|thread>\n       \
                      trueroot-vmtest helper fork-probe <file>\n       \
                      trueroot-vmtest helper fork-fail <n> <file>\n       \
+                     trueroot-vmtest helper fork-chain <dir> <stay|leave> <step_us> <max>\n       \
                      trueroot-vmtest helper suffix-race <dir> <rounds>";
 
 fn main() -> ExitCode {
@@ -237,6 +241,9 @@ fn main() -> ExitCode {
         [helper, kind] if helper == "helper" && kind == "fork-bomb" => bomb::cli("fork"),
         [helper, kind, how] if helper == "helper" && kind == "clone-loop" => bomb::cli(how),
         [helper, kind, file] if helper == "helper" && kind == "fork-probe" => bomb::probe(file),
+        [helper, kind, dir, mode, step, max] if helper == "helper" && kind == "fork-chain" => {
+            fork_chain::cli(dir, mode, step, max)
+        }
         [helper, kind, n, file] if helper == "helper" && kind == "fork-fail" => bomb::fail(n, file),
         [helper, kind, dir, rounds] if helper == "helper" && kind == "suffix-race" => {
             suffix_race::cli(dir, rounds)
