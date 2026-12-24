@@ -237,6 +237,7 @@ pub const RUN_ALL: &[&str] = &[
     "crates/trueroot/src/secure.rs",
     "crates/trueroot/src/seed.rs",
     "crates/trueroot/src/sink.rs",
+    "crates/trueroot/src/sink_queue.rs",
     "crates/trueroot/src/status.rs",
     "crates/trueroot/src/store.rs",
     "crates/trueroot/src/task_storage.rs",

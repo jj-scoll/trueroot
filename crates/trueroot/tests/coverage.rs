@@ -1317,10 +1317,11 @@ mod daemon_side {
             dropped_full: 3,
             dropped_closed: 5,
             write_errors: 7,
+            dropped_queue: 11,
             ..EcsStatus::default()
         });
         let snap = snapshot_from_status(&s, (0, 0), vec![], Enforce::Off);
-        assert_eq!(snap.userspace_drops.telemetry, 17);
+        assert_eq!(snap.userspace_drops.telemetry, 28);
         assert_eq!(snap.userspace_drops.alerts, 0);
     }
 

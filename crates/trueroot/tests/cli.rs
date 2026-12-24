@@ -818,6 +818,23 @@ fn status_exit_1_when_ecs_last_write_full() {
 }
 
 #[test]
+fn status_exits_1_when_a_feed_is_stuck() {
+    let stuck = EcsStatus {
+        open: true,
+        stalled: true,
+        dropped_queue: 9,
+        ..EcsStatus::default()
+    };
+    let (c, s) = status_code_with(|st| st.pipeline.ecs = Some(stuck.clone()));
+    assert_eq!(c, 1, "{s}");
+    assert!(s.contains("ecs: STUCK"), "{s}");
+    assert!(s.contains("queue 9"), "{s}");
+    let (c, s) = status_code_with(|st| st.pipeline.forward = Some(stuck.clone()));
+    assert_eq!(c, 1, "{s}");
+    assert!(s.contains("forward: STUCK"), "{s}");
+}
+
+#[test]
 fn status_exits_1_when_forward_closed() {
     let (c, s) = status_code_with(|st| {
         st.pipeline.ecs = Some(EcsStatus {

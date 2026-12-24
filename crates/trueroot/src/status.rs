@@ -17,6 +17,7 @@ use crate::config::{AvMode, AvStrict, Config};
 use crate::detect::SigmaStats;
 use crate::kernel_fix::KernelCheck;
 use crate::sink::EcsStats;
+use crate::sink_queue::STALL_AFTER;
 
 pub const FILE_NAME: &str = "status.json";
 
@@ -121,17 +122,24 @@ pub struct EcsStatus {
     pub dropped_rate: u64,
     pub dropped_full: u64,
     pub dropped_closed: u64,
+    /// Lines that found the feed's queue full while a write was stuck.
+    pub dropped_queue: u64,
     pub write_errors: u64,
+    /// The write under way has not returned for `sink_queue::STALL_AFTER`: a
+    /// frozen file system, or a disk or mount that hangs. The other feeds go
+    /// on.
+    pub stalled: bool,
     /// Secrets masked in command lines; always 0 for `ecs_dir`.
     pub redacted: u64,
 }
 
 impl EcsStatus {
-    /// Events the ECS feed did not get: the four drop counters, summed.
+    /// Events the ECS feed did not get: the five drop counters, summed.
     pub fn dropped(&self) -> u64 {
         self.dropped_rate
             .saturating_add(self.dropped_full)
             .saturating_add(self.dropped_closed)
+            .saturating_add(self.dropped_queue)
             .saturating_add(self.write_errors)
     }
 
@@ -149,6 +157,12 @@ impl EcsStatus {
             dropped_rate: s.dropped_rate.load(Ordering::Relaxed),
             dropped_full: s.dropped_full.load(Ordering::Relaxed),
             dropped_closed: s.dropped_closed.load(Ordering::Relaxed),
+            dropped_queue: s.dropped_queue.load(Ordering::Relaxed),
+            stalled: s
+                .writing_since
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_some_and(|t| t.elapsed() >= STALL_AFTER),
             write_errors: s.write_errors.load(Ordering::Relaxed),
             redacted: s.redacted.load(Ordering::Relaxed),
         }

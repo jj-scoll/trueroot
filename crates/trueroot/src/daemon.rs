@@ -52,6 +52,7 @@ use crate::response::skips::ForkSkips;
 use crate::secure;
 use crate::seed::{self, SeedMaps, SeedProc, SeedRecord, SeedStats};
 use crate::sink::{EcsSink, EcsStats};
+use crate::sink_queue::{QueuedSink, STALL_AFTER};
 use crate::status::{
     CatalogueStatus, EcsStatus, EnforcementStatus, PipelineStatus, ResponseStatus, ScannerStatus,
     SigmaStatus, Status, StatusFile, StoreStatus,
@@ -74,6 +75,10 @@ const LOCK_WAIT: Duration = Duration::from_secs(10);
 
 /// Depth of each hand-off queue in the event pipeline.
 const PIPELINE_QUEUE: usize = 4096;
+
+/// Events that may wait for one file feed: as many as the two pipeline queues
+/// hold, so a short freeze of its file system loses none of them.
+const FEED_QUEUE: usize = 2 * PIPELINE_QUEUE;
 
 /// `--test-alloc-balloon` waits this long before it allocates, so a VM
 /// scenario can count the attached programs while the daemon still lives.
@@ -1201,18 +1206,39 @@ fn start_pipeline(
     // Again now that the ECS sink has created `ecs_dir`: a `forward_dir`
     // that is a symlink to it is only visible once both exist.
     cfg.check()?;
-    let mut sinks: Vec<Box<dyn EventSink + Send>> = vec![Box::new(sink)];
+    // The two file feeds each have a queue and a thread, so that a stuck write
+    // to one stops neither the other nor the store.
+    let ecs = QueuedSink::spawn(
+        "trueroot-ecs",
+        sink,
+        |_| true,
+        ecs_stats.clone(),
+        FEED_QUEUE,
+        STALL_AFTER,
+    )
+    .context("starting the ECS feed's thread")?;
+    let mut sinks: Vec<Box<dyn EventSink + Send>> = vec![Box::new(ecs)];
     // Alerts and coverage only, for a log shipper, so with known secrets
     // masked; like the ECS sink it prepares its directory itself and starts
     // closed if it cannot.
-    let forward_stats = cfg.forward_dir.as_ref().map(|d| {
+    let mut forward_stats = None;
+    if let Some(d) = &cfg.forward_dir {
         let f = EcsSink::new(d, secure::ROOT_UID, clock.clone(), cfg.forward_limits())
             .with_filters(forward::wanted, forward::rate_limited)
             .redacting();
         let stats = f.stats();
+        let f = QueuedSink::spawn(
+            "trueroot-fwd",
+            f,
+            forward::wanted,
+            stats.clone(),
+            FEED_QUEUE,
+            STALL_AFTER,
+        )
+        .context("starting the forward feed's thread")?;
         sinks.push(Box::new(f));
-        stats
-    });
+        forward_stats = Some(stats);
+    }
     if let Some(h) = store {
         sinks.push(Box::new(h));
     }

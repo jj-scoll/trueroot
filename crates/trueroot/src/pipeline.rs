@@ -9,7 +9,10 @@
 //! Both hand-offs are bounded (`SyncSender`), so a slow sink applies
 //! backpressure to the decoder and then to the producer, which must use
 //! `try_send` rather than block the ring buffer: on a full queue it drops and
-//! counts telemetry, and holds alerts (`kernel_maps.rs`). Each sink is independent: one failing does not skip the others.
+//! counts telemetry, and holds alerts (`kernel_maps.rs`). Each sink is
+//! independent: one failing does not skip the others. All are written from
+//! one thread, so a sink that can block belongs behind a
+//! [`crate::sink_queue::QueuedSink`].
 //! Decode drops, sink failures and clock fallbacks are counted in shared
 //! atomics and readable while running via [`Pipeline::stats`].
 

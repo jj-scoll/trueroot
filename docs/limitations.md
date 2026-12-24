@@ -1994,6 +1994,17 @@ A failed sentinel raises `tamper: trace_view_filtered` or
   `dropped_full`. Drop counters alone never change the exit code. While
   the feed is closed the store, the hooks and the heartbeat keep running,
   and `status` keeps exiting 1 until a write succeeds again.
+- **A write that does not return stops that feed only.** On a frozen file
+  system, or a disk or mount that hangs, the ECS file and the forward feed
+  each wait on a thread of their own, behind a queue of 8192 events and room
+  for 1024 alerts more. A slow disk still holds the pipeline back, so that a
+  backlog arrives whole; once the queue is full and one write has taken 2 s,
+  new events are dropped from that feed and counted in its `dropped_queue`
+  (coverage `degraded`). `status` says `STUCK` and exits 1. What is queued is
+  written when the write returns. A stop waits for that too: if the service
+  manager kills the daemon first, the queue is lost and not counted. The event
+  store has its own queue and limits. With the default paths it shares
+  `/var` with the ECS file, so a freeze there stops both.
 
 ## Login user (`user.audit`)
 

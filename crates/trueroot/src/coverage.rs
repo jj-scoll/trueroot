@@ -753,8 +753,8 @@ pub fn snapshot_from_status(
         // refused; `sink_failures` (sink writes
         // that returned an error; the ECS sink counts its own failed writes
         // in `ecs.write_errors` instead); and the ECS sink's counted drops
-        // (rate limit, cap, closed sink, write errors; the store may still
-        // hold those lines). The store's `writer_failures` is not added: a
+        // (rate limit, cap, closed sink, stuck write, write errors; the store
+        // may still hold those lines). The store's `writer_failures` is not added: a
         // panicked batch is already counted in `dropped_*` (store.rs writer
         // loop).
         userspace_drops: UserspaceDrops {
@@ -780,7 +780,8 @@ pub fn snapshot_from_status(
                 ),
             // Kernel alerts the pipeline queue had no room for, alerts the
             // store refused, and alerts the forward feed did not get (rate,
-            // full, closed, write errors; the store may still hold those).
+            // full, closed, stuck write, write errors; the store may still hold
+            // those).
             // Coverage lines are never counted in either; the store has
             // `dropped_coverage` for them, in `status.json` only.
             alerts: status

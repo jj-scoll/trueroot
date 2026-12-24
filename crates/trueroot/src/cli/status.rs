@@ -3,11 +3,11 @@
 //!
 //! Exit 0 when the daemon is alive at T2 with a healthy pipeline, 1 when
 //! alive below T2 or with an unhealthy pipeline (not started, a thread died,
-//! the ECS sink or forward feed closed or out of space, the detection thread
-//! dead, or Sigma rules that failed to load) or with an antivirus scanner
-//! that is configured and not running, 3 when it is not running (no status
-//! file, or its pid is dead). Drop and scanner counters never affect the
-//! exit code.
+//! the ECS sink or forward feed closed, stuck or out of space, the detection
+//! thread dead, or Sigma rules that failed to load) or with an antivirus
+//! scanner that is configured and not running, 3 when it is not running (no
+//! status file, or its pid is dead). Drop and scanner counters never affect
+//! the exit code.
 //!
 //! `--expect-tier` replaces the T2 in that rule: 0 at that tier or better.
 //! It also exits 1 until the daemon's first heartbeat.
@@ -86,11 +86,8 @@ pub fn run(cfg: &Config, json: bool, expect_tier: Option<Tier>) -> u8 {
         ns / 1_000_000_000 > cfg.heartbeat_timeout_s
     });
     let p = &st.pipeline;
-    let ecs_unhealthy = p.ecs.as_ref().is_some_and(|e| !e.open || e.last_write_full);
-    let forward_unhealthy = p
-        .forward
-        .as_ref()
-        .is_some_and(|f| !f.open || f.last_write_full);
+    let ecs_unhealthy = p.ecs.as_ref().is_some_and(feed_unhealthy);
+    let forward_unhealthy = p.forward.as_ref().is_some_and(feed_unhealthy);
     // `sigma` is present exactly when `sigma_rules_dir` is configured.
     let sigma_unhealthy = p
         .sigma
@@ -441,11 +438,21 @@ fn render_sigma(out: &mut String, s: &SigmaStatus) {
     );
 }
 
+/// A JSON-lines feed that is closed, out of space or stuck in a write.
+fn feed_unhealthy(e: &EcsStatus) -> bool {
+    !e.open || e.last_write_full || e.stalled
+}
+
 /// The state line of one JSON-lines feed (`ecs`, `forward`).
 fn render_feed(out: &mut String, name: &str, e: &EcsStatus) {
     let counters = format!(
-        "dropped rate {}, full {}, closed {}, write errors {}; chunks deleted {}",
-        e.dropped_rate, e.dropped_full, e.dropped_closed, e.write_errors, e.chunks_deleted
+        "dropped rate {}, full {}, closed {}, queue {}, write errors {}; chunks deleted {}",
+        e.dropped_rate,
+        e.dropped_full,
+        e.dropped_closed,
+        e.dropped_queue,
+        e.write_errors,
+        e.chunks_deleted
     );
     if !e.open {
         let why = e
@@ -453,6 +460,12 @@ fn render_feed(out: &mut String, name: &str, e: &EcsStatus) {
             .as_deref()
             .map_or("no reason recorded".into(), sanitize);
         let _ = writeln!(out, "{name}: CLOSED: {why}");
+        let _ = writeln!(out, "{name} drops: {counters}");
+    } else if e.stalled {
+        let _ = writeln!(
+            out,
+            "{name}: STUCK: a write to its directory does not return"
+        );
         let _ = writeln!(out, "{name} drops: {counters}");
     } else if e.last_write_full {
         let _ = writeln!(out, "{name}: LAST WRITE FAILED: disk full");

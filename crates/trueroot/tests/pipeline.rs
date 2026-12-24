@@ -20,7 +20,8 @@ use trueroot::entity::EntityCache;
 use trueroot::pipeline::{EventSink, Pipeline, START_DONE, Taps};
 use trueroot::policy_maps::{GenNames, PolicyNames};
 use trueroot::seed::{SeedOrigin, SeedProc, SeedRecord};
-use trueroot::sink::EcsSink;
+use trueroot::sink::{EcsSink, EcsStats};
+use trueroot::sink_queue::{QueuedSink, STALL_AFTER};
 use trueroot_common::{
     AUDIT_UNSET, EventHeader, InodeKey, KIND_EXEC, KIND_EXIT, KIND_FORK, KIND_LAUNCH_GUARD,
     KIND_POLICY_MATCH, KIND_SELF_PROTECTION, RAW_VERSION, RawExec, RawExit, RawFork,
@@ -3490,4 +3491,150 @@ fn write_open_builds_no_event() {
         l.unwrap().reason.as_deref(),
         Some("known_bad_mmap; decode problem: unknown effective value 9")
     );
+}
+
+// ---- a queue of its own for each file feed --------------------------------
+
+/// Notes each event it is given, then waits until the test lets go.
+struct Stuck {
+    seen: Arc<Mutex<Vec<Event>>>,
+    release: std::sync::mpsc::Receiver<()>,
+}
+
+impl EventSink for Stuck {
+    fn write(&mut self, e: &Event) -> std::io::Result<()> {
+        self.seen.lock().unwrap().push(e.clone());
+        // An error means the test dropped the sender: write on.
+        let _ = self.release.recv();
+        Ok(())
+    }
+}
+
+const STALL: Duration = Duration::from_millis(100);
+
+/// True once `ok` holds, false after 5 s.
+fn within_5s(mut ok: impl FnMut() -> bool) -> bool {
+    let end = Instant::now() + Duration::from_secs(5);
+    while !ok() {
+        if Instant::now() > end {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    true
+}
+
+/// A file feed whose write does not return (a frozen or hung file system)
+/// stops neither the other sinks nor the decoder. What its queue has no room
+/// for is counted; the queue keeps room for alerts, and goes out when the
+/// write returns.
+#[test]
+fn a_stuck_sink_stops_only_itself() {
+    let (stuck, others) = (Arc::default(), Arc::new(Mutex::new(Vec::new())));
+    let stats = Arc::new(EcsStats::default());
+    let (hold, release) = std::sync::mpsc::channel();
+    let sink = Stuck {
+        seen: Arc::clone(&stuck),
+        release,
+    };
+    let queued = QueuedSink::spawn("test-feed", sink, |_| true, stats.clone(), 4, STALL).unwrap();
+    let clock = FakeClock::at("2026-11-24T12:00:00Z");
+    let p = Pipeline::start(
+        cache(),
+        vec![Box::new(queued), Box::new(Collect(others.clone()))],
+        clock.clone(),
+        64,
+        None,
+    );
+    let tx = p.raw_sender();
+    for pid in 10..50 {
+        let e = raw_exec(pid, 1, u64::from(pid), 0, 0, "/bin/a", &["a"]);
+        tx.send(bytes_of(&e)).unwrap();
+    }
+    let all = within_5s(|| others.lock().unwrap().len() == 40);
+    let mut alert = sample_events(&clock, 1).remove(0);
+    alert.event.action = "policy_match".into();
+    p.event_sender().send(alert).unwrap();
+    let alert_too = within_5s(|| others.lock().unwrap().len() == 41);
+    let dropped = stats.dropped_queue.load(Ordering::Relaxed);
+    // Let go before any assert: a stop waits for the write.
+    drop(hold);
+    drop(tx);
+    p.shutdown();
+    assert!(all, "the other sink got the events while one was stuck");
+    assert!(alert_too);
+    let stuck = stuck.lock().unwrap();
+    assert_eq!(dropped, 35, "one being written, four queued");
+    assert_eq!(stuck.len(), 6);
+    assert_eq!(stuck[5].event.action, "policy_match");
+}
+
+/// A coverage event is never counted as a drop, on a stuck feed either.
+#[test]
+fn a_stuck_sink_does_not_count_coverage_events() {
+    let stats = Arc::new(EcsStats::default());
+    let (hold, release) = std::sync::mpsc::channel();
+    let sink = Stuck {
+        seen: Arc::default(),
+        release,
+    };
+    let mut q = QueuedSink::spawn("test-feed", sink, |_| true, stats.clone(), 1, STALL).unwrap();
+    let mut e = sample_events(&FakeClock::at("2026-11-24T12:00:00Z"), 1).remove(0);
+    e.event.action = "coverage".into();
+    for _ in 0..1_100 {
+        q.write(&e).unwrap();
+    }
+    assert_eq!(stats.dropped_queue.load(Ordering::Relaxed), 0);
+    e.event.action = "policy_match".into();
+    q.write(&e).unwrap();
+    assert_eq!(stats.dropped_queue.load(Ordering::Relaxed), 1);
+    drop(hold);
+}
+
+/// A sink that is only slow holds the pipeline back, as it always did, and
+/// loses nothing: a backlog at start or stop reaches the file whole.
+#[test]
+fn a_slow_sink_loses_nothing() {
+    struct Slow(Arc<Mutex<Vec<Event>>>);
+    impl EventSink for Slow {
+        fn write(&mut self, e: &Event) -> std::io::Result<()> {
+            std::thread::sleep(Duration::from_millis(1));
+            self.0.lock().unwrap().push(e.clone());
+            Ok(())
+        }
+    }
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let stats = Arc::new(EcsStats::default());
+    let slow = Slow(seen.clone());
+    let stall = Duration::from_secs(10);
+    let queued = QueuedSink::spawn("test-feed", slow, |_| true, stats.clone(), 4, stall).unwrap();
+    let clock = FakeClock::at("2026-11-24T12:00:00Z");
+    let p = Pipeline::start(cache(), vec![Box::new(queued)], clock, 4, None);
+    let tx = p.raw_sender();
+    for pid in 10..210 {
+        let e = raw_exec(pid, 1, u64::from(pid), 0, 0, "/bin/a", &["a"]);
+        tx.send(bytes_of(&e)).unwrap();
+    }
+    drop(tx);
+    p.shutdown();
+    let pids: Vec<u32> = seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|e| e.process.as_ref().unwrap().pid)
+        .collect();
+    assert_eq!(pids, (10..210).collect::<Vec<_>>());
+    assert_eq!(stats.dropped_queue.load(Ordering::Relaxed), 0);
+}
+
+/// The status of a feed says that its write is stuck once that has lasted.
+#[test]
+fn a_write_that_does_not_return_reads_as_stalled() {
+    let stats = EcsStats::default();
+    let stalled = || trueroot::status::EcsStatus::from_stats(&stats).stalled;
+    assert!(!stalled());
+    *stats.writing_since.lock().unwrap() = Some(Instant::now());
+    assert!(!stalled(), "only just begun");
+    *stats.writing_since.lock().unwrap() = Instant::now().checked_sub(STALL_AFTER);
+    assert!(stalled());
 }

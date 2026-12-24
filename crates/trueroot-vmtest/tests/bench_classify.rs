@@ -350,6 +350,8 @@ fn status_structs_are_destructured_exhaustively() {
         dropped_rate: _,
         dropped_full: _,
         dropped_closed: _,
+        dropped_queue: _,
+        stalled: _,
         write_errors: _,
         redacted: _,
     } = EcsStatus::default();

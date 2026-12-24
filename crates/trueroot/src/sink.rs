@@ -95,7 +95,13 @@ pub struct EcsStats {
     pub dropped_rate: AtomicU64,
     pub dropped_full: AtomicU64,
     pub dropped_closed: AtomicU64,
+    /// Lines refused because the queue in front of the sink was full and the
+    /// write under way was stuck (see [`crate::sink_queue::QueuedSink`]).
+    pub dropped_queue: AtomicU64,
     pub write_errors: AtomicU64,
+    /// When the write under way began. `None` between writes, and for a sink
+    /// without a queue.
+    pub writing_since: Mutex<Option<Instant>>,
     /// Secrets masked in the lines written; see [`EcsSink::redacting`].
     pub redacted: AtomicU64,
     /// Why the sink is closed, when it is.
