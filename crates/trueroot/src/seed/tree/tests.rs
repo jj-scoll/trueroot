@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use trueroot_common::{SessionRef, TaskLineage, tags};
 
-use super::super::tests::{AGENT_EXE, NS, PM_EXE, catalogue};
+use super::super::tests::{AGENT_EXE, NS, PM_EXE, WEB_EXE, catalogue};
 use super::super::{EMPTY, SeedStats};
 use super::*;
 
@@ -75,6 +75,7 @@ fn own_tags(exe: &str) -> u32 {
     match exe {
         "agent" => tags::AGENT,
         BUILD => tags::PKG_INSTALL,
+        "web" => tags::WEB_RUNTIME,
         _ => 0,
     }
 }
@@ -171,9 +172,10 @@ impl Sim {
         let start = self.procs[&pid].start;
         let p = self.procs.get_mut(&pid).unwrap();
         p.exe = exe;
-        p.owed |= own_tags(exe);
+        let own = own_tags(exe);
+        p.owed |= own | tags::web_spawn(p.owed, own);
         let mut l = p.lineage.unwrap_or(EMPTY);
-        l.tags |= own_tags(exe);
+        l.tags |= own | tags::web_spawn(l.tags, own);
         if attached && l.tags != 0 {
             let me = SessionRef {
                 root_tgid: pid,
@@ -185,6 +187,9 @@ impl Sim {
             }
             if l.tags & tags::PKG_INSTALL != 0 && l.pkg_session.root_tgid == 0 {
                 l.pkg_session = me;
+            }
+            if l.tags & tags::WEB_RUNTIME != 0 && l.web_session.root_tgid == 0 {
+                l.web_session = me;
             }
             if held < 2 {
                 p.lineage = Some(l);
@@ -342,6 +347,7 @@ impl World for Sim {
             exe: match exe {
                 "agent" => Some(AGENT_EXE),
                 "pm" => Some(PM_EXE),
+                "web" => Some(WEB_EXE),
                 _ => None,
             },
             exe_name: exe.into(),
@@ -815,13 +821,14 @@ fn a_child_the_kernel_tagged_first_still_gets_its_parents_tags() {
 
 /// A shell forks a job and then becomes the agent: the job is not the
 /// agent's. Nor does a job of the agent's shell get the tag of what that
-/// becomes.
+/// becomes, or a job of a web server's shell that of the agent.
 #[test]
 fn a_process_forked_before_its_parent_became_an_agent_is_not_tagged() {
-    for (inherits, becomes) in [(false, "agent"), (true, BUILD)] {
+    for (under, becomes) in [("init", "agent"), ("agent", BUILD), ("web", "agent")] {
         for at in 1..=45 {
             let mut sim = Sim::new();
-            let parent = if inherits { with_agent(&mut sim, 0) } else { 1 };
+            let parent = sim.fork(1);
+            sim.exec(parent, under);
             let sh = sim.fork(parent);
             sim.exec(sh, "sh");
             sim.script = Some(Box::new(move |s, n| {
@@ -831,7 +838,7 @@ fn a_process_forked_before_its_parent_became_an_agent_is_not_tagged() {
                 }
             }));
             sim.run();
-            assert_eq!(sim.wrong(), [], "{becomes}, at {at}");
+            assert_eq!(sim.wrong(), [], "{becomes} under {under}, at {at}");
         }
     }
 }

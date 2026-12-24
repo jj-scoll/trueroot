@@ -580,6 +580,7 @@ mod tests {
     pub(super) const AGENT_EXE: InodeKey = InodeKey { dev: 1, ino: 10 };
     const NODE_EXE: InodeKey = InodeKey { dev: 1, ino: 11 };
     pub(super) const PM_EXE: InodeKey = InodeKey { dev: 1, ino: 12 };
+    pub(super) const WEB_EXE: InodeKey = InodeKey { dev: 1, ino: 13 };
 
     fn entry(id: u32, self_tags: u32, child_tags: u32, class: u32) -> CatalogueEntry {
         CatalogueEntry {
@@ -592,13 +593,15 @@ mod tests {
 
     /// agent (id 1, exe, AGENT); node interpreter (id 0); "cli.js" under
     /// node (id 2, AGENT); lt-pm (id 3, gated: PKG_INSTALL for `install`);
-    /// basename build-script-build (id 4, PKG_INSTALL).
+    /// basename build-script-build (id 4, PKG_INSTALL); web server (id 6,
+    /// exe, WEB_RUNTIME).
     pub(super) fn catalogue() -> ResolvedCatalogue {
         let mut c = ResolvedCatalogue {
             inode: BTreeMap::from([
                 (AGENT_EXE, (entry(1, tags::AGENT, 0, 0), "/a".into())),
                 (NODE_EXE, (entry(0, 0, 0, interp::NODE), "/n".into())),
                 (PM_EXE, (entry(3, 0, 0, 0), "/pm".into())),
+                (WEB_EXE, (entry(6, tags::WEB_RUNTIME, 0, 0), "/web".into())),
             ]),
             ..Default::default()
         };
