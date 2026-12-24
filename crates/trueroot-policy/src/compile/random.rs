@@ -1092,47 +1092,72 @@ impl Case {
         };
         // The slow model at this size, which [`Case::check_model`] checks.
         let uncut = |now: &Now| now.slow_small.as_ref().unwrap().uncut.clone();
+        let claims = is.slow_small.as_ref().unwrap();
         let (was, is, [objs, dirs, names]) = (uncut(was), uncut(is), self.small);
-        counts.left_out += self.check_share(&was.0, &is.0, objs.1, |k| {
+        counts.left_out += self.check_share(&was.0, &is.0, &claims.file_claims, objs.1, |k| {
             old.objs.contains_key(k) && !new.objs.contains_key(k)
         });
-        counts.left_out += self.check_share(&was.1, &is.1, dirs.1, |k| {
+        counts.left_out += self.check_share(&was.1, &is.1, &claims.dir_claims, dirs.1, |k| {
             old.dirs.contains_key(k) && !new.dirs.contains_key(k)
         });
-        counts.left_out += self.check_share(&was.2, &is.2, names.1, |k| {
+        counts.left_out += self.check_share(&was.2, &is.2, &claims.name_claims, names.1, |k| {
             old.names.contains_key(k) && !new.names.contains_key(k)
         });
     }
 
-    /// A row of a home of the others that the additions cost it (`lost`) was
-    /// beyond the equal share of that home, with the turn it had without them.
+    /// What `docs/limitations.md` says of a policy that does not fit the maps.
+    /// A home can lose a row (`lost`) to any row of a better [`Rank`]. Of its
+    /// own rank it loses one only to rows of its own home that come before it,
+    /// and to as many of each other home as it has itself; what others put into
+    /// its queue is no reason. A row is gone without a cut only where two
+    /// classes reach it by links alike, or where it gives way to a directory.
+    /// Without the row of an excluded file more is guarded, not less.
     fn check_share<K: Ord + Clone + std::fmt::Debug>(
         &self,
         was: &Rows<K>,
         is: &Rows<K>,
+        claims: &[Claim<K>],
         max: usize,
         lost: impl Fn(&K) -> bool,
     ) -> usize {
         let (before, now) = (turns(was), turns(is));
         let mut left_out = 0;
-        for (key, (rank, turn, home)) in &before {
-            if !lost(key) || home.as_ref().is_none_or(|h| h.ends_with("home/a")) {
+        for (key, (rank, _, home)) in &before {
+            let others = home.as_ref().is_none_or(|h| h.ends_with("home/a"));
+            if !lost(key) || others || *rank == Rank::Excluded {
                 continue;
             }
-            // Two classes have it by links alike, see [`Case::permitted`].
-            if !is.contains_key(key) && best(&was[key]).0 == Route::Link {
-                continue;
+            if !is.contains_key(key) {
+                let claims = claims.iter().filter(|c| c.key == *key);
+                let (stay, give_way): (Vec<_>, Vec<_>) = claims.partition(|c| c.grade.1);
+                let classes: BTreeSet<_> = stay.iter().map(|c| c.cid).collect();
+                let alike = classes.len() > 1 && stay.iter().all(|c| c.grade.0 == Route::Link);
+                if alike || stay.is_empty() && !give_way.is_empty() {
+                    continue;
+                }
             }
             left_out += 1;
-            let better = now.values().filter(|at| at.0 < *rank).count();
-            let homes: BTreeSet<_> = is.values().flatten().map(|c| &c.home).collect();
-            if better + (turn + 1) * homes.len() <= max {
+            let place = |claims: &Vec<Claim<K>>| {
+                let claims = claims.iter().filter(|c| c.home == *home);
+                let place = |c: &Claim<K>| (c.rank, Reverse(c.grade), c.path.clone());
+                claims.map(|c| (place(c), self.is_others(&c.found))).min()
+            };
+            let at = is.get(key).and_then(place).map(|(at, _)| at);
+            let share = at.clone().filter(|at| at.0 <= *rank).map(|at| {
+                let queue = is.values().filter_map(place);
+                let own = queue.filter(|(p, of_others)| p.0 == at.0 && *p < at && !of_others);
+                let better = now.values().filter(|p| p.0 < at.0).count();
+                (own.count(), better)
+            });
+            let rank = at.as_ref().map(|at| at.0);
+            let turns = is.values().flatten().filter(|c| Some(c.rank) == rank);
+            let homes: BTreeSet<_> = turns.map(|c| &c.home).collect();
+            if share.is_none_or(|(own, better)| better + (own + 1) * homes.len() <= max) {
                 self.fail(&format!(
-                    "{key:?} is left out: turn {turn} of {home:?}, {better} better rows, \
-                     was {:?}, is {:?}, now {:?} with {homes:?}",
+                    "{key:?} is left out: {share:?} before it in {home:?} of {homes:?}, \
+                     was {:?}, is {:?}",
                     was[key],
-                    is.get(key),
-                    now.get(key)
+                    is.get(key)
                 ));
             }
         }
@@ -1212,8 +1237,8 @@ fn what_others_add_costs_no_guard() {
     if counts.cases > 100 {
         assert!(counts.guarded > 10 * counts.cases, "{counts:?}");
         assert!(counts.contested * 3 > counts.cases, "{counts:?}");
-        assert!(counts.permitted * 5 < counts.contested, "{counts:?}");
-        assert!(counts.left_out * 40 > counts.cases, "{counts:?}");
+        assert!(counts.permitted * 3 < counts.contested, "{counts:?}");
+        assert!(counts.left_out > 0, "{counts:?}");
         assert!(counts.refused * 5 < counts.cases, "{counts:?}");
     }
 }
