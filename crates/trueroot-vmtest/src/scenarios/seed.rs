@@ -21,6 +21,7 @@ use super::lineage::{
     AGENT, CATALOGUE, exec_by_pid, install_fixtures, origin_kind, show, spawn_gated, tags,
 };
 use super::loader::{fresh, start_ready};
+use super::prevention::Cover;
 use super::web::mirror_row;
 use super::{Scenario, T2_LEGS};
 use crate::ctx::{Ctx, DaemonGuard, PIN_ROOT, losses_text, wait_until};
@@ -453,33 +454,12 @@ fn set(map: &str, idx: u32) -> Option<bool> {
     Some(slots.get(&idx, 0).ok()? != 0)
 }
 
-/// An empty directory mounted over `/proc/<pid>` until this is dropped.
-struct Cover(String);
-
-impl Cover {
-    fn new(pid: u32) -> Result<Self> {
-        let empty = Path::new(DIR).join("empty");
-        fs::create_dir_all(&empty)?;
-        let on = format!("/proc/{pid}");
-        let st = Command::new("mount")
-            .arg("--bind")
-            .arg(&empty)
-            .arg(&on)
-            .status()?;
-        ensure!(st.success(), "mounting over {on}: {st}");
-        Ok(Self(on))
-    }
-}
-
-impl Drop for Cover {
-    fn drop(&mut self) {
-        let _ = Command::new("umount").args(["-l", &self.0]).status();
-    }
-}
-
 /// A mount over an agent's `/proc/<pid>` hides it from everything that reads
-/// `/proc` by path. Seeding still finds it.
+/// `/proc` by path. Seeding still finds it. Where SELinux refuses the mount,
+/// [`Cover`] turns its enforcement off for that one call; it is on again
+/// before the daemon starts.
 fn seed_sees_a_covered_proc_entry(ctx: &Ctx) -> Result<()> {
+    const EMPTY: &str = "/run/trueroot-seed-test/empty";
     fresh()?;
     install_fixtures()?;
     ctx.install_test_catalogue(CATALOGUE);
@@ -487,7 +467,8 @@ fn seed_sees_a_covered_proc_entry(ctx: &Ctx) -> Result<()> {
     let pid = agent.id();
     sleep(Duration::from_millis(300));
     let started = (|| {
-        let cover = Cover::new(pid)?;
+        fs::create_dir_all(EMPTY)?;
+        let cover = Cover::new(EMPTY, &format!("/proc/{pid}"))?;
         ensure!(
             !Path::new(&format!("/proc/{pid}/stat")).exists(),
             "/proc/{pid} is not covered"

@@ -28,6 +28,7 @@ use crate::bench::workloads::net_storm::{ns_per_run, read_stats_of};
 use crate::ctx::{Ctx, DaemonGuard};
 
 mod daemon;
+pub(super) use daemon::Cover;
 
 pub const SCENARIOS: &[Scenario] = &[
     Scenario {
