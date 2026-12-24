@@ -1542,6 +1542,16 @@ have denied".
   program's fd detaches nothing. The map has room for 256 ids. If one does
   not fit or cannot be read, the log names it, `self_protection.state` is
   `partial` with the reason, and coverage reads `degraded`.
+  - `trueroot status` prints that reason but still exits 0, so `install.sh`
+    accepts such a daemon. A script must read
+    `status.self_protection.state` from `trueroot status --json`.
+  - After a rollback from 0.1.0-rc.4 to 0.1.0-rc.3, reboot. rc.3 writes its
+    ids before it deletes those of rc.4. With the server profile that takes
+    all 256 rows on Fedora (measured) and Ubuntu (computed). If rc.4 was
+    killed or crashed while it still kept the rows of the old links, there
+    are too few on every distro (computed, not run): rc.3 then leaves some
+    or all of its programs and links unguarded at every start until the
+    reboot, and its state still says `enforce`.
 
 - **The bpffs holding the pins: its own mounts only, not yet run on any
   leg.** `sb_umount`, `move_mount` and `sb_mount` refuse, with `EPERM`, a

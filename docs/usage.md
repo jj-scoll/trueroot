@@ -134,6 +134,8 @@ that is turned on is not working: the event pipeline, a feed, the Sigma rules
 or the antivirus scanner. A stock Ubuntu 24.04 host starts at T1, so `status`
 exits 1 there until you [turn on BPF-LSM](requirements.md). It exits 70 when
 the status file cannot be read and 77 when you lack permission to read it.
+It still exits 0 when self-protection is only
+[`partial`](limitations.md#self-protection).
 
 ### Response commands
 
