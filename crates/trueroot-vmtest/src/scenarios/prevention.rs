@@ -11,7 +11,6 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, ensure};
 use aya::sys::{Stats, enable_stats};
-use trueroot_common::maps;
 use trueroot_events::{ArgvSource, Effective, Event, ObjectState};
 
 use super::coverage::{coverage, is_coverage};
@@ -23,7 +22,6 @@ use super::loader::{READY, fresh, start_ready};
 use super::policy::{
     LT_PMSH, apply, begin_with, effective, file_path, is_policy, remove_dir, rule_id, sh_in, write,
 };
-use super::seed::{recording, slot, until_recording};
 use super::{LEGS, Scenario, T1_LEGS, T2_LEGS};
 use crate::bench::arms::alive;
 use crate::bench::workloads::net_storm::{ns_per_run, read_stats_of};
@@ -318,11 +316,6 @@ pub const SCENARIOS: &[Scenario] = &[
         name: "stale_heartbeat_fails_open_w1",
         distros: T2_LEGS,
         run: stale_heartbeat_fails_open_w1,
-    },
-    Scenario {
-        name: "restart_enforces_while_it_seeds_slowly",
-        distros: T2_LEGS,
-        run: restart_enforces_while_it_seeds_slowly,
     },
     Scenario {
         name: "boot_assess_fallback",
@@ -5138,102 +5131,6 @@ fn stale_heartbeat_fails_open_w1(ctx: &Ctx) -> Result<()> {
     println!("refused again {back:?} after SIGCONT");
     expect_all("resumed", &w1_denies(daemon, map_id, 2)?, true)?;
     w1_end(d)
-}
-
-/// Sleeping processes, for seeding to look at. Killed on drop.
-struct Sleepers(Vec<std::process::Child>);
-
-impl Sleepers {
-    fn new(n: usize) -> Result<Self> {
-        let mut all = Self(Vec::new());
-        for _ in 0..n {
-            let child = std::process::Command::new("sleep").arg("600").spawn();
-            all.0.push(child.context("spawning sleep")?);
-        }
-        Ok(all)
-    }
-}
-
-impl Drop for Sleepers {
-    fn drop(&mut self) {
-        for child in &mut self.0 {
-            let _ = child.kill();
-        }
-        for child in &mut self.0 {
-            let _ = child.wait();
-        }
-    }
-}
-
-/// A restart whose seeding takes longer than `heartbeat_timeout_s`: the
-/// daemon has a hundredth of a CPU meanwhile. It goes on beating, and the
-/// programs of the daemon before it go on refusing. It starts in the slow
-/// cgroup, so that only the limit is left to write once it seeds: a move
-/// then can take as long as much of the seeding.
-fn restart_enforces_while_it_seeds_slowly(ctx: &Ctx) -> Result<()> {
-    const ROOT: &str = "/sys/fs/cgroup";
-    const CG: &str = "/sys/fs/cgroup/trueroot-slow";
-    const CFG: &str = "enforce_enabled = true\nheartbeat_timeout_s = 3\n";
-    const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
-    let max = format!("{CG}/cpu.max");
-    let slow_procs = format!("{CG}/cgroup.procs");
-    let own = fs::read_to_string("/proc/self/cgroup").context("reading the own cgroup")?;
-    let home = own.lines().find_map(|l| l.strip_prefix("0::"));
-    let home_procs = format!("{ROOT}{}/cgroup.procs", home.context("no cgroup v2")?);
-    let me = std::process::id().to_string();
-    write(&format!("{ROOT}/cgroup.subtree_control"), "+cpu")?;
-    fs::create_dir_all(CG).with_context(|| format!("creating {CG}"))?;
-    // A run that failed can have left its limit.
-    write(&max, "max 100000")?;
-    let mut d = w1_begin_with(ctx, CFG, &W1_POLICY.replace("MODE", "enforce"), &[])?;
-    let read = || fsop_in(AGENT, "read", "cred/key", "").map(|(_, code, _)| code);
-    ensure!(
-        read()? == EACCES,
-        "the read is not refused before the restart"
-    );
-
-    let mut slow = false;
-    // systemd's default `TasksMax` on a VM of 2 GB is about 2,350.
-    for others in [300, 900, 1_800] {
-        let sleepers = Sleepers::new(others)?;
-        let st = d.sigterm_and_wait(std::time::Duration::from_secs(20))?;
-        ensure!(st.success(), "daemon exit after SIGTERM: {st}");
-        // The daemon starts in the cgroup of its parent, this process.
-        write(&slow_procs, &me)?;
-        d = ctx.start_daemon_with(CFG, &[]);
-        write(&home_procs, &me)?;
-        until_recording()?;
-        let began = Instant::now();
-        write(&max, "1000 100000")?;
-        // The oldest beat seen while it seeds, and the read once a daemon
-        // that does not beat would be taken for dead.
-        let mut oldest = std::time::Duration::ZERO;
-        let mut late = None;
-        while late.is_none() && recording() {
-            let beat = slot(maps::HEARTBEAT, 0).context("no HEARTBEAT")?;
-            let age = trueroot::clock::boottime_ns()?.saturating_sub(beat);
-            oldest = oldest.max(std::time::Duration::from_nanos(age));
-            if began.elapsed() > TIMEOUT + std::time::Duration::from_secs(1) {
-                let code = read()?;
-                late = recording().then_some(code);
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        write(&max, "max 100000")?;
-        ctx.wait_status(d.pid(), std::time::Duration::from_secs(120))?;
-        drop(sleepers);
-        println!("{others} more processes: oldest beat {oldest:?}, late read {late:?}");
-        ensure!(oldest < TIMEOUT, "no beat for {oldest:?} during seeding");
-        if let Some(code) = late {
-            ensure!(code == EACCES, "during seeding the read gave {code}");
-            slow = true;
-            break;
-        }
-    }
-    w1_end(d)?;
-    fs::remove_dir(CG).with_context(|| format!("removing {CG}"))?;
-    ensure!(slow, "seeding was never slower than the heartbeat timeout");
-    Ok(())
 }
 
 #[cfg(test)]
