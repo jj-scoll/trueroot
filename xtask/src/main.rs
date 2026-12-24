@@ -26,7 +26,7 @@ use anyhow::{Context, Result, bail};
 const USAGE: &str = "usage:
   cargo xtask dist [--target x86_64-unknown-linux-musl|aarch64-unknown-linux-musl]
   cargo xtask size [--target x86_64-unknown-linux-musl|aarch64-unknown-linux-musl]
-  cargo xtask vmtest --distro <leg|list|all> [--scenario <name|all>] [--jobs N] [--shards N] [--changed [<base>]] [--keep] [--prebuilt <dir>]
+  cargo xtask vmtest --distro <leg|list|all> [--scenario <name|all>] [--jobs N] [--shards N] [--changed [<base>]] [--keep] [--fast | --prebuilt <dir>]
   cargo xtask bench --distro <leg|list|all> [--workload <name|all|p7|calibration>] [--arms off,audit] [--reps N] [--label <name>] [--keep]
   cargo xtask dogfood-report --host <user@host> [--since 7d] [--ssh-config <path>]
   cargo xtask failure-table-check
@@ -51,6 +51,9 @@ const USAGE: &str = "usage:
   files, can affect; it prints the selection and why. A base that is not
   found (or a shallow clone without it) runs everything.
   vmtest stops each instance after its leg; --keep leaves it running.
+  --fast builds with the `vmtest` profile (Cargo.toml) instead of release: a
+  much quicker rebuild after a small edit, with the same eBPF object. It is for
+  trying a change; CI and `dist` test and ship the release build.
   --prebuilt <dir> stages trueroot and trueroot-vmtest from <dir> instead of
   building them (CI builds them once for every leg).
   size reports SQLite's share of the dist trueroot binary (K-STORE-3); run dist first.
@@ -96,8 +99,8 @@ fn run(args: Vec<String>) -> Result<ExitCode> {
             size::run(flags.take("--target").as_deref())
         }
         "vmtest" => {
-            let keep = rest.iter().any(|a| a == "--keep");
-            let rest: Vec<String> = rest.iter().filter(|a| *a != "--keep").cloned().collect();
+            let (rest, keep) = take_switch(rest, "--keep");
+            let (rest, fast) = take_switch(&rest, "--fast");
             let (rest, changed) = take_changed(&rest);
             let mut flags = Flags::parse(
                 &rest,
@@ -115,14 +118,15 @@ fn run(args: Vec<String>) -> Result<ExitCode> {
             };
             let jobs = count("--jobs", flags.take("--jobs"))?;
             let shards = count("--shards", flags.take("--shards"))?;
-            let prebuilt = flags.take("--prebuilt").map(PathBuf::from);
+            let binaries =
+                vmtest::Binaries::from_flags(flags.take("--prebuilt").map(PathBuf::from), fast)?;
             let failed = vmtest::run(
                 &distro,
                 &scenario,
                 jobs,
                 shards,
                 keep,
-                prebuilt.as_deref(),
+                &binaries,
                 changed.as_deref(),
             )?;
             Ok(if failed {
@@ -206,7 +210,14 @@ fn run(args: Vec<String>) -> Result<ExitCode> {
     }
 }
 
-/// `--flag value` pairs; every flag takes exactly one value.
+/// Removes the valueless `switch` from `args`. Returns the rest and whether it
+/// was there.
+fn take_switch(args: &[String], switch: &str) -> (Vec<String>, bool) {
+    let rest: Vec<String> = args.iter().filter(|a| *a != switch).cloned().collect();
+    let found = rest.len() < args.len();
+    (rest, found)
+}
+
 /// Removes `--changed [<base>]` from `args`: the base is the next argument
 /// unless that is missing or another flag. Returns the rest and the base
 /// (`origin/main` when `--changed` has none).
@@ -223,6 +234,7 @@ fn take_changed(args: &[String]) -> (Vec<String>, Option<String>) {
     )
 }
 
+/// `--flag value` pairs; every flag takes exactly one value.
 struct Flags(Vec<(String, String)>);
 
 impl Flags {
@@ -258,10 +270,25 @@ fn workspace_root() -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use super::take_changed;
+    use super::{take_changed, take_switch};
 
     fn args(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn a_switch_takes_no_value_and_may_stand_anywhere() {
+        let rest = args(&["--distro", "debian12"]);
+        for with in [
+            &["--fast", "--distro", "debian12"][..],
+            &["--distro", "debian12", "--fast"][..],
+        ] {
+            assert_eq!(take_switch(&args(with), "--fast"), (rest.clone(), true));
+        }
+        assert_eq!(take_switch(&rest, "--fast"), (rest.clone(), false));
+        // Another switch is not taken for it.
+        let keep = args(&["--keep"]);
+        assert_eq!(take_switch(&keep, "--fast"), (keep.clone(), false));
     }
 
     #[test]

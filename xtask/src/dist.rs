@@ -37,9 +37,32 @@ pub fn host_target() -> Result<&'static str> {
 /// its symbols from this file instead.
 pub const UNSTRIPPED: &str = "trueroot.unstripped";
 
+/// [`Profile::VmTest`] in Cargo.toml, and the directory cargo gives it.
+const VMTEST_PROFILE: &str = "vmtest";
+
+/// The cargo profile a static build uses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Profile {
+    /// Everything that is shipped, and what CI tests.
+    Release,
+    /// `cargo xtask vmtest --fast`: `[profile.vmtest]` in Cargo.toml.
+    VmTest,
+}
+
+impl Profile {
+    /// `target/<target>/<profile>/`, where cargo leaves the binaries.
+    pub fn dir(self, target: &str) -> PathBuf {
+        let dir = match self {
+            Self::Release => "release",
+            Self::VmTest => VMTEST_PROFILE,
+        };
+        workspace_root().join("target").join(target).join(dir)
+    }
+}
+
 /// `target/<target>/release/`, where [`build`] leaves the binaries.
 pub fn release_dir(target: &str) -> PathBuf {
-    workspace_root().join("target").join(target).join("release")
+    Profile::Release.dir(target)
 }
 
 /// Builds every package in [`PACKAGES`] for `target` into
@@ -57,12 +80,21 @@ pub fn build(target: &str, vm_tests: bool) -> Result<()> {
     // The same link with stripping off, kept aside. It goes first so that the
     // shipped build below is what is left at `release/trueroot`.
     eprintln!("xtask: building {kind}trueroot (unstripped) for {target}");
-    zigbuild(target, &["trueroot"], true, vm_tests)?;
+    zigbuild(target, &["trueroot"], Profile::Release, true, vm_tests)?;
     std::fs::copy(release.join("trueroot"), release.join(UNSTRIPPED))
         .with_context(|| format!("copying the unstripped binary to {UNSTRIPPED}"))?;
 
     eprintln!("xtask: building {kind}{PACKAGES:?} for {target}");
-    zigbuild(target, PACKAGES, false, vm_tests)
+    zigbuild(target, PACKAGES, Profile::Release, false, vm_tests)
+}
+
+/// The VM test build of [`PACKAGES`] with the quick `vmtest` profile, into
+/// [`Profile::VmTest`]'s directory. No [`UNSTRIPPED`] twin: nothing in a VM
+/// run reads it. The eBPF object is the one [`build`] makes: aya-build
+/// compiles it with `--release` whatever profile the daemon gets.
+pub fn build_fast(target: &str) -> Result<()> {
+    eprintln!("xtask: building the fast VM test build of {PACKAGES:?} for {target}");
+    zigbuild(target, PACKAGES, Profile::VmTest, false, true)
 }
 
 /// What is wrong with the allocators in a binary with these symbols: jemalloc
@@ -101,17 +133,38 @@ pub fn check_allocator(target: &str) -> Result<()> {
     Ok(())
 }
 
-fn zigbuild(target: &str, packages: &[&str], keep_symbols: bool, vm_tests: bool) -> Result<()> {
+fn zigbuild_args<'a>(
+    target: &'a str,
+    packages: &[&'a str],
+    profile: Profile,
+    vm_tests: bool,
+) -> Vec<&'a str> {
+    let mut args = vec!["zigbuild"];
+    match profile {
+        Profile::Release => args.push("--release"),
+        Profile::VmTest => args.extend(["--profile", VMTEST_PROFILE]),
+    }
+    args.extend(["--target", target]);
+    for p in packages {
+        args.extend(["--package", p]);
+    }
+    if vm_tests {
+        args.extend(["--features", "trueroot/vm-tests"]);
+    }
+    args
+}
+
+fn zigbuild(
+    target: &str,
+    packages: &[&str],
+    profile: Profile,
+    keep_symbols: bool,
+    vm_tests: bool,
+) -> Result<()> {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
     let mut cmd = Command::new(cargo);
     cmd.current_dir(workspace_root())
-        .args(["zigbuild", "--release", "--target", target]);
-    for p in packages {
-        cmd.args(["--package", p]);
-    }
-    if vm_tests {
-        cmd.args(["--features", "trueroot/vm-tests"]);
-    }
+        .args(zigbuild_args(target, packages, profile, vm_tests));
     // jemalloc fixes its page size at build time and fails at start on a
     // kernel with larger pages. arm64 kernels use 4, 16 or 64 KiB; 64 KiB
     // (2^16) runs on all three.
@@ -134,7 +187,37 @@ fn zigbuild(target: &str, packages: &[&str], keep_symbols: bool, vm_tests: bool)
 
 #[cfg(test)]
 mod tests {
-    use super::allocator_faults;
+    use super::{Profile, allocator_faults, zigbuild_args};
+
+    const T: &str = "x86_64-unknown-linux-musl";
+
+    #[test]
+    fn release_is_what_dist_and_a_plain_vmtest_build() {
+        assert_eq!(
+            zigbuild_args(T, &["trueroot"], Profile::Release, false),
+            [
+                "zigbuild",
+                "--release",
+                "--target",
+                T,
+                "--package",
+                "trueroot"
+            ]
+        );
+        assert_eq!(
+            zigbuild_args(T, &["trueroot"], Profile::Release, true)[6..],
+            ["--features", "trueroot/vm-tests"]
+        );
+    }
+
+    #[test]
+    fn a_fast_build_uses_the_vmtest_profile_and_its_directory() {
+        let args = zigbuild_args(T, &["trueroot"], Profile::VmTest, true);
+        assert_eq!(args[..3], ["zigbuild", "--profile", "vmtest"]);
+        assert!(!args.contains(&"--release"), "{args:?}");
+        assert!(Profile::VmTest.dir(T).ends_with(format!("{T}/vmtest")));
+        assert!(Profile::Release.dir(T).ends_with(format!("{T}/release")));
+    }
 
     /// Allocator symbols of the static build, as `nm` lists them.
     const JEMALLOC: &[&str] = &["malloc", "free", "realloc", "sdallocx"];

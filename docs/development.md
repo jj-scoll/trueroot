@@ -32,7 +32,15 @@ which the dev shell provides:
 ```sh
 nix develop -c cargo xtask vmtest --distro ubuntu2404 --scenario all
 nix develop -c cargo xtask vmtest --distro all --changed   # only scenarios the diff can affect
+nix develop -c cargo xtask vmtest --distro fedora --scenario <name> --fast   # quick rebuild, see below
 nix flake check -L                                         # the NixOS VM test
 ```
+
+`--fast` builds with the `vmtest` profile in `Cargo.toml` (incremental, little
+optimisation) instead of `release`, so a rebuild after a small edit takes a
+fraction of the time. The eBPF object is the same one: its build always uses
+`release`. Use it to try a change, then run the scenarios without it: CI tests the
+release build, which is what is shipped, and a slower daemon can hide or cause a
+timing failure.
 
 Run `cargo xtask` with no arguments for the full usage, including `bench`.
