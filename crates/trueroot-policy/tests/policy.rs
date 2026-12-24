@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use trueroot_common::fsid::{self, Mounts, encode_kernel_dev};
 use trueroot_common::{
     CLASS_EXCLUDED, CLASS_UNPLACED, DirClass, InodeKey, LaunchCfg, MAX_RULES_PER_CLASS, NameKey,
-    OpenerKey, UNTAGGED_OBJ_MAX, UntaggedEntry, hook_bit, tags,
+    OpenerKey, RULES_MAX, UNTAGGED_OBJ_MAX, UntaggedEntry, hook_bit, tags,
 };
 use trueroot_events::{Mode, Tag};
 use trueroot_policy::{
@@ -6352,7 +6352,12 @@ fn a_policy_too_large_by_itself_is_refused() {
     );
     refused(&src, &r, "OPENERS");
 
-    let many: String = (0..1024)
+    refused(&classes_with_a_rule(1024), &self_resolver(), "RULES");
+}
+
+/// A policy of `n` classes, each with one rule.
+fn classes_with_a_rule(n: usize) -> String {
+    let classes: String = (0..n)
         .map(|i| {
             format!(
                 "[[object_class]]\nid = \"c{i}\"\nhook = \"file_open\"\npaths = [\"/c{i}\"]\n\
@@ -6361,7 +6366,37 @@ fn a_policy_too_large_by_itself_is_refused() {
             )
         })
         .collect();
-    refused(&format!("version = 1\n{many}"), &self_resolver(), "RULES");
+    format!("version = 1\n{classes}")
+}
+
+/// The daemon adds the rows of both built-in classes to `RULES`; `policy
+/// check` compiles without them and has to leave them room.
+#[test]
+fn the_built_in_classes_fit_next_to_the_most_classes() {
+    let r = self_resolver();
+    let most = parse_ok(&classes_with_a_rule(RULES_MAX - 2));
+    assert_eq!(compile(&most, &r).unwrap().rules.len(), RULES_MAX - 2);
+    let c = compile_with(&most, &r, &self_paths()).unwrap();
+    assert_eq!(c.rules.len(), RULES_MAX);
+    let ids: BTreeSet<u32> = c.rules.iter().map(|(id, _)| *id).collect();
+    assert_eq!(ids.len(), RULES_MAX);
+    assert!(ids.contains(&CLASS_UNPLACED));
+
+    let more = parse_ok(&classes_with_a_rule(RULES_MAX - 1));
+    for s in [SelfPaths::default(), self_paths()] {
+        match compile_with(&more, &r, &s) {
+            Err(PolicyError::Check(errs)) => assert!(
+                matches!(
+                    errs[..],
+                    [CheckError::TooManyRows { map: "RULES", count, max }]
+                        if count == RULES_MAX - 1 && max == RULES_MAX - 2
+                ),
+                "{errs:?}"
+            ),
+            Err(e) => panic!("{e}"),
+            Ok(c) => panic!("compiled to {} rows of {RULES_MAX}", c.rules.len()),
+        }
+    }
 }
 
 const NAMED_ROWS: usize = 512;

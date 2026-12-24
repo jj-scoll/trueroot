@@ -44,6 +44,10 @@ const NAME_MAX: usize = 31;
 /// compiles without it, refuses what the daemon would.
 const SELF_ROWS: usize = 16;
 
+/// Rows of `RULES` kept for the same reason: those of [`SELF_CLASS`] and
+/// [`UNPLACED_CLASS`].
+const BUILT_IN_RULE_SETS: usize = 2;
+
 /// The maps whose rows files on the host add to, and how many they hold.
 const OBJ_CLASS: (&str, usize) = ("OBJ_CLASS", OBJ_CLASS_MAX);
 const DIR_CLASS: (&str, usize) = ("DIR_CLASS", DIR_CLASS_MAX);
@@ -2243,9 +2247,8 @@ fn compile_to(
             rules: missing_rules,
         });
     }
-    // One of `RULES` is the self class's.
     for (map, count, max) in [
-        ("RULES", sets.len(), RULES_MAX - 1),
+        ("RULES", sets.len(), RULES_MAX - BUILT_IN_RULE_SETS),
         ("OPENERS", openers.len(), openers_max),
     ] {
         if count > max {
