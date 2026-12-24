@@ -644,6 +644,14 @@ fn proc_read(pid: u32, name: &str) -> io::Result<Vec<u8>> {
     }
 }
 
+/// The ids of `pid`'s threads.
+fn proc_threads(pid: u32) -> io::Result<Vec<u32>> {
+    match PROC.get() {
+        Some(proc) => proc.threads(pid),
+        None => Procfs::mounted()?.threads(pid),
+    }
+}
+
 /// The file `pid` runs.
 fn proc_exe(pid: u32) -> io::Result<ExeId> {
     match PROC.get() {
@@ -749,17 +757,28 @@ impl Daemon {
             (Ok((_, got)), Some(want)) if got != want => DaemonState::Dead,
             (Ok(('T', _)), _) => DaemonState::Stopped,
             (Ok(('t', _)), _) => DaemonState::Traced,
-            _ if self.cgroups().first().is_some_and(|d| cgroup::frozen(d)) => {
-                DaemonState::CgroupFrozen
-            }
+            _ if cgroup::frozen(&self.cgroups()) => DaemonState::CgroupFrozen,
             _ => DaemonState::Running,
         }
     }
 
-    /// Its cgroup v2 directories, nearest first; none when unreadable.
+    /// The cgroup v2 directories its threads are in, and those above; none
+    /// when unreadable. One thread can be moved to a cgroup of its own.
     fn cgroups(&self) -> Vec<PathBuf> {
-        let text = proc_read(self.pid, "cgroup").unwrap_or_default();
-        cgroup::dirs(Path::new(NET_CGROUP), &text)
+        let mut all = Vec::new();
+        for tid in proc_threads(self.pid).unwrap_or_default() {
+            let text = proc_read(self.pid, &format!("task/{tid}/cgroup")).unwrap_or_default();
+            for dir in cgroup::dirs(Path::new(NET_CGROUP), &text) {
+                if !all.contains(&dir) {
+                    all.push(dir);
+                }
+            }
+        }
+        // The pid can be another process's by now.
+        if self.exited() {
+            all.clear();
+        }
+        all
     }
 
     /// When the process started, in `CLOCK_BOOTTIME` ns; 0 when unknown.
@@ -872,6 +891,22 @@ mod tests {
         let (state, start) = proc_stat(c.0.id()).unwrap();
         assert!(matches!(state, 'S' | 'R'), "{state}");
         assert_ne!(start, 0);
+    }
+
+    #[test]
+    fn cgroups_are_the_daemons_only_while_it_runs() {
+        let mut c = crate::entity::process_called(b"cgroups");
+        let d = Daemon::parse(&pid_record(c.0.id()).unwrap()).unwrap();
+        let text = fs::read("/proc/self/cgroup").unwrap();
+        let own = cgroup::dirs(Path::new(NET_CGROUP), &text);
+        assert_eq!(d.cgroups(), own);
+        c.0.kill().unwrap();
+        while !d.exited() {
+            std::thread::yield_now();
+        }
+        // Not waited for: its `/proc` entry is still there.
+        assert!(proc_read(d.pid, "cgroup").is_ok());
+        assert!(d.cgroups().is_empty());
     }
 
     #[test]

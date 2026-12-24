@@ -7,7 +7,7 @@
 use std::ffi::{CStr, CString};
 use std::fs::File;
 use std::io::{self, Read};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::MetadataExt;
 
 /// `linux/mount.h`.
@@ -71,6 +71,34 @@ impl Procfs {
         Ok(bytes)
     }
 
+    /// The ids of `pid`'s threads. Read from the descriptor, since std lists
+    /// a directory only by its path.
+    pub fn threads(&self, pid: u32) -> io::Result<Vec<u32>> {
+        let dir = self.at(pid, "task", libc::O_RDONLY | libc::O_DIRECTORY)?;
+        // SAFETY: an open directory; on success the stream owns the
+        // descriptor.
+        let stream = unsafe { libc::fdopendir(dir.as_raw_fd()) };
+        if stream.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let _ = dir.into_raw_fd();
+        let mut tids = Vec::new();
+        loop {
+            // SAFETY: the stream is open until the end of this function.
+            let entry = unsafe { libc::readdir(stream) };
+            if entry.is_null() {
+                break;
+            }
+            // SAFETY: an entry, valid until the next readdir(3), whose name
+            // is NUL-terminated.
+            let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+            tids.extend(name.to_str().ok().and_then(|n| n.parse::<u32>().ok()));
+        }
+        // SAFETY: the stream from above, not used again.
+        unsafe { libc::closedir(stream) };
+        Ok(tids)
+    }
+
     /// The file `pid` runs.
     pub fn exe(&self, pid: u32) -> io::Result<ExeId> {
         let m = self.at(pid, "exe", libc::O_PATH)?.metadata()?;
@@ -118,6 +146,14 @@ mod tests {
         let me = std::process::id();
         let stat = proc.read(me, "stat").unwrap();
         assert!(stat.starts_with(format!("{me} (").as_bytes()));
+        // SAFETY: gettid(2) has no preconditions.
+        let here = unsafe { libc::gettid() }.cast_unsigned();
+        let threads = proc.threads(me).unwrap();
+        assert!(
+            threads.contains(&me) && threads.contains(&here),
+            "{threads:?}, not both {me} and {here}"
+        );
+        assert!(proc.threads(u32::MAX).is_err());
         let exe = std::env::current_exe().unwrap().metadata().unwrap();
         assert_eq!(proc.exe(me).unwrap(), ExeId(exe.dev(), exe.ino()));
         assert_eq!(

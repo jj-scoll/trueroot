@@ -34,9 +34,15 @@ pub fn own_ids() -> Vec<u64> {
         .collect()
 }
 
-/// Whether the cgroup at `dir` is frozen, by itself or from above.
-pub fn frozen(dir: &Path) -> bool {
-    fs::read_to_string(dir.join("cgroup.events")).is_ok_and(|s| s.lines().any(|l| l == "frozen 1"))
+/// Whether one of `dirs` was frozen itself, which stops every task in it and
+/// below. Not `frozen 1` in `cgroup.events`: one task that cannot be frozen
+/// keeps that at 0 while all the others stand still.
+pub fn frozen(dirs: &[PathBuf]) -> bool {
+    dirs.iter().any(|d| is_set(&d.join("cgroup.freeze")))
+}
+
+fn is_set(freeze: &Path) -> bool {
+    fs::read_to_string(freeze).is_ok_and(|s| s.trim() == "1")
 }
 
 /// Thaws each of `dirs` that was frozen itself. Every one is tried; the
@@ -44,7 +50,7 @@ pub fn frozen(dir: &Path) -> bool {
 pub fn thaw(dirs: &[PathBuf]) -> io::Result<()> {
     let mut result = Ok(());
     for file in dirs.iter().map(|d| d.join("cgroup.freeze")) {
-        if fs::read_to_string(&file).is_ok_and(|s| s.trim() == "1") {
+        if is_set(&file) {
             // `and` keeps the first error and still runs the write.
             result = result.and(fs::write(&file, "0"));
         }
@@ -78,12 +84,16 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let (own, above) = (root.path().join("a/b"), root.path().join("a"));
         fs::create_dir_all(&own).unwrap();
-        fs::write(own.join("cgroup.events"), "populated 1\nfrozen 1\n").unwrap();
         fs::write(own.join("cgroup.freeze"), "0\n").unwrap();
-        fs::write(above.join("cgroup.events"), "populated 1\nfrozen 0\n").unwrap();
         fs::write(above.join("cgroup.freeze"), "1\n").unwrap();
-        assert!(frozen(&own) && !frozen(&above) && !frozen(root.path()));
-        thaw(&[own.clone(), above.clone(), root.path().join("gone")]).unwrap();
+        // A task in it that cannot be frozen keeps this at 0.
+        fs::write(own.join("cgroup.events"), "populated 1\nfrozen 0\n").unwrap();
+        let gone = root.path().join("gone");
+        let all = [own.clone(), above.clone(), gone.clone()];
+        assert!(frozen(&all), "frozen from above");
+        assert!(!frozen(&[own.clone(), gone]) && !frozen(&[]));
+        thaw(&all).unwrap();
+        assert!(!frozen(&all));
         let read = |d: &Path| fs::read_to_string(d.join("cgroup.freeze")).unwrap();
         assert_eq!((read(&own), read(&above)), ("0\n".into(), "0".into()));
     }

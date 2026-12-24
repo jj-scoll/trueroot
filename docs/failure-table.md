@@ -10,7 +10,7 @@ outlive its test. Only the rows for later work packages (W2, W5) may say
 |---|---|---|
 | Agent crash (`kill -9`) | Pinned links keep enforcing until `heartbeat_timeout_s`. In-kernel fail-open follows, then the watchdog unpins (loud ERR) | `k1_denials_continue_after_sigkill` |
 | Agent OOM | Same as a crash | `agent_oom_same_as_crash` |
-| Daemon frozen (SIGSTOP, its cgroup, or held by a tracer) | Pinned links keep enforcing until `heartbeat_timeout_s`, then in-kernel fail-open, as after a crash; the daemon is alive, so the watchdog does not unpin. A stopped daemon, or one in a frozen cgroup v2: the next watchdog pass logs an ERROR, writes a coverage event with `tamper: daemon_frozen` to the ECS and forward feeds, thaws the cgroup and sends SIGCONT; stopped again after 3 resumes in 10 minutes, it is killed for a restart, at most once an hour. A traced or hung one is slower (see Notes) | `watchdog_resumes_frozen_daemon` |
+| Daemon frozen (SIGSTOP, its cgroup, or held by a tracer) | Pinned links keep enforcing until `heartbeat_timeout_s`, then in-kernel fail-open, as after a crash; the daemon is alive, so the watchdog does not unpin. A stopped daemon, or one with any thread in a frozen cgroup v2: the next watchdog pass logs an ERROR, writes a coverage event with `tamper: daemon_frozen` to the ECS and forward feeds, thaws the cgroup and sends SIGCONT; stopped again after 3 resumes in 10 minutes, it is killed for a restart, at most once an hour. A traced or hung one is slower (see Notes) | `watchdog_resumes_frozen_daemon` |
 | Daemon crash loop | Restarted for ever, never `failed`: after 1 s at first, up to 15 s between tries (1 s every time before systemd 254). While it is down for longer than `heartbeat_timeout_s`, the crash row | `crash_loop_backs_off` |
 | Ring-buffer overflow | Verdicts unaffected; drops counted; coverage event within one tick | `ringbuf_overflow_emits_coverage` |
 | A kernel alert is raised while the ring buffer is full | Written to a second ring of 1 MiB, `ALERTS`, and delivered in order; the process keeps its tags; coverage degraded for the telemetry lost | `policy_alert_survives_full_ring_tags_kept`, `egress_alert_survives_full_ring` |
@@ -91,18 +91,22 @@ after a suspend.
 
 - *Stopped* (`T`) at both ends of those 3 s: resumed on the first pass,
   however fresh its heartbeat.
-- *Its cgroup v2 frozen* (`frozen 1` in `cgroup.events`), by itself or from
-  above: handled as stopped. The pass writes 0 to each `cgroup.freeze` that
-  reads 1, from the daemon's cgroup up, then sends SIGCONT
-  (`watchdog_thaws_daemon_cgroup`). A freeze of `system.slice` holds the
-  watchdog's own unit too, so no pass undoes that one.
+- *Its cgroup v2 frozen*, or that of one of its threads
+  (`watchdog_thaws_frozen_thread`), by itself or from above: handled as
+  stopped. What counts is `cgroup.freeze`, not `frozen` in `cgroup.events`,
+  which stays 0 while any task there cannot be frozen
+  (`watchdog_thaws_beside_unfreezable`). The pass writes 0 to each
+  `cgroup.freeze` that reads 1, from the threads' cgroups up, then sends
+  SIGCONT (`watchdog_thaws_daemon_cgroup`). So `systemctl freeze trueroot`
+  is undone too: stop the watchdog's timer first. A freeze of `system.slice`
+  holds the watchdog's own unit as well, so no pass undoes that one.
 - *Traced, hung or starved of CPU*, with a heartbeat older than
   `heartbeat_timeout_s` (a traced one also when there is no heartbeat to
   read): an ERROR on every pass and a coverage event at most once a minute
   (`tamper: daemon_frozen` only when traced). After 30 such passes in a row,
-  about 5 minutes, it is killed for a restart, at most once an hour. A cgroup v1 freeze looks
-  like a hang. Only the unit tests of the
-  decision cover this case, not a VM scenario.
+  about 5 minutes, it is killed for a restart, at most once an hour. A cgroup
+  v1 freeze looks like a hang. Only the unit tests of the decision cover this
+  case, not a VM scenario.
 - *Wrong pid file*: when the pid file does not name the process whose pid is
   in the pinned `CONFIG` map, and that process runs trueroot's executable,
   the pass judges that process and reports `tamper: pid_file_wrong`
@@ -169,10 +173,10 @@ an open of its `/proc/<pid>/` or `task/<tid>/` `environ`, `maps`, `smaps`,
 `smaps_rollup`, `numa_maps`, `pagemap` or `auxv`, or of any of its `/proc`
 files for writing (`proc_file_open`, on `file_open`, before the 6.15+
 `CAP_PERFMON` read path), an open for writing of a control file of the
-daemon's cgroup v2, or of one above it except `cgroup.procs`,
-`cgroup.threads` and `cgroup.subtree_control` (`cgroup_file_open`, on
-`file_open`; `daemon_cgroup_guarded`), an unmount, a move or a mount onto the bpffs that
-holds the pins (`sb_umount`, `move_mount`, `sb_mount`), every
+daemon's cgroup v2 or one below it, or of one above it except
+`cgroup.procs`, `cgroup.threads` and `cgroup.subtree_control`
+(`cgroup_file_open`, on `file_open`; `daemon_cgroup_guarded`), an unmount, a
+move or a mount onto the bpffs that holds the pins (`sb_umount`, `move_mount`, `sb_mount`), every
 read-write `BPF_OBJ_GET` of a pin (`bpf`; a read-only or write-only one
 is left to the kernel, which opens a link or program pin only read-write,
 and to `bpf_map`), a new fd for the daemon's links (`bpf`), maps
@@ -190,8 +194,8 @@ or a module autoload such as `ip link add ... type dummy`
 lineage), so it cannot load kernel code that drops events; and, with
 `EACCES`, writes
 and namespace changes to the `trueroot.self` class (the pin root, the state
-directory, the config file, the catalogue, the binary and its unit file,
-and the tracefs `kprobe_events`, `uprobe_events` and `dynamic_events`),
+directory, the run directory, `ecs_dir` and `forward_dir`, the config file,
+the catalogue, the binary and its unit file, and the tracefs `kprobe_events`, `uprobe_events` and `dynamic_events`),
 including a rename over one of those files. Each refusal is a
 `self_protection` or `policy_match` record, except that one process
 repeating the same refusal (same hook, target and detail; for the three

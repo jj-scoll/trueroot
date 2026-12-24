@@ -291,6 +291,16 @@ pub const SCENARIOS: &[Scenario] = &[
         run: daemon::watchdog_thaws_daemon_cgroup,
     },
     Scenario {
+        name: "watchdog_thaws_frozen_thread",
+        distros: &[],
+        run: daemon::watchdog_thaws_frozen_thread,
+    },
+    Scenario {
+        name: "watchdog_thaws_beside_unfreezable",
+        distros: &[],
+        run: daemon::watchdog_thaws_beside_unfreezable,
+    },
+    Scenario {
         name: "watchdog_sees_past_covered_proc",
         distros: &[],
         run: daemon::watchdog_sees_past_covered_proc,

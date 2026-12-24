@@ -3,9 +3,11 @@
 //! of a host where one of them worked.
 
 use std::ffi::CString;
+use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::time::Duration;
 
+use anyhow::bail;
 use trueroot_events::Tamper;
 
 use super::*;
@@ -246,14 +248,34 @@ impl Thaw {
 impl Drop for Thaw {
     fn drop(&mut self) {
         let inner = format!("{CG}/inner");
-        for cg in [CG_OTHER, &inner, CG] {
+        let (a, b) = (format!("{inner}/a"), format!("{inner}/b"));
+        let all = [CG_OTHER, &a, &b, &inner, CG];
+        for cg in all {
             let _ = fs::write(format!("{cg}/cgroup.freeze"), "0");
         }
         let _ = fs::write(format!("{}/cgroup.procs", self.home), self.pid.to_string());
-        for cg in [CG_OTHER, &inner, CG] {
+        for cg in all {
             let _ = fs::remove_dir(cg);
         }
     }
+}
+
+/// Makes `cg`, a cgroup that single threads of the cgroup above can be moved
+/// to.
+fn threaded(cg: &str) -> Result<()> {
+    fs::create_dir(cg)?;
+    fs::write(format!("{cg}/cgroup.type"), "threaded").with_context(|| format!("{cg}: threaded"))
+}
+
+/// The thread of `pid` that is named `name`.
+fn thread_named(pid: u32, name: &str) -> Result<String> {
+    for t in fs::read_dir(format!("/proc/{pid}/task"))? {
+        let t = t?;
+        if fs::read_to_string(t.path().join("comm")).is_ok_and(|c| c.trim() == name) {
+            return Ok(t.file_name().to_string_lossy().into_owned());
+        }
+    }
+    bail!("pid {pid} has no thread {name}")
 }
 
 fn frozen(cg: &str) -> bool {
@@ -328,6 +350,27 @@ pub(super) fn daemon_cgroup_guarded(ctx: &Ctx) -> Result<()> {
     for file in ["freeze", "kill", "max.descendants"] {
         open(format!("{CG}/cgroup.{file}"), true)?;
     }
+    // Two threads, each to a cgroup of its own below: every one of these
+    // cgroups holds a part of the daemon.
+    for (cg, thread) in [("a", "ring-reader"), ("b", "trueroot")] {
+        let cg = format!("{inner}/{cg}");
+        threaded(&cg)?;
+        let tid = thread_named(daemon, thread)?;
+        let (pid, code, err) = sh_in(
+            "/bin/sh",
+            &format!("echo {tid} > {cg}/cgroup.threads; exit $?"),
+        )?;
+        ensure!(code == 0, "moving {thread}: exit {code}: {err}");
+        println!("{thread}: {}", show(&move_record(ctx, pid, "sh", daemon)?));
+    }
+    for file in [
+        "a/cgroup.freeze",
+        "a/cgroup.type",
+        "b/cgroup.freeze",
+        "cgroup.freeze",
+    ] {
+        open(format!("{inner}/{file}"), true)?;
+    }
     // What a container tool in a tagged shell writes above its own cgroups.
     for file in ["procs", "subtree_control", "threads"] {
         open(format!("{CG}/cgroup.{file}"), false)?;
@@ -381,6 +424,125 @@ pub(super) fn watchdog_thaws_daemon_cgroup(ctx: &Ctx) -> Result<()> {
     ensure!(!frozen(&inner) && !frozen(CG), "still frozen");
     drop(thaw);
     sp_end(d)
+}
+
+/// B3. Only the thread that reads the events is frozen, in a cgroup below
+/// the daemon's. The heartbeat, another thread's, goes on.
+pub(super) fn watchdog_thaws_frozen_thread(ctx: &Ctx) -> Result<()> {
+    super::super::loader::remove_file_if_present(Path::new(WATCHDOG_STATE))?;
+    let d = sp_begin(ctx, ENFORCE)?;
+    let thaw = Thaw::new(d.pid())?;
+    let inner = format!("{CG}/inner");
+    fs::create_dir_all(&inner)?;
+    fs::write(format!("{inner}/cgroup.procs"), d.pid().to_string())?;
+    let below = format!("{inner}/a");
+    threaded(&below)?;
+    fs::write(
+        format!("{below}/cgroup.threads"),
+        thread_named(d.pid(), "ring-reader")?,
+    )?;
+    fs::write(format!("{below}/cgroup.freeze"), "1")?;
+    wait_until("the freeze", SOON, || frozen(&below))?;
+    ensure!(!frozen(&inner), "the whole daemon is frozen");
+    one_pass_resumes(ctx, &[Tamper::DaemonFrozen])?;
+    ensure!(!frozen(&below), "still frozen");
+    drop(thaw);
+    sp_end(d)
+}
+
+/// B3. The daemon is moved to a frozen cgroup beside a task that cannot be
+/// frozen, one that waits for a filesystem. The kernel then never reports
+/// the cgroup as frozen, though the daemon is.
+pub(super) fn watchdog_thaws_beside_unfreezable(ctx: &Ctx) -> Result<()> {
+    super::super::loader::remove_file_if_present(Path::new(WATCHDOG_STATE))?;
+    let d = sp_begin(ctx, ENFORCE)?;
+    let thaw = Thaw::new(d.pid())?;
+    fs::create_dir_all(CG_OTHER)?;
+    let stuck = Stuck::new()?;
+    let neighbour = stuck.child.id();
+    fs::write(format!("{CG_OTHER}/cgroup.procs"), neighbour.to_string())?;
+    fs::write(format!("{CG_OTHER}/cgroup.freeze"), "1")?;
+    fs::write(format!("{CG_OTHER}/cgroup.procs"), d.pid().to_string())?;
+    let mut last = beat()?;
+    wait_until(
+        "the heartbeat to stand still",
+        Duration::from_secs(20),
+        || {
+            std::thread::sleep(Duration::from_secs(3));
+            let was = std::mem::replace(&mut last, beat().unwrap_or(0));
+            was == last
+        },
+    )?;
+    ensure!(
+        !frozen(CG_OTHER) && state_in("/proc", neighbour) == Some('D'),
+        "the neighbour was frozen too"
+    );
+    one_pass_resumes(ctx, &[Tamper::DaemonFrozen])?;
+    drop(stuck);
+    drop(thaw);
+    sp_end(d)
+}
+
+/// A process that no freeze can stop: it waits for a FUSE filesystem that
+/// never answers.
+struct Stuck {
+    child: std::process::Child,
+    /// Closing it ends the filesystem, and the wait.
+    fuse: Option<fs::File>,
+}
+
+impl Stuck {
+    const AT: &str = "/run/trueroot-sp-fuse";
+
+    fn new() -> Result<Self> {
+        let _ = std::process::Command::new("modprobe").arg("fuse").status();
+        fs::create_dir_all(Self::AT)?;
+        let fuse = fs::File::options()
+            .read(true)
+            .write(true)
+            .open("/dev/fuse")
+            .context("/dev/fuse")?;
+        let at = CString::new(Self::AT)?;
+        let data = CString::new(format!(
+            "fd={},rootmode=40000,user_id=0,group_id=0",
+            fuse.as_raw_fd()
+        ))?;
+        // SAFETY: NUL-terminated strings that outlive the call.
+        let rc = unsafe {
+            libc::mount(
+                c"trueroot-sp".as_ptr(),
+                at.as_ptr(),
+                c"fuse".as_ptr(),
+                0,
+                data.as_ptr().cast(),
+            )
+        };
+        ensure!(rc == 0, "mount fuse: {}", std::io::Error::last_os_error());
+        let child = std::process::Command::new("ls").arg(Self::AT).spawn()?;
+        let stuck = Self {
+            child,
+            fuse: Some(fuse),
+        };
+        wait_until("the wait for the filesystem", SOON, || {
+            state_in("/proc", stuck.child.id()) == Some('D')
+        })?;
+        Ok(stuck)
+    }
+}
+
+impl Drop for Stuck {
+    fn drop(&mut self) {
+        self.fuse = None;
+        // Its cgroup is still frozen when the scenario failed: only a kill
+        // gets it out, and the wait to an end.
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        if let Ok(at) = CString::new(Self::AT) {
+            // SAFETY: a NUL-terminated string that outlives the call.
+            unsafe { libc::umount2(at.as_ptr(), libc::MNT_DETACH) };
+        }
+        let _ = fs::remove_dir(Self::AT);
+    }
 }
 
 /// B6. Something is mounted over `/proc/<daemon>` and the daemon is stopped:

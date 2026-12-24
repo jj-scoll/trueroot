@@ -779,11 +779,28 @@ fn daemon_cgroup_level(ino: u64) -> Option<u32> {
     None
 }
 
+/// Whether the cgroup directory `dentry` is below the daemon's own cgroup. A
+/// single thread can only be moved to a cgroup there.
+#[inline(always)]
+fn below_daemon_cgroup(mut dentry: u64) -> bool {
+    let own = config(config_idx::DAEMON_CGROUP);
+    let mut up = 0;
+    while own != 0 && up < config_idx::DAEMON_CGROUP_LEVELS {
+        dentry = rd::<u64>(dentry, &OFF_DENTRY_PARENT).unwrap_or(0);
+        let inode = rd::<u64>(dentry, &OFF_DENTRY_INODE).unwrap_or(0);
+        if rd::<u64>(inode, &OFF_INODE_INO) == Some(own) {
+            return true;
+        }
+        up += 1;
+    }
+    false
+}
+
 /// `file_open`: an open for writing of a control file that acts on the
 /// daemon, in its own cgroup or in one above it (a freeze, a kill or a limit
-/// there reaches everything below). Above its own, the files a container
-/// tool writes for its own cgroups stay open to it
-/// ([`self_cgroup::OPEN_ABOVE`]).
+/// there reaches everything below), or on a thread of it, in a cgroup below.
+/// Above its own, the files a container tool writes for its own cgroups stay
+/// open to it ([`self_cgroup::OPEN_ABOVE`]). One below counts as its own.
 ///
 /// # Safety
 /// `file` must be the hook's `struct file *`; LSM program only.
@@ -803,9 +820,11 @@ pub unsafe fn on_cgroup_file_open(file: u64) -> i32 {
     }
     let dentry = rd::<u64>(file, &OFF_FILE_DENTRY).unwrap_or(0);
     let dir = rd::<u64>(dentry, &OFF_DENTRY_PARENT).unwrap_or(0);
-    let dir = rd::<u64>(dir, &OFF_DENTRY_INODE).unwrap_or(0);
-    let Some(level) = daemon_cgroup_level(rd::<u64>(dir, &OFF_INODE_INO).unwrap_or(0)) else {
-        return 0;
+    let inode = rd::<u64>(dir, &OFF_DENTRY_INODE).unwrap_or(0);
+    let level = match daemon_cgroup_level(rd::<u64>(inode, &OFF_INODE_INO).unwrap_or(0)) {
+        Some(level) => level,
+        None if below_daemon_cgroup(dir) => 0,
+        None => return 0,
     };
     let idx = self_cgroup::index(name_key(file));
     if level > 0 && idx != 0 && idx <= self_cgroup::OPEN_ABOVE {
@@ -819,15 +838,16 @@ pub unsafe fn on_cgroup_file_open(file: u64) -> i32 {
     unsafe { verdict(self_hook::CGROUP_FILE_OPEN, d, arg, 0, Rec::Each) }
 }
 
-/// `cgroup_attach_task`: a thread of the daemon was moved to another cgroup.
-/// Its `CONFIG` slots follow, so the guard on the control files does, and
-/// the move is recorded. A tracepoint after the fact refuses nothing. A move
-/// in a v1 hierarchy leaves the v2 cgroup, read here, as it was.
+/// `cgroup_attach_task`: the daemon (`whole`), or one thread of it, was moved
+/// to another cgroup. Its `CONFIG` slots follow the whole daemon, so the
+/// guard on the control files does; a thread's cgroup is below and guarded
+/// there. The move is recorded. A tracepoint after the fact refuses nothing.
+/// A move in a v1 hierarchy leaves the v2 cgroup, read here, as it was.
 ///
 /// # Safety
 /// `p` must be the tracepoint's `struct task_struct *`.
 #[inline(always)]
-pub unsafe fn on_cgroup_move(p: u64) {
+pub unsafe fn on_cgroup_move(p: u64, whole: bool) {
     let d = daemon();
     if d == 0 || tgid_of(p) != d {
         return;
@@ -849,7 +869,9 @@ pub unsafe fn on_cgroup_move(p: u64) {
             // SAFETY: a value of a pinned array map, valid for this run.
             unsafe {
                 moved |= level == 0 && *slot != id;
-                *slot = id;
+                if whole {
+                    *slot = id;
+                }
             }
         }
         kn = parent;

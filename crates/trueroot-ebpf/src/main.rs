@@ -398,8 +398,10 @@ mod programs {
     /// threadgroup)`, which runs in the mover's context after the move.
     #[btf_tracepoint(function = "cgroup_attach_task")]
     pub fn trueroot_spcm(ctx: BtfTracePointContext) -> i32 {
+        // A bool, of which only the low byte is defined.
+        let whole = ctx.arg::<u64>(3) & 0xff != 0;
         // SAFETY: argument 2 is the `struct task_struct *` that moved.
-        unsafe { crate::selfprot::on_cgroup_move(ctx.arg(2)) };
+        unsafe { crate::selfprot::on_cgroup_move(ctx.arg(2), whole) };
         0
     }
 
