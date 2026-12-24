@@ -13,11 +13,11 @@ use aya_ebpf::{
     programs::{SkBuffContext, SockAddrContext},
 };
 use trueroot_common::net::{
-    DnsSockVal, FlowKey, FlowVal, RawNetConn, net_stat, op as net_op, v4_mapped,
+    DnsSockVal, FlowKey, FlowVal, RawNetConn, net_stat, op as net_op, v4_mapped, verdict,
 };
 use trueroot_common::{KIND_NET_CONN, SessionRef};
 
-use crate::events::{fill_header_net, stamp_seq};
+use crate::events::{RingId, fill_header_net, reserve_alert_raw, stamp_seq};
 use crate::maps::{DNS_RESOLVERS, DNS_SOCK, EVENTS, LINEAGE_BY_TGID, NET_FLOWS, NET_STATS};
 
 const IPPROTO_UDP: u8 = 17;
@@ -191,10 +191,22 @@ pub fn on_sock_addr(ctx: &SockAddrContext, family: u8, op: u8) -> i32 {
     };
     let v = crate::egress::evaluate(l.tags, tgid, &l, &daddr, dport, now);
     let ret = if v.deny { 0 } else { 1 };
-    // Not `events::reserve`: that counts a full ring into `DROPS`, and the
-    // net programs count into `NET_STATS` only.
-    let Some(mut e) = EVENTS.reserve_untyped::<RawNetConn>(0) else {
-        count(net_stat::RING_FULL);
+    // Not `events::reserve` or `reserve_alert`: those count a full ring into
+    // `DROPS`, and the net programs count into `NET_STATS` only.
+    let alert = v.verdict == verdict::WOULD_DENY;
+    let room = if alert {
+        reserve_alert_raw::<RawNetConn>()
+    } else {
+        EVENTS
+            .reserve_untyped::<RawNetConn>(0)
+            .map(|e| (e, RingId::Events))
+    };
+    let Some((mut e, ring)) = room else {
+        count(if alert {
+            net_stat::WOULD_DENY_LOST
+        } else {
+            net_stat::RING_FULL
+        });
         return ret;
     };
     let r = e.as_mut_ptr();
@@ -210,7 +222,7 @@ pub fn on_sock_addr(ctx: &SockAddrContext, family: u8, op: u8) -> i32 {
             uid,
             &l,
         );
-        stamp_seq(&raw mut (*r).hdr);
+        stamp_seq(&raw mut (*r).hdr, ring);
         (*r).hdr.ts_boot_ns = now;
         (*r).daddr = daddr;
         (*r).dport = dport;

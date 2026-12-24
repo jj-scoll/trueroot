@@ -35,7 +35,7 @@ use trueroot_common::{
     self_kind, self_proc, self_refuses, self_signal_stops,
 };
 
-use crate::events::{count_drop, fill_header, reserve};
+use crate::events::{count_drop, fill_header, reserve_alert};
 use crate::lineage::{EMPTY, lineage_get};
 use crate::maps::{SELF_IDS, SELF_SEEN, config, enforcing};
 use crate::offsets::{
@@ -258,7 +258,7 @@ impl Act<'_> {
         // The window is consulted before the reserve: a reserved record is
         // stamped with a ring sequence and must be submitted (EDR item 4).
         if let Some(suppressed) = first_in_window(key)
-            && let Some(mut ev) = reserve::<RawSelfProtection>(drop_idx::POLICY_MATCH)
+            && let Some(mut ev) = reserve_alert::<RawSelfProtection>(drop_idx::POLICY_MATCH)
         {
             let r = ev.as_mut_ptr();
             // SAFETY: `r` is the zeroed reservation; `task` is the current

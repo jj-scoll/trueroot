@@ -19,9 +19,9 @@ use trueroot_common::{
     AV_REPORT_INTERVAL_NS, KIND_AV_HIT, RawAvHit, av_config_idx, av_drop_idx, config_idx,
 };
 
-use crate::events::{fill_header, stamp_seq};
+use crate::events::{fill_header, reserve_alert_raw, stamp_seq};
 use crate::lineage::{EMPTY, lineage_get};
-use crate::maps::{AV_CONFIG, AV_DENY, AV_DROPS, EVENTS, config, enforcing};
+use crate::maps::{AV_CONFIG, AV_DENY, AV_DROPS, config, enforcing};
 use crate::offsets::{
     NO_INODE, OFF_DENTRY_NAME, OFF_FILE_DENTRY, OFF_FILE_INODE, OFF_INODE_CTIME_NSEC,
     OFF_INODE_CTIME_SEC, OFF_INODE_SIZE, inode_key, rd,
@@ -101,10 +101,10 @@ pub unsafe fn known_bad(file: u64, kind: u32) -> i32 {
         EFF_STALE
     };
     if report {
-        // Its own reserve: a record the ring has no room for is counted in
-        // `AV_DROPS`, not `DROPS`.
-        match EVENTS.reserve_untyped::<RawAvHit>(0) {
-            Some(mut ev) => {
+        // Not `reserve_alert`: a record neither ring has room for is counted
+        // in `AV_DROPS`, not `DROPS`.
+        match reserve_alert_raw::<RawAvHit>() {
+            Some((mut ev, ring)) => {
                 let r = ev.as_mut_ptr();
                 // SAFETY: no arguments; the current task is valid for the
                 // helper.
@@ -116,7 +116,7 @@ pub unsafe fn known_bad(file: u64, kind: u32) -> i32 {
                 // bytes and valid all-zero; zeroed before the sequence.
                 unsafe {
                     core::ptr::write_bytes(r, 0, 1);
-                    stamp_seq(r.cast());
+                    stamp_seq(r.cast(), ring);
                     fill_header(
                         &raw mut (*r).hdr,
                         KIND_AV_HIT,

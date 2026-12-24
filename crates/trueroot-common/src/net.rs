@@ -8,7 +8,8 @@ use crate::{EventHeader, SessionRef};
 
 /// Index into `NET_STATS` (per-CPU `u64`).
 pub mod net_stat {
-    /// A `RawNetConn` or `RawDnsLearn` the ring buffer had no room for.
+    /// A `RawDnsLearn`, or a `RawNetConn` that no rule would deny, the ring
+    /// buffer had no room for.
     pub const RING_FULL: u32 = 0;
     /// A flow row `NET_FLOWS` had no room for.
     pub const FLOW_FULL: u32 = 1;
@@ -46,7 +47,10 @@ pub mod net_stat {
     /// row: a send on a connected UDP socket that carries a control
     /// message runs the hook this way (#47).
     pub const UDP_SEND_UNSPEC: u32 = 17;
-    pub const LEN: u32 = 18;
+    /// A `RawNetConn` that a rule would deny, and that neither `EVENTS` nor
+    /// `ALERTS` had room for: a lost alert.
+    pub const WOULD_DENY_LOST: u32 = 18;
+    pub const LEN: u32 = 19;
 }
 
 pub const NET_FLOWS_MAX: u32 = 16_384;

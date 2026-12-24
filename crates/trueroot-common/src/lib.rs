@@ -413,6 +413,10 @@ pub mod maps {
     pub const DROPS: &str = "DROPS";
     /// Per-CPU count of records stamped with a ring sequence (EDR item 4).
     pub const SEQ: &str = "SEQ";
+    /// The ring for alerts that `EVENTS` had no room for.
+    pub const ALERTS: &str = "ALERTS";
+    /// `SEQ` for the records in `ALERTS`.
+    pub const ALERT_SEQ: &str = "ALERT_SEQ";
     /// The cross-hook counts, indexed by [`xcount`](super::xcount) (item
     /// 8 C). Shared, not per-CPU.
     pub const XCOUNT: &str = "XCOUNT";
@@ -536,6 +540,8 @@ pub mod maps {
         EVENTS,
         DROPS,
         SEQ,
+        ALERTS,
+        ALERT_SEQ,
         XCOUNT,
         HEARTBEAT,
         CONFIG,
@@ -627,7 +633,8 @@ pub const RAW_VERSION: u16 = 5;
 
 /// The per-CPU ring sequence in `EventHeader.seq` (EDR item 4):
 /// `(cpu << CTR_BITS) | (counter mod 2^CTR_BITS)`. The counter is the
-/// calling CPU's `SEQ[0]` before the record's own increment.
+/// calling CPU's `SEQ[0]` before the record's own increment, or its
+/// `ALERT_SEQ[0]` for a record in `ALERTS`.
 pub mod seq {
     pub const CTR_BITS: u32 = 22;
     pub const CTR_MASK: u32 = (1 << CTR_BITS) - 1;
@@ -645,6 +652,10 @@ pub mod seq {
         (seq >> CTR_BITS, seq & CTR_MASK)
     }
 }
+
+/// Size of the `ALERTS` ring: 1,083 policy matches. Fixed;
+/// `Config::ringbuf_bytes` sizes `EVENTS` only.
+pub const ALERT_RING_BYTES: u32 = 1 << 20;
 
 pub const MAX_RULES_PER_CLASS: usize = 8;
 
@@ -893,7 +904,7 @@ pub struct EventHeader {
     pub ppid: u32,
     pub uid: u32,
     pub euid: u32,
-    /// The ring sequence ([`seq`]); 0 in a record built in userspace, in a
+    /// The sequence in the record's own ring ([`seq`]); 0 in a record built in userspace, in a
     /// DNS answer, and in any record of version 3.
     pub seq: u32,
     pub start_ns: u64,
@@ -1176,7 +1187,7 @@ pub mod av_config_idx {
 
 /// `AV_DROPS` indexes.
 pub mod av_drop_idx {
-    /// A `RawAvHit` the ring buffer had no room for.
+    /// A `RawAvHit` neither ring buffer had room for.
     pub const HIT: u32 = 0;
     /// Reserved: userspace counts a failed `AV_DENY` insert itself.
     pub const DENY_FULL: u32 = 1;

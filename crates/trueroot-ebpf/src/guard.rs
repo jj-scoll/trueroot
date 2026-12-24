@@ -48,7 +48,7 @@ use trueroot_common::{
 
 use crate::ancestry::{AncestryState, ancestry};
 use crate::argv::{JUNK, vr, vw};
-use crate::events::{count_drop, fill_header, reserve};
+use crate::events::{count_drop, fill_header, reserve_alert};
 use crate::lineage::{EMPTY, lineage_get};
 use crate::maps::{
     ARGV_WORK, CATALOGUE_INODE, GUARD_SCRATCH, GUARD_TEST, LAUNCH_CFG_A, LAUNCH_CFG_B, POLICY_SEL,
@@ -584,7 +584,7 @@ unsafe fn decide(exe: InodeKey, guard_mode: u32, sel: u32, w: Option<*mut GuardW
         EFF_STALE
     };
 
-    if let Some(mut ev) = reserve::<RawLaunchGuard>(drop_idx::POLICY_MATCH) {
+    if let Some(mut ev) = reserve_alert::<RawLaunchGuard>(drop_idx::POLICY_MATCH) {
         let r = ev.as_mut_ptr();
         // SAFETY: `r` is the zeroed reservation; `task` is the current task.
         unsafe {

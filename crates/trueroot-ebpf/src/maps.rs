@@ -24,11 +24,12 @@ use trueroot_common::net::{
     NetCtl, RawDnsLearn, net_stat,
 };
 use trueroot_common::{
-    ANY_DIR_MAX, ArgKey, AvDenyEntry, CatalogueEntry, DirClass, EventHeader, ExecScratch, FimWatch,
-    FlagKey, GuardTest, InodeKey, IsoAllowKey, IsolationState, LAUNCH_PARENTS_MAX,
-    LAUNCH_UNITS_MAX, LaunchCfg, NAMED_MAX, NameKey, OpenerKey, RuleSet, SelfId, SelfSeen,
-    SelfSeenKey, SessionMark, SessionRef, TaskLineage, UNTAGGED_OBJ_MAX, UnitKey, UntaggedEntry,
-    WEB_UNITS_MAX, WebUnitKey, av_config_idx, av_drop_idx, config_idx, drop_idx, iso_stat, xcount,
+    ALERT_RING_BYTES, ANY_DIR_MAX, ArgKey, AvDenyEntry, CatalogueEntry, DirClass, EventHeader,
+    ExecScratch, FimWatch, FlagKey, GuardTest, InodeKey, IsoAllowKey, IsolationState,
+    LAUNCH_PARENTS_MAX, LAUNCH_UNITS_MAX, LaunchCfg, NAMED_MAX, NameKey, OpenerKey, RuleSet,
+    SelfId, SelfSeen, SelfSeenKey, SessionMark, SessionRef, TaskLineage, UNTAGGED_OBJ_MAX, UnitKey,
+    UntaggedEntry, WEB_UNITS_MAX, WebUnitKey, av_config_idx, av_drop_idx, config_idx, drop_idx,
+    iso_stat, xcount,
 };
 
 /// Lineage per task (BPF task storage). aya-ebpf 0.3 has no `TaskStorage`
@@ -106,11 +107,21 @@ pub static EVENTS: RingBuf<EventHeader, { 8 << 20 }> = RingBuf::new();
 #[btf_map]
 pub static DROPS: PerCpuArray<u64, { drop_idx::LEN as usize }> = PerCpuArray::new();
 
-/// `SEQ[0]`, per CPU: records this CPU stamped with a ring sequence (EDR
-/// item 4). Incremented only after a successful reserve, so a gap in what
+/// `SEQ[0]`, per CPU: records in `EVENTS` this CPU stamped with a ring
+/// sequence (EDR item 4). Incremented only after a successful reserve, so a gap in what
 /// userspace receives is a record reserved and never delivered.
 #[btf_map]
 pub static SEQ: PerCpuArray<u64, 1> = PerCpuArray::new();
+
+/// Alerts that `EVENTS` had no room for. Fixed size.
+#[btf_map]
+pub static ALERTS: RingBuf<EventHeader, { ALERT_RING_BYTES as usize }> = RingBuf::new();
+
+/// `SEQ` for the records in `ALERTS`. Each ring is checked in its own order:
+/// an alert that overflowed can arrive long after the records of `EVENTS`
+/// stamped around it.
+#[btf_map]
+pub static ALERT_SEQ: PerCpuArray<u64, 1> = PerCpuArray::new();
 
 /// The cross-hook counts, indexed by `xcount` (item 8 C): execs counted on
 /// a BPF trampoline and by the tracepoint program, which userspace

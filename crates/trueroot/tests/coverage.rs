@@ -146,6 +146,45 @@ fn seq_gap_rise_emits_and_degrades() {
     assert!(t.tick(s).is_none(), "the same count is quiet");
 }
 
+/// A connect that a rule would deny is an alert like any policy match. One
+/// that neither ring had room for counts with them, not as lost network
+/// telemetry.
+#[test]
+fn a_lost_egress_alert_is_a_lost_alert() {
+    use trueroot::coverage::{Enforce, snapshot_from_status};
+    use trueroot::status::{Drops, NetKernel, NetStatus, Status};
+    let with = |would_deny_lost: u64| {
+        let status = Status {
+            tier: "T2".into(),
+            drops: Drops {
+                policy_match: 2,
+                ..Drops::default()
+            },
+            net: Some(NetStatus {
+                kernel: NetKernel {
+                    would_deny_lost,
+                    ..NetKernel::default()
+                },
+                ..NetStatus::default()
+            }),
+            ..Status::default()
+        };
+        snapshot_from_status(&status, (0, 0), vec![], Enforce::Off)
+    };
+    let s = with(3);
+    assert_eq!(s.kernel_drops.policy_match, 5);
+    assert_eq!(s.network.unwrap().drops.ring_full, 0);
+
+    let (mut t, clock) = tracker();
+    t.tick(with(3)).expect("the first tick reports");
+    advance(&clock, 1);
+    assert!(t.tick(with(3)).is_none(), "the same count is quiet");
+    advance(&clock, 1);
+    let e = t.tick(with(4)).expect("one more lost alert emits at once");
+    assert_eq!(cov(&e).kernel_drops.policy_match, 6);
+    assert_eq!(cov(&e).status, CoverageStatus::Degraded);
+}
+
 #[test]
 fn emits_every_interval_and_on_changes() {
     let (mut t, clock) = tracker();

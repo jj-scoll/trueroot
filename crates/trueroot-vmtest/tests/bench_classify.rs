@@ -297,6 +297,7 @@ fn status_structs_are_destructured_exhaustively() {
         dns_seen: _,
         udp_connect_unspec: _,
         udp_send_unspec: _,
+        would_deny_lost: _,
     } = NetKernel::default();
     let NetUser {
         unattributed: _,

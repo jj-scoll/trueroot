@@ -31,7 +31,10 @@ use super::net_dns::{
     resolver_on,
 };
 use super::net_flows::{begin, client, field, is, pid_of, tagged};
-use super::policy::{remove_dir, write};
+use super::policy::{
+    RING_PAUSE, RING_PAUSE_ARGS, SMALL_RING, exec_was_refused, fill_ring, in_pause, remove_dir,
+    write,
+};
 use super::{LEGS, Scenario};
 use crate::ctx::{CONFIG_PATH, Ctx};
 
@@ -41,6 +44,14 @@ pub const SCENARIOS: &[Scenario] = &[
         dns_learn_then_connect_allows,
     ),
     s("egress_audit_never_learned", egress_audit_never_learned),
+    s(
+        "egress_alert_survives_full_ring",
+        egress_alert_survives_full_ring,
+    ),
+    s(
+        "egress_alert_overflow_is_counted",
+        egress_alert_overflow_is_counted,
+    ),
     s("egress_first_connect_no_race", egress_first_connect_no_race),
     s(
         "egress_enforce_branch_is_gated",
@@ -84,6 +95,9 @@ const RACE: &str = "race.example.test";
 /// Names per `egress_first_connect_no_race` batch: what the sets hold.
 const BATCH: usize = EGRESS_SETS_MAX * SET_NAMES_MAX - 3;
 const BATCHES: usize = 4;
+/// More would-deny connects than `ALERTS` holds behind a full `EVENTS`:
+/// 1 MiB, or 5,698 records of 184 bytes with the ring's own header.
+const CONNECTS_PAST_ROOM: usize = 7500;
 
 /// A listener on every address that accepts and drops, so any number of
 /// connects complete.
@@ -388,6 +402,103 @@ fn dns_learn_then_connect_allows(ctx: &Ctx) -> Result<()> {
     ensure!(out.contains(HOSTWIDE_IP), "untagged resolve: {out}");
     allowed(ctx, HOSTWIDE_IP, a.port)?;
     wait_grade(ctx, "mixed")?;
+    drop(d);
+    fresh()
+}
+
+/// A connect that a rule would deny, made while the ring is full, is still
+/// reported, through the overflow ring.
+fn egress_alert_survives_full_ring(ctx: &Ctx) -> Result<()> {
+    let d = begin(ctx, &format!("{CFG}{SMALL_RING}"), RING_PAUSE_ARGS)?;
+    let ready = Instant::now();
+    let a = acceptor()?;
+    write_standard(mode::AUDIT, a.port)?;
+    fill_ring(ctx)?;
+    let (pid, ok) = tagged_connect(ctx, UNLEARNED_IP, a.port)?;
+    ensure!(ok, "an audited connect failed");
+    in_pause(ready, RING_PAUSE)?;
+    let e = ctx
+        .wait_event(
+            |e| is_match(e, pid),
+            RING_PAUSE.saturating_sub(ready.elapsed()) + EV,
+        )
+        .context("no egress_match for the connect that met a full ring")?;
+    println!("after the pause: {}", show(&e));
+    exec_was_refused(ctx, pid)?;
+    let s = ctx.status_json()?;
+    ensure!(
+        s["net"]["kernel"]["would_deny_lost"].as_u64() == Some(0)
+            && s["drops"]["seq_gap"].as_u64() == Some(0),
+        "want no lost alert and no gap: net {}, drops {}",
+        s["net"]["kernel"],
+        s["drops"]
+    );
+    drop(d);
+    fresh()
+}
+
+/// Past the room of both rings a would-deny connect is still judged by the
+/// process's tag and still goes through in audit mode. Only its record is
+/// lost, and counted in `would_deny_lost` and nowhere else.
+fn egress_alert_overflow_is_counted(ctx: &Ctx) -> Result<()> {
+    let d = begin(ctx, &format!("{CFG}{SMALL_RING}"), RING_PAUSE_ARGS)?;
+    let ready = Instant::now();
+    let a = acceptor()?;
+    write_standard(mode::AUDIT, a.port)?;
+    fill_ring(ctx)?;
+    let (pid, out) = tagged(
+        ctx,
+        &[
+            "--connect",
+            &format!("{UNLEARNED_IP}:{}", a.port),
+            "--times",
+            &CONNECTS_PAST_ROOM.to_string(),
+        ],
+    )?;
+    ensure!(
+        field(&out, "connect", "ok=")? == CONNECTS_PAST_ROOM as i64,
+        "an audited connect failed: {out}"
+    );
+    in_pause(ready, RING_PAUSE)?;
+
+    let deadline = ready + RING_PAUSE + EV;
+    let (reported, lost, s) = loop {
+        let s = ctx.status_json()?;
+        let lost = s["net"]["kernel"]["would_deny_lost"].as_u64().unwrap_or(0);
+        let reported = ctx.events_matching(|e| is_match(e, pid)).len();
+        if reported + lost as usize >= CONNECTS_PAST_ROOM || Instant::now() >= deadline {
+            break (reported, lost, s);
+        }
+        sleep(Duration::from_millis(500));
+    };
+    println!("{CONNECTS_PAST_ROOM} connects: {reported} reported, {lost} refused by both rings");
+    exec_was_refused(ctx, pid)?;
+    ensure!(
+        lost > 0 && reported + lost as usize == CONNECTS_PAST_ROOM,
+        "want some connects past the room of both rings, and every one reported or counted: \
+         {reported} reported, {lost} counted of {CONNECTS_PAST_ROOM}; net {}",
+        s["net"]["kernel"]
+    );
+    ensure!(
+        s["net"]["kernel"]["ring_full"].as_u64() == Some(0)
+            && s["drops"]["policy_match"].as_u64() == Some(0)
+            && s["drops"]["seq_gap"].as_u64() == Some(0)
+            && s["pipeline"]["queue_dropped_alerts"].as_u64() == Some(0),
+        "want each loss counted once and no gap: net {}, drops {}, pipeline {}",
+        s["net"]["kernel"],
+        s["drops"],
+        s["pipeline"]
+    );
+    ctx.wait_event(
+        |e| {
+            super::coverage::coverage(e).is_some_and(|c| {
+                c.kernel_drops.policy_match == lost
+                    && c.status == trueroot_events::CoverageStatus::Degraded
+            })
+        },
+        EV,
+    )
+    .with_context(|| format!("no degraded coverage event that counts {lost} lost alerts"))?;
     drop(d);
     fresh()
 }

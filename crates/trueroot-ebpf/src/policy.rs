@@ -39,13 +39,13 @@ use trueroot_common::{
     action, config_idx, dirs, drop_idx, hook_bit, mode, suffix,
 };
 
-use crate::events::{count_drop, fill_header, stamp_seq};
+use crate::events::{count_drop, fill_header, reserve_alert_raw, stamp_seq};
 use crate::fim::fim_observe;
 use crate::lineage::{EMPTY, lineage_get};
 use crate::maps::{
-    ANY_DIR_A, ANY_DIR_B, DIR_CLASS_A, DIR_CLASS_B, EVENTS, NAMED_A, NAMED_B, OBJ_CLASS_A,
-    OBJ_CLASS_B, OPENERS_A, OPENERS_B, POLICY_SEL, RULES_A, RULES_B, UNTAGGED_OBJ_A,
-    UNTAGGED_OBJ_B, config, enforcing,
+    ANY_DIR_A, ANY_DIR_B, DIR_CLASS_A, DIR_CLASS_B, NAMED_A, NAMED_B, OBJ_CLASS_A, OBJ_CLASS_B,
+    OPENERS_A, OPENERS_B, POLICY_SEL, RULES_A, RULES_B, UNTAGGED_OBJ_A, UNTAGGED_OBJ_B, config,
+    enforcing,
 };
 use crate::offsets::{
     NO_INODE, OFF_DENTRY_NAME, OFF_DENTRY_PARENT, OFF_FILE_DENTRY, OFF_FILE_FLAGS, OFF_FILE_MODE,
@@ -810,7 +810,7 @@ pub unsafe fn policy_hook(a: &HookArgs, lsm: bool) -> i32 {
         EFF_AUDIT
     };
 
-    if let Some(mut ev) = EVENTS.reserve_untyped::<RawPolicyMatch>(0) {
+    if let Some((mut ev, ring)) = reserve_alert_raw::<RawPolicyMatch>() {
         let r = ev.as_mut_ptr();
         // SAFETY: the reservation is `size_of::<RawPolicyMatch>()` writable
         // bytes, as is `ZERO`; every field is valid all-zero.
@@ -834,7 +834,7 @@ pub unsafe fn policy_hook(a: &HookArgs, lsm: bool) -> i32 {
                 task as u64,
                 &l,
             );
-            stamp_seq(&raw mut (*r).hdr);
+            stamp_seq(&raw mut (*r).hdr, ring);
             (*r).rule_idx = rule_idx;
             (*r).class_id = class;
             (*r).action = act;

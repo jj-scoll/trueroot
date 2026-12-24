@@ -56,6 +56,7 @@ impl NetCounters {
             dns_seen: self.sum(net_stat::DNS_SEEN),
             udp_connect_unspec: self.sum(net_stat::UDP_CONNECT_UNSPEC),
             udp_send_unspec: self.sum(net_stat::UDP_SEND_UNSPEC),
+            would_deny_lost: self.sum(net_stat::WOULD_DENY_LOST),
         }
     }
 }

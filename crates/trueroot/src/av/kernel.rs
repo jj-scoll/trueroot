@@ -294,7 +294,7 @@ impl AvDrops {
         ))
     }
 
-    /// Hit records the ring buffer had no room for.
+    /// Hit records neither ring buffer had room for.
     pub fn hit(&self) -> u64 {
         self.0
             .get(&av_drop_idx::HIT, 0)

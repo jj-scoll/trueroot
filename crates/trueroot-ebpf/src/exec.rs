@@ -46,7 +46,7 @@ use crate::argv::{
     ArgvWork, ExecVars, argv_token, gate_token, read_args, set_arg_key, set_basename_key,
     set_flag_key, set_gate_key, vr, vw,
 };
-use crate::events::{count_drop, current_pid, fill_header, reserve};
+use crate::events::{count_drop, current_pid, fill_header, reserve, reserve_alert};
 use crate::lineage::{is_empty, lineage_get, lineage_store, mirror, orphan_check};
 use crate::maps::{ARGV_WORK, CATALOGUE_ARGV, CATALOGUE_INODE, EXEC_SCRATCH, UNSAFE_FLAGS};
 use crate::offsets::{
@@ -446,7 +446,7 @@ pub unsafe fn on_exec(ctx: &BtfTracePointContext) {
 /// left the inputs in `w.v`; the flag is the key `unsafe_flag` matched).
 #[inline(always)]
 unsafe fn emit_guard(w: *mut ArgvWork, t: u64) {
-    let Some(mut e) = reserve::<RawLaunchGuard>(drop_idx::POLICY_MATCH) else {
+    let Some(mut e) = reserve_alert::<RawLaunchGuard>(drop_idx::POLICY_MATCH) else {
         return;
     };
     let r = e.as_mut_ptr();

@@ -2,8 +2,11 @@
 //!
 //! Every record the kernel reserves carries `(cpu << 22) | counter` in
 //! `EventHeader.seq`, from that CPU's `SEQ[0]`, taken only after the
-//! reserve succeeded ([`trueroot_common::seq`], `events::stamp_seq`). The
-//! ring reader feeds each record's sequence to a [`SeqCheck`] before
+//! reserve succeeded ([`trueroot_common::seq`], `events::stamp_seq`). A
+//! record in the overflow ring for alerts takes it from `ALERT_SEQ` instead,
+//! and each ring has a [`SeqCheck`] of its own: `SEQ` below stands for
+//! either. The
+//! ring reader feeds each record's sequence to its check before
 //! anything can drop it in userspace, so a sequence that never arrives is a
 //! record that was reserved and then discarded (a rootkit's hook on
 //! `bpf_ringbuf_submit`) or edited out of the ring. Each is counted once in
@@ -15,7 +18,7 @@
 //!   interrupted between its reserve and its stamp, and the ring holds back
 //!   everything reserved after it until it submits, so the reordering is a
 //!   few records, far below the window.
-//! - **flush:** every [`CHECK_EVERY`], after the reader drained the ring
+//! - **flush:** every [`CHECK_EVERY`], after the reader drained both rings
 //!   empty, it reads `SEQ` and resolves every CPU up to the *previous*
 //!   check's reading. What was stamped before that reading has had a whole
 //!   interval, and a drain, to arrive; what was stamped since is the
@@ -187,7 +190,7 @@ impl SeqCheck {
         }
         match read() {
             Ok(k) => self.prev = Some(k),
-            Err(e) => log::warn!("ring sequence: reading SEQ: {e}"),
+            Err(e) => log::warn!("ring sequence: {e}"),
         }
     }
 
