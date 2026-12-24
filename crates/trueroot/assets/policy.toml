@@ -1163,9 +1163,11 @@ mode = "audit"
 # runs in place of a program that someone else starts. By name: the
 # kernel makes these files' inodes as they are asked for, others in every
 # mount and container, so a path rule would hold for one mount until the next
-# apply. "/register" is the root of binfmt_misc, "kernel/..." is in
-# /proc/sys/kernel or /sys/kernel. The record means the file was opened for
-# writing; the value is not in it (docs/limitations.md).
+# apply. "/register" is in the root of binfmt_misc, "/release_agent" in that
+# of a cgroup hierarchy, "kernel/..." in /proc/sys/kernel or /sys/kernel. A
+# name with no directory would take the file from a "dir/sub/" entry of
+# another class. The record means the file was opened for writing; the value
+# is not in it (docs/limitations.md).
 [[object_class]]
 id = "kernel.helper"
 hooks = ["file_write"]
@@ -1177,7 +1179,7 @@ names = [
     "kernel/uevent_helper",
     "kernel/poweroff_cmd",
     "/register",
-    "release_agent",
+    "/release_agent",
 ]
 
 [[rule]]

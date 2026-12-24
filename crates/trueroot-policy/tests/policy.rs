@@ -5116,9 +5116,8 @@ fn shipped_policy_records_writes_to_kernel_settings() {
         ("/kernel/uevent_helper", helper),
         // binfmt_misc
         ("/register", helper),
-        // A version 1 cgroup hierarchy: its root, and wherever else.
+        // A version 1 cgroup hierarchy has it in its root only.
         ("/release_agent", helper),
-        ("/docker/release_agent", helper),
         // selinuxfs
         ("/enforce", mac),
         ("/disable", mac),
@@ -5141,6 +5140,7 @@ fn shipped_policy_records_writes_to_kernel_settings() {
         ("/cgroup.procs", None),
         ("/notify_on_release", None),
         ("/r/register", None),
+        ("/r/release_agent", None),
         ("/r/enforce", None),
         ("/r/disable", None),
         ("/r/load", None),
@@ -5179,6 +5179,39 @@ fn shipped_policy_records_writes_to_kernel_settings() {
             assert_eq!(evaluate(&c, cls, tag, ik(9)), Decision::NoMatch, "{id}");
         }
     }
+}
+
+/// The kernel looks a file's own name up before its directory's. So a
+/// setting's name must not match in a directory that another class guards
+/// with a `dir/sub/` entry: the file would leave that class, and its hooks.
+#[test]
+fn shipped_kernel_names_take_no_file_from_another_class() {
+    let p = parse_ok(SHIPPED);
+    let c = compile(&p, &FakeResolver::default()).unwrap();
+    let (kernel, others): (Vec<_>, Vec<_>) = p
+        .object_class
+        .iter()
+        .partition(|o| o.id.starts_with("kernel."));
+    let files: Vec<&str> = kernel
+        .iter()
+        .flat_map(|o| &o.names)
+        .filter_map(|n| n.rsplit('/').next().filter(|f| !f.is_empty()))
+        .collect();
+    let mut checked = 0;
+    for o in others {
+        for dir in o.names.iter().filter(|n| n.ends_with('/')) {
+            for file in &files {
+                let path = format!("/r/{dir}{file}");
+                assert_eq!(
+                    class_in_any_dir(&c, &path),
+                    Some(class_for(&c, &o.id)),
+                    "{path}"
+                );
+                checked += 1;
+            }
+        }
+    }
+    assert!(checked > 0, "no class with a dir/sub/ entry");
 }
 
 /// Every per-repository name the shipped policy lists, what it leaves out,
