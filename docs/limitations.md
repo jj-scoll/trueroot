@@ -738,7 +738,8 @@ lines (`lineage.burst`). It never denies.
     coverage at best, never `enforce`.
   - Both are reported with one count per class and map: as a warning by
     `policy check` and in the daemon's log, in `policy.last_error` and in
-    the class's coverage `reason`. Nothing names the files.
+    the class's coverage `reason`. Nothing names the files. The count can
+    be too high where a file has more than one name.
   - A policy that needs more rows than there are for what only root can
     write is still refused, by `policy check` as by the daemon. 16 rows of
     each of the three maps are kept for trueroot's own files, so that is
@@ -753,14 +754,27 @@ lines (`lineage.burst`). It never denies.
     cover, or that another rule already names, audits nothing. It never
     refuses the policy: `policy check` prints a warning and
     `policy.last_error` names the entry.
-- **The time and memory to load a policy grow with the files on the host.**
-  Every file a wildcard matches is held in memory and looked up on disk,
-  also those that then get no row, and with it the names of everything else
-  in its directory. Of the files a class excludes, no more are held than the
-  map has rows, for each home. The daemon keeps its heartbeat while it loads
-  a policy, so over a restart the policy already in force stays so. After a
-  reboot none is in force until the load ends, and a daemon that reaches its
-  `MemoryMax` meanwhile is killed and starts again.
+- **The time to load a policy grows with the files on the host, without a
+  bound.** Every directory that a wildcard or a directory entry of the
+  policy leads to is read to its end, and most of what matches is looked up
+  on disk.
+  - The daemon keeps its heartbeat while it loads a policy, so over a
+    restart the policy already in force stays so. After a reboot none is in
+    force until the load ends, however long that takes: nothing is denied
+    or recorded by it.
+  - The memory does not grow with the files. Of what a wildcard finds in a
+    home, and of the files a class excludes there, no more is held than the
+    map has rows, for each home and class; the rest is counted. It still
+    grows with the number of homes and classes, with what only root can
+    write, and with a pattern that has a `**` before its last component,
+    which holds the names of all it walks through. The shipped policy has
+    no such pattern.
+  - A daemon that still reaches its `MemoryMax` while it loads is killed,
+    starts again and loads again. With enforcement on, a boot is confirmed
+    only by `boot_assess_good_after_s` of heartbeats after the load. After
+    `boot_assess_max_failed` boots in a row (3 by default) that were not,
+    the daemon only observes until `trueroot enforce rearm`, also once the
+    cause is gone.
 - **The default AGENT rules stay audit.** K3 (`docs/spikes/k3.md`, outcome
   (b)) found 65 legitimate agent opens of these classes in one day, so
   `<class>.agent` rules ship in audit for the records and are not
