@@ -931,6 +931,9 @@ have denied".
   alerts are read from the counters in consecutive coverage reports; what
   was lost before the first report of the window is not known, and the
   daemon's alert counter also counts alerts the forward feed missed.
+  `kernel_drops.policy_match` counts every kernel alert but the antivirus
+  check's, so a lost egress, launch guard or self-protection alert also
+  reads as a lost match.
 - **What clears "complete" besides those.** A rise between reports in
   `kernel_drops.seq_gap` (ring records never delivered), `scratch_miss`
   or `argv_truncated` (an exec decided without all its inputs, so a
@@ -1047,8 +1050,8 @@ have denied".
     of a SIGTERM or SIGINT is delivered before the daemon exits, unless the
     stop runs into a limit (see
     [Records that wait in the ring](#records-that-wait-in-the-ring-at-start)),
-    the sender is over the 32 records above, or the host is overloaded: the
-    ring is full, or the pipeline queue and the room for alerts behind it
+    the sender is over the 32 records above, or the host is overloaded: both
+    rings are full, or the pipeline queue and the room for alerts behind it
     (see [Alerts under load](#alerts-under-load)) are full when the reader
     takes the record just before it sees the stop. That last loss is
     counted, but `status.json` is not written again after a stop, so the
@@ -1321,18 +1324,22 @@ have denied".
 
 ## Ring-buffer loss detection (EDR item 4)
 
-Every record the kernel reserves in `EVENTS` carries a per-CPU sequence in
-`EventHeader.seq` (since `RAW_VERSION` 4): `(cpu << 22) | counter`, from that
-CPU's `SEQ` slot, taken only after the reserve succeeded. The ring reader
-counts a sequence that never arrives in `drops.seq_gap` and raises
-`tamper: ring_gap` on the tick it rises (`ring_gap_detected`). It is
-counted when 16384 later records of the same CPU have arrived, or when a
-check (every 2 s, after a drain that emptied the ring) reaches the `SEQ`
-reading taken at the check before; what was stamped since that reading is
-the in-flight allowance.
+The kernel writes to two ring buffers: `EVENTS`, and `ALERTS`, which takes
+the alerts that `EVENTS` has no room for. Every record it reserves carries a
+per-CPU sequence in `EventHeader.seq` (since `RAW_VERSION` 4):
+`(cpu << 22) | counter`, from that CPU's slot in `SEQ`, or in `ALERT_SEQ` for
+a record in `ALERTS`, taken only after the reserve succeeded. The ring reader
+checks each ring on its own. It counts a sequence that never arrives in
+`drops.seq_gap`, one count for both rings, and raises `tamper: ring_gap` on
+the tick it rises (`ring_gap_detected`). It is
+counted when 16384 later records of the same CPU have arrived in that ring,
+or when a check (every 2 s, after a drain that emptied both rings) reaches
+the `SEQ` or `ALERT_SEQ` reading taken at the check before; what was stamped
+since that reading is the in-flight allowance.
 
 - **A reserve refused outright is not seen as tampering.** A hook that
-  makes `bpf_ringbuf_reserve` return NULL looks like an overflow: an
+  makes `bpf_ringbuf_reserve` return NULL refuses both rings, and looks like
+  an overflow: an
   ordinary `drops.*` count, no sequence consumed, no `ring_gap`. The
   planned check (`ReserveRefused`: `DROPS` rising while the ring is far
   from full) is **not built**: aya 0.16's `RingBuf` exposes only `next()`
@@ -1344,9 +1351,9 @@ the in-flight allowance.
   reserve (`bpf_ringbuf_query(&EVENTS, BPF_RB_AVAIL_DATA)`) and counts a
   refusal with the ring under half full; it is not built either.
 - **The rootkit can rewrite the evidence.** Code that can hook
-  `bpf_ringbuf_submit` can also rewrite `seq` in the record, the `SEQ`
-  map, or the reader's `SEQ` read. The check raises the cost of a quiet
-  discard; it does not prove the absence of one. A program that never
+  `bpf_ringbuf_submit` can also rewrite `seq` in the record, the two
+  sequence maps, or the reader's read of them. The check raises the cost of
+  a quiet discard; it does not prove the absence of one. A program that never
   runs (detached, or its hook bypassed) stamps nothing and is not seen
   here either.
 - **The increment is not atomic.** LLVM at the object's BPF CPU version
@@ -1359,7 +1366,7 @@ the in-flight allowance.
   carry `seq` 0 and the reader skips them.
 - **Detection latency is up to about two checks (4 s)** for a discard
   that no later record of the same CPU exposes, and longer while the
-  reader never sees the ring empty (a check runs only after a drain).
+  reader never sees both rings empty (a check runs only after a drain).
 - **False gaps are possible only past the window.** A record held
   reserved while 16384 later records of its CPU arrive (a program
   preempted that long between reserve and stamp) is counted missing; when
@@ -1377,14 +1384,16 @@ the in-flight allowance.
 The hooks record from the moment they are attached, and the ring reader
 starts only once every program is loaded: seconds later, longer on a busy
 host. What is recorded in between waits in `EVENTS` (`ringbuf_bytes`,
-8 MiB). The reader holds what the pipeline queue has no room for until it
+8 MiB), and alerts that no longer fit there in `ALERTS` (1 MiB, not
+configurable). The reader holds what the pipeline queue has no room for until it
 has caught up once, so a backlog that fits in the ring arrives whole
 (`start_backlog_reaches_the_pipeline`). Still lost at start:
 
 - **What the ring has no room for.** The kernel refuses the record and
-  counts it in `drops.*` by kind. 8 MiB is about 65,000 exits or 7,000
+  counts it in `drops.*` by kind; an alert only when `ALERTS` is full too.
+  8 MiB is about 65,000 exits or 7,000
   execs. A larger `ringbuf_bytes` raises this, and costs memory. Three
-  things count towards the unit's `MemoryMax` (1 GiB): the ring, the records
+  things count towards the unit's `MemoryMax` (1 GiB): the rings, the records
   held from it at start (roughly 1.1 to 1.5 times the ring's size when it
   was full), and the event store's queue, which a large backlog fills (some
   300 MB). By that estimate, not measured with a larger ring, 256 MiB comes
@@ -1403,11 +1412,11 @@ has caught up once, so a backlog that fits in the ring arrives whole
 
 A stop first delivers the records the reader holds, however long that
 takes: seconds for a full ring, longer when the disk is slow. It then
-delivers what is in the ring, the record of the signal that stops the daemon
-among it (`stop_delivers_what_the_ring_holds`). That ends when the ring is
-empty, after one ring's size of records, or 10 s after the reader saw the
-stop, whichever is first, so a host that keeps filling the ring cannot hold
-the stop up. What is left stays in the pinned ring for the next start, and
+delivers what is in the rings, the record of the signal that stops the daemon
+among it (`stop_delivers_what_the_ring_holds`). That ends when both rings are
+empty, after both rings' size of records, or 10 s after the reader saw the
+stop, whichever is first, so a host that keeps filling the rings cannot hold
+the stop up. What is left stays in the pinned rings for the next start, and
 is lost if the pins are removed first (a reboot does that). A stop at any
 time also waits until the event store has written its queue (at most 65,536
 events). If the service manager kills the daemon before all that is done,
@@ -1434,18 +1443,32 @@ holds all it may, and `canary_missing` is not raised.
 
 ## Alerts under load
 
-When the pipeline queue (4096 records) is full, the ring reader drops
-telemetry and holds the kernel's alerts until there is room
-(`policy_alert_survives_full_queue`). Those are policy matches, allowed ones
-too, the records of the launch guard, of self-protection and of the
-antivirus check, and connects that the egress rules would deny. What an
-overload can still do to an alert:
+The kernel's alerts are policy matches, allowed ones too, the records of the
+launch guard, of self-protection and of the antivirus check, and connects
+that the egress rules would deny. Telemetry is dropped before them in two
+places:
 
-- **More than 1 MiB of them**, about 1,000 policy matches, does not fit. The
-  newest are dropped and counted in `pipeline.queue_dropped_alerts` and in
-  the coverage event's `userspace_drops.alerts`
-  (`alerts_past_the_queue_room_are_counted`). A tagged process can use the
-  room up itself, by opening guarded files in a loop while the queue is full.
+- When the ring buffer (`EVENTS`) is full, the kernel writes an alert to a
+  second ring of 1 MiB, `ALERTS`
+  (`policy_alert_survives_full_ring_tags_kept`,
+  `egress_alert_survives_full_ring`). The reader merges the two by time.
+- When the pipeline queue (4096 records) is full, the ring reader drops
+  telemetry and holds alerts until there is room
+  (`policy_alert_survives_full_queue`).
+
+What an overload can still do to an alert:
+
+- **More than 1 MiB of them**, about 1,000 policy matches, fits in neither
+  place. The newest are dropped and counted. A tagged process can use the
+  room up itself, by opening guarded files in a loop during the overload.
+  - Behind a full queue, they count in `pipeline.queue_dropped_alerts` and in
+    the coverage event's `userspace_drops.alerts`
+    (`alerts_past_the_queue_room_are_counted`).
+  - With both rings full, they count in `drops.policy_match`; a connect
+    counts in `net.kernel.would_deny_lost` instead, an antivirus record in
+    `scanner.unscanned.kernel_record_drops`. The coverage event's
+    `kernel_drops.policy_match` is the sum of the first two
+    (`alert_overflow_is_counted`).
 - **A flood of alerts shuts telemetry out.** Records leave in the order they
   came, so while the reader holds an alert it drops all telemetry, from every
   process, and held alerts take each slot that comes free. A process that
@@ -1453,15 +1476,17 @@ overload can still do to an alert:
   runs: no exec (and so no Sigma alert), file change or allowed connect is
   recorded. `pipeline.queue_drops` counts them, and coverage is degraded.
 - **It can name the wrong program.** An alert is named after the last exec
-  record read for its process. If the queue refused that record, a policy
-  match names the program the process ran before, or its parent's if none is
+  record read for its process. If the ring or the queue refused that record,
+  a policy match names the program the process ran before, or its parent's if none is
   known; its rule, tags and pid are right. An
   egress alert is looked up by pid alone, so its program is empty, or that of
-  a former owner of the pid.
-- **A full ring still loses it.** The kernel has no room for the record and
-  counts the loss. A denial holds all the same
-  (`policy_deny_holds_in_full_ring`), and the process keeps its tags
-  (`policy_alert_lost_in_full_ring_tags_kept`).
+  a former owner of the pid. The same can happen, rarely, to an alert that
+  went through `ALERTS`. The two rings are merged by timestamp, so an alert
+  can overtake the exec record it follows when a hook, on any CPU, was
+  interrupted between its reserve and its timestamp, or for more than 10 ms
+  before its commit.
+- **Its loss changes no verdict.** A denial holds with both rings full
+  (`policy_deny_holds_in_full_ring`), and the process keeps its tags.
 - **A Sigma alert may never exist.** Sigma rules are matched in userspace, on
   exec records, which are telemetry. An exec record dropped at the ring or at
   the queue is matched against no rule. Only the lost record is counted.
@@ -2334,8 +2359,9 @@ on executable mappings of a file.
   `av_match` for the same file carries the path. `rule` is absent, and
   the per-entry hit count is kept in the kernel but shown nowhere.
 - **At most one `av_hit` per file per second**, however many mappings are
-  refused; the rest are counted on the entry only. A hit the ring buffer
-  had no room for is counted in `scanner.unscanned.kernel_record_drops`.
+  refused; the rest are counted on the entry only. A hit that
+  neither ring buffer had room for is counted in
+  `scanner.unscanned.kernel_record_drops`.
 - **The hook is attached only while the antivirus is enabled.** With
   `av_enabled = false` (the default) the `av` group is not attached: no
   mapping pays for it, the hook is in neither `hooks_attached` nor

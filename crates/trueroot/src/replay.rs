@@ -732,7 +732,9 @@ pub struct CoveragePoint {
     /// The signatures of the file rules then in force (`coverage.watched`);
     /// empty in a report from a daemon that did not write them.
     pub watched: Vec<String>,
-    /// `kernel_drops.policy_match`: match records the ring buffer refused.
+    /// `kernel_drops.policy_match`: match records neither ring buffer had
+    /// room for, those of the launch guard, of self-protection and of the
+    /// egress rules among them.
     pub kernel_lost: u64,
     /// `userspace_drops.alerts`: alerts the pipeline queue had no room for,
     /// or the store's queue refused.
@@ -759,7 +761,8 @@ pub struct CoveragePoint {
 /// `userspace_drops.alerts`, whose rise can stand for a match that left no
 /// record though the hooks ran:
 ///
-/// - `seq_gap`: ring records reserved and never delivered, of any kind;
+/// - `seq_gap`: records of either ring reserved and never delivered, of any
+///   kind;
 /// - `scratch_miss`, `argv_truncated`: an exec decided without all of its
 ///   inputs, so a process may have gone untagged;
 /// - `tgid_map_full`: a process whose lineage has no mirror row, so a thread

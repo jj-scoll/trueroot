@@ -42,6 +42,9 @@ pub struct HookFailure {
 pub struct KernelDrops {
     pub exec: u64,
     pub exit: u64,
+    /// Alerts neither ring buffer had room for: policy matches, the records
+    /// of the launch guard and of self-protection, and egress alerts, which
+    /// `NET_STATS` counts.
     pub policy_match: u64,
     pub scratch_miss: u64,
     pub tgid_map_full: u64,

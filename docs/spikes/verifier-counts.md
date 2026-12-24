@@ -472,3 +472,37 @@ load.
 | `trueroot_isat1` | 1,440 / 384 / 480 | 1,438 / 424 / 544 | 1,473 / 376 / 480 |
 | `trueroot_iunl` | 1,325 / 384 / 480 | 1,323 / 424 / 544 | 1,355 / 376 / 480 |
 | `trueroot_xtgt` | 1,330 / 384 / 480 | 1,329 / 424 / 544 | 1,363 / 376 / 480 |
+
+## The overflow ring for alerts (`ALERTS`)
+
+A program that raises an alert tries `EVENTS` and then `ALERTS`. The two
+reservations meet in one path that fills the record, so the verifier walks
+that path once per ring. Verified counts, before -> after, by hook, from
+local VM runs on 2026-12-23 (one daemon start each):
+
+| hook | fedora 7.2 | alma9 5.14 | debian12 6.1 | ubuntu2404 6.8 |
+|---|---:|---:|---:|---:|
+| `file_open` | 143,090 -> 159,229 | 111,559 -> 115,747 | 472,920 -> 575,084 | 114,052 -> 118,283 |
+| `bprm_check_security` | 323,127 -> 313,016 | 319,155 -> 305,871 | 374,449 -> 429,574 | 312,093 -> 293,119 |
+| `cgroup_sendmsg6` | 93,136 -> 126,870 | 79,223 -> 80,491 | 401,510 -> 459,372 | 86,362 -> 157,818 |
+| `cgroup_connect6` | 127,376 -> 129,228 | 80,230 -> 82,064 | 414,719 -> 436,767 | 166,023 -> 169,284 |
+| `inode_rename` | 97,460 -> 109,666 | 46,418 -> 49,177 | 342,697 -> 412,319 | 67,331 -> 70,090 |
+| `inode_link` | 97,576 -> 109,574 | 46,102 -> 48,787 | 337,267 -> 405,699 | 64,151 -> 66,836 |
+| `exec_target` | 50,684 -> 63,086 | 24,031 -> 26,652 | 282,537 -> 318,758 | 70,331 -> 73,298 |
+| `proc_file_open` | 3,432 -> 4,915 | 3,473 -> 4,935 | 163,937 -> 282,053 | 3,473 -> 4,935 |
+| `cgroup_connect4` | 125,574 -> 126,926 | 78,791 -> 79,949 | 208,078 -> 240,773 | 164,718 -> 166,611 |
+| `cgroup_sendmsg4` | 92,887 -> 127,280 | 78,888 -> 80,218 | 200,557 -> 240,602 | 86,027 -> 166,536 |
+| `inode_setattr` | 54,796 -> 66,893 | 27,711 -> 30,239 | 196,096 -> 232,459 | 59,832 -> 62,705 |
+| `inode_unlink` | 54,352 -> 66,482 | 27,262 -> 29,828 | 194,687 -> 232,325 | 59,327 -> 62,323 |
+| `inode_create` | 62,050 -> 74,051 | 37,390 -> 40,113 | 135,801 -> 209,787 | 43,533 -> 46,603 |
+| `sched_process_exec` | 158,747 -> 159,885 | 199,409 -> 200,592 | 146,142 -> 147,877 | 155,698 -> 156,881 |
+| `bpf` | 10,547 -> 15,666 | 10,644 -> 15,695 | 44,397 -> 85,062 | 10,644 -> 15,695 |
+| `task_kill` | 4,897 -> 7,033 | 4,766 -> 6,905 | 11,283 -> 21,600 | 4,766 -> 6,905 |
+
+`inode_rmdir`, `inode_setxattr` and `inode_removexattr` are as
+`inode_unlink`, and `inode_mknod`, `inode_mkdir` and `inode_symlink` as
+`inode_create`, each to within two instructions. The other
+self-protection programs stay under 22,000, but for `move_mount` (debian12
+16,598 -> 31,928). The largest program is now debian12's `file_open`, at
+57.5 % of the 1,000,000 limit. The antivirus programs were not loaded in
+these runs.
