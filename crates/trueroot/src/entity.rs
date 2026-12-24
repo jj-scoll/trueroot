@@ -190,6 +190,10 @@ impl Drop for Running {
 }
 
 /// A shell that waits on its input, with `name` as its process name.
+///
+/// `spawn` returns when the child's exec has let go of this process's memory.
+/// The kernel sets the new name a little after that, so until the shell has
+/// said something its name can still be this thread's.
 #[cfg(test)]
 pub(crate) fn process_called(name: &[u8]) -> Running {
     use std::os::unix::ffi::OsStrExt;
@@ -200,11 +204,14 @@ pub(crate) fn process_called(name: &[u8]) -> Running {
         .map(|d| d.join("sh"))
         .find(|p| p.exists());
     std::os::unix::fs::symlink(sh.unwrap(), &link).unwrap();
-    let child = std::process::Command::new(&link)
-        .args(["-c", "read x"])
+    let mut child = std::process::Command::new(&link)
+        .args(["-c", "echo; read x"])
         .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
         .spawn()
         .unwrap();
+    let said = child.stdout.as_mut().unwrap();
+    io::Read::read_exact(said, &mut [0]).unwrap();
     let comm = fs::read(format!("/proc/{}/comm", child.id())).unwrap();
     assert_eq!(comm.strip_suffix(b"\n"), Some(name));
     Running(child)
