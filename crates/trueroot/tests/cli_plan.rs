@@ -114,6 +114,7 @@ except_openers = [{tool:?}]
         l.opener = m.opener.map(|k| Opener {
             device: k.dev.to_string(),
             inode: k.ino.to_string(),
+            foreign_code: false,
         });
         Event::policy_match(
             at,
@@ -365,7 +366,7 @@ fn plan_exits_1_and_says_where_the_evidence_is_incomplete() {
     assert!(s.contains("would deny 1"), "{s}");
     assert!(s.contains("opener not recorded"), "{s}");
     assert!(
-        s.contains("today's file at that path: no match"),
+        s.contains("today's file at that path: excepted from rule secrets.agent"),
         "the tool is the rule's exception today: {s}"
     );
     assert!(s.contains("unresolved: 1"), "{s}");
@@ -846,7 +847,7 @@ fn a_replaced_excepted_opener_is_uncertain_and_incomplete() {
     assert!(s.contains("would deny 1"), "{s}");
     assert!(s.contains("opener uncertain"), "{s}");
     assert!(
-        s.contains("with today's file at that path: no match"),
+        s.contains("with today's file at that path: excepted from rule secrets.agent"),
         "{s}"
     );
     assert!(s.contains("Evidence is INCOMPLETE"), "{s}");

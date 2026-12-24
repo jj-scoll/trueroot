@@ -625,6 +625,18 @@ lines (`lineage.burst`). It never denies.
   line per rule and entry; `policy check` prints the same line. On a host
   without the tools the shipped policy names (`gh`, `docker`, `uv`, ...)
   the line is expected.
+- **An opener exception is void only for code mapped from a file that not
+  only root can write.** The kernel marks a process with lineage when it
+  maps such a file for execution, and its `except_openers` entries then do
+  not count, for it and for what it forks, until it execs. Not marked: code
+  from files only root can write, code that is not mapped from a file (what
+  an interpreter reads, for one), and code a process had mapped before the
+  daemon first started. The process's own program is not held against it: an
+  entry that names a program a user can write trusts that file. A program
+  that loads its own libraries from a home directory (a `pip --user` or
+  `nvm` install) is marked too, so an exception for it does not hold.
+  Decoy rules for untagged processes honour their exceptions unmarked, and
+  those opens are not recorded.
 - **A credential class without `inode_rename` and `inode_link` lets the
   credential be moved or linked out.** A directory class covers a file by
   where its name is. If a credential class lists only `file_open`, a tagged
@@ -1447,10 +1459,10 @@ holds all it may, and `canary_missing` is not raised.
 
 ## Alerts under load
 
-The kernel's alerts are policy matches, allowed ones too, the records of the
-launch guard, of self-protection and of the antivirus check, and connects
-that the egress rules would deny. Telemetry is dropped before them in two
-places:
+The kernel's alerts are policy matches, allowed and excepted ones too, the
+records of the launch guard, of self-protection and of the antivirus check,
+and connects that the egress rules would deny. Telemetry is dropped before
+them in two places:
 
 - When the ring buffer (`EVENTS`) is full, the kernel writes an alert to a
   second ring of 1 MiB, `ALERTS`

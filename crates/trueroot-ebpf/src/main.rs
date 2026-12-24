@@ -30,6 +30,8 @@ mod exit;
 #[cfg(target_arch = "bpf")]
 mod fim;
 #[cfg(target_arch = "bpf")]
+mod foreign;
+#[cfg(target_arch = "bpf")]
 mod fork;
 #[cfg(target_arch = "bpf")]
 mod guard;
@@ -215,6 +217,27 @@ mod programs {
         // SAFETY: argument 0 of mmap_file is the `struct file *`, non-null
         // here.
         unsafe { crate::av::known_bad(file, trueroot_common::av_hit_kind::KNOWN_BAD_MMAP) }
+    }
+
+    /// `foreign_code` group: `mmap_file(file, reqprot, prot, flags)`, the
+    /// mark that voids an opener exception. It refuses nothing itself.
+    #[lsm(hook = "mmap_file")]
+    pub fn trueroot_fcode(ctx: LsmContext) -> i32 {
+        let prev: i32 = ctx.arg(4);
+        if prev == 0 {
+            // SAFETY: argument 0 of mmap_file is the `struct file *` or null.
+            unsafe { crate::foreign::on_map(ctx.arg(0), ctx.arg(2)) };
+        }
+        prev
+    }
+
+    /// The twin of `trueroot_fcode` below T2:
+    /// `security_mmap_file(file, prot, flags)`.
+    #[fentry(function = "security_mmap_file")]
+    pub fn trueroot_fcodef(ctx: FEntryContext) -> i32 {
+        // SAFETY: argument 0 is the `struct file *` or null.
+        unsafe { crate::foreign::on_map(ctx.arg(0), ctx.arg(1)) };
+        0
     }
 
     /// `audit` group (T1/T0, or T2 when the LSM attach failed): the same
