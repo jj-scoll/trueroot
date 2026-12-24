@@ -119,15 +119,6 @@ pub trait Resolver {
         });
         (objects, more)
     }
-    /// Calls `f` with every path of `paths`, not only with the first to each
-    /// object. Defaults to those.
-    fn each_path(&self, globs: &[String], exclude: &[String], f: &mut dyn FnMut(&Found)) {
-        self.paths(globs, exclude).objects.iter().for_each(f);
-    }
-    /// As `each_path`, of `dirs`.
-    fn each_dir(&self, globs: &[String], f: &mut dyn FnMut(&Found)) {
-        self.dirs(globs).objects.iter().for_each(f);
-    }
     /// The key of the directory holding `path`, whether or not `path` exists.
     fn parent_of(&self, _path: &Path) -> Option<InodeKey> {
         None
@@ -454,14 +445,13 @@ impl FsResolver {
     ///
     /// What entries without a wildcard name and what is root's is all
     /// returned. Of the rest it is the first `max` for each home (see
-    /// [`Held`]). `each` gets all of it.
+    /// [`Held`]).
     fn search(
         &self,
         globs: &[String],
         max: usize,
         keep: &dyn Fn(&Path) -> bool,
         want: fn(&Handle) -> bool,
-        each: &mut dyn FnMut(&Found),
     ) -> Matches {
         let mut out = Matches::default();
         let mut seen = BTreeSet::new();
@@ -497,7 +487,6 @@ impl FsResolver {
                     if !want(&object) {
                         return;
                     }
-                    each(&found);
                     if is_literal(glob) || is_roots(self, &path) {
                         seen.insert(path);
                         out.objects.push(found);
@@ -742,21 +731,11 @@ impl<'a> Held<'a> {
 impl Resolver for FsResolver {
     fn paths(&self, globs: &[String], exclude: &[String]) -> Matches {
         let excluded = self.excluder(exclude);
-        let keep = |path: &Path| !excluded(path);
-        self.search(globs, OBJ_CLASS_MAX, &keep, Handle::is_file, &mut |_| ())
+        self.search(globs, OBJ_CLASS_MAX, &|p| !excluded(p), Handle::is_file)
     }
 
     fn dirs(&self, globs: &[String]) -> Matches {
-        self.search(globs, DIR_CLASS_MAX, &|_| true, Handle::is_dir, &mut |_| ())
-    }
-
-    fn each_path(&self, globs: &[String], exclude: &[String], f: &mut dyn FnMut(&Found)) {
-        let excluded = self.excluder(exclude);
-        self.search(globs, 0, &|p| !excluded(p), Handle::is_file, f);
-    }
-
-    fn each_dir(&self, globs: &[String], f: &mut dyn FnMut(&Found)) {
-        self.search(globs, 0, &|_| true, Handle::is_dir, f);
+        self.search(globs, DIR_CLASS_MAX, &|_| true, Handle::is_dir)
     }
 
     /// Bounded by the names there is room for, not by the directories: the
@@ -766,8 +745,7 @@ impl Resolver for FsResolver {
             !Handle::follow(&dir.join(name))
                 .is_ok_and(|f| f.is_file() && f.key(&self.mounts).is_ok())
         };
-        let glob = [glob.to_string()];
-        let found = self.search(&glob, NAMED_MAX, &absent, Handle::is_dir, &mut |_| ());
+        let found = self.search(&[glob.to_string()], NAMED_MAX, &absent, Handle::is_dir);
         (found.objects, found.more)
     }
 
@@ -1134,48 +1112,24 @@ impl<'a, K: Ord + Copy, V: Ord + Copy> Claims<'a, K, V> {
     }
 }
 
-/// Rows that give way: the class and the key of each, to the class it leaves
-/// the object to.
-type Leaving<K> = BTreeMap<(u32, K), u32>;
-
 impl<K: Ord + Copy, V> Settled<'_, K, V> {
-    /// The rows for which `gives_way` names the class to leave the object to:
-    /// the kernel would look at the row before the directory by which that
-    /// class holds it. One home's link that does not give way keeps the row,
-    /// whatever others lead to the object.
-    fn leaving(&self, gives_way: impl Fn(&Found) -> Option<u32>) -> Leaving<K> {
-        let leaves = |(key, row): (&K, &Row<V>)| {
+    /// Drops each row for which `gives_way` names the class to leave the
+    /// object to: the kernel would look at the row before the directory by
+    /// which that class holds it. One home's link that does not give way
+    /// keeps the row, whatever others lead to the object.
+    fn yield_links(&mut self, gives_way: impl Fn(&Found) -> Option<u32>) {
+        self.owner.retain(|_, row| {
             let best = row.found();
             let mut ways = row.ways.iter().map(|way| &way.found);
             let stays = |found: &Found| gives_way(found).is_none_or(|kept| kept == row.cid);
             if ways.any(|found| found.route == best.route && stays(found)) {
-                return None;
+                return true;
             }
-            Some(((row.cid, *key), gives_way(best)?))
-        };
-        self.owner.iter().filter_map(leaves).collect()
-    }
-
-    /// Drops the rows in `leaving`.
-    fn leave(&mut self, leaving: &Leaving<K>) {
-        for (&(cid, key), &kept) in leaving {
-            if let Some(row) = self.owner.remove(&key) {
-                self.lost.push((cid, kept, row.found().path.clone()));
+            if let Some(kept) = gives_way(best) {
+                self.lost.push((row.cid, kept, best.path.clone()));
             }
-        }
-    }
-}
-
-/// Takes `row` out of `leaving` if `found`, one more path to its object, does
-/// not give way.
-fn keep_if_stays<K: Ord>(
-    leaving: &mut Leaving<K>,
-    row: (u32, K),
-    found: &Found,
-    gives_way: impl Fn(&Found) -> Option<u32>,
-) {
-    if leaving.contains_key(&row) && gives_way(found).is_none_or(|kept| kept == row.0) {
-        leaving.remove(&row);
+            false
+        });
     }
 }
 
@@ -1193,12 +1147,6 @@ fn own<'a, V>(cid: u32, value: V, found: Found) -> Row<'a, V> {
 /// Whether an entry names one path, not whatever a glob finds.
 fn is_literal(entry: &str) -> bool {
     !entry.contains(['*', '?', '[', ']'])
-}
-
-/// The directory and the name of each of `entries` that ends in a plain name.
-fn literal_names(entries: &[String]) -> impl Iterator<Item = (&str, &str)> {
-    let entries = entries.iter().filter_map(|entry| entry.rsplit_once('/'));
-    entries.filter(|(_, name)| !name.is_empty() && is_literal(name))
 }
 
 /// Whether `path` is the operator's doing: outside every home, where only
@@ -1431,8 +1379,6 @@ pub fn compile_with(
     // What `r` only counted: the class, the map, whether it is excluded
     // files, and how many.
     let mut not_held: Vec<(&str, (&'static str, usize), bool, usize)> = Vec::new();
-    // What each class looked for: files, less the excluded, and directories.
-    let mut searched = Vec::new();
     for (i, class) in classes.iter().enumerate() {
         let cid = wire_id(i + 1);
         // `@web/` entries, once per `[web] roots` entry.
@@ -1459,8 +1405,9 @@ pub fn compile_with(
 
         // The directories where a file that an entry names does not exist.
         let absent_in = || {
-            literal_names(&files)
-                .filter(|_| v2)
+            let entries = files.iter().filter_map(|entry| entry.rsplit_once('/'));
+            entries
+                .filter(|(_, name)| v2 && !name.is_empty() && is_literal(name))
                 .map(|(parent, name)| (parent, name, r.dirs_without(&format!("{parent}/"), name)))
                 .collect::<Vec<_>>()
         };
@@ -1582,7 +1529,6 @@ pub fn compile_with(
                 not_held.push((&class.id, OBJ_CLASS, true, more));
             }
         }
-        searched.push((cid, files, exclude, dir_globs));
 
         if empty {
             warnings.insert(
@@ -1626,44 +1572,12 @@ pub fn compile_with(
             && (holder(&link.dirs) == Some(kept) || link.own && !lists(kept, Hook::InodeLink));
         (!stays).then_some(kept)
     };
+    dirs.yield_links(gives_way);
     // A file that the directory's class excludes is not in it.
-    let file_gives_way = |found: &Found| {
+    objs.yield_links(|found| {
         gives_way(found).filter(|&kept| !non_members.rows.contains_key(&(found.key, kept)))
-    };
-    let mut no_dirs = dirs.leaving(gives_way);
-    let mut no_objs = objs.leaving(file_gives_way);
-    let mut no_names = names.leaving(gives_way);
-    // Of each home only the first path to an object is held, and that need not
-    // be the one that stays. So a row only goes after a look at every path its
-    // class has to the object.
-    for (cid, files, exclude, dir_globs) in &searched {
-        let cid = *cid;
-        if no_dirs.keys().any(|k| k.0 == cid) {
-            let globs: Vec<String> = dir_globs.iter().map(|(glob, _)| glob.clone()).collect();
-            r.each_dir(&globs, &mut |found| {
-                keep_if_stays(&mut no_dirs, (cid, found.key), found, gives_way);
-            });
-        }
-        if no_objs.keys().any(|k| k.0 == cid) {
-            r.each_path(files, exclude, &mut |found| {
-                keep_if_stays(&mut no_objs, (cid, found.key), found, file_gives_way);
-            });
-        }
-        if no_names.keys().any(|k| k.0 == cid) {
-            let short = literal_names(files).filter(|(_, name)| name.len() <= NAME_MAX);
-            for (parent, name) in short {
-                r.each_dir(&[format!("{parent}/")], &mut |dir| {
-                    let mut found = dir.clone();
-                    found.dirs.insert(0, dir.key);
-                    let key = (cid, name_key(dir.key, name));
-                    keep_if_stays(&mut no_names, key, &found, gives_way);
-                });
-            }
-        }
-    }
-    dirs.leave(&no_dirs);
-    objs.leave(&no_objs);
-    names.leave(&no_names);
+    });
+    names.yield_links(gives_way);
 
     // One warning per class and home, for the same reason as below.
     let mut linked: BTreeMap<(u32, &Path), BTreeSet<&Path>> = BTreeMap::new();

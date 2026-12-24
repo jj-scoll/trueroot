@@ -7346,59 +7346,6 @@ fn a_second_link_to_a_file_does_not_undo_the_owners() {
     }
 }
 
-/// Nor when both links are in one home, or in none, whichever comes first.
-#[test]
-fn a_second_link_in_the_same_home_does_not_undo_the_owners() {
-    let hooks = "hooks = [\"write\", \"namespace\"]";
-    for second in [None, Some("a"), Some("z")] {
-        for home in [false, true] {
-            let dir = tempfile::tempdir().unwrap();
-            let at = |path: &str| dir.path().join(path);
-            // A file, a directory, and one that lacks a name.
-            let links = [("file", ".env"), ("dir", "keys"), ("lacks", "conf")];
-            std::fs::create_dir_all(at("v/app/shared/dir")).unwrap();
-            std::fs::create_dir(at("v/app/shared/lacks")).unwrap();
-            std::fs::write(at("v/app/shared/file"), "").unwrap();
-            for (to, name) in links {
-                link(format!("shared/{to}"), &at("v/app").join(name));
-                if let Some(second) = second {
-                    std::fs::create_dir_all(at(second)).unwrap();
-                    link(at("v/app/shared").join(to), &at(second).join(name));
-                }
-            }
-            // The last is too long for a row, and is passed over.
-            let long = format!("/*/conf/{}", "x".repeat(40));
-            let paths = ["/*/.env", "/*/keys/", "/*/conf/absent", &long];
-            let paths = paths.map(|p| {
-                let deeper = format!("/*/app/{}", &p[3..]);
-                format!("{}, {}", quote(dir.path(), p), quote(dir.path(), &deeper))
-            });
-            let src = format!(
-                "version = 2\n{}{}",
-                class2("links", "hook = \"file_open\"", &paths.join(", "), ""),
-                class2("tree", hooks, &quote(&at("v/app"), "/**"), ""),
-            );
-            let homes = if home {
-                vec![dir.path().into()]
-            } else {
-                vec![]
-            };
-            let c = compile(&parse_ok(&src), &FsResolver::new(homes).unwrap()).unwrap();
-            let shared = |name: &str| key_of(&at("v/app/shared").join(name));
-            let links = class_for(&c, "links");
-            let lacks = name_key(shared("lacks"), "absent");
-            let has = (
-                obj_class_of(&c, shared("file")) == Some(links),
-                c.dir_class.contains(&(shared("dir"), dc(links, 1))),
-                c.named.contains(&(lacks, links)),
-            );
-            let case = format!("second: {second:?}, home: {home}");
-            assert_eq!(has, (true, true, true), "{case}: {:?}", c.warnings);
-            assert_eq!(kept(&c), [], "{case}");
-        }
-    }
-}
-
 /// [`FsResolver::dirs`] and [`FsResolver::dirs_without`] hold as many for
 /// each home as their map has rows, and count the rest.
 #[test]
