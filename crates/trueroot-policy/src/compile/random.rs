@@ -1263,18 +1263,18 @@ fn a_link_of_others_excludes_no_file() {
     symlink(tree.top().join("srv/w"), &own).unwrap();
     tree.add(own, false, W);
     let top = tree.top().display().to_string();
-    let policy = |exclude: &str| {
+    let policy = |dirs: &str, exclude: &str| {
         let src = format!(
             "version = 2\n[[object_class]]\nid = \"a\"\nhooks = [\"write\"]\n\
-             paths = [\"{top}/srv/*/*/\"]\nexclude = [\"{top}/{exclude}\"]\n"
+             paths = [\"{top}/{dirs}\"]\nexclude = [\"{top}/{exclude}\"]\n"
         );
         crate::parse(&src).unwrap()
     };
     let key = fsid::inode_key_for(&file).unwrap();
-    let row = |tree: &Tree, exclude: &str| {
+    let row = |tree: &Tree, dirs: &str, exclude: &str| {
         let bounds = [OBJ_CLASS, DIR_CLASS, NAMED];
         let c = compile_to(
-            &policy(exclude),
+            &policy(dirs, exclude),
             &tree.resolver(),
             &SelfPaths::default(),
             bounds,
@@ -1282,13 +1282,20 @@ fn a_link_of_others_excludes_no_file() {
         let rows = c.unwrap().obj_class;
         rows.iter().find(|e| e.0 == key).map(|e| e.1)
     };
-    assert_eq!(row(&tree, "srv/a/*/key"), None);
-    assert_eq!(row(&tree, "srv/w/*/key"), Some(CLASS_EXCLUDED));
+    assert_eq!(row(&tree, "srv/*/*/", "srv/a/*/key"), None);
+    let excluded = row(&tree, "srv/*/*/", "srv/w/*/key");
+    assert_eq!(excluded, Some(CLASS_EXCLUDED));
 
     let link = tree.top().join("srv/a/app");
     symlink(tree.top().join("srv/w"), &link).unwrap();
     tree.add(link, false, OTHER);
-    assert_eq!(row(&tree, "srv/a/*/key"), None);
+    // Also where no other path of the class leads to the directory.
+    for dirs in ["srv/*/*/", "srv/a/*/"] {
+        assert_eq!(row(&tree, dirs, "srv/a/*/key"), None, "{dirs}");
+        let excluded = row(&tree, dirs, "srv/w/key");
+        let want = (dirs == "srv/a/*/").then_some(CLASS_EXCLUDED);
+        assert_eq!(excluded, want, "{dirs}");
+    }
 }
 
 /// A file that an `exclude` matches is still guarded where it has another name
