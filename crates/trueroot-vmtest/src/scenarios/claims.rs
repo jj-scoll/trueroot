@@ -30,10 +30,12 @@ pub const CLAIMS: &[(&str, &[&str])] = &[
         "lineage",
         &["crates/trueroot-vmtest/src/scenarios/lineage.rs"],
     ),
+    // `seed.rs` and `prevention.rs` import helpers from each other.
     (
         "seed",
         &[
             "crates/trueroot-vmtest/src/scenarios/seed.rs",
+            "crates/trueroot-vmtest/src/scenarios/prevention.rs",
             "crates/trueroot-vmtest/src/fork_chain.rs",
         ],
     ),
@@ -140,6 +142,7 @@ pub const CLAIMS: &[(&str, &[&str])] = &[
         &[
             "crates/trueroot-vmtest/src/scenarios/prevention.rs",
             "crates/trueroot-vmtest/src/scenarios/prevention/",
+            "crates/trueroot-vmtest/src/scenarios/seed.rs",
             "crates/trueroot-vmtest/src/suffix_race.rs",
             // `alive`, which `response.rs` uses too.
             "crates/trueroot-vmtest/src/bench/arms.rs",

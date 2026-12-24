@@ -23,7 +23,7 @@ use super::loader::{READY, fresh, start_ready};
 use super::policy::{
     LT_PMSH, apply, begin_with, effective, file_path, is_policy, remove_dir, rule_id, sh_in, write,
 };
-use super::seed::{recording, slot, until_recording};
+use super::seed::{recording, remove_cgroup, slot, until_recording};
 use super::{LEGS, Scenario, T1_LEGS, T2_LEGS};
 use crate::bench::arms::alive;
 use crate::bench::workloads::net_storm::{ns_per_run, read_stats_of};
@@ -5211,7 +5211,7 @@ fn restart_enforces_while_it_seeds_slowly(ctx: &Ctx) -> Result<()> {
         }
     }
     w1_end(d)?;
-    fs::remove_dir(CG).with_context(|| format!("removing {CG}"))?;
+    remove_cgroup(CG)?;
     ensure!(slow, "seeding was never slower than the heartbeat timeout");
     Ok(())
 }

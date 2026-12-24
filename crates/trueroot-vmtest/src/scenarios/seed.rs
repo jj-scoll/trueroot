@@ -452,6 +452,18 @@ fn restart_protects_the_daemon_while_it_seeds(ctx: &Ctx) -> Result<()> {
     bail!("no look at CONFIG fell into seeding")
 }
 
+/// Removes a cgroup that a daemon ran in. The canary child of a daemon that
+/// was killed can outlive it by a moment.
+pub(super) fn remove_cgroup(dir: &str) -> Result<()> {
+    let mut last = Ok(());
+    wait_until("an empty cgroup", Duration::from_secs(10), || {
+        last = fs::remove_dir(dir);
+        last.is_ok()
+    })
+    .with_context(|| format!("removing {dir}: {last:?}"))?;
+    Ok(())
+}
+
 /// On a first start nothing follows the daemon to another cgroup until the
 /// programs that load after seeding are attached. A move before that must not
 /// leave the guard on the cgroup it came from. The move can take longer than
@@ -497,7 +509,7 @@ fn daemon_moved_while_it_seeds(ctx: &Ctx) -> Result<()> {
         let (old, want) = (fs::metadata(&from)?.ino(), fs::metadata(&to)?.ino());
         drop(d);
         for cgroup in [from.as_str(), &to, SLOW] {
-            fs::remove_dir(cgroup).with_context(|| format!("removing {cgroup}"))?;
+            remove_cgroup(cgroup)?;
         }
         println!(
             "start {start}: seeding {seeding} after a move of {took:?}, \
