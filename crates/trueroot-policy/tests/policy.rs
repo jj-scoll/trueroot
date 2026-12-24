@@ -5866,6 +5866,34 @@ fn excluded_files_share_the_rows_members_leave() {
     assert_eq!(c, compile(&parse_ok(&src), &r).unwrap());
 }
 
+/// For each home at most `max` excluded files are looked up, the first in
+/// path order, and the rest are counted. One that a member is a link to is a
+/// member.
+#[test]
+fn excluded_files_are_held_up_to_a_maximum_for_each_home() {
+    let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (a, b) = (a.path().join("t"), b.path().join("t"));
+    pub_files(&a, 10);
+    std::fs::hard_link(a.join("00001.pub"), a.join("member")).unwrap();
+    pub_files(&b, 1);
+    pub_files(&b.join("sub"), 1);
+    pub_files(&b.join("sub/below"), 1);
+    std::os::unix::fs::symlink(b.join("sub"), b.join("link")).unwrap();
+    let homes = [&a, &b].map(|t| t.parent().unwrap().to_path_buf());
+    let r = FsResolver::new(homes.to_vec()).unwrap();
+    let (files, more) = r.excluded_files(&[("~/t/".into(), 2)], &["*.pub".into()], 3);
+    let mut files: Vec<PathBuf> = files.into_iter().map(|(path, _)| path).collect();
+    files.sort();
+    let mut want = vec![
+        a.join("00000.pub"),
+        a.join("00002.pub"),
+        b.join("00000.pub"),
+        b.join("sub/00000.pub"),
+    ];
+    want.sort();
+    assert_eq!((files, more), (want, 7));
+}
+
 /// What the policy names in full comes before what a wildcard finds.
 #[test]
 fn a_named_directory_comes_before_those_a_wildcard_finds() {

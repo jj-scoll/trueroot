@@ -2,7 +2,7 @@
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
+use std::fs::{self, FileType};
 use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -65,6 +65,27 @@ pub trait Resolver {
     /// resolvers without a filesystem.
     fn root_only(&self, _path: &Path) -> bool {
         true
+    }
+    /// The files that `exclude` takes out of the directories `globs` name,
+    /// each to its depth: for each home the first `max` in path order, and
+    /// how many more there are.
+    fn excluded_files(
+        &self,
+        globs: &[(String, u32)],
+        exclude: &[String],
+        _max: usize,
+    ) -> (Vec<(PathBuf, InodeKey)>, usize) {
+        let children: Vec<String> = globs
+            .iter()
+            .flat_map(|(glob, depth)| {
+                (0..*depth).map(move |d| format!("{glob}*{}", "/*".repeat(d as usize)))
+            })
+            .collect();
+        let kept = self.paths(&children, exclude).objects;
+        let kept: BTreeSet<InodeKey> = kept.into_iter().map(|(_, key)| key).collect();
+        let mut out = self.paths(&children, &[]).objects;
+        out.retain(|(_, key)| !kept.contains(key));
+        (out, 0)
     }
     /// The inodes an `except_openers` entry names.
     fn exe(&self, name: &str) -> Vec<InodeKey>;
@@ -202,17 +223,41 @@ impl FsResolver {
         }
     }
 
-    fn excluded(&self, path: &Path, exclude: &[String]) -> bool {
-        exclude.iter().any(|e| {
+    /// Whether `exclude` matches a path.
+    fn excluder(&self, exclude: &[String]) -> impl Fn(&Path) -> bool {
+        let (mut paths, mut names) = (Vec::new(), Vec::new());
+        for e in exclude {
             if e.contains('/') {
-                self.expand(e)
-                    .iter()
-                    .any(|(x, _)| Pattern::new(x).is_ok_and(|p| p.matches_path_with(path, MATCH)))
+                let all = self.expand(e).into_iter();
+                paths.extend(all.filter_map(|(x, _)| Pattern::new(&x).ok()));
             } else {
-                let name = path.file_name().map(|n| n.to_string_lossy());
-                Pattern::new(e).is_ok_and(|p| name.is_some_and(|n| p.matches_with(&n, MATCH)))
+                names.extend(Pattern::new(e).ok());
             }
-        })
+        }
+        move |path| {
+            let name = path.file_name().map(|n| n.to_string_lossy());
+            paths.iter().any(|p| p.matches_path_with(path, MATCH))
+                || name.is_some_and(|n| names.iter().any(|p| p.matches_with(&n, MATCH)))
+        }
+    }
+
+    /// Calls `f` for whatever is not a directory in the directories `globs`
+    /// name, each to its depth. Links to directories are not followed: the
+    /// kernel's walk goes up a file's own path.
+    fn each_child(&self, globs: &[(String, u32)], mut f: impl FnMut(PathBuf, FileType)) {
+        for (glob, depth) in globs {
+            let dirs = self.dirs(std::slice::from_ref(glob)).into_iter();
+            let mut todo: Vec<(PathBuf, u32)> = dirs.map(|(dir, _)| (dir, *depth)).collect();
+            while let Some((dir, depth)) = todo.pop() {
+                for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+                    match entry.file_type() {
+                        Ok(t) if !t.is_dir() => f(entry.path(), t),
+                        Ok(_) if depth > 1 => todo.push((entry.path(), depth - 1)),
+                        _ => {}
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -223,6 +268,7 @@ impl Resolver for FsResolver {
     /// `Matches::escaped`. Absolute patterns are root's choice and follow
     /// links freely.
     fn paths(&self, globs: &[String], exclude: &[String]) -> Matches {
+        let excluded = self.excluder(exclude);
         let mut seen = BTreeSet::new();
         let mut out = Matches::default();
         for (pattern, home) in globs.iter().flat_map(|g| self.expand(g)) {
@@ -231,7 +277,7 @@ impl Resolver for FsResolver {
             };
             let home = home.map(|h| fs::canonicalize(h).unwrap_or_else(|_| h.to_path_buf()));
             for path in matches.flatten() {
-                if self.excluded(&path, exclude) || !seen.insert(path.clone()) {
+                if excluded(&path) || !seen.insert(path.clone()) {
                     continue;
                 }
                 // Key the checked target, not the link, so retargeting the
@@ -323,6 +369,49 @@ impl Resolver for FsResolver {
                 fs::symlink_metadata(dir)
                     .is_ok_and(|m| m.is_dir() && m.uid() == 0 && m.mode() & 0o022 == 0)
             })
+    }
+
+    /// No more than `max` paths a home are held at a time, and only those
+    /// are looked up on disk. A file that a name `exclude` does not match
+    /// leads to as well is not one of them.
+    fn excluded_files(
+        &self,
+        globs: &[(String, u32)],
+        exclude: &[String],
+        max: usize,
+    ) -> (Vec<(PathBuf, InodeKey)>, usize) {
+        let excluded = self.excluder(exclude);
+        let mut first: BTreeMap<Option<&Path>, BTreeSet<PathBuf>> = BTreeMap::new();
+        let mut more = 0;
+        self.each_child(globs, |path, kind| {
+            if kind.is_file() && excluded(&path) {
+                let held = first.entry(self.home_of(&path)).or_default();
+                held.insert(path);
+                if held.len() > max {
+                    held.pop_last();
+                    more += 1;
+                }
+            }
+        });
+        let mut out = BTreeMap::new();
+        for path in first.into_values().flatten() {
+            if let Ok(key) = self.mounts.inode_key_for(&path) {
+                out.entry(key).or_insert(path);
+            }
+        }
+        if !out.is_empty() {
+            self.each_child(globs, |path, _| {
+                if !excluded(&path)
+                    && let Ok(key) = self.mounts.inode_key_for(&path)
+                {
+                    out.remove(&key);
+                }
+            });
+        }
+        (
+            out.into_iter().map(|(key, path)| (path, key)).collect(),
+            more,
+        )
     }
 
     fn exe(&self, name: &str) -> Vec<InodeKey> {
@@ -794,8 +883,10 @@ pub fn compile_with(
             second_path: c.second_path,
         }
     };
-    // Files an `exclude` takes out of a directory class, with that class.
+    // Files an `exclude` takes out of a directory class, with that class,
+    // and how many more each class has than `OBJ_CLASS` could hold.
     let mut non_members: BTreeMap<InodeKey, (u32, PathBuf)> = BTreeMap::new();
+    let mut not_held: Vec<(&str, usize)> = Vec::new();
     for (i, class) in classes.iter().enumerate() {
         let cid = wire_id(i + 1);
         // `@web/` entries, once per `[web] roots` entry.
@@ -928,22 +1019,12 @@ pub fn compile_with(
             }
 
             if !exclude.is_empty() && !dir_globs.is_empty() {
-                let children: Vec<String> = dir_globs
-                    .iter()
-                    .flat_map(|(glob, depth)| {
-                        (0..*depth).map(move |d| format!("{glob}*{}", "/*".repeat(d as usize)))
-                    })
-                    .collect();
-                let kept: BTreeSet<InodeKey> = r
-                    .paths(&children, &exclude)
-                    .objects
-                    .into_iter()
-                    .map(|(_, key)| key)
-                    .collect();
-                for (path, key) in r.paths(&children, &[]).objects {
-                    if !kept.contains(&key) {
-                        non_members.entry(key).or_insert((cid, path));
-                    }
+                let (files, more) = r.excluded_files(&dir_globs, &exclude, OBJ_CLASS_MAX);
+                for (path, key) in files {
+                    non_members.entry(key).or_insert((cid, path));
+                }
+                if more > 0 {
+                    not_held.push((&class.id, more));
                 }
             }
         }
@@ -1063,6 +1144,27 @@ pub fn compile_with(
     let w = &mut left_out;
     let map = ("OBJ_CLASS", OBJ_CLASS_MAX, 0);
     fit(&mut members, map, r, &class_ids, w)?;
+    for (id, more) in not_held {
+        let counted = w.iter_mut().find_map(|w| match w {
+            Warning::LeftOut {
+                class,
+                count,
+                excluded: true,
+                ..
+            } if class == id => Some(count),
+            _ => None,
+        });
+        match counted {
+            Some(count) => *count += more,
+            None => w.push(Warning::LeftOut {
+                class: id.to_string(),
+                map: map.0,
+                count: more,
+                max: map.1,
+                excluded: true,
+            }),
+        }
+    }
     let map = ("DIR_CLASS", DIR_CLASS_MAX, 0);
     fit(&mut dirs.owner, map, r, &class_ids, w)?;
     let map = ("NAMED", NAMED_MAX, suffix_rows);
