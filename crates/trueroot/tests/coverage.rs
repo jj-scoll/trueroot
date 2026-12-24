@@ -1318,11 +1318,28 @@ mod daemon_side {
         s.pipeline.decode_drops.version = 8;
         s.pipeline.decode_drops.zero_start = 16;
         s.store.dropped_telemetry = 32;
-        s.pipeline.live_evicted = 64;
         s.store.dropped_alerts = 7;
         let snap = snapshot_from_status(&s, (0, 0), vec![], Enforce::Off);
-        assert_eq!(snap.userspace_drops.telemetry, 127);
+        assert_eq!(snap.userspace_drops.telemetry, 63);
         assert_eq!(snap.userspace_drops.alerts, 7);
+    }
+
+    /// A process the daemon forgot is no event it dropped: coverage reads
+    /// `degraded`, and `plan`, which reads a rise in the dropped events as
+    /// a match that may be lost, sees none.
+    #[test]
+    fn a_forgotten_process_is_not_a_dropped_event() {
+        let mut t = CoverageTracker::new(INTERVAL, clock());
+        let mut s = open_status();
+        let snap = snapshot_from_status(&s, (0, 0), vec![], Enforce::Off);
+        t.tick(snap).unwrap();
+        s.pipeline.live_evicted = 7;
+        let snap = snapshot_from_status(&s, (0, 0), vec![], Enforce::Off);
+        let e = t.tick(snap).expect("the count rose");
+        assert_eq!(cov(&e).status, CoverageStatus::Degraded);
+        let point = trueroot::replay::CoveragePoint::from_event(&e).unwrap();
+        assert_eq!(point.other_lost.iter().sum::<u64>(), 0, "{point:?}");
+        assert_eq!(cov(&e).userspace_drops.telemetry, 0);
     }
 
     #[test]

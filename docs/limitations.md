@@ -2305,7 +2305,8 @@ number. Alerts come first: the oldest queued telemetry makes room for them.
   Later events of such a process, and of its children, can lack those
   fields. Tags and verdicts are the kernel's and stay right. Each eviction
   of this kind is counted in `pipeline.live_evicted` and in the coverage
-  event's `userspace_drops.telemetry` (`degraded`). A process that ended and
+  event's `userspace_drops.processes_forgotten` (`degraded`). No event is lost,
+  so `plan` does not count it as a loss. A process that ended and
   made room is not counted, although a child that is still running then lacks
   its ancestors: the table does not know whether an ended process has a child
   that runs.

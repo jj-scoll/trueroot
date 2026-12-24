@@ -257,6 +257,11 @@ pub struct UserspaceDrops {
     /// store's priority queue refused, or alerts that the forward feed did
     /// not get; the store may still hold those last ones.
     pub alerts: u64,
+    /// Running processes the daemon had no room to remember. No event is
+    /// lost; later ones of such a process lack its details. Additive:
+    /// omitted when 0.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub processes_forgotten: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
