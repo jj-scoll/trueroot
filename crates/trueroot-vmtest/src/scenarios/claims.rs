@@ -30,11 +30,13 @@ pub const CLAIMS: &[(&str, &[&str])] = &[
         "lineage",
         &["crates/trueroot-vmtest/src/scenarios/lineage.rs"],
     ),
+    // `seed.rs` imports helpers from `web.rs`.
     (
         "seed",
         &[
             "crates/trueroot-vmtest/src/scenarios/seed.rs",
             "crates/trueroot-vmtest/src/fork_chain.rs",
+            "crates/trueroot-vmtest/src/scenarios/web.rs",
         ],
     ),
     (

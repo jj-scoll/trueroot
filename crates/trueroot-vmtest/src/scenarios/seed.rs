@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command};
 use std::thread::sleep;
@@ -20,6 +21,7 @@ use super::lineage::{
     AGENT, CATALOGUE, exec_by_pid, install_fixtures, origin_kind, show, spawn_gated, tags,
 };
 use super::loader::{fresh, start_ready};
+use super::web::mirror_row;
 use super::{Scenario, T2_LEGS};
 use crate::ctx::{Ctx, DaemonGuard, PIN_ROOT, losses_text, wait_until};
 
@@ -121,6 +123,42 @@ impl Drop for Chain {
         }
         let _ = self.agent.kill();
         let _ = self.agent.wait();
+    }
+}
+
+/// Idle processes that are older than the agent of a later [`Chain`]: the
+/// first pass of seeding reads all of them before it gets to that agent. With
+/// the few that a test system has it is there within milliseconds. They end
+/// when this is dropped.
+struct Crowd(Child);
+
+const CROWD: u32 = 1000;
+
+impl Crowd {
+    fn new() -> Result<Self> {
+        let dir = own_dir(Path::new(DIR))?;
+        fs::write(dir.join("start"), "")?;
+        let crowd = Self(
+            Command::new(std::env::current_exe().context("current_exe")?)
+                .args(["helper", "fork-chain"])
+                .arg(&dir)
+                .args(["stay", "0", &CROWD.to_string()])
+                .process_group(0)
+                .spawn()?,
+        );
+        wait_until("the idle processes", Duration::from_secs(30), || {
+            let pids = fs::read_to_string(dir.join("pids")).unwrap_or_default();
+            pids.lines().count() == CROWD as usize
+        })?;
+        Ok(crowd)
+    }
+}
+
+impl Drop for Crowd {
+    fn drop(&mut self) {
+        // SAFETY: plain kill(2) of the group the child was made the leader of.
+        unsafe { libc::kill(-(self.0.id() as libc::pid_t), libc::SIGKILL) };
+        let _ = self.0.wait();
     }
 }
 
@@ -292,25 +330,38 @@ fn seed_follows_a_growing_tree(ctx: &Ctx) -> Result<()> {
 }
 
 /// A chain of processes that each fork the next and exit, begun as soon as
-/// forks are recorded: when the tip is read, `/proc` names init as its
-/// parent, and only the record of the forks leads to the agent.
+/// forks are recorded and before the agent above it is tagged: when the tip
+/// is read, `/proc` names init as its parent, and only the record of the
+/// forks leads to the agent.
 fn seed_follows_parents_that_exit(ctx: &Ctx) -> Result<()> {
     install_fixtures()?;
     ctx.install_test_catalogue(CATALOGUE);
-    for start in 1..=10 {
+    let _crowd = Crowd::new()?;
+    for start in 1..=3 {
         fresh()?;
         let chain = Chain::new("leave", 60_000)?;
         let d = ctx.start_daemon_with("", &[]);
         until_recording()?;
+        let recording = Instant::now();
         chain.start()?;
         // The second pid is there once the first process has forked.
         poll("a fork in the chain", || chain.pids().len() > 1)?;
-        if recording() {
-            return tip_has_agent(ctx, chain, d);
+        let forked = recording.elapsed();
+        // Seeding tags the agent before the first process of the chain. Had
+        // it done so by now, the kernel could have passed the tags on.
+        let tagged = || Ok::<_, anyhow::Error>(mirror_row(chain.agent.id())?.is_some());
+        if tagged()? {
+            println!("start {start}: the agent was tagged before the first fork");
+            continue;
         }
-        println!("start {start}: seeding was over before the first fork");
+        poll("the agent's tags", || tagged().unwrap_or(false))?;
+        println!(
+            "start {start}: first fork after {forked:?}, agent tagged after {:?}",
+            recording.elapsed()
+        );
+        return tip_has_agent(ctx, chain, d);
     }
-    bail!("no chain forked while forks were recorded")
+    bail!("no chain forked before its agent was tagged")
 }
 
 fn tip_has_agent(ctx: &Ctx, chain: Chain, d: DaemonGuard) -> Result<()> {
