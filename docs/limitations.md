@@ -1815,7 +1815,8 @@ A failed sentinel raises `tamper: trace_view_filtered` or
   another holder during or since the calls, the row has the pid only, with a
   start time of 0 in `process.entity_id`, and counts in
   `net.user.unattributed`. So does a row drained while the ring reader is more
-  than 5 s behind, or just before a stop. Rows wait for the reader in memory:
+  than 5 s behind or needs that long to get past records that are still being
+  written, or just before a stop. Rows wait for the reader in memory:
   a `SIGKILL` of the daemon loses those of one drain, uncounted. A process
   forked shortly before the daemon started, and not seen by the seeding, has
   no program in its rows until it execs.
