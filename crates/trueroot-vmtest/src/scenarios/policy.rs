@@ -624,7 +624,7 @@ const LINKS_OWNER: &str = "trueroot-owner";
 const LINKS_OTHER: &str = "trueroot-other";
 const PROTECTED_HARDLINKS: &str = "/proc/sys/fs/protected_hardlinks";
 
-/// One class with files by name and by directory, less what it excludes, one
+/// One class with files by name and by directory, less what it excludes, two
 /// over directories that each user fills, and one that guards only changes.
 const LINKS_POLICY: &str = r#"version = 2
 
@@ -632,6 +632,12 @@ const LINKS_POLICY: &str = r#"version = 2
 id = "links-drop"
 hook = "file_open"
 paths = ["/run/trueroot-links/*/drop/*"]
+
+[[object_class]]
+id = "links-mounts"
+hook = "file_open"
+paths = ["/run/trueroot-links/*/mounts/*/"]
+exclude = ["twice"]
 
 [[object_class]]
 id = "links-private"
@@ -657,6 +663,12 @@ tags = ["AGENT"]
 action = "deny"
 
 [[rule]]
+id = "audit.links-mounts"
+object_class = "links-mounts"
+tags = ["AGENT"]
+action = "deny"
+
+[[rule]]
 id = "audit.links-site"
 object_class = "links-site"
 tags = ["AGENT"]
@@ -677,6 +689,8 @@ const LINKS_FILES: &[(&str, bool)] = &[
     // In the owner's home: by name, and by the directory alone.
     ("owner/named", true),
     ("owner/private/note", true),
+    // The same, with a second name in a directory of no class.
+    ("owner/private/twice", true),
     // In no home, by a link of the owner's.
     ("site/shared/.env", true),
     // Excluded, and in no class.
@@ -687,6 +701,9 @@ const LINKS_FILES: &[(&str, bool)] = &[
 /// The owner's link, below [`LINKS`], and what it leads to.
 const LINKS_OWN: (&str, &str) = ("site/.env", "site/shared/.env");
 
+/// The owner's second name for a file, below [`LINKS`], and the first.
+const LINKS_TWICE: (&str, &str) = ("owner/spare/twice", "owner/private/twice");
+
 /// Links the other user makes, below [`LINKS`], and what they lead to.
 const LINKS_SYMBOLIC: &[(&str, &str)] = &[
     ("other/drop/named", "owner/named"),
@@ -696,6 +713,8 @@ const LINKS_SYMBOLIC: &[(&str, &str)] = &[
     // In no home either, and before the owner's link.
     ("attic/.env", "site/shared/.env"),
 ];
+/// The directory of the second name, for a class that excludes that name.
+const LINKS_DIRECTORY: (&str, &str) = ("other/mounts/spare", "owner/spare");
 const LINKS_HARD: (&str, &str) = ("other/drop/key", "held/key");
 
 /// `fs.protected_hardlinks`, off until this is dropped.
@@ -746,7 +765,7 @@ fn links_loads(ctx: &Ctx, owner: (u32, u32), other: (u32, u32)) -> Result<()> {
         ("attic".to_owned(), other),
     ];
     for (home, ids) in [("owner", owner), ("other", other)] {
-        let below = ["", "/private", "/drop", "/notes"];
+        let below = ["", "/private", "/drop", "/notes", "/mounts", "/spare"];
         dirs.extend(below.map(|dir| (format!("{home}{dir}"), ids)));
     }
     for (dir, (uid, gid)) in &dirs {
@@ -761,13 +780,16 @@ fn links_loads(ctx: &Ctx, owner: (u32, u32), other: (u32, u32)) -> Result<()> {
     let (own, to) = LINKS_OWN;
     symlink(at(to), at(own))?;
     lchown(at(own), Some(owner.0), Some(owner.1))?;
+    let (second, first) = LINKS_TWICE;
+    fs::hard_link(at(first), at(second))?;
 
     let mut d = begin(ctx, CFG, Some(LINKS_POLICY))?;
     let g = policy_generation(ctx, "before the links")?;
     links_guarded(ctx, "before the links", g, false)?;
 
     let mut script = "set -e".to_owned();
-    for (link, to) in LINKS_SYMBOLIC {
+    let symbolic = || LINKS_SYMBOLIC.iter().chain([&LINKS_DIRECTORY]);
+    for (link, to) in symbolic() {
         script += &format!("; ln -s {} {}", at(to), at(link));
     }
     let (hard, to) = LINKS_HARD;
@@ -780,7 +802,7 @@ fn links_loads(ctx: &Ctx, owner: (u32, u32), other: (u32, u32)) -> Result<()> {
         .output()?;
     drop(all);
     ensure!(out.status.success(), "making the links: {out:?}");
-    for (link, _) in LINKS_SYMBOLIC {
+    for (link, _) in symbolic() {
         let uid = fs::symlink_metadata(at(link))?.uid();
         ensure!(uid == other.0, "{link} is by uid {uid}");
     }
@@ -2021,12 +2043,13 @@ mod tests {
     use super::*;
 
     /// What `links_of_others_change_no_class` expects, without the kernel, a
-    /// second user, and the hard link, which needs a directory of root's.
+    /// second user, and two of the links: the hard link needs a directory of
+    /// root's, and `exclude` tells the link to a directory from the owner's.
     #[test]
     fn links_policy_holds_the_same_files_with_and_without_links() {
         let t = tempfile::tempdir().unwrap();
         let at = |file: &str| t.path().join(file);
-        for dir in ["private", "drop", "notes"] {
+        for dir in ["private", "drop", "notes", "mounts", "spare"] {
             for home in ["owner", "other"] {
                 fs::create_dir_all(at(home).join(dir)).unwrap();
             }
@@ -2038,6 +2061,7 @@ mod tests {
             fs::write(at(file), "").unwrap();
         }
         std::os::unix::fs::symlink(at(LINKS_OWN.1), at(LINKS_OWN.0)).unwrap();
+        fs::hard_link(at(LINKS_TWICE.1), at(LINKS_TWICE.0)).unwrap();
         let src = LINKS_POLICY.replace(LINKS, t.path().to_str().unwrap());
         let key = |path: &Path| fsid::inode_key_for(path).unwrap();
         for linked in [false, true] {
