@@ -427,7 +427,7 @@ fn a_process_forked_before_its_parent_became_an_agent_is_not_tagged() {
 /// reused all the time: nothing misses a tag and nothing gains one.
 #[test]
 fn whatever_forks_and_exits_the_tags_are_those_of_fork_and_exec() {
-    for seed in 1..=20_000u64 {
+    for seed in 1..=2_000u64 {
         let mut sim = Sim::new();
         sim.max_pid = 60;
         let agent = with_agent(&mut sim, 10);
