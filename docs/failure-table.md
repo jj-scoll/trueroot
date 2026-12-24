@@ -26,6 +26,9 @@ outlive its test. Only the rows for later work packages (W2, W5) may say
 | Execs succeed that the `sched_process_exec` program never runs for (tracepoint BPF suppressed for some processes, or the exec program detached while its pin remains) | The trampoline exec count runs ahead of the tracepoint program's by 3 or more (5 on `begin_new_exec`) within an hour, for ten readings; `tamper: hook_starved`; `cross_hook.lost_execs` counts them; coverage degraded at once | `cross_hook_starved_detected` |
 | The `sched_process_exec` program runs for execs the trampoline exec count never sees (trampoline BPF suppressed) | `tamper: trampoline_starved`; coverage degraded at once | `cross_hook_trampoline_starved_detected` |
 | Healthy sensor under parallel execs, `#!` scripts and failed execs | The two exec counts stay level but for the runs of the exec program the kernel counts as skipped (`cross_hook.tp_recursion_misses`): `cross_hook.lost_execs` no more than those, no tamper | `cross_hook_balanced` |
+| The kernel skips a run of the `sched_process_exec` program | A program on the return of `bprm_execve` is there to record the exec in its place, with its tags and lineage, where that function has one parameter | `skipped_exec_is_recorded` |
+| A skipped exec that no program records | Counted in `drops.exec_skipped`; coverage degraded | `exec_burst_recorded_or_counted` |
+| The exit program does not run for a process, and a new process of an untagged parent gets its pid | The fork program removes the lineage row that was left; the new process has no tags | `stale_mirror_row_removed_by_fork` |
 | The kernel accepts no exec count program on `bprm_execve` (another prototype, a verifier rejection) | The count attaches to `begin_new_exec`; no hook is reported failed; the two counts stay level under the same load | `cross_hook_fallback_balanced` |
 | Healthy sensor: hook-site integrity runs every `integrity_interval_s` | Every check `clean` (or `unknown` where a view is unreadable); `self_sentinel` and `kallsyms_sentinel` `clean`; no view-filtered tamper | `integrity_clean` |
 | A tracer (kprobe, ftrace, livepatch, another BPF trampoline) sits on a function of the BPF path | `watch_list` check is a `finding` naming the function and owner, in `status.json` `integrity` and a coverage event; not tamper, coverage not degraded by it | `integrity_kprobe_is_finding` |
@@ -44,6 +47,7 @@ outlive its test. Only the rows for later work packages (W2, W5) may say
 | ECS disk full or burst | ECS evicts its own oldest chunks (past the cap on ENOSPC), keeps writing the newest events; burst telemetry over the rate limit is dropped and counted; coverage `degraded`; store and verdicts unaffected | `ecs_burst_bounded`, `ecs_disk_full_evicts_past_cap` |
 | ECS dir unwritable | Store, hooks and heartbeat unaffected; ECS closed, lines counted in `dropped_closed`, coverage `degraded`, `trueroot status` exits 1; recovers without restart once writable | `ecs_dir_unwritable_store_continues` |
 | Sigma rule does not load | That rule is skipped and counted; the others run; a failed reload keeps the previous set; `status` exits 1; coverage shows it (O5) | `sigma_bad_rule_skipped_and_counted` |
+| The file system under a feed hangs for some seconds (the scenario freezes the disk of the ECS file during an upgrade, and runs by name only, with two release archives; `tests/pipeline.rs` covers a feed that stays stuck) | The feed can hold the other outputs back for 10 s at most, in which a busy host can lose telemetry for all of them (`pipeline.queue_drops`); then it loses only its own events, counted in its `dropped_queue`; `trueroot status` exits 1 while it is stuck, and 0 again afterwards without a restart; a policy in enforce mode still denies afterwards | `install_upgrade_short_stall` |
 | Detection overloaded or its thread dead | Verdicts, store and ECS feed unaffected; unevaluated events counted; coverage `degraded`; `status` exits 1 while the thread is dead | `sigma_overload_counts_unevaluated` |
 | Forward feed full, unwritable or over its rate | Store, ECS feed and verdicts unaffected; alert lines dropped and counted; coverage `degraded`; `status` exits 1 while closed | `forward_feed_alerts_only_bounded` |
 | Files changed while the agent was down | The start scan reports `fim.offline_change` for each, once; `fim.state = reconciling` (coverage `degraded`) until the scan is done | `fim_offline_change_reported_at_start` |
@@ -215,7 +219,10 @@ marked `probe_shaped` and still refused and recorded. With `enforce_enabled = fa
 (the shipped default) nothing is refused and every case is reported with
 `effective: audit`. Below T2 the fifteen process, `/proc`, cgroup, mount, BPF
 and kernel-code hooks are not attached (`self_protection.state` is `off` with
-the reason); the file class still reports through the inode twins. Any
+the reason); the file class still reports through the inode twins. At T2 it is
+`enforce` or `audit`, or `partial`, with the reason and `degraded` coverage,
+when the by-id guard does not know all of trueroot's own objects. A restart keeps that guard complete
+(`selfprot_own_ids_after_restarts`). Any
 lineage, tagged or not, is refused a signal that the kernel would send the
 daemon for a file (`F_SETOWN` with `O_ASYNC`; `file_send_sigiotask`;
 `kernel_sent_signal_refused`): the kernel does not say who asked for it, and

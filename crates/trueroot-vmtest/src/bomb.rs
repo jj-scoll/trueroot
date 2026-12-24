@@ -175,13 +175,15 @@ pub fn probe(file: &str) -> ExitCode {
     }
 }
 
-/// `helper fork-fail <n> <file>`: makes `n` forks, writes to `file` how
-/// many failed with `EAGAIN`, and then sleeps until it is killed. Run it
+/// `helper fork-fail <n> <file>`: makes `n` forks and then sleeps until it is
+/// killed. After every 1,000 and the last it appends a line to `file`: how
+/// many it has made and how many of them failed with `EAGAIN`. Run it
 /// in a scope with `TasksMax=1`: every fork then fails at the cgroup's
 /// task limit, which the kernel checks after it has run `task_alloc` for
 /// the child. Refuses to start without a numeric `pids.max`, as the bomb
 /// does.
 pub fn fail(n: &str, file: &str) -> ExitCode {
+    use std::io::Write;
     let Ok(n) = n.parse::<u64>() else {
         eprintln!("trueroot-vmtest: fork-fail: {n:?} is not a count");
         return ExitCode::from(2);
@@ -190,8 +192,15 @@ pub fn fail(n: &str, file: &str) -> ExitCode {
         eprintln!("trueroot-vmtest: refusing to fork without a limit: {why}");
         return ExitCode::from(3);
     }
+    let mut out = match std::fs::File::create(file) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("trueroot-vmtest: fork-fail: {file}: {e}");
+            return ExitCode::from(1);
+        }
+    };
     let mut failed = 0u64;
-    for _ in 0..n {
+    for made in 1..=n {
         // SAFETY: the child makes one system call and is gone.
         let pid = unsafe { libc::fork() };
         match pid {
@@ -207,10 +216,12 @@ pub fn fail(n: &str, file: &str) -> ExitCode {
                 unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
             }
         }
-    }
-    if let Err(e) = std::fs::write(file, format!("{failed}\n")) {
-        eprintln!("trueroot-vmtest: fork-fail: {file}: {e}");
-        return ExitCode::from(1);
+        if (made % 1000 == 0 || made == n)
+            && let Err(e) = out.write_all(format!("{made} {failed}\n").as_bytes())
+        {
+            eprintln!("trueroot-vmtest: fork-fail: {file}: {e}");
+            return ExitCode::from(1);
+        }
     }
     loop {
         std::thread::sleep(Duration::from_secs(3600));

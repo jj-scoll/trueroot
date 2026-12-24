@@ -17,7 +17,7 @@ use super::coverage::{coverage, is_coverage};
 use super::lineage::{AGENT, EV, command, copy_exe, entity, exec_by_pid, in_chain, show};
 use super::policy::{begin, begin_with, end, rule_id};
 use super::{LEGS, Scenario};
-use crate::ctx::{CONFIG_PATH, Ctx};
+use crate::ctx::{CONFIG_PATH, Ctx, STALLED};
 
 pub const SCENARIOS: &[Scenario] = &[
     Scenario {
@@ -483,14 +483,9 @@ fn sigma_overload_counts_unevaluated(ctx: &Ctx) -> Result<()> {
 
     // The ECS feed (limits open) is the reference: every storm exec is in
     // it, and a sample is in the store.
-    let deadline = Instant::now() + WITHIN;
-    let execs = loop {
-        let execs = ctx.events_matching(|e| exe_is(e, STORM));
-        if execs.len() >= N as usize || Instant::now() >= deadline {
-            break execs;
-        }
-        sleep(Duration::from_millis(200));
-    };
+    let execs = ctx.wait_events("storm execs in the feed", N as usize, STALLED, |e| {
+        exe_is(e, STORM)
+    });
     let s = ctx.status_json()?;
     ensure!(
         execs.len() == N as usize,
@@ -590,18 +585,11 @@ fn forward_feed_alerts_only_bounded(ctx: &Ctx) -> Result<()> {
     );
 
     // Alerts bypass the ECS limit and the store keeps them all.
-    let deadline = Instant::now() + WITHIN;
-    let alerts = loop {
-        let a = ctx.events_matching(|e| {
-            e.event.action == "policy_match"
-                && e.file.as_ref().is_some_and(|f| f.path == CANARY)
-                && rule_id(e) == Some("audit.canary")
-        });
-        if a.len() >= ALERTS as usize || Instant::now() >= deadline {
-            break a;
-        }
-        sleep(Duration::from_millis(200));
-    };
+    let alerts = ctx.wait_events("alerts in the feed", ALERTS as usize, STALLED, |e| {
+        e.event.action == "policy_match"
+            && e.file.as_ref().is_some_and(|f| f.path == CANARY)
+            && rule_id(e) == Some("audit.canary")
+    });
     ensure!(
         alerts.len() == ALERTS as usize,
         "{} of {ALERTS} canary alerts in the ECS feed; kernel drops {}",

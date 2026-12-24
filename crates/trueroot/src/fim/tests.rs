@@ -3696,45 +3696,37 @@ fn an_attribute_change_that_is_done_after_the_busy_look_is_reported() {
     assert_eq!(fim_of(&e).op, FimOp::Removexattr);
 }
 
-/// Writes to `path` through one descriptor until it is dropped.
-struct Scribbler(Arc<AtomicBool>, Option<JoinHandle<()>>);
+/// Writes to `path` through one descriptor, now and during every read of a
+/// file by this thread, until it is dropped. A thread that writes all the time
+/// would not do: on a busy machine a read can end before it runs again.
+struct Scribbler;
 
 impl Scribbler {
     fn new(path: &Path) -> Self {
         use std::io::Write as _;
-        let stop = Arc::new(AtomicBool::new(false));
         let mut f = fs::OpenOptions::new().append(true).open(path).unwrap();
-        let seen = stop.clone();
-        let t = thread::spawn(move || {
-            while !seen.load(Ordering::Relaxed) {
-                f.write_all(b"z").unwrap();
-                thread::sleep(Duration::from_millis(1));
-            }
-        });
-        Self(stop, Some(t))
+        let mut write = move || f.write_all(b"z").unwrap();
+        write();
+        hasher::AFTER_READ.set(Some(Box::new(write)));
+        Self
     }
 }
 
 impl Drop for Scribbler {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::Relaxed);
-        self.1.take().unwrap().join().unwrap();
+        hasher::AFTER_READ.set(None);
     }
 }
 
 /// Held open and written: no record tells of it, and every read fails.
 #[test]
 fn a_file_that_changes_under_every_read_is_reported_without_scans() {
-    let mut fx = Fx::new("");
-    // One read of it takes long enough to be written to.
-    fx.cfg.fim_hash_bytes_per_s = 1 << 20;
-    let a = fx.put("a", &"x".repeat(200 << 10));
+    let fx = Fx::new("");
+    let a = fx.put("a", "x");
     let mut w = fx.worker(Capture::Hooks);
     w.start(fx.t0);
     fx.events();
     let key = w.index.key_of(&a).unwrap();
-    // Nothing saved up: a read waits, and the file is written meanwhile.
-    while w.bucket.take(1 << 10, Instant::now()) {}
     let scribbler = Scribbler::new(&a);
     open_write(&mut w, key, 41, fx.t0);
     let mut now = fx.t0;
@@ -3768,16 +3760,13 @@ fn a_file_that_changes_under_every_read_is_reported_without_scans() {
 /// The scan leaves it to the settler, and does not scan again and again.
 #[test]
 fn a_scan_does_not_repeat_for_a_file_that_is_written_all_the_time() {
-    let mut fx = Fx::new("");
-    fx.cfg.fim_hash_bytes_per_s = 1 << 20;
-    let a = fx.put("a", &"x".repeat(200 << 10));
+    let fx = Fx::new("");
+    let a = fx.put("a", "x");
     let mut w = fx.worker(Capture::Hooks);
     w.start(fx.t0);
     fx.events();
-    // Nothing saved up: a read waits, and the file is written meanwhile.
-    while w.bucket.take(1 << 10, Instant::now()) {}
-    let scribbler = Scribbler::new(&a);
     thread::sleep(Duration::from_millis(20));
+    let scribbler = Scribbler::new(&a);
     w.mark_dirty(None);
     let mut now = fx.t0 + RETRY;
     w.tick(now);
@@ -3812,8 +3801,14 @@ fn many_busy_files_are_all_judged_and_a_quiet_one_does_not_wait() {
     }
     let mut now = fx.t0;
     let mut seen = BTreeMap::new();
-    while now < fx.t0 + Duration::from_secs(15) {
+    let (mut steps, mut goes) = (0, 0);
+    while now < fx.t0 + Duration::from_secs(15) || (seen.len() < 201 && steps < 1000) {
+        steps += 1;
         now += STEP;
+        // On a slow machine they take many goes, and each puts off the next.
+        if goes > 0 {
+            now = now.max(w.busy_after);
+        }
         for k in &keys {
             touch(&mut w, *k, 41, now);
         }
@@ -3822,12 +3817,18 @@ fn many_busy_files_are_all_judged_and_a_quiet_one_does_not_wait() {
             touch(&mut w, quiet, 42, now);
         }
         w.tick(now);
-        for e in fx.events() {
-            *seen.entry(path_of(&e).to_owned()).or_insert(0) += 1;
+        let evs = fx.events();
+        goes += usize::from(!evs.is_empty());
+        for e in evs {
+            seen.entry(path_of(&e).to_owned())
+                .or_insert_with(Vec::new)
+                .push(goes);
         }
     }
     assert_eq!(seen.len(), 201);
-    assert!(seen.values().all(|n| *n == 1), "{seen:?}");
+    assert!(seen.values().all(|at| at.len() == 1), "{seen:?}");
+    let b = &seen[&*fx.root.join("b").to_string_lossy()];
+    assert!(b[0] <= 2, "{seen:?}");
 }
 
 /// Reading a busy file takes long: they are read a few at a time, and one that

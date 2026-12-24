@@ -143,6 +143,7 @@ pub const OFFSETS: &[(&str, Need, &[MemberPath])] = &[
         &[&[("dentry", "d_parent")]],
     ),
     ("OFF_DENTRY_INODE", Need::Core, &[&[("dentry", "d_inode")]]),
+    ("OFF_DENTRY_FLAGS", Need::Core, &[&[("dentry", "d_flags")]]),
     // `parent_allow` by unit (K2 6(b)): the exec'ing task's cgroup v2 path.
     // Core because the exec program's terminal walk reads it too.
     (
@@ -318,6 +319,32 @@ pub const LSM_ARGS: &[LsmArg] = &[
         ArgSel::Count,
         &[2, 3],
     ),
+    // One position each: the hooks have had the leading parameter since
+    // they exist.
+    (
+        "ARG_INODE_SET_ACL_DENTRY",
+        "bpf_lsm_inode_set_acl",
+        FIRST_DENTRY,
+        &[1],
+    ),
+    (
+        "ARG_INODE_SET_ACL_RET",
+        "bpf_lsm_inode_set_acl",
+        ArgSel::Count,
+        &[4],
+    ),
+    (
+        "ARG_INODE_REMOVE_ACL_DENTRY",
+        "bpf_lsm_inode_remove_acl",
+        FIRST_DENTRY,
+        &[1],
+    ),
+    (
+        "ARG_INODE_REMOVE_ACL_RET",
+        "bpf_lsm_inode_remove_acl",
+        ArgSel::Count,
+        &[3],
+    ),
     (
         "ARG_SEC_INODE_SETATTR_DENTRY",
         "security_inode_setattr",
@@ -347,6 +374,18 @@ pub const LSM_ARGS: &[LsmArg] = &[
         "security_inode_removexattr",
         FIRST_DENTRY,
         &[0, 1],
+    ),
+    (
+        "ARG_SEC_INODE_SET_ACL_DENTRY",
+        "security_inode_set_acl",
+        FIRST_DENTRY,
+        &[1],
+    ),
+    (
+        "ARG_SEC_INODE_REMOVE_ACL_DENTRY",
+        "security_inode_remove_acl",
+        FIRST_DENTRY,
+        &[1],
     ),
     // `mmap_file(file, reqprot, prot, flags)`. One position each: any other
     // prototype leaves the `av` and `foreign_code` hooks unattached.

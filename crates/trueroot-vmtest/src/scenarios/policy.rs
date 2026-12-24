@@ -6,7 +6,7 @@
 //! `active.toml` at start). Openers get their tags from the lineage test
 //! catalogue plus `lt-pmsh` (a `/bin/sh` copy tagged PKG_MANAGER).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::io;
@@ -18,19 +18,21 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
+use jiff::Timestamp;
+use trueroot::{clock, config::Config, store::StoreReader};
 use trueroot_common::{InodeKey, fsid, tags};
 use trueroot_events::{Effective, Event, Mode, ObjectState, Tag};
 use trueroot_policy::Decision;
 
-use super::coverage::{coverage, is_coverage};
+use super::coverage::{coverage, fork_and_exit, is_coverage};
 use super::lineage::{
     AGENT, CATALOGUE, EV, LT_NPM, command, copy_exe, entity, exec_by_pid, in_chain,
     install_fixtures, show, spawn_gated, tags as lineage_tags,
 };
-use super::loader::{fresh, start_ready};
+use super::loader::{HEARTBEAT_TIMEOUT_S, fresh, heartbeat_cfg, start_ready};
 use super::prevention::LT_HEAD;
 use super::{Scenario, T2_LEGS};
-use crate::ctx::{CONFIG_PATH, Ctx, DaemonGuard};
+use crate::ctx::{CONFIG_PATH, Ctx, DaemonGuard, in_time, with_window};
 
 pub const SCENARIOS: &[Scenario] = &[
     s("trivial_audit_rule_fires", &[], trivial_audit_rule_fires),
@@ -71,6 +73,11 @@ pub const SCENARIOS: &[Scenario] = &[
         "k1_denials_continue_after_sigkill",
         T2_LEGS,
         k1_denials_continue_after_sigkill,
+    ),
+    s(
+        "denials_continue_during_slow_stop",
+        T2_LEGS,
+        denials_continue_during_slow_stop,
     ),
     s(
         "plan_predicts_enforced_denials",
@@ -1636,27 +1643,40 @@ fn alert_overflow_is_counted(ctx: &Ctx) -> Result<()> {
     end(d)
 }
 
-/// How long the decoder takes no record in the full-queue scenarios. The
-/// flood and the opens that must meet a full queue happen within it.
+/// How long the decoder takes no record in the full-queue scenarios, in the
+/// first attempt ([`with_window`]). The flood and the opens that must meet a
+/// full queue happen within it.
 const QUEUE_PAUSE: Duration = Duration::from_secs(20);
-const QUEUE_PAUSE_ARGS: &[&str] = &["--test-pause-decoder-ms", "20000"];
 
-/// Floods execs until the pipeline queue, which the paused decoder does not
-/// empty, refuses a record. The reader keeps emptying the ring, so the ring
-/// is not what is full.
-fn fill_queue(ctx: &Ctx) -> Result<()> {
+/// A daemon whose decoder takes no record for `pause`, and when it was ready.
+fn begin_queue_pause(ctx: &Ctx, pause: Duration) -> Result<(DaemonGuard, Instant)> {
+    let ms = pause.as_millis().to_string();
+    let args = ["--test-pause-decoder-ms", &ms];
+    let d = begin_with(ctx, "coverage_interval_s = 3600\n", None, &args)?;
+    Ok((d, Instant::now()))
+}
+
+/// Floods execs until the pipeline queue, which the decoder does not empty
+/// for `pause` from `ready` on, refuses a record. The reader keeps emptying
+/// the ring, so the ring is not what is full.
+fn fill_queue(ctx: &Ctx, ready: Instant, pause: Duration) -> Result<()> {
     let full = |s: &serde_json::Value| s["pipeline"]["queue_drops"].as_u64() > Some(0);
     let start = Instant::now();
-    let ran = super::coverage::flood(|| ctx.status_json().is_ok_and(|s| full(&s)))?;
+    let ran = super::coverage::flood(|| {
+        ready.elapsed() >= pause || ctx.status_json().is_ok_and(|s| full(&s))
+    })?;
     let took = start.elapsed();
     let s = ctx.status_json()?;
     println!(
         "ran {ran} execs of /bin/true in {took:?}; queue_drops {}; drops {}",
         s["pipeline"]["queue_drops"], s["drops"]
     );
+    // Past the pause the queue is emptied again, and the flood ends after
+    // FLOOD_BUDGET: then the queue is not full because the host is slow.
+    in_pause(ready, pause.min(super::coverage::FLOOD_BUDGET))?;
     ensure!(
         full(&s),
-        "the queue did not fill: pipeline {}",
+        "{ran} execs did not fill the queue: pipeline {}",
         s["pipeline"]
     );
     ensure!(
@@ -1679,30 +1699,180 @@ fn open_in_pause(ready: Instant, pause: Duration, script: &str) -> Result<u32> {
 /// The pause of a daemon that was ready at `ready` is not over: what was
 /// done so far met a full ring or queue.
 pub(super) fn in_pause(ready: Instant, pause: Duration) -> Result<()> {
-    let took = ready.elapsed();
-    println!("done {took:?} after the daemon was ready");
+    println!("done {:?} after the daemon was ready", ready.elapsed());
     // The pause began up to a second before `ready`.
-    ensure!(
-        took + Duration::from_secs(1) < pause,
-        "the pause was over too early: {took:?}"
-    );
-    Ok(())
+    in_time(ready, pause.saturating_sub(Duration::from_secs(1)))
 }
 
 fn on_canary(e: &Event) -> bool {
     is_policy(e) && file_path(e) == Some(CANARY)
 }
 
+/// Exit records made before the slow stop. With as many forks they fit the
+/// pipeline queue (4096), so none may be missing afterwards.
+const QUEUED_EXITS: usize = 1000;
+/// How long after SIGTERM the slow stop is probed: three times the heartbeat
+/// timeout.
+const STOP_PROBED: Duration = Duration::from_secs(3 * HEARTBEAT_TIMEOUT_S);
+
+/// The canary is refused to a new tagged process and open to an untagged
+/// one. The pid of the tagged shell, whose `cat` was refused.
+fn refused_to_agent_only(when: &str) -> Result<u32> {
+    let (pid, code, err) = sh_in(AGENT, CAT_CANARY)?;
+    ensure!(
+        code != 0 && err.contains("Permission denied"),
+        "{when}: want EACCES for the tagged open, cat exited {code}: {err}"
+    );
+    let (_, code, err) = sh_in("/bin/sh", CAT_CANARY)?;
+    ensure!(
+        code == 0,
+        "{when}: want success for the untagged open, cat exited {code}: {err}"
+    );
+    Ok(pid)
+}
+
+/// Age of the last heartbeat the daemon's main loop wrote to `status.json`.
+fn main_loop_beat_age(ctx: &Ctx) -> Result<Duration> {
+    let beat = ctx.status_json()?["heartbeat_ns"]
+        .as_u64()
+        .context("status.json has no heartbeat_ns")?;
+    Ok(Duration::from_nanos(
+        clock::boottime_ns()?.saturating_sub(beat),
+    ))
+}
+
+/// The exits and policy matches in the event store since `since`.
+fn stored(since: Timestamp) -> Result<Vec<Event>> {
+    let (cfg, _) = Config::load(Path::new(CONFIG_PATH))?;
+    let store = StoreReader::from_config(&cfg).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    let mut rows = Vec::new();
+    let scan = store
+        .scan(
+            since,
+            Timestamp::now(),
+            &["exit", "policy_match"],
+            &mut |json| rows.push(serde_json::from_str(json)),
+        )
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    for day in &scan.days {
+        ensure!(day.error.is_none(), "reading the store: {day:?}");
+    }
+    rows.into_iter()
+        .collect::<Result<_, _>>()
+        .context("a stored event does not parse")
+}
+
+/// A stop that waits for its queue for longer than `heartbeat_timeout_s`
+/// keeps enforcing meanwhile, and what was queued is stored before the
+/// daemon exits.
+///
+/// The paused decoder keeps the records in the queue, and the stop waits
+/// until they are written. Three things are checked with each open, or it
+/// would prove nothing: the daemon still runs, its main loop (which writes
+/// `status.json`) beats no more, and the queue is still not written.
+fn denials_continue_during_slow_stop(ctx: &Ctx) -> Result<()> {
+    let timeout = Duration::from_secs(HEARTBEAT_TIMEOUT_S);
+    let since = Timestamp::now();
+    let mut d = begin_with(
+        ctx,
+        &format!("enforce_enabled = true\n{}", heartbeat_cfg()),
+        Some(&format!("{CANARY_CLASS}{ENFORCE_POLICY}")),
+        &[
+            "--test-pause-decoder-ms",
+            &QUEUE_PAUSE.as_millis().to_string(),
+        ],
+    )?;
+    let ready = Instant::now();
+    let refused = refused_to_agent_only("daemon up")?;
+    let exits = (0..QUEUED_EXITS)
+        .map(|_| fork_and_exit())
+        .collect::<Result<HashSet<u32>>>()?;
+    let queued = |events: &[Event]| {
+        events
+            .iter()
+            .filter(|e| e.event.action == "exit")
+            .filter_map(|e| e.process.as_ref())
+            .filter(|p| exits.contains(&p.pid))
+            .map(|p| p.pid)
+            .collect::<HashSet<u32>>()
+            .len()
+    };
+    // The pause must last until the probes are over.
+    in_pause(
+        ready,
+        QUEUE_PAUSE.saturating_sub(STOP_PROBED + Duration::from_secs(1)),
+    )?;
+
+    d.sigterm()?;
+    let stop = Instant::now();
+    let mut past_timeout = 0;
+    while stop.elapsed() < STOP_PROBED {
+        let age = main_loop_beat_age(ctx)?;
+        let when = format!("{:?} after SIGTERM", stop.elapsed());
+        let opened = refused_to_agent_only(&when);
+        ensure!(
+            d.is_running()?,
+            "{when}: the daemon has exited, so the stop was not slow: nothing is tested"
+        );
+        opened?;
+        let written = queued(&stored(since)?);
+        ensure!(
+            written == 0,
+            "{when}: {written} queued exits are stored, so the stop no longer waits for them: \
+             nothing is tested"
+        );
+        if age > timeout {
+            past_timeout += 1;
+        }
+        sleep(Duration::from_millis(250));
+    }
+    let age = main_loop_beat_age(ctx)?;
+    println!(
+        "{past_timeout} probes past the timeout; the main loop's last beat is {age:?} old, \
+         {:?} after SIGTERM",
+        stop.elapsed()
+    );
+    ensure!(
+        past_timeout > 0 && age > 2 * timeout,
+        "the main loop beat {age:?} ago, so the daemon was not stopping: nothing is tested"
+    );
+
+    let st = d.wait_exit(Duration::from_secs(60))?;
+    println!("the stop took {:?}", stop.elapsed());
+    ensure!(st.success(), "the daemon exited {st} on SIGTERM");
+    let events = stored(since)?;
+    let written = queued(&events);
+    ensure!(
+        written == QUEUED_EXITS,
+        "{written} of {QUEUED_EXITS} queued exits are stored"
+    );
+    ensure!(
+        events.iter().any(|e| {
+            on_canary(e)
+                && effective(e) == Some(Effective::Denied)
+                && e.process
+                    .as_ref()
+                    .and_then(|p| p.parent.as_ref())
+                    .is_some_and(|p| p.pid == refused)
+        }),
+        "the denial from before the stop is not stored"
+    );
+    end(d)
+}
+
 /// An alert raised while the pipeline queue is full is still delivered. What
 /// the queue refuses is telemetry, and coverage reports it as that.
 fn policy_alert_survives_full_queue(ctx: &Ctx) -> Result<()> {
-    let d = begin_with(ctx, "coverage_interval_s = 3600\n", None, QUEUE_PAUSE_ARGS)?;
-    let ready = Instant::now();
-    fill_queue(ctx)?;
-    let agent_pid = open_in_pause(ready, QUEUE_PAUSE, CAT_CANARY)?;
+    with_window(QUEUE_PAUSE, |pause| alert_survives_full_queue(ctx, pause))
+}
+
+fn alert_survives_full_queue(ctx: &Ctx, pause: Duration) -> Result<()> {
+    let (d, ready) = begin_queue_pause(ctx, pause)?;
+    fill_queue(ctx, ready, pause)?;
+    let agent_pid = open_in_pause(ready, pause, CAT_CANARY)?;
 
     let e = ctx
-        .wait_event(on_canary, QUEUE_PAUSE.saturating_sub(ready.elapsed()) + EV)
+        .wait_event(on_canary, pause.saturating_sub(ready.elapsed()) + EV)
         .context("no policy event for the open that met a full queue")?;
     println!("after the pause: {}", show(&e));
     ensure!(
@@ -1773,12 +1943,17 @@ fn opens_past_room() -> String {
 /// Alerts past the room behind a full queue are lost, and reported as lost
 /// alerts, not as telemetry: every open is either delivered or counted.
 fn alerts_past_the_queue_room_are_counted(ctx: &Ctx) -> Result<()> {
-    let d = begin_with(ctx, "coverage_interval_s = 3600\n", None, QUEUE_PAUSE_ARGS)?;
-    let ready = Instant::now();
-    fill_queue(ctx)?;
-    open_in_pause(ready, QUEUE_PAUSE, &opens_past_room())?;
+    with_window(QUEUE_PAUSE, |pause| {
+        alerts_past_room_are_counted(ctx, pause)
+    })
+}
 
-    let deadline = ready + QUEUE_PAUSE + EV;
+fn alerts_past_room_are_counted(ctx: &Ctx, pause: Duration) -> Result<()> {
+    let (d, ready) = begin_queue_pause(ctx, pause)?;
+    fill_queue(ctx, ready, pause)?;
+    open_in_pause(ready, pause, &opens_past_room())?;
+
+    let deadline = ready + pause + EV;
     let (reported, lost, s) = loop {
         let s = ctx.status_json()?;
         let lost = s["pipeline"]["queue_dropped_alerts"].as_u64().unwrap_or(0);

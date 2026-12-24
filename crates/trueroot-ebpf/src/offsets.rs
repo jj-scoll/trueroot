@@ -77,6 +77,8 @@ offsets! {
     OFF_DENTRY_PARENT,
     /// `dentry.d_inode`. Shared by W1/W2/W3.
     OFF_DENTRY_INODE,
+    /// `dentry.d_flags` (`unsigned int`): `DCACHE_DISCONNECTED`.
+    OFF_DENTRY_FLAGS,
     /// `task_struct.cgroups` (`struct css_set *`): `parent_allow` by unit.
     OFF_TASK_CGROUPS,
     /// `css_set.dfl_cgrp`: the task's cgroup v2 cgroup.

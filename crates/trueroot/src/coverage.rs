@@ -31,6 +31,7 @@ use crate::clock::Clock;
 use crate::config::Config;
 use crate::fim::FimStatus;
 use crate::identity::Identity;
+use crate::loader::policy_hook_of;
 use crate::resources;
 use crate::status::{EcsStatus, PolicyStatus, SigmaStatus, Status, StoreStatus};
 use crate::store::{Store, StoreConfig, StoreHandle};
@@ -133,6 +134,9 @@ pub struct Snapshot {
     /// [`crate::seed::GAP_REASON`] line, which stays in `tier_reasons`).
     /// Makes the status `degraded`.
     pub seed_gap: bool,
+    /// `self_protection.state` is `partial`: tagged processes can reach some
+    /// of the daemon's own BPF objects by id. Makes the status `degraded`.
+    pub self_ids_short: bool,
 }
 
 /// W5 gap A: no fork closure for kill-lineage and freeze.
@@ -283,6 +287,16 @@ pub struct CoverageTracker {
     prev_tamper: Vec<Tamper>,
 }
 
+/// `k` without the counts that are only upper bounds. They are reported with
+/// the next event; alone they neither make one due nor degrade it.
+fn certain(k: &KernelDrops) -> KernelDrops {
+    KernelDrops {
+        fork_skipped: 0,
+        exit_skipped: 0,
+        ..*k
+    }
+}
+
 impl CoverageTracker {
     pub fn new(interval: Duration, clock: Arc<dyn Clock>) -> Self {
         Self {
@@ -350,7 +364,7 @@ impl CoverageTracker {
         let new_thaw = thawed > self.last.as_ref().map_or(0, |l| l.thawed);
         let (new_drops, new_failure, due) = match &self.last {
             None => (
-                snapshot.kernel_drops != KernelDrops::default()
+                certain(&snapshot.kernel_drops) != KernelDrops::default()
                     || snapshot.userspace_drops != UserspaceDrops::default()
                     || snapshot.scanner_degraded != 0,
                 !failed.is_empty(),
@@ -373,8 +387,10 @@ impl CoverageTracker {
                     || k.file_change > l.kernel.file_change
                     || k.record_only_limited > l.kernel.record_only_limited
                     || k.seq_gap > l.kernel.seq_gap
+                    || k.exec_skipped > l.kernel.exec_skipped
                     || u.telemetry > l.user.telemetry
                     || u.alerts > l.user.alerts
+                    || u.processes_forgotten > l.user.processes_forgotten
                     || snapshot.scanner_degraded > l.scanner_degraded;
                 let new_failure = failed.iter().any(|h| !l.failed.contains(h));
                 let fim_state = |f: &Option<(String, u64, bool)>| {
@@ -384,7 +400,7 @@ impl CoverageTracker {
                 // said, they can rise every second for hours, and each event
                 // uses space the store keeps for alerts. So they wait for the
                 // interval, except for the first lost alert.
-                let loss = *k != l.kernel
+                let loss = certain(k) != certain(&l.kernel)
                     || *u != l.user
                     || net_loss
                     || snapshot.scanner_degraded != l.scanner_degraded
@@ -449,6 +465,7 @@ impl CoverageTracker {
                 || snapshot.cross_hook_unarmed > 0
                 || snapshot.cross_hook_off
                 || snapshot.seed_gap
+                || snapshot.self_ids_short
                 || new_thaw
                 || snapshot.response.as_ref().is_some_and(resp_degraded),
             !permanent_gaps.is_empty() || snapshot.network.as_ref().is_some_and(net_gap),
@@ -630,7 +647,8 @@ pub enum Enforce {
 /// - the tier is below T2 (no BPF-LSM; only the fentry audit hooks run);
 /// - `enforce` is not [`Enforce::Armed`];
 /// - a hook the class listens on is in `hooks_failed` (only that hook's
-///   fentry twin runs). `class_hooks` gives each class's hooks; a class
+///   fentry twin runs), or one it covers without naming it
+///   ([`policy_hook_of`]). `class_hooks` gives each class's hooks; a class
 ///   missing from it is left as it is.
 pub fn clamp_objects(
     objects: &[ObjectCoverage],
@@ -665,7 +683,7 @@ pub fn clamp_objects(
                 let (_, hooks) = class_hooks.iter().find(|(class, _)| *class == o.class)?;
                 let failed: Vec<&str> = hooks
                     .iter()
-                    .filter(|h| hooks_failed.contains(h))
+                    .flat_map(|h| hooks_failed.iter().filter(move |f| policy_hook_of(f) == h))
                     .map(String::as_str)
                     .collect();
                 (!failed.is_empty()).then(|| {
@@ -729,6 +747,10 @@ pub fn snapshot_from_status(
             .reasons
             .iter()
             .any(|r| r.starts_with(crate::xcheck::OFF_REASON)),
+        self_ids_short: status
+            .self_protection
+            .as_ref()
+            .is_some_and(|p| p.state == "partial"),
         seed_gap: status
             .reasons
             .iter()
@@ -756,17 +778,21 @@ pub fn snapshot_from_status(
             file_change: d.file_change,
             record_only_limited: d.record_only_limited,
             seq_gap: d.seq_gap,
+            exec_skipped: d.exec_skipped,
+            fork_skipped: d.fork_skipped,
+            exit_skipped: d.exit_skipped,
         },
         // Records lost between the ring buffer and the sinks: telemetry the
         // full queue refused, undecodable records, telemetry the store
         // refused; `sink_failures` (sink writes
         // that returned an error; the ECS sink counts its own failed writes
         // in `ecs.write_errors` instead); and the ECS sink's counted drops
-        // (rate limit, cap, closed sink, write errors; the store may still
-        // hold those lines). The store's `writer_failures` is not added: a
+        // (rate limit, cap, closed sink, stuck write, write errors; the store
+        // may still hold those lines). The store's `writer_failures` is not added: a
         // panicked batch is already counted in `dropped_*` (store.rs writer
         // loop).
         userspace_drops: UserspaceDrops {
+            processes_forgotten: status.pipeline.live_evicted,
             telemetry: status
                 .pipeline
                 .queue_drops
@@ -787,9 +813,10 @@ pub fn snapshot_from_status(
                 ),
             // Kernel alerts the pipeline queue had no room for, alerts the
             // store refused, and alerts the forward feed did not get (rate,
-            // full, closed, write errors; the store may still hold those).
-            // Coverage lines are never counted in either; the store has
-            // `dropped_coverage` for them, in `status.json` only.
+            // full, closed, stuck write, write errors; the store may still hold
+            // those).
+            // Coverage lines are never counted in either; the store and
+            // each feed have `dropped_coverage` for them, in the status only.
             alerts: status
                 .pipeline
                 .queue_dropped_alerts

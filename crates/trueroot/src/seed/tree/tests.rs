@@ -1,11 +1,11 @@
 //! Seeding against a simulated kernel in which something happens between
 //! any two steps: forks, exits, execs and reused pids.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use trueroot_common::{SessionRef, TaskLineage, tags};
 
-use super::super::tests::{AGENT_EXE, NS, catalogue};
+use super::super::tests::{AGENT_EXE, NS, PM_EXE, WEB_EXE, catalogue};
 use super::super::{EMPTY, SeedStats};
 use super::*;
 
@@ -37,6 +37,17 @@ struct Proc {
     covered: bool,
     /// It has no `exe`, as a process that is ending.
     blank: bool,
+    /// The kernel's row for its pid.
+    row: Option<TaskLineage>,
+    /// What an exec program that is held up has still to write.
+    held: Option<Held>,
+}
+
+#[derive(Clone, Copy)]
+struct Held {
+    value: TaskLineage,
+    /// The storage too, not the row only.
+    storage: bool,
 }
 
 /// What happens before a step; the argument is how many steps there were.
@@ -56,12 +67,15 @@ struct Sim {
     next_pid: u32,
     max_pid: u32,
     script: Option<Script>,
+    /// Processes read since [`World::progress`], and the most there were.
+    silent_reads: (u32, u32),
 }
 
 fn own_tags(exe: &str) -> u32 {
     match exe {
         "agent" => tags::AGENT,
         BUILD => tags::PKG_INSTALL,
+        "web" => tags::WEB_RUNTIME,
         _ => 0,
     }
 }
@@ -80,6 +94,8 @@ impl Sim {
             read: false,
             covered: false,
             blank: false,
+            row: None,
+            held: None,
         };
         Sim {
             procs: BTreeMap::from([(1, init)]),
@@ -92,6 +108,7 @@ impl Sim {
             next_pid: 2,
             max_pid: u32::MAX,
             script: None,
+            silent_reads: (0, 0),
         }
     }
 
@@ -128,6 +145,8 @@ impl Sim {
             read: false,
             covered: false,
             blank: false,
+            row: lineage,
+            held: None,
             ..p
         };
         self.procs.insert(pid, child);
@@ -143,13 +162,20 @@ impl Sim {
     }
 
     fn exec(&mut self, pid: u32, exe: &'static str) {
+        self.exec_held(pid, exe, 0);
+    }
+
+    /// The last `held` of the exec program's two writes, storage and row, are
+    /// still to come when this returns ([`Self::land`]).
+    fn exec_held(&mut self, pid: u32, exe: &'static str, held: u32) {
         let attached = self.attached;
         let start = self.procs[&pid].start;
         let p = self.procs.get_mut(&pid).unwrap();
         p.exe = exe;
-        p.owed |= own_tags(exe);
+        let own = own_tags(exe);
+        p.owed |= own | tags::web_spawn(p.owed, own);
         let mut l = p.lineage.unwrap_or(EMPTY);
-        l.tags |= own_tags(exe);
+        l.tags |= own | tags::web_spawn(l.tags, own);
         if attached && l.tags != 0 {
             let me = SessionRef {
                 root_tgid: pid,
@@ -162,7 +188,32 @@ impl Sim {
             if l.tags & tags::PKG_INSTALL != 0 && l.pkg_session.root_tgid == 0 {
                 l.pkg_session = me;
             }
-            p.lineage = Some(l);
+            if l.tags & tags::WEB_RUNTIME != 0 && l.web_session.root_tgid == 0 {
+                l.web_session = me;
+            }
+            if held < 2 {
+                p.lineage = Some(l);
+            }
+            if held == 0 {
+                p.row = Some(l);
+            } else {
+                p.held = Some(Held {
+                    value: l,
+                    storage: held == 2,
+                });
+            }
+        }
+    }
+
+    /// Programs that were held up go on.
+    fn land(&mut self) {
+        for p in self.procs.values_mut() {
+            if let Some(held) = p.held.take() {
+                if held.storage {
+                    p.lineage = Some(held.value);
+                }
+                p.row = Some(held.value);
+            }
         }
     }
 
@@ -277,6 +328,8 @@ impl World for Sim {
 
     fn read(&mut self, id: Id) -> Read {
         self.step();
+        self.silent_reads.0 += 1;
+        self.silent_reads.1 = self.silent_reads.1.max(self.silent_reads.0);
         if !self.is(id) {
             return Read::Gone;
         }
@@ -291,10 +344,15 @@ impl World for Sim {
             tgid: id.tgid,
             ppid: p.ppid,
             start_ticks: id.start_ticks,
-            exe: (exe == "agent").then_some(AGENT_EXE),
+            exe: match exe {
+                "agent" => Some(AGENT_EXE),
+                "pm" => Some(PM_EXE),
+                "web" => Some(WEB_EXE),
+                _ => None,
+            },
             exe_name: exe.into(),
             exe_path: path.into_bytes(),
-            argv: vec![p.exe.into()],
+            argv: vec![p.exe.into(), b"install".to_vec()],
             cgroup: Vec::new(),
             read_ns: self.steps,
             image_ns: self.steps + 1,
@@ -326,7 +384,7 @@ impl World for Sim {
         match p.lineage {
             Some(k) => Put::Exists(k),
             None => {
-                p.lineage = Some(*l);
+                (p.lineage, p.row) = (Some(*l), Some(*l));
                 Put::Written
             }
         }
@@ -341,7 +399,7 @@ impl World for Sim {
         match p.lineage {
             Some(k) if k != *from => Put::Exists(k),
             _ => {
-                p.lineage = Some(*to);
+                (p.lineage, p.row) = (Some(*to), Some(*to));
                 Put::Written
             }
         }
@@ -349,6 +407,26 @@ impl World for Sim {
 
     fn elapsed(&self) -> Duration {
         Duration::from_micros(self.steps)
+    }
+
+    fn progress(&mut self) {
+        self.silent_reads.0 = 0;
+    }
+
+    /// Nothing is held up for longer than this waits.
+    fn level(&mut self, ids: &BTreeSet<Id>) {
+        self.step();
+        self.land();
+        for id in ids.iter().filter(|id| self.is(**id)).collect::<Vec<_>>() {
+            let p = self.procs.get_mut(&id.tgid).unwrap();
+            p.row = p.lineage;
+        }
+    }
+
+    /// No step: what comes between this and the read falls on the step of
+    /// the read.
+    fn holds(&self, id: Id) -> bool {
+        self.is(id) && self.procs[&id.tgid].lineage.is_some()
     }
 }
 
@@ -577,6 +655,72 @@ fn a_process_without_an_exe_is_read_again() {
     }
 }
 
+/// The heartbeat goes on with each process, in the first pass and in the last
+/// look, however many there are; one read that hangs stops it.
+#[test]
+fn every_process_that_is_read_is_progress() {
+    let mut sim = Sim::new();
+    let agent = with_agent(&mut sim, 20);
+    for _ in 0..20 {
+        sim.fork(agent);
+    }
+    for p in sim.procs.values_mut() {
+        p.blank = true;
+    }
+    sim.run();
+    assert_eq!(sim.silent_reads.1, 1);
+}
+
+/// The agent from before the start runs another catalogued program in its
+/// place, at any step: once it was read as the agent, it keeps that tag.
+#[test]
+fn an_agent_that_execs_after_it_was_read_keeps_its_tag() {
+    let mut kept = 0;
+    for at in 1..=45 {
+        let mut sim = Sim::new();
+        let agent = with_agent(&mut sim, 3);
+        let kid = sim.fork(agent);
+        let read = std::rc::Rc::new(std::cell::Cell::new(false));
+        let seen = read.clone();
+        sim.script = Some(Box::new(move |s, n| {
+            if n == at {
+                seen.set(s.procs[&agent].read);
+                s.exec(agent, BUILD);
+            }
+        }));
+        let stats = sim.run();
+        if read.get() {
+            kept += 1;
+            let both = tags::AGENT | tags::PKG_INSTALL;
+            assert_eq!(sim.tags(agent), both, "at {at}: {stats:?}");
+            // It may have both: its fork is on no record, so it is taken for
+            // a child of what the parent runs now.
+            assert_ne!(sim.tags(kid) & tags::AGENT, 0, "at {at}: {stats:?}");
+        }
+    }
+    assert!(kept > 5, "{kept}");
+}
+
+/// It holds what it inherited when it is read again and found to run
+/// something catalogued itself.
+#[test]
+fn a_process_without_an_exe_at_first_gets_the_tag_of_its_program_too() {
+    let mut sim = Sim::new();
+    let agent = with_agent(&mut sim, 3);
+    let kid = sim.fork(agent);
+    sim.exec(kid, BUILD);
+    sim.procs.get_mut(&kid).unwrap().blank = true;
+    sim.script = Some(Box::new(move |s, n| {
+        // Once it has been read and written.
+        if n == 25 {
+            assert_eq!(s.tags(kid), tags::AGENT);
+            s.procs.get_mut(&kid).unwrap().blank = false;
+        }
+    }));
+    let stats = sim.run();
+    assert_eq!(sim.wrong(), [], "{stats:?}");
+}
+
 /// A child from before the start forks and exits before the walk gets to it:
 /// `/proc` never says whose child it was, the record of its fork does.
 #[test]
@@ -676,19 +820,121 @@ fn a_child_the_kernel_tagged_first_still_gets_its_parents_tags() {
 }
 
 /// A shell forks a job and then becomes the agent: the job is not the
-/// agent's.
+/// agent's. Nor does a job of the agent's shell get the tag of what that
+/// becomes, or a job of a web server's shell that of the agent.
 #[test]
 fn a_process_forked_before_its_parent_became_an_agent_is_not_tagged() {
-    let mut sim = Sim::new();
-    let sh = sim.fork(1);
-    sim.script = Some(Box::new(move |s, n| {
-        if n == 1 {
-            s.fork(sh);
-            s.exec(sh, "agent");
+    for (under, becomes) in [("init", "agent"), ("agent", BUILD), ("web", "agent")] {
+        for at in 1..=45 {
+            let mut sim = Sim::new();
+            let parent = sim.fork(1);
+            sim.exec(parent, under);
+            let sh = sim.fork(parent);
+            sim.exec(sh, "sh");
+            sim.script = Some(Box::new(move |s, n| {
+                if n == at {
+                    s.fork(sh);
+                    s.exec(sh, becomes);
+                }
+            }));
+            sim.run();
+            assert_eq!(sim.wrong(), [], "{becomes} under {under}, at {at}");
         }
-    }));
-    sim.run();
-    assert_eq!(sim.wrong(), []);
+    }
+}
+
+/// A web server's shell forks a job that runs a web runtime, which gives
+/// itself no WEB_SPAWN: it has the shell's. The shell's next program does not
+/// take it away, if the shell was read before that.
+#[test]
+fn a_web_runtime_under_a_web_servers_shell_keeps_its_tag() {
+    for becomes in ["agent", "web"] {
+        for at in 1..=45 {
+            let mut sim = Sim::new();
+            let server = sim.fork(1);
+            sim.exec(server, "web");
+            let sh = sim.fork(server);
+            sim.exec(sh, "sh");
+            sim.script = Some(Box::new(move |s, n| {
+                if n == at {
+                    let job = s.fork(sh);
+                    s.exec(job, "web");
+                    s.exec(sh, becomes);
+                    // Nothing tells what an unread one ran before.
+                    let unread = !s.procs[&sh].read;
+                    for pid in [sh, job] {
+                        s.procs.get_mut(&pid).unwrap().excused |= unread;
+                    }
+                }
+            }));
+            sim.run();
+            assert_eq!(sim.wrong(), [], "{becomes}, at {at}");
+        }
+    }
+}
+
+/// A package manager from before the start has read as one, and becomes an
+/// agent before its value is written. Its child still gets what the package
+/// manager hands on, which the kernel never knew.
+#[test]
+fn a_child_of_a_package_manager_that_becomes_an_agent_keeps_its_tag() {
+    let mut hits = 0;
+    for at in 1..=45 {
+        let mut sim = Sim::new();
+        let pm = sim.fork(1);
+        sim.exec(pm, "pm");
+        let kid = std::rc::Rc::new(std::cell::Cell::new(None));
+        let forked = kid.clone();
+        sim.script = Some(Box::new(move |s, n| {
+            if n == at && !s.procs[&pm].read {
+                forked.set(Some(s.fork(pm)));
+            }
+            if n == at + 1 {
+                let p = &s.procs[&pm];
+                if !p.read || p.lineage.is_some() {
+                    forked.set(None);
+                }
+                s.exec(pm, "agent");
+            }
+        }));
+        sim.run();
+        if let Some(kid) = kid.get() {
+            hits += 1;
+            assert_eq!(sim.tags(kid), tags::PKG_INSTALL, "at {at}");
+        }
+    }
+    assert!(hits > 0);
+}
+
+/// The agent's child execs at any step, and the kernel's program for that is
+/// held up before its last write, or before both. What it then writes is from
+/// before what seeding wrote, however late it comes.
+#[test]
+fn what_a_program_that_was_held_up_writes_does_not_last() {
+    for writes in 1..=2 {
+        let mut lacked = 0;
+        for at in 1..=45 {
+            let mut sim = Sim::new();
+            let agent = with_agent(&mut sim, 3);
+            let kid = sim.fork(agent);
+            let late = std::rc::Rc::new(std::cell::Cell::new(false));
+            let lacks = late.clone();
+            sim.script = Some(Box::new(move |s, n| {
+                if n == at {
+                    s.exec_held(kid, BUILD, writes);
+                    let held = s.procs[&kid].held.unwrap();
+                    lacks.set(held.value.tags & tags::AGENT == 0);
+                }
+            }));
+            let stats = sim.run();
+            sim.land();
+            lacked += u32::from(late.get());
+            assert_eq!(sim.wrong(), [], "{writes}, at {at}: {stats:?}");
+            let p = &sim.procs[&kid];
+            assert_eq!(p.row, p.lineage, "{writes}, at {at}: {stats:?}");
+        }
+        assert!(lacked > 5, "{lacked}");
+    }
 }
 
 /// Forks, exits and execs at random, in a small pid space so that pids are
@@ -855,6 +1101,7 @@ fn every_gap_is_in_the_reason() {
         unresolved: 2,
         unwritten: 3,
         forks_lost: 4,
+        forks_skipped: 5,
         incomplete: true,
         forks_unread: true,
         shared_proc: true,
@@ -864,7 +1111,8 @@ fn every_gap_is_in_the_reason() {
         gaps.reason().unwrap(),
         "running processes were not all seeded: 1 could not be read; \
          2 had an ancestor that exited unread; 3 could not be written; \
-         4 forks were not recorded; stopped at its limit, so some may still \
+         4 forks were not recorded; 5 runs of the fork program were skipped by \
+         the kernel, on the whole host; stopped at its limit, so some may still \
          be untagged; the record of forks could not be read in full; \
          read through /proc, which root can mount over; no map"
     );

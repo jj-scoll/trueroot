@@ -30,11 +30,13 @@ pub const CLAIMS: &[(&str, &[&str])] = &[
         "lineage",
         &["crates/trueroot-vmtest/src/scenarios/lineage.rs"],
     ),
-    // `seed.rs` imports helpers from `web.rs` and `prevention/daemon.rs`.
+    // `seed.rs` and `prevention.rs` import helpers from each other; `seed.rs`
+    // also from `web.rs` and `prevention/daemon.rs`.
     (
         "seed",
         &[
             "crates/trueroot-vmtest/src/scenarios/seed.rs",
+            "crates/trueroot-vmtest/src/scenarios/prevention.rs",
             "crates/trueroot-vmtest/src/fork_chain.rs",
             "crates/trueroot-vmtest/src/scenarios/web.rs",
             "crates/trueroot-vmtest/src/scenarios/prevention/daemon.rs",
@@ -143,9 +145,22 @@ pub const CLAIMS: &[(&str, &[&str])] = &[
         &[
             "crates/trueroot-vmtest/src/scenarios/prevention.rs",
             "crates/trueroot-vmtest/src/scenarios/prevention/",
+            "crates/trueroot-vmtest/src/scenarios/seed.rs",
             "crates/trueroot-vmtest/src/suffix_race.rs",
             // `alive`, which `response.rs` uses too.
             "crates/trueroot-vmtest/src/bench/arms.rs",
+            // `selfprot_own_ids_after_restarts` runs its profile and packs.
+            "crates/trueroot-vmtest/src/scenarios/server_profile.rs",
+            "packaging/profiles/server.toml",
+        ],
+    ),
+    // `gaps.rs` uses the tree, policy and helpers of `prevention.rs`.
+    (
+        "gaps",
+        &[
+            "crates/trueroot-vmtest/src/scenarios/prevention/gaps.rs",
+            "crates/trueroot-vmtest/src/scenarios/prevention.rs",
+            "crates/trueroot-vmtest/src/gap_op.rs",
         ],
     ),
     // The web scenarios start the `webd` fixture and install the web pack.
@@ -171,6 +186,14 @@ pub const CLAIMS: &[(&str, &[&str])] = &[
         "install",
         &[
             "crates/trueroot-vmtest/src/scenarios/install.rs",
+            "packaging/",
+        ],
+    ),
+    // The only scenarios that run two releases' own archives.
+    (
+        "install_upgrade",
+        &[
+            "crates/trueroot-vmtest/src/scenarios/install/",
             "packaging/",
         ],
     ),
@@ -265,7 +288,9 @@ pub const RUN_ALL: &[&str] = &[
     "crates/trueroot/src/secure.rs",
     "crates/trueroot/src/seed.rs",
     "crates/trueroot/src/seed/",
+    "crates/trueroot/src/self_ids.rs",
     "crates/trueroot/src/sink.rs",
+    "crates/trueroot/src/sink_queue.rs",
     "crates/trueroot/src/status.rs",
     "crates/trueroot/src/store.rs",
     "crates/trueroot/src/task_storage.rs",

@@ -60,8 +60,8 @@ mod model;
 pub use check::{CheckError, Warning, check};
 pub use compile::{
     CompiledLaunch, CompiledPolicy, Found, FsResolver, Grade, Hold, LinkInfo, Matches, Resolver,
-    Route, SELF_CLASS, SELF_RULE, SelfPaths, WEB_SERVICE_USERS, compile, compile_with,
-    homes_from_passwd,
+    Route, SELF_CLASS, SELF_RULE, SelfPaths, UNPLACED_CLASS, UNPLACED_RULE, WEB_SERVICE_USERS,
+    compile, compile_with, homes_from_passwd,
 };
 pub use egress::{CompiledEgress, EgressDecision, EgressQuery, compile_egress, evaluate_egress};
 pub use eval::{

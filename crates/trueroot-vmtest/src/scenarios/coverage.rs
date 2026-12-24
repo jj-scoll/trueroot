@@ -14,11 +14,15 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, ensure};
 use aya::maps::{Array, Map, MapData, PerCpuArray, PerCpuValues};
 use trueroot_common::{maps, xcount};
-use trueroot_events::{Coverage, CoverageStatus, Event, Tamper};
+use trueroot_events::{Coverage, CoverageStatus, Event, Tag, Tamper};
 
 use super::Scenario;
+use super::lineage::{
+    AGENT, CATALOGUE, entity, exec_by_pid, in_chain, install_fixtures, run, show, tags,
+};
 use super::loader::{READY, fresh, start_ready};
-use crate::ctx::{Ctx, DaemonGuard, PIN_ROOT};
+use super::policy::in_pause;
+use crate::ctx::{Ctx, DaemonGuard, PIN_ROOT, STALLED, with_window};
 
 pub const SCENARIOS: &[Scenario] = &[
     Scenario {
@@ -82,6 +86,16 @@ pub const SCENARIOS: &[Scenario] = &[
         run: cross_hook_trampoline_starved_detected,
     },
     Scenario {
+        name: "skipped_exec_is_recorded",
+        distros: &[],
+        run: skipped_exec_is_recorded,
+    },
+    Scenario {
+        name: "exec_burst_recorded_or_counted",
+        distros: &[],
+        run: exec_burst_recorded_or_counted,
+    },
+    Scenario {
         name: "integrity_clean",
         distros: &[],
         run: integrity_clean,
@@ -102,7 +116,7 @@ pub const SCENARIOS: &[Scenario] = &[
 const EXECS: u32 = 20_000;
 /// The helper gives up after this long even if it has not run [`EXECS`]
 /// (a slow emulated guest); overflow only needs the first few hundred.
-const FLOOD_BUDGET: Duration = Duration::from_secs(60);
+pub(super) const FLOOD_BUDGET: Duration = Duration::from_secs(60);
 /// The consumer pause (`--test-pause-consumer-ms`).
 const PAUSE: Duration = Duration::from_millis(3000);
 /// A coverage event must appear this soon after the drops.
@@ -141,11 +155,12 @@ pub(super) fn flood(done: impl Fn() -> bool) -> Result<u32> {
 /// has slots, and few enough for the default 8 MiB ring to hold them all
 /// (under 1 MiB of it).
 const BACKLOG: usize = 8000;
-/// The consumer pause the backlog has to be made in.
+/// The consumer pause the backlog has to be made in, in the first attempt
+/// ([`with_window`]).
 const BACKLOG_PAUSE: Duration = Duration::from_secs(10);
 
-/// Forks a child that exits at once: one exit record.
-fn fork_and_exit() -> Result<()> {
+/// Forks a child that exits at once: one exit record. Returns its pid.
+pub(super) fn fork_and_exit() -> Result<u32> {
     // SAFETY: the child calls only `_exit`, which is async-signal-safe.
     let pid = unsafe { libc::fork() };
     match pid {
@@ -156,35 +171,28 @@ fn fork_and_exit() -> Result<()> {
             // SAFETY: a null status pointer is allowed.
             let r = unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
             ensure!(r == pid, "waitpid: {}", std::io::Error::last_os_error());
-            Ok(())
+            Ok(pid.cast_unsigned())
         }
     }
 }
 
-/// A daemon whose paused consumer has [`BACKLOG`] exits of this process's
-/// children in front of it, all still in the ring.
-fn start_with_backlog(ctx: &Ctx) -> Result<DaemonGuard> {
+/// A daemon whose consumer, paused for `pause`, has [`BACKLOG`] exits of this
+/// process's children in front of it, all still in the ring. And when it was
+/// ready.
+fn start_with_backlog(ctx: &Ctx, pause: Duration) -> Result<(DaemonGuard, Instant)> {
     fresh()?;
     let (d, _) = start_ready(
         ctx,
         "coverage_interval_s = 3600\n",
-        &[
-            "--test-pause-consumer-ms",
-            &BACKLOG_PAUSE.as_millis().to_string(),
-        ],
+        &["--test-pause-consumer-ms", &pause.as_millis().to_string()],
     )?;
     let ready = Instant::now();
     for _ in 0..BACKLOG {
         fork_and_exit()?;
     }
-    let took = ready.elapsed();
-    // The pause began up to a second before `ready`.
-    ensure!(
-        took + Duration::from_secs(1) < BACKLOG_PAUSE,
-        "the backlog took {took:?}, longer than the pause: nothing is tested"
-    );
-    println!("{BACKLOG} exits in {took:?}, inside the pause");
-    Ok(d)
+    println!("{BACKLOG} exits in {:?}", ready.elapsed());
+    in_pause(ready, pause)?;
+    Ok((d, ready))
 }
 
 /// The exit of a child of this process.
@@ -201,13 +209,15 @@ fn mine(e: &Event) -> bool {
 /// once. The hooks run before the reader does, so a busy host makes such a
 /// backlog at every start; here the paused consumer does.
 fn start_backlog_reaches_the_pipeline(ctx: &Ctx) -> Result<()> {
-    let d = start_with_backlog(ctx)?;
-    let deadline = Instant::now() + BACKLOG_PAUSE + Duration::from_secs(20);
-    let mut got = 0;
-    while got < BACKLOG && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(500));
-        got = ctx.events_matching(mine).len();
-    }
+    with_window(BACKLOG_PAUSE, |pause| start_backlog_arrives(ctx, pause))
+}
+
+fn start_backlog_arrives(ctx: &Ctx, pause: Duration) -> Result<()> {
+    let (d, _) = start_with_backlog(ctx, pause)?;
+    // Nothing arrives before the pause is over.
+    let got = ctx
+        .wait_events("exits in the feed", BACKLOG, pause + STALLED, mine)
+        .len();
     // Two status writes later the counters cover the whole drain.
     std::thread::sleep(Duration::from_secs(2));
     let s = ctx.status_json()?;
@@ -239,8 +249,14 @@ fn start_backlog_reaches_the_pipeline(ctx: &Ctx) -> Result<()> {
 /// still paused) delivers what the ring holds before it exits. The record of
 /// the signal that stops it can be such a one.
 fn stop_delivers_what_the_ring_holds(ctx: &Ctx) -> Result<()> {
-    let mut d = start_with_backlog(ctx)?;
+    with_window(BACKLOG_PAUSE, |pause| stop_delivers_backlog(ctx, pause))
+}
+
+fn stop_delivers_backlog(ctx: &Ctx, pause: Duration) -> Result<()> {
+    let (mut d, ready) = start_with_backlog(ctx, pause)?;
     let before = ctx.events_matching(mine).len();
+    // Once the pause is over the reader delivers them without a stop.
+    in_pause(ready, pause)?;
     ensure!(
         before == 0,
         "{before} exits arrived during the pause: nothing is tested"
@@ -826,14 +842,18 @@ fn xc_level(want: u64, grew: u64, misses: u64, lost: u64) -> Result<()> {
     Ok(())
 }
 
-/// Adds [`XC_BURST`] to the pinned `XCOUNT[idx]`.
-fn xc_bump(idx: u32) -> Result<()> {
+/// The pinned `XCOUNT`.
+fn xcount_map() -> Result<Array<MapData, u64>> {
     let pin = std::path::Path::new(PIN_ROOT)
         .join("maps")
         .join(maps::XCOUNT);
     let data = MapData::from_pin(&pin).with_context(|| format!("opening {}", pin.display()))?;
-    let mut x: Array<MapData, u64> =
-        Array::try_from(Map::Array(data)).context("XCOUNT as Array<u64>")?;
+    Array::try_from(Map::Array(data)).context("XCOUNT as Array<u64>")
+}
+
+/// Adds [`XC_BURST`] to the pinned `XCOUNT[idx]`.
+fn xc_bump(idx: u32) -> Result<()> {
+    let mut x = xcount_map()?;
     let now = x.get(&idx, 0).context("reading XCOUNT")?;
     x.set(idx, &(now + XC_BURST), 0).context("writing XCOUNT")?;
     println!("moved XCOUNT[{idx}] from {now} by {XC_BURST}");
@@ -907,6 +927,222 @@ fn cross_hook_starved_detected(ctx: &Ctx) -> Result<()> {
 /// `tamper: trampoline_starved`, and no exec is counted lost.
 fn cross_hook_trampoline_starved_detected(ctx: &Ctx) -> Result<()> {
     xc_starved(ctx, xcount::EXEC_TP, Tamper::TrampolineStarved, 0..=0)
+}
+
+/// The hook of the program that records an exec whose `sched_process_exec`
+/// run the kernel skipped.
+const RECOVER_HOOK: &str = "bprm_execve_recover";
+
+/// Whether this kernel has the `bprm_execve` prototype the recovery program
+/// reads; elsewhere a skipped exec is only counted.
+fn recovers() -> bool {
+    let params = trueroot::btf::kernel_btf()
+        .and_then(|btf| btf.func_proto("bprm_execve"))
+        .map(|proto| proto.params.len());
+    println!("bprm_execve parameters in kernel BTF: {params:?}");
+    matches!(params, Ok(1))
+}
+
+/// `status` lists the recovery program as attached exactly where it fits,
+/// and never as failed.
+fn recovery_attached(status: &serde_json::Value, want: bool) -> Result<()> {
+    let attached = status["hooks_attached"].to_string().contains(RECOVER_HOOK);
+    ensure!(
+        attached == want,
+        "{RECOVER_HOOK} attached: {attached}, want {want}; reasons {}",
+        status["reasons"]
+    );
+    Ok(())
+}
+
+/// With the exec program not attached (`--test-no-exec-program`, standing
+/// in for a kernel that skips every run of it), an exec is still recorded:
+/// once, with the tag it gains, the tag its child inherits, and the script
+/// behind a `#!` line.
+fn skipped_exec_is_recorded(ctx: &Ctx) -> Result<()> {
+    fresh()?;
+    install_fixtures()?;
+    ctx.install_test_catalogue(CATALOGUE);
+    if !recovers() {
+        // Nothing to record it with. The normal daemon says so by not
+        // listing the hook.
+        let (d, status) = start_ready(ctx, "", &[])?;
+        recovery_attached(&status, false)?;
+        drop(d);
+        return fresh();
+    }
+    let (d, status) = start_ready(ctx, "", &["--test-no-exec-program"])?;
+    recovery_attached(&status, true)?;
+    ensure!(
+        !status["hooks_attached"]
+            .to_string()
+            .contains("sched_process_exec"),
+        "the exec program is attached: {}",
+        status["hooks_attached"]
+    );
+
+    let agent = run(&[AGENT, "-c", "/bin/true; exit 0"])?;
+    let e = exec_by_pid(ctx, agent, "lt-agent")?;
+    ensure!(tags(&e).contains(&Tag::Agent), "no AGENT: {}", show(&e));
+    let root = entity(&e)?;
+    let child = ctx
+        .wait_event(
+            |e| {
+                e.event.action == "exec"
+                    && in_chain(e, &root)
+                    && e.process
+                        .as_ref()
+                        .is_some_and(|p| p.executable.ends_with("/true"))
+            },
+            WITHIN,
+        )
+        .context("the agent's child")?;
+    ensure!(
+        tags(&child).contains(&Tag::Agent),
+        "the child did not inherit AGENT: {}",
+        show(&child)
+    );
+
+    // Two binary-handler rounds: the script is what the event names.
+    let script = run(&["/opt/lt/agent.sh"])?;
+    let e = exec_by_pid(ctx, script, "agent.sh")?;
+    ensure!(
+        tags(&e).contains(&Tag::Agent),
+        "the script's catalogue entry did not match: {}",
+        show(&e)
+    );
+
+    for pid in [agent, script] {
+        let n = execs_of(ctx, |p| p.pid == pid).len();
+        ensure!(n == 1, "{n} exec events of process {pid}, want 1");
+    }
+    let s = ctx.status_json()?;
+    ensure!(
+        s["drops"]["exec_skipped"].as_u64() == Some(0),
+        "drops.exec_skipped {} with every exec recorded",
+        s["drops"]["exec_skipped"]
+    );
+    drop(d);
+    fresh()
+}
+
+/// The pids of the exec events whose process fits `pred`, one per event.
+fn execs_of(ctx: &Ctx, pred: impl Fn(&trueroot_events::Process) -> bool) -> Vec<u32> {
+    ctx.events_matching(|e| e.event.action == "exec" && e.process.as_ref().is_some_and(&pred))
+        .iter()
+        .filter_map(|e| Some(e.process.as_ref()?.pid))
+        .collect()
+}
+
+/// What the burst says about recovery: `skipped` runs of the exec program,
+/// of which `recovered` execs were recorded by the other program. `fits` is
+/// whether this kernel has that program.
+fn recovery_shown(fits: bool, skipped: u64, recovered: u64) -> Result<String> {
+    if !fits {
+        return Ok("NOT TESTED: recovery (this kernel has no program for it)".into());
+    }
+    if recovered > 0 {
+        return Ok(format!(
+            "recovery tested: {recovered} execs recovered, {skipped} runs skipped"
+        ));
+    }
+    ensure!(
+        skipped == 0,
+        "the kernel skipped {skipped} runs and not one exec was recovered"
+    );
+    Ok("NOT TESTED: recovery (the kernel skipped no run of the exec program)".into())
+}
+
+/// Several hundred execs at once: each has an exec event, exactly one, or
+/// is in a loss count of `status.json`. Whether any was recovered is up to
+/// the kernel, so the last line says it ([`recovery_shown`]).
+fn exec_burst_recorded_or_counted(ctx: &Ctx) -> Result<()> {
+    const PROCS: usize = 600;
+    const ROUNDS: usize = 5;
+    /// Longer than the daemon takes to call a skipped exec lost.
+    const COUNTED: Duration = Duration::from_secs(20);
+
+    fresh()?;
+    let (d, status) = start_ready(ctx, "", &[])?;
+    let fits = recovers();
+    recovery_attached(&status, fits)?;
+    let recovered_before = xcount_map()?.get(&xcount::EXEC_RECOVERED, 0)?;
+    let mut skipped = 0;
+    for round in 1..=ROUNDS {
+        let before = ctx.status_json()?;
+        // They share one pipe: closing it ends every `read`.
+        let (gate, held) = std::io::pipe()?;
+        let mut procs = Vec::with_capacity(PROCS);
+        for _ in 0..PROCS {
+            let child = Command::new("/bin/sh")
+                .args(["-c", "read -r _; exec /bin/true"])
+                .stdin(gate.try_clone()?)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+            procs.push(child.context("starting a process of the burst")?);
+        }
+        drop(gate);
+        drop(held);
+        let mut failed = 0;
+        for p in &mut procs {
+            failed += usize::from(!p.wait()?.success());
+        }
+        ensure!(failed == 0, "{failed} of {PROCS} processes failed");
+
+        let pids: std::collections::HashSet<u32> =
+            procs.iter().map(std::process::Child::id).collect();
+        let deadline = Instant::now() + COUNTED;
+        let (mut seen, mut missing);
+        loop {
+            seen = execs_of(ctx, |p| {
+                p.executable.ends_with("/true") && pids.contains(&p.pid)
+            });
+            seen.sort_unstable();
+            let events = seen.len();
+            seen.dedup();
+            ensure!(
+                events == seen.len(),
+                "{events} exec events for {} processes",
+                seen.len()
+            );
+            missing = pids.len() - seen.len();
+            if missing == 0 || Instant::now() > deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+        let after = ctx.status_json()?;
+        let grew = |block: &str, count: &str| {
+            field(&after[block], count).saturating_sub(field(&before[block], count))
+        };
+        let counted = grew("drops", "exec_skipped")
+            + grew("drops", "exec")
+            + grew("drops", "seq_gap")
+            + grew("pipeline", "queue_drops")
+            + field(&after["pipeline"]["ecs"], "dropped_rate")
+                .saturating_sub(field(&before["pipeline"]["ecs"], "dropped_rate"));
+        let skips = grew("cross_hook", "tp_recursion_misses");
+        skipped += skips;
+        println!(
+            "round {round}: {} of {} execs recorded, {missing} missing, {counted} counted; \
+             skipped runs {skips}, exec_skipped {}",
+            seen.len(),
+            pids.len(),
+            grew("drops", "exec_skipped"),
+        );
+        ensure!(
+            missing as u64 <= counted,
+            "{missing} execs have no event and only {counted} are counted as lost; drops {}, \
+             cross_hook {}",
+            after["drops"],
+            after["cross_hook"]
+        );
+    }
+    let recovered = xcount_map()?.get(&xcount::EXEC_RECOVERED, 0)? - recovered_before;
+    println!("{}", recovery_shown(fits, skipped, recovered)?);
+    drop(d);
+    fresh()
 }
 
 /// A hook-site integrity run every 2 s (item 8 E).
@@ -1112,7 +1348,19 @@ fn integrity_filtered_views_tamper(ctx: &Ctx) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::xc_level;
+    use super::{recovery_shown, xc_level};
+
+    /// A burst in which nothing was recovered must not read as proof that
+    /// recovery works, and one in which skips stayed unrecovered fails.
+    #[test]
+    fn a_burst_says_whether_recovery_was_tested() {
+        let says = |fits, skipped, recovered| recovery_shown(fits, skipped, recovered).unwrap();
+        assert!(says(true, 11, 9).starts_with("recovery tested: 9 "));
+        assert!(says(true, 0, 0).starts_with("NOT TESTED: recovery"));
+        assert!(says(false, 0, 0).starts_with("NOT TESTED: recovery"));
+        assert!(says(false, 4, 0).starts_with("NOT TESTED: recovery"));
+        assert!(recovery_shown(true, 4, 0).is_err(), "none of 4 recovered");
+    }
 
     /// The fedora failures (kernel 7.2): one kernel-counted skip of the exec
     /// program in 1,300 execs is the kernel's doing, as the daemon has it;

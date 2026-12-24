@@ -148,6 +148,19 @@ mod programs {
         0
     }
 
+    /// Records an exec that `trueroot_exec` did not run for. Optional, and
+    /// apart from [`trueroot_xok`], whose run stays as short as it is: a
+    /// program is skipped while it is already running on the CPU.
+    #[fexit(function = "bprm_execve")]
+    pub fn trueroot_xrec(ctx: FExitContext) -> i32 {
+        if ctx.arg::<i32>(1) == 0 {
+            // SAFETY: this is the fexit of a `bprm_execve` with one
+            // parameter that returned 0.
+            unsafe { crate::exec::on_recover(&ctx) };
+        }
+        0
+    }
+
     /// Loaded in place of the `bprm_execve` exec count only under the
     /// daemon's `--test-reject-program bprm_execve`: the count attaches to
     /// `begin_new_exec`.

@@ -29,6 +29,8 @@ use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use aya::maps::{Array, MapData, MapError};
 use aya::programs::links::FdLink;
@@ -37,7 +39,7 @@ use aya::programs::{
     Lsm, ProgramError,
 };
 use aya::{Btf, BtfError, Ebpf, EbpfError, EbpfLoader};
-use trueroot_common::{DAEMON_CGROUP_LEVELS, config_idx, maps};
+use trueroot_common::{DAEMON_CGROUP_LEVELS, SelfId, config_idx, maps, self_kind};
 use trueroot_events::Tamper;
 
 use crate::btf;
@@ -47,6 +49,7 @@ use crate::heartbeat::Heartbeat;
 use crate::integrity;
 use crate::probe::{AttachKind, Tier};
 use crate::seed;
+use crate::self_ids::{self, SelfIds};
 use crate::status::{GuardStatus, SelfProtStatus};
 
 pub const PIN_ROOT: &str = "/sys/fs/bpf/trueroot";
@@ -74,6 +77,8 @@ pub const TEST_REJECT_HOOKS: &[&str] = &[
     "inode_setattr",
     "inode_setxattr",
     "inode_removexattr",
+    "inode_set_acl",
+    "inode_remove_acl",
     "bprm_check_security",
     RESP_TASK_ALLOC,
     INHERIT_TASK_ALLOC,
@@ -404,6 +409,62 @@ fn optional_groups(t: &TestSwitches) -> Vec<OptionalLsm> {
         .collect()
 }
 
+/// The groups whose hook not every supported kernel has, with the hook that
+/// kernels without it ask instead. A POSIX ACL has hooks of its own from 6.2
+/// on, and in some older kernels by backport.
+const NEWER_HOOKS: &[(&str, &str)] = &[
+    ("inode_set_acl", "inode_setxattr"),
+    ("inode_remove_acl", "inode_removexattr"),
+];
+
+/// The hook a policy class lists to cover `hook`: another one only for the
+/// hooks a policy has no name for ([`NEWER_HOOKS`]).
+pub fn policy_hook_of(hook: &str) -> &str {
+    NEWER_HOOKS
+        .iter()
+        .find(|(newer, _)| *newer == hook)
+        .map_or(hook, |(_, older)| older)
+}
+
+/// The groups of [`NEWER_HOOKS`] that a kernel whose BTF has the functions
+/// `funcs` has neither the hook nor the twin's function of. Such a kernel
+/// never asks the hook, so the group is left out, not failed. One with only
+/// one of the two functions is not `absent`: something is then missing.
+fn absent_groups<'a>(funcs: impl Iterator<Item = &'a str>) -> Vec<&'static OptionalLsm> {
+    let mut absent: Vec<&OptionalLsm> = OPTIONAL_LSM
+        .iter()
+        .filter(|g| NEWER_HOOKS.iter().any(|(hook, _)| *hook == g.name))
+        .collect();
+    for func in funcs {
+        let hook = func
+            .strip_prefix("bpf_lsm_")
+            .or_else(|| func.strip_prefix("security_"));
+        absent.retain(|g| hook != Some(g.name));
+    }
+    absent
+}
+
+/// Whether `global` is read by a group of `absent` and by no other, so that
+/// it being unresolved costs nothing.
+fn needed_only_by(absent: &[&OptionalLsm], global: &str) -> bool {
+    let reads = |g: &OptionalLsm| g.requires.contains(&global) || g.twin_requires.contains(&global);
+    absent.iter().any(|g| reads(g))
+        && !OPTIONAL_LSM
+            .iter()
+            .any(|g| reads(g) && !absent.iter().any(|a| a.name == g.name))
+}
+
+/// Takes the twins of the `absent` groups out of `twins`.
+fn leave_out(twins: &mut Twins, absent: &[&OptionalLsm]) {
+    let theirs = |name: &str| {
+        absent
+            .iter()
+            .any(|g| g.twins.iter().any(|twin| twin.name == name))
+    };
+    twins.attach.retain(|twin| !theirs(twin.name));
+    twins.skipped.retain(|(name, _)| !theirs(name));
+}
+
 /// The switches of the hidden `--test-*` daemon flags (VM tests only). The
 /// default is a normal start.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -446,6 +507,9 @@ pub struct TestSwitches {
     /// in for a kernel that skips every run of it: a child then gets its
     /// lineage from `task_alloc` or not at all.
     pub no_fork_program: bool,
+    /// The exec program (`sched_process_exec`) is not attached, standing in
+    /// for a kernel that skips every run of it.
+    pub no_exec_program: bool,
     /// The inherit-only program and its twin ([`INHERIT_GROUP`]) are not
     /// attached, as before they existed.
     pub no_inherit_program: bool,
@@ -675,6 +739,19 @@ const OPTIONAL_LSM: &[OptionalLsm] = &[
         "trueroot_irxa",
         &["ARG_INODE_REMOVEXATTR_DENTRY", "ARG_INODE_REMOVEXATTR_RET"],
         &["ARG_SEC_INODE_REMOVEXATTR_DENTRY"]
+    ),
+    // Not on every supported kernel ([`NEWER_HOOKS`]).
+    inode_hook!(
+        "inode_set_acl",
+        "trueroot_isac",
+        &["ARG_INODE_SET_ACL_DENTRY", "ARG_INODE_SET_ACL_RET"],
+        &["ARG_SEC_INODE_SET_ACL_DENTRY"]
+    ),
+    inode_hook!(
+        "inode_remove_acl",
+        "trueroot_irac",
+        &["ARG_INODE_REMOVE_ACL_DENTRY", "ARG_INODE_REMOVE_ACL_RET"],
+        &["ARG_SEC_INODE_REMOVE_ACL_DENTRY"]
     ),
     // W1 Task 9: the launch guard. No fentry twin: the exec-time fallback
     // (Task 10) is the audit path where this does not attach.
@@ -1388,6 +1465,49 @@ fn attach_xok<L>(
     }
 }
 
+/// The program that records an exec the kernel skipped `trueroot_exec` for.
+/// It reads the return value at the slot after one parameter, as
+/// `trueroot_xok` does. The kernels whose `bprm_execve` has another
+/// prototype run tracepoint programs with preemption off, so there the
+/// exec program is not skipped this way.
+const RECOVER: Hook = Hook {
+    name: "bprm_execve_recover",
+    program: "trueroot_xrec",
+    attach: Attach::FExit("bprm_execve"),
+    test_reject: None,
+};
+
+/// Attaches [`RECOVER`] where it fits and the exec count is on the same
+/// function (`count_on`): the count's reader has the map that says how many
+/// were recovered. The link, or why skipped execs are only counted; neither
+/// where the kernel has the other prototype.
+fn attach_recover<L>(
+    params: &Result<usize, String>,
+    count_on: Option<&str>,
+    attach: impl FnOnce(&Hook, &'static str) -> Result<L, LoadError>,
+) -> (Option<L>, Option<String>) {
+    if *params != Ok(1) {
+        return (None, None);
+    }
+    if count_on != Some(XOK_FUNCS[0]) {
+        let why = format!(
+            "skipped execs are counted, not recovered (tier unchanged): \
+             the exec count is not on {}",
+            XOK_FUNCS[0]
+        );
+        return (None, Some(why));
+    }
+    match attach(&RECOVER, RECOVER.program) {
+        Ok(link) => (Some(link), None),
+        Err(e) => (
+            None,
+            Some(format!(
+                "skipped execs are counted, not recovered (tier unchanged): {e}"
+            )),
+        ),
+    }
+}
+
 /// The trampoline program of the cross-hook count on `func`
 /// ([`Loaded::cross_hook`]).
 pub struct CrossHookProgram(aya::programs::ProgramFd);
@@ -1402,7 +1522,12 @@ impl CrossHookProgram {
 
     /// The `sched_process_exec` program, the other side of the count.
     pub fn tracepoint(ebpf: &Ebpf) -> Option<Self> {
-        let fd = ebpf.program("trueroot_exec")?.fd().ok()?;
+        Self::named(ebpf, "trueroot_exec")
+    }
+
+    /// The loaded program `name`; `None` when this daemon did not load it.
+    pub fn named(ebpf: &Ebpf, name: &str) -> Option<Self> {
+        let fd = ebpf.program(name)?.fd().ok()?;
         fd.try_clone().ok().map(Self)
     }
 
@@ -1509,9 +1634,12 @@ pub struct Loaded {
     /// The function the cross-hook exec count (item 8 C) is attached to;
     /// `None` when none of its candidates attached, and the check is off.
     pub cross_hook: Option<&'static str>,
+    /// `XCOUNT`'s recovered execs from before this load: the map outlives
+    /// a daemon, the skip count of a program does not.
+    pub exec_recovered_before: u64,
     /// Maps whose incompatible pin was replaced by a fresh map.
     pub state_resets: Vec<String>,
-    pub heartbeat: Heartbeat,
+    pub heartbeat: Arc<Heartbeat>,
     /// [`guard_readiness`] on this host: the address of `page_offset_base`
     /// written into the object, or why the guard cannot read argv.
     pub guard_readiness: Result<u64, String>,
@@ -1623,9 +1751,12 @@ impl Loaded {
 const BPF_PROG_LOAD: libc::c_long = 5;
 const BPF_OBJ_PIN: libc::c_long = 6;
 const BPF_OBJ_GET: libc::c_long = 7;
+const BPF_PROG_GET_NEXT_ID: libc::c_long = 11;
+const BPF_MAP_GET_NEXT_ID: libc::c_long = 12;
 const BPF_OBJ_GET_INFO_BY_FD: libc::c_long = 15;
 const BPF_RAW_TRACEPOINT_OPEN: libc::c_long = 17;
 const BPF_LINK_GET_FD_BY_ID: libc::c_long = 30;
+const BPF_LINK_GET_NEXT_ID: libc::c_long = 31;
 
 /// `union bpf_attr` as `BPF_OBJ_GET_INFO_BY_FD` reads it.
 #[repr(C)]
@@ -1635,7 +1766,8 @@ struct ObjInfoAttr {
     info: u64,
 }
 
-/// `union bpf_attr` as `BPF_LINK_GET_FD_BY_ID` reads it.
+/// `union bpf_attr` as `BPF_LINK_GET_FD_BY_ID` and the `*_GET_NEXT_ID`
+/// commands use it.
 #[repr(C)]
 struct GetFdByIdAttr {
     id: u32,
@@ -1683,6 +1815,17 @@ struct RawTracepointAttr {
     name: u64,
     prog_fd: u32,
     pad: u32,
+}
+
+/// [`bpf`] for a command that writes into its attribute.
+fn bpf_mut<T>(cmd: libc::c_long, attr: &mut T) -> io::Result<()> {
+    // SAFETY: as in `bpf`; the reference is exclusive, so the kernel may
+    // write to it.
+    let r = unsafe { libc::syscall(libc::SYS_bpf, cmd, attr as *mut T, size_of::<T>() as u32) };
+    if r < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 fn bpf<T>(cmd: libc::c_long, attr: &T) -> io::Result<libc::c_long> {
@@ -1789,7 +1932,7 @@ pub fn pinned_link_id(path: &Path) -> Option<u32> {
 /// The id a pinned BPF object's fdinfo gives on its `key` line
 /// (`link_id:`, `map_id:` or `prog_id:`); `None` when `path` cannot be
 /// opened as a pinned BPF object or is another kind.
-fn pinned_id(path: &Path, key: &str) -> Option<u32> {
+pub fn pinned_id(path: &Path, key: &str) -> Option<u32> {
     let c = CString::new(path.as_os_str().as_bytes()).ok()?;
     let fd = bpf(
         BPF_OBJ_GET,
@@ -1839,7 +1982,7 @@ pub fn raise_memlock() -> io::Result<()> {
 
 /// [`load_and_attach_with`] without a test switch.
 pub fn load_and_attach(tier: Tier, cfg: &Config, pins: &PinLayout) -> Result<Loaded, LoadError> {
-    load_and_attach_with(tier, cfg, pins, &TestSwitches::default(), &mut |_| {})
+    load_and_attach_with(tier, cfg, pins, &TestSwitches::default(), &mut |_, _| {})
 }
 
 /// Loads the object with every map pinned under `pins.maps()`, loads and
@@ -1858,7 +2001,8 @@ pub fn load_and_attach(tier: Tier, cfg: &Config, pins: &PinLayout) -> Result<Loa
 /// `on_core` is called once the core group runs and `CONFIG` is written: what
 /// must not wait for the other groups, whose load takes seconds. It gets the
 /// object to read only: the programs of those groups name its maps by fd, so
-/// a map taken out of it here would make them fail to load.
+/// a map taken out of it here would make them fail to load. It beats the
+/// heartbeat itself if it can take long.
 ///
 /// `t.reject_program` names a hook (one of [`TEST_REJECT_HOOKS`]) whose
 /// program is replaced by one the verifier always rejects.
@@ -1878,7 +2022,7 @@ pub fn load_and_attach_with(
     cfg: &Config,
     pins: &PinLayout,
     t: &TestSwitches,
-    on_core: &mut dyn FnMut(&Ebpf),
+    on_core: &mut dyn FnMut(&Ebpf, &Heartbeat),
 ) -> Result<Loaded, LoadError> {
     let test_reject = t.reject_program.as_deref();
     fs::create_dir_all(pins.maps())?;
@@ -1894,6 +2038,7 @@ pub fn load_and_attach_with(
             .map_err(|e| e.to_string())
     });
     let integrity_sentinel = integrity::sentinel_names(raw_btf.func_names());
+    let absent = absent_groups(raw_btf.func_names());
     drop(raw_btf);
     #[cfg(feature = "vm-tests")]
     if let Some(global) = &t.unresolve_offset {
@@ -1902,6 +2047,16 @@ pub fn load_and_attach_with(
     // One list: a group `requires` globals of either kind. The argument
     // positions are not written into the object; they pick programs.
     offsets.unresolved.append(&mut args.unresolved);
+    for g in &absent {
+        log::info!(
+            "this kernel has no {} hook: {} covers it",
+            g.name,
+            policy_hook_of(g.name)
+        );
+    }
+    offsets
+        .unresolved
+        .retain(|(global, _)| !needed_only_by(&absent, global));
     for (_, why) in &offsets.unresolved {
         log::warn!("kernel offset unresolved (optional): {why}");
     }
@@ -1948,7 +2103,9 @@ pub fn load_and_attach_with(
     let mut unpinned = Vec::new();
     let mut hooks_attached = Vec::new();
     for hook in CORE {
-        if t.no_fork_program && hook.name == "sched_process_fork" {
+        if t.no_fork_program && hook.name == "sched_process_fork"
+            || t.no_exec_program && hook.name == "sched_process_exec"
+        {
             continue;
         }
         let link = attach(&mut ebpf, &btf, hook, hook.program_for(test_reject))?;
@@ -1962,8 +2119,10 @@ pub fn load_and_attach_with(
     // A mark in the pinned maps belonged to a daemon that is gone; the
     // fork deny would act on it as soon as it is attached below.
     crate::response::marks::clear_stale(pins);
-    on_core(&ebpf);
-    // It may have taken seconds.
+    // Before `on_core`, which can take seconds: the programs a previous
+    // daemon left attached protect this one from here on.
+    write_identity(&mut ebpf)?;
+    on_core(&ebpf, &heartbeat);
     heartbeat.beat()?;
 
     let mut loaded = Loaded {
@@ -1975,8 +2134,9 @@ pub fn load_and_attach_with(
         hook_reasons: Vec::new(),
         close_observer: None,
         cross_hook: None,
+        exec_recovered_before: 0,
         state_resets,
-        heartbeat,
+        heartbeat: Arc::new(heartbeat),
         guard_readiness,
         guard_selftest: None,
         integrity_sentinel,
@@ -1989,7 +2149,8 @@ pub fn load_and_attach_with(
     if !cfg.av_enabled {
         log::info!("antivirus disabled (av_enabled = false): the av group is not attached");
     }
-    let optional = optional_lsm_for(cfg, t);
+    let mut optional = optional_lsm_for(cfg, t);
+    optional.retain(|g| !absent.iter().any(|a| a.name == g.name));
     let lsm = attach_lsm(tier, &optional, &offsets.unresolved, |hook| {
         let reject = test_reject_for(hook.name, test_reject);
         let program = program_of(hook, reject, &args.values)?;
@@ -2019,7 +2180,8 @@ pub fn load_and_attach_with(
     loaded.hook_reasons.extend(lsm.hook_reasons);
     let lsm_attached: Vec<&str> = lsm.attached.iter().map(|(name, _)| *name).collect();
     let kernel = crate::probe::running_kernel();
-    let twins = twins_for(loaded.tier, &lsm_attached, &offsets.unresolved, kernel, t);
+    let mut twins = twins_for(loaded.tier, &lsm_attached, &offsets.unresolved, kernel, t);
+    leave_out(&mut twins, &absent);
     for reason in withheld_reasons(&twins, kernel) {
         log::info!("{reason}");
         loaded.reasons.push(reason);
@@ -2061,19 +2223,9 @@ pub fn load_and_attach_with(
         loaded.hooks_failed.push(name.to_string());
         loaded.hook_reasons.push((name.to_string(), reason));
     }
-    // Before the tgid, from which on a move updates them in the kernel.
-    let mut cgroups = crate::cgroup::own_ids().into_iter();
-    for level in 0..DAEMON_CGROUP_LEVELS {
-        let id = cgroups.next().unwrap_or(0);
-        set_slot(&mut loaded.ebpf, maps::DAEMON_CGROUP, level, id)?;
-    }
-    // The self-test's helper is our child: the guard recognises it by its
-    // parent's tgid.
-    set_config(
-        &mut loaded.ebpf,
-        config_idx::DAEMON_TGID,
-        u64::from(std::process::id()),
-    )?;
+    // Again: until the program that follows a move to another cgroup was
+    // attached above, nothing kept what was written before `on_core` current.
+    write_identity(&mut loaded.ebpf)?;
     // Armed only when the guard is attached, can read argv and passed its
     // self-test; written on every start (disarmed first), so a previous
     // daemon's value never carries over.
@@ -2148,6 +2300,25 @@ pub fn load_and_attach_with(
         loaded.cross_hook = Some(name);
     }
     loaded.reasons.extend(xok.off);
+    if let Some(Ok(xcount)) = loaded
+        .ebpf
+        .map(maps::XCOUNT)
+        .map(Array::<&MapData, u64>::try_from)
+    {
+        loaded.exec_recovered_before =
+            crate::kernel_maps::exec_recovered(&xcount).unwrap_or_default();
+    }
+    let (link, why) = attach_recover(&xok_params[0], loaded.cross_hook, |hook, program| {
+        attach(&mut loaded.ebpf, &btf, hook, program)
+    });
+    if let Some(link) = link {
+        loaded.unpinned.push((RECOVER.name, link));
+        loaded.hooks_attached.push(RECOVER.name.to_string());
+    }
+    if let Some(why) = why {
+        log::warn!("{why}");
+        loaded.reasons.push(why);
+    }
     Ok(loaded)
 }
 
@@ -2643,101 +2814,219 @@ pub fn guard_status(i: &GuardInputs) -> Option<GuardStatus> {
 
 /// The `self_protection` status block: `enforce` with enforcement on and
 /// at least one of [`SELFPROT_HOOKS`] attached, `audit` attached with it
-/// off, `off` below T2 or with none attached, with the reason.
-pub fn selfprot_status(tier: Tier, attached: &[String], enforce_enabled: bool) -> SelfProtStatus {
+/// off, `partial` attached when `SELF_IDS` lacks some of the daemon's own
+/// objects (`short`, [`SelfIds::reason`]), `off` below T2 or with none
+/// attached; the last two with the reason.
+pub fn selfprot_status(
+    tier: Tier,
+    attached: &[String],
+    enforce_enabled: bool,
+    short: Option<&str>,
+) -> SelfProtStatus {
     let hooks: Vec<String> = attached
         .iter()
         .filter(|h| SELFPROT_HOOKS.contains(&h.as_str()))
         .cloned()
         .collect();
-    let reason = if tier != Tier::T2 {
+    let off = if tier != Tier::T2 {
         Some(format!("BPF-LSM not active (tier {tier})"))
     } else if hooks.is_empty() {
         Some("no self-protection hook attached".to_string())
     } else {
         None
     };
-    let state = match (&reason, enforce_enabled) {
-        (Some(_), _) => "off",
-        (None, true) => "enforce",
-        (None, false) => "audit",
+    let state = match (&off, short, enforce_enabled) {
+        (Some(_), _, _) => "off",
+        (None, Some(_), _) => "partial",
+        (None, None, true) => "enforce",
+        (None, None, false) => "audit",
     };
     SelfProtStatus {
         state: state.into(),
-        hooks: if reason.is_some() { Vec::new() } else { hooks },
-        reason,
+        hooks: if off.is_some() { Vec::new() } else { hooks },
+        reason: off.or(short.map(Into::into)),
+    }
+}
+
+/// The time [`write_self_ids`] gives the kernel to free the old links.
+const OLD_LINKS_GONE: Duration = Duration::from_secs(2);
+
+/// The `wait` of [`self_ids::sync`]: a moment each time, false once `at_most`
+/// has gone by since this call. Beats the heartbeat, since the main loop does
+/// not do so yet.
+fn old_links_wait(at_most: Duration, beat: impl Fn()) -> impl FnMut() -> bool {
+    let start = Instant::now();
+    move || {
+        std::thread::sleep(Duration::from_millis(10));
+        beat();
+        let time_left = start.elapsed() < at_most;
+        if !time_left {
+            log::warn!(
+                "self-protection: links of the last daemon are still there \
+                 {at_most:?} after their pins went"
+            );
+        }
+        time_left
     }
 }
 
 /// Writes the ids of the daemon's maps (read through their pins under
 /// `pins.maps()`), programs and links, and the device of the bpffs holding
-/// the pins ([`pin_fs_id`]), into `SELF_IDS`, then deletes every
-/// key that is not one of them, so ids of a previous daemon cannot fill
-/// the map. Call after [`adopt_or_replace`]: the links are final then. A
-/// [`Loaded::repin`] pins the same links again, so their ids do not change.
-pub fn write_self_ids(l: &mut Loaded, pins: &PinLayout) -> io::Result<usize> {
-    use trueroot_common::{SelfId, self_kind};
-    let mut want: Vec<SelfId> = Vec::new();
+/// the pins ([`pin_fs_id`]), into `SELF_IDS`, and deletes every other key
+/// ([`crate::self_ids::sync`] has the order). Call after
+/// [`adopt_or_replace`]: the links are final then. A [`Loaded::repin`] pins
+/// the same links again, so their ids do not change.
+pub fn write_self_ids(l: &mut Loaded, pins: &PinLayout) -> SelfIds {
+    let mut out = SelfIds::default();
+    // Links before programs: only an fd of a link can detach a program.
+    let mut want: Vec<(SelfId, String)> = Vec::new();
+    let mut add = |kind: u32, what: String, id: Result<u32, String>| match id {
+        Ok(id) => want.push((SelfId { kind, id }, what)),
+        Err(e) => out.missing.push(format!("{what}: {e}")),
+    };
     for name in maps::ALL {
-        if let Some(id) = pinned_id(&pins.maps().join(name), "map_id:") {
-            want.push(SelfId {
-                kind: self_kind::MAP,
-                id,
-            });
-        }
+        let id = pinned_id(&pins.maps().join(name), "map_id:");
+        let id = id.ok_or_else(|| "its pin cannot be read".to_string());
+        add(self_kind::MAP, format!("map {name}"), id);
     }
-    for (_, prog) in l.ebpf.programs() {
-        if let Ok(info) = prog.info() {
-            want.push(SelfId {
-                kind: self_kind::PROG,
-                id: info.id(),
-            });
-        }
-    }
-    for link in l
-        .pinned
-        .iter()
-        .chain(&l.unpinned)
-        .map(|(_, link)| link)
-        .chain(&l.test_links)
+    let fs = pin_fs_id(&pins.root).ok_or_else(|| "its device cannot be read".to_string());
+    add(self_kind::BPFFS, "the pins' bpffs".into(), fs);
+    let links = l.pinned.iter().chain(&l.unpinned);
+    for (hook, link) in links
+        .map(|(hook, link)| (*hook, link))
+        .chain(l.test_links.iter().map(|link| ("(test)", link)))
     {
-        if let Ok(info) = link.info() {
-            want.push(SelfId {
-                kind: self_kind::LINK,
-                id: info.id(),
-            });
+        let id = link.info().map(|i| i.id()).map_err(|e| e.to_string());
+        add(self_kind::LINK, format!("link {hook}"), id);
+    }
+    for (name, prog) in l.ebpf.programs() {
+        match prog.info() {
+            Err(ProgramError::NotLoaded) => {}
+            r => {
+                let id = r.map(|i| i.id()).map_err(|e| e.to_string());
+                add(self_kind::PROG, format!("program {name}"), id);
+            }
         }
     }
-    want.extend(pin_fs_id(&pins.root));
-    let map = l
-        .ebpf
-        .map_mut(maps::SELF_IDS)
-        .ok_or_else(|| io::Error::other("SELF_IDS missing"))?;
-    let mut ids: aya::maps::HashMap<&mut MapData, SelfId, u8> =
-        aya::maps::HashMap::try_from(map).map_err(io::Error::other)?;
-    for id in &want {
-        ids.insert(id, &1, 0).map_err(io::Error::other)?;
+    let ids: Vec<SelfId> = want.iter().map(|(id, _)| *id).collect();
+    let map = l.ebpf.map_mut(maps::SELF_IDS);
+    let refused = match map.map(aya::maps::HashMap::try_from) {
+        Some(Ok(mut rows)) => {
+            let start = Instant::now();
+            let wait = old_links_wait(OLD_LINKS_GONE, || drop(l.heartbeat.beat()));
+            let refused = self_ids::sync(&mut rows, &ids, bpf_object_exists, wait);
+            log::info!("self-protection: SELF_IDS took {:?}", start.elapsed());
+            refused
+        }
+        Some(Err(e)) => ids.iter().map(|id| (*id, e.to_string())).collect(),
+        None => ids.iter().map(|id| (*id, "no SELF_IDS".into())).collect(),
+    };
+    out.written = ids.len() - refused.len();
+    for (id, e) in refused {
+        let what = want.iter().find(|(w, _)| *w == id).map(|(_, what)| what);
+        out.missing.extend(what.map(|what| format!("{what}: {e}")));
     }
-    let stale: Vec<SelfId> = ids
-        .keys()
-        .filter_map(Result::ok)
-        .filter(|k| !want.contains(k))
-        .collect();
-    for k in &stale {
-        let _ = ids.remove(k);
+    out
+}
+
+impl self_ids::Rows for aya::maps::HashMap<&mut MapData, SelfId, u8> {
+    fn keys(&self) -> Vec<SelfId> {
+        aya::maps::HashMap::keys(self)
+            .filter_map(Result::ok)
+            .collect()
     }
-    Ok(want.len())
+
+    fn insert(&mut self, id: SelfId) -> io::Result<()> {
+        aya::maps::HashMap::insert(self, &id, &1, 0).map_err(|e| match e {
+            // Its text leaves the errno out.
+            MapError::SyscallError(e) => e.io_error,
+            e => io::Error::other(e),
+        })
+    }
+
+    fn remove(&mut self, id: SelfId) {
+        let _ = aya::maps::HashMap::remove(self, &id);
+    }
+}
+
+/// Whether the map, program or link still exists. Asks for the first id
+/// after the one before it, which opens no fd. A kernel that does not say
+/// counts as yes.
+fn bpf_object_exists(o: SelfId) -> bool {
+    let cmd = match o.kind {
+        self_kind::PROG => BPF_PROG_GET_NEXT_ID,
+        self_kind::MAP => BPF_MAP_GET_NEXT_ID,
+        self_kind::LINK => BPF_LINK_GET_NEXT_ID,
+        _ => return false,
+    };
+    // The kernel writes `next_id`.
+    let mut attr = GetFdByIdAttr {
+        id: o.id.saturating_sub(1),
+        next_id: 0,
+        open_flags: 0,
+    };
+    match bpf_mut(cmd, &mut attr) {
+        Ok(_) => attr.next_id == o.id,
+        Err(e) => e.raw_os_error() != Some(libc::ENOENT),
+    }
 }
 
 /// The `SELF_IDS` entry of the bpffs holding `root`: its superblock's
 /// kernel `s_dev` ([`trueroot_common::fsid::kernel_dev_for`]), which the
 /// mount guards compare against. None when `root` cannot be read.
-fn pin_fs_id(root: &Path) -> Option<trueroot_common::SelfId> {
+fn pin_fs_id(root: &Path) -> Option<u32> {
     let dev = trueroot_common::fsid::kernel_dev_for(root).ok()?;
-    Some(trueroot_common::SelfId {
-        kind: trueroot_common::self_kind::BPFFS,
-        id: u32::try_from(dev).ok()?,
-    })
+    u32::try_from(dev).ok()
+}
+
+/// Tells the kernel which process is the daemon. Its cgroups come before its
+/// tgid, from which on a move updates them in the kernel. The guard also
+/// recognises the self-test's helper, our child, by its parent's tgid.
+fn write_identity(ebpf: &mut Ebpf) -> Result<(), LoadError> {
+    let tgid = u64::from(std::process::id());
+    level_cgroups(crate::cgroup::own_ids, |ids| {
+        let mut ids = ids.iter().copied();
+        for level in 0..DAEMON_CGROUP_LEVELS {
+            set_slot(ebpf, maps::DAEMON_CGROUP, level, ids.next().unwrap_or(0))?;
+        }
+        set_config(ebpf, config_idx::DAEMON_TGID, tgid)
+    })?;
+    // Also when its cgroups could not be read.
+    set_config(ebpf, config_idx::DAEMON_TGID, tgid)
+}
+
+/// Writes the daemon's cgroups until they are still the same after that: a
+/// move meanwhile was before the kernel knew the daemon, or its update is
+/// written over. When they cannot be read, what the kernel has stays. Each
+/// further turn takes another move, so this many mean that something moves
+/// the daemon all the time.
+fn level_cgroups(
+    mut own: impl FnMut() -> io::Result<Vec<u64>>,
+    mut write: impl FnMut(&[u64]) -> Result<(), LoadError>,
+) -> Result<(), LoadError> {
+    const TURNS: u32 = 100;
+    let mut written = None;
+    for _ in 0..TURNS {
+        let now = match own() {
+            Ok(now) => now,
+            Err(e) => {
+                log::warn!(
+                    "the daemon's cgroups cannot be read, so the guard may not know them: {e}"
+                );
+                return Ok(());
+            }
+        };
+        if written.as_ref() == Some(&now) {
+            return Ok(());
+        }
+        write(&now)?;
+        written = Some(now);
+    }
+    log::warn!(
+        "the daemon was moved to another cgroup {TURNS} times in a row, so the guard may not \
+         know its cgroups"
+    );
+    Ok(())
 }
 
 /// Zeroes `CONFIG[DAEMON_TGID]` at a clean exit: the links stay attached,
@@ -2765,6 +3054,42 @@ fn selftest_word(s: Option<bool>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A move after the cgroups were read: the kernel writes the new one, and
+    /// the daemon the old one over it.
+    #[test]
+    fn a_move_while_the_cgroups_are_written_is_followed() {
+        let (at, slot) = (std::cell::Cell::new(1), std::cell::Cell::new(0));
+        let mut to = vec![3, 2];
+        let own = || Ok(vec![at.get()]);
+        level_cgroups(own, |ids| {
+            if let Some(next) = to.pop() {
+                at.set(next);
+                slot.set(next);
+            }
+            slot.set(ids[0]);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!((at.get(), slot.get()), (3, 3));
+    }
+
+    #[test]
+    fn a_daemon_that_is_moved_all_the_time_still_starts() {
+        let mut moves = 0;
+        let own = || {
+            moves += 1;
+            assert!(moves <= 1000, "still at it");
+            Ok(vec![moves])
+        };
+        level_cgroups(own, |_| Ok(())).unwrap();
+    }
+
+    #[test]
+    fn cgroups_that_cannot_be_read_leave_what_is_there() {
+        let own = || Err(io::Error::from_raw_os_error(libc::EMFILE));
+        level_cgroups(own, |ids| panic!("{ids:?} written")).unwrap();
+    }
 
     /// Item 8 E: the functions the kernel lists in `enabled_functions` for
     /// the attached hooks. An LSM hook sits on `bpf_lsm_<hook>` whatever
@@ -3159,6 +3484,116 @@ mod tests {
         let real = twins_needed(Tier::T1, &[], &[]);
         let want: usize = OPTIONAL_LSM.iter().map(|g| g.twins.len()).sum();
         assert_eq!(real.attach.len(), want);
+    }
+
+    /// The functions of a kernel's BTF that the ACL groups attach to.
+    const ACL_FUNCS: [&str; 4] = [
+        "bpf_lsm_inode_set_acl",
+        "security_inode_set_acl",
+        "bpf_lsm_inode_remove_acl",
+        "security_inode_remove_acl",
+    ];
+
+    /// A start at `tier` on a kernel whose BTF has the functions `funcs` and
+    /// does not resolve `unresolved`: what is attached and what is failed.
+    fn start_on(
+        tier: Tier,
+        funcs: &[&str],
+        unresolved: &[&'static str],
+    ) -> (Vec<&'static str>, Vec<String>) {
+        let absent = absent_groups(funcs.iter().copied());
+        let mut unresolved: Vec<(&'static str, String)> = unresolved
+            .iter()
+            .map(|g| (*g, format!("{g}: why")))
+            .collect();
+        unresolved.retain(|(global, _)| !needed_only_by(&absent, global));
+        let mut groups = OPTIONAL_LSM.to_vec();
+        groups.retain(|g| !absent.iter().any(|a| a.name == g.name));
+        let lsm = attach_lsm(tier, &groups, &unresolved, |_| Ok(()));
+        let mut hooks = names(&lsm.attached);
+        let mut twins = twins_needed(lsm.tier, &hooks, &unresolved);
+        leave_out(&mut twins, &absent);
+        hooks.extend(twins.attach.iter().map(|h| h.name));
+        let mut failed = lsm.failed;
+        failed.extend(twins.skipped.iter().map(|(name, _)| name.to_string()));
+        (hooks, failed)
+    }
+
+    /// The argument positions of the ACL groups: none resolves on a kernel
+    /// without the hooks.
+    const ACL_ARGS: [&str; 6] = [
+        "ARG_INODE_SET_ACL_DENTRY",
+        "ARG_INODE_SET_ACL_RET",
+        "ARG_SEC_INODE_SET_ACL_DENTRY",
+        "ARG_INODE_REMOVE_ACL_DENTRY",
+        "ARG_INODE_REMOVE_ACL_RET",
+        "ARG_SEC_INODE_REMOVE_ACL_DENTRY",
+    ];
+
+    /// A kernel without the ACL hooks asks the xattr hooks: the groups are
+    /// neither attached nor failed there, at any tier, so their absence
+    /// degrades nothing.
+    #[test]
+    fn acl_hooks_a_kernel_does_not_have_are_not_failed() {
+        for tier in [Tier::T2, Tier::T1, Tier::T0] {
+            let (attached, failed) = start_on(tier, &["bpf_lsm_file_open"], &ACL_ARGS);
+            assert_eq!(failed, [""; 0], "{tier}");
+            assert!(!attached.iter().any(|h| h.contains("_acl")), "{attached:?}");
+            let xattr = match tier {
+                Tier::T2 => "inode_setxattr",
+                _ => "security_inode_setxattr",
+            };
+            assert!(attached.contains(&xattr), "{tier}: {attached:?}");
+        }
+    }
+
+    /// Where the kernel has the ACL hooks, the programs attach at T2 and
+    /// the twins below it.
+    #[test]
+    fn acl_hooks_a_kernel_has_are_attached() {
+        for (tier, want) in [
+            (Tier::T2, ["inode_set_acl", "inode_remove_acl"]),
+            (
+                Tier::T1,
+                ["security_inode_set_acl", "security_inode_remove_acl"],
+            ),
+        ] {
+            let (attached, failed) = start_on(tier, &ACL_FUNCS, &[]);
+            assert_eq!(failed, [""; 0], "{tier}");
+            let acl: Vec<&str> = attached
+                .into_iter()
+                .filter(|h| h.contains("_acl"))
+                .collect();
+            assert_eq!(acl, want, "{tier}");
+        }
+    }
+
+    /// A kernel that has the hooks with arguments the programs do not read
+    /// records no ACL change, and says so.
+    #[test]
+    fn acl_hooks_with_another_prototype_are_failed() {
+        let (attached, failed) = start_on(Tier::T2, &ACL_FUNCS, &ACL_ARGS);
+        assert!(!attached.iter().any(|h| h.contains("_acl")), "{attached:?}");
+        assert_eq!(
+            failed,
+            [
+                "inode_set_acl",
+                "inode_remove_acl",
+                "security_inode_set_acl",
+                "security_inode_remove_acl"
+            ]
+        );
+    }
+
+    /// Only a group listed as newer than the oldest supported kernel can be
+    /// left out: any other missing hook is a failed one.
+    #[test]
+    fn only_newer_hooks_can_be_absent() {
+        let absent: Vec<&str> = absent_groups(std::iter::empty())
+            .iter()
+            .map(|g| g.name)
+            .collect();
+        assert_eq!(absent, ["inode_set_acl", "inode_remove_acl"]);
     }
 
     /// Every twin stands for the hook at the same place in its group, under
@@ -3886,6 +4321,20 @@ mod tests {
         }
     }
 
+    /// The policy walk of an open tells a file without a place from the root
+    /// of a filesystem by the flags of its dentry, at T2 and below it.
+    #[test]
+    fn the_file_open_programs_read_the_dentry_flags() {
+        let found = unguarded_optional_reads(EBPF_OBJ, &["OFF_DENTRY_FLAGS"], &[], &[]);
+        for program in ["trueroot_fopen ", "trueroot_fopenf "] {
+            assert!(
+                found.iter().any(|l| l.starts_with(program)),
+                "{program}does not read it:\n{}",
+                found.join("\n")
+            );
+        }
+    }
+
     /// Each variant names a hook of a group that requires the positions it
     /// is chosen by, rows of [`btf::LSM_ARGS`], and a program in the object.
     #[test]
@@ -3932,16 +4381,9 @@ mod tests {
     /// filesystem holding the pin root; none when the root cannot be read.
     #[test]
     fn pin_fs_id_is_the_kernel_dev_of_the_pin_root() {
-        use trueroot_common::{SelfId, self_kind};
         let t = tempfile::tempdir().unwrap();
         let dev = trueroot_common::fsid::kernel_dev_for(t.path()).unwrap();
-        assert_eq!(
-            pin_fs_id(t.path()),
-            Some(SelfId {
-                kind: self_kind::BPFFS,
-                id: u32::try_from(dev).unwrap(),
-            })
-        );
+        assert_eq!(pin_fs_id(t.path()), Some(u32::try_from(dev).unwrap()));
         assert_eq!(pin_fs_id(&t.path().join("missing")), None);
     }
 
@@ -3984,6 +4426,8 @@ mod tests {
             ("inode_setattr", "trueroot_isat"),
             ("inode_setxattr", "trueroot_isxa"),
             ("inode_removexattr", "trueroot_irxa"),
+            ("inode_set_acl", "trueroot_isac"),
+            ("inode_remove_acl", "trueroot_irac"),
         ];
         // Then the launch guard (Task 9) and the fourteen self-protection
         // groups (Task 11, the two kernel-code hooks, the three bpffs mount
@@ -4802,7 +5246,7 @@ mod tests {
                     .map(|h| h.program),
             )
             .collect();
-        assert_eq!(programs.len(), 35, "{programs:?}");
+        assert_eq!(programs.len(), 39, "{programs:?}");
         for p in programs {
             let maps_used = refs.get(p).cloned().unwrap_or_default();
             for m in [maps::FIM_INODE, maps::FIM_DIR] {
@@ -5161,11 +5605,165 @@ mod tests {
         );
     }
 
+    /// The hooks a T2 daemon with `cfg` attaches, through the functions that
+    /// attach them, on a kernel with or without the ACL hooks
+    /// ([`NEWER_HOOKS`]) and the `bprm_execve` that [`RECOVER`] fits.
+    fn hooks_at_t2(cfg: &Config, acl: bool, recover: bool) -> usize {
+        let mut groups = optional_lsm_for(cfg, &TestSwitches::default());
+        groups.retain(|g| acl || !NEWER_HOOKS.iter().any(|(hook, _)| *hook == g.name));
+        let lsm = attach_lsm(Tier::T2, &groups, &[], |_| Ok(()));
+        let params = if recover { Ok(1) } else { Ok(4) };
+        let count = attach_xok(None, |_| params.clone(), |_, _| Ok(()));
+        let count_on = count.attached.map(|(name, ())| name);
+        let (recovery, _) = attach_recover(&params, count_on, |_, _| Ok(()));
+        let mut n = CORE.len() + lsm.attached.len();
+        n += usize::from(count_on.is_some()) + usize::from(recovery.is_some());
+        if cfg.fim_enabled {
+            n += attach_fim(Tier::T2, None, |_, _| Ok(())).attached.len();
+        }
+        if cfg.net_enabled {
+            n += attach_net(None, |_, _| Ok(())).attached.len();
+        }
+        n
+    }
+
+    /// What decides the hook count on a T2 distro: (ACL hooks, exec recovery).
+    const T2_HOOK_SETS: [(&str, bool, bool); 3] = [
+        ("debian12, al2023", false, false),
+        ("alma9", true, false),
+        ("fedora, ubuntu2404, ubuntu2604, debian13", true, true),
+    ];
+
+    /// The server profile, and the defaults with each choice of the groups
+    /// that are off in them.
+    fn shipped_profiles() -> Vec<(String, Config)> {
+        let server = Config::parse(include_str!("../../../packaging/profiles/server.toml"));
+        let base = Config::default();
+        let mut profiles = vec![("server".to_string(), server.unwrap())];
+        for (fim_enabled, av_enabled) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
+            let cfg = Config {
+                fim_enabled,
+                av_enabled,
+                ..base.clone()
+            };
+            profiles.push((format!("defaults, fim {fim_enabled}, av {av_enabled}"), cfg));
+        }
+        profiles
+    }
+
+    /// `SELF_IDS` holds the new daemon's rows and the old links' at once in
+    /// every shipped configuration on every distro. When this fails, a hook
+    /// or a map too many was added: at a restart some of the daemon's own
+    /// objects would not be protected.
+    #[test]
+    fn a_restart_fits_in_self_ids_for_every_profile_and_distro() {
+        let maps = maps::ALL.len();
+        let mut bad = Vec::new();
+        for (profile, cfg) in &shipped_profiles() {
+            for (distro, acl, recover) in T2_HOOK_SETS {
+                let hooks = hooks_at_t2(cfg, acl, recover);
+                let one = maps + 1 + 2 * hooks;
+                let needed = one + hooks;
+                let line = format!(
+                    "{profile} on {distro}: {hooks} hooks, {one} rows, {needed} with the \
+                     old links, {} with all old objects",
+                    one + 2 * hooks
+                );
+                println!("{line}");
+                // One that goes at once, one after a while.
+                let whole = [0, 3].iter().all(|linger| {
+                    let mut host = crate::self_ids::tests::Host::default();
+                    (1..=4).all(|_| {
+                        let s = host.start(maps, hooks, *linger, 100);
+                        (s.missing, s.exposed, s.rows) == (0, 0, one)
+                    })
+                });
+                if !whole || needed > trueroot_common::SELF_IDS_ROWS as usize {
+                    bad.push(line);
+                }
+            }
+        }
+        assert!(bad.is_empty(), "no room at a restart:\n{}", bad.join("\n"));
+    }
+
+    /// The hooks 0.1.0-rc.3 attaches with `cfg`, the same on every T2 distro:
+    /// 41 with the defaults and 45 with the server profile, as its daemons
+    /// reported in VMs; `fim` is three of the four between them, `av` one.
+    /// Numbers of a published release: they do not follow this version's
+    /// tables.
+    fn rc3_hooks(cfg: &Config) -> usize {
+        41 + 3 * usize::from(cfg.fim_enabled) + usize::from(cfg.av_enabled)
+    }
+
+    /// Someone's fd can keep an old link for the whole wait, which is most of
+    /// the shortest `heartbeat_timeout_s`.
+    #[test]
+    fn the_heartbeat_goes_on_while_old_links_are_waited_for() {
+        let beats = std::cell::Cell::new(0);
+        let mut wait = old_links_wait(Duration::from_millis(50), || beats.set(beats.get() + 1));
+        let mut waits = 1;
+        while wait() {
+            waits += 1;
+        }
+        assert_eq!(beats.get(), waits, "beats in {waits} waits");
+    }
+
+    /// A rollback to 0.1.0-rc.3 fits in `SELF_IDS`. That release inserts its
+    /// rows before it deletes this version's, and stops at the first one that
+    /// does not fit. It keeps this version's pinned maps, so its rows for
+    /// them and for the bpffs are there already; its programs and links are
+    /// new. A map of that release that this version drops, renames or defines
+    /// differently costs one row more, which only the VM scenario
+    /// `selfprot_own_ids_over_rollback` sees.
+    #[test]
+    fn a_rollback_to_rc3_fits_in_self_ids_for_every_profile_and_distro() {
+        let room = trueroot_common::SELF_IDS_ROWS as usize;
+        let maps = maps::ALL.len();
+        let mut bad = Vec::new();
+        for (profile, cfg) in &shipped_profiles() {
+            let rc3 = 2 * rc3_hooks(cfg);
+            for (distro, acl, recover) in T2_HOOK_SETS {
+                let hooks = hooks_at_t2(cfg, acl, recover);
+                let one = maps + 1 + 2 * hooks;
+                let needed = one + rc3;
+                let line = format!(
+                    "{profile} on {distro}: {needed} of {room} rows = {one} of this version \
+                     ({maps} maps, the bpffs, {hooks} programs, {hooks} links) + {rc3} new ones \
+                     of 0.1.0-rc.3"
+                );
+                println!("{line}");
+                if needed > room {
+                    bad.push(line);
+                }
+            }
+        }
+        assert!(
+            bad.is_empty(),
+            "a rollback to 0.1.0-rc.3 no longer fits in SELF_IDS: that release would leave some \
+             of its own programs or links without a row, open by id to a tagged process. A pinned \
+             map costs one row, a hook two (program and link):\n{}",
+            bad.join("\n")
+        );
+    }
+
+    /// [`hooks_at_t2`] against the row counts daemons logged in VMs with the
+    /// default configuration ("N object ids in SELF_IDS").
+    #[test]
+    fn the_hook_count_agrees_with_what_daemons_logged() {
+        let rows =
+            |acl, recover| maps::ALL.len() + 1 + 2 * hooks_at_t2(&Config::default(), acl, recover);
+        assert_eq!(rows(false, false), 152, "debian12");
+        assert_eq!(rows(true, false), 156, "alma9");
+        assert_eq!(rows(true, true), 158, "fedora");
+    }
+
     #[test]
     fn selfprot_status_covers_every_case() {
         let some = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let attached = some(&["file_open", "task_kill", "bpf_map"]);
-        let s = selfprot_status(Tier::T2, &attached, true);
+        let s = selfprot_status(Tier::T2, &attached, true, None);
         assert_eq!(
             s,
             SelfProtStatus {
@@ -5174,14 +5772,26 @@ mod tests {
                 reason: None,
             }
         );
-        assert_eq!(selfprot_status(Tier::T2, &attached, false).state, "audit");
-        let below = selfprot_status(Tier::T1, &some(&["file_open"]), true);
+        assert_eq!(
+            selfprot_status(Tier::T2, &attached, false, None).state,
+            "audit"
+        );
+        // Rows missing in SELF_IDS: neither `enforce` nor `audit`.
+        for enforce in [true, false] {
+            let short = selfprot_status(Tier::T2, &attached, enforce, Some("why"));
+            assert_eq!(
+                (short.state.as_str(), short.reason.as_deref()),
+                ("partial", Some("why"))
+            );
+            assert_eq!(short.hooks, s.hooks);
+        }
+        let below = selfprot_status(Tier::T1, &some(&["file_open"]), true, Some("why"));
         assert_eq!(
             (below.state.as_str(), below.reason.as_deref()),
             ("off", Some("BPF-LSM not active (tier T1)"))
         );
         assert!(below.hooks.is_empty());
-        let none = selfprot_status(Tier::T2, &some(&["file_open"]), true);
+        let none = selfprot_status(Tier::T2, &some(&["file_open"]), true, None);
         assert_eq!(
             (none.state.as_str(), none.reason.as_deref()),
             ("off", Some("no self-protection hook attached"))
@@ -5321,6 +5931,53 @@ mod tests {
         for h in taken {
             assert!(!XOK_FUNCS.contains(&h.name), "{}", h.name);
         }
+    }
+
+    #[test]
+    fn exec_recovery_attaches_to_the_one_parameter_prototype_only() {
+        let (link, why) = attach_recover(&Ok(1), Some("bprm_execve"), |h, p| {
+            assert_eq!((h.name, p), ("bprm_execve_recover", "trueroot_xrec"));
+            Ok(())
+        });
+        assert_eq!((link, why), (Some(()), None));
+        for params in [Ok(4), Ok(2), Err("no such function".to_string())] {
+            for count_on in [Some("bprm_execve"), Some("begin_new_exec"), None] {
+                let out =
+                    attach_recover::<()>(&params, count_on, |_, _| panic!("{params:?}: loaded"));
+                assert_eq!(out, (None, None));
+            }
+        }
+    }
+
+    /// Where the count is not on `bprm_execve` although recovery would fit,
+    /// recovery is not tried, and that is a reason too.
+    #[test]
+    fn exec_recovery_not_tried_is_a_reason() {
+        for count_on in [Some("begin_new_exec"), None] {
+            let (link, why) = attach_recover::<()>(&Ok(1), count_on, |_, _| panic!("loaded"));
+            assert!(link.is_none());
+            let why = why.expect("a reason");
+            assert!(
+                why.starts_with("skipped execs are counted, not recovered (tier unchanged): "),
+                "{why}"
+            );
+        }
+    }
+
+    /// A rejected recovery program is one reason: no hook is failed for
+    /// it, and execs that are skipped are still counted.
+    #[test]
+    fn exec_recovery_rejected_is_a_reason() {
+        let (link, why) =
+            attach_recover::<()>(&Ok(1), Some("bprm_execve"), |h, _| Err(rejected(h)));
+        assert!(link.is_none());
+        let why = why.expect("a reason");
+        assert!(
+            why.starts_with("skipped execs are counted, not recovered"),
+            "{why}"
+        );
+        assert!(why.contains("tier unchanged"), "{why}");
+        assert!(!why.starts_with(crate::xcheck::OFF_REASON), "{why}");
     }
 
     /// The program is picked by how many parameters `bprm_execve` has:

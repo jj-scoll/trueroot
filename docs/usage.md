@@ -188,6 +188,8 @@ rejected, so that it is not in force; a policy in force without some of its
 objects is only a warning. A stock Ubuntu 24.04 host starts at T1, so `status`
 exits 1 there until you [turn on BPF-LSM](requirements.md). It exits 70 when
 the status file cannot be read and 77 when you lack permission to read it.
+It still exits 0 when self-protection is only
+[`partial`](limitations.md#self-protection).
 
 ### Response commands
 
@@ -291,7 +293,7 @@ a journal line such as `password=x and more`, the words after the value go
 too, and a list or quoted text under a secret name that has no end hides up to
 100 lines of the same journal entry; the section is `incomplete` only when it
 reaches that limit. When masking arguments takes too long, the remaining
-processes are listed with `"args": null`, and a note says how many. The host's name (in the alerts), host paths, user ids, addresses and
+processes are listed with `"args": null`, and a note says from which pid on. The host's name (in the alerts), host paths, user ids, addresses and
 command lines are in there as they are.
 
 Run it from an ordinary root shell. From an agent's session, self-protection

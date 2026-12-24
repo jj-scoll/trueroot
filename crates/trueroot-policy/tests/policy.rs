@@ -4,16 +4,16 @@ use std::path::{Path, PathBuf};
 
 use trueroot_common::fsid::{self, Mounts, encode_kernel_dev};
 use trueroot_common::{
-    CLASS_EXCLUDED, DirClass, InodeKey, LaunchCfg, MAX_RULES_PER_CLASS, NameKey, OpenerKey,
-    UNTAGGED_OBJ_MAX, UntaggedEntry, hook_bit, tags,
+    CLASS_EXCLUDED, CLASS_UNPLACED, DirClass, InodeKey, LaunchCfg, MAX_RULES_PER_CLASS, NameKey,
+    OpenerKey, UNTAGGED_OBJ_MAX, UntaggedEntry, hook_bit, tags,
 };
 use trueroot_events::{Mode, Tag};
 use trueroot_policy::{
     Action, CheckError, CompiledLaunch, CompiledPolicy, Decision, Found, FsResolver, Hold, Hook,
     LaunchGuard, MAX_NAMED_CHILDREN, Matches, ParentAllow, PathKind, PolicyError, Resolver, Route,
-    SELF_CLASS, SELF_RULE, SelfPaths, TREE_DEPTH, Warning, check, class_in_any_dir, compile,
-    compile_with, evaluate, evaluate_name, evaluate_untagged, expand_web, homes_from_passwd, parse,
-    path_kind,
+    SELF_CLASS, SELF_RULE, SelfPaths, TREE_DEPTH, UNPLACED_CLASS, UNPLACED_RULE, Warning, check,
+    class_in_any_dir, compile, compile_with, evaluate, evaluate_name, evaluate_untagged,
+    expand_web, homes_from_passwd, parse, path_kind,
 };
 
 /// The shipped default policy, `crates/trueroot/assets/policy.toml`.
@@ -2790,7 +2790,7 @@ fn compile_with_adds_the_self_class_last() {
 
     assert_eq!(c.class_ids, vec!["x", "zzz", SELF_CLASS]);
     assert_eq!(c.class_name(3), Some("trueroot.self"));
-    assert_eq!(c.rule_ids, vec!["zz.last", SELF_RULE]);
+    assert_eq!(c.rule_ids, vec!["zz.last", SELF_RULE, UNPLACED_RULE]);
     assert_eq!(c.rule_name(1), Some("self.protect"));
     assert_eq!(
         c.dir_class,
@@ -2800,7 +2800,7 @@ fn compile_with_adds_the_self_class_last() {
     assert_eq!(c.named, vec![(name_key(ik(73), "policy.toml"), 3)]);
     assert_eq!(c.class_hooks, vec![(1, 0), (2, 0), (3, WRITE_NS)]);
 
-    let (class, set) = *c.rules.last().unwrap();
+    let (class, set) = c.rules[c.rules.len() - 2];
     assert_eq!((class, set.n), (3, 1));
     let e = set.rules[0];
     assert_eq!(
@@ -2840,6 +2840,90 @@ fn compile_with_adds_the_self_class_last() {
     assert!(plain.dir_class.is_empty() && plain.named.is_empty());
     // The user's classes and rules keep their ids either way.
     assert_eq!(plain.rules[..], c.rules[..plain.rules.len()]);
+}
+
+/// A file opened by handle can have no name and no directory, so no entry of
+/// a class can match it. The daemon's policy records it for each tag on the
+/// hooks where a deny rule covers that tag, and never refuses it.
+#[test]
+fn compile_with_adds_an_audit_rule_for_files_without_a_place() {
+    let body = format!(
+        "{}{}{}{}",
+        class2("keys", "hooks = [\"file_open\"]", "\"/k\"", ""),
+        class2("open", "hooks = [\"inode_mknod\"]", "\"/o\"", ""),
+        "[[rule]]\nid = \"keys.agent\"\nobject_class = \"keys\"\ntags = [\"AGENT\", \"PKG_MANAGER\"]\naction = \"deny\"\nmode = \"enforce\"\n",
+        "[[rule]]\nid = \"open.web\"\nobject_class = \"open\"\ntags = [\"WEB_SPAWN\"]\naction = \"allow\"\n",
+    );
+    let p = parse_ok(&format!("version = 2\n{body}"));
+    let r = self_resolver().path("/k", &[ik(1)]).path("/o", &[ik(2)]);
+    let c = compile_with(&p, &r, &self_paths()).unwrap();
+
+    let (class, set) = *c.rules.last().unwrap();
+    assert_eq!((class, set.suffix), (CLASS_UNPLACED, 0));
+    assert_eq!(c.class_name(class), Some(UNPLACED_CLASS));
+    let entries = &set.rules[..set.n as usize];
+    for e in entries {
+        assert_eq!(c.rule_name(e.rule_idx), Some(UNPLACED_RULE));
+        assert_eq!((e.action, e.mode, e.opener_set), (1, 0, 0));
+    }
+    // The self class covers every guarded tag on changes, the file's rule
+    // two tags on opens. The allow rule's tag is in none: it reports
+    // nothing worth a record.
+    let got: Vec<(u32, u32)> = entries.iter().map(|e| (e.tag_mask, e.hooks)).collect();
+    assert_eq!(
+        got,
+        [
+            (tags::AGENT, WRITE_NS | hook_bit::FILE_OPEN),
+            (tags::SELF_GUARDED & !tags::AGENT, WRITE_NS),
+            (tags::PKG_MANAGER, hook_bit::FILE_OPEN),
+        ]
+    );
+    assert_eq!(
+        evaluate(&c, CLASS_UNPLACED, tags::AGENT, ik(999)),
+        Decision::Deny {
+            rule: entries[0].rule_idx,
+            mode: Mode::Audit,
+        }
+    );
+    assert_eq!(
+        evaluate(&c, CLASS_UNPLACED, tags::WEB_SPAWN, ik(999)),
+        Decision::NoMatch
+    );
+    // No class of a file, so not one of the listed ones.
+    assert!(!c.class_ids.iter().any(|id| id == UNPLACED_CLASS));
+    assert!(c.class_hooks.iter().all(|&(id, _)| id != CLASS_UNPLACED));
+
+    // A version 1 class (hook mask 0) listens on `file_open`.
+    let p = parse_ok(&format!(
+        "{CLASS_X}{}",
+        rule("x.deny", "\"AGENT\"", "deny", "")
+    ));
+    let c = compile_with(&p, &self_resolver(), &self_paths()).unwrap();
+    let (_, set) = *c.rules.last().unwrap();
+    assert_eq!(set.rules[0].hooks, WRITE_NS | hook_bit::FILE_OPEN);
+
+    // `trueroot plan` compiles without the daemon's own classes.
+    let plain = compile(&p, &self_resolver()).unwrap();
+    assert!(plain.rules.iter().all(|&(id, _)| id != CLASS_UNPLACED));
+    assert_eq!(plain.class_name(CLASS_UNPLACED), None);
+}
+
+#[test]
+fn policy_cannot_name_the_unplaced_class() {
+    let errs = check_errors(
+        "version = 2\n[[object_class]]\nid = \"trueroot.unplaced\"\nhook = \"file_open\"\npaths = [\"/x\"]\n",
+    );
+    assert_eq!(errs.len(), 1, "{errs:?}");
+    assert_eq!(
+        errs[0].to_string(),
+        "class id trueroot.unplaced is reserved"
+    );
+    let errs = check_errors(&format!(
+        "{CLASS_X}{}",
+        rule("unplaced.file", "\"AGENT\"", "allow", "")
+    ));
+    assert_eq!(errs.len(), 1, "{errs:?}");
+    assert_eq!(errs[0].to_string(), "rule id unplaced.file is reserved");
 }
 
 #[test]
