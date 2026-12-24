@@ -129,6 +129,10 @@ pub struct Snapshot {
     /// (the loader's [`crate::xcheck::OFF_REASON`] line, which stays in
     /// `tier_reasons`). Makes the status `degraded`.
     pub cross_hook_off: bool,
+    /// Processes that were running at the start may lack their tags (the
+    /// [`crate::seed::GAP_REASON`] line, which stays in `tier_reasons`).
+    /// Makes the status `degraded`.
+    pub seed_gap: bool,
 }
 
 /// W5 gap A: no fork closure for kill-lineage and freeze.
@@ -444,6 +448,7 @@ impl CoverageTracker {
                 || fim_bad
                 || snapshot.cross_hook_unarmed > 0
                 || snapshot.cross_hook_off
+                || snapshot.seed_gap
                 || new_thaw
                 || snapshot.response.as_ref().is_some_and(resp_degraded),
             !permanent_gaps.is_empty() || snapshot.network.as_ref().is_some_and(net_gap),
@@ -724,6 +729,10 @@ pub fn snapshot_from_status(
             .reasons
             .iter()
             .any(|r| r.starts_with(crate::xcheck::OFF_REASON)),
+        seed_gap: status
+            .reasons
+            .iter()
+            .any(|r| r.starts_with(crate::seed::GAP_REASON)),
         tier: status.tier.clone(),
         tier_reasons,
         hooks_attached: status.hooks_attached.clone(),

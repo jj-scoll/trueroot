@@ -21,6 +21,7 @@ use std::thread::{self, JoinHandle, sleep};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use aya::Ebpf;
 use log::Level;
 use serde::{Deserialize, Serialize};
 use trueroot_events::{Event, Tamper, TamperRecord};
@@ -50,7 +51,7 @@ use crate::policy_maps::{self, AyaBackend, PolicyNames, PolicyRuntime};
 use crate::probe::{self, ProbeEnv, ProbeResult, Tier, TierDecision};
 use crate::response::skips::ForkSkips;
 use crate::secure;
-use crate::seed::{self, SeedMaps, SeedProc, SeedRecord, SeedStats};
+use crate::seed::{self, SeedGaps, SeedMaps, SeedProc, SeedRecord, SeedStats};
 use crate::sink::{EcsSink, EcsStats};
 use crate::status::{
     CatalogueStatus, EcsStatus, EnforcementStatus, PipelineStatus, ResponseStatus, ScannerStatus,
@@ -206,6 +207,8 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
         kernel_check: Some(kernel_check),
         ..Status::default()
     };
+    let cat_status = Arc::new(CatalogueCounters::default());
+    let mut seeded = Seeded::new();
     let mut loaded = if decision.tier == Tier::Tx {
         if refused {
             // Remove all pinned state when the kernel is refused.
@@ -215,7 +218,8 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
         }
         None
     } else {
-        match load_or_reprobe(&mut decision, &load_cfg, &pins, t) {
+        let mut on_core = |ebpf: &mut Ebpf| seeded = Seeded::run(ebpf, &pins, &cat_status);
+        match load_or_reprobe(&mut decision, &load_cfg, &pins, t, &mut on_core) {
             Ok(mut l) => {
                 loader::adopt_or_replace(&pins, &mut l)
                     .with_context(|| format!("pinning links under {}", pins.links().display()))?;
@@ -267,22 +271,18 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
         log::warn!("writing {}: {e}", last_path.display());
     }
 
-    // Catalogue, then seeding (which matches against it), both before the
-    // pipeline starts and before the first status write.
-    let cat_status = Arc::new(CatalogueCounters::default());
-    let mut refresher = Refresher::new();
-    let mut cat_maps = None;
-    let mut seed = SeedStats::default();
+    if loaded.is_none() {
+        // Of a load that failed after its core group ran.
+        seeded = Seeded::new();
+    }
+    let Seeded {
+        refresher,
+        cat_maps,
+        seed,
+    } = seeded;
+    status.reasons.extend(seed.gaps.reason());
     let mut drops = None;
     if let Some(l) = loaded.as_mut() {
-        match BpfCatalogueMaps::take(&mut l.ebpf) {
-            Ok(mut m) => {
-                refresh_catalogue(&mut refresher, &mut m, &cat_status);
-                cat_maps = Some(m);
-            }
-            Err(e) => log::error!("catalogue maps unavailable; nothing will be tagged: {e}"),
-        }
-        seed = seed_running(l, refresher.current());
         drops = DropCounters::take(&mut l.ebpf)
             .inspect_err(|e| log::warn!("drop counters unavailable: {e}"))
             .ok();
@@ -920,8 +920,9 @@ fn load_or_reprobe(
     cfg: &Config,
     pins: &PinLayout,
     t: &TestSwitches,
+    on_core: &mut dyn FnMut(&mut Ebpf),
 ) -> Result<Loaded, LoadError> {
-    let first = loader::load_and_attach_with(decision.tier, cfg, pins, t);
+    let first = loader::load_and_attach_with(decision.tier, cfg, pins, t, on_core);
     let Err(e) = &first else { return first };
     if decision.tier == Tier::T0 {
         return first;
@@ -941,7 +942,7 @@ fn load_or_reprobe(
     ));
     decision.reasons.extend(again.reasons);
     decision.tier = again.tier;
-    loader::load_and_attach_with(decision.tier, cfg, pins, t)
+    loader::load_and_attach_with(decision.tier, cfg, pins, t, on_core)
 }
 
 /// `status.catalogue`, written by the refresh thread.
@@ -1100,44 +1101,93 @@ fn start_policy(
     Ok(p)
 }
 
-/// Seeds running processes into the kernel's lineage maps (see `seed`).
-/// Failures are logged: processes started before the daemon then stay
-/// untagged until they exec.
-fn seed_running(l: &mut Loaded, resolved: &ResolvedCatalogue) -> SeedStats {
-    let task = match l.ebpf.take_map(trueroot_common::maps::TASK_LINEAGE) {
-        Some(aya::maps::Map::Unsupported(d)) => TaskStorageMap::new(d),
-        _ => {
-            log::error!("TASK_LINEAGE unavailable; running processes not seeded");
-            return SeedStats::default();
+/// What is done as soon as the core programs run.
+struct Seeded {
+    refresher: Refresher,
+    cat_maps: Option<BpfCatalogueMaps>,
+    seed: SeedStats,
+}
+
+impl Seeded {
+    fn new() -> Self {
+        Self {
+            refresher: Refresher::new(),
+            cat_maps: None,
+            seed: SeedStats::default(),
         }
+    }
+
+    /// The catalogue first: from then on the kernel tags every exec, so
+    /// seeding, which matches against it too, need not look for the execs of
+    /// a process whose fork is on record.
+    fn run(ebpf: &mut Ebpf, pins: &PinLayout, cat_status: &CatalogueCounters) -> Self {
+        let mut s = Self::new();
+        match BpfCatalogueMaps::open(&pins.maps()) {
+            Ok(mut m) => {
+                refresh_catalogue(&mut s.refresher, &mut m, cat_status);
+                s.cat_maps = Some(m);
+            }
+            Err(e) => log::error!("catalogue maps unavailable; nothing will be tagged: {e}"),
+        }
+        s.seed = seed_running(ebpf, s.refresher.current());
+        s
+    }
+}
+
+/// Seeds running processes into the kernel's lineage maps (see `seed`).
+/// A failure is logged and in the gaps: processes started before the daemon
+/// then stay untagged until they exec.
+fn seed_running(ebpf: &mut Ebpf, resolved: &ResolvedCatalogue) -> SeedStats {
+    let recording = seed::record_forks(ebpf);
+    let seeded = seed_maps(ebpf, resolved);
+    // Also when seeding failed: nobody empties the record after this.
+    let lost = recording.and(seed::stop_recording(ebpf));
+    let mut s = seeded.unwrap_or_else(|e| SeedStats {
+        gaps: SeedGaps {
+            failed: Some(e),
+            ..SeedGaps::default()
+        },
+        ..SeedStats::default()
+    });
+    match lost {
+        Ok(lost) => s.gaps.forks_lost = lost,
+        Err(e) => {
+            log::error!("seed: the fork record: {e}");
+            s.gaps.failed.get_or_insert(e);
+        }
+    }
+    log::info!(
+        "seeded {} running processes ({} fix-ups, {} tagged)",
+        s.seeded,
+        s.fixups,
+        s.records.len()
+    );
+    if let Some(gap) = s.gaps.reason() {
+        log::warn!("{gap}");
+    }
+    s
+}
+
+fn seed_maps(ebpf: &mut Ebpf, resolved: &ResolvedCatalogue) -> Result<SeedStats, String> {
+    use trueroot_common::maps;
+    let task = match ebpf.take_map(maps::TASK_LINEAGE) {
+        Some(aya::maps::Map::Unsupported(d)) => TaskStorageMap::new(d),
+        _ => return Err(format!("{} unavailable", maps::TASK_LINEAGE)),
     };
-    let by_tgid = l
-        .ebpf
-        .take_map(trueroot_common::maps::LINEAGE_BY_TGID)
-        .map(aya::maps::HashMap::try_from);
-    let Some(Ok(mut by_tgid)) = by_tgid else {
-        log::error!("LINEAGE_BY_TGID unavailable; running processes not seeded");
-        return SeedStats::default();
+    let mut take = |name: &str| {
+        ebpf.take_map(name)
+            .ok_or_else(|| format!("{name} unavailable"))
     };
+    let unusable = |e: aya::maps::MapError| e.to_string();
+    let mut by_tgid =
+        aya::maps::HashMap::try_from(take(maps::LINEAGE_BY_TGID)?).map_err(unusable)?;
+    let mut forks = aya::maps::HashMap::try_from(take(maps::SEED_FORKS)?).map_err(unusable)?;
     let mut maps = SeedMaps {
         task: &task,
         by_tgid: &mut by_tgid,
+        forks: &mut forks,
     };
-    match seed::seed_existing(&mut maps, resolved) {
-        Ok(s) => {
-            log::info!(
-                "seeded {} running processes ({} fix-ups, {} tagged)",
-                s.seeded,
-                s.fixups,
-                s.records.len()
-            );
-            s
-        }
-        Err(e) => {
-            log::error!("seeding running processes: {e}");
-            SeedStats::default()
-        }
-    }
+    seed::seed_existing(&mut maps, resolved).map_err(|e| e.to_string())
 }
 
 /// What [`start_pipeline`] started: the pipeline, the stats of its

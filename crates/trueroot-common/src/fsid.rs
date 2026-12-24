@@ -16,9 +16,10 @@
 //! file, so the pair gives exactly the kernel's value. Needs Linux 5.8.
 
 use std::collections::BTreeMap;
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 use std::fs;
 use std::io;
+use std::os::fd::{AsRawFd, BorrowedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
@@ -140,6 +141,15 @@ pub fn inode_key_for(path: &Path) -> io::Result<InodeKey> {
 /// through (e.g. `AT_SYMLINK_NOFOLLOW`), with `AT_STATX_SYNC_AS_STAT` added.
 pub fn statx(path: &Path, flags: libc::c_int) -> io::Result<libc::statx> {
     let c = CString::new(path.as_os_str().as_bytes())?;
+    statx_at(libc::AT_FDCWD, &c, flags)
+}
+
+/// [`statx`] of the file `fd` is open on (`O_PATH` is enough).
+pub fn statx_fd(fd: BorrowedFd<'_>) -> io::Result<libc::statx> {
+    statx_at(fd.as_raw_fd(), c"", libc::AT_EMPTY_PATH)
+}
+
+fn statx_at(dir: libc::c_int, c: &CStr, flags: libc::c_int) -> io::Result<libc::statx> {
     // SAFETY: an all-zero statx is a valid value (integers and padding).
     let mut stx: libc::statx = unsafe { core::mem::zeroed() };
     let mask = libc::STATX_TYPE | libc::STATX_MODE | libc::STATX_INO | libc::STATX_MNT_ID;
@@ -147,7 +157,7 @@ pub fn statx(path: &Path, flags: libc::c_int) -> io::Result<libc::statx> {
     // both outlive the call.
     let rc = unsafe {
         libc::statx(
-            libc::AT_FDCWD,
+            dir,
             c.as_ptr(),
             flags | libc::AT_STATX_SYNC_AS_STAT,
             mask,

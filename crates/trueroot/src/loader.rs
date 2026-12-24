@@ -1787,7 +1787,7 @@ pub fn raise_memlock() -> io::Result<()> {
 
 /// [`load_and_attach_with`] without a test switch.
 pub fn load_and_attach(tier: Tier, cfg: &Config, pins: &PinLayout) -> Result<Loaded, LoadError> {
-    load_and_attach_with(tier, cfg, pins, &TestSwitches::default())
+    load_and_attach_with(tier, cfg, pins, &TestSwitches::default(), &mut |_| {})
 }
 
 /// Loads the object with every map pinned under `pins.maps()`, loads and
@@ -1802,6 +1802,9 @@ pub fn load_and_attach(tier: Tier, cfg: &Config, pins: &PinLayout) -> Result<Loa
 /// If the `core` group fails, `HEARTBEAT` and `CONFIG` are left untouched,
 /// so a previous daemon's pinned programs are not re-armed; the caller
 /// decides what to do with their links (the daemon unpins them).
+///
+/// `on_core` is called once the core group runs and `CONFIG` is written: what
+/// must not wait for the other groups, whose load takes seconds.
 ///
 /// `t.reject_program` names a hook (one of [`TEST_REJECT_HOOKS`]) whose
 /// program is replaced by one the verifier always rejects.
@@ -1821,6 +1824,7 @@ pub fn load_and_attach_with(
     cfg: &Config,
     pins: &PinLayout,
     t: &TestSwitches,
+    on_core: &mut dyn FnMut(&mut Ebpf),
 ) -> Result<Loaded, LoadError> {
     let test_reject = t.reject_program.as_deref();
     fs::create_dir_all(pins.maps())?;
@@ -1901,6 +1905,7 @@ pub fn load_and_attach_with(
     // Beat before writing CONFIG so enforcement never sees a stale beat.
     heartbeat.beat()?;
     write_config(&mut ebpf, cfg)?;
+    on_core(&mut ebpf);
     // A mark in the pinned maps belonged to a daemon that is gone; the
     // fork deny would act on it as soon as it is attached below.
     crate::response::marks::clear_stale(pins);

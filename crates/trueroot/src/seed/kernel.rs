@@ -1,0 +1,306 @@
+//! The running system behind [`World`]: procfs, and the lineage and fork
+//! maps.
+
+use std::io;
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::time::{Duration, Instant};
+
+use aya::maps::MapError;
+use trueroot_common::fsid::Mounts;
+use trueroot_common::{SessionRef, TaskLineage};
+
+use super::tree::{Fork, Id, Listing, Put, Read, World};
+use super::{MirrorFix, ProcInfo, SeedMaps, mirror_fixes, pidfd_open, unified_cgroup};
+use crate::procfs::Procfs;
+use crate::task_storage::{BPF_ANY, BPF_NOEXIST};
+
+/// `linux/sched.h`.
+const PF_EXITING: u32 = 0x4;
+const PF_KTHREAD: u32 = 0x0020_0000;
+
+/// What seeding takes from `/proc/<pid>/stat`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Stat {
+    pub ppid: u32,
+    pub start_ticks: u64,
+    pub kernel: bool,
+    /// The whole process is exiting or a zombie: it forks no more. A first
+    /// thread that ended before the others is not that.
+    pub dead: bool,
+}
+
+/// `None` when `text` is not the stat of `pid`.
+pub(super) fn parse_stat(pid: u32, text: &[u8]) -> Option<Stat> {
+    let text = String::from_utf8_lossy(text);
+    let (head, rest) = text.rsplit_once(')')?;
+    if head.split_once(' ')?.0.parse() != Ok(pid) {
+        return None;
+    }
+    // From field 3, the state.
+    let f: Vec<&str> = rest.split_ascii_whitespace().collect();
+    let flags: u32 = f.get(6)?.parse().ok()?;
+    let threads: i64 = f.get(17)?.parse().ok()?;
+    let ended = flags & PF_EXITING != 0 || matches!(*f.first()?, "Z" | "X" | "x");
+    Some(Stat {
+        ppid: f.get(1)?.parse().ok()?,
+        start_ticks: f.get(19)?.parse().ok()?,
+        kernel: flags & PF_KTHREAD != 0,
+        dead: ended && threads <= 1,
+    })
+}
+
+fn stat(proc: &Procfs, pid: u32) -> Option<Stat> {
+    parse_stat(pid, &proc.read(pid, "stat").ok()?)
+}
+
+pub(super) fn list(proc: &Procfs) -> io::Result<Listing> {
+    let mut out = Listing::default();
+    for pid in proc.pids()? {
+        // Twice: a process that ends, or whose pid changes hands, fails to
+        // read once.
+        match stat(proc, pid).or_else(|| stat(proc, pid)) {
+            Some(s) if s.dead => {}
+            Some(s) => {
+                let start_ticks = s.start_ticks;
+                let id = Id {
+                    tgid: pid,
+                    start_ticks,
+                };
+                out.procs.push((id, s.ppid));
+            }
+            None if pidfd_open(pid).is_ok() => out.unreadable.push(pid),
+            None => {}
+        }
+    }
+    Ok(out)
+}
+
+pub(super) struct Kernel<'a, 'b> {
+    maps: &'a mut SeedMaps<'b>,
+    proc: Procfs,
+    mounts: Mounts,
+    npt: u64,
+    began: Instant,
+    /// Rows `LINEAGE_BY_TGID` did not take.
+    pub unmirrored: u64,
+    fork_errors: bool,
+}
+
+impl<'a, 'b> Kernel<'a, 'b> {
+    pub fn new(maps: &'a mut SeedMaps<'b>, proc: Procfs, npt: u64) -> io::Result<Self> {
+        Ok(Self {
+            maps,
+            proc,
+            mounts: Mounts::read()?,
+            npt,
+            began: Instant::now(),
+            unmirrored: 0,
+            fork_errors: false,
+        })
+    }
+
+    /// Whether the fork record could not be read.
+    pub fn fork_errors(&self) -> bool {
+        self.fork_errors
+    }
+
+    /// The process `id` is, if it still runs.
+    fn live(&self, id: Id) -> Option<Stat> {
+        stat(&self.proc, id.tgid).filter(|s| s.start_ticks == id.start_ticks && !s.dead)
+    }
+
+    fn open(&self, id: Id) -> Option<OwnedFd> {
+        let pidfd = pidfd_open(id.tgid).ok()?;
+        // The pidfd names whatever has this pid now: make sure it is still
+        // the process that was read.
+        self.live(id).map(|_| pidfd)
+    }
+
+    fn mirror(&mut self, id: Id, l: &TaskLineage, flags: u64) {
+        match self.maps.by_tgid.insert(&id.tgid, l, flags) {
+            Ok(()) => {}
+            Err(MapError::SyscallError(s)) if s.io_error.raw_os_error() == Some(libc::EEXIST) => {}
+            Err(e) => {
+                log::warn!("seed: mirroring {}: {e}", id.tgid);
+                self.unmirrored += 1;
+            }
+        }
+        if self.live(id).is_some() {
+            // The exit program is still to come and removes the row.
+            return;
+        }
+        // It may have come before the row: nothing would remove it, and the
+        // next process with this pid would take its tags from it.
+        let own = stat(&self.proc, id.tgid).filter(|s| s.start_ticks != id.start_ticks);
+        let fix = mirror_fixes(&[(id.tgid, *l)], |tgid| {
+            own?;
+            let pidfd = pidfd_open(tgid).ok()?;
+            self.maps.task.get(pidfd.as_raw_fd()).ok()
+        });
+        let done = match fix.first() {
+            Some(MirrorFix::Remove(tgid)) => self.maps.by_tgid.remove(tgid),
+            Some(MirrorFix::Rewrite(tgid, l)) => self.maps.by_tgid.insert(tgid, l, BPF_ANY),
+            None => Ok(()),
+        };
+        if let Err(e) = done {
+            log::debug!("seed: mirror row of {}: {e}", id.tgid);
+        }
+    }
+
+    fn put(&mut self, id: Id, l: &TaskLineage, from: Option<&TaskLineage>) -> Put {
+        let Some(pidfd) = self.open(id) else {
+            return Put::Gone;
+        };
+        let fd = pidfd.as_raw_fd();
+        let flags = match from {
+            None => BPF_NOEXIST,
+            // Not atomic: an exec or an orphan mark of this process between
+            // these two calls is written over.
+            Some(from) => match self.maps.task.get(fd) {
+                Ok(Some(k)) if k != *from => return Put::Exists(k),
+                Ok(_) => BPF_ANY,
+                Err(_) => return Put::Failed,
+            },
+        };
+        match self.maps.task.insert_with(fd, l, flags) {
+            Ok(()) => {
+                self.mirror(id, l, flags);
+                Put::Written
+            }
+            Err(e) if e.raw_os_error() == Some(libc::EEXIST) => match self.maps.task.get(fd) {
+                Ok(Some(k)) => Put::Exists(k),
+                _ => Put::Failed,
+            },
+            Err(_) if self.live(id).is_none() => Put::Gone,
+            Err(e) => {
+                log::warn!("seed: {}: {e}", id.tgid);
+                Put::Failed
+            }
+        }
+    }
+}
+
+impl World for Kernel<'_, '_> {
+    fn list(&mut self) -> io::Result<Listing> {
+        list(&self.proc)
+    }
+
+    fn read(&mut self, id: Id) -> Read {
+        let pid = id.tgid;
+        match self.live(id) {
+            None => return Read::Gone,
+            Some(s) if s.kernel => return Read::Kernel,
+            Some(_) => {}
+        }
+        // Empty when it cannot be read, which is counted.
+        let path = self.proc.exe_path(pid).unwrap_or_default();
+        let path = path.strip_suffix(b" (deleted)").unwrap_or(&path).to_vec();
+        let name = path.rsplit(|&b| b == b'/').next().unwrap_or_default();
+        let exe = self.proc.exe_key(pid, &self.mounts).ok();
+        let cmdline = self.proc.read(pid, "cmdline").unwrap_or_default();
+        let mut argv: Vec<Vec<u8>> = cmdline.split(|&b| b == 0).map(<[u8]>::to_vec).collect();
+        if argv.last().is_some_and(Vec::is_empty) {
+            argv.pop();
+        }
+        let cgroup = self.proc.read(pid, "cgroup").ok();
+        let cgroup = cgroup.as_deref().and_then(unified_cgroup);
+        // The pid may have changed hands in between.
+        let Some(s) = self.live(id) else {
+            return Read::Gone;
+        };
+        Read::Proc(ProcInfo {
+            tgid: pid,
+            ppid: s.ppid,
+            start_ticks: id.start_ticks,
+            exe,
+            exe_name: name.to_vec(),
+            argv,
+            cgroup: cgroup.unwrap_or_default().to_vec(),
+            exe_path: path,
+        })
+    }
+
+    fn forks(&mut self) -> Vec<Fork> {
+        let npt = self.npt;
+        let id = |r: &SessionRef| Id {
+            tgid: r.root_tgid,
+            start_ticks: r.root_start_ns / npt,
+        };
+        let mut rows = Vec::new();
+        for row in self.maps.forks.iter() {
+            match row {
+                Ok(row) => rows.push(row),
+                Err(e) => {
+                    log::warn!("seed: reading the fork record: {e}");
+                    self.fork_errors = true;
+                    break;
+                }
+            }
+        }
+        for (child, _) in &rows {
+            // It fails only for a row that is gone.
+            let _ = self.maps.forks.remove(child);
+        }
+        rows.iter()
+            .map(|(child, [parent, grandparent])| Fork {
+                child: id(child),
+                parent: id(parent),
+                grandparent: (grandparent.root_tgid != 0).then(|| id(grandparent)),
+            })
+            .collect()
+    }
+
+    fn insert(&mut self, id: Id, l: &TaskLineage) -> Put {
+        self.put(id, l, None)
+    }
+
+    fn replace(&mut self, id: Id, from: &TaskLineage, to: &TaskLineage) -> Put {
+        self.put(id, to, Some(from))
+    }
+
+    fn elapsed(&self) -> Duration {
+        self.began.elapsed()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Field 3 on; flags, threads and the start time where stat has them.
+    fn line(pid: u32, name: &str, state: &str, flags: u32, threads: u32) -> Vec<u8> {
+        format!(
+            "{pid} ({name}) {state} 7 1 1 0 -1 {flags} 0 0 0 0 0 0 0 0 20 0 {threads} 0 4242 0 0"
+        )
+        .into_bytes()
+    }
+
+    #[test]
+    fn stat_is_parsed_by_field() {
+        let want = Stat {
+            ppid: 7,
+            start_ticks: 4242,
+            kernel: false,
+            dead: false,
+        };
+        let stat = |state, flags, threads| parse_stat(5, &line(5, "a) (b", state, flags, threads));
+        assert_eq!(stat("S", 0x40_0000, 1), Some(want));
+        let kernel = Stat {
+            kernel: true,
+            ..want
+        };
+        assert_eq!(stat("I", PF_KTHREAD | 0x40, 1), Some(kernel));
+        let dead = Stat { dead: true, ..want };
+        assert_eq!(stat("Z", PF_EXITING, 1), Some(dead));
+        assert_eq!(stat("R", PF_EXITING, 1), Some(dead));
+        // The first thread ended, others still run.
+        assert_eq!(stat("Z", PF_EXITING, 2), Some(want));
+    }
+
+    /// Another process's directory mounted over this one's.
+    #[test]
+    fn the_stat_of_another_process_is_not_this_ones() {
+        assert_eq!(parse_stat(6, &line(5, "sh", "S", 0, 1)), None);
+        assert_eq!(parse_stat(6, b""), None);
+    }
+}

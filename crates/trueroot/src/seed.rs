@@ -4,8 +4,8 @@
 //! The kernel only tags at exec and inherits at fork, so a tree started
 //! before the daemon (an agent session left running across an install or a
 //! reboot of the daemon only) would be invisible. [`seed_existing`] walks
-//! `/proc` in start-time order, so every parent is computed before its
-//! children, and gives each process what the kernel would have:
+//! the processes, every parent before its children, and gives each one what
+//! the kernel would have:
 //!
 //! - inherited: `tags = parent.tags | parent.child_tags`, `child_tags`,
 //!   `orphan_of` and the sessions (agent, install, web) copied,
@@ -20,35 +20,53 @@
 //!
 //! A non-empty lineage is written to `TASK_LINEAGE` through a pidfd with
 //! `BPF_NOEXIST` and mirrored into `LINEAGE_BY_TGID`. When the kernel
-//! already holds a value (the process forked or exec'd since the programs
-//! attached, or a previous daemon seeded it), the kernel's value wins and
-//! is what its children inherit here.
+//! already holds a value (the process exec'd since the programs attached, or
+//! a previous daemon seeded it), only what the process should have inherited
+//! and lacks is added to it.
+//!
+//! The tree does not stand still meanwhile. Seeding runs as soon as the core
+//! programs are attached and the catalogue is in the kernel, before the
+//! other programs load, which takes seconds. While it runs the fork program
+//! records every fork in `SEED_FORKS`, before it looks up what the parent
+//! holds. A child therefore either inherits in the kernel, or is on record
+//! by the time its parent is seeded. The walk and the record are read again
+//! until nothing changes (`tree.rs`), so a tree that forks all the time is
+//! followed to its tips, through parents that exited. The record also says
+//! what a child must not get: one forked before its parent exec'd an agent
+//! is not the agent's.
+//!
+//! `/proc` is read through a procfs instance of the daemon's own, which a
+//! mount over `/proc/<pid>` does not cover. What could not be seeded is
+//! counted ([`SeedGaps`]), reported in `status.json` `reasons`, and makes
+//! the coverage `degraded`.
 //!
 //! Before that, when the daemon starts with no link pinned (nothing ran
 //! while it was down), [`reconcile_mirror`] drops `LINEAGE_BY_TGID` rows of
 //! dead or untagged processes and rewrites rows that disagree with task
 //! storage, so a reused pid does not inherit a stale row (review I5).
 //!
-//! A second pass seeds processes that started during the first (their
-//! parent may not have been seeded yet when they forked); those are the
-//! `fixups`.
-//!
 //! Every seeded tag is reported with `match_kind::SEED` (see
 //! [`SeedRecord::origins`] and `EntityCache::add_seeded`).
 
-use std::collections::{HashMap, HashSet};
-use std::fs;
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
-use std::path::Path;
+use std::time::Duration;
 
-use aya::maps::{HashMap as BpfHashMap, MapData};
-use trueroot_common::fsid::Mounts;
-use trueroot_common::{CatalogueEntry, InodeKey, SessionRef, TaskLineage, WebUnitKey, tags};
+use aya::Ebpf;
+use aya::maps::{Array, HashMap as BpfHashMap, MapData};
+use trueroot_common::{
+    CatalogueEntry, InodeKey, SessionRef, TaskLineage, WebUnitKey, maps, seed_ctl, tags,
+};
 
 use crate::catalogue::{self, ResolvedCatalogue};
-use crate::entity::{read_stat, stat_start_ticks};
-use crate::task_storage::{BPF_NOEXIST, TaskStorageMap};
+use crate::procfs::Procfs;
+use crate::task_storage::TaskStorageMap;
+
+mod kernel;
+mod tree;
+
+use kernel::Kernel;
+use tree::Limit;
 
 /// What seeding needs to know about one running process.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -115,12 +133,61 @@ pub struct SeedProc {
 pub struct SeedStats {
     /// Processes written to the kernel in the first pass.
     pub seeded: u64,
-    /// Processes written in the second pass (started during the first).
+    /// Writes after it: processes that started or changed meanwhile.
     pub fixups: u64,
+    pub gaps: SeedGaps,
     /// Every process with a non-empty lineage, for the entity cache.
     pub records: Vec<SeedRecord>,
     /// Every process read, tagged or not, for the entity cache.
     pub procs: Vec<SeedProc>,
+}
+
+/// How the line in `status.json` `reasons` about [`SeedGaps`] starts.
+pub const GAP_REASON: &str = "running processes were not all seeded";
+
+/// Where a running process may have been left without the tags it should
+/// have, so that a gap is reported and not silent.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SeedGaps {
+    /// Alive, and what it is or what it runs could not be read.
+    pub unreadable: u64,
+    /// Untagged, with an ancestor that exited before it was read.
+    pub unresolved: u64,
+    /// The kernel refused the value.
+    pub unwritten: u64,
+    /// Forks the kernel had no room to record.
+    pub forks_lost: u64,
+    /// New untagged processes still turned up when seeding had to stop.
+    pub incomplete: bool,
+    /// No procfs of its own: `/proc` was read, which root can mount over.
+    pub shared_proc: bool,
+    /// Why nothing was seeded at all.
+    pub failed: Option<String>,
+}
+
+impl SeedGaps {
+    /// One line for the status file and the coverage event; `None` without
+    /// a gap.
+    pub fn reason(&self) -> Option<String> {
+        let mut parts: Vec<String> = [
+            (self.unreadable, "could not be read"),
+            (self.unresolved, "had an ancestor that exited unread"),
+            (self.unwritten, "could not be written"),
+            (self.forks_lost, "forks were not recorded"),
+        ]
+        .into_iter()
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, what)| format!("{n} {what}"))
+        .collect();
+        if self.incomplete {
+            parts.push("stopped while untagged processes still turned up".into());
+        }
+        if self.shared_proc {
+            parts.push("read through /proc, which root can mount over".into());
+        }
+        parts.extend(self.failed.clone());
+        (!parts.is_empty()).then(|| format!("{GAP_REASON}: {}", parts.join("; ")))
+    }
 }
 
 const EMPTY: TaskLineage = TaskLineage {
@@ -149,6 +216,30 @@ pub fn is_empty(l: &TaskLineage) -> bool {
     l.tags | l.child_tags | l.orphan_of == 0
 }
 
+/// What a process forked from `pr` starts with, and where each tag is from.
+fn inherited(pr: &SeedRecord) -> (TaskLineage, Vec<SeedOrigin>) {
+    let pl = &pr.lineage;
+    let mut l = *pl;
+    l.tags = pl.tags | pl.child_tags;
+    let mut origins = Vec::new();
+    for bit in bits(l.tags | l.child_tags) {
+        let o = if pl.tags & bit != 0 {
+            pr.origin(bit).copied()
+        } else {
+            None
+        };
+        // A tag the parent hands on through child_tags names the
+        // parent (its exec matched the entry).
+        origins.push(o.unwrap_or(SeedOrigin {
+            tag: bit,
+            tgid: pr.tgid,
+            start_ticks: pr.start_ticks,
+            catalogue_id: pr.catalogue_id,
+        }));
+    }
+    (l, origins)
+}
+
 /// The lineage the kernel would hold for `p`, given its parent's record
 /// (`None` for an untagged or unknown parent). `ns_per_tick` converts
 /// `start_ticks` into the session's `root_start_ns`.
@@ -158,28 +249,7 @@ pub fn compute(
     resolved: &ResolvedCatalogue,
     ns_per_tick: u64,
 ) -> SeedRecord {
-    let mut l = EMPTY;
-    let mut origins = Vec::new();
-    if let Some(pr) = parent {
-        let pl = &pr.lineage;
-        l = *pl;
-        l.tags = pl.tags | pl.child_tags;
-        for bit in bits(l.tags | l.child_tags) {
-            let o = if pl.tags & bit != 0 {
-                pr.origin(bit).copied()
-            } else {
-                None
-            };
-            // A tag the parent hands on through child_tags names the
-            // parent (its exec matched the entry).
-            origins.push(o.unwrap_or(SeedOrigin {
-                tag: bit,
-                tgid: pr.tgid,
-                start_ticks: pr.start_ticks,
-                catalogue_id: pr.catalogue_id,
-            }));
-        }
-    }
+    let (mut l, mut origins) = parent.map_or((EMPTY, Vec::new()), inherited);
     l.parent_tgid_at_fork = p.ppid;
 
     let argv: Vec<&[u8]> = p.argv.iter().map(Vec::as_slice).collect();
@@ -287,11 +357,6 @@ fn bits(t: u32) -> impl Iterator<Item = u32> {
     (0..32).map(|i| 1u32 << i).filter(move |b| t & b != 0)
 }
 
-/// Sorts by start time, then tgid, so parents come before children.
-pub fn sort_by_start(v: &mut [ProcInfo]) {
-    v.sort_by_key(|p| (p.start_ticks, p.tgid));
-}
-
 /// Clock ticks per second (`_SC_CLK_TCK`) as nanoseconds per tick.
 pub fn ns_per_tick() -> u64 {
     // SAFETY: `sysconf` has no preconditions.
@@ -302,65 +367,10 @@ pub fn ns_per_tick() -> u64 {
         .map_or(10_000_000, |h| 1_000_000_000 / h)
 }
 
-/// `ppid` (field 4) and `starttime` (field 22) from `/proc/<pid>/stat`.
-fn stat_fields(pid: u32) -> Option<(u32, u64)> {
-    let stat = read_stat(pid).ok()?;
-    let rest = &stat[stat.rfind(')')? + 1..];
-    let ppid = rest.split_ascii_whitespace().nth(1)?.parse().ok()?;
-    Some((ppid, stat_start_ticks(&stat)?))
-}
-
-/// Reads one process; `None` if it vanished or is a kernel thread.
-fn read_proc(pid: u32, mounts: &Mounts) -> Option<ProcInfo> {
-    let (ppid, start_ticks) = stat_fields(pid)?;
-    let exe_path = Path::new("/proc").join(pid.to_string()).join("exe");
-    let link = fs::read_link(&exe_path).ok()?;
-    let name = link
-        .file_name()
-        .map(|n| n.as_encoded_bytes().to_vec())
-        .unwrap_or_default();
-    let name = name
-        .strip_suffix(b" (deleted)")
-        .map(<[u8]>::to_vec)
-        .unwrap_or(name);
-    let path = link.as_os_str().as_encoded_bytes();
-    let path = path.strip_suffix(b" (deleted)").unwrap_or(path).to_vec();
-    let exe = mounts.inode_key_for(&exe_path).ok();
-    let cmdline = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
-    let mut argv: Vec<Vec<u8>> = cmdline.split(|&b| b == 0).map(<[u8]>::to_vec).collect();
-    if argv.last().is_some_and(Vec::is_empty) {
-        argv.pop();
-    }
-    let cgroup = fs::read(format!("/proc/{pid}/cgroup"))
-        .ok()
-        .and_then(|c| unified_cgroup(&c).map(<[u8]>::to_vec))
-        .unwrap_or_default();
-    Some(ProcInfo {
-        tgid: pid,
-        ppid,
-        start_ticks,
-        exe,
-        exe_name: name,
-        exe_path: path,
-        argv,
-        cgroup,
-    })
-}
-
 /// The cgroup v2 path in `/proc/<pid>/cgroup` text: the `0::` line's.
 fn unified_cgroup(text: &[u8]) -> Option<&[u8]> {
     text.split(|&b| b == b'\n')
         .find_map(|line| line.strip_prefix(b"0::"))
-}
-
-fn list_procs(mounts: &Mounts) -> io::Result<Vec<ProcInfo>> {
-    let mut v: Vec<ProcInfo> = fs::read_dir("/proc")?
-        .filter_map(Result::ok)
-        .filter_map(|d| d.file_name().to_str()?.parse::<u32>().ok())
-        .filter_map(|pid| read_proc(pid, mounts))
-        .collect();
-    sort_by_start(&mut v);
-    Ok(v)
 }
 
 fn pidfd_open(pid: u32) -> io::Result<OwnedFd> {
@@ -377,40 +387,8 @@ fn pidfd_open(pid: u32) -> io::Result<OwnedFd> {
 pub struct SeedMaps<'a> {
     pub task: &'a TaskStorageMap,
     pub by_tgid: &'a mut BpfHashMap<MapData, u32, TaskLineage>,
-}
-
-/// Writes `rec` for `p` unless the kernel already has a value, which then
-/// replaces `rec.lineage`. True when this call wrote it.
-fn store(maps: &mut SeedMaps<'_>, p: &ProcInfo, rec: &mut SeedRecord) -> bool {
-    let Ok(pidfd) = pidfd_open(p.tgid) else {
-        return false;
-    };
-    // The pidfd names whatever has this pid now: make sure it is still the
-    // process that was read.
-    if stat_fields(p.tgid).map(|f| f.1) != Some(p.start_ticks) {
-        return false;
-    }
-    let fd = pidfd.as_fd().as_raw_fd();
-    match maps.task.insert_with(fd, &rec.lineage, BPF_NOEXIST) {
-        Ok(()) => {
-            if let Err(e) = maps.by_tgid.insert(&p.tgid, &rec.lineage, BPF_NOEXIST)
-                && !matches!(&e, aya::maps::MapError::SyscallError(s) if s.io_error.raw_os_error() == Some(libc::EEXIST))
-            {
-                log::warn!("seed: mirroring {}: {e}", p.tgid);
-            }
-            true
-        }
-        Err(e) if e.raw_os_error() == Some(libc::EEXIST) => {
-            if let Ok(Some(k)) = maps.task.get(fd) {
-                rec.lineage = k;
-            }
-            false
-        }
-        Err(e) => {
-            log::debug!("seed: {}: {e}", p.tgid);
-            false
-        }
-    }
+    /// `SEED_FORKS`, which seeding empties.
+    pub forks: &'a mut BpfHashMap<MapData, SessionRef, [SessionRef; 2]>,
 }
 
 /// A correction to one `LINEAGE_BY_TGID` row (see [`mirror_fixes`]).
@@ -479,43 +457,65 @@ pub fn reconcile_mirror(
     (removed, rewritten)
 }
 
+/// Empties `SEED_FORKS` and has the fork program fill it, until
+/// [`stop_recording`]. The core programs must be attached: a recorded
+/// process is one whose every exec they see.
+pub fn record_forks(ebpf: &mut Ebpf) -> Result<(), String> {
+    let map = ebpf.map_mut(maps::SEED_FORKS);
+    let map = map.ok_or_else(|| format!("{} missing", maps::SEED_FORKS))?;
+    let mut forks: BpfHashMap<_, SessionRef, [SessionRef; 2]> =
+        BpfHashMap::try_from(map).map_err(|e| e.to_string())?;
+    // Of an earlier start that did not get to the end of seeding.
+    let old: Vec<SessionRef> = forks.keys().filter_map(Result::ok).collect();
+    for child in &old {
+        let _ = forks.remove(child);
+    }
+    let mut ctl = ctl_map(ebpf)?;
+    ctl.set(seed_ctl::LOST, &0, 0)
+        .and_then(|()| ctl.set(seed_ctl::ON, &1, 0))
+        .map_err(|e| e.to_string())
+}
+
+/// Ends [`record_forks`]; the number of forks that were not recorded.
+pub fn stop_recording(ebpf: &mut Ebpf) -> Result<u64, String> {
+    let mut ctl = ctl_map(ebpf)?;
+    ctl.set(seed_ctl::ON, &0, 0)
+        .and_then(|()| ctl.get(&seed_ctl::LOST, 0))
+        .map_err(|e| e.to_string())
+}
+
+fn ctl_map(ebpf: &mut Ebpf) -> Result<Array<&mut MapData, u64>, String> {
+    let map = ebpf.map_mut(maps::SEED_CTL);
+    let map = map.ok_or_else(|| format!("{} missing", maps::SEED_CTL))?;
+    Array::try_from(map).map_err(|e| e.to_string())
+}
+
+/// When seeding gives up on a tree that forks faster than it can be tagged.
+/// The daemon beats its heartbeat again only after the start, and the
+/// watchdog waits `heartbeat_timeout_s` (30 s by default) for that.
+const LIMIT: Limit = Limit {
+    rounds: 1000,
+    time: Duration::from_secs(2),
+};
+
 /// Seeds every running process (see the module docs).
 pub fn seed_existing(
     maps: &mut SeedMaps<'_>,
     resolved: &ResolvedCatalogue,
 ) -> io::Result<SeedStats> {
-    let mounts = Mounts::read()?;
     let npt = ns_per_tick();
-    let mut stats = SeedStats::default();
-    let mut done: HashMap<u32, SeedRecord> = HashMap::new();
-    let mut seen: HashSet<u32> = HashSet::new();
-    for pass in 0..2 {
-        for p in list_procs(&mounts)? {
-            if !seen.insert(p.tgid) {
-                continue;
-            }
-            let parent = done.get(&p.ppid).filter(|r| r.start_ticks <= p.start_ticks);
-            stats.procs.push(SeedProc {
-                tgid: p.tgid,
-                ppid: p.ppid,
-                start_ticks: p.start_ticks,
-                executable: String::from_utf8_lossy(&p.exe_path).into_owned(),
-            });
-            let mut rec = compute(&p, parent, resolved, npt);
-            if is_empty(&rec.lineage) {
-                continue;
-            }
-            if store(maps, &p, &mut rec) {
-                if pass == 0 {
-                    stats.seeded += 1;
-                } else {
-                    stats.fixups += 1;
-                }
-            }
-            done.insert(p.tgid, rec);
+    let (proc, shared) = match Procfs::detached() {
+        Ok(own) => (own, false),
+        Err(e) => {
+            log::warn!("seed: no procfs of its own ({e}); reading /proc");
+            (Procfs::mounted()?, true)
         }
-    }
-    stats.records = done.into_values().collect();
+    };
+    let mut kernel = Kernel::new(maps, proc, npt)?;
+    let mut stats = tree::seed(&mut kernel, resolved, npt, LIMIT)?;
+    stats.gaps.unwritten += kernel.unmirrored;
+    stats.gaps.incomplete |= kernel.fork_errors();
+    stats.gaps.shared_proc = shared;
     Ok(stats)
 }
 
@@ -528,8 +528,8 @@ mod tests {
     use super::*;
     use crate::entity::process_called;
 
-    const NS: u64 = 10_000_000;
-    const AGENT_EXE: InodeKey = InodeKey { dev: 1, ino: 10 };
+    pub(super) const NS: u64 = 10_000_000;
+    pub(super) const AGENT_EXE: InodeKey = InodeKey { dev: 1, ino: 10 };
     const NODE_EXE: InodeKey = InodeKey { dev: 1, ino: 11 };
     const PM_EXE: InodeKey = InodeKey { dev: 1, ino: 12 };
 
@@ -545,7 +545,7 @@ mod tests {
     /// agent (id 1, exe, AGENT); node interpreter (id 0); "cli.js" under
     /// node (id 2, AGENT); lt-pm (id 3, gated: PKG_INSTALL for `install`);
     /// basename build-script-build (id 4, PKG_INSTALL).
-    fn catalogue() -> ResolvedCatalogue {
+    pub(super) fn catalogue() -> ResolvedCatalogue {
         let mut c = ResolvedCatalogue {
             inode: BTreeMap::from([
                 (AGENT_EXE, (entry(1, tags::AGENT, 0, 0), "/a".into())),
@@ -925,27 +925,14 @@ mod tests {
         assert_eq!(a.lineage.tags, tags::PKG_INSTALL | tags::AGENT);
     }
 
-    #[test]
-    fn proc_order_puts_parents_first() {
-        let mut v = vec![
-            proc_(30, 20, None, "c", &[]),
-            proc_(20, 1, None, "b", &[]),
-            proc_(25, 1, None, "x", &[]),
-        ];
-        v[0].start_ticks = 300;
-        v[1].start_ticks = 100;
-        v[2].start_ticks = 100;
-        sort_by_start(&mut v);
-        assert_eq!(v.iter().map(|p| p.tgid).collect::<Vec<_>>(), [20, 25, 30]);
-    }
-
     /// Whether a running process called `name` is in the list to seed.
     fn listed(name: &[u8]) -> bool {
         let c = process_called(name);
-        list_procs(&Mounts::read().unwrap())
+        kernel::list(&Procfs::mounted().unwrap())
             .unwrap()
+            .procs
             .iter()
-            .any(|p| p.tgid == c.0.id())
+            .any(|(id, _)| id.tgid == c.0.id())
     }
 
     #[test]

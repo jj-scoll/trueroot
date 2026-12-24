@@ -2242,3 +2242,39 @@ mod response {
         );
     }
 }
+
+/// A start that could not seed every running process leaves some of them
+/// without their tags until they exec: `degraded`, with the reason.
+#[test]
+fn a_seeding_gap_reads_degraded() {
+    use trueroot::coverage::{Enforce, snapshot_from_status};
+    use trueroot::seed::SeedGaps;
+    use trueroot::status::{Status, StoreStatus};
+    let first = |gaps: SeedGaps| {
+        let status = Status {
+            tier: "T2".into(),
+            reasons: gaps.reason().into_iter().collect(),
+            store: StoreStatus {
+                open: true,
+                ..StoreStatus::default()
+            },
+            ..Status::default()
+        };
+        let (mut t, _clock) = tracker();
+        t.tick(snapshot_from_status(&status, (0, 0), vec![], Enforce::Off))
+            .expect("the first tick emits")
+    };
+    let e = first(SeedGaps {
+        unreadable: 2,
+        ..SeedGaps::default()
+    });
+    assert_eq!(cov(&e).status, CoverageStatus::Degraded);
+    assert_eq!(
+        cov(&e).tier_reasons,
+        ["running processes were not all seeded: 2 could not be read"]
+    );
+    assert_ne!(
+        cov(&first(SeedGaps::default())).status,
+        CoverageStatus::Degraded
+    );
+}
