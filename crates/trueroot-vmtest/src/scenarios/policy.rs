@@ -59,15 +59,16 @@ pub const SCENARIOS: &[Scenario] = &[
         plan_predicts_enforced_denials,
     ),
     s(
-        "policy_alert_lost_in_full_ring_tags_kept",
+        "policy_alert_survives_full_ring_tags_kept",
         &[],
-        policy_alert_lost_in_full_ring_tags_kept,
+        policy_alert_survives_full_ring_tags_kept,
     ),
     s(
         "policy_deny_holds_in_full_ring",
         T2_LEGS,
         policy_deny_holds_in_full_ring,
     ),
+    s("alert_overflow_is_counted", &[], alert_overflow_is_counted),
     s(
         "policy_alert_survives_full_queue",
         &[],
@@ -758,11 +759,11 @@ fn k1_denials_continue_after_sigkill(ctx: &Ctx) -> Result<()> {
 }
 
 /// A ring small enough to fill in a few hundred execs.
-const SMALL_RING: &str = "ringbuf_bytes = 65536\ncoverage_interval_s = 3600\n";
+pub(super) const SMALL_RING: &str = "ringbuf_bytes = 65536\ncoverage_interval_s = 3600\n";
 /// How long the ring is not read in the full-ring scenarios. The flood and
 /// the opens that must meet a full ring happen within it.
-const RING_PAUSE: Duration = Duration::from_secs(20);
-const RING_PAUSE_ARGS: &[&str] = &["--test-pause-consumer-ms", "20000"];
+pub(super) const RING_PAUSE: Duration = Duration::from_secs(20);
+pub(super) const RING_PAUSE_ARGS: &[&str] = &["--test-pause-consumer-ms", "20000"];
 
 fn dropped(status: &serde_json::Value, kind: &str) -> u64 {
     status["drops"][kind].as_u64().unwrap_or(0)
@@ -771,7 +772,7 @@ fn dropped(status: &serde_json::Value, kind: &str) -> u64 {
 /// Floods execs into the unread ring until it refuses an exit record too.
 /// Nothing leaves the ring while it is not read, so from then on it has no
 /// room for an exit record (120 bytes), nor for a policy match (960).
-fn fill_ring(ctx: &Ctx) -> Result<()> {
+pub(super) fn fill_ring(ctx: &Ctx) -> Result<()> {
     let full = |s: &serde_json::Value| dropped(s, "exec") > 0 && dropped(s, "exit") > 0;
     let ran = super::coverage::flood(|| ctx.status_json().is_ok_and(|s| full(&s)))?;
     let s = ctx.status_json()?;
@@ -785,30 +786,36 @@ fn fill_ring(ctx: &Ctx) -> Result<()> {
     Ok(())
 }
 
-/// Waits until `status.json` counts a refused policy match.
-fn match_refused(ctx: &Ctx) -> Result<u64> {
-    let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
-        let s = ctx.status_json()?;
-        let n = dropped(&s, "policy_match");
-        if n > 0 {
-            println!("after the open: drops {}", s["drops"]);
-            return Ok(n);
-        }
-        ensure!(
-            Instant::now() < deadline,
-            "no refused policy match: drops {}",
-            s["drops"]
-        );
-        sleep(Duration::from_millis(100));
-    }
+/// `pid`'s own exec was refused, so `EVENTS` was full when it started. Call
+/// it once a later record has arrived.
+pub(super) fn exec_was_refused(ctx: &Ctx, pid: u32) -> Result<()> {
+    let execs = ctx.events_matching(|e| {
+        e.event.action == "exec" && e.process.as_ref().is_some_and(|p| p.pid == pid)
+    });
+    ensure!(
+        execs.is_empty(),
+        "the exec of {pid} was recorded, so the ring was not full: {}",
+        show(&execs[0])
+    );
+    Ok(())
 }
 
-/// An alert raised while the ring is full is lost, and the loss is counted
-/// and degrades coverage. The tags are not lost with the records: an agent
-/// whose own exec was refused is still `AGENT` once the ring is read again,
-/// and its next open is reported.
-fn policy_alert_lost_in_full_ring_tags_kept(ctx: &Ctx) -> Result<()> {
+/// Neither an alert nor a sequence was lost.
+fn no_alert_lost(ctx: &Ctx) -> Result<()> {
+    let s = ctx.status_json()?;
+    ensure!(
+        s["drops"]["policy_match"].as_u64() == Some(0) && s["drops"]["seq_gap"].as_u64() == Some(0),
+        "want no lost alert and no gap: drops {}",
+        s["drops"]
+    );
+    Ok(())
+}
+
+/// An alert raised while the ring is full is still delivered, through the
+/// overflow ring; what is lost is telemetry. The tags are not lost with the
+/// records either: an agent whose own exec was refused is still `AGENT` once
+/// the ring is read again, and its next open is reported too.
+fn policy_alert_survives_full_ring_tags_kept(ctx: &Ctx) -> Result<()> {
     use std::io::{BufRead, BufReader, Write};
     let d = begin_with(ctx, SMALL_RING, None, RING_PAUSE_ARGS)?;
     let ready = Instant::now();
@@ -828,12 +835,7 @@ fn policy_alert_lost_in_full_ring_tags_kept(ctx: &Ctx) -> Result<()> {
     let mut line = String::new();
     BufReader::new(agent.stdout.take().context("no stdout")?).read_line(&mut line)?;
     ensure!(line.trim() == "opened", "the first open failed: {line:?}");
-    let refused = match_refused(ctx)?;
-    ensure!(
-        ready.elapsed() < RING_PAUSE,
-        "the pause was over before the refusal was seen: {:?}",
-        ready.elapsed()
-    );
+    in_pause(ready, RING_PAUSE)?;
 
     // An exec that arrives after the pause: the ring is being read again.
     sleep((RING_PAUSE + Duration::from_secs(2)).saturating_sub(ready.elapsed()));
@@ -845,51 +847,47 @@ fn policy_alert_lost_in_full_ring_tags_kept(ctx: &Ctx) -> Result<()> {
         EV,
     )
     .context("no exec record after the pause")?;
-    let of_agent = ctx.events_matching(|e| {
-        e.event.action == "exec" && e.process.as_ref().is_some_and(|p| p.pid == agent_pid)
-    });
-    ensure!(
-        of_agent.is_empty(),
-        "lt-agent's exec was recorded, so the check of its tags is vacuous: {}",
-        show(&of_agent[0])
-    );
+    exec_was_refused(ctx, agent_pid)?;
 
     agent.stdin.take().context("no stdin")?.write_all(b"go\n")?;
     let st = agent.wait()?;
     ensure!(st.success(), "the second open failed: {st}");
-    let e = ctx
-        .wait_event(|e| is_policy(e) && file_path(e) == Some(CANARY), EV)
-        .context("no policy event for the open after the overflow")?;
-    println!("after the overflow: {}", show(&e));
+    let deadline = Instant::now() + EV;
+    let all = loop {
+        let all = ctx.events_matching(on_canary);
+        if all.len() >= 2 || Instant::now() >= deadline {
+            break all;
+        }
+        sleep(Duration::from_millis(100));
+    };
     ensure!(
-        rule_id(&e) == Some("audit.canary")
-            && super::lineage::tags(&e).contains(&trueroot_events::Tag::Agent),
-        "want audit.canary with AGENT: {}",
-        show(&e)
-    );
-    let all = ctx.events_matching(|e| is_policy(e) && file_path(e) == Some(CANARY));
-    ensure!(
-        all.len() == 1 && refused == 1,
-        "want one of the two opens reported and one counted as refused, got {} reported and \
-         {refused} refused: {}",
+        all.len() == 2
+            && all.iter().all(|e| {
+                rule_id(e) == Some("audit.canary")
+                    && super::lineage::tags(e).contains(&trueroot_events::Tag::Agent)
+            }),
+        "want both opens reported by audit.canary with AGENT, got {}: {}",
         all.len(),
         all.iter().map(show).collect::<Vec<_>>().join("\n")
     );
+    no_alert_lost(ctx)?;
     ctx.wait_event(
         |e| {
             super::coverage::is_coverage(e)
                 && super::coverage::coverage(e).is_some_and(|c| {
-                    c.kernel_drops.policy_match == refused
+                    c.kernel_drops.exec > 0
+                        && c.kernel_drops.policy_match == 0
                         && c.status == trueroot_events::CoverageStatus::Degraded
                 })
         },
         EV,
     )
-    .context("no degraded coverage event that counts the refused match")?;
+    .context("no degraded coverage event that counts lost execs and no lost alert")?;
     end(d)
 }
 
-/// A full ring loses the record of a denial, not the denial.
+/// A full ring loses neither a denial nor its record, and past the room of
+/// both rings a denial still holds: only its record is lost, and counted.
 fn policy_deny_holds_in_full_ring(ctx: &Ctx) -> Result<()> {
     let d = begin_with(
         ctx,
@@ -897,14 +895,95 @@ fn policy_deny_holds_in_full_ring(ctx: &Ctx) -> Result<()> {
         Some(&format!("{CANARY_CLASS}{ENFORCE_POLICY}")),
         RING_PAUSE_ARGS,
     )?;
+    let ready = Instant::now();
     fill_ring(ctx)?;
-    let (_, code, err) = sh_in(AGENT, CAT_CANARY)?;
+    let (pid, code, err) = sh_in(AGENT, CAT_CANARY)?;
     println!("ring full: cat exited {code}: {}", err.trim());
     ensure!(
         code != 0 && err.contains("Permission denied"),
         "want EACCES with the ring full, cat exited {code}: {err}"
     );
-    match_refused(ctx)?;
+    // One `cat` of the canary many times over, not redirections: some shells
+    // open a refused file twice.
+    let (_, _, err) = sh_in(
+        AGENT,
+        &format!("cat $(yes {CANARY} | head -n {OPENS_PAST_ROOM}) >/dev/null; exit 0"),
+    )?;
+    let denied = err.matches("Permission denied").count();
+    ensure!(
+        denied == OPENS_PAST_ROOM,
+        "want each of {OPENS_PAST_ROOM} opens past the room of both rings denied, got {denied}"
+    );
+    in_pause(ready, RING_PAUSE)?;
+    let e = ctx
+        .wait_event(on_canary, RING_PAUSE.saturating_sub(ready.elapsed()) + EV)
+        .context("no record of the denial that met a full ring")?;
+    println!("after the pause: {}", show(&e));
+    ensure!(
+        e.event.outcome.as_deref() == Some("failure"),
+        "want the denial's record: {}",
+        show(&e)
+    );
+    exec_was_refused(ctx, pid)?;
+    let opens = 1 + OPENS_PAST_ROOM;
+    let (reported, lost) = reported_and_lost(ctx, opens, ready + RING_PAUSE + EV)?;
+    ensure!(
+        lost > 0 && reported + lost as usize == opens,
+        "want some denials past the room of both rings, and every one reported or counted: \
+         {reported} reported, {lost} counted of {opens}"
+    );
+    end(d)
+}
+
+/// How many opens of the canary were reported and how many counted as lost
+/// by both rings, once they add up to `opens` or at `deadline`.
+fn reported_and_lost(ctx: &Ctx, opens: usize, deadline: Instant) -> Result<(usize, u64)> {
+    loop {
+        let lost = dropped(&ctx.status_json()?, "policy_match");
+        let reported = ctx.events_matching(on_canary).len();
+        if reported + lost as usize >= opens || Instant::now() >= deadline {
+            println!("{opens} opens: {reported} reported, {lost} refused by both rings");
+            return Ok((reported, lost));
+        }
+        sleep(Duration::from_millis(500));
+    }
+}
+
+/// Alerts past the room of both rings are lost, and each one is counted as a
+/// lost alert: every open is either delivered or counted.
+fn alert_overflow_is_counted(ctx: &Ctx) -> Result<()> {
+    let d = begin_with(ctx, SMALL_RING, None, RING_PAUSE_ARGS)?;
+    let ready = Instant::now();
+    fill_ring(ctx)?;
+    open_in_pause(ready, RING_PAUSE, &opens_past_room())?;
+
+    let (reported, lost) = reported_and_lost(ctx, OPENS_PAST_ROOM, ready + RING_PAUSE + EV)?;
+    let s = ctx.status_json()?;
+    ensure!(
+        reported >= DELIVERED_AT_LEAST && lost > 0 && reported + lost as usize == OPENS_PAST_ROOM,
+        "want every open reported or counted, at least {DELIVERED_AT_LEAST} reported and some \
+         counted: {reported} reported, {lost} counted of {OPENS_PAST_ROOM}; drops {}",
+        s["drops"]
+    );
+    ensure!(
+        s["pipeline"]["queue_dropped_alerts"].as_u64() == Some(0)
+            && s["pipeline"]["ecs"]["dropped_rate"].as_u64() == Some(0)
+            && s["drops"]["seq_gap"].as_u64() == Some(0),
+        "want no loss after the rings and no gap: pipeline {}, drops {}",
+        s["pipeline"],
+        s["drops"]
+    );
+    ctx.wait_event(
+        |e| {
+            super::coverage::is_coverage(e)
+                && super::coverage::coverage(e).is_some_and(|c| {
+                    c.kernel_drops.policy_match == lost
+                        && c.status == trueroot_events::CoverageStatus::Degraded
+                })
+        },
+        EV,
+    )
+    .with_context(|| format!("no degraded coverage event that counts {lost} lost alerts"))?;
     end(d)
 }
 
@@ -939,19 +1018,26 @@ fn fill_queue(ctx: &Ctx) -> Result<()> {
     Ok(())
 }
 
-/// Runs `script`, which opens the canary, in lt-agent while the decoder of a
-/// daemon that was ready at `ready` still pauses. Its pid.
-fn open_in_pause(ready: Instant, script: &str) -> Result<u32> {
+/// Runs `script`, which opens the canary, in lt-agent while a daemon that
+/// was ready at `ready` still pauses. Its pid.
+fn open_in_pause(ready: Instant, pause: Duration, script: &str) -> Result<u32> {
     let (pid, code, err) = sh_in(AGENT, script)?;
-    let opened = ready.elapsed();
-    println!("lt-agent {pid} had opened the canary {opened:?} after the daemon was ready");
     ensure!(code == 0, "opening the canary exited {code}: {err}");
+    in_pause(ready, pause)?;
+    Ok(pid)
+}
+
+/// The pause of a daemon that was ready at `ready` is not over: what was
+/// done so far met a full ring or queue.
+pub(super) fn in_pause(ready: Instant, pause: Duration) -> Result<()> {
+    let took = ready.elapsed();
+    println!("done {took:?} after the daemon was ready");
     // The pause began up to a second before `ready`.
     ensure!(
-        opened + Duration::from_secs(1) < QUEUE_PAUSE,
-        "the pause was over before the canary was opened: {opened:?}"
+        took + Duration::from_secs(1) < pause,
+        "the pause was over too early: {took:?}"
     );
-    Ok(pid)
+    Ok(())
 }
 
 fn on_canary(e: &Event) -> bool {
@@ -964,7 +1050,7 @@ fn policy_alert_survives_full_queue(ctx: &Ctx) -> Result<()> {
     let d = begin_with(ctx, "coverage_interval_s = 3600\n", None, QUEUE_PAUSE_ARGS)?;
     let ready = Instant::now();
     fill_queue(ctx)?;
-    let agent_pid = open_in_pause(ready, CAT_CANARY)?;
+    let agent_pid = open_in_pause(ready, QUEUE_PAUSE, CAT_CANARY)?;
 
     let e = ctx
         .wait_event(on_canary, QUEUE_PAUSE.saturating_sub(ready.elapsed()) + EV)
@@ -1022,12 +1108,18 @@ fn policy_alert_survives_full_queue(ctx: &Ctx) -> Result<()> {
     end(d)
 }
 
-/// More opens than the reader has room for behind a full queue: 1 MiB, or
-/// 1,092 policy matches of 960 bytes.
+/// More opens than there is room for behind a full queue, or in `ALERTS`
+/// behind a full `EVENTS`: 1 MiB each, or 1,092 and 1,083 policy matches of
+/// 960 bytes.
 const OPENS_PAST_ROOM: usize = 1500;
-/// How many of them must be delivered at least: a little under the 1,092, in
+/// How many of them must be delivered at least: a little under those, in
 /// case the record grows.
 const DELIVERED_AT_LEAST: usize = 1000;
+
+/// The opens in one process, without a fork: nothing but alerts.
+fn opens_past_room() -> String {
+    format!("i=0; while [ $i -lt {OPENS_PAST_ROOM} ]; do : <{CANARY} || exit 1; i=$((i+1)); done")
+}
 
 /// Alerts past the room behind a full queue are lost, and reported as lost
 /// alerts, not as telemetry: every open is either delivered or counted.
@@ -1035,13 +1127,7 @@ fn alerts_past_the_queue_room_are_counted(ctx: &Ctx) -> Result<()> {
     let d = begin_with(ctx, "coverage_interval_s = 3600\n", None, QUEUE_PAUSE_ARGS)?;
     let ready = Instant::now();
     fill_queue(ctx)?;
-    // In one process, without a fork: nothing but alerts.
-    open_in_pause(
-        ready,
-        &format!(
-            "i=0; while [ $i -lt {OPENS_PAST_ROOM} ]; do : <{CANARY} || exit 1; i=$((i+1)); done"
-        ),
-    )?;
+    open_in_pause(ready, QUEUE_PAUSE, &opens_past_room())?;
 
     let deadline = ready + QUEUE_PAUSE + EV;
     let (reported, lost, s) = loop {

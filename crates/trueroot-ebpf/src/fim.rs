@@ -42,7 +42,7 @@ use trueroot_common::{
     drop_idx, fim_flag, fim_op, fim_watch, hook_bit,
 };
 
-use crate::events::{count_drop, fill_header, stamp_seq};
+use crate::events::{RingId, count_drop, fill_header, stamp_seq};
 use crate::lineage::{EMPTY, lineage_get};
 use crate::maps::{EVENTS, FIM_DIR, FIM_INODE, config};
 use crate::offsets::{
@@ -267,7 +267,7 @@ unsafe fn fim_record(a: &HookArgs, op: u8, hit: &Hit) {
             task as u64,
             lineage,
         );
-        stamp_seq(&raw mut (*r).hdr);
+        stamp_seq(&raw mut (*r).hdr, RingId::Events);
         (*r).op = op;
         (*r).flags = hit.flags as u8;
         (*r).depth = hit.depth as u8;

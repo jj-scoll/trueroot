@@ -107,8 +107,8 @@ pub static EVENTS: RingBuf<EventHeader, { 8 << 20 }> = RingBuf::new();
 #[btf_map]
 pub static DROPS: PerCpuArray<u64, { drop_idx::LEN as usize }> = PerCpuArray::new();
 
-/// `SEQ[0]`, per CPU: records this CPU stamped with a ring sequence (EDR
-/// item 4). Incremented only after a successful reserve, so a gap in what
+/// `SEQ[0]`, per CPU: records in `EVENTS` this CPU stamped with a ring
+/// sequence (EDR item 4). Incremented only after a successful reserve, so a gap in what
 /// userspace receives is a record reserved and never delivered.
 #[btf_map]
 pub static SEQ: PerCpuArray<u64, 1> = PerCpuArray::new();
