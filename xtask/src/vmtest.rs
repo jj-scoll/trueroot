@@ -239,8 +239,8 @@ pub fn timing_report(leg: &str, shards: &[Timings], top: usize) -> String {
 /// (`enable_bpf_lsm_ubuntu` compares against it).
 const LSM_ORIG: &str = "/var/lib/trueroot-test/lsm.orig";
 const GUEST_STAGING: &str = "/tmp/trueroot-stage";
-/// A `trueroot` built from an earlier commit (x86_64 musl, as `cargo
-/// zigbuild` makes it), installed in the guest as [`GUEST_PREV_BIN`] for the
+/// The `trueroot` of an earlier release (x86_64 musl, as `cargo zigbuild`
+/// makes it), installed in the guest as [`GUEST_PREV_BIN`] for the
 /// by-name-only scenario `upgrade_over_prev_pins`.
 const PREV_BIN_ENV: &str = "TRUEROOT_VMTEST_PREV_BIN";
 const GUEST_PREV_BIN: &str = "/usr/local/bin/trueroot-prev";
