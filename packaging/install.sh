@@ -4,7 +4,9 @@
 # starts the daemon if it is stopped and checks its health.
 #
 # usage: install.sh [--expect-tier T2|T1|T0] [--config FILE]
-#   --expect-tier  the lowest tier that counts as healthy (default T1)
+#   --expect-tier  the lowest tier that counts as healthy. Default: T2 if the
+#                  installed version is at T2, which can block, or was when it
+#                  last started, else T1
 #   --config       install FILE as /etc/trueroot/config.toml, unless the
 #                  host has one: an existing config is never overwritten.
 #                  profiles/ in the archive has some
@@ -22,6 +24,11 @@
 # The new version must come up healthy within 60 s and stay so for 15 s
 # with no restart. If it does not, the previous binary, units and packs are
 # put back; on a first install, trueroot is removed again (event data is kept).
+# The same happens if the new version refuses the host's policy and the one
+# before it takes it. If that one refuses it too, or that is not known, the log
+# says so and the install goes on. So it does for a policy that is in force
+# without some of its objects, and for a policy file of the host that does not
+# fit the kernel maps.
 #
 # Ctrl-C or SIGTERM once files are being replaced also puts the previous
 # version back. A dropped SSH session does not stop the run: it goes on to
@@ -61,18 +68,19 @@ usage() {
 	exit 64
 }
 
-TIER=T1
+TIER=""
 CONFIG=""
 while [ $# -gt 0 ]; do
 	[ $# -ge 2 ] || usage
 	case $1 in
-	--expect-tier) TIER=$2 ;;
+	--expect-tier)
+		case $2 in T2 | T1 | T0) TIER=$2 ;; *) usage ;; esac
+		;;
 	--config) CONFIG=$2 ;;
 	*) usage ;;
 	esac
 	shift 2
 done
-case $TIER in T2 | T1 | T0) ;; *) usage ;; esac
 
 HERE=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 # Tests only: a directory that stands in for /.
@@ -89,7 +97,8 @@ MARK=installed-by-trueroot
 # The user's packs that made way for shipped ones.
 REPLACED=$SIGMA_DIR.replaced
 # This script's own state:
-#   previous/        the binary, units and Sigma rules before the last change
+#   previous/        the binary, units and Sigma rules before the last change,
+#                    and what ask_host found (before)
 #   pending          a change was started and has not passed the health gate
 #   new-config.toml  a copy of the config that change installed
 #   set-aside        the user's packs that change moved, the last one first:
@@ -302,10 +311,63 @@ put_pack() { # <dir> <pack>
 	! present "$NEW_PACK" || mv "$NEW_PACK" "$SIGMA_DIR/$2"
 }
 
+# From `status --json`, which has one key per line; nothing if no daemon runs.
+status_tier() {
+	sed -n 's/^    "tier": "\(T[0-2]\)",\{0,1\}$/\1/p'
+}
+policy_error() {
+	sed -n 's/^      "last_error": "\(.*\)",\{0,1\}$/\1/p'
+}
+# true or false: whether the policy asked for is not in force. Nothing from a
+# version that does not say.
+policy_rejected() {
+	sed -n 's/^      "rejected": \([a-z]*\),\{0,1\}$/\1/p'
+}
+
+# The tier in the record that the daemon's last start left. It counts only if
+# that start was of the installed binary (the record is newer than it), since
+# this boot and on this kernel.
+last_tier() { # <state directory>
+	boot=$(sed -n 's/^btime //p' /proc/stat)
+	[ -n "$boot" ] &&
+		[ -n "$(find "$1/last-probe.json" -newermc "$BIN" -newermt "@$boot" 2>/dev/null)" ] &&
+		grep -q -x -F "  \"kernel_release\": \"$(uname -r)\"," "$1/last-probe.json" || return 0
+	sed -n 's/^  "tier": "\(T[0-2]\)"$/\1/p' "$1/last-probe.json"
+}
+
+# What the installed version gives the host:
+#   had   its tier, or unknown
+#   took  whether it takes the host's policy as that is now: yes, no or unknown
+# Both are none if no version is installed.
+ask_host() {
+	had=none
+	took=none
+	[ -e "$BIN" ] || return 0
+	state=$(sed -n "s/^[[:space:]]*state_dir[[:space:]]*=[[:space:]]*[\"']\([^\"']*\).*/\1/p" "$ETC_CONFIG" 2>/dev/null | head -n 1)
+	state=$ROOT${state:-/var/lib/trueroot}
+	now=$(timeout 10 "$BIN" status --json 2>/dev/null || :)
+	had=$(printf '%s\n' "$now" | status_tier)
+	took=unknown
+	if [ -e "$state/policy/active.toml" ]; then
+		code=0
+		timeout 60 "$BIN" policy check "$state/policy/active.toml" >/dev/null 2>&1 || code=$?
+		case $code in 0) took=yes ;; 2) took=no ;; esac
+	elif [ -n "$had" ]; then # the shipped one, if it is in force
+		case $(printf '%s\n' "$now" | policy_error) in
+		"" | *": applied with excluded objects: "* | *": applied with objects left out: "* | \
+			*": egress rules not applied: "*) took=yes ;;
+		esac
+	fi
+	[ -n "$had" ] || had=$(last_tier "$state")
+	had=${had:-unknown}
+}
+
 # 3. Back up. A killed run leaves PENDING: what is installed is then
 # unverified, so the backup that run made is the one to keep.
+ask_host
 back_up() {
-	rm -rf "${PREV:?}.new" && mkdir "$PREV.new" || return 1
+	rm -rf "${PREV:?}.new" && mkdir "$PREV.new" &&
+		echo "$had $took" >"$PREV.new/before" || return 1
 	if [ -e "$BIN" ]; then
 		cp -p "$BIN" "$PREV.new/trueroot" || return 1
 		for u in $UNITS; do
@@ -325,12 +387,32 @@ trap '' HUP
 trap 'stop=1' INT TERM
 if [ -e "$PENDING" ]; then
 	log "an earlier install did not finish; keeping its backup"
+	if [ -e "$PREV/before" ]; then
+		read -r had took <"$PREV/before" || { # cut short by a power loss
+			had=unknown
+			took=unknown
+		}
+	elif ! cmp -s "$BIN" "$PREV/trueroot"; then
+		# An older script's run, and the version it left has answered.
+		had=unknown
+		took=unknown
+	fi
 	changed=1
 elif [ "$changed" = 1 ]; then
 	back_up || {
 		rm -f "${PENDING:?}"
 		refuse "cannot back up the installed version to $STATE"
 	}
+fi
+
+if [ -z "$TIER" ]; then
+	TIER=T1
+	if [ "$had" = T2 ]; then
+		TIER=T2
+		log "the host had T2, so the new version must reach it; --expect-tier T1 accepts one that cannot block"
+	elif [ "$had" = unknown ]; then
+		log "the tier the host had is unknown (no daemon reports one, and there is no record of a start of it since the boot), so T1 is enough; if it must block, use --expect-tier T2"
+	fi
 fi
 
 # The functions below run as conditions, where `set -e` is off: each step
@@ -398,12 +480,14 @@ status_json_healthy() {
 		}'
 }
 
+# `status` also fails for a policy that is not in force. That is for
+# policy_kept to judge, so the rest is then read from the JSON.
 healthy() {
 	if timeout 10 "$BIN" status --help 2>/dev/null | grep -q -e --expect-tier; then
-		timeout 10 "$BIN" status --expect-tier "$TIER" >/dev/null 2>&1
-	else
-		status_json_healthy
+		timeout 10 "$BIN" status --expect-tier "$TIER" >/dev/null 2>&1 && return 0
+		[ "$(timeout 10 "$BIN" status --json 2>/dev/null | policy_rejected)" = true ] || return 1
 	fi
+	status_json_healthy
 }
 
 restarts() { systemctl show -p NRestarts --value trueroot.service; }
@@ -423,6 +507,59 @@ wait_healthy() {
 		i=$((i + 1))
 	done
 	[ "$(restarts)" = "$n" ]
+}
+
+# The host's own policy does not fit the kernel maps, which `policy check` of
+# an older version does not see. The error of a shipped one names another file.
+does_not_fit() {
+	case $error in
+	*"active.toml: policy map insert failed"* | *"active.toml: "*" rows of the kernel map "*) ;;
+	*) return 1 ;;
+	esac
+}
+
+# Logs the policy's error, if there is one, and sets `rejected`. Fails if the
+# status cannot be read.
+say_policy() {
+	now=$(timeout 10 "$BIN" status --json 2>/dev/null || :)
+	[ -n "$(printf '%s\n' "$now" | status_tier)" ] || return 1
+	rejected=$(printf '%s\n' "$now" | policy_rejected)
+	error=$(printf '%s\n' "$now" | policy_error)
+	[ -n "$error" ] || return 0
+	log "policy error: $error"
+	case $rejected in
+	true)
+		if does_not_fit; then
+			log "that policy is not in force: it does not fit the kernel maps"
+		else
+			log "that policy is not in force; test the file with: trueroot policy check FILE"
+		fi
+		;;
+	false) log "the policy is in force, but not all of it" ;;
+	*) log "this version does not say whether the policy is in force" ;;
+	esac
+}
+
+# Fails if the new version refuses a policy that the one before it takes.
+policy_kept() {
+	say_policy || {
+		why="its status could not be read"
+		return 1
+	}
+	[ -z "$stop" ] || return 1
+	[ "$rejected" = true ] && [ "$changed" = 1 ] || return 0
+	if does_not_fit; then
+		log "another version would most likely reject it too, so the install goes on"
+		return 0
+	fi
+	case $took in
+	yes)
+		why="it refuses the policy, which the version before it takes"
+		return 1
+		;;
+	no) log "the version before refuses it too, so this upgrade is not the cause" ;;
+	unknown) log "whether the version before takes it is not known" ;;
+	esac
 }
 
 # The copies in PREV are for shipped packs. The user's come back from where
@@ -461,11 +598,12 @@ put_previous() {
 }
 
 # 4. Replace, start and check.
+why=""
 log "installing $version; it must be healthy at $TIER or better"
 if [ "$changed" = 1 ]; then
-	replace && activate restart && wait_healthy && ok=1 || ok=0
+	replace && activate restart && wait_healthy && policy_kept && ok=1 || ok=0
 else
-	activate start && wait_healthy && ok=1 || ok=0
+	activate start && wait_healthy && policy_kept && ok=1 || ok=0
 fi
 if [ "$ok" = 1 ]; then
 	trap '' INT TERM # a verdict is a verdict
@@ -476,6 +614,8 @@ if [ "$ok" = 1 ]; then
 fi
 if [ -n "$stop" ]; then
 	log "interrupted before $version was healthy"
+elif [ -n "$why" ]; then
+	log "$version is not accepted: $why"
 else
 	log "$version is not healthy at $TIER (60 s to come up, then 15 s with no restart)"
 	timeout 10 "$BIN" status --json >&2 || true
@@ -516,6 +656,7 @@ put_previous || {
 }
 [ "$units" = 1 ] || log "the units could not all be put back (full disk?)"
 if activate restart && wait_healthy; then
+	say_policy || log "its status could not be read, so whether it has a policy error is not known"
 	if [ "$packs$units" != 11 ]; then
 		log "the previous version is back and healthy: $("$BIN" --version), but not all its units and Sigma packs are; copies are in $PREV. Make space and run install.sh again"
 		exit 3

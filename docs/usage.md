@@ -37,6 +37,19 @@ the Sigma rule packs, starts the daemon and waits until it is healthy:
 ./install.sh [--expect-tier T2|T1|T0] [--config FILE]
 ```
 
+`--expect-tier` is the lowest [tier](requirements.md) that counts as healthy.
+Without it, that is T1, which cannot block. On an upgrade it is T2 if the
+installed version has T2, or had it when it last started since the boot. If
+neither is known, the script says so. To accept an upgrade that can no longer
+block, pass `--expect-tier T1`.
+
+The script also logs `policy error:` and the error if the daemon reports one.
+If the new version refuses a policy that the installed version takes, the
+upgrade counts as failed. If both refuse it, or it does not fit the kernel
+maps, the install goes on: repair the file, as after a reboot no policy is in
+force. A policy that is in force
+without some of its objects never fails an install.
+
 For a server, use the profile in the archive. It turns on Sigma detection,
 file integrity, the antivirus and the forward feed, and blocks nothing; its
 comments explain each value:
@@ -103,6 +116,45 @@ services.trueroot.enable = true;
 
 It writes `services.trueroot.settings` to `/etc/trueroot/config.toml`.
 
+### Go back to the previous version
+
+A failed upgrade is undone by itself. To go back later, install the older
+archive over the newer version. Do not uninstall first. The config, the policy
+and the event data stay. From v0.1.0-rc.3 to v0.1.0-rc.2:
+
+1. Download, verify and unpack the rc.2 archive as above.
+2. If the host has a policy of its own, test it as root with the rc.2 binary
+   from the unpacked directory:
+
+   ```sh
+   ./trueroot policy check /var/lib/trueroot/policy/active.toml
+   ```
+
+   rc.2 refuses `names` that start with `/`, such as `/enforce`. Take them out
+   of a copy, test the copy the same way, and load it with
+   `trueroot policy apply` while rc.3 still runs. Without this step rc.2
+   starts, but after a reboot no policy is in force.
+3. Run rc.2's `./install.sh --expect-tier T2` on a host that must block. Without
+   the option, rc.2's script also accepts T1.
+4. Run `trueroot status`; rc.2's script does not check the policy. The
+   `policy:` line must end in `last error: none`, or in an error with
+   `applied with excluded objects`: then the policy is in force without the
+   objects it names.
+
+What you lose:
+
+- The fixes and the kernel setting rules of rc.3.
+- Part of the daemon's own protection: rc.2 does not guard its run directory,
+  its event feeds or its cgroup, and does not refuse signals that the kernel
+  sends it for a file. Its watchdog does not thaw a frozen cgroup.
+- rc.2 cannot read stored events with `lineage.effective: "excepted"`:
+  `trueroot explain` fails on them, and `trueroot plan` calls its evidence
+  incomplete while they are in its window.
+- The network counters in `trueroot status` start again at 0.
+- Alerts that rc.3 had not yet read from its second ring buffer are not read.
+- A file that rc.3 quarantined and whose path is not valid UTF-8 is restored
+  under a changed name. Restore it before you go back.
+
 ## Commands
 
 Every subcommand of `trueroot --help`. Run `trueroot <command> --help` for
@@ -131,7 +183,9 @@ options and exit codes.
 `sudo trueroot status` exits 0 when the daemon is healthy at T2 and 3 when it
 is not running. It exits 1 below T2, with a stale heartbeat, or when a part
 that is turned on is not working: the event pipeline, a feed, the Sigma rules
-or the antivirus scanner. A stock Ubuntu 24.04 host starts at T1, so `status`
+or the antivirus scanner. It also exits 1 when the policy asked for last was
+rejected, so that it is not in force; a policy in force without some of its
+objects is only a warning. A stock Ubuntu 24.04 host starts at T1, so `status`
 exits 1 there until you [turn on BPF-LSM](requirements.md). It exits 70 when
 the status file cannot be read and 77 when you lack permission to read it.
 

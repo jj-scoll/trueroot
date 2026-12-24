@@ -1056,6 +1056,7 @@ impl<B: MapBackend> PolicyRuntime<B> {
             status: Arc::new(Mutex::new(PolicyStatus {
                 generation,
                 last_error: None,
+                rejected: None,
                 objects: Vec::new(),
                 class_hooks: Vec::new(),
                 watched: Vec::new(),
@@ -1102,6 +1103,14 @@ impl<B: MapBackend> PolicyRuntime<B> {
 
     fn set_status(&self, f: impl FnOnce(&mut PolicyStatus)) {
         f(&mut self.status.lock().unwrap_or_else(PoisonError::into_inner));
+    }
+
+    /// The policy asked for is not in force, because of `error`.
+    fn reject(&self, error: String) {
+        self.set_status(|s| {
+            s.last_error = Some(error);
+            s.rejected = Some(true);
+        });
     }
 
     /// Compile and apply `src`; on success publish its names and clear
@@ -1189,10 +1198,7 @@ impl<B: MapBackend> PolicyRuntime<B> {
                 // still reported, so the loss of protection is not silent.
                 let mut lost = Vec::new();
                 if !collisions.is_empty() {
-                    lost.push(format!(
-                        "applied with excluded objects: {}",
-                        collisions.join("; ")
-                    ));
+                    lost.push(format!("{EXCLUDED}{}", collisions.join("; ")));
                 }
                 if !left_out.is_empty() {
                     lost.push(format!(
@@ -1205,10 +1211,11 @@ impl<B: MapBackend> PolicyRuntime<B> {
                 }
                 s.last_error = (!lost.is_empty())
                     .then(|| format!("{}: {}", origin.display(), lost.join("; ")));
+                s.rejected = Some(false);
             }),
             Err(e) => {
                 log::error!("policy not applied; the kernel keeps what it had: {e}");
-                self.set_status(|s| s.last_error = Some(e.clone()));
+                self.reject(e.clone());
             }
         }
         result
@@ -1236,7 +1243,7 @@ impl<B: MapBackend> PolicyRuntime<B> {
             Err(e) => {
                 let msg = format!("reading {}: {e}", active.display());
                 log::error!("policy not loaded: {msg}");
-                self.set_status(|s| s.last_error = Some(msg));
+                self.reject(msg);
             }
         }
     }
@@ -1260,7 +1267,7 @@ impl<B: MapBackend> PolicyRuntime<B> {
             Err(e) => {
                 let msg = format!("reading {}: {e}", pending.display());
                 log::error!("policy not applied: {msg}");
-                self.set_status(|s| s.last_error = Some(msg));
+                self.reject(msg);
                 return;
             }
         };
@@ -1278,6 +1285,20 @@ impl<B: MapBackend> PolicyRuntime<B> {
 
 /// `policy.last_error` of a policy applied without its egress rules.
 const EGRESS_KEY_UNSET: &str = "egress rules not applied: the DNS name hash key is not set";
+/// The same of one applied without some objects, which follow.
+const EXCLUDED: &str = "applied with excluded objects: ";
+/// The same of one whose objects do not all fit the kernel maps.
+const LEFT_OUT: &str = "applied with objects left out: ";
+
+/// `policy.last_error` of a daemon without `policy.rejected`: the policy is in
+/// force, but not all of it. The file it came from is before the first `: `.
+pub(crate) fn says_in_force(last_error: &str) -> bool {
+    last_error.split_once(": ").is_some_and(|(_, e)| {
+        [EXCLUDED, LEFT_OUT, EGRESS_KEY_UNSET]
+            .iter()
+            .any(|part| e.starts_with(part))
+    })
+}
 
 pub const ACTIVE: &str = "active.toml";
 pub const PENDING: &str = "pending.toml";

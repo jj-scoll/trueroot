@@ -654,6 +654,7 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
             status.policy = p.lock().unwrap_or_else(PoisonError::into_inner).clone();
         } else if let Some(e) = &policy_unavailable {
             status.policy.last_error = Some(e.clone());
+            status.policy.rejected = Some(true);
         }
         let canary_missing = match canary.as_mut() {
             Some(c) => {

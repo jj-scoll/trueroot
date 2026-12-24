@@ -328,6 +328,7 @@ fn status_structs_are_destructured_exhaustively() {
     let PolicyStatus {
         generation: _,
         last_error: _,
+        rejected: _,
         untagged_entries: _,
         objects: _,
         class_hooks: _,
