@@ -1018,7 +1018,17 @@ have denied".
 
 - **Freezing the daemon is reported and undone, not prevented.** Untagged
   root can SIGSTOP the daemon. Until the watchdog's next pass (every 10 s)
-  nothing is written, and events beyond what the ring buffers hold are lost.
+  nothing is written. What happened meanwhile waits in the ring buffers, and
+  a part of it can still be lost, telemetry before alerts, all of it counted:
+  - What the rings have no room for: in the kernel's `drops.*` counters.
+  - Telemetry that the rings did hold. When the daemon runs again it empties
+    them faster than it can decode, and what the pipeline queue (4096
+    records) has no room for is dropped, in `pipeline.queue_drops`. Only at a
+    start is [such a backlog held](#records-that-wait-in-the-ring-at-start).
+  - Alerts, once more than 1 MiB of them wait behind that queue: in
+    `pipeline.queue_dropped_alerts` (see
+    [Alerts under load](#alerts-under-load)).
+
   At T2 the signal itself is one of those records (next item): the daemon
   writes it if it runs again, not if it is killed first.
   Every pass that finds it stopped says so in the journal, and the feeds get
