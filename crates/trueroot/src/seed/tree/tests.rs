@@ -936,6 +936,7 @@ fn every_gap_is_in_the_reason() {
         unresolved: 2,
         unwritten: 3,
         forks_lost: 4,
+        forks_skipped: 5,
         incomplete: true,
         forks_unread: true,
         shared_proc: true,
@@ -945,7 +946,8 @@ fn every_gap_is_in_the_reason() {
         gaps.reason().unwrap(),
         "running processes were not all seeded: 1 could not be read; \
          2 had an ancestor that exited unread; 3 could not be written; \
-         4 forks were not recorded; stopped at its limit, so some may still \
+         4 forks were not recorded; 5 runs of the fork program were skipped by \
+         the kernel, on the whole host; stopped at its limit, so some may still \
          be untagged; the record of forks could not be read in full; \
          read through /proc, which root can mount over; no map"
     );

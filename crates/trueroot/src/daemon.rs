@@ -1196,9 +1196,9 @@ fn seed_running(
         },
         ..SeedStats::default()
     });
-    s.gaps.forks_lost = skipped;
+    s.gaps.forks_skipped = skipped;
     match lost {
-        Ok(lost) => s.gaps.forks_lost += lost,
+        Ok(lost) => s.gaps.forks_lost = lost,
         Err(e) => {
             log::error!("seed: the fork record: {e}");
             s.gaps.failed.get_or_insert(e);
@@ -1704,8 +1704,8 @@ mod tests {
                 &|| {},
             )
         };
-        assert_eq!(run(Some(2), Some(5)).gaps.forks_lost, 3);
-        assert_eq!(run(Some(5), Some(5)).gaps.forks_lost, 0);
-        assert_eq!(run(None, None).gaps.forks_lost, 0, "no such count");
+        assert_eq!(run(Some(2), Some(5)).gaps.forks_skipped, 3);
+        assert_eq!(run(Some(5), Some(5)).gaps.forks_skipped, 0);
+        assert_eq!(run(None, None).gaps.forks_skipped, 0, "no such count");
     }
 }

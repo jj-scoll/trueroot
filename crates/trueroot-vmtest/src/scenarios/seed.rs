@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail, ensure};
 use aya::maps::{Array, Map, MapData};
 use trueroot::response::skips::ForkSkips;
-use trueroot::seed::GAP_REASON;
+use trueroot::seed::{GAP_REASON, SKIPPED};
 use trueroot_common::{config_idx, maps, seed_ctl};
 use trueroot_events::{MatchKind, Tag};
 
@@ -159,7 +159,7 @@ fn only_skipped(gap: Option<String>, skips: u64) -> bool {
     let forks = gap
         .strip_prefix(GAP_REASON)
         .and_then(|g| g.strip_prefix(": "))
-        .and_then(|g| g.strip_suffix(" forks were not recorded"))
+        .and_then(|g| g.strip_suffix(SKIPPED)?.strip_suffix(' '))
         .and_then(|n| n.parse::<u64>().ok());
     forks.is_some_and(|n| n <= skips)
 }
@@ -540,6 +540,8 @@ fn seed_sees_a_covered_proc_entry(ctx: &Ctx) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use trueroot::seed::SeedGaps;
+
     use super::*;
 
     #[test]
@@ -556,13 +558,19 @@ mod tests {
 
     #[test]
     fn a_gap_may_name_no_more_forks_than_the_kernel_skipped() {
-        let lost = |n: u64| Some(format!("{GAP_REASON}: {n} forks were not recorded"));
+        let gap = |forks_lost, forks_skipped| {
+            SeedGaps {
+                forks_lost,
+                forks_skipped,
+                ..SeedGaps::default()
+            }
+            .reason()
+        };
         assert!(only_skipped(None, 0) && only_skipped(None, 3));
-        assert!(only_skipped(lost(3), 3) && only_skipped(lost(2), 3));
-        assert!(!only_skipped(lost(4), 3), "one was lost otherwise");
-        assert!(!only_skipped(lost(1), 0));
-        let and = |more: &str| lost(1).map(|g| format!("{g}; {more}"));
-        assert!(!only_skipped(and("read through /proc"), 3), "another gap");
+        assert!(only_skipped(gap(0, 3), 3) && only_skipped(gap(0, 2), 3));
+        assert!(!only_skipped(gap(0, 4), 3) && !only_skipped(gap(0, 1), 0));
+        assert!(!only_skipped(gap(1, 0), 3), "one was lost otherwise");
+        assert!(!only_skipped(gap(1, 2), 3), "one was lost otherwise");
         let other = format!("{GAP_REASON}: 1 could not be read");
         assert!(!only_skipped(Some(other), 3));
     }

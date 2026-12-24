@@ -245,9 +245,9 @@ missed is counted: `trueroot status` prints a reason that starts with
 until the next start. The same line says so when the catalogue could not be
 read or applied at the start: seeding then matches no program, and is not
 repeated when a later refresh succeeds. What it cannot know of is below.
-`forks were not recorded` includes each fork during seeding that the kernel
-skipped the fork program for. That count is host-wide, so it is an upper
-bound: such a child may have been found in `/proc` all the same, or have
+`runs of the fork program were skipped by the kernel` counts forks during
+seeding that are therefore on no record. That count is host-wide, so it is an
+upper bound: such a child may have been found in `/proc` all the same, or have
 nothing to do with an agent. On a busy host with a preemptible kernel the
 coverage can therefore be `degraded` until the next start although nothing
 was missed. A kernel before 5.12 does not count them, and there they are not

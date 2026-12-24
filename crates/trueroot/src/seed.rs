@@ -154,6 +154,9 @@ pub struct SeedStats {
 /// How the line in `status.json` `reasons` about [`SeedGaps`] starts.
 pub const GAP_REASON: &str = "running processes were not all seeded";
 
+/// What it says of [`SeedGaps::forks_skipped`], after the number.
+pub const SKIPPED: &str = "runs of the fork program were skipped by the kernel, on the whole host";
+
 /// Where a running process may have been left without the tags it should
 /// have, so that a gap is reported and not silent.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -165,8 +168,11 @@ pub struct SeedGaps {
     pub unresolved: u64,
     /// The kernel refused the value.
     pub unwritten: u64,
-    /// Forks the kernel had no room to record, or skipped the program for.
+    /// Forks the kernel had no room to record.
     pub forks_lost: u64,
+    /// Runs of the fork program that the kernel skipped, on the whole host:
+    /// the most forks that can be missing from the record for it.
+    pub forks_skipped: u64,
     /// Seeding reached its limit before it had made sure that nothing is
     /// left to tag.
     pub incomplete: bool,
@@ -187,6 +193,7 @@ impl SeedGaps {
             (self.unresolved, "had an ancestor that exited unread"),
             (self.unwritten, "could not be written"),
             (self.forks_lost, "forks were not recorded"),
+            (self.forks_skipped, SKIPPED),
         ]
         .into_iter()
         .filter(|(n, _)| *n > 0)
