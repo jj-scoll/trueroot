@@ -1936,16 +1936,18 @@ A failed sentinel raises `tamper: trace_view_filtered` or
   After a full disk it needs an eighth of the limit (at most 256 MiB) free on
   the disk. A disk that stays full below the limit keeps telemetry off, past
   midnight too.
-- **Old files stay for an hour after a start or a clock step.** Day files and
-  ECS chunks are named by the wall clock, so a wrong clock makes all of them
-  look old. Nothing is deleted for its age until the wall clock has run evenly
-  with the boot clock for an hour (`clock_step_keeps_alerts`); a suspend is
-  not a step. The size limits still apply. A daemon that never runs for an
-  hour at a time deletes by size only.
+- **Old files stay for an hour after a start or a clock step.** Day files,
+  ECS chunks and quarantined files are dated by the wall clock, so a wrong
+  clock makes all of them look old. Nothing is deleted for its age until the
+  wall clock has run evenly with the boot clock for an hour
+  (`clock_step_keeps_alerts`); a suspend is not a step. The size limits still apply. A daemon that never runs for an
+  hour at a time deletes by size only, and nothing from quarantine, which
+  refuses new files at `quarantine_max_bytes`.
 - **A clock that stays wrong for longer than an hour is believed.** If it is
   ahead by more than the retention, the files from before the daemon started
   are deleted. What was stored since the start is kept for the full retention,
-  whatever its date; a restart forgets that.
+  whatever its date; a restart forgets that. Quarantined files are deleted by
+  the same rule, and there is no other copy of them.
 - **Each file deleted has a log line and is counted** since the daemon
   started: `store.days_deleted` and `pipeline.ecs.chunks_deleted` in
   `status.json`, for age and for size alike.

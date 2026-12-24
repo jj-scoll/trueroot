@@ -1057,6 +1057,137 @@ fn expired_items_are_purged_on_the_sweep_tick() {
     assert_eq!(store.usage(), (0, 0));
 }
 
+const HOUR: Duration = Duration::from_secs(3600);
+
+/// A manager on a host that booted at 2026-11-01, `off_by` hours wrong, and
+/// two items: one quarantined an hour before that, one 40 days before.
+struct ClockRig {
+    rig: Rig,
+    cfg: Config,
+    clock: Arc<FakeClock>,
+    store: QuarantineStore,
+    rules: RuleStore,
+    boot: jiff::Timestamp,
+    recent: String,
+    old: String,
+}
+
+impl ClockRig {
+    fn start(off_by: i64) -> ClockRig {
+        let (dir, mut cfg) = prepared("");
+        cfg.av_watch_dirs = vec![dir.path().join("files").display().to_string()];
+        let boot: jiff::Timestamp = "2026-11-01T12:00:00Z".parse().unwrap();
+        let hours = jiff::SignedDuration::from_hours;
+        let recent = stored_item(&cfg, dir.path(), boot - hours(1));
+        let old = stored_item(&cfg, dir.path(), boot - hours(40 * 24));
+        let clock = Arc::new(FakeClock::booted(boot + hours(off_by)));
+        let store = QuarantineStore::open(&cfg.quarantine_dir(), cfg.quarantine_max_bytes).unwrap();
+        let rules = RuleStore::open(&cfg.sigs_dir()).unwrap();
+        let fake = Fake::default();
+        let rig = Rig::start_full(
+            dir,
+            cfg.clone(),
+            fake.clone(),
+            clock.clone(),
+            Box::new(NoDenyMap),
+            fake_spawn(&fake),
+        );
+        let r = ClockRig {
+            rig,
+            cfg,
+            clock,
+            store,
+            rules,
+            boot,
+            recent,
+            old,
+        };
+        wait("the first sweep", || r.rig.fake.scans_of("old-item") == 1);
+        r
+    }
+
+    /// Sweeps again; the purge comes before the files. Idle first: a scan
+    /// under way is run again by the restarted workers, sweep or not.
+    fn sweep(&mut self) {
+        self.rig.idle();
+        let n = self.rig.fake.scans_of("old-item");
+        let set = self.rig.dir.path().join(format!("set{n}.yar"));
+        fs::write(&set, RULE).unwrap();
+        self.rules.add(&set, "MIT").unwrap();
+        wait("another sweep", || self.rig.fake.scans_of("old-item") > n);
+    }
+
+    fn set(&self, hours: i64) {
+        self.clock
+            .set(self.boot + jiff::SignedDuration::from_hours(hours));
+    }
+
+    fn kept(&self, id: &str) -> bool {
+        self.store.get(id).is_some()
+    }
+
+    /// Waits until `id` is purged, which no sweep is due for.
+    fn purged(&self, id: &str) {
+        wait("the item to be purged", || !self.kept(id));
+    }
+}
+
+#[test]
+fn a_clock_step_purges_nothing_from_quarantine() {
+    let mut r = ClockRig::start(0);
+    r.clock.advance(HOUR);
+    r.purged(&r.old);
+    r.set(32 * 24);
+    r.sweep();
+    assert!(r.kept(&r.recent), "purged two hours after its quarantine");
+    r.set(1);
+    r.sweep();
+    r.clock.advance(HOUR);
+    r.sweep();
+    assert!(r.kept(&r.recent), "purged after the step was undone");
+}
+
+#[test]
+fn a_start_during_a_clock_step_purges_nothing_from_quarantine() {
+    let mut r = ClockRig::start(32 * 24);
+    r.sweep();
+    assert!(r.kept(&r.recent), "purged at start by a wrong clock");
+    r.set(0);
+    r.sweep();
+    r.clock.advance(HOUR);
+    r.purged(&r.old);
+    assert!(r.kept(&r.recent));
+}
+
+/// Without waiting for a sweep, which may be a week away.
+#[test]
+fn quarantine_ages_out_an_hour_after_the_start() {
+    let r = ClockRig::start(0);
+    assert!(r.kept(&r.old), "purged before the clock was known steady");
+    r.clock.advance(HOUR);
+    r.purged(&r.old);
+    r.clock.advance(HOUR * 24 * 32);
+    r.purged(&r.recent);
+}
+
+#[test]
+fn an_item_quarantined_under_a_wrong_date_outlives_its_correction() {
+    let mut r = ClockRig::start(-400 * 24);
+    // A day the manager did not start on, and an item the CLI adds. After
+    // the second sweep the manager has seen the day for certain.
+    r.set(-300 * 24);
+    r.sweep();
+    r.sweep();
+    let id = stored_item(&r.cfg, r.rig.dir.path(), r.clock.now_utc());
+    r.set(0);
+    r.sweep();
+    r.clock.advance(HOUR);
+    r.purged(&r.old);
+    assert!(r.kept(&id), "purged an hour after its quarantine");
+    r.clock.advance(HOUR * 24 * 32);
+    r.purged(&id);
+}
+
 #[test]
 fn retention_purge_event_is_av_purge_with_retention_trigger() {
     let (mut rig, id, _) = retention_rig();
