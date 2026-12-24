@@ -11,7 +11,7 @@ use trueroot_common::{
 };
 use trueroot_events::{ObjectCoverage, ObjectState};
 use trueroot_policy::{
-    CompiledEgress, CompiledPolicy, Found, Matches, Resolver, compile, compile_egress, parse,
+    CompiledEgress, CompiledPolicy, Found, Hold, Matches, Resolver, compile, compile_egress, parse,
 };
 
 /// The Phase 1 default (the canary alone, version 1): a small base policy.
@@ -246,7 +246,7 @@ fn apply_over_capacity_fails_and_keeps_old_selector() {
 struct OnePerClass;
 
 impl Resolver for OnePerClass {
-    fn paths(&self, globs: &[String], _exclude: &[String]) -> Matches {
+    fn paths(&self, globs: &[String], _exclude: &[String], _hold: &Hold) -> Matches {
         let ino = globs[0].len() as u64;
         Matches {
             objects: vec![Found::new(&globs[0], ik(ino))],

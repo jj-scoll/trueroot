@@ -35,6 +35,8 @@ directory: the rule then applies to it as to any other program.
 
 `exclude` takes files out of a class. It works on the files that exist when
 the policy is loaded, and each takes a row in a kernel map of fixed size. If
+a directory is reached through a symlink of someone other than its owner, a
+pattern with a `/` is compared with the real path of the files in it. If
 there are more rows than the map holds, excluded files are the first to go
 without one: they are then guarded like the rest of the class, and
 `policy.last_error` says how many. A policy that is too large by itself is

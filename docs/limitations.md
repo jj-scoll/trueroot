@@ -620,13 +620,22 @@ lines (`lineage.burst`). It never denies.
   root's own), and so is every place where it passes a symlink. Next is a
   path in a directory that others can write. Last is a path through a symlink
   that others can replace. Directories, and names that do not exist yet, are
-  decided in the same way.
+  decided in the same way. Each path is judged by itself and the best one
+  counts, so another path to a file never makes a class's claim worse.
   - A symlink that others make to a file or directory of root's therefore
     takes nothing out of root's class, also where that class holds the file
     only through a directory entry. The class that listed the link does not get
     the file: `policy check`, the log, `policy.last_error` and the class's
     coverage `reason` name the first such path and their number, and the
     class reads `audit` at best.
+  - One kind of symlink does take its file out of the class of the directory
+    the file is in: where that class lists no `file_open` and holds the
+    symlink's directory too, or where the symlink is by the file's owner and
+    the class lists no `inode_link`. So the file that `.env -> shared/env` in
+    the document root leads to is in the class for `.env` files. `policy
+    check` and the log name both classes and the first such symlink; coverage
+    does not change. A symlinked directory is judged by the class that holds
+    what is in the directory it leads to.
   - Two paths of the same kind cancel out: the file is in neither class.
   - If one of the classes that lost a file has a deny rule, coverage has the
     tamper kind `object_in_two_classes` and `status` is `degraded`. Treat it
@@ -793,6 +802,11 @@ lines (`lineage.burst`). It never denies.
     restart the policy already in force stays so. After a reboot none is in
     force until the load ends, however long that takes: nothing is denied
     or recorded by it.
+  - The install script waits 60 seconds for a healthy daemon after an
+    upgrade, and the NixOS module waits 30 seconds for the daemon before it
+    applies a changed policy. A load that takes longer can make the script
+    put the earlier version back, or the module report that the policy was
+    not applied.
   - The memory does not grow with the files. Of what a wildcard finds in a
     home, and of the files a class excludes there, no more is held than the
     map has rows, for each home and class; the rest is counted. It still

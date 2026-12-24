@@ -1047,7 +1047,7 @@ mod tests {
     use std::time::Duration;
 
     use trueroot_events::{Coverage, EntityId, File, Lineage, Opener, Process, Rule};
-    use trueroot_policy::{Found, Matches, Resolver, compile, parse};
+    use trueroot_policy::{Found, Hold, Matches, Resolver, compile, parse};
 
     use super::*;
 
@@ -1101,7 +1101,7 @@ mod tests {
     }
 
     impl Resolver for Fake {
-        fn paths(&self, globs: &[String], exclude: &[String]) -> Matches {
+        fn paths(&self, globs: &[String], exclude: &[String], _hold: &Hold) -> Matches {
             Matches {
                 objects: FILES
                     .iter()
@@ -1112,7 +1112,7 @@ mod tests {
             }
         }
 
-        fn dirs(&self, globs: &[String]) -> Matches {
+        fn dirs(&self, globs: &[String], _hold: &Hold) -> Matches {
             let found = DIRS
                 .iter()
                 .filter(|(d, _)| globs.iter().any(|g| g.trim_end_matches('/') == *d))

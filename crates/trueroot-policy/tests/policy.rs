@@ -9,7 +9,7 @@ use trueroot_common::{
 };
 use trueroot_events::{Mode, Tag};
 use trueroot_policy::{
-    Action, CheckError, CompiledLaunch, CompiledPolicy, Decision, Found, FsResolver, Hook,
+    Action, CheckError, CompiledLaunch, CompiledPolicy, Decision, Found, FsResolver, Hold, Hook,
     LaunchGuard, MAX_NAMED_CHILDREN, Matches, ParentAllow, PathKind, PolicyError, Resolver, Route,
     SELF_CLASS, SELF_RULE, SelfPaths, TREE_DEPTH, Warning, check, class_in_any_dir, compile,
     compile_with, evaluate, evaluate_name, evaluate_untagged, expand_web, homes_from_passwd, parse,
@@ -93,7 +93,7 @@ impl FakeResolver {
 }
 
 impl Resolver for FakeResolver {
-    fn paths(&self, globs: &[String], exclude: &[String]) -> Matches {
+    fn paths(&self, globs: &[String], exclude: &[String], _hold: &Hold) -> Matches {
         let objects = globs
             .iter()
             .flat_map(|g| {
@@ -111,7 +111,7 @@ impl Resolver for FakeResolver {
             ..Matches::default()
         }
     }
-    fn dirs(&self, globs: &[String]) -> Matches {
+    fn dirs(&self, globs: &[String], _hold: &Hold) -> Matches {
         let objects = globs
             .iter()
             .flat_map(|g| {
@@ -1916,7 +1916,7 @@ fn fs_resolver_skips_directories_and_follows_symlinks() {
     std::fs::write(&target, "k").unwrap();
     std::os::unix::fs::symlink(&target, ssh.join("linked_key")).unwrap();
     let r = FsResolver::new(vec![home.path().to_path_buf()]).unwrap();
-    let got = r.paths(&["~/.ssh/*".into()], &[]);
+    let got = r.paths(&["~/.ssh/*".into()], &[], &Hold::first(OBJ_CLASS_ROWS));
     let keys: Vec<_> = got.objects.iter().map(|f| f.key).collect();
     assert_eq!(keys, vec![fsid::inode_key_for(&target).unwrap()]);
 }
@@ -1939,7 +1939,7 @@ fn fs_resolver_keys_by_the_mount_table_not_st_dev() {
     let dev = encode_kernel_dev(7, 999);
     let ino = |p: &Path| std::fs::metadata(p).unwrap().ino();
     let got: Vec<_> = r
-        .paths(&["~/.ssh/*".into()], &[])
+        .paths(&["~/.ssh/*".into()], &[], &Hold::first(OBJ_CLASS_ROWS))
         .objects
         .into_iter()
         .map(|f| f.key)
@@ -1970,7 +1970,7 @@ fn fs_resolver_key_equals_fsid_key() {
     std::fs::write(&key, "k").unwrap();
     let r = FsResolver::new(vec![home.path().to_path_buf()]).unwrap();
     let got: Vec<_> = r
-        .paths(&["~/.ssh/*".into()], &[])
+        .paths(&["~/.ssh/*".into()], &[], &Hold::first(OBJ_CLASS_ROWS))
         .objects
         .into_iter()
         .map(|f| f.key)
@@ -2028,7 +2028,7 @@ fn symlinked_home_file_pointing_outside_is_dropped() {
     std::os::unix::fs::symlink(&inside, ssh.join("work")).unwrap();
 
     let r = FsResolver::new(vec![home.path().to_path_buf()]).unwrap();
-    let m = r.paths(&["~/.ssh/*".into()], &[]);
+    let m = r.paths(&["~/.ssh/*".into()], &[], &Hold::first(OBJ_CLASS_ROWS));
     let mut got: Vec<_> = m.objects.iter().map(|f| f.key).collect();
     got.sort_by_key(|k| (k.dev, k.ino));
     let mut want = vec![
@@ -2119,7 +2119,11 @@ fn fs_resolver_full_path_exclude_and_multiple_homes() {
         std::fs::write(h.join(".ssh/old"), "o").unwrap();
     }
     let r = FsResolver::new(vec![a.path().to_path_buf(), b.path().to_path_buf()]).unwrap();
-    let got = r.paths(&["~/.ssh/*".into()], &["~/.ssh/old".into()]);
+    let got = r.paths(
+        &["~/.ssh/*".into()],
+        &["~/.ssh/old".into()],
+        &Hold::first(OBJ_CLASS_ROWS),
+    );
     let mut names: Vec<_> = got.objects.iter().map(|f| f.path.clone()).collect();
     names.sort();
     let mut want = vec![a.path().join(".ssh/key"), b.path().join(".ssh/key")];
@@ -3136,7 +3140,9 @@ paths = ["~/.bashrc", "~/.zshrc"]
     };
     assert_eq!(c.warnings, [away]);
 
-    let below = r.dirs(&["~/.ssh/*/".into()]).objects;
+    let below = r
+        .dirs(&["~/.ssh/*/".into()], &Hold::first(DIR_CLASS_ROWS))
+        .objects;
     assert_eq!(below.len(), 1, "sockets only");
     assert_eq!(r.parent_of(&ssh.join("nope")), Some(key(&ssh)));
     assert_eq!(r.parent_of(&home.path().join("no/such/file")), None);
@@ -5932,7 +5938,7 @@ fn a_link_counts_as_a_name_only_in_its_own_home() {
 struct Growing(std::cell::Cell<u64>);
 
 impl Resolver for Growing {
-    fn paths(&self, globs: &[String], _exclude: &[String]) -> Matches {
+    fn paths(&self, globs: &[String], _exclude: &[String], _hold: &Hold) -> Matches {
         let n = if globs.is_empty() {
             0
         } else {
@@ -5946,7 +5952,7 @@ impl Resolver for Growing {
             ..Matches::default()
         }
     }
-    fn dirs(&self, _globs: &[String]) -> Matches {
+    fn dirs(&self, _globs: &[String], _hold: &Hold) -> Matches {
         Matches {
             objects: vec![Found::new("/d", ik(99))],
             ..Matches::default()
@@ -6289,7 +6295,11 @@ fn what_wildcards_find_is_held_up_to_the_rows_of_the_map() {
     )
     .unwrap();
     let r = FsResolver::new(vec![a.clone(), b.clone()]).unwrap();
-    let m = r.paths(&["~/t/*".into(), "~/t/z".into()], &[]);
+    let m = r.paths(
+        &["~/t/*".into(), "~/t/z".into()],
+        &[],
+        &Hold::first(OBJ_CLASS_ROWS),
+    );
     assert_eq!(m.more, 5);
     let paths: BTreeSet<_> = m.objects.iter().map(|f| f.path.clone()).collect();
     assert_eq!(paths.len(), m.objects.len());
@@ -6343,7 +6353,7 @@ fn a_name_is_guarded_behind_any_number_of_directories_that_have_it() {
     let last = home.path().join("t/z");
     std::fs::create_dir(&last).unwrap();
     let r = FsResolver::new(vec![home.path().into()]).unwrap();
-    let (found, more) = r.dirs_without("~/t/*/", "00000.pub");
+    let (found, more) = r.dirs_without("~/t/*/", "00000.pub", &Hold::first(NAMED_ROWS));
     let found: Vec<_> = found.into_iter().map(|f| (f.path, f.key)).collect();
     let key = fsid::inode_key_for(&last).unwrap();
     assert_eq!((found, more), (vec![(last, key)], 0));
@@ -6363,7 +6373,7 @@ fn links_that_leave_a_home_are_counted() {
         }
     }
     let r = FsResolver::new(vec![a.clone(), b.clone()]).unwrap();
-    let m = r.paths(&["~/*".into()], &[]);
+    let m = r.paths(&["~/*".into()], &[], &Hold::first(OBJ_CLASS_ROWS));
     assert_eq!(m.escaped, [(a.join("1"), 3), (b.join("9"), 1)]);
     let warning = |count| Warning::SymlinkEscapesHome {
         class: "x".into(),
@@ -6433,9 +6443,13 @@ fn patterns_match_what_glob_matches() {
         let got = |found: Matches| -> BTreeSet<InodeKey> {
             found.objects.into_iter().map(|f| f.key).collect()
         };
-        let files = got(r.paths(&globs, &[]));
+        let files = got(r.paths(&globs, &[], &Hold::first(OBJ_CLASS_ROWS)));
         assert_eq!(files, of(Path::is_file), "{tail}");
-        assert_eq!(got(r.dirs(&globs)), of(Path::is_dir), "{tail}");
+        assert_eq!(
+            got(r.dirs(&globs, &Hold::first(DIR_CLASS_ROWS))),
+            of(Path::is_dir),
+            "{tail}"
+        );
     }
 }
 
@@ -6443,7 +6457,7 @@ fn patterns_match_what_glob_matches() {
 struct Asked(std::cell::Cell<usize>);
 
 impl Resolver for Asked {
-    fn paths(&self, _globs: &[String], _exclude: &[String]) -> Matches {
+    fn paths(&self, _globs: &[String], _exclude: &[String], _hold: &Hold) -> Matches {
         Matches::default()
     }
     fn excluded_files(
@@ -6571,23 +6585,30 @@ fn a_link_takes_nothing_out_of_a_directory_only_root_can_write() {
 struct LinksOfOthers(FsResolver, PathBuf);
 
 impl LinksOfOthers {
-    fn not_own(&self, mut found: Matches) -> Matches {
-        let below = |f: &&mut Found| f.path.starts_with(&self.1);
-        for found in found.objects.iter_mut().filter(below) {
-            if let Some(link) = &mut found.link {
-                link.own = false;
-            }
+    fn not_own(&self, found: &Found) -> Found {
+        let mut found = found.clone();
+        if let Some(link) = &mut found.link {
+            link.own &= !found.path.starts_with(&self.1);
         }
+        found
+    }
+    /// What `search` finds when it, too, sees whose the links are.
+    fn search(&self, hold: &Hold, search: impl Fn(&Hold) -> Matches) -> Matches {
+        let mut found = search(&Hold {
+            max: hold.max,
+            grade: &|found| (hold.grade)(&self.not_own(found)),
+        });
+        found.objects = found.objects.iter().map(|f| self.not_own(f)).collect();
         found
     }
 }
 
 impl Resolver for LinksOfOthers {
-    fn paths(&self, globs: &[String], exclude: &[String]) -> Matches {
-        self.not_own(self.0.paths(globs, exclude))
+    fn paths(&self, globs: &[String], exclude: &[String], hold: &Hold) -> Matches {
+        self.search(hold, |hold| self.0.paths(globs, exclude, hold))
     }
-    fn dirs(&self, globs: &[String]) -> Matches {
-        self.not_own(self.0.dirs(globs))
+    fn dirs(&self, globs: &[String], hold: &Hold) -> Matches {
+        self.search(hold, |hold| self.0.dirs(globs, hold))
     }
     fn excluded_files(
         &self,
@@ -6679,7 +6700,13 @@ fn a_path_inside_another_class_keeps_its_own() {
     .map(|(name, end)| quote(&t.path().join(name), end))
     .collect();
     let c = compile_ab(&quote(t.path(), "/**"), &own.join(", "), vec![]);
-    assert_eq!(c.warnings, vec![]);
+    let taken = Warning::TakenByLink {
+        class: "b".into(),
+        from: "a".into(),
+        count: 1,
+        path: t.path().join(".env"),
+    };
+    assert_eq!(c.warnings, [taken]);
     let b = class_for(&c, "b");
     assert_eq!(c.obj_class.iter().filter(|e| e.1 == b).count(), 2);
     assert_eq!(c.dir_class.iter().filter(|e| e.1.class_id == b).count(), 1);
@@ -6759,8 +6786,13 @@ fn route_follows_links_to_who_can_change_them() {
         link(target, Path::new(&at(name)));
     }
     let find = |path: &str| {
-        let mut found = r.paths(&[path.into()], &[]).objects;
-        found.extend(r.dirs(&[format!("{path}/")]).objects);
+        let mut found = r
+            .paths(&[path.into()], &[], &Hold::first(OBJ_CLASS_ROWS))
+            .objects;
+        found.extend(
+            r.dirs(&[format!("{path}/")], &Hold::first(DIR_CLASS_ROWS))
+                .objects,
+        );
         assert!(found.len() < 2, "{path}");
         found.pop()
     };
@@ -7045,7 +7077,13 @@ fn directories_above_a_mount_point_hold_nothing_on_it() {
     let file = t.path().join("file");
     std::fs::write(&file, "").unwrap();
     let r = FsResolver::new(vec![]).unwrap();
-    let found = r.paths(&[file.display().to_string()], &[]).objects;
+    let found = r
+        .paths(
+            &[file.display().to_string()],
+            &[],
+            &Hold::first(OBJ_CLASS_ROWS),
+        )
+        .objects;
     let key = |p: &Path| fsid::inode_key_for(p).unwrap();
     assert_eq!(found[0].dirs, [key(t.path()), key(Path::new("/dev/shm"))]);
 }
@@ -7086,7 +7124,7 @@ fn files_come_before_what_links_lead_to_when_not_all_fit() {
     std::fs::write(home.path().join("t/z"), "").unwrap();
     std::fs::write(home.path().join("t2"), "").unwrap();
     let r = FsResolver::new(vec![home.path().into()]).unwrap();
-    let found = r.paths(&["~/t/*".into()], &[]);
+    let found = r.paths(&["~/t/*".into()], &[], &Hold::first(OBJ_CLASS_ROWS));
     assert_eq!((found.objects.len(), found.more), (OBJ_CLASS_ROWS, 1));
     let z = fsid::inode_key_for(&home.path().join("t/z")).unwrap();
     assert!(found.objects.iter().any(|f| f.key == z), "not held");
@@ -7356,9 +7394,9 @@ fn directories_are_held_up_to_the_rows_of_the_map() {
     }
     std::fs::create_dir_all(other.path().join("t/one")).unwrap();
     let r = FsResolver::new(vec![dir.path().into(), other.path().into()]).unwrap();
-    let all = r.dirs(&["~/t/*/".into()]);
+    let all = r.dirs(&["~/t/*/".into()], &Hold::first(DIR_CLASS_ROWS));
     assert_eq!((all.objects.len(), all.more), (DIR_CLASS_ROWS + 1, 5));
-    let (absent, more) = r.dirs_without("~/t/*/", "absent");
+    let (absent, more) = r.dirs_without("~/t/*/", "absent", &Hold::first(NAMED_ROWS));
     assert_eq!(absent.len(), NAMED_ROWS + 1);
     assert_eq!(more, DIR_CLASS_ROWS + 5 - NAMED_ROWS);
 }
@@ -7377,16 +7415,16 @@ impl Meanwhile {
 }
 
 impl Resolver for Meanwhile {
-    fn paths(&self, globs: &[String], exclude: &[String]) -> Matches {
+    fn paths(&self, globs: &[String], exclude: &[String], hold: &Hold) -> Matches {
         self.next();
-        self.0.paths(globs, exclude)
+        self.0.paths(globs, exclude, hold)
     }
-    fn dirs(&self, globs: &[String]) -> Matches {
-        self.0.dirs(globs)
+    fn dirs(&self, globs: &[String], hold: &Hold) -> Matches {
+        self.0.dirs(globs, hold)
     }
-    fn dirs_without(&self, glob: &str, name: &str) -> (Vec<Found>, usize) {
+    fn dirs_without(&self, glob: &str, name: &str, hold: &Hold) -> (Vec<Found>, usize) {
         self.next();
-        self.0.dirs_without(glob, name)
+        self.0.dirs_without(glob, name, hold)
     }
     fn home_of(&self, path: &Path) -> Option<&Path> {
         self.0.home_of(path)
@@ -7417,4 +7455,201 @@ fn a_file_that_changes_during_the_compile_has_a_row() {
         let by_key = !exists && obj_class_of(&c, key_of(&file)).is_some();
         assert!(by_key || !c.named.is_empty(), "exists: {exists}: {c:?}");
     }
+}
+
+/// The class the kernel gives `file`, whose path has no links: that of its
+/// row, or else of the nearest directory whose depth reaches it.
+fn guard_of<'a>(c: &'a CompiledPolicy, file: &Path) -> Option<&'a str> {
+    if let Some(id) = obj_class_of(c, key_of(file)) {
+        return c.class_name(id);
+    }
+    let above = file.ancestors().skip(1).map(key_of).zip(1..);
+    let mut held = above.filter_map(|(key, level)| {
+        let row = c.dir_class.iter().find(|e| e.0 == key)?;
+        (row.1.depth >= level).then_some(row.1.class_id)
+    });
+    held.next().and_then(|id| c.class_name(id))
+}
+
+/// Nor when both links count for the same home, or for none: the owner's
+/// decides, wherever the other one sorts. The same for a directory and for a
+/// name that does not exist.
+#[test]
+fn a_second_link_in_the_same_home_does_not_undo_the_owners() {
+    for homes in [false, true] {
+        for second in [None, Some("a"), Some("z")] {
+            let t = tempfile::tempdir().unwrap();
+            let at = |name: &str| t.path().join(name);
+            for dir in ["v/app/shared", "v/app/real", "a", "z"] {
+                std::fs::create_dir_all(at(dir)).unwrap();
+            }
+            for file in ["v/app/shared/env", "v/app/real/f"] {
+                std::fs::write(at(file), "").unwrap();
+            }
+            link("shared/env", &at("v/app/.env"));
+            link("real", &at("v/app/keys"));
+            if let Some(other) = second {
+                link(at("v/app/shared/env"), &at(other).join(".env"));
+                link(at("v/app/real"), &at(other).join("keys"));
+            }
+            let env = ["/*/.env", "/*/app/.env", "/*/keys/", "/*/app/keys/"];
+            let env = env.map(|end| quote(t.path(), end)).join(", ");
+            let absent = ["/*/keys/absent", "/*/app/keys/absent"];
+            let absent = absent.map(|end| quote(t.path(), end)).join(", ");
+            let tree = quote(t.path(), "/*/app/**");
+            let src = format!(
+                "version = 2\n{}{}{}",
+                class2("tree", "hooks = [\"write\", \"namespace\"]", &tree, ""),
+                class2("env", "hook = \"file_open\"", &env, ""),
+                class2("names", "hook = \"file_open\"", &absent, ""),
+            );
+            let homes = homes.then(|| t.path().to_path_buf()).into_iter();
+            let r = FsResolver::new(homes.collect()).unwrap();
+            let c = compile(&parse_ok(&src), &r).unwrap();
+            let what = format!("{second:?}: {:?}", c.warnings);
+            for file in ["v/app/shared/env", "v/app/real/f"] {
+                assert_eq!(guard_of(&c, &at(file)), Some("env"), "{file} {what}");
+            }
+            let row = c
+                .named
+                .iter()
+                .find(|e| e.0.dir == key_of(&at("v/app/real")));
+            let class = row.and_then(|e| c.class_name(e.1));
+            assert_eq!(class, Some("names"), "{what}");
+        }
+    }
+}
+
+/// The same for the shipped policy.
+#[test]
+fn a_second_link_does_not_undo_the_owners_in_the_document_root() {
+    let t = tempfile::tempdir().unwrap();
+    let web = t.path().join("www/html");
+    for dir in ["shared", "sites/x", "../config"] {
+        std::fs::create_dir_all(web.join(dir)).unwrap();
+    }
+    let file = web.join("shared/settings.php");
+    std::fs::write(&file, "").unwrap();
+    link(
+        "../../shared/settings.php",
+        &web.join("sites/x/settings.php"),
+    );
+    let src = SHIPPED.replace("/var/www/html", web.to_str().unwrap());
+    for second in [false, true] {
+        if second {
+            link(&file, &t.path().join("www/config/database1.yml"));
+        }
+        let r = FsResolver::new(vec![]).unwrap();
+        let c = compile(&parse_ok(&src), &r).unwrap();
+        assert_eq!(guard_of(&c, &file), Some("web.appcfg"), "{second}");
+    }
+}
+
+/// An entry reaches as deep through a user's link to a directory of their own
+/// as it does without one, but not through the link of someone else.
+#[test]
+fn an_entry_keeps_its_depth_through_the_owners_link() {
+    let t = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(t.path().join("a/x")).unwrap();
+    let file = t.path().join("a/x/f");
+    std::fs::write(&file, "").unwrap();
+    link("a", &t.path().join("b"));
+    let class = class2("c", "hook = \"file_open\"", "\"~/a/\", \"~/b/**\"", "");
+    let p = parse_ok(&format!("version = 2\n{class}"));
+    let r = || FsResolver::new(vec![t.path().into()]).unwrap();
+    let c = compile(&p, &r()).unwrap();
+    assert_eq!(guard_of(&c, &file), Some("c"), "{:?}", c.warnings);
+    let c = compile(&p, &LinksOfOthers(r(), "/".into())).unwrap();
+    assert_eq!(guard_of(&c, &file), None);
+
+    // The shipped policy.
+    let home = t.path().join("h");
+    std::fs::create_dir_all(home.join(".anthropic/configs")).unwrap();
+    std::fs::create_dir(home.join(".config")).unwrap();
+    let file = home.join(".anthropic/configs/key");
+    std::fs::write(&file, "").unwrap();
+    link("../.anthropic", &home.join(".config/anthropic"));
+    let r = FsResolver::new(vec![home]).unwrap();
+    let c = compile(&parse_ok(SHIPPED), &r).unwrap();
+    assert_eq!(guard_of(&c, &file), Some("cred.agent-tokens"));
+}
+
+/// A linked directory gives way to a class that covers what is in it, not to
+/// one that covers only the directory.
+#[test]
+fn a_linked_directory_gives_way_only_to_a_class_that_covers_its_files() {
+    for (end, want) in [("/d/", "b"), ("/d/**", "a")] {
+        let t = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(t.path().join("d/real")).unwrap();
+        let file = t.path().join("d/real/f");
+        std::fs::write(&file, "").unwrap();
+        link("real", &t.path().join("d/linked"));
+        let src = format!(
+            "version = 2\n{}{}",
+            class2("a", "hook = \"file_open\"", &quote(t.path(), end), ""),
+            class2(
+                "b",
+                "hook = \"file_open\"",
+                &quote(t.path(), "/d/linked/"),
+                ""
+            ),
+        );
+        let c = compile(&parse_ok(&src), &FsResolver::new(vec![]).unwrap()).unwrap();
+        assert_eq!(guard_of(&c, &file), Some(want), "{end}: {:?}", c.warnings);
+        let gave_way = if want == "a" {
+            vec![("b", "a")]
+        } else {
+            vec![]
+        };
+        assert_eq!(kept(&c), gave_way, "{end}");
+    }
+
+    // The shipped policy.
+    let home = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(home.path().join(".claude/real")).unwrap();
+    let file = home.path().join(".claude/real/hook.sh");
+    std::fs::write(&file, "").unwrap();
+    link("real", &home.path().join(".claude/hooks"));
+    let r = FsResolver::new(vec![home.path().into()]).unwrap();
+    let c = compile(&parse_ok(SHIPPED), &r).unwrap();
+    assert_eq!(guard_of(&c, &file), Some("persist.agent-config"));
+    assert_eq!(kept(&c), []);
+}
+
+/// A link that takes a file out of the class of its directory is reported.
+#[test]
+fn a_link_that_takes_a_file_from_its_directorys_class_is_reported() {
+    let t = tempfile::tempdir().unwrap();
+    let web = t.path().join("www/html");
+    std::fs::create_dir_all(web.join("sites/x")).unwrap();
+    std::fs::write(web.join("index.php"), "").unwrap();
+    let src = SHIPPED.replace("/var/www/html", web.to_str().unwrap());
+    let compiled = || compile(&parse_ok(&src), &FsResolver::new(vec![]).unwrap()).unwrap();
+    let told = |c: &CompiledPolicy| {
+        let texts = c.warnings.iter().map(ToString::to_string);
+        texts
+            .filter(|w| w.contains("sites/x/settings.php"))
+            .collect::<Vec<_>>()
+    };
+    let c = compiled();
+    assert_eq!(guard_of(&c, &web.join("index.php")), Some("web.docroot"));
+    assert!(told(&c).is_empty(), "{:?}", told(&c));
+    let at = web.join("sites/x/settings.php");
+    link("../../index.php", &at);
+    let c = compiled();
+    assert_eq!(guard_of(&c, &web.join("index.php")), Some("web.appcfg"));
+    let told = told(&c);
+    assert_eq!(told.len(), 1, "{told:?}");
+    for part in ["web.docroot", "web.appcfg"] {
+        assert!(told[0].contains(part), "{told:?}");
+    }
+    // Not for a file at its own place.
+    std::fs::remove_file(&at).unwrap();
+    std::fs::write(&at, "").unwrap();
+    let texts = compiled().warnings;
+    assert!(
+        texts
+            .iter()
+            .all(|w| !w.to_string().contains("settings.php"))
+    );
 }

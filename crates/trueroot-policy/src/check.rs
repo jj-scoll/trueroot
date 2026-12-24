@@ -277,6 +277,20 @@ pub enum Warning {
         count: usize,
         path: PathBuf,
     },
+    /// Paths of `class` that others than root can point elsewhere, and that
+    /// lead to what a directory of `from` holds, where the link comes first.
+    /// One warning per pair of classes; `path` is the first of `count`.
+    #[error(
+        "object_class {class:?}: {count} symlink(s) that not only root can change take what they \
+         lead to out of object_class {from:?}, which guards the directory it is in: {}{}",
+        .path.display(), if *.count > 1 { ", ..." } else { "" }
+    )]
+    TakenByLink {
+        class: String,
+        from: String,
+        count: usize,
+        path: PathBuf,
+    },
     /// A directory entry of `class` that a link others than root can replace
     /// leads to. It does not hold its files against other classes.
     #[error(
