@@ -656,16 +656,23 @@ enum Read {
 }
 
 /// `keys` with the first of each owner's files first, then the second of
-/// each: nobody's many files make another's wait for all of them.
-fn in_turn(keys: Vec<InodeKey>, owner: impl Fn(InodeKey) -> Option<u32>) -> Vec<InodeKey> {
+/// each, beginning with the owner after `last`, whose file was judged last:
+/// nobody's many files make another's wait for all of them, also when there
+/// is time for only one.
+fn in_turn(
+    keys: Vec<InodeKey>,
+    owner: impl Fn(InodeKey) -> Option<u32>,
+    last: Option<u32>,
+) -> Vec<InodeKey> {
     let mut seen: BTreeMap<Option<u32>, usize> = BTreeMap::new();
-    let mut turns: Vec<(usize, InodeKey)> = Vec::with_capacity(keys.len());
+    let mut turns = Vec::with_capacity(keys.len());
     for key in keys {
-        let n = seen.entry(owner(key)).or_default();
-        turns.push((*n, key));
+        let owner = owner(key);
+        let n = seen.entry(owner).or_default();
+        turns.push(((*n, owner <= last, owner), key));
         *n += 1;
     }
-    turns.sort_by_key(|(n, _)| *n);
+    turns.sort_by_key(|(turn, _)| *turn);
     turns.into_iter().map(|(_, k)| k).collect()
 }
 
@@ -766,6 +773,8 @@ pub struct Worker {
     doubted: Vec<(InodeKey, PathBuf)>,
     /// Busy files were read: no more of them before this.
     busy_after: Instant,
+    /// Whose busy file was judged last: the next owner's turn comes first.
+    turn: Option<u32>,
     sources: Vec<Box<dyn TruthSource>>,
     /// The truth databases' sizes and times when they were last read.
     truth_stamp: Vec<Option<(u64, i128)>>,
@@ -840,6 +849,7 @@ impl Worker {
             unstable: BTreeSet::new(),
             doubted: Vec::new(),
             busy_after: now,
+            turn: None,
             truth_stamp: Vec::new(),
             bucket: TokenBucket::new(rate, rate, now),
             unwritten: Vec::new(),
@@ -1750,9 +1760,10 @@ impl Worker {
         let Some(side) = self.side.get_mut(&key) else {
             return;
         };
-        // At 64, 128, ...: what stays is not looked at for each one added.
+        // Past 64, 128, ...: what stays is not looked at for each one added.
         let n = side.paths.len();
-        if n < NAMES_MIN || !n.is_power_of_two() || more.iter().all(|p| side.paths.contains(p)) {
+        let new = more.iter().filter(|p| !side.paths.contains(*p)).count();
+        if n + new <= n.max(NAMES_MIN).next_power_of_two() {
             return;
         }
         let mut paths = std::mem::take(&mut side.paths);
@@ -1812,7 +1823,8 @@ impl Worker {
                 Read::Changed => {}
             }
             if read != Read::Whole && !later {
-                self.carry(p, side, 0, read != Read::Changed, at);
+                let rest = (read != Read::Changed).then_some(fim_op::OPEN_WRITE);
+                self.carry(p, side, 0, rest, at);
             }
         }
         self.commit(batch);
@@ -1826,16 +1838,18 @@ impl Worker {
             return false;
         }
         let began = Instant::now();
-        let keys = in_turn(self.settler.busy(now), |k| self.owner(k));
+        let keys = in_turn(self.settler.busy(now), |k| self.owner(k), self.turn);
         if keys.is_empty() {
             return false;
         }
         let others = self.names_of_others(true);
         let mut batch = Vec::new();
         for key in keys {
+            let undone = self.settler.undone(key, now);
             let Some((p, opens)) = self.settler.take(key) else {
                 continue;
             };
+            self.turn = self.owner(key);
             let side = self.side.remove(&key).unwrap_or_default();
             let (start, before) = (Instant::now(), batch.len());
             let read = self.settle_one(&p, &side, &others, None, &mut batch);
@@ -1848,7 +1862,9 @@ impl Worker {
             }
             // Written on through a descriptor it has: still that opener's.
             if read != Read::Whole || opens > 0 {
-                self.carry(p, side, opens, true, at);
+                self.carry(p, side, opens, Some(fim_op::OPEN_WRITE), at);
+            } else if undone.is_some() {
+                self.carry(p, side, opens, undone, at);
             }
             if began.elapsed() >= BUSY_SLICE {
                 break;
@@ -1880,15 +1896,22 @@ impl Worker {
     }
 
     /// Puts an inode back that has to be read again when it is quiet; once it
-    /// was `judged`, only for what is written from now on.
-    fn carry(&mut self, mut p: Pending, mut side: Side, opens: u32, judged: bool, now: Instant) {
-        if judged {
+    /// was judged, only for what operation `rest` does from now on.
+    fn carry(
+        &mut self,
+        mut p: Pending,
+        mut side: Side,
+        opens: u32,
+        rest: Option<u8>,
+        now: Instant,
+    ) {
+        if let Some(op) = rest {
             side.paths
                 .retain(|path| hasher::lstat_key(path).is_ok_and(|k| k == p.key));
             if side.paths.is_empty() {
                 return;
             }
-            p.ops = vec![fim_op::OPEN_WRITE];
+            p.ops = vec![op];
             side.ops.clone_from(&p.ops);
         }
         side.mixed = p.txn.is_none();
@@ -1937,7 +1960,7 @@ impl Worker {
                     read = Read::Changed;
                     continue;
                 }
-                obs.grew_only = self.grew_only(&obs, m.size);
+                obs.grew_only = self.grew_only(&obs, &m);
                 obs.new = Some((m, HashOutcome::Unread(m)));
             }
             // Attribution is at open (`Pending::opener`).
@@ -1960,14 +1983,15 @@ impl Worker {
     }
 
     /// Whether a file of an `append_only` set that is not read whole begins
-    /// as the baseline has it.
-    fn grew_only(&mut self, obs: &Observed, size: u64) -> bool {
+    /// as the baseline has it. One that was not written is not looked into.
+    fn grew_only(&mut self, obs: &Observed, meta: &hasher::Meta) -> bool {
         let set = self.watch.set.get(obs.set);
-        let prev = self
-            .current(obs.path.as_os_str().as_bytes())
-            .and_then(|r| r.state.clone());
+        let Some(prev) = self.current(obs.path.as_os_str().as_bytes()) else {
+            return false;
+        };
+        let (same, state) = (scan::unwritten_since(prev, meta), prev.state.clone());
         set.is_some_and(|s| s.content == Content::AppendOnly)
-            && scan::begins_as(&obs.path, size, prev.as_ref(), &mut self.bucket)
+            && (same || scan::begins_as(&obs.path, meta.size, state.as_ref(), &mut self.bucket))
     }
 
     /// Hands the settler what a scan could not read whole.

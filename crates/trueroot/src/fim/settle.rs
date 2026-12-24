@@ -79,6 +79,8 @@ struct Entry {
     /// Since when it could have been judged but for not being quiet: `first`,
     /// or the end of its hold.
     since: Instant,
+    /// The last [`early`] operation, and when it was seen.
+    early: Option<(u8, Instant)>,
 }
 
 fn needs_quiet(op: u8) -> bool {
@@ -92,10 +94,19 @@ fn read_again(op: u8) -> bool {
     matches!(op, fim_op::SETXATTR | fim_op::REMOVEXATTR)
 }
 
+/// Its record comes before what it does, and nothing tells when that is done:
+/// the settle time is what it gets.
+fn early(op: u8) -> bool {
+    op == fim_op::TRUNCATE || read_again(op)
+}
+
 impl Entry {
     fn saw(&mut self, op: u8, now: Instant) {
         if !self.ops.contains(&op) {
             self.ops.push(op);
+        }
+        if early(op) {
+            self.early = Some((op, now));
         }
         self.last = now;
         self.fresh = true;
@@ -188,6 +199,7 @@ impl Settler {
             first: now,
             last: now,
             since: now,
+            early: None,
         }))
     }
 
@@ -263,6 +275,7 @@ impl Settler {
                 first: now,
                 last: now,
                 since: now,
+                early: None,
             },
         );
     }
@@ -378,6 +391,12 @@ impl Settler {
             .collect();
         keys.sort_unstable();
         keys.into_iter().map(|(_, k)| k).collect()
+    }
+
+    /// The operation on the inode that may still be under way at `now`.
+    pub fn undone(&self, key: InodeKey, now: Instant) -> Option<u8> {
+        let (op, at) = self.entries.get(&key)?.early?;
+        (now.saturating_duration_since(at) < self.settle).then_some(op)
     }
 
     /// Takes one of [`Settler::busy`] out, with how many write opens are
@@ -897,6 +916,22 @@ mod tests {
         let due = s.due(t + SETTLE);
         assert_eq!((keys(&due), due[0].txn.clone()), (vec![1], Some(txn(7))));
         assert_eq!(s.expired_opens(), 1);
+    }
+
+    #[test]
+    fn what_may_still_be_under_way_is_known_for_the_settle_time() {
+        let t = Instant::now();
+        let mut s = settler();
+        write(&mut s, 1, task(1), t);
+        assert_eq!(s.undone(key(1), t), None);
+        for op in [op::TRUNCATE, op::SETXATTR, op::REMOVEXATTR] {
+            s.observe_anon(key(1), op, t).unwrap();
+            assert_eq!(s.undone(key(1), t + SETTLE - MS), Some(op));
+        }
+        // Written on since: that does not make it later.
+        write(&mut s, 1, task(1), t + SETTLE);
+        assert_eq!(s.undone(key(1), t + SETTLE), None);
+        assert_eq!(s.undone(key(2), t), None);
     }
 
     /// It looks quiet, held open, and changes under every read.

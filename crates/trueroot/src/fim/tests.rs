@@ -3434,6 +3434,40 @@ fn the_names_of_a_busy_file_do_not_pile_up() {
     assert_eq!(got, want);
 }
 
+/// Another link of it, made before, is renamed whenever one more name would
+/// reach a power of two: that record adds two, and no count is skipped.
+#[test]
+fn two_names_at_once_do_not_get_past_the_limit() {
+    let fx = Fx::new("");
+    let mut w = fx.adopted(Capture::Hooks);
+    let dir = w.index.key_of(&fx.root).unwrap();
+    let key = w.index.key_of(&fx.root.join("a")).unwrap();
+    for i in 0..20 {
+        fs::hard_link(fx.root.join("a"), fx.root.join(format!("l{i}"))).unwrap();
+    }
+    open_write(&mut w, key, 41, fx.t0);
+    let (mut name, mut links, mut most) = ("a".to_owned(), 0, 0);
+    for i in 0..1_000 {
+        let n = w.side[&key].paths.len();
+        let (from, to) = if n > 60 && (n + 1).is_power_of_two() && links < 20 {
+            links += 1;
+            (format!("l{}", links - 1), format!("m{links}"))
+        } else {
+            let to = format!("n{i}");
+            (std::mem::replace(&mut name, to.clone()), to)
+        };
+        fs::rename(fx.root.join(&from), fx.root.join(&to)).unwrap();
+        let mut r = raw(fim_op::RENAME, key);
+        (r.parent, r.new_parent) = (dir, dir);
+        r.name[..from.len()].copy_from_slice(from.as_bytes());
+        r.new_name[..to.len()].copy_from_slice(to.as_bytes());
+        w.handle(change(r), fx.t0);
+        most = most.max(w.side[&key].paths.len());
+    }
+    assert!(links > 0);
+    assert!(most <= 64, "{most} names");
+}
+
 /// Touches `key` until `until`, and returns what was reported.
 fn keep_busy(
     fx: &Fx,
@@ -3604,6 +3638,64 @@ fn a_large_busy_append_only_file_is_reported_when_its_beginning_changes() {
     assert_eq!(evs.len(), 1, "{evs:#?}");
 }
 
+/// Opened and closed, never written: its old content is not read again.
+#[test]
+fn a_large_busy_append_only_file_that_is_not_written_is_not_read() {
+    let mut fx = Fx::new("content = \"append_only\"");
+    let rate = 64 << 10;
+    fx.cfg.fim_hash_bytes_per_s = rate;
+    let a = fx.put("a", &"x".repeat(40 << 10));
+    let mut w = fx.worker(Capture::Hooks);
+    w.start(fx.t0);
+    fx.events();
+    let key = w.index.key_of(&a).unwrap();
+    w.bucket = TokenBucket::new(rate, rate, Instant::now());
+    let mut now = fx.t0;
+    let until = now + Duration::from_secs(11);
+    assert!(keep_busy(&fx, &mut w, key, &mut now, until).is_empty());
+    assert!(w.bucket.take(rate, Instant::now()), "some of it was read");
+}
+
+/// The record of `op` comes before what it does, and the look at a busy file
+/// falls in between. Returns the event of the change.
+fn done_after_the_busy_look(op: u8) -> Event {
+    let fx = Fx::new("");
+    let mut w = fx.adopted(Capture::Hooks);
+    let a = fx.root.join("a");
+    let key = w.index.key_of(&a).unwrap();
+    let mut now = fx.t0;
+    let until = now + Duration::from_secs(10);
+    assert!(keep_busy(&fx, &mut w, key, &mut now, until).is_empty());
+    now += STEP;
+    w.handle(change(raw(op, key)), now);
+    w.tick(now);
+    assert!(fx.events().is_empty());
+    assert!(w.settler.busy(now).is_empty(), "it was looked at");
+
+    // Stands in for what `op` does: it writes no record.
+    fs::write(&a, "done now").unwrap();
+    w.tick(now + Duration::from_secs(5));
+    let evs = fx.events();
+    assert_eq!(evs.len(), 1, "{evs:#?}");
+    assert_eq!(w.status(now).scans, 1, "none but the first");
+    assert!(w.side.is_empty());
+    evs[0].clone()
+}
+
+#[test]
+fn a_truncate_that_is_done_after_the_busy_look_is_reported() {
+    let e = done_after_the_busy_look(fim_op::TRUNCATE);
+    assert_eq!(fim_of(&e).op, FimOp::Truncate);
+}
+
+#[test]
+fn an_attribute_change_that_is_done_after_the_busy_look_is_reported() {
+    let e = done_after_the_busy_look(fim_op::SETXATTR);
+    assert_eq!(fim_of(&e).op, FimOp::Setxattr);
+    let e = done_after_the_busy_look(fim_op::REMOVEXATTR);
+    assert_eq!(fim_of(&e).op, FimOp::Removexattr);
+}
+
 /// Writes to `path` through one descriptor until it is dropped.
 struct Scribbler(Arc<AtomicBool>, Option<JoinHandle<()>>);
 
@@ -3772,6 +3864,7 @@ fn busy_files_that_are_slow_to_read_get_a_part_of_the_time() {
         }
     }
     assert!(ticks[0].len() <= 2, "{ticks:?}");
+    assert_eq!(w.turn, Some(fs::metadata(&fx.root).unwrap().uid()));
     let b = fx.root.join("b").to_string_lossy().into_owned();
     assert_eq!(ticks[1], [b], "{ticks:?}");
     let all: BTreeSet<&String> = ticks.iter().flatten().collect();
@@ -3783,7 +3876,17 @@ fn the_files_of_each_owner_take_turns() {
     let key = |ino| InodeKey { dev: 1, ino };
     // 1 to 5 are one user's, the last two others'.
     let owner = |k: InodeKey| (k.ino > 5).then_some(k.ino as u32);
-    let got = in_turn((1..=7).map(key).collect(), owner);
+    let got = in_turn((1..=7).map(key).collect(), owner, Some(7));
+    assert_eq!(got, [1, 6, 7, 2, 3, 4, 5].map(key));
+
+    // One at a time, when each takes long: the others' do not wait for all five.
+    let mut left: Vec<InodeKey> = (1..=7).map(key).collect();
+    let (mut got, mut last) = (Vec::new(), Some(7));
+    while let Some(k) = in_turn(left.clone(), owner, last).first().copied() {
+        last = owner(k);
+        left.retain(|l| *l != k);
+        got.push(k);
+    }
     assert_eq!(got, [1, 6, 7, 2, 3, 4, 5].map(key));
 }
 
