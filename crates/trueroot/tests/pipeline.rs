@@ -25,7 +25,7 @@ use trueroot_common::{
     AUDIT_UNSET, EventHeader, InodeKey, KIND_EXEC, KIND_EXIT, KIND_FORK, KIND_LAUNCH_GUARD,
     KIND_POLICY_MATCH, KIND_SELF_PROTECTION, RAW_VERSION, RawExec, RawExit, RawFork,
     RawLaunchGuard, RawPolicyMatch, RawSelfProtection, TaskLineage, dirs, effective, guard_flag,
-    hook_bit, match_kind, self_flag, self_hook, tags,
+    hook_bit, match_kind, self_cgroup, self_flag, self_hook, tags,
 };
 use trueroot_events::{
     ArgvSource, EntityId, Event, FsDirectory, GuardInfo, MatchKind, Mode, SelfProtInfo, Tag,
@@ -657,6 +657,34 @@ fn self_protection_reason_names_hook_and_target() {
             "process",
             "daemon pid 812, /proc file 99",
         ),
+        (
+            self_hook::FILE_SEND_SIGIOTASK,
+            812,
+            19,
+            "process",
+            "daemon pid 812, signal 19",
+        ),
+        (
+            self_hook::CGROUP_FILE_OPEN,
+            812,
+            4,
+            "process",
+            "daemon pid 812, cgroup.freeze of its cgroup opened for write",
+        ),
+        (
+            self_hook::CGROUP_FILE_OPEN,
+            812,
+            5 | 2 << self_cgroup::LEVEL_SHIFT,
+            "process",
+            "daemon pid 812, cgroup.kill 2 above its cgroup opened for write",
+        ),
+        (
+            self_hook::CGROUP_FILE_OPEN,
+            812,
+            0,
+            "process",
+            "daemon pid 812, a control file of its cgroup opened for write",
+        ),
     ] {
         s.hook = hook;
         s.target = target;
@@ -672,6 +700,20 @@ fn self_protection_reason_names_hook_and_target() {
             ))
         );
     }
+
+    // A move is seen once it has happened, and refused to nobody.
+    s.hook = self_hook::CGROUP_ATTACH_TASK;
+    s.arg = 0;
+    s.effective = 0;
+    let ev = c.observe(RawEvent::SelfProtection(s), &*clock).unwrap();
+    assert_eq!(ev.event.severity, Some(severity::HIGH));
+    assert_eq!(
+        ev.lineage.unwrap().reason.as_deref(),
+        Some(
+            "recorded cgroup_attach_task on daemon pid 812, moved to another cgroup by rule \
+             self.protect on class trueroot.self; a move is never refused"
+        )
+    );
 
     s.hook = 99;
     let ev = c.observe(RawEvent::SelfProtection(s), &*clock).unwrap();
@@ -2466,6 +2508,7 @@ fn seed_proc(tgid: u32, ppid: u32, start_ticks: u64, exe: &str) -> SeedProc {
         start_ticks,
         executable: exe.to_owned(),
         read_ns: 0,
+        image_ns: 0,
     }
 }
 

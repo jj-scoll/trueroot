@@ -7,6 +7,7 @@
 use std::collections::VecDeque;
 use std::io;
 use std::os::fd::{AsRawFd, RawFd};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{SyncSender, TrySendError};
@@ -64,15 +65,22 @@ pub struct BpfCatalogueMaps {
 }
 
 impl BpfCatalogueMaps {
-    pub fn take(ebpf: &mut Ebpf) -> io::Result<Self> {
+    /// By their pins in `dir`: the loaded object keeps its own handles, which
+    /// the programs that load after this, and the launch guard's self-test, use.
+    pub fn open(dir: &Path) -> io::Result<Self> {
+        let open = |name: &'static str| {
+            MapData::from_pin(dir.join(name))
+                .map(Map::HashMap)
+                .map_err(map_err(name))
+        };
         Ok(Self {
-            inode: BpfHashMap::try_from(take(ebpf, maps::CATALOGUE_INODE)?)
+            inode: BpfHashMap::try_from(open(maps::CATALOGUE_INODE)?)
                 .map_err(map_err(maps::CATALOGUE_INODE))?,
-            argv: BpfHashMap::try_from(take(ebpf, maps::CATALOGUE_ARGV)?)
+            argv: BpfHashMap::try_from(open(maps::CATALOGUE_ARGV)?)
                 .map_err(map_err(maps::CATALOGUE_ARGV))?,
-            flags: BpfHashMap::try_from(take(ebpf, maps::UNSAFE_FLAGS)?)
+            flags: BpfHashMap::try_from(open(maps::UNSAFE_FLAGS)?)
                 .map_err(map_err(maps::UNSAFE_FLAGS))?,
-            web_units: BpfHashMap::try_from(take(ebpf, maps::WEB_UNITS)?)
+            web_units: BpfHashMap::try_from(open(maps::WEB_UNITS)?)
                 .map_err(map_err(maps::WEB_UNITS))?,
         })
     }

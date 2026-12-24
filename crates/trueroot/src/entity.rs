@@ -25,7 +25,7 @@ use trueroot_common::fsid::read_lossy;
 use trueroot_common::{
     AUDIT_UNSET, EventHeader, InodeKey, RawAvHit, RawExec, RawExit, RawFork, RawLaunchGuard,
     RawPolicyMatch, RawSelfProtection, SessionRef, av_hit_kind, dirs, guard_flag, hook_bit,
-    match_kind, self_flag, self_hook, self_proc, self_signal_stops, tags as tagbits,
+    match_kind, self_cgroup, self_flag, self_hook, self_proc, self_signal_stops, tags as tagbits,
 };
 use trueroot_events::{
     ArgvSource, AuditUser, AvAction, Effective, EntityId, Event, EventId, File, FsDirectory,
@@ -577,9 +577,9 @@ impl EntityCache {
     /// of `procs` were not cached (over that limit, or pid already cached).
     pub fn add_seeded_procs(&mut self, mut procs: Vec<SeedProc>, ns_per_tick: u64) -> usize {
         self.ns_per_tick = ns_per_tick.max(1);
-        // The executables were read a moment ago. Without a clock, no
-        // earlier program is claimed for any of them.
-        let read_ns = crate::clock::boottime_ns().unwrap_or(u64::MAX);
+        // For those whose `image_ns` is not known. Without a clock, no earlier
+        // program is claimed for them.
+        let now = crate::clock::boottime_ns().unwrap_or(u64::MAX);
         procs.sort_by_key(|p| (p.start_ticks, p.tgid));
         let room = (self.cap / 2).saturating_sub(self.by_entity.len());
         let mut skipped = procs.len();
@@ -609,7 +609,9 @@ impl EntityCache {
                     exit_ns: None,
                     parent,
                     executable: p.executable,
-                    image_ns: read_ns,
+                    // Not the present: programs loaded since, for seconds,
+                    // and what it forked meanwhile has its program.
+                    image_ns: if p.image_ns == 0 { now } else { p.image_ns },
                     image_before: None,
                     seeded_ns: p.read_ns,
                     catalogue_id: 0,
@@ -1526,6 +1528,26 @@ impl EntityCache {
                 format!("daemon pid {}, /proc file{name}{write}", s.target)
             }
             self_hook::KERNEL_MODULE_REQUEST => "module autoload".into(),
+            self_hook::FILE_SEND_SIGIOTASK => {
+                format!("daemon pid {}, signal {}", s.target, s.arg)
+            }
+            self_hook::CGROUP_FILE_OPEN => {
+                let level = s.arg >> self_cgroup::LEVEL_SHIFT;
+                let idx = (s.arg & ((1 << self_cgroup::LEVEL_SHIFT) - 1)) as usize;
+                let name = idx.checked_sub(1).and_then(|i| self_cgroup::NAMES.get(i));
+                let name = name.unwrap_or(&"a control file");
+                let at = match level {
+                    0 => "of".into(),
+                    n => format!("{n} above"),
+                };
+                format!(
+                    "daemon pid {}, {name} {at} its cgroup opened for write",
+                    s.target
+                )
+            }
+            self_hook::CGROUP_ATTACH_TASK => {
+                format!("daemon pid {}, moved to another cgroup", s.target)
+            }
             _ => format!("bpf id {}, command {}", s.target, s.arg),
         };
         let target = if probe_shaped {
@@ -1543,6 +1565,8 @@ impl EntityCache {
             (Some(hook), Some(e)) => {
                 let (decision, why) = if record_only {
                     ("recorded", "no guarded tag, never refused")
+                } else if s.hook == self_hook::CGROUP_ATTACH_TASK {
+                    ("recorded", "a move is never refused")
                 } else if e == Effective::Denied {
                     ("deny", "mode enforce")
                 } else {

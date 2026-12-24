@@ -16,9 +16,10 @@
 //! file, so the pair gives exactly the kernel's value. Needs Linux 5.8.
 
 use std::collections::BTreeMap;
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 use std::fs;
 use std::io;
+use std::os::fd::{AsRawFd, BorrowedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
@@ -26,6 +27,8 @@ use crate::InodeKey;
 
 /// `statfs.f_type` of btrfs.
 pub const BTRFS_SUPER_MAGIC: i64 = 0x9123_683E;
+/// `f_type` of cgroup v2.
+pub const CGROUP2_SUPER_MAGIC: i64 = 0x6367_7270;
 /// `statfs.f_type` of bcachefs.
 pub const BCACHEFS_SUPER_MAGIC: i64 = 0xca45_1a4e;
 
@@ -140,20 +143,25 @@ pub fn inode_key_for(path: &Path) -> io::Result<InodeKey> {
 /// through (e.g. `AT_SYMLINK_NOFOLLOW`), with `AT_STATX_SYNC_AS_STAT` added.
 pub fn statx(path: &Path, flags: libc::c_int) -> io::Result<libc::statx> {
     let c = CString::new(path.as_os_str().as_bytes())?;
+    statx_at(libc::AT_FDCWD, &c, flags | libc::AT_STATX_SYNC_AS_STAT)
+}
+
+/// [`statx`] of the file `fd` is open on (`O_PATH` is enough), from what the
+/// kernel holds of it: on a network mount a server that is gone would hold up
+/// the caller for as long as it is. Inode number and mount id do not change
+/// while the file is open; type and mode can be out of date.
+pub fn statx_fd(fd: BorrowedFd<'_>) -> io::Result<libc::statx> {
+    let flags = libc::AT_EMPTY_PATH | libc::AT_STATX_DONT_SYNC;
+    statx_at(fd.as_raw_fd(), c"", flags)
+}
+
+fn statx_at(dir: libc::c_int, c: &CStr, flags: libc::c_int) -> io::Result<libc::statx> {
     // SAFETY: an all-zero statx is a valid value (integers and padding).
     let mut stx: libc::statx = unsafe { core::mem::zeroed() };
     let mask = libc::STATX_TYPE | libc::STATX_MODE | libc::STATX_INO | libc::STATX_MNT_ID;
     // SAFETY: `c` is NUL-terminated and `stx` is a valid, writable statx;
     // both outlive the call.
-    let rc = unsafe {
-        libc::statx(
-            libc::AT_FDCWD,
-            c.as_ptr(),
-            flags | libc::AT_STATX_SYNC_AS_STAT,
-            mask,
-            &mut stx,
-        )
-    };
+    let rc = unsafe { libc::statx(dir, c.as_ptr(), flags, mask, &mut stx) };
     if rc != 0 {
         return Err(io::Error::last_os_error());
     }
@@ -171,6 +179,20 @@ pub fn fs_magic(path: &Path) -> io::Result<i64> {
     }
     // `f_type`'s type varies by architecture and libc (glibc x86_64: i64;
     // musl x86_64: u64). Filesystem magics fit in 32 bits, so `as` is exact.
+    #[allow(clippy::unnecessary_cast)]
+    Ok(st.f_type as i64)
+}
+
+/// [`fs_magic`] of the filesystem an open file is on.
+pub fn file_magic(file: &fs::File) -> io::Result<i64> {
+    // SAFETY: an all-zero statfs is a valid value (integers only).
+    let mut st: libc::statfs = unsafe { core::mem::zeroed() };
+    // SAFETY: the descriptor is open while `file` is borrowed, and `st` is a
+    // valid, writable statfs.
+    if unsafe { libc::fstatfs(file.as_raw_fd(), &mut st) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // As in `fs_magic`.
     #[allow(clippy::unnecessary_cast)]
     Ok(st.f_type as i64)
 }

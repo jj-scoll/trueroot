@@ -72,7 +72,7 @@ const TRUST_TAGS: u32 = tags::PKG_MANAGER;
 /// Flags are the exception: the kernel reads them into larger heads (64
 /// bytes in the guard, 128 in the exec walk) and copies them into the key,
 /// so their limit is `trueroot_common::FLAG_MAX` (48).
-const ARG_MAX: usize = 128 - 2;
+pub(crate) const ARG_MAX: usize = 128 - 2;
 const FLAG_MAX: usize = trueroot_common::FLAG_MAX;
 /// The gate token follows the 4-byte id inside `ArgKey.value`.
 const GATE_MAX: usize = 128 - 4 - 2;

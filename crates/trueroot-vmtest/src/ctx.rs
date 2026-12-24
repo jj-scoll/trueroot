@@ -466,7 +466,10 @@ fn loss_counters(status: &serde_json::Value) -> BTreeMap<String, u64> {
 /// Both sides are the last status file written, not the instant the wait
 /// began or ended: the daemon writes it about once a second, and one that
 /// died or hung leaves its last file behind.
-fn losses_text(start: Option<&serde_json::Value>, end: Option<&serde_json::Value>) -> String {
+pub(crate) fn losses_text(
+    start: Option<&serde_json::Value>,
+    end: Option<&serde_json::Value>,
+) -> String {
     let Some(end) = end else {
         return "daemon losses unknown: no readable status.json".into();
     };

@@ -34,6 +34,7 @@ pub mod net_flows;
 pub mod policy;
 pub mod prevention;
 pub mod response;
+pub mod seed;
 pub mod server_profile;
 pub mod sigma;
 pub mod smoke;
@@ -95,6 +96,7 @@ pub fn by_module() -> Vec<(&'static str, &'static [Scenario])> {
         ("smoke", SMOKE),
         ("loader", loader::SCENARIOS),
         ("lineage", lineage::SCENARIOS),
+        ("seed", seed::SCENARIOS),
         ("coverage", coverage::SCENARIOS),
         ("policy", policy::SCENARIOS),
         ("failure", failure::SCENARIOS),
@@ -188,6 +190,8 @@ pub const SLOW: &[(&str, u32)] = &[
     ("install_bad_upgrade_uninstall", 110),
     ("fim_offline_change_reported_at_start", 75),
     ("boot_assess_fallback", 51),
+    // Five starts, each with some 2,000 processes. Estimate.
+    ("seed_follows_a_growing_tree", 60),
     ("fim_owned_hooks_attach", 46),
     ("fim_kf1_hook_corpus", 36),
     ("bench_harness_smoke", 29),

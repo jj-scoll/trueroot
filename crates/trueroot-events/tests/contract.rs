@@ -1004,12 +1004,16 @@ fn tamper_integrity_names() {
 }
 
 #[test]
-fn tamper_daemon_frozen_serialises() {
-    let t = Tamper::DaemonFrozen;
-    assert_eq!(t.as_str(), "daemon_frozen");
-    let json = serde_json::to_string(&t).unwrap();
-    assert_eq!(json, "\"daemon_frozen\"");
-    assert_eq!(serde_json::from_str::<Tamper>(&json).unwrap(), t);
+fn the_tampers_the_watchdog_reports_serialise() {
+    for (t, name) in [
+        (Tamper::DaemonFrozen, "daemon_frozen"),
+        (Tamper::PidFileWrong, "pid_file_wrong"),
+    ] {
+        assert_eq!(t.as_str(), name);
+        let json = serde_json::to_string(&t).unwrap();
+        assert_eq!(json, format!("\"{name}\""));
+        assert_eq!(serde_json::from_str::<Tamper>(&json).unwrap(), t);
+    }
 }
 
 /// `coverage.integrity` is additive: omitted while absent (so the golden,
@@ -1114,6 +1118,9 @@ fn self_protection_category_follows_the_hook() {
         ("sb_mount", "configuration"),
         ("proc_file_open", "process"),
         ("kernel_module_request", "driver"),
+        ("file_send_sigiotask", "process"),
+        ("cgroup_file_open", "process"),
+        ("cgroup_attach_task", "process"),
     ] {
         let e = self_protection_event_on(hook, "x", Effective::Denied);
         assert_eq!(e.event.category, vec![category], "{hook}");

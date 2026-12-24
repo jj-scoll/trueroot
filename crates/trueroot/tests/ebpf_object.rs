@@ -30,7 +30,8 @@ fn object_declares_every_contract_map() {
     // + AV_DENY, AV_CONFIG and AV_DROPS (W2) + ANY_DIR_A/B (W1 open item 7)
     // + ALERTS and ALERT_SEQ (the overflow ring for alerts) + FOREIGN_CODE
     // + RECOVER_WORK.
-    assert_eq!(maps::ALL.len(), 66);
+    // + SEED_FORKS and SEED_CTL (forks during seeding) + DAEMON_CGROUP.
+    assert_eq!(maps::ALL.len(), 69);
     assert!(maps::ALL.contains(&maps::XCOUNT));
     assert!(maps::ALL.contains(&maps::SELF_SEEN));
     assert!(maps::ALL.contains(&maps::WEB_UNITS));
@@ -41,6 +42,115 @@ fn object_declares_every_contract_map() {
     for m in [maps::FIM_INODE, maps::FIM_DIR] {
         assert!(maps::ALL.contains(&m), "{m} not in maps::ALL");
     }
+}
+
+/// The maps v0.1.0-rc.2 leaves pinned, as in its released object: name,
+/// type, key size, value size, entries, flags. The daemon replaces a pin that
+/// differs from its own object with an empty map.
+#[rustfmt::skip]
+const RC2_PINS: &[(&str, u32, u32, u32, u32, u32)] = &[
+    ("ANY_DIR_A", 1, 48, 4, 64, 0),
+    ("ANY_DIR_B", 1, 48, 4, 64, 0),
+    ("ARGV_WORK", 6, 4, 6152, 1, 0),
+    ("AV_CONFIG", 2, 4, 8, 8, 0),
+    ("AV_DENY", 1, 16, 40, 4096, 0),
+    ("AV_DROPS", 6, 4, 8, 8, 0),
+    ("CATALOGUE_ARGV", 1, 136, 16, 1024, 0),
+    ("CATALOGUE_INODE", 1, 16, 16, 4096, 0),
+    ("CONFIG", 2, 4, 8, 10, 0),
+    ("DIR_CLASS_A", 1, 16, 8, 1024, 0),
+    ("DIR_CLASS_B", 1, 16, 8, 1024, 0),
+    ("DNS_HASH_KEY", 2, 4, 16, 1, 0),
+    ("DNS_LEARNED", 1, 24, 32, 65536, 0),
+    ("DNS_RESOLVERS", 1, 16, 4, 16, 0),
+    ("DNS_SCRATCH", 6, 4, 744, 1, 0),
+    ("DNS_SOCK", 1, 8, 32, 4096, 0),
+    ("DROPS", 6, 4, 8, 16, 0),
+    ("EGRESS_RULES_A", 2, 4, 16, 8, 0),
+    ("EGRESS_RULES_B", 2, 4, 16, 8, 0),
+    ("EGRESS_SETS_A", 2, 4, 280, 8, 0),
+    ("EGRESS_SETS_B", 2, 4, 280, 8, 0),
+    ("EVENTS", 27, 0, 112, 8388608, 0),
+    ("EXEC_SCRATCH", 9, 4, 40, 16384, 0),
+    ("FIM_DIR", 1, 16, 8, 4096, 0),
+    ("FIM_INODE", 1, 16, 8, 16384, 0),
+    ("GUARD_SCRATCH", 9, 4, 456, 1024, 0),
+    ("GUARD_TEST", 2, 4, 56, 1, 0),
+    ("HEARTBEAT", 2, 4, 8, 1, 0),
+    ("ISOLATION", 2, 4, 16, 1, 0),
+    ("ISO_ALLOW", 1, 32, 1, 64, 0),
+    ("ISO_SAMPLE", 1, 32, 8, 64, 0),
+    ("ISO_STATS", 6, 4, 8, 8, 0),
+    ("LAUNCH_CFG_A", 2, 4, 8, 1, 0),
+    ("LAUNCH_CFG_B", 2, 4, 8, 1, 0),
+    ("LAUNCH_PARENTS_A", 1, 16, 1, 1024, 0),
+    ("LAUNCH_PARENTS_B", 1, 16, 1, 1024, 0),
+    ("LAUNCH_UNITS_A", 1, 128, 4, 1024, 0),
+    ("LAUNCH_UNITS_B", 1, 128, 4, 1024, 0),
+    ("LINEAGE_BY_TGID", 1, 4, 64, 65536, 0),
+    ("NAMED_A", 1, 48, 4, 512, 0),
+    ("NAMED_B", 1, 48, 4, 512, 0),
+    ("NET_CTL", 2, 4, 8, 1, 0),
+    ("NET_FLOWS", 1, 24, 32, 16384, 0),
+    ("NET_STATS", 6, 4, 8, 18, 0),
+    ("OBJ_CLASS_A", 1, 16, 4, 4096, 0),
+    ("OBJ_CLASS_B", 1, 16, 4, 4096, 0),
+    ("OPENERS_A", 1, 24, 1, 1024, 0),
+    ("OPENERS_B", 1, 24, 1, 1024, 0),
+    ("POLICY_SEL", 2, 4, 4, 1, 0),
+    ("RESP_ACTIVE", 2, 4, 4, 1, 0),
+    ("RESP_SESSIONS", 1, 16, 40, 64, 0),
+    ("RULES_A", 1, 4, 200, 1024, 0),
+    ("RULES_B", 1, 4, 200, 1024, 0),
+    ("SELF_IDS", 1, 8, 1, 256, 0),
+    ("SELF_SEEN", 9, 24, 16, 4096, 0),
+    ("SEQ", 6, 4, 8, 1, 0),
+    ("TASK_LINEAGE", 29, 4, 64, 0, 1),
+    ("UNSAFE_FLAGS", 1, 64, 1, 1024, 0),
+    ("UNTAGGED_OBJ_A", 1, 16, 16, 64, 0),
+    ("UNTAGGED_OBJ_B", 1, 16, 16, 64, 0),
+    ("WEB_UNITS", 1, 144, 16, 1024, 0),
+    ("XCOUNT", 2, 4, 8, 8, 0),
+];
+
+/// An upgrade from rc.2 keeps what its maps hold. In `CONFIG` that is the
+/// policy generation: starting again at 1, it would give the alerts of one
+/// policy the rule names of another.
+#[test]
+fn an_upgrade_from_rc2_keeps_its_maps() {
+    // Counters, which start at 0 again: `net_stat::WOULD_DENY_LOST` is new.
+    const REPLACED: &[&str] = &[maps::NET_STATS];
+    let obj = aya_obj::Object::parse(EBPF_OBJ).unwrap();
+    let differ: Vec<_> = RC2_PINS
+        .iter()
+        .filter_map(|&(name, ty, key, value, entries, flags)| {
+            let m = obj
+                .maps
+                .get(name)
+                .unwrap_or_else(|| panic!("{name} missing"));
+            let now = (
+                m.map_type(),
+                m.key_size(),
+                m.value_size(),
+                m.max_entries(),
+                m.map_flags(),
+            );
+            (now != (ty, key, value, entries, flags)).then_some((name, now))
+        })
+        .collect();
+    let names: Vec<_> = differ.iter().map(|(name, _)| *name).collect();
+    assert_eq!(names, REPLACED, "{differ:?}");
+}
+
+/// The daemon's cgroups have a map of their own, so that `CONFIG` keeps its
+/// size.
+#[test]
+fn object_has_the_daemon_cgroup_map() {
+    let obj = aya_obj::Object::parse(EBPF_OBJ).unwrap();
+    let m = obj.maps.get("DAEMON_CGROUP").expect("map missing");
+    let config = obj.maps.get(maps::CONFIG).expect("map missing");
+    assert_eq!(m.map_type(), config.map_type());
+    assert_eq!((m.key_size(), m.value_size(), m.max_entries()), (4, 8, 8));
 }
 
 /// The overflow ring for alerts has a size of its own, and its own sequence:
@@ -56,6 +166,22 @@ fn object_has_the_alert_ring() {
         assert!(maps::ALL.contains(&m), "{m} not in maps::ALL");
         let map = obj.maps.get(m).unwrap_or_else(|| panic!("{m} missing"));
         assert_eq!(map.max_entries(), want, "{m}");
+    }
+}
+
+/// The fork program records the forks seeding has to know about.
+#[test]
+fn object_has_the_seeding_fork_record() {
+    use trueroot_common::{SEED_FORKS_MAX, seed_ctl};
+    let obj = aya_obj::Object::parse(EBPF_OBJ).unwrap();
+    for (m, key, value, max) in [
+        (maps::SEED_FORKS, 16, 32, SEED_FORKS_MAX as u32),
+        (maps::SEED_CTL, 4, 8, seed_ctl::LEN),
+    ] {
+        assert!(maps::ALL.contains(&m), "{m} not in maps::ALL");
+        let map = obj.maps.get(m).unwrap_or_else(|| panic!("{m} missing"));
+        let got = (map.key_size(), map.value_size(), map.max_entries());
+        assert_eq!(got, (key, value, max), "{m}");
     }
 }
 
@@ -403,15 +529,19 @@ fn object_has_the_fim_programs() {
 }
 
 /// Item 5 self-protection: the bpffs mount guards and the procfs open guard,
-/// each an LSM program on its own hook.
+/// the signal guard, and the cgroup guard with the tracepoint that follows
+/// the daemon.
 #[test]
-fn object_has_the_selfprot_mount_and_proc_programs() {
+fn object_has_the_selfprot_programs() {
     let file = object::File::parse(EBPF_OBJ).unwrap();
     for (sec, prog) in [
         ("lsm/sb_umount", "trueroot_spum"),
         ("lsm/move_mount", "trueroot_spmv"),
         ("lsm/sb_mount", "trueroot_spmnt"),
         ("lsm/file_open", "trueroot_spfo"),
+        ("lsm/file_send_sigiotask", "trueroot_sigio"),
+        ("lsm/file_open", "trueroot_spcg"),
+        ("tp_btf/cgroup_attach_task", "trueroot_spcm"),
     ] {
         let syms = symbols_in(&file, sec);
         assert!(syms.contains(&prog), "{sec}: {syms:?}");

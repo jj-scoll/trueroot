@@ -144,6 +144,9 @@ pub enum Tamper {
     /// writes this event, not the daemon; its `tier_reasons` say what the
     /// watchdog did.
     DaemonFrozen,
+    /// `trueroot.pid` does not name the daemon that the pinned `CONFIG` map
+    /// names, which is running. The watchdog writes this event too.
+    PidFileWrong,
 }
 
 impl Tamper {
@@ -159,6 +162,7 @@ impl Tamper {
             Self::TraceViewFiltered => "trace_view_filtered",
             Self::SymbolViewFiltered => "symbol_view_filtered",
             Self::DaemonFrozen => "daemon_frozen",
+            Self::PidFileWrong => "pid_file_wrong",
         }
     }
 }

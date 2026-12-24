@@ -653,3 +653,26 @@ fn self_paths_guard_the_tracefs_probe_files() {
         assert!(s.files.contains(&PathBuf::from(f)), "{f}: {:?}", s.files);
     }
 }
+
+/// The run directory holds what the watchdog goes by (the pid file, the
+/// lock, its own history), and the feeds hold what was already reported.
+#[test]
+fn self_paths_guard_the_run_directory_and_the_feeds() {
+    let dirs = |forward_dir: Option<PathBuf>| {
+        let cfg = trueroot::config::Config {
+            run_dir: "/r".into(),
+            ecs_dir: "/e".into(),
+            state_dir: "/s".into(),
+            forward_dir,
+            ..Default::default()
+        };
+        trueroot::policy_maps::self_paths(&cfg, std::path::Path::new("/c.toml")).dirs
+    };
+    let pins = PathBuf::from(trueroot::loader::PIN_ROOT);
+    let always = [pins, "/s".into(), "/r".into(), "/e".into()];
+    assert_eq!(dirs(None), always);
+    assert_eq!(
+        dirs(Some("/f".into())),
+        [&always[..], &["/f".into()]].concat()
+    );
+}

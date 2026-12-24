@@ -136,7 +136,7 @@ no LSM program loads at all (eleven fentry twins do). Two ways to close it, for 
 owner: seed running processes right after the core group attaches and
 before the optional LSM groups load (the loader is one call today, so this
 splits it), or give the scenario's agent longer than 3 s (which hides the
-longer start-up rather than shortening it).
+longer start-up rather than shortening it). The loader now does the first.
 
 ## W1 Task 9: `page_offset_base` (G-24) and the cpuinfo signal (G-16)
 

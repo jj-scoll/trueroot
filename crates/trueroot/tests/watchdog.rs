@@ -29,6 +29,7 @@ fn watchdog_decides_every_combination() {
     let table = [
         (Running, [Nothing, Alert, Nothing, Nothing]),
         (Stopped, [Resume, Resume, Nothing, Nothing]),
+        (CgroupFrozen, [Resume, Resume, Nothing, Nothing]),
         (Traced, [Nothing, Alert, Nothing, Nothing]),
         // A dead daemon fails open on time, resume or not.
         (Zombie, [Nothing, Unpin, Nothing, Unpin]),
@@ -57,6 +58,7 @@ fn watchdog_leaves_a_beating_daemon_alone_unless_stopped() {
         (DaemonState::Running, Nothing, Nothing),
         (DaemonState::Traced, Nothing, Nothing),
         (DaemonState::Stopped, Resume, Restart),
+        (DaemonState::CgroupFrozen, Resume, Restart),
     ] {
         let l = Look {
             beating: true,
@@ -77,10 +79,12 @@ fn watchdog_without_a_heartbeat_goes_by_the_process_state() {
         (false, Running, Nothing),
         (false, Traced, Alert),
         (false, Stopped, Resume),
+        (false, CgroupFrozen, Resume),
         (false, Dead, Nothing),
         (true, Running, Nothing),
         (true, Traced, Alert),
         (true, Stopped, Resume),
+        (true, CgroupFrozen, Resume),
         (true, Dead, Unpin),
     ] {
         let l = Look {
@@ -106,6 +110,7 @@ fn watchdog_restarts_rarely() {
         (Stopped, recent(2, 0, false), Resume),
         (Stopped, recent(3, 0, false), Restart),
         (Stopped, recent(3, 0, true), Resume),
+        (CgroupFrozen, recent(3, 0, false), Restart),
         // Slow, hung or traced: about five minutes of silence first.
         (Running, recent(0, 29, false), Alert),
         (Running, recent(0, 30, false), Restart),
