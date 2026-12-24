@@ -717,12 +717,13 @@ lines (`lineage.burst`). It never denies.
 - **The default AGENT rules stay audit.** K3 (`docs/spikes/k3.md`, outcome
   (b)) found 65 legitimate agent opens of these classes in one day, so
   `<class>.agent` rules ship in audit for the records and are not
-  enforce-ready; only `<class>.install` rules are, with two exceptions.
+  enforce-ready; only `<class>.install` rules are, with three exceptions.
   `cred.agent-tokens.install` covers whole agent directories, and to
   enforce it could break an agent's own installer. The
   `persist.repo-*.install` rules have had no audit period, and those for
   hooks and tool files also match `ORPHAN_OF`, which an agent carries once
-  its parent exits.
+  its parent exits. The `kernel.*.install` rules match both tags and have
+  had no audit period either.
 - **`~/.aws/credentials` is readable by agents.** It is in `cred.aws-sso`
   with the AWS SSO config and cache (spec §2 G3), so `tofu`, boto3 and the
   aws CLI keep working under an agent: an `AGENT` lineage's read is neither
@@ -736,6 +737,64 @@ lines (`lineage.burst`). It never denies.
   rename, or a home with no `~/.aws` when the policy is applied, leaves it
   unprotected until the next apply (see the rename-replace limitation
   above).
+- **A write to a kernel setting is recorded as an open, by name.** Two
+  classes, audit only, cover settings that change what the kernel runs or
+  enforces. `kernel.helper`: `core_pattern`, `modprobe`, `hotplug` and
+  `poweroff_cmd` in `/proc/sys/kernel`, `/sys/kernel/uevent_helper`,
+  binfmt_misc's `register` and `release_agent` of a version 1 cgroup
+  hierarchy. `kernel.mac`: SELinux's `enforce`, `disable` and `load`,
+  AppArmor's `.replace`, `.remove` and module parameters. They match by
+  name, because the kernel makes these files' inodes as they are asked for
+  and differently in every mount. So a write through a second
+  `mount -t proc`, or from inside a container, matches as well. A host that
+  has its own policy, `/var/lib/trueroot/policy/active.toml`, does not get
+  the two classes from an upgrade: that file is used in place of the shipped
+  policy. Add the two classes and their rules to a copy of it, which needs
+  `version = 2`, and load the copy with `trueroot policy apply`: that
+  refuses a policy that does not compile and keeps the old one. A file
+  edited in place and not valid leaves no policy in force after a reboot. A
+  build from before these classes refuses their `/file` names. What a record
+  means:
+  - *It says that the file was opened for writing*, by which process and
+    under which tags. It does not have the value, and does not say that the
+    kernel took it: SELinux refuses `disable` once a policy is loaded.
+    `file.path` is the name alone; `lineage.fs_directory` has the rest,
+    `sys/kernel` for `core_pattern` and `.` for a file in the root of its
+    filesystem, such as `enforce`.
+  - *Only a tagged process leaves one.* systemd, a container engine or a
+    package manager that no tagged process started leaves none. A package
+    that a tagged shell installs can: one that loads an SELinux module or an
+    AppArmor profile, or registers a binfmt_misc handler. So can
+    `sysctl --system`, and a container engine started from such a shell.
+  - *A file with such a name elsewhere can match*: `enforce`, `disable`,
+    `load`, `register`, `release_agent`, `.replace` or `.remove` directly in
+    the root of any filesystem (`/tmp/load` where `/tmp` is a mount), and the
+    others in any directory of the same name, such as `kernel/modprobe` in a
+    source tree.
+  - *Not recorded:* a release agent given as a mount option
+    (`mount -t cgroup -o release_agent=...`), which only the exec of `mount`
+    shows; a write through a descriptor that an untagged process opened; the
+    helper path of a single driver (drbd's `usermode_helper`); SELinux
+    booleans; AppArmor's `.load`, which only adds a profile, and the files
+    of an AppArmor policy namespace; other security modules.
+  - *Files that set the same things at boot are not in these classes*:
+    `sysctl.d`, `modprobe.d`, `binfmt.d` and `apparmor.d` under `/etc`, and
+    `/etc/selinux/config`. A tagged process that writes one leaves no
+    `kernel.*` record, and neither does the untagged process that applies it
+    at the next boot. File integrity monitoring, which is off by default, has
+    the first two in its list.
+- **A program the kernel starts itself has no lineage.** The program named in
+  `core_pattern` or `release_agent` is started by a kernel thread, not by the
+  process that wrote the name or the one that crashed. So it carries no tag,
+  no rule for a tagged process applies to it, and nothing in its records
+  links it to the write. That it ran is on record: its exec event has the
+  path, the arguments and the user, and `process.parent.pid` 2 (kthreadd).
+  A program that has this parent was started by the kernel, or by such a
+  program that passed its own parent on (`CLONE_PARENT`). That event is
+  not an alert: kernels start such programs in normal work, for example a
+  distribution's core dump handler. A program the kernel waits for, as it does
+  for `modprobe`, is the child of a kernel worker instead; its exec event has
+  no `process.parent`, like that of any process whose parent is not known.
 - **Below T2 a rename exchange is recorded once.** At T1 and T0 the
   `security_inode_rename` fentry twin records the policy matches. It runs
   once per `renameat2(RENAME_EXCHANGE)` call, while the LSM hook runs a

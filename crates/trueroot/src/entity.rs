@@ -50,8 +50,9 @@ pub const MAX_CHAIN: usize = 64;
 /// Live web runtimes an eviction may pass over ([`EntityCache`]'s FIFO).
 const RUNTIME_KEEP: usize = 1024;
 
-/// kthreadd, the parent of every kernel thread (header pids are global).
-const KTHREADD_PID: u32 = 2;
+/// kthreadd, the parent of every kernel thread and of most programs the
+/// kernel starts itself (header pids are global).
+pub(crate) const KTHREADD_PID: u32 = 2;
 
 /// Addresses the name table keeps (W4).
 pub const NET_NAMES_CAP: usize = 8192;
@@ -927,6 +928,12 @@ impl EntityCache {
             h.tgid,
         );
         let chain = self.chain(&me);
+        // Named, though never cached: a program the kernel started itself
+        // then differs from one whose parent is unknown.
+        let parent = parent.or_else(|| {
+            (h.ppid == KTHREADD_PID)
+                .then(|| (EntityId::new(&self.boot_id, KTHREADD_PID, 0), KTHREADD_PID))
+        });
         let ts = self.stamp(clock, h.ts_boot_ns);
         Event::process_exec(
             ts,
