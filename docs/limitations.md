@@ -722,7 +722,14 @@ lines (`lineage.burst`). It never denies.
   every home where only root can write; the paths the policy spells out;
   what its wildcards find; and last the files a class excludes. Within
   one of these the homes take turns, so one home cannot use up the rows of
-  the others; everything outside the homes counts as one more home.
+  the others.
+  - That does not hold from one of them to the next: what wildcards find in
+    one home can take the rows of files excluded in another, which are then
+    guarded.
+  - The homes are `/root` and those `/etc/passwd` lists for users with a uid
+    of 1000 or more and for the web servers' accounts, wherever they are.
+    Everything else shares the turns of one more home, also the homes of
+    users that only a directory service (LDAP, SSSD) knows.
   - An excluded file without a row is guarded like the rest of its class,
     so an ordinary read of it can be recorded, or denied by a rule in
     enforce.
@@ -734,7 +741,10 @@ lines (`lineage.burst`). It never denies.
     the class's coverage `reason`. Nothing names the files.
   - A policy that needs more rows than there are for what only root can
     write is still refused, by `policy check` as by the daemon. 16 rows of
-    each of the three maps are kept for trueroot's own files.
+    each of the three maps are kept for trueroot's own files, so that is
+    more than 4080, 1008 or 496 rows, the last less those its `suffixes`
+    take. A policy within those 16 rows of the limit may have loaded in
+    earlier versions and is refused now.
   - A name of more than 31 bytes that does not exist cannot be guarded. In
     a place that only root can write it refuses the policy; elsewhere it is
     reported in the same way and guarded from the first apply after the
