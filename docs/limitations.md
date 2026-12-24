@@ -245,9 +245,9 @@ missed is counted: `trueroot status` prints a reason that starts with
 until the next start. The same line says so when the catalogue could not be
 read or applied at the start: seeding then matches no program, and is not
 repeated when a later refresh succeeds. What it cannot know of is below.
-`forks were not recorded` includes each fork during seeding that the kernel
-skipped the fork program for. That count is host-wide, so it is an upper
-bound: such a child may have been found in `/proc` all the same, or have
+`runs of the fork program were skipped by the kernel` counts forks during
+seeding that are therefore on no record. That count is host-wide, so it is an
+upper bound: such a child may have been found in `/proc` all the same, or have
 nothing to do with an agent. On a busy host with a preemptible kernel the
 coverage can therefore be `degraded` until the next start although nothing
 was missed. A kernel before 5.12 does not count them, and there they are not
@@ -261,23 +261,29 @@ reported.
   way round, a child forked before the start is taken as a child of what
   its parent runs now: it is tagged even if it was forked before its parent
   ran the agent. The same can happen to a child forked during the start, if
-  the daemon finds it in `/proc` in the instant before its fork is on record
-  and its parent then runs the agent before the daemon reads it. The tag too
-  many is not reported.
+  its parent then runs the agent and one of two moments is hit: the daemon
+  finds the child in `/proc` in the instant before its fork is on record, or
+  it reads and tags the parent in the instant before the kernel's program for
+  that exec has stored its own value. The tag too many is not reported.
+  A web runtime that a web server's shell starts during the start lacks
+  `WEB_SPAWN` if the shell runs an agent or an install before it is read.
 - **A tree that forks faster than it can be tagged is not followed for
   ever.** Seeding ends when a round finds nothing left to tag. It gives up 2
   seconds after its first pass, or after 1,000 rounds, and says so. It also
   says so when it has read the record of forks 10 times in a row and each time
   found a parent it knew nothing of. A child of such a parent may then have a
   tag too many. Any user can cause this with a few forks at the right moments.
-- **The daemon's own process is protected only after seeding.** The other
-  programs load after it, and then the kernel is told which process is the
-  daemon. Until then a signal to it, a ptrace or a freeze of it is neither
-  refused nor recorded. On a restart that is so although the programs of the
-  earlier daemon are still attached; those keep protecting its pins and BPF
-  objects. Seeding takes its first pass over all processes, which has no time
-  limit, then at most 2 seconds, and what is left of the round and the
-  listing under way at that moment.
+- **On a first start the daemon's own process is protected only after
+  seeding.** The programs that do so load after it. Until then a signal to the
+  daemon, a ptrace or a freeze of it is neither refused nor recorded. The same
+  holds for a restart after the pinned programs were removed, and for an
+  upgrade from a release without these programs or with another layout of the
+  maps they read (`CONFIG`, `DAEMON_CGROUP`): the new daemon then replaces
+  those maps, and the old programs do not see what it writes. On any other
+  restart the programs of the earlier daemon are still attached, and protect
+  the new one from just before seeding begins. Seeding takes its first pass
+  over all processes, which has no time limit, then at most 2 seconds, and
+  what is left of the round and the listing under way at that moment.
 - **A program on a mount the daemon does not see** (in another mount
   namespace) is matched by its name only, not by its file.
 - **Only the first thread is given tags.** A thread that holds no copy of its
@@ -294,8 +300,19 @@ reported.
   exec, the orphan mark) is lost for that process. The other way round, an exec
   or an orphan mark that is under way during the daemon's write can store a
   value without the tags just written. The daemon adds them again in its next
-  round. If the process has exited by then, what it forked in between can stay
-  untagged, and that is not reported.
+  round, and before the last one it waits until every kernel program that was
+  running has ended (`membarrier`). Three cases are left, and none is
+  reported beyond what is said here:
+  - The process has exited by then. What it forked in between can stay
+    untagged.
+  - Seeding stopped at its limit, which is reported, but not for which
+    process. There is no round after the wait then.
+  - The kernel does not wait: with `nohz_full` or without `membarrier`, which
+    the daemon logs, and with a single CPU online. The programs have then very
+    likely ended, but that is not certain where the kernel can interrupt them.
+    One that had not can leave the process without the inherited tags, or
+    leave only the copy that the network programs read without them, until its
+    next exec.
 - **Without a procfs of its own the daemon reads `/proc`,** where root can
   mount something over a process's directory. A process that cannot be read
   is counted; one whose files are replaced by plausible ones is not. The use

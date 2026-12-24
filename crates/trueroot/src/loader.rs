@@ -1965,7 +1965,7 @@ pub fn raise_memlock() -> io::Result<()> {
 
 /// [`load_and_attach_with`] without a test switch.
 pub fn load_and_attach(tier: Tier, cfg: &Config, pins: &PinLayout) -> Result<Loaded, LoadError> {
-    load_and_attach_with(tier, cfg, pins, &TestSwitches::default(), &mut |_| {})
+    load_and_attach_with(tier, cfg, pins, &TestSwitches::default(), &mut |_, _| {})
 }
 
 /// Loads the object with every map pinned under `pins.maps()`, loads and
@@ -1984,7 +1984,8 @@ pub fn load_and_attach(tier: Tier, cfg: &Config, pins: &PinLayout) -> Result<Loa
 /// `on_core` is called once the core group runs and `CONFIG` is written: what
 /// must not wait for the other groups, whose load takes seconds. It gets the
 /// object to read only: the programs of those groups name its maps by fd, so
-/// a map taken out of it here would make them fail to load.
+/// a map taken out of it here would make them fail to load. It beats the
+/// heartbeat itself if it can take long.
 ///
 /// `t.reject_program` names a hook (one of [`TEST_REJECT_HOOKS`]) whose
 /// program is replaced by one the verifier always rejects.
@@ -2004,7 +2005,7 @@ pub fn load_and_attach_with(
     cfg: &Config,
     pins: &PinLayout,
     t: &TestSwitches,
-    on_core: &mut dyn FnMut(&Ebpf),
+    on_core: &mut dyn FnMut(&Ebpf, &Heartbeat),
 ) -> Result<Loaded, LoadError> {
     let test_reject = t.reject_program.as_deref();
     fs::create_dir_all(pins.maps())?;
@@ -2101,8 +2102,10 @@ pub fn load_and_attach_with(
     // A mark in the pinned maps belonged to a daemon that is gone; the
     // fork deny would act on it as soon as it is attached below.
     crate::response::marks::clear_stale(pins);
-    on_core(&ebpf);
-    // It may have taken seconds.
+    // Before `on_core`, which can take seconds: the programs a previous
+    // daemon left attached protect this one from here on.
+    write_identity(&mut ebpf)?;
+    on_core(&ebpf, &heartbeat);
     heartbeat.beat()?;
 
     let mut loaded = Loaded {
@@ -2203,19 +2206,9 @@ pub fn load_and_attach_with(
         loaded.hooks_failed.push(name.to_string());
         loaded.hook_reasons.push((name.to_string(), reason));
     }
-    // Before the tgid, from which on a move updates them in the kernel.
-    let mut cgroups = crate::cgroup::own_ids().into_iter();
-    for level in 0..DAEMON_CGROUP_LEVELS {
-        let id = cgroups.next().unwrap_or(0);
-        set_slot(&mut loaded.ebpf, maps::DAEMON_CGROUP, level, id)?;
-    }
-    // The self-test's helper is our child: the guard recognises it by its
-    // parent's tgid.
-    set_config(
-        &mut loaded.ebpf,
-        config_idx::DAEMON_TGID,
-        u64::from(std::process::id()),
-    )?;
+    // Again: until the program that follows a move to another cgroup was
+    // attached above, nothing kept what was written before `on_core` current.
+    write_identity(&mut loaded.ebpf)?;
     // Armed only when the guard is attached, can read argv and passed its
     // self-test; written on every start (disarmed first), so a previous
     // daemon's value never carries over.
@@ -2901,6 +2894,56 @@ fn pin_fs_id(root: &Path) -> Option<trueroot_common::SelfId> {
     })
 }
 
+/// Tells the kernel which process is the daemon. Its cgroups come before its
+/// tgid, from which on a move updates them in the kernel. The guard also
+/// recognises the self-test's helper, our child, by its parent's tgid.
+fn write_identity(ebpf: &mut Ebpf) -> Result<(), LoadError> {
+    let tgid = u64::from(std::process::id());
+    level_cgroups(crate::cgroup::own_ids, |ids| {
+        let mut ids = ids.iter().copied();
+        for level in 0..DAEMON_CGROUP_LEVELS {
+            set_slot(ebpf, maps::DAEMON_CGROUP, level, ids.next().unwrap_or(0))?;
+        }
+        set_config(ebpf, config_idx::DAEMON_TGID, tgid)
+    })?;
+    // Also when its cgroups could not be read.
+    set_config(ebpf, config_idx::DAEMON_TGID, tgid)
+}
+
+/// Writes the daemon's cgroups until they are still the same after that: a
+/// move meanwhile was before the kernel knew the daemon, or its update is
+/// written over. When they cannot be read, what the kernel has stays. Each
+/// further turn takes another move, so this many mean that something moves
+/// the daemon all the time.
+fn level_cgroups(
+    mut own: impl FnMut() -> io::Result<Vec<u64>>,
+    mut write: impl FnMut(&[u64]) -> Result<(), LoadError>,
+) -> Result<(), LoadError> {
+    const TURNS: u32 = 100;
+    let mut written = None;
+    for _ in 0..TURNS {
+        let now = match own() {
+            Ok(now) => now,
+            Err(e) => {
+                log::warn!(
+                    "the daemon's cgroups cannot be read, so the guard may not know them: {e}"
+                );
+                return Ok(());
+            }
+        };
+        if written.as_ref() == Some(&now) {
+            return Ok(());
+        }
+        write(&now)?;
+        written = Some(now);
+    }
+    log::warn!(
+        "the daemon was moved to another cgroup {TURNS} times in a row, so the guard may not \
+         know its cgroups"
+    );
+    Ok(())
+}
+
 /// Zeroes `CONFIG[DAEMON_TGID]` at a clean exit: the links stay attached,
 /// and a process that later gets this pid must not inherit the daemon's
 /// protection. Once the policy runtime has taken `CONFIG` out of the object
@@ -2926,6 +2969,42 @@ fn selftest_word(s: Option<bool>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A move after the cgroups were read: the kernel writes the new one, and
+    /// the daemon the old one over it.
+    #[test]
+    fn a_move_while_the_cgroups_are_written_is_followed() {
+        let (at, slot) = (std::cell::Cell::new(1), std::cell::Cell::new(0));
+        let mut to = vec![3, 2];
+        let own = || Ok(vec![at.get()]);
+        level_cgroups(own, |ids| {
+            if let Some(next) = to.pop() {
+                at.set(next);
+                slot.set(next);
+            }
+            slot.set(ids[0]);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!((at.get(), slot.get()), (3, 3));
+    }
+
+    #[test]
+    fn a_daemon_that_is_moved_all_the_time_still_starts() {
+        let mut moves = 0;
+        let own = || {
+            moves += 1;
+            assert!(moves <= 1000, "still at it");
+            Ok(vec![moves])
+        };
+        level_cgroups(own, |_| Ok(())).unwrap();
+    }
+
+    #[test]
+    fn cgroups_that_cannot_be_read_leave_what_is_there() {
+        let own = || Err(io::Error::from_raw_os_error(libc::EMFILE));
+        level_cgroups(own, |ids| panic!("{ids:?} written")).unwrap();
+    }
 
     /// Item 8 E: the functions the kernel lists in `enabled_functions` for
     /// the attached hooks. An LSM hook sits on `bpf_lsm_<hook>` whatever

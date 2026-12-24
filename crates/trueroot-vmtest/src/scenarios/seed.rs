@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command};
@@ -13,15 +14,15 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail, ensure};
 use aya::maps::{Array, Map, MapData};
 use trueroot::response::skips::ForkSkips;
-use trueroot::seed::GAP_REASON;
+use trueroot::seed::{GAP_REASON, SKIPPED};
 use trueroot_common::{config_idx, maps, seed_ctl};
 use trueroot_events::{MatchKind, Tag};
 
 use super::lineage::{
     AGENT, CATALOGUE, exec_by_pid, install_fixtures, origin_kind, show, spawn_gated, tags,
 };
-use super::loader::{fresh, start_ready};
-use super::prevention::Cover;
+use super::loader::{READY, fresh, print_log, start_ready};
+use super::prevention::{Cover, Sleepers};
 use super::web::mirror_row;
 use super::{Scenario, T2_LEGS};
 use crate::ctx::{Ctx, DaemonGuard, PIN_ROOT, losses_text, wait_until};
@@ -40,6 +41,16 @@ pub const SCENARIOS: &[Scenario] = &[
         "seed_sees_a_covered_proc_entry",
         seed_sees_a_covered_proc_entry,
     ),
+    Scenario {
+        name: "restart_protects_the_daemon_while_it_seeds",
+        distros: T2_LEGS,
+        run: restart_protects_the_daemon_while_it_seeds,
+    },
+    Scenario {
+        name: "daemon_moved_while_it_seeds",
+        distros: T2_LEGS,
+        run: daemon_moved_while_it_seeds,
+    },
 ];
 
 const fn s(name: &'static str, run: fn(&Ctx) -> Result<()>) -> Scenario {
@@ -187,7 +198,7 @@ fn only_skipped(gap: Option<String>, skips: u64) -> bool {
     let forks = gap
         .strip_prefix(GAP_REASON)
         .and_then(|g| g.strip_prefix(": "))
-        .and_then(|g| g.strip_suffix(" forks were not recorded"))
+        .and_then(|g| g.strip_suffix(SKIPPED)?.strip_suffix(' '))
         .and_then(|n| n.parse::<u64>().ok());
     forks.is_some_and(|n| n <= skips)
 }
@@ -426,7 +437,7 @@ fn agent_gone_before_ready_tags_its_child(ctx: &Ctx) -> Result<()> {
     fresh()
 }
 
-fn until_recording() -> Result<()> {
+pub(super) fn until_recording() -> Result<()> {
     poll("the record of forks", recording)
 }
 
@@ -442,7 +453,7 @@ fn poll(what: &str, pred: impl Fn() -> bool) -> Result<()> {
 
 /// Whether the fork program records forks. A daemon without that record has
 /// its core programs attached once `CONFIG` holds the heartbeat timeout.
-fn recording() -> bool {
+pub(super) fn recording() -> bool {
     set(maps::SEED_CTL, seed_ctl::ON)
         .or_else(|| set(maps::CONFIG, config_idx::HEARTBEAT_TIMEOUT_NS))
         .unwrap_or(false)
@@ -450,9 +461,137 @@ fn recording() -> bool {
 
 /// Whether slot `idx` of a pinned array is not 0; `None` without the map.
 fn set(map: &str, idx: u32) -> Option<bool> {
+    slot(map, idx).map(|v| v != 0)
+}
+
+pub(super) fn slot(map: &str, idx: u32) -> Option<u64> {
     let data = MapData::from_pin(Path::new(PIN_ROOT).join("maps").join(map)).ok()?;
     let slots = Array::<_, u64>::try_from(Map::Array(data)).ok()?;
-    Some(slots.get(&idx, 0).ok()? != 0)
+    slots.get(&idx, 0).ok()
+}
+
+/// After a clean stop the links stay attached. The programs behind them
+/// protect the next daemon as soon as they know its pid, which must not wait
+/// for the end of seeding.
+fn restart_protects_the_daemon_while_it_seeds(ctx: &Ctx) -> Result<()> {
+    fresh()?;
+    install_fixtures()?;
+    ctx.install_test_catalogue(CATALOGUE);
+    let (mut d, _) = start_ready(ctx, "", &[])?;
+    for start in 1..=10 {
+        let st = d.sigterm_and_wait(Duration::from_secs(20))?;
+        ensure!(st.success(), "daemon exit after SIGTERM: {st}");
+        let tgid = || slot(maps::CONFIG, config_idx::DAEMON_TGID);
+        ensure!(tgid() == Some(0), "after a clean stop: {:?}", tgid());
+        d = ctx.start_daemon_with("", &[]);
+        until_recording()?;
+        let named = tgid();
+        let seeding = recording();
+        let status = ctx.wait_status(d.pid(), Duration::from_secs(60))?;
+        if seeding {
+            println!("start {start}: daemon {}, tgid {named:?}", d.pid());
+            ensure!(
+                named == Some(u64::from(d.pid())),
+                "while daemon {} seeds, CONFIG[DAEMON_TGID] is {named:?}",
+                d.pid()
+            );
+            all_loaded(ctx, &status)?;
+            drop(d);
+            return fresh();
+        }
+        println!("start {start}: seeding was over before the look");
+    }
+    bail!("no look at CONFIG fell into seeding")
+}
+
+/// Removes a cgroup that a daemon ran in. The canary child of a daemon that
+/// was killed can outlive it by a moment.
+pub(super) fn remove_cgroup(dir: &str) -> Result<()> {
+    let mut last = Ok(());
+    wait_until("an empty cgroup", Duration::from_secs(10), || {
+        last = fs::remove_dir(dir);
+        last.is_ok()
+    })
+    .with_context(|| format!("removing {dir}: {last:?}"))?;
+    Ok(())
+}
+
+/// On a first start nothing follows the daemon to another cgroup until the
+/// programs that load after seeding are attached. A move before that must not
+/// leave the guard on the cgroup it came from. The move can take longer than
+/// all of an idle VM's seeding, so the daemon has a hundredth of a CPU
+/// meanwhile. The limit is on the parent of both cgroups: it holds through the
+/// move, and is all that is left to write once the daemon seeds.
+fn daemon_moved_while_it_seeds(ctx: &Ctx) -> Result<()> {
+    const ROOT: &str = "/sys/fs/cgroup";
+    const SLOW: &str = "/sys/fs/cgroup/trueroot-seed";
+    let [from, to] = ["from", "to"].map(|name| format!("{SLOW}/{name}"));
+    let max = format!("{SLOW}/cpu.max");
+    let own = fs::read_to_string("/proc/self/cgroup")?;
+    let home = own.lines().find_map(|l| l.strip_prefix("0::"));
+    let home = format!("{ROOT}{}", home.context("no cgroup v2")?);
+    let enter = |cgroup: &str, pid: u32| {
+        fs::write(format!("{cgroup}/cgroup.procs"), pid.to_string())
+            .with_context(|| format!("moving {pid} to {cgroup}"))
+    };
+    install_fixtures()?;
+    ctx.install_test_catalogue(CATALOGUE);
+    fs::write(format!("{ROOT}/cgroup.subtree_control"), "+cpu")?;
+    let sleepers = Sleepers::new(300)?;
+    for start in 1..=10 {
+        fresh()?;
+        fs::create_dir_all(&from)?;
+        fs::create_dir_all(&to)?;
+        // A run that failed can have left its limit.
+        fs::write(&max, "max 100000")?;
+        // The daemon starts in the cgroup of its parent, this process.
+        enter(&from, std::process::id())?;
+        let d = ctx.start_daemon_with("", &[]);
+        enter(&home, std::process::id())?;
+        until_recording()?;
+        fs::write(&max, "1000 100000")?;
+        let before = slot(maps::DAEMON_CGROUP, 0);
+        let began = Instant::now();
+        enter(&to, d.pid())?;
+        let took = began.elapsed();
+        let seeding = recording();
+        fs::write(&max, "max 100000")?;
+        let status = ctx.wait_status(d.pid(), Duration::from_secs(60))?;
+        let after = slot(maps::DAEMON_CGROUP, 0);
+        let (old, want) = (fs::metadata(&from)?.ino(), fs::metadata(&to)?.ino());
+        drop(d);
+        for cgroup in [from.as_str(), &to, SLOW] {
+            remove_cgroup(cgroup)?;
+        }
+        println!(
+            "start {start}: seeding {seeding} after a move of {took:?}, \
+             {before:?} -> {after:?}, want {old} -> {want}"
+        );
+        ensure!(after == Some(want), "the guard is on {after:?}, not {want}");
+        if seeding {
+            // Else nothing was written before the move that it made wrong.
+            ensure!(before == Some(old), "before the move: {before:?}");
+            all_loaded(ctx, &status)?;
+            drop(sleepers);
+            return fresh();
+        }
+    }
+    bail!("no move fell into seeding")
+}
+
+/// Whether the daemon's log says that seeding waited for the kernel's
+/// programs and then set rows again. The race this closes is not tested.
+fn levelled(log: &Path) -> Result<()> {
+    let text = print_log(log);
+    let rows = text.lines().find_map(|l| {
+        let (_, rows) = l.split_once("rows set again after membarrier: ")?;
+        rows.parse::<u64>().ok()
+    });
+    ensure!(
+        rows.is_some_and(|n| n > 0),
+        "no row was set again after a wait: {rows:?}"
+    );
+    Ok(())
 }
 
 /// A mount over an agent's `/proc/<pid>` hides it from everything that reads
@@ -474,7 +613,11 @@ fn seed_sees_a_covered_proc_entry(ctx: &Ctx) -> Result<()> {
             !Path::new(&format!("/proc/{pid}/stat")).exists(),
             "/proc/{pid} is not covered"
         );
-        let (d, status) = start_ready(ctx, "", &[])?;
+        let log = Path::new(DIR).join("daemon.log");
+        let d = ctx.start_daemon_logged("", &[], &log);
+        let status = ctx.wait_status(d.pid(), READY);
+        levelled(&log)?;
+        let status = status?;
         all_loaded(ctx, &status)?;
         drop(cover);
         drop(gate);
@@ -494,6 +637,8 @@ fn seed_sees_a_covered_proc_entry(ctx: &Ctx) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use trueroot::seed::SeedGaps;
+
     use super::*;
 
     #[test]
@@ -510,13 +655,19 @@ mod tests {
 
     #[test]
     fn a_gap_may_name_no_more_forks_than_the_kernel_skipped() {
-        let lost = |n: u64| Some(format!("{GAP_REASON}: {n} forks were not recorded"));
+        let gap = |forks_lost, forks_skipped| {
+            SeedGaps {
+                forks_lost,
+                forks_skipped,
+                ..SeedGaps::default()
+            }
+            .reason()
+        };
         assert!(only_skipped(None, 0) && only_skipped(None, 3));
-        assert!(only_skipped(lost(3), 3) && only_skipped(lost(2), 3));
-        assert!(!only_skipped(lost(4), 3), "one was lost otherwise");
-        assert!(!only_skipped(lost(1), 0));
-        let and = |more: &str| lost(1).map(|g| format!("{g}; {more}"));
-        assert!(!only_skipped(and("read through /proc"), 3), "another gap");
+        assert!(only_skipped(gap(0, 3), 3) && only_skipped(gap(0, 2), 3));
+        assert!(!only_skipped(gap(0, 4), 3) && !only_skipped(gap(0, 1), 0));
+        assert!(!only_skipped(gap(1, 0), 3), "one was lost otherwise");
+        assert!(!only_skipped(gap(1, 2), 3), "one was lost otherwise");
         let other = format!("{GAP_REASON}: 1 could not be read");
         assert!(!only_skipped(Some(other), 3));
     }
