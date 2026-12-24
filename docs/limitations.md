@@ -1012,7 +1012,8 @@ have denied".
 - **What clears "complete" besides those.** A rise between reports in
   `kernel_drops.seq_gap` (ring records never delivered), `scratch_miss`
   or `argv_truncated` (an exec decided without all its inputs, so a
-  process may have gone untagged), `tgid_map_full`, or
+  process may have gone untagged), `exec_skipped` (an exec no program
+  decided), `tgid_map_full`, or
   `userspace_drops.telemetry`; a report with any `tamper` value, or
   whose `last_tamper` is from a tick in the window; a report whose
   `hooks_failed` names a hook that a deny rule's class listens on; and a
@@ -1648,18 +1649,14 @@ opposite verdict.
   `cross_hook.recursion_misses`). A fall of the gap is weighed against
   the skips of the last hour, so they never raise `trampoline_starved`;
   on an older kernel they are only covered by the rate.
-- **A skipped run of the exec program is forgiven too, and hides that
-  exec.** A kernel that runs tracepoint programs preemptibly skips the
-  `sched_process_exec` program the same way (seen under an exec flood on
-  a 7.2 kernel) and counts it in that program's `recursion_misses`
-  (`cross_hook.tp_recursion_misses`). Each is an exec trueroot did not
-  see: no event, no lineage. A rise of the gap is weighed against the
-  skips of the last hour, so load is not `hook_starved`, and so an
-  attacker who can provoke skips (heavy exec load on such a kernel, by
-  any user) hides that many execs from `hook_starved` as well as from
-  the event stream. The count is the only sign: a
-  `tp_recursion_misses` that grows is lost visibility. A window explained
-  by skips may become a reference, and carries its skip count with it.
+- **A skipped run of the exec program is forgiven too.** A kernel that
+  runs tracepoint programs preemptibly (seen on 7.2) skips the
+  `sched_process_exec` program the same way and counts it in that
+  program's `recursion_misses` (`cross_hook.tp_recursion_misses`). A
+  rise of the gap is weighed against the skips of the last hour, so they
+  are not `hook_starved`. What becomes of such an exec is in the next
+  section. A window explained by skips may become a reference, and
+  carries its skip count with it.
   The allowance is larger than what the skips explain: the rise is net
   (from the lowest point the gap reached in the hour) and the skips are
   gross (all of the hour's), so whatever pulled the gap down in that
@@ -1750,6 +1747,42 @@ opposite verdict.
   kernel-side blind. `cross_hook_balanced` proves the two counts stay
   level under real execs.
 - **Off at Tx** (nothing is loaded).
+
+## Skipped runs of the exec, fork and exit programs
+
+A kernel that runs tracepoint programs preemptibly does not run one on a
+CPU where the same program is already running. The kernel counts each
+skip, and trueroot reads those counts once a second.
+
+- **A skipped exec is recorded by a second program.** An fexit program on
+  `bprm_execve` (`bprm_execve_recover` in `hooks_attached`) finds that the
+  exec program did not run for this exec and does its work before the
+  process returns to user space: the event, the tags, the lineage. It
+  exists only where `bprm_execve` has one parameter. Kernels with the
+  older prototype run tracepoint programs with preemption off.
+- **What that program misses is counted in `drops.exec_skipped`**, in
+  `trueroot status` and in coverage (`kernel_drops.exec_skipped`), about
+  three seconds later, and a rise reads `degraded`. These execs have no
+  event, and the process keeps the tags from before the exec: a tag it
+  would have gained there is missing from it and its descendants, so rules
+  for that tag do not apply to them. The launch guard still judges them:
+  it is an LSM program and runs before. Counted this way are an exec whose
+  recovery was skipped as well, one the recovery program has no record of
+  the start of, and every skipped exec where the kernel refused that
+  program (a line in `reasons` says so).
+- **An exec hidden without a skip can lower the count.** The recovery
+  program records such an exec too, and trueroot subtracts what it
+  recorded from what was skipped. `tamper: hook_starved` reports that
+  case.
+- **`drops.fork_skipped` and `drops.exit_skipped` are upper bounds, and do
+  not degrade coverage.** Both programs run for every thread, and only a
+  new process of a tagged parent and the last thread of a process have a
+  record to lose; the count does not say which were skipped. After a
+  skipped fork the child has no fork event, and its network traffic has no
+  tags until it execs; its lineage for the file rules comes from another
+  program where `response.inheritance` lists one. After a skipped exit of
+  a last thread there is no exit event, and the process stays in
+  trueroot's tables until its pid is used again or the entry is evicted.
 
 ## Hook-site integrity (EDR item 8 E)
 
