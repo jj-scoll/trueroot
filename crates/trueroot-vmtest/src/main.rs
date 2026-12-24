@@ -42,6 +42,9 @@
 //! - `helper spawn-many <n> <seconds>`: forks `n` children that each sleep
 //!   `seconds` and exit, prints `spawned <n>` once all are forked, reaps
 //!   them, exits 0 (1 when a fork failed).
+//! - `helper sigio <pipe|pty> <STOP|KILL> <pid>`: has the kernel send the
+//!   signal to `pid` for a file that became readable (`F_SETOWN`,
+//!   `F_SETSIG`), not through kill(2); prints `ok` or an errno's name.
 //! - `helper zombie -- <cmd...>`: forks a child that exits at once, then
 //!   execs `cmd` without reaping it, so `cmd` holds one zombie child (a
 //!   shell's `true & exec cmd` can reap it first: bash does on NixOS).
@@ -52,6 +55,8 @@
 //!   `errno <n>` to `file` (`bomb.rs`).
 //! - `helper fork-fail <n> <file>`: `n` forks that fail at the cgroup's
 //!   task limit; writes the count of failures to `file` (`bomb.rs`).
+//! - `helper fork-chain <dir> <stay|leave> <step_us> <max>`: a chain of
+//!   processes that each fork the next (`fork_chain.rs`).
 //! - `helper suffix-race <dir> <rounds>`: two processes on one CPU whose
 //!   names go through a rule's suffix scan (`suffix_race.rs`).
 
@@ -72,6 +77,7 @@ use trueroot_vmtest::soak;
 
 mod bomb;
 mod fim_op;
+mod fork_chain;
 mod suffix_race;
 
 /// How long `expect-tag` waits for the exec to reach the ECS log.
@@ -91,6 +97,7 @@ const USAGE: &str = "usage: trueroot-vmtest run <scenario|all> --distro <leg> [-
                      trueroot-vmtest helper exec-argv -- <path> [argv...]\n       \
                      trueroot-vmtest helper fsop <op> <path> [<path2>]\n       \
                      trueroot-vmtest helper kill <SIG|0> <pid>\n       \
+                     trueroot-vmtest helper sigio <pipe|pty> <STOP|KILL> <pid>\n       \
                      trueroot-vmtest helper bpf-map-fd-by-id <id|own>\n       \
                      trueroot-vmtest helper bpf-obj-get <path> [rdwr|rdonly|wronly]\n       \
                      trueroot-vmtest helper bpf-obj-get-own <rdwr|rdonly|wronly>\n       \
@@ -113,6 +120,7 @@ const USAGE: &str = "usage: trueroot-vmtest run <scenario|all> --distro <leg> [-
                      trueroot-vmtest helper clone-loop <vfork|clone3|thread>\n       \
                      trueroot-vmtest helper fork-probe <file>\n       \
                      trueroot-vmtest helper fork-fail <n> <file>\n       \
+                     trueroot-vmtest helper fork-chain <dir> <stay|leave> <step_us> <max>\n       \
                      trueroot-vmtest helper suffix-race <dir> <rounds>";
 
 fn main() -> ExitCode {
@@ -165,6 +173,9 @@ fn main() -> ExitCode {
             fsop(op, path, rest.first().map(String::as_str))
         }
         [helper, kind, sig, pid] if helper == "helper" && kind == "kill" => kill(sig, pid),
+        [helper, kind, via, sig, pid] if helper == "helper" && kind == "sigio" => {
+            sigio(via, sig, pid)
+        }
         [helper, kind, id] if helper == "helper" && kind == "bpf-map-fd-by-id" => {
             report(map_fd_by_id(id))
         }
@@ -237,6 +248,9 @@ fn main() -> ExitCode {
         [helper, kind] if helper == "helper" && kind == "fork-bomb" => bomb::cli("fork"),
         [helper, kind, how] if helper == "helper" && kind == "clone-loop" => bomb::cli(how),
         [helper, kind, file] if helper == "helper" && kind == "fork-probe" => bomb::probe(file),
+        [helper, kind, dir, mode, step, max] if helper == "helper" && kind == "fork-chain" => {
+            fork_chain::cli(dir, mode, step, max)
+        }
         [helper, kind, n, file] if helper == "helper" && kind == "fork-fail" => bomb::fail(n, file),
         [helper, kind, dir, rounds] if helper == "helper" && kind == "suffix-race" => {
             suffix_race::cli(dir, rounds)
@@ -359,6 +373,65 @@ fn kill(sig: &str, pid: &str) -> ExitCode {
     } else {
         Err(std::io::Error::last_os_error())
     })
+}
+
+/// `helper sigio`: has the kernel send `sig` to `pid` because a pipe or a
+/// terminal became readable, not through kill(2). `ok` means that the calls
+/// worked; whether the signal arrived is for the scenario to look at.
+fn sigio(via: &str, sig: &str, pid: &str) -> ExitCode {
+    /// `F_SETSIG` on Linux.
+    const F_SETSIG: libc::c_int = 10;
+    let (sig, pid) = match (sig, pid.parse::<libc::c_int>()) {
+        ("STOP", Ok(pid)) => (libc::SIGSTOP, pid),
+        ("KILL", Ok(pid)) => (libc::SIGKILL, pid),
+        _ => return usage(),
+    };
+    let ok = |r: libc::c_int| {
+        if r < 0 {
+            Err(std::io::Error::last_os_error())
+        } else {
+            Ok(r)
+        }
+    };
+    // The end to read from, and the one to write to.
+    let mut fds = [0 as libc::c_int; 2];
+    // SAFETY: both write two ints into `fds`; openpty's name, termios and
+    // winsize pointers may be null.
+    let made = unsafe {
+        match via {
+            "pipe" => libc::pipe(fds.as_mut_ptr()),
+            "pty" => {
+                let [slave, master] = &mut fds;
+                libc::openpty(
+                    master,
+                    slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                )
+            }
+            _ => return usage(),
+        }
+    };
+    // SAFETY: the fcntl calls take integers; the write reads two bytes of a
+    // static. A terminal is readable at the newline.
+    let r = unsafe {
+        ok(made)
+            .and_then(|_| ok(libc::fcntl(fds[0], libc::F_SETOWN, pid)))
+            .and_then(|_| ok(libc::fcntl(fds[0], F_SETSIG, sig)))
+            .and_then(|_| ok(libc::fcntl(fds[0], libc::F_GETFL)))
+            .and_then(|fl| ok(libc::fcntl(fds[0], libc::F_SETFL, fl | libc::O_ASYNC)))
+            .and_then(|_| {
+                if libc::write(fds[1], b"x\n".as_ptr().cast(), 2) == 2 {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::last_os_error())
+                }
+            })
+    };
+    // The terminal's worker may still have to run.
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    report(r)
 }
 
 fn usage() -> ExitCode {

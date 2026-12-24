@@ -31,6 +31,13 @@ pub const CLAIMS: &[(&str, &[&str])] = &[
         &["crates/trueroot-vmtest/src/scenarios/lineage.rs"],
     ),
     (
+        "seed",
+        &[
+            "crates/trueroot-vmtest/src/scenarios/seed.rs",
+            "crates/trueroot-vmtest/src/fork_chain.rs",
+        ],
+    ),
+    (
         "coverage",
         &["crates/trueroot-vmtest/src/scenarios/coverage.rs"],
     ),
@@ -132,6 +139,7 @@ pub const CLAIMS: &[(&str, &[&str])] = &[
         "prevention",
         &[
             "crates/trueroot-vmtest/src/scenarios/prevention.rs",
+            "crates/trueroot-vmtest/src/scenarios/prevention/",
             "crates/trueroot-vmtest/src/suffix_race.rs",
             // `alive`, which `response.rs` uses too.
             "crates/trueroot-vmtest/src/bench/arms.rs",
@@ -223,6 +231,7 @@ pub const RUN_ALL: &[&str] = &[
     "crates/trueroot/src/btf.rs",
     "crates/trueroot/src/canary.rs",
     "crates/trueroot/src/catalogue.rs",
+    "crates/trueroot/src/cgroup.rs",
     "crates/trueroot/src/clock.rs",
     "crates/trueroot/src/coverage.rs",
     "crates/trueroot/src/decode.rs",
@@ -244,12 +253,15 @@ pub const RUN_ALL: &[&str] = &[
     "crates/trueroot/src/pipeline.rs",
     "crates/trueroot/src/policy_maps.rs",
     "crates/trueroot/src/probe.rs",
+    "crates/trueroot/src/procfs.rs",
+    "crates/trueroot/src/procfs/",
     "crates/trueroot/src/redact.rs",
     "crates/trueroot/src/resources.rs",
     "crates/trueroot/src/ring_merge.rs",
     "crates/trueroot/src/ring_seq.rs",
     "crates/trueroot/src/secure.rs",
     "crates/trueroot/src/seed.rs",
+    "crates/trueroot/src/seed/",
     "crates/trueroot/src/sink.rs",
     "crates/trueroot/src/status.rs",
     "crates/trueroot/src/store.rs",

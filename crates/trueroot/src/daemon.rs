@@ -50,7 +50,7 @@ use crate::policy_maps::{self, AyaBackend, PolicyNames, PolicyRuntime};
 use crate::probe::{self, ProbeEnv, ProbeResult, Tier, TierDecision};
 use crate::response::skips::ForkSkips;
 use crate::secure;
-use crate::seed::{self, SeedMaps, SeedProc, SeedRecord, SeedStats};
+use crate::seed::{self, SeedGaps, SeedProc, SeedRecord, SeedStats};
 use crate::sink::{EcsSink, EcsStats};
 use crate::status::{
     CatalogueStatus, EcsStatus, EnforcementStatus, PipelineStatus, ResponseStatus, ScannerStatus,
@@ -206,6 +206,8 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
         kernel_check: Some(kernel_check),
         ..Status::default()
     };
+    let cat_status = Arc::new(CatalogueCounters::default());
+    let mut seeded = Seeded::new();
     let mut loaded = if decision.tier == Tier::Tx {
         if refused {
             // Remove all pinned state when the kernel is refused.
@@ -215,7 +217,12 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
         }
         None
     } else {
-        match load_or_reprobe(&mut decision, &load_cfg, &pins, t) {
+        let mut on_core = |ebpf: &aya::Ebpf| {
+            let skips = ForkSkips::of(ebpf);
+            let skips = || skips.as_ref().and_then(ForkSkips::read);
+            seeded = Seeded::run(&pins, &cat_status, &skips);
+        };
+        match load_or_reprobe(&mut decision, &load_cfg, &pins, t, &mut on_core) {
             Ok(mut l) => {
                 loader::adopt_or_replace(&pins, &mut l)
                     .with_context(|| format!("pinning links under {}", pins.links().display()))?;
@@ -267,22 +274,18 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
         log::warn!("writing {}: {e}", last_path.display());
     }
 
-    // Catalogue, then seeding (which matches against it), both before the
-    // pipeline starts and before the first status write.
-    let cat_status = Arc::new(CatalogueCounters::default());
-    let mut refresher = Refresher::new();
-    let mut cat_maps = None;
-    let mut seed = SeedStats::default();
+    if loaded.is_none() {
+        // Of a load that failed after its core group ran.
+        seeded = Seeded::new();
+    }
+    let Seeded {
+        refresher,
+        cat_maps,
+        seed,
+    } = seeded;
+    status.reasons.extend(seed.gaps.reason());
     let mut drops = None;
     if let Some(l) = loaded.as_mut() {
-        match BpfCatalogueMaps::take(&mut l.ebpf) {
-            Ok(mut m) => {
-                refresh_catalogue(&mut refresher, &mut m, &cat_status);
-                cat_maps = Some(m);
-            }
-            Err(e) => log::error!("catalogue maps unavailable; nothing will be tagged: {e}"),
-        }
-        seed = seed_running(l, refresher.current());
         drops = DropCounters::take(&mut l.ebpf)
             .inspect_err(|e| log::warn!("drop counters unavailable: {e}"))
             .ok();
@@ -927,8 +930,9 @@ fn load_or_reprobe(
     cfg: &Config,
     pins: &PinLayout,
     t: &TestSwitches,
+    on_core: &mut dyn FnMut(&aya::Ebpf),
 ) -> Result<Loaded, LoadError> {
-    let first = loader::load_and_attach_with(decision.tier, cfg, pins, t);
+    let first = loader::load_and_attach_with(decision.tier, cfg, pins, t, on_core);
     let Err(e) = &first else { return first };
     if decision.tier == Tier::T0 {
         return first;
@@ -948,7 +952,7 @@ fn load_or_reprobe(
     ));
     decision.reasons.extend(again.reasons);
     decision.tier = again.tier;
-    loader::load_and_attach_with(decision.tier, cfg, pins, t)
+    loader::load_and_attach_with(decision.tier, cfg, pins, t, on_core)
 }
 
 /// `status.catalogue`, written by the refresh thread.
@@ -988,12 +992,13 @@ impl CatalogueCounters {
 }
 
 /// One refresh from [`catalogue::DEFAULT_PATH`] (the shipped catalogue
-/// when it is absent). Failures are logged; the kernel keeps what it had.
+/// when it is absent). A failure is logged and returned; the kernel keeps
+/// what it had.
 fn refresh_catalogue(
     r: &mut Refresher,
     maps: &mut dyn CatalogueMaps,
     counters: &CatalogueCounters,
-) {
+) -> Result<(), String> {
     let path = Path::new(catalogue::DEFAULT_PATH);
     let file = match CatalogueFile::load(path) {
         Ok((f, found)) => {
@@ -1004,15 +1009,19 @@ fn refresh_catalogue(
         }
         Err(e) => {
             log::error!("catalogue not refreshed: {e}");
-            return;
+            return Err(e.to_string());
         }
     };
     match r.refresh(&file, maps, Instant::now()) {
         Ok(c) => {
             counters.set(c);
             log::info!("catalogue applied: {} entries", c.entries.len());
+            Ok(())
         }
-        Err(e) => log::error!("catalogue not applied: {e}"),
+        Err(e) => {
+            log::error!("catalogue not applied: {e}");
+            Err(e.to_string())
+        }
     }
 }
 
@@ -1052,7 +1061,8 @@ fn spawn_refresher(
                     }
                 }
                 if let Some(m) = maps.as_mut() {
-                    refresh_catalogue(&mut r, m, &counters);
+                    // Logged; the next one is a full one.
+                    let _ = refresh_catalogue(&mut r, m, &counters);
                 }
                 next = Instant::now() + catalogue::REFRESH_INTERVAL;
             }
@@ -1098,6 +1108,12 @@ fn start_policy(
     if let Err(e) = policy_maps::ensure_canary(&cfg.state_dir) {
         log::warn!("creating the canary under {}: {e}", cfg.state_dir.display());
     }
+    // The policy guards these by inode, and their sinks open after it.
+    for dir in std::iter::once(&cfg.ecs_dir).chain(&cfg.forward_dir) {
+        if let Err(e) = secure::ensure_dir(dir, secure::ROOT_UID) {
+            log::warn!("preparing {}: {e}", dir.display());
+        }
+    }
     let backend = AyaBackend::take(&mut l.ebpf)
         .inspect_err(|e| log::error!("policy maps unavailable; no policy applies: {e}"))
         .map_err(|e| format!("policy maps unavailable: {e}"))?;
@@ -1107,44 +1123,95 @@ fn start_policy(
     Ok(p)
 }
 
-/// Seeds running processes into the kernel's lineage maps (see `seed`).
-/// Failures are logged: processes started before the daemon then stay
-/// untagged until they exec.
-fn seed_running(l: &mut Loaded, resolved: &ResolvedCatalogue) -> SeedStats {
-    let task = match l.ebpf.take_map(trueroot_common::maps::TASK_LINEAGE) {
-        Some(aya::maps::Map::Unsupported(d)) => TaskStorageMap::new(d),
-        _ => {
-            log::error!("TASK_LINEAGE unavailable; running processes not seeded");
-            return SeedStats::default();
-        }
-    };
-    let by_tgid = l
-        .ebpf
-        .take_map(trueroot_common::maps::LINEAGE_BY_TGID)
-        .map(aya::maps::HashMap::try_from);
-    let Some(Ok(mut by_tgid)) = by_tgid else {
-        log::error!("LINEAGE_BY_TGID unavailable; running processes not seeded");
-        return SeedStats::default();
-    };
-    let mut maps = SeedMaps {
-        task: &task,
-        by_tgid: &mut by_tgid,
-    };
-    match seed::seed_existing(&mut maps, resolved) {
-        Ok(s) => {
-            log::info!(
-                "seeded {} running processes ({} fix-ups, {} tagged)",
-                s.seeded,
-                s.fixups,
-                s.records.len()
-            );
-            s
-        }
-        Err(e) => {
-            log::error!("seeding running processes: {e}");
-            SeedStats::default()
+/// What is done as soon as the core programs run.
+struct Seeded {
+    refresher: Refresher,
+    cat_maps: Option<BpfCatalogueMaps>,
+    seed: SeedStats,
+}
+
+impl Seeded {
+    fn new() -> Self {
+        Self {
+            refresher: Refresher::new(),
+            cat_maps: None,
+            seed: SeedStats::default(),
         }
     }
+
+    /// The catalogue first: from then on the kernel tags every exec, so
+    /// seeding, which matches against it too, need not look for the execs of
+    /// a process whose fork is on record.
+    /// `skips` reads how often the kernel has skipped the fork program.
+    fn run(
+        pins: &PinLayout,
+        cat_status: &CatalogueCounters,
+        skips: &dyn Fn() -> Option<u64>,
+    ) -> Self {
+        let mut s = Self::new();
+        let applied = match BpfCatalogueMaps::open(&pins.maps()) {
+            Ok(mut m) => {
+                let applied = refresh_catalogue(&mut s.refresher, &mut m, cat_status);
+                s.cat_maps = Some(m);
+                applied
+            }
+            Err(e) => {
+                log::error!("catalogue maps unavailable; nothing will be tagged: {e}");
+                Err(e.to_string())
+            }
+        };
+        s.seed = seed_running(&pins.maps(), s.refresher.current(), applied, skips);
+        s
+    }
+}
+
+/// Seeds running processes into the kernel's lineage maps (see `seed`).
+/// A failure is logged and in the gaps: processes started before the daemon
+/// then stay untagged until they exec. `applied` is whether `resolved` is the
+/// catalogue: without one nothing matches, which looks like nothing to tag.
+/// `skips` reads how often the kernel has skipped the fork program: a fork
+/// it was skipped for while it records is not on record either.
+fn seed_running(
+    maps: &Path,
+    resolved: &ResolvedCatalogue,
+    applied: Result<(), String>,
+    skips: &dyn Fn() -> Option<u64>,
+) -> SeedStats {
+    let before = skips();
+    let recording = seed::record_forks(maps);
+    let seeded = seed::seed_existing(maps, resolved);
+    // Also when seeding failed: nobody empties the record after this.
+    let lost = recording.and(seed::stop_recording(maps));
+    // Host-wide, so an upper bound; 0 on a kernel without the count.
+    let skipped = before.zip(skips()).map_or(0, |(b, a)| a.saturating_sub(b));
+    let mut s = seeded.unwrap_or_else(|e| SeedStats {
+        gaps: SeedGaps {
+            failed: Some(e),
+            ..SeedGaps::default()
+        },
+        ..SeedStats::default()
+    });
+    s.gaps.forks_lost = skipped;
+    match lost {
+        Ok(lost) => s.gaps.forks_lost += lost,
+        Err(e) => {
+            log::error!("seed: the fork record: {e}");
+            s.gaps.failed.get_or_insert(e);
+        }
+    }
+    if let Err(e) = applied {
+        s.gaps.failed = Some(format!("matched against no catalogue: {e}"));
+    }
+    log::info!(
+        "seeded {} running processes ({} fix-ups, {} tagged)",
+        s.seeded,
+        s.fixups,
+        s.records.len()
+    );
+    if let Some(gap) = s.gaps.reason() {
+        log::warn!("{gap}");
+    }
+    s
 }
 
 /// What [`start_pipeline`] started: the pipeline, the stats of its
@@ -1552,4 +1619,82 @@ fn canary_matcher(
         .map_err(|e| format!("own executable {}: {e}", exe.display()))?;
     let rounds = Arc::new(Mutex::new(canary::Rounds::new(deadline_ns)));
     Ok((rounds.clone(), canary::Matcher::new(rounds, key)))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+
+    use trueroot_common::{ArgKey, CatalogueEntry, FlagKey, InodeKey, WebUnitKey};
+
+    use super::*;
+    use crate::catalogue::CatalogueKeys;
+
+    /// Maps that the kernel refuses everything on.
+    struct Refusing;
+
+    fn refused<T>() -> io::Result<T> {
+        Err(io::Error::other("refused"))
+    }
+
+    impl CatalogueMaps for Refusing {
+        fn put_inode(&mut self, _: &InodeKey, _: &CatalogueEntry) -> io::Result<()> {
+            refused()
+        }
+        fn put_argv(&mut self, _: &ArgKey, _: &CatalogueEntry) -> io::Result<()> {
+            refused()
+        }
+        fn put_flag(&mut self, _: &FlagKey) -> io::Result<()> {
+            refused()
+        }
+        fn remove_inode(&mut self, _: &InodeKey) -> io::Result<()> {
+            refused()
+        }
+        fn remove_argv(&mut self, _: &ArgKey) -> io::Result<()> {
+            refused()
+        }
+        fn remove_flag(&mut self, _: &FlagKey) -> io::Result<()> {
+            refused()
+        }
+        fn put_web_unit(&mut self, _: &WebUnitKey, _: &CatalogueEntry) -> io::Result<()> {
+            refused()
+        }
+        fn remove_web_unit(&mut self, _: &WebUnitKey) -> io::Result<()> {
+            refused()
+        }
+        fn keys(&self) -> io::Result<CatalogueKeys> {
+            refused()
+        }
+    }
+
+    #[test]
+    fn seeding_without_the_catalogue_is_a_gap() {
+        let counters = CatalogueCounters::default();
+        let applied = refresh_catalogue(&mut Refresher::new(), &mut Refusing, &counters);
+        assert!(applied.is_err(), "nothing was applied");
+
+        let dir = tempfile::tempdir().unwrap();
+        let pins = PinLayout {
+            root: dir.path().into(),
+        };
+        let gap = Seeded::run(&pins, &counters, &|| None)
+            .seed
+            .gaps
+            .reason()
+            .unwrap();
+        assert!(gap.contains("matched against no catalogue"), "{gap}");
+    }
+
+    #[test]
+    fn forks_skipped_while_seeding_are_not_recorded_forks() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = |before: Option<u64>, after: Option<u64>| {
+            let counts = std::cell::RefCell::new(vec![after, before]);
+            let skips = || counts.borrow_mut().pop().flatten();
+            seed_running(dir.path(), &ResolvedCatalogue::default(), Ok(()), &skips)
+        };
+        assert_eq!(run(Some(2), Some(5)).gaps.forks_lost, 3);
+        assert_eq!(run(Some(5), Some(5)).gaps.forks_lost, 0);
+        assert_eq!(run(None, None).gaps.forks_lost, 0, "no such count");
+    }
 }

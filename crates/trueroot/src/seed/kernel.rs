@@ -1,0 +1,550 @@
+//! The running system behind [`World`]: procfs, and the lineage and fork
+//! maps.
+
+use std::io::{self, BufRead, BufReader};
+use std::os::fd::{AsRawFd, OwnedFd};
+use std::time::{Duration, Instant};
+
+use aya::maps::MapError;
+use trueroot_common::fsid::Mounts;
+use trueroot_common::{SessionRef, TaskLineage};
+
+use super::tree::{Fork, Id, Listing, Put, Read, World};
+use super::{MirrorFix, ProcInfo, SeedMaps, mirror_fixes, pidfd_open, unified_cgroup};
+use crate::catalogue;
+use crate::procfs::Procfs;
+use crate::task_storage::{BPF_ANY, BPF_NOEXIST};
+
+/// `linux/sched.h`.
+const PF_EXITING: u32 = 0x4;
+const PF_KTHREAD: u32 = 0x0020_0000;
+
+/// What seeding takes from `/proc/<pid>/stat`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Stat {
+    pub ppid: u32,
+    pub start_ticks: u64,
+    pub kernel: bool,
+    /// The whole process is exiting or a zombie: it forks no more. A first
+    /// thread that ended before the others is not that.
+    pub dead: bool,
+}
+
+/// `None` when `text` is not the stat of `pid`.
+pub(super) fn parse_stat(pid: u32, text: &[u8]) -> Option<Stat> {
+    let text = String::from_utf8_lossy(text);
+    let (head, rest) = text.rsplit_once(')')?;
+    if head.split_once(' ')?.0.parse() != Ok(pid) {
+        return None;
+    }
+    // From field 3, the state.
+    let f: Vec<&str> = rest.split_ascii_whitespace().collect();
+    let flags: u32 = f.get(6)?.parse().ok()?;
+    let threads: i64 = f.get(17)?.parse().ok()?;
+    let ended = flags & PF_EXITING != 0 || matches!(*f.first()?, "Z" | "X" | "x");
+    Some(Stat {
+        ppid: f.get(1)?.parse().ok()?,
+        start_ticks: f.get(19)?.parse().ok()?,
+        kernel: flags & PF_KTHREAD != 0,
+        dead: ended && threads <= 1,
+    })
+}
+
+fn stat(proc: &Procfs, pid: u32) -> Option<Stat> {
+    parse_stat(pid, &proc.read(pid, "stat").ok()?)
+}
+
+/// The process `id` is, if it still runs.
+fn live(proc: &Procfs, id: Id) -> Option<Stat> {
+    stat(proc, id.tgid).filter(|s| s.start_ticks == id.start_ticks && !s.dead)
+}
+
+pub(super) fn list(proc: &Procfs) -> io::Result<Listing> {
+    let mut out = Listing::default();
+    for pid in proc.pids()? {
+        // Twice: a process that ends, or whose pid changes hands, fails to
+        // read once.
+        match stat(proc, pid).or_else(|| stat(proc, pid)) {
+            Some(s) if s.dead => {}
+            Some(s) => {
+                let start_ticks = s.start_ticks;
+                let id = Id {
+                    tgid: pid,
+                    start_ticks,
+                };
+                out.procs.push((id, s.ppid));
+            }
+            None if pidfd_open(pid).is_ok() => out.unreadable.push(pid),
+            None => {}
+        }
+    }
+    Ok(out)
+}
+
+/// How many arguments the matches look at (`catalogue::argv_token`).
+const ARGS: usize = 5;
+/// As much of a command line as is read for them.
+const CMDLINE_MAX: usize = 128 << 10;
+
+/// The first [`ARGS`] arguments in the `/proc/<pid>/cmdline` text `r`. One that
+/// is longer than any key stays so, but is not kept whole.
+fn head_args(r: impl io::Read) -> Vec<Vec<u8>> {
+    let mut r = BufReader::new(r.take(CMDLINE_MAX as u64));
+    let mut argv = Vec::new();
+    while argv.len() < ARGS {
+        let mut arg = Vec::new();
+        match r.read_until(0, &mut arg) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(_) => return Vec::new(),
+        }
+        if arg.last() == Some(&0) {
+            arg.pop();
+        } else if r.get_ref().limit() == 0 {
+            // Cut off here: it could pass for another argument.
+            break;
+        }
+        arg.truncate(catalogue::ARG_MAX + 1);
+        arg.shrink_to_fit();
+        argv.push(arg);
+    }
+    argv
+}
+
+fn read(proc: &Procfs, mounts: &Mounts, id: Id) -> Read {
+    let pid = id.tgid;
+    let read_ns = crate::clock::boottime_ns().unwrap_or(0);
+    match live(proc, id) {
+        None => return Read::Gone,
+        Some(s) if s.kernel => return Read::Kernel,
+        Some(_) => {}
+    }
+    let dir = proc.running(pid);
+    let file = |name: &str| format!("{dir}{name}");
+    // Empty when it cannot be read, which is counted.
+    let path = proc.exe_path(pid, &file("exe")).unwrap_or_default();
+    let image_ns = crate::clock::boottime_ns().unwrap_or(0);
+    let path = path.strip_suffix(b" (deleted)").unwrap_or(&path).to_vec();
+    let name = path.rsplit(|&b| b == b'/').next().unwrap_or_default();
+    let exe = proc.exe_key(pid, &file("exe"), mounts).ok();
+    let argv = proc
+        .open(pid, &file("cmdline"))
+        .map_or_else(|_| Vec::new(), head_args);
+    let cgroup = proc.read(pid, &file("cgroup")).ok();
+    let cgroup = cgroup.as_deref().and_then(unified_cgroup);
+    // A process that was killed meanwhile may have had no `cmdline` any more.
+    // Without its `exe` it is read again, and counted if that finds nothing.
+    let ended = proc.exe_path(pid, &file("exe")).is_err();
+    // The pid may have changed hands in between.
+    let Some(s) = live(proc, id) else {
+        return Read::Gone;
+    };
+    Read::Proc(ProcInfo {
+        tgid: pid,
+        ppid: s.ppid,
+        start_ticks: id.start_ticks,
+        exe,
+        exe_name: name.to_vec(),
+        argv,
+        cgroup: cgroup.unwrap_or_default().to_vec(),
+        exe_path: if ended { Vec::new() } else { path },
+        read_ns,
+        image_ns,
+    })
+}
+
+pub(super) struct Kernel<'a, 'b> {
+    maps: &'a mut SeedMaps<'b>,
+    proc: Procfs,
+    mounts: Mounts,
+    npt: u64,
+    began: Instant,
+    /// Rows `LINEAGE_BY_TGID` did not take.
+    pub unmirrored: u64,
+    fork_errors: bool,
+}
+
+impl<'a, 'b> Kernel<'a, 'b> {
+    pub fn new(maps: &'a mut SeedMaps<'b>, proc: Procfs, npt: u64) -> io::Result<Self> {
+        Ok(Self {
+            maps,
+            proc,
+            mounts: Mounts::read()?,
+            npt,
+            began: Instant::now(),
+            unmirrored: 0,
+            fork_errors: false,
+        })
+    }
+
+    /// Whether the fork record could not be read.
+    pub fn fork_errors(&self) -> bool {
+        self.fork_errors
+    }
+
+    fn live(&self, id: Id) -> Option<Stat> {
+        live(&self.proc, id)
+    }
+
+    fn open(&self, id: Id) -> Option<OwnedFd> {
+        let pidfd = pidfd_open(id.tgid).ok()?;
+        // The pidfd names whatever has this pid now: make sure it is still
+        // the process that was read.
+        self.live(id).map(|_| pidfd)
+    }
+
+    fn mirror(&mut self, id: Id, l: &TaskLineage, flags: u64) {
+        match self.maps.by_tgid.insert(&id.tgid, l, flags) {
+            Ok(()) => {}
+            Err(MapError::SyscallError(s)) if s.io_error.raw_os_error() == Some(libc::EEXIST) => {}
+            Err(e) => {
+                log::warn!("seed: mirroring {}: {e}", id.tgid);
+                self.unmirrored += 1;
+            }
+        }
+        if self.live(id).is_some() {
+            // The exit program is still to come and removes the row.
+            return;
+        }
+        // It may have come before the row: nothing would remove it, and the
+        // next process with this pid would take its tags from it.
+        let own = stat(&self.proc, id.tgid).filter(|s| s.start_ticks != id.start_ticks);
+        let fix = mirror_fixes(&[(id.tgid, *l)], |tgid| {
+            own?;
+            let pidfd = pidfd_open(tgid).ok()?;
+            self.maps.task.get(pidfd.as_raw_fd()).ok()
+        });
+        let done = match fix.first() {
+            Some(MirrorFix::Remove(tgid)) => self.maps.by_tgid.remove(tgid),
+            Some(MirrorFix::Rewrite(tgid, l)) => self.maps.by_tgid.insert(tgid, l, BPF_ANY),
+            None => Ok(()),
+        };
+        if let Err(e) = done {
+            log::debug!("seed: mirror row of {}: {e}", id.tgid);
+        }
+    }
+
+    fn put(&mut self, id: Id, l: &TaskLineage, from: Option<&TaskLineage>) -> Put {
+        let Some(pidfd) = self.open(id) else {
+            return Put::Gone;
+        };
+        let fd = pidfd.as_raw_fd();
+        let flags = match from {
+            None => BPF_NOEXIST,
+            // Not atomic: an exec or an orphan mark of this process between
+            // these two calls is written over.
+            Some(from) => match self.maps.task.get(fd) {
+                Ok(Some(k)) if k != *from => return Put::Exists(k),
+                Ok(_) => BPF_ANY,
+                Err(_) => return Put::Failed,
+            },
+        };
+        match self.maps.task.insert_with(fd, l, flags) {
+            Ok(()) => {
+                self.mirror(id, l, flags);
+                Put::Written
+            }
+            Err(e) if e.raw_os_error() == Some(libc::EEXIST) => match self.maps.task.get(fd) {
+                Ok(Some(k)) => Put::Exists(k),
+                _ => Put::Failed,
+            },
+            Err(_) if self.live(id).is_none() => Put::Gone,
+            Err(e) => {
+                log::warn!("seed: {}: {e}", id.tgid);
+                Put::Failed
+            }
+        }
+    }
+}
+
+impl World for Kernel<'_, '_> {
+    fn list(&mut self) -> io::Result<Listing> {
+        list(&self.proc)
+    }
+
+    fn read(&mut self, id: Id) -> Read {
+        read(&self.proc, &self.mounts, id)
+    }
+
+    fn forks(&mut self) -> Vec<Fork> {
+        let npt = self.npt;
+        let id = |r: &SessionRef| Id {
+            tgid: r.root_tgid,
+            start_ticks: r.root_start_ns / npt,
+        };
+        let mut rows = Vec::new();
+        for row in self.maps.forks.iter() {
+            match row {
+                Ok(row) => rows.push(row),
+                Err(e) => {
+                    log::warn!("seed: reading the fork record: {e}");
+                    self.fork_errors = true;
+                    break;
+                }
+            }
+        }
+        for (child, _) in &rows {
+            // It fails only for a row that is gone.
+            let _ = self.maps.forks.remove(child);
+        }
+        rows.iter()
+            .map(|(child, [parent, grandparent])| Fork {
+                child: id(child),
+                parent: id(parent),
+                grandparent: (grandparent.root_tgid != 0).then(|| id(grandparent)),
+            })
+            .collect()
+    }
+
+    fn insert(&mut self, id: Id, l: &TaskLineage) -> Put {
+        self.put(id, l, None)
+    }
+
+    fn replace(&mut self, id: Id, from: &TaskLineage, to: &TaskLineage) -> Put {
+        self.put(id, to, Some(from))
+    }
+
+    fn elapsed(&self) -> Duration {
+        self.began.elapsed()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Read as _;
+
+    use super::*;
+
+    /// Field 3 on; flags, threads and the start time where stat has them.
+    fn line(pid: u32, name: &str, state: &str, flags: u32, threads: u32) -> Vec<u8> {
+        format!(
+            "{pid} ({name}) {state} 7 1 1 0 -1 {flags} 0 0 0 0 0 0 0 0 20 0 {threads} 0 4242 0 0"
+        )
+        .into_bytes()
+    }
+
+    #[test]
+    fn stat_is_parsed_by_field() {
+        let want = Stat {
+            ppid: 7,
+            start_ticks: 4242,
+            kernel: false,
+            dead: false,
+        };
+        let stat = |state, flags, threads| parse_stat(5, &line(5, "a) (b", state, flags, threads));
+        assert_eq!(stat("S", 0x40_0000, 1), Some(want));
+        let kernel = Stat {
+            kernel: true,
+            ..want
+        };
+        assert_eq!(stat("I", PF_KTHREAD | 0x40, 1), Some(kernel));
+        let dead = Stat { dead: true, ..want };
+        assert_eq!(stat("Z", PF_EXITING, 1), Some(dead));
+        assert_eq!(stat("R", PF_EXITING, 1), Some(dead));
+        // The first thread ended, others still run.
+        assert_eq!(stat("Z", PF_EXITING, 2), Some(want));
+    }
+
+    /// Ends the process, whose first thread only does not end it.
+    struct Fork(libc::pid_t);
+
+    impl Drop for Fork {
+        fn drop(&mut self) {
+            // SAFETY: a child of this process that nothing else waits for.
+            unsafe {
+                libc::kill(self.0, libc::SIGKILL);
+                libc::waitpid(self.0, std::ptr::null_mut(), 0);
+            }
+        }
+    }
+
+    extern "C" fn sleeps(_: *mut libc::c_void) -> *mut libc::c_void {
+        loop {
+            // SAFETY: pause(2) has no preconditions.
+            unsafe { libc::pause() };
+        }
+    }
+
+    /// Any user can have one: `exe` and `cmdline` of its first thread are
+    /// gone, those of the others are not.
+    #[test]
+    fn a_process_whose_first_thread_ended_is_read() {
+        // SAFETY: the child only starts a thread and ends its own.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0);
+        if pid == 0 {
+            // SAFETY: valid out pointer, default attributes; the thread
+            // reads no argument.
+            unsafe {
+                let mut t = std::mem::zeroed();
+                libc::pthread_create(&mut t, std::ptr::null(), sleeps, std::ptr::null_mut());
+                libc::syscall(libc::SYS_exit, 0);
+            }
+        }
+        let child = Fork(pid);
+        let pid = child.0.cast_unsigned();
+        let proc = Procfs::mounted().unwrap();
+        let ended = |text: Vec<u8>| String::from_utf8_lossy(&text).contains(") Z ");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !ended(proc.read(pid, "stat").unwrap()) {
+            assert!(Instant::now() < deadline, "the first thread did not end");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let start_ticks = stat(&proc, pid).unwrap().start_ticks;
+        let id = Id {
+            tgid: pid,
+            start_ticks,
+        };
+        let mounts = Mounts::read().unwrap();
+        let Read::Proc(p) = read(&proc, &mounts, id) else {
+            panic!("not read");
+        };
+        let exe = std::env::current_exe().unwrap();
+        assert_eq!(p.exe_path, exe.as_os_str().as_encoded_bytes());
+        assert_eq!(p.exe, trueroot_common::fsid::inode_key_for(&exe).ok());
+        assert!(!p.argv.is_empty());
+    }
+
+    /// A process with threads that is killed between two reads: `cmdline` is
+    /// empty and says nothing of what it ran, so it must not count as read.
+    #[test]
+    fn a_process_that_ends_while_it_is_read_has_no_exe() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("5");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("stat"), line(5, "node", "S", 0, 2)).unwrap();
+        std::fs::write(dir.join("cgroup"), "0::/a\n").unwrap();
+        let exe = dir.join("exe");
+        std::os::unix::fs::symlink("/bin/node", &exe).unwrap();
+        // A read of it waits for the writer, which is the kill.
+        let cmdline = dir.join("cmdline");
+        let path = std::ffi::CString::new(cmdline.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: `path` is NUL-terminated and outlives the call.
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        let kill = std::thread::spawn(move || {
+            let _writer = std::fs::OpenOptions::new().write(true).open(cmdline);
+            std::fs::remove_file(exe).unwrap();
+        });
+        let id = Id {
+            tgid: 5,
+            start_ticks: 4242,
+        };
+        let proc = Procfs::under(root.path()).unwrap();
+        let Read::Proc(p) = read(&proc, &Mounts::read().unwrap(), id) else {
+            panic!("not read");
+        };
+        kill.join().unwrap();
+        assert_eq!(p.argv, Vec::<Vec<u8>>::new());
+        assert_eq!(String::from_utf8_lossy(&p.exe_path), "");
+    }
+
+    /// The entity cache takes an exec from before `read_ns` for one that the
+    /// program read here came after, so no exec during the read may be. The
+    /// program is known to run only from after it was read.
+    #[test]
+    fn the_times_of_a_read_are_from_before_and_after_it() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("5");
+        std::fs::create_dir(&dir).unwrap();
+        std::os::unix::fs::symlink("/bin/node", dir.join("exe")).unwrap();
+        std::fs::write(dir.join("cgroup"), "0::/a\n").unwrap();
+        let text = line(5, "node", "S", 0, 1);
+        let next = dir.join("next");
+        std::fs::write(&next, &text).unwrap();
+        // The first file read, and the one after `exe`. Each waits for the
+        // writer, which leaves a plain `stat` for the later reads.
+        let (first, after) = (dir.join("stat"), dir.join("cmdline"));
+        for p in [&first, &after] {
+            let path = std::ffi::CString::new(p.as_os_str().as_encoded_bytes()).unwrap();
+            // SAFETY: `path` is NUL-terminated and outlives the call.
+            assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        }
+        let writer = std::thread::spawn(move || {
+            let mut to = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&first)
+                .unwrap();
+            let during = crate::clock::boottime_ns().unwrap();
+            std::fs::rename(next, first).unwrap();
+            std::io::Write::write_all(&mut to, &text).unwrap();
+            drop(to);
+            let _writer = std::fs::OpenOptions::new().write(true).open(after).unwrap();
+            (during, crate::clock::boottime_ns().unwrap())
+        });
+        let before = crate::clock::boottime_ns().unwrap();
+        let id = Id {
+            tgid: 5,
+            start_ticks: 4242,
+        };
+        let proc = Procfs::under(root.path()).unwrap();
+        let Read::Proc(p) = read(&proc, &Mounts::read().unwrap(), id) else {
+            panic!("not read");
+        };
+        let (during, later) = writer.join().unwrap();
+        assert_eq!(p.exe_path, b"/bin/node");
+        assert!((before..=during).contains(&p.read_ns), "{}", p.read_ns);
+        assert!((during..=later).contains(&p.image_ns), "{}", p.image_ns);
+    }
+
+    /// The matches look at the first arguments, and at none longer than a
+    /// key. No more is read, however long the command line is.
+    #[test]
+    fn a_command_line_is_read_as_far_as_the_matches_look() {
+        assert_eq!(
+            head_args(&b"node\0\0cli.js\0"[..]),
+            [&b"node"[..], b"", b"cli.js"]
+        );
+        assert_eq!(head_args(&b"a title"[..]), [b"a title"]);
+        assert_eq!(head_args(&b""[..]), Vec::<Vec<u8>>::new());
+
+        let size = |argv: Vec<Vec<u8>>| argv.iter().map(|a| a.len() + 1).sum::<usize>();
+        let long = [vec![b'a'; 1000], b"\0cli.js\0".to_vec()].concat();
+        let argv = head_args(&long[..]);
+        assert_eq!(argv[1], b"cli.js");
+        let node = trueroot_common::interp::NODE;
+        assert_eq!(catalogue::arg_key(node, &argv[0]), None, "too long");
+        for byte in [b'a', 0] {
+            let endless = io::repeat(byte).take(64 << 20);
+            assert!(size(head_args(endless)) < 1000);
+        }
+        // Cut in the middle, an argument could pass for another one.
+        let cut = [vec![b'a'; CMDLINE_MAX - 4], b"\0cli.js\0".to_vec()].concat();
+        assert_eq!(head_args(&cut[..]).len(), 1);
+    }
+
+    #[test]
+    fn a_process_keeps_no_more_arguments_than_the_matches_look_at() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("5");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("stat"), line(5, "node", "S", 0, 1)).unwrap();
+        std::fs::write(dir.join("cgroup"), "0::/a\n").unwrap();
+        std::os::unix::fs::symlink("/bin/node", dir.join("exe")).unwrap();
+        let mut args = b"node\0cli.js\0".to_vec();
+        args.resize(1 << 20, 0);
+        std::fs::write(dir.join("cmdline"), args).unwrap();
+        let id = Id {
+            tgid: 5,
+            start_ticks: 4242,
+        };
+        let argv = || {
+            let proc = Procfs::under(root.path()).unwrap();
+            match read(&proc, &Mounts::read().unwrap(), id) {
+                Read::Proc(p) => p.argv,
+                _ => panic!("not read"),
+            }
+        };
+        let got = argv();
+        assert_eq!(got.len(), ARGS);
+        assert_eq!(got[..2], [&b"node"[..], b"cli.js"]);
+        std::fs::remove_file(dir.join("cmdline")).unwrap();
+        assert!(argv().is_empty(), "one that cannot be read has none");
+    }
+
+    /// Another process's directory mounted over this one's.
+    #[test]
+    fn the_stat_of_another_process_is_not_this_ones() {
+        assert_eq!(parse_stat(6, &line(5, "sh", "S", 0, 1)), None);
+        assert_eq!(parse_stat(6, b""), None);
+    }
+}

@@ -234,6 +234,73 @@ deliberate trade-off of the Phase 1 design, not a bug. The tag catalogue is
   rejected (§6.3), and an untagged in-place `O_TRUNC` rewrite clears the
   taint (§14, owner decision 3). It is not planned to be closed.
 
+## Processes that run before the daemon
+
+At its start the daemon gives the processes that already run the tags they
+would have had (seeding). It does so as soon as its core programs are
+attached, and records every fork meanwhile, so a tree that forks all the
+time is followed to its tips. A process that seeding knows it may have
+missed is counted: `trueroot status` prints a reason that starts with
+`running processes were not all seeded`, and the coverage is `degraded`
+until the next start. The same line says so when the catalogue could not be
+read or applied at the start: seeding then matches no program, and is not
+repeated when a later refresh succeeds. What it cannot know of is below.
+`forks were not recorded` includes each fork during seeding that the kernel
+skipped the fork program for. That count is host-wide, so it is an upper
+bound: such a child may have been found in `/proc` all the same, or have
+nothing to do with an agent. On a busy host with a preemptible kernel the
+coverage can therefore be `degraded` until the next start although nothing
+was missed. A kernel before 5.12 does not count them, and there they are not
+reported.
+
+- **A process whose parent exited before seeding began looks like any
+  orphan.** `/proc` names init as its parent and nothing links it to the
+  agent it came from. It is neither tagged nor counted.
+- **Only what a process runs now is seen.** An agent that replaced itself
+  with another program before it was read is that other program. The other
+  way round, a child forked before the start is taken as a child of what
+  its parent runs now: it is tagged even if it was forked before its parent
+  ran the agent. The same can happen to a child forked during the start, if
+  the daemon finds it in `/proc` in the instant before its fork is on record
+  and its parent then runs the agent before the daemon reads it. The tag too
+  many is not reported.
+- **A tree that forks faster than it can be tagged is not followed for
+  ever.** Seeding ends when a round finds nothing left to tag. It gives up 2
+  seconds after its first pass, or after 1,000 rounds, and says so. It also
+  says so when it has read the record of forks 10 times in a row and each time
+  found a parent it knew nothing of. A child of such a parent may then have a
+  tag too many. Any user can cause this with a few forks at the right moments.
+- **The daemon's own process is protected only after seeding.** The other
+  programs load after it, and then the kernel is told which process is the
+  daemon. Until then a signal to it, a ptrace or a freeze of it is neither
+  refused nor recorded. On a restart that is so although the programs of the
+  earlier daemon are still attached; those keep protecting its pins and BPF
+  objects. Seeding takes its first pass over all processes, which has no time
+  limit, then at most 2 seconds, and what is left of the round and the
+  listing under way at that moment.
+- **A program on a mount the daemon does not see** (in another mount
+  namespace) is matched by its name only, not by its file.
+- **Only the first thread is given tags.** A thread that holds no copy of its
+  own uses those of its process. One that already holds a copy keeps it when
+  seeding adds inherited tags, and so does what it forks.
+- **What a value from an earlier daemon lacks is not all added.** Inherited
+  tags are; a tag of the program the process itself runs is not.
+- **Two events within one clock tick.** A process is told apart by its pid
+  and its start time in clock ticks (10 ms on most kernels). A pid that is
+  freed and used again within one tick is taken for the same process.
+- **An exec in the middle of a write.** Where a process holds tags from its
+  own exec and lacks inherited ones, the daemon reads the value and writes it
+  back with those added. What the kernel sets between the two calls (another
+  exec, the orphan mark) is lost for that process. The other way round, an exec
+  or an orphan mark that is under way during the daemon's write can store a
+  value without the tags just written. The daemon adds them again in its next
+  round. If the process has exited by then, what it forked in between can stay
+  untagged, and that is not reported.
+- **Without a procfs of its own the daemon reads `/proc`,** where root can
+  mount something over a process's directory. A process that cannot be read
+  is counted; one whose files are replaced by plausible ones is not. The use
+  of `/proc` is itself reported as a gap.
+
 ## Handoff (reserved, audit only)
 
 - **`HANDOFF` is never set.** The tag, its policy spelling, its
@@ -1076,28 +1143,30 @@ have denied".
 ## Self-protection
 
 - **Freezing the daemon is reported and undone, not prevented.** Untagged
-  root can SIGSTOP the daemon. Until the watchdog's next pass (every 10 s)
-  nothing is written, and events beyond what the ring buffers hold are lost.
+  root can SIGSTOP the daemon or freeze its cgroup. Until the watchdog's next
+  pass (every 10 s) nothing is written, and events beyond what the ring
+  buffers hold are lost.
   At T2 the signal itself is one of those records (next item): the daemon
   writes it if it runs again, not if it is killed first.
-  Every pass that finds it stopped says so in the journal, and the feeds get
-  an event about once a minute, but the daemon is restarted at most once an
-  hour. Each pass is a sample of a few seconds at most: a freeze that falls
+  Every pass that finds it stopped or frozen says so in the journal, and the
+  feeds get an event about once a minute, but the daemon is restarted at most
+  once an hour. Each pass is a sample of a few seconds at most: a freeze that falls
   between two passes is not reported. Whoever can stop the daemon can also
   stop the watchdog timer: alert on missing coverage events off the host
   too. The watchdog's event goes to the ECS and forward feeds, not to the
   store, so `trueroot coverage` does not show it; it carries `tier`,
   `tier_reasons` and `tamper`, and its counters are zero because it has none.
 
-- **Untagged root is recorded in four places, never refused.** At T2, a
+- **Untagged root is recorded in five places, and refused in one.** At T2, a
   process outside every guarded lineage (no `AGENT`, `PKG_INSTALL`,
   `AGENT_UNSAFE_LAUNCH`, `ORPHAN_OF` or `HANDOFF` tag) that loads a kernel
-  module, a kexec image or a BPF program of the types below, or sends the
-  daemon a signal that stops it, leaves a `self_protection` record with
-  `record_only: true`, mode audit, severity low, or medium for a signal that
+  module, a kexec image or a BPF program of the types below, sends the
+  daemon a signal that stops it, or moves it to another cgroup, leaves a
+  `self_protection` record with `record_only: true`, mode audit, severity low, or medium for a signal that
   neither systemd nor the watchdog sent
   (`selfprot_untagged_recorded`). The action goes ahead whatever
-  `enforce_enabled` says. The limits:
+  `enforce_enabled` says. The one refusal is a signal the kernel would send
+  the daemon for a file (next item). The limits:
   - It is an indicator, and it says what was asked for, not that it worked:
     the kernel can still refuse the load. Some kernels (6.8 and 7.0, by
     their source) ask the `bpf` hook before they check privileges, so an
@@ -1157,13 +1226,47 @@ have denied".
     also reads as medium when the executable is replaced while that watchdog
     pass runs.
   - Nothing else untagged root does is recorded by these hooks. No such
-    record is left by a write to `cgroup.kill` or `cgroup.freeze` of the
+    record is left by its write to `cgroup.kill` or `cgroup.freeze` of the
     daemon's cgroup, neither of which passes the signal hook (read in the
     kernel source at 5.14, 6.8 and 7.0; not tested), by a ptrace of the
     daemon, by opening its maps, programs or links, or by unmounting the
     bpffs that holds its pins. The watchdog and the tamper check may still
     report the effect (a daemon that is dead, traced or hung, a missing
     link pin), but not who caused it.
+
+- **Signals the kernel sends for a file are refused to everyone.** A process
+  can have the kernel signal another one when a file becomes ready
+  (`F_SETOWN`, `F_SETSIG`, `O_ASYNC`). The daemon uses none of that, so at T2
+  every such signal to it is refused (`file_send_sigiotask`). The record
+  names the process that was running when the file became ready: a kernel
+  worker for a terminal, any process at all for a device interrupt. It need
+  not be the one that set this up.
+
+- **The daemon's cgroup is guarded on cgroup v2 only.** At T2 a tagged
+  lineage cannot open for writing any control file of the daemon's cgroup or
+  of one below it, nor those of the cgroups above it, except the three a container tool
+  writes there for its own cgroups (`cgroup.procs`, `cgroup.threads`,
+  `cgroup.subtree_control`). The limits:
+  - cgroup v1 hierarchies, the freezer among them, are not covered, neither
+    by the guard nor by the watchdog's thaw.
+  - Eight levels are covered: the daemon's own cgroup and seven above, and
+    eight below. A unit started by systemd is two levels deep. The root
+    cgroup is left out; it has no freeze or kill file.
+  - In a cgroup namespace the daemon sees its own cgroup as the root, and has
+    neither the guard nor the thaw.
+  - A mount over the daemon's cgroup directory is not refused. The watchdog
+    does not write through one that is not cgroup v2, and reports it when it
+    sees it at both ends of its look.
+  - The check is made when a file is opened. A descriptor opened before the
+    daemon started, or before it was moved into that cgroup, still writes.
+  - A move of the daemon is recorded, not refused: the kernel's hook for it
+    comes after the fact. The guard follows the daemon to the new cgroup. A
+    move of a single thread is recorded too.
+  - A kernel without `super_block.s_magic` or `kernfs_node.id` in its BTF
+    loses this guard and no other. If only the `cgroup_attach_task`
+    tracepoint cannot be attached, a move is not recorded and the guard stays
+    on the cgroup the daemon started in. Either way the hook is listed in
+    `hooks_failed` and coverage reads `degraded`.
 
 - **A hang shows only through the heartbeat.** At tier Tx the daemon has no
   heartbeat, so the watchdog reports it when it is stopped or traced, but not
@@ -1191,8 +1294,9 @@ have denied".
   host fails open if the two together take longer. `systemctl reset-failed
   trueroot` clears the count without restarting the daemon.
 
-- **The twelve self-protection hooks report nothing below T2.** They are LSM
-  programs with no fentry twin; at T1 and T0 `self_protection.state` is
+- **The fifteen self-protection hooks report nothing below T2.** They are LSM
+  programs with no fentry twin, and one tracepoint that is attached only
+  beside them; at T1 and T0 `self_protection.state` is
   `off` with the reason, and only the `trueroot.self` file class reports
   (through the inode twins). "Open for the owner" item 4.
 
@@ -1883,9 +1987,11 @@ A failed sentinel raises `tamper: trace_view_filtered` or
   come from the ring buffer. When an exec record is dropped, the process's
   rows name its program from before that exec, as its other events do. When an
   exit record is dropped and the pid goes to a process that never execs, its
-  rows name the old process. `drops.exec`, `drops.exit` and
-  `pipeline.queue_drops` count such losses. Alerts that arrive faster than the
-  pipeline takes them cause the last one, and a user can cause such alerts.
+  rows name the old process. This includes the seconds in which the daemon
+  loads its programs at start: nothing reads the ring buffer yet.
+  `drops.exec`, `drops.exit` and `pipeline.queue_drops` count such losses.
+  Alerts that arrive faster than the pipeline takes them cause the last one,
+  and a user can cause such alerts.
 - **A connected UDP socket counts once.** `connect()` on a UDP socket is
   counted and evaluated; the `send()` calls that follow run no hook.
   Measured in `net_udp_sendmsg_counted`: ten sends on a connected socket
@@ -2136,6 +2242,11 @@ Four configuration keys, all off by default:
 | `forward_dir` | unset (no feed) | Directory of the alerts-and-coverage feed for a log shipper (`events-*.jsonl`). |
 | `forward_max_bytes` | 64 MiB | Cap on the forward feed's chunks. A chunk is an eighth of it; retention follows `ecs_retention_days`. |
 | `forward_rate_bytes_per_s` | 64 KiB/s | Rate of alert lines; the burst is 16 × the rate, at least 64 KiB. |
+
+Give `forward_dir`, and `ecs_dir`, a directory that nothing else uses. At T2
+each is part of the `trueroot.self` class with everything below it, so with
+`/var/log` there, enforcing would refuse a tagged lineage every write to a log
+in it.
 
 `packaging/profiles/server.toml` is a config for a small server that turns
 on Sigma detection, the forward feed, file integrity and the antivirus, all
