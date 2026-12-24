@@ -607,13 +607,7 @@ fn fit<K: Ord + Copy, V>(
     if taken + rows.len() <= room {
         return Ok(());
     }
-    let mut roots = taken;
-    for row in rows.values_mut() {
-        if matches!(row.rank, Rank::Literal | Rank::Found) && is_roots(r, &row.path) {
-            row.rank = Rank::Root;
-            roots += 1;
-        }
-    }
+    let roots = taken + rows.values().filter(|row| row.rank == Rank::Root).count();
     if roots > room {
         return Err(PolicyError::Check(vec![CheckError::TooManyRows {
             map,
@@ -840,7 +834,9 @@ pub fn compile_with(
                 .home_of(path)
                 .and_then(|h| path.strip_prefix(h).ok())
                 .is_some_and(|rest| named(&format!("~/{}", rest.to_string_lossy())));
-            if in_home || named(&path.to_string_lossy()) {
+            if is_roots(r, path) {
+                Rank::Root
+            } else if in_home || named(&path.to_string_lossy()) {
                 Rank::Literal
             } else {
                 Rank::Found
@@ -863,8 +859,10 @@ pub fn compile_with(
             }
         }
 
-        let glob_rank = |glob: &str| {
-            if is_literal(glob) {
+        let glob_rank = |glob: &str, roots: bool| {
+            if roots {
+                Rank::Root
+            } else if is_literal(glob) {
                 Rank::Literal
             } else {
                 Rank::Found
@@ -873,7 +871,8 @@ pub fn compile_with(
         for (glob, depth) in &dir_globs {
             for (path, key) in r.dirs(std::slice::from_ref(glob)) {
                 empty = false;
-                if let Some(c) = dirs.claim(key, cid, *depth, glob_rank(glob), path) {
+                let rank = glob_rank(glob, is_roots(r, &path));
+                if let Some(c) = dirs.claim(key, cid, *depth, rank, path) {
                     warnings.push(two_classes(key, c, &class_ids, &class.id));
                 }
             }
@@ -914,7 +913,7 @@ pub fn compile_with(
                         continue;
                     }
                     empty = false;
-                    let rank = glob_rank(parent);
+                    let rank = glob_rank(parent, roots);
                     if let Some(c) = names.claim(name_key(key, name), cid, (), rank, path) {
                         warnings.push(two_classes(key, c, &class_ids, &class.id));
                     }

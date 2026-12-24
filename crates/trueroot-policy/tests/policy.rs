@@ -5885,6 +5885,38 @@ fn a_named_directory_comes_before_those_a_wildcard_finds() {
     assert!(c.dir_class.iter().any(|(k, _)| *k == z));
 }
 
+/// What a path only root can change reaches keeps its row, whichever other
+/// path of the class reached it first.
+#[test]
+fn a_root_only_path_keeps_its_row_however_else_it_is_reached() {
+    let keys = |n: usize| (1000..1000 + n as u64).map(ik).collect::<Vec<_>>();
+    let one = |paths: &str| {
+        format!(
+            "version = 2\n{}",
+            class2("c", "hook = \"file_open\"", paths, "")
+        )
+    };
+    let mut files = keys(OBJ_CLASS_ROWS + 10);
+    files.push(ik(9999));
+    let r = FakeResolver::default()
+        .path("/a/*", &files)
+        .path("/etc/k/*", &[ik(9999)])
+        .open("/a");
+    let c = compile(&parse_ok(&one("\"/a/*\", \"/etc/k/*\"")), &r).unwrap();
+    assert_eq!(c.obj_class.len(), OBJ_CLASS_ROWS);
+    assert!(c.obj_class.iter().any(|(k, _)| *k == ik(9999)));
+
+    let mut dirs = keys(DIR_CLASS_ROWS + 10);
+    dirs.push(ik(9999));
+    let r = FakeResolver::default()
+        .dir("/a/*/", &dirs)
+        .dir("/etc/k/", &[ik(9999)])
+        .open("/a");
+    let c = compile(&parse_ok(&one("\"/a/*/\", \"/etc/k/\"")), &r).unwrap();
+    assert_eq!(c.dir_class.len(), DIR_CLASS_ROWS);
+    assert!(c.dir_class.iter().any(|(k, _)| *k == ik(9999)));
+}
+
 /// How many names are absent in a home depends on the home, so neither
 /// their number nor a long one is a reason to refuse the policy.
 #[test]
