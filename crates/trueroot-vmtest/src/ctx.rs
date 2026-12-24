@@ -150,6 +150,13 @@ impl DaemonGuard {
     /// Sends SIGTERM and waits up to `timeout` for the process to exit, then
     /// reaps it. On timeout the process is SIGKILLed and an error returned.
     pub fn sigterm_and_wait(&mut self, timeout: Duration) -> Result<std::process::ExitStatus> {
+        self.sigterm()?;
+        self.wait_exit(timeout).context("after SIGTERM")
+    }
+
+    /// Sends SIGTERM and returns at once. When that fails the process is
+    /// SIGKILLed.
+    pub fn sigterm(&mut self) -> Result<()> {
         ensure!(self.child.is_some(), "daemon {} already reaped", self.pid);
         let pid = i32::try_from(self.pid).context("pid out of range")?;
         // SAFETY: kill(2) with a pid we spawned and have not reaped yet, so
@@ -159,7 +166,15 @@ impl DaemonGuard {
             self.sigkill();
             bail!("kill(SIGTERM, {pid}): {e}");
         }
-        self.wait_exit(timeout).context("after SIGTERM")
+        Ok(())
+    }
+
+    /// False once the process has ended, reaped or not.
+    pub fn is_running(&mut self) -> Result<bool> {
+        match &mut self.child {
+            Some(child) => Ok(child.try_wait()?.is_none()),
+            None => Ok(false),
+        }
     }
 
     /// Waits up to `timeout` for the process to exit without a signal from
@@ -1099,6 +1114,25 @@ mod tests {
             d.sigterm_and_wait(Duration::from_secs(1)).is_err(),
             "already reaped"
         );
+    }
+
+    /// An ended child that nobody has waited for is a zombie, which a
+    /// `kill(pid, 0)` would still find.
+    #[test]
+    fn a_zombie_is_not_running() {
+        let root = temp_dir("zombie");
+        let c = ctx(&root, "sleep", &["30"]);
+        let mut d = c.start_daemon("");
+        assert!(d.is_running().unwrap());
+        d.sigterm().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let stat = format!("/proc/{}/stat", d.pid());
+        while !fs::read_to_string(&stat).unwrap().contains(") Z ") {
+            assert!(Instant::now() < deadline, "no zombie");
+            sleep(POLL_INTERVAL);
+        }
+        assert!(!d.is_running().unwrap());
+        assert!(!d.wait_exit(Duration::from_secs(1)).unwrap().success());
     }
 
     #[test]

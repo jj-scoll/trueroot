@@ -6,7 +6,7 @@
 //! `active.toml` at start). Openers get their tags from the lineage test
 //! catalogue plus `lt-pmsh` (a `/bin/sh` copy tagged PKG_MANAGER).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::io;
@@ -17,15 +17,18 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
+use jiff::Timestamp;
+use trueroot::{clock, config::Config, store::StoreReader};
 use trueroot_common::{InodeKey, fsid, tags};
 use trueroot_events::{Effective, Event, Mode, Tag};
 use trueroot_policy::Decision;
 
+use super::coverage::fork_and_exit;
 use super::lineage::{
     AGENT, CATALOGUE, EV, LT_NPM, command, copy_exe, entity, exec_by_pid, in_chain,
     install_fixtures, show, spawn_gated, tags as lineage_tags,
 };
-use super::loader::{fresh, start_ready};
+use super::loader::{HEARTBEAT_TIMEOUT_S, fresh, heartbeat_cfg, start_ready};
 use super::prevention::LT_HEAD;
 use super::{Scenario, T2_LEGS};
 use crate::ctx::{CONFIG_PATH, Ctx, DaemonGuard};
@@ -59,6 +62,11 @@ pub const SCENARIOS: &[Scenario] = &[
         "k1_denials_continue_after_sigkill",
         T2_LEGS,
         k1_denials_continue_after_sigkill,
+    ),
+    s(
+        "denials_continue_during_slow_stop",
+        T2_LEGS,
+        denials_continue_during_slow_stop,
     ),
     s(
         "plan_predicts_enforced_denials",
@@ -1146,6 +1154,155 @@ pub(super) fn in_pause(ready: Instant, pause: Duration) -> Result<()> {
 
 fn on_canary(e: &Event) -> bool {
     is_policy(e) && file_path(e) == Some(CANARY)
+}
+
+/// Exit records made before the slow stop. With as many forks they fit the
+/// pipeline queue (4096), so none may be missing afterwards.
+const QUEUED_EXITS: usize = 1000;
+/// How long after SIGTERM the slow stop is probed: three times the heartbeat
+/// timeout.
+const STOP_PROBED: Duration = Duration::from_secs(3 * HEARTBEAT_TIMEOUT_S);
+
+/// The canary is refused to a new tagged process and open to an untagged
+/// one. The pid of the tagged shell, whose `cat` was refused.
+fn refused_to_agent_only(when: &str) -> Result<u32> {
+    let (pid, code, err) = sh_in(AGENT, CAT_CANARY)?;
+    ensure!(
+        code != 0 && err.contains("Permission denied"),
+        "{when}: want EACCES for the tagged open, cat exited {code}: {err}"
+    );
+    let (_, code, err) = sh_in("/bin/sh", CAT_CANARY)?;
+    ensure!(
+        code == 0,
+        "{when}: want success for the untagged open, cat exited {code}: {err}"
+    );
+    Ok(pid)
+}
+
+/// Age of the last heartbeat the daemon's main loop wrote to `status.json`.
+fn main_loop_beat_age(ctx: &Ctx) -> Result<Duration> {
+    let beat = ctx.status_json()?["heartbeat_ns"]
+        .as_u64()
+        .context("status.json has no heartbeat_ns")?;
+    Ok(Duration::from_nanos(
+        clock::boottime_ns()?.saturating_sub(beat),
+    ))
+}
+
+/// The exits and policy matches in the event store since `since`.
+fn stored(since: Timestamp) -> Result<Vec<Event>> {
+    let (cfg, _) = Config::load(Path::new(CONFIG_PATH))?;
+    let store = StoreReader::from_config(&cfg).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    let mut rows = Vec::new();
+    let scan = store
+        .scan(
+            since,
+            Timestamp::now(),
+            &["exit", "policy_match"],
+            &mut |json| rows.push(serde_json::from_str(json)),
+        )
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    for day in &scan.days {
+        ensure!(day.error.is_none(), "reading the store: {day:?}");
+    }
+    rows.into_iter()
+        .collect::<Result<_, _>>()
+        .context("a stored event does not parse")
+}
+
+/// A stop that waits for its queue for longer than `heartbeat_timeout_s`
+/// keeps enforcing meanwhile, and what was queued is stored before the
+/// daemon exits.
+///
+/// The paused decoder keeps the records in the queue, and the stop waits
+/// until they are written. Three things are checked with each open, or it
+/// would prove nothing: the daemon still runs, its main loop (which writes
+/// `status.json`) beats no more, and the queue is still not written.
+fn denials_continue_during_slow_stop(ctx: &Ctx) -> Result<()> {
+    let timeout = Duration::from_secs(HEARTBEAT_TIMEOUT_S);
+    let since = Timestamp::now();
+    let mut d = begin_with(
+        ctx,
+        &format!("enforce_enabled = true\n{}", heartbeat_cfg()),
+        Some(&format!("{CANARY_CLASS}{ENFORCE_POLICY}")),
+        QUEUE_PAUSE_ARGS,
+    )?;
+    let ready = Instant::now();
+    let refused = refused_to_agent_only("daemon up")?;
+    let exits = (0..QUEUED_EXITS)
+        .map(|_| fork_and_exit())
+        .collect::<Result<HashSet<u32>>>()?;
+    let queued = |events: &[Event]| {
+        events
+            .iter()
+            .filter(|e| e.event.action == "exit")
+            .filter_map(|e| e.process.as_ref())
+            .filter(|p| exits.contains(&p.pid))
+            .map(|p| p.pid)
+            .collect::<HashSet<u32>>()
+            .len()
+    };
+    // The pause must last until the probes are over.
+    in_pause(
+        ready,
+        QUEUE_PAUSE.saturating_sub(STOP_PROBED + Duration::from_secs(1)),
+    )?;
+
+    d.sigterm()?;
+    let stop = Instant::now();
+    let mut past_timeout = 0;
+    while stop.elapsed() < STOP_PROBED {
+        let age = main_loop_beat_age(ctx)?;
+        let when = format!("{:?} after SIGTERM", stop.elapsed());
+        let opened = refused_to_agent_only(&when);
+        ensure!(
+            d.is_running()?,
+            "{when}: the daemon has exited, so the stop was not slow: nothing is tested"
+        );
+        opened?;
+        let written = queued(&stored(since)?);
+        ensure!(
+            written == 0,
+            "{when}: {written} queued exits are stored, so the stop no longer waits for them: \
+             nothing is tested"
+        );
+        if age > timeout {
+            past_timeout += 1;
+        }
+        sleep(Duration::from_millis(250));
+    }
+    let age = main_loop_beat_age(ctx)?;
+    println!(
+        "{past_timeout} probes past the timeout; the main loop's last beat is {age:?} old, \
+         {:?} after SIGTERM",
+        stop.elapsed()
+    );
+    ensure!(
+        past_timeout > 0 && age > 2 * timeout,
+        "the main loop beat {age:?} ago, so the daemon was not stopping: nothing is tested"
+    );
+
+    let st = d.wait_exit(Duration::from_secs(60))?;
+    println!("the stop took {:?}", stop.elapsed());
+    ensure!(st.success(), "the daemon exited {st} on SIGTERM");
+    let events = stored(since)?;
+    let written = queued(&events);
+    ensure!(
+        written == QUEUED_EXITS,
+        "{written} of {QUEUED_EXITS} queued exits are stored"
+    );
+    ensure!(
+        events.iter().any(|e| {
+            on_canary(e)
+                && effective(e) == Some(Effective::Denied)
+                && e.process
+                    .as_ref()
+                    .and_then(|p| p.parent.as_ref())
+                    .is_some_and(|p| p.pid == refused)
+        }),
+        "the denial from before the stop is not stored"
+    );
+    end(d)
 }
 
 /// An alert raised while the pipeline queue is full is still delivered. What

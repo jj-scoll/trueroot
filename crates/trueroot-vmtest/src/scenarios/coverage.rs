@@ -144,8 +144,8 @@ const BACKLOG: usize = 8000;
 /// The consumer pause the backlog has to be made in.
 const BACKLOG_PAUSE: Duration = Duration::from_secs(10);
 
-/// Forks a child that exits at once: one exit record.
-fn fork_and_exit() -> Result<()> {
+/// Forks a child that exits at once: one exit record. Returns its pid.
+pub(super) fn fork_and_exit() -> Result<u32> {
     // SAFETY: the child calls only `_exit`, which is async-signal-safe.
     let pid = unsafe { libc::fork() };
     match pid {
@@ -156,7 +156,7 @@ fn fork_and_exit() -> Result<()> {
             // SAFETY: a null status pointer is allowed.
             let r = unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
             ensure!(r == pid, "waitpid: {}", std::io::Error::last_os_error());
-            Ok(())
+            Ok(pid.cast_unsigned())
         }
     }
 }
