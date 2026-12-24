@@ -53,6 +53,11 @@ fn stat(proc: &Procfs, pid: u32) -> Option<Stat> {
     parse_stat(pid, &proc.read(pid, "stat").ok()?)
 }
 
+/// The process `id` is, if it still runs.
+fn live(proc: &Procfs, id: Id) -> Option<Stat> {
+    stat(proc, id.tgid).filter(|s| s.start_ticks == id.start_ticks && !s.dead)
+}
+
 pub(super) fn list(proc: &Procfs) -> io::Result<Listing> {
     let mut out = Listing::default();
     for pid in proc.pids()? {
@@ -73,6 +78,43 @@ pub(super) fn list(proc: &Procfs) -> io::Result<Listing> {
         }
     }
     Ok(out)
+}
+
+fn read(proc: &Procfs, mounts: &Mounts, id: Id) -> Read {
+    let pid = id.tgid;
+    match live(proc, id) {
+        None => return Read::Gone,
+        Some(s) if s.kernel => return Read::Kernel,
+        Some(_) => {}
+    }
+    let dir = proc.running(pid);
+    let file = |name: &str| format!("{dir}{name}");
+    // Empty when it cannot be read, which is counted.
+    let path = proc.exe_path(pid, &file("exe")).unwrap_or_default();
+    let path = path.strip_suffix(b" (deleted)").unwrap_or(&path).to_vec();
+    let name = path.rsplit(|&b| b == b'/').next().unwrap_or_default();
+    let exe = proc.exe_key(pid, &file("exe"), mounts).ok();
+    let cmdline = proc.read(pid, &file("cmdline")).unwrap_or_default();
+    let mut argv: Vec<Vec<u8>> = cmdline.split(|&b| b == 0).map(<[u8]>::to_vec).collect();
+    if argv.last().is_some_and(Vec::is_empty) {
+        argv.pop();
+    }
+    let cgroup = proc.read(pid, &file("cgroup")).ok();
+    let cgroup = cgroup.as_deref().and_then(unified_cgroup);
+    // The pid may have changed hands in between.
+    let Some(s) = live(proc, id) else {
+        return Read::Gone;
+    };
+    Read::Proc(ProcInfo {
+        tgid: pid,
+        ppid: s.ppid,
+        start_ticks: id.start_ticks,
+        exe,
+        exe_name: name.to_vec(),
+        argv,
+        cgroup: cgroup.unwrap_or_default().to_vec(),
+        exe_path: path,
+    })
 }
 
 pub(super) struct Kernel<'a, 'b> {
@@ -104,9 +146,8 @@ impl<'a, 'b> Kernel<'a, 'b> {
         self.fork_errors
     }
 
-    /// The process `id` is, if it still runs.
     fn live(&self, id: Id) -> Option<Stat> {
-        stat(&self.proc, id.tgid).filter(|s| s.start_ticks == id.start_ticks && !s.dead)
+        live(&self.proc, id)
     }
 
     fn open(&self, id: Id) -> Option<OwnedFd> {
@@ -186,38 +227,7 @@ impl World for Kernel<'_, '_> {
     }
 
     fn read(&mut self, id: Id) -> Read {
-        let pid = id.tgid;
-        match self.live(id) {
-            None => return Read::Gone,
-            Some(s) if s.kernel => return Read::Kernel,
-            Some(_) => {}
-        }
-        // Empty when it cannot be read, which is counted.
-        let path = self.proc.exe_path(pid).unwrap_or_default();
-        let path = path.strip_suffix(b" (deleted)").unwrap_or(&path).to_vec();
-        let name = path.rsplit(|&b| b == b'/').next().unwrap_or_default();
-        let exe = self.proc.exe_key(pid, &self.mounts).ok();
-        let cmdline = self.proc.read(pid, "cmdline").unwrap_or_default();
-        let mut argv: Vec<Vec<u8>> = cmdline.split(|&b| b == 0).map(<[u8]>::to_vec).collect();
-        if argv.last().is_some_and(Vec::is_empty) {
-            argv.pop();
-        }
-        let cgroup = self.proc.read(pid, "cgroup").ok();
-        let cgroup = cgroup.as_deref().and_then(unified_cgroup);
-        // The pid may have changed hands in between.
-        let Some(s) = self.live(id) else {
-            return Read::Gone;
-        };
-        Read::Proc(ProcInfo {
-            tgid: pid,
-            ppid: s.ppid,
-            start_ticks: id.start_ticks,
-            exe,
-            exe_name: name.to_vec(),
-            argv,
-            cgroup: cgroup.unwrap_or_default().to_vec(),
-            exe_path: path,
-        })
+        read(&self.proc, &self.mounts, id)
     }
 
     fn forks(&mut self) -> Vec<Fork> {
@@ -295,6 +305,66 @@ mod tests {
         assert_eq!(stat("R", PF_EXITING, 1), Some(dead));
         // The first thread ended, others still run.
         assert_eq!(stat("Z", PF_EXITING, 2), Some(want));
+    }
+
+    /// Ends the process, whose first thread only does not end it.
+    struct Fork(libc::pid_t);
+
+    impl Drop for Fork {
+        fn drop(&mut self) {
+            // SAFETY: a child of this process that nothing else waits for.
+            unsafe {
+                libc::kill(self.0, libc::SIGKILL);
+                libc::waitpid(self.0, std::ptr::null_mut(), 0);
+            }
+        }
+    }
+
+    extern "C" fn sleeps(_: *mut libc::c_void) -> *mut libc::c_void {
+        loop {
+            // SAFETY: pause(2) has no preconditions.
+            unsafe { libc::pause() };
+        }
+    }
+
+    /// Any user can have one: `exe` and `cmdline` of its first thread are
+    /// gone, those of the others are not.
+    #[test]
+    fn a_process_whose_first_thread_ended_is_read() {
+        // SAFETY: the child only starts a thread and ends its own.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0);
+        if pid == 0 {
+            // SAFETY: valid out pointer, default attributes; the thread
+            // reads no argument.
+            unsafe {
+                let mut t = std::mem::zeroed();
+                libc::pthread_create(&mut t, std::ptr::null(), sleeps, std::ptr::null_mut());
+                libc::syscall(libc::SYS_exit, 0);
+            }
+        }
+        let child = Fork(pid);
+        let pid = child.0.cast_unsigned();
+        let proc = Procfs::mounted().unwrap();
+        let ended = |text: Vec<u8>| String::from_utf8_lossy(&text).contains(") Z ");
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !ended(proc.read(pid, "stat").unwrap()) {
+            assert!(Instant::now() < deadline, "the first thread did not end");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let start_ticks = stat(&proc, pid).unwrap().start_ticks;
+        let id = Id {
+            tgid: pid,
+            start_ticks,
+        };
+        let mounts = Mounts::read().unwrap();
+        let Read::Proc(p) = read(&proc, &mounts, id) else {
+            panic!("not read");
+        };
+        let exe = std::env::current_exe().unwrap();
+        assert_eq!(p.exe_path, exe.as_os_str().as_encoded_bytes());
+        assert_eq!(p.exe, trueroot_common::fsid::inode_key_for(&exe).ok());
+        assert!(!p.argv.is_empty());
     }
 
     /// Another process's directory mounted over this one's.
