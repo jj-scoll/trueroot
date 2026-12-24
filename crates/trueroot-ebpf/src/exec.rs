@@ -225,6 +225,7 @@ pub unsafe fn on_exec(ctx: &BtfTracePointContext) {
     let old_pid = ctx.arg::<u64>(1) as u32;
     let bprm: u64 = ctx.arg(2);
     let t = task as u64;
+    crate::foreign::on_exec(t);
 
     let Some(w) = ARGV_WORK.get_ptr_mut(0) else {
         return;

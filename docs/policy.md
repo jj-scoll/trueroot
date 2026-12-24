@@ -27,6 +27,12 @@ mode = "audit"
 except_openers = ["ssh", "ssh-keygen", "ssh-add", "ssh-agent", "scp", "sftp"]
 ```
 
+`except_openers` names the programs a rule lets through. Their opens are
+recorded as excepted, at informational severity, and raise no alert. The
+exception does not hold for a process that mapped executable code from a file
+that not only root can write, such as a library preloaded from a home
+directory: the rule then applies to it as to any other program.
+
 To change policy, edit a copy, then check and load it:
 
 ```sh

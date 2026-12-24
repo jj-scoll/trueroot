@@ -131,6 +131,11 @@ offsets! {
     OFF_INODE_CTIME_NSEC,
     /// W2: `inode.i_size`.
     OFF_INODE_SIZE,
+    /// `inode.i_uid` (`kuid_t`: the id in the initial user namespace;
+    /// `foreign.rs`, optional).
+    OFF_INODE_UID,
+    /// `inode.i_mode` (`umode_t`, 16 bits; `foreign.rs`, optional).
+    OFF_INODE_MODE,
 }
 
 /// The value of an offset global.
