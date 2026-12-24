@@ -371,7 +371,8 @@ fn decoy_exec_hit(
 /// The daemon's health on the box at report time.
 #[derive(Debug, Default, Serialize)]
 pub struct Health {
-    /// `trueroot status` exit: 0 T2 and fresh, 1 degraded or stale, 3 not running.
+    /// `trueroot status` exit: 0 T2 and fresh, 1 degraded, stale or
+    /// its policy rejected, 3 not running.
     pub status_exit: i32,
     pub tier: Option<String>,
     /// systemd restarts of trueroot.service since it was last started by hand.

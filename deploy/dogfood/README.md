@@ -49,6 +49,10 @@ Exit codes:
 | 3 | The rolled-back binary is not healthy either: section 6 |
 | 64 | Usage |
 
+At 1 and 3, look at the `policy:` line of `trueroot status` first. It also
+exits 1 for a rejected policy, which fails this check for the old and the new
+binary alike; then repair the policy file instead of going to section 6.
+
 What it changes on the box:
 
 - sshd is key-only: `/etc/ssh/sshd_config.d/01-trueroot-dogfood.conf`
