@@ -6566,14 +6566,17 @@ fn a_link_takes_nothing_out_of_a_directory_only_root_can_write() {
     }
 }
 
-/// [`FsResolver`], as if every link were by someone who does not own what it
-/// leads to: a test cannot make files of a second user.
-struct LinksOfOthers(FsResolver);
+/// [`FsResolver`], as if every link below the path were by someone who does
+/// not own what it leads to: a test cannot make files of a second user.
+struct LinksOfOthers(FsResolver, PathBuf);
 
 impl LinksOfOthers {
-    fn not_own(mut found: Matches) -> Matches {
-        for link in found.objects.iter_mut().filter_map(|f| f.link.as_mut()) {
-            link.own = false;
+    fn not_own(&self, mut found: Matches) -> Matches {
+        let below = |f: &&mut Found| f.path.starts_with(&self.1);
+        for found in found.objects.iter_mut().filter(below) {
+            if let Some(link) = &mut found.link {
+                link.own = false;
+            }
         }
         found
     }
@@ -6581,10 +6584,10 @@ impl LinksOfOthers {
 
 impl Resolver for LinksOfOthers {
     fn paths(&self, globs: &[String], exclude: &[String]) -> Matches {
-        Self::not_own(self.0.paths(globs, exclude))
+        self.not_own(self.0.paths(globs, exclude))
     }
     fn dirs(&self, globs: &[String]) -> Matches {
-        Self::not_own(self.0.dirs(globs))
+        self.not_own(self.0.dirs(globs))
     }
     fn excluded_files(
         &self,
@@ -6629,7 +6632,7 @@ fn a_link_takes_nothing_out_of_someone_elses_directory() {
     assert!(kept(&c).is_empty(), "{:?}", c.warnings);
     assert_eq!((c.obj_class.len(), c.named.len()), (1, 1));
 
-    let c = compile(&parse_ok(&src), &LinksOfOthers(r)).unwrap();
+    let c = compile(&parse_ok(&src), &LinksOfOthers(r, "/".into())).unwrap();
     assert_eq!(kept(&c), [("b", "a")]);
     assert!(c.obj_class.is_empty() && c.named.is_empty(), "{c:?}");
     let a = class_for(&c, "a");
@@ -6921,7 +6924,7 @@ fn shipped_web_config_behind_a_link_keeps_its_guard_on_reads() {
     let roots = format!("roots = [\"{}\"]", t.path().display());
     let src = SHIPPED.replace("roots = [\"/var/www/html\"]", &roots);
     let fs = || FsResolver::new(vec![]).unwrap();
-    for r in [&fs() as &dyn Resolver, &LinksOfOthers(fs())] {
+    for r in [&fs() as &dyn Resolver, &LinksOfOthers(fs(), "/".into())] {
         let c = compile(&parse_ok(&src), r).unwrap();
         assert_eq!(class_at(&c, &env), Some(class_for(&c, "web.appcfg")));
         assert_eq!(kept(&c), []);
@@ -7019,7 +7022,7 @@ fn who_gets_a_users_file_behind_a_link() {
             class2("b", "hooks = [\"write\"]", &quote(at, ""), "")
         );
         let r = FsResolver::new(vec![]).unwrap();
-        let others = LinksOfOthers(FsResolver::new(vec![]).unwrap());
+        let others = LinksOfOthers(FsResolver::new(vec![]).unwrap(), "/".into());
         let r: &dyn Resolver = if own { &r } else { &others };
         let c = compile(&parse_ok(&src), r).unwrap();
         let what = format!("{hook} {} own={own}", at.display());
@@ -7177,4 +7180,168 @@ fn an_excluded_file_comes_with_its_directories_and_no_link() {
     );
     let c = compile(&parse_ok(&src), &r).unwrap();
     assert_eq!(c.obj_class, [(key("t/x.pub"), CLASS_EXCLUDED)]);
+}
+
+/// Two homes, `a` and `a/b`: a link in `a` to something in `a/b` stays in
+/// `a`, and `a` comes first.
+fn nested_homes() -> (tempfile::TempDir, PathBuf, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a");
+    let b = a.join("b");
+    std::fs::create_dir_all(&b).unwrap();
+    (dir, a, b)
+}
+
+fn key_of(path: &Path) -> InodeKey {
+    fsid::inode_key_for(path).unwrap()
+}
+
+/// The homes take turns for the rows of a map. A file that is reached from
+/// two of them has its turn in each, so a second path to it from a home with
+/// many files does not cost it its row.
+#[test]
+fn a_path_from_another_home_costs_a_file_nothing() {
+    // The path in `a` is the last of as many as there are rows.
+    let check = |a: &Path, b: &Path, body: &str, file: &Path, want: Option<u32>| {
+        let r = FsResolver::new(vec![a.into(), b.into()]).unwrap();
+        let c = compile(&parse_ok(&format!("version = 2\n{body}")), &r).unwrap();
+        assert!(left_out(&c), "{body}: all rows fit");
+        let class = obj_class_of(&c, key_of(file));
+        assert_eq!(class, want.or(Some(1)), "{body}: {:?}", c.warnings);
+    };
+    let hook = "hook = \"file_open\"";
+
+    // Separate homes and an absolute entry, a symlink.
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+    pub_files(&a.join("t"), OBJ_CLASS_ROWS - 1);
+    pub_files(&b.join("t"), 2);
+    let file = b.join("t/00000.pub");
+    link(&file, &a.join("t/z.pub"));
+    let all = format!("\"{}/*/t/*\"", dir.path().display());
+    check(&a, &b, &class2("c", hook, &all, ""), &file, None);
+
+    // A hard link.
+    std::fs::remove_file(a.join("t/z.pub")).unwrap();
+    std::fs::hard_link(&file, a.join("t/z.pub")).unwrap();
+    check(&a, &b, &class2("c", hook, "\"~/t/*\"", ""), &file, None);
+    // The same for a file that a class excludes.
+    let excluded = class2("c", hook, "\"~/t/\"", "exclude = [\"*.pub\"]");
+    check(&a, &b, &excluded, &file, Some(CLASS_EXCLUDED));
+
+    // Both paths are links.
+    let (_dir, a, b) = nested_homes();
+    pub_files(&a.join("t"), OBJ_CLASS_ROWS - 1);
+    pub_files(&b.join("t"), 1);
+    std::fs::write(b.join("file"), "").unwrap();
+    link("../file", &b.join("t/link"));
+    link("../b/file", &a.join("t/z"));
+    let class = class2("c", hook, "\"~/t/*\"", "");
+    check(&a, &b, &class, &b.join("file"), None);
+}
+
+/// The same for the shipped policy.
+#[test]
+fn a_path_from_another_home_costs_a_shipped_class_nothing() {
+    let (_dir, a, b) = nested_homes();
+    for i in 0..OBJ_CLASS_ROWS - 1 {
+        std::fs::write(a.join(format!(".claude.json{i:05}")), "").unwrap();
+    }
+    let file = b.join(".claude.json");
+    std::fs::write(&file, "").unwrap();
+    std::fs::write(b.join(".npmrc"), "").unwrap();
+    for hard in [false, true] {
+        let at = a.join(".claude.jsonz");
+        if hard {
+            std::fs::remove_file(&at).unwrap();
+            std::fs::hard_link(&file, &at).unwrap();
+        } else {
+            link(&file, &at);
+        }
+        let r = FsResolver::new(vec![a.clone(), b.clone()]).unwrap();
+        let c = compile(&parse_ok(SHIPPED), &r).unwrap();
+        assert!(left_out(&c));
+        assert!(obj_class_of(&c, key_of(&file)).is_some(), "hard: {hard}");
+    }
+}
+
+/// The same for directories and for names in them that do not exist.
+#[test]
+fn a_path_from_another_home_costs_a_directory_nothing() {
+    let (_dir, a, b) = nested_homes();
+    std::fs::create_dir(a.join("t")).unwrap();
+    std::fs::create_dir_all(b.join("t/0")).unwrap();
+    std::fs::create_dir(b.join("dir")).unwrap();
+    link("../dir", &b.join("t/link"));
+    link("../b/dir", &a.join("t/z"));
+    let key = key_of(&b.join("dir"));
+    let r = FsResolver::new(vec![a.clone(), b]).unwrap();
+    // The path in `a` is the last of as many as there are `rows`.
+    let compiled = |paths: &str, rows: usize| {
+        for i in 0..rows - 1 {
+            std::fs::create_dir_all(a.join(format!("t/{i:05}"))).unwrap();
+        }
+        let class = class2("c", "hook = \"file_open\"", paths, "");
+        let c = compile(&parse_ok(&format!("version = 2\n{class}")), &r).unwrap();
+        assert!(left_out(&c), "{paths}: all rows fit");
+        c
+    };
+    let c = compiled("\"~/t/*/absent\"", NAMED_ROWS);
+    let named = c.named.iter().any(|e| e.0.dir == key);
+    let c = compiled("\"~/t/*/\"", DIR_CLASS_ROWS);
+    let dir = c.dir_class.iter().any(|e| e.0 == key);
+    assert_eq!((named, dir), (true, true));
+}
+
+/// Nor does it get either home more rows: each path takes a turn of the home
+/// it is in.
+#[test]
+fn a_path_to_another_home_takes_a_turn_of_its_own() {
+    const LINKS: usize = 1000;
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+    pub_files(&a.join("t"), OBJ_CLASS_ROWS);
+    pub_files(&b.join("t"), OBJ_CLASS_ROWS);
+    // The last files of `b`, by the first names in `a`.
+    for i in 0..LINKS {
+        let to = b.join(format!("t/{:05}.pub", OBJ_CLASS_ROWS - 1 - i));
+        std::fs::hard_link(to, a.join(format!("t/+{i:05}.pub"))).unwrap();
+    }
+    let r = FsResolver::new(vec![a.clone(), b.clone()]).unwrap();
+    let class = class2("c", "hook = \"file_open\"", "\"~/t/*\"", "");
+    let c = compile(&parse_ok(&format!("version = 2\n{class}")), &r).unwrap();
+    let rows = |home: &Path| {
+        let keys = (0..OBJ_CLASS_ROWS).map(|i| key_of(&home.join(format!("t/{i:05}.pub"))));
+        keys.filter(|k| obj_class_of(&c, *k).is_some()).count()
+    };
+    let share = OBJ_CLASS_ROWS / 2;
+    assert_eq!((rows(&a), rows(&b)), (share - LINKS, share + LINKS));
+}
+
+/// A user's link to a file of their own keeps its class when someone else
+/// has a link to that file as well.
+#[test]
+fn a_second_link_to_a_file_does_not_undo_the_owners() {
+    let (_dir, a, b) = nested_homes();
+    for dir in [a.join("t"), b.join("t"), b.join("o")] {
+        std::fs::create_dir(dir).unwrap();
+    }
+    std::fs::write(b.join("o/file"), "").unwrap();
+    link("../o/file", &b.join("t/link"));
+    let src = format!(
+        "version = 2\n{}{}",
+        class2("links", "hooks = [\"write\"]", "\"~/t/*\"", ""),
+        class2("tree", "hooks = [\"write\"]", &quote(&b.join("o"), "/"), ""),
+    );
+    for second in [false, true] {
+        if second {
+            link("../b/o/file", &a.join("t/link"));
+        }
+        let r = FsResolver::new(vec![a.clone(), b.clone()]).unwrap();
+        let r = LinksOfOthers(r, a.join("t"));
+        let c = compile(&parse_ok(&src), &r).unwrap();
+        let class = obj_class_of(&c, key_of(&b.join("o/file")));
+        let want = Some(class_for(&c, "links"));
+        assert_eq!(class, want, "second: {second}: {:?}", c.warnings);
+    }
 }

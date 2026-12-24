@@ -752,7 +752,8 @@ lines (`lineage.burst`). It never denies.
   every home where only root can write; the paths the policy spells out;
   what its wildcards find; and last the files a class excludes. Within
   one of these the homes take turns, so one home cannot use up the rows of
-  the others.
+  the others. What more than one home leads to has a turn in each of them,
+  and the first counts.
   - That does not hold from one of them to the next: what wildcards find in
     one home can take the rows of files excluded in another, which are then
     guarded.

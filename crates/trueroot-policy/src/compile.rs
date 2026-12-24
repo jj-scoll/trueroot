@@ -977,25 +977,83 @@ enum Rank {
 }
 
 /// One row of a kernel map: the class it is for, and what led to it.
-struct Row<V> {
+struct Row<'a, V> {
     cid: u32,
     value: V,
-    rank: Rank,
+    /// One for each home it was found in, by home. Never empty.
+    ways: Vec<Way<'a>>,
+}
+
+/// How one home, or what is in none, leads to an object.
+struct Way<'a> {
+    home: Option<&'a Path>,
+    /// Its place among the rows of `home`, by the path that has the best.
+    place: Place,
+    /// By the path with the best [`Route`], which need not be the same one.
     found: Found,
+}
+
+/// The order of the rows of one home in [`fit`].
+type Place = (Rank, Reverse<Route>, PathBuf);
+
+impl<'a, V> Row<'a, V> {
+    fn new(cid: u32, value: V, rank: Rank, home: Option<&'a Path>, found: Found) -> Self {
+        let place = (rank, Reverse(found.route), found.path.clone());
+        let ways = vec![Way { home, place, found }];
+        Self { cid, value, ways }
+    }
+
+    /// The first of the ways with the best route.
+    fn found(&self) -> &Found {
+        let ways = self.ways.iter().map(|way| &way.found);
+        ways.min_by_key(|found| Reverse(found.route))
+            .expect("a row has a way")
+    }
+
+    fn rank(&self) -> Rank {
+        let ranks = self.ways.iter().map(|way| way.place.0);
+        ranks.min().expect("a row has a way")
+    }
+
+    /// Adds the ways of `other`, of the same class and object.
+    fn merge(&mut self, other: Self)
+    where
+        V: Ord,
+    {
+        match other.found().route.cmp(&self.found().route) {
+            Ordering::Greater => self.value = other.value,
+            Ordering::Equal if other.value > self.value => self.value = other.value,
+            _ => {}
+        }
+        for new in other.ways {
+            match self.ways.binary_search_by_key(&new.home, |way| way.home) {
+                Err(at) => self.ways.insert(at, new),
+                Ok(at) => {
+                    let old = &mut self.ways[at];
+                    if new.place < old.place {
+                        old.place = new.place;
+                    }
+                    if new.found.route > old.found.route {
+                        old.found = new.found;
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// What the classes claim of one kernel map: per key, a row for each class
 /// that reached it, in id order.
-struct Claims<K, V> {
-    rows: BTreeMap<K, Vec<Row<V>>>,
+struct Claims<'a, K, V> {
+    rows: BTreeMap<K, Vec<Row<'a, V>>>,
     /// The self class, whose keys no other class can take or share.
     fixed: Option<u32>,
 }
 
 /// A map holds one class per key, so [`Claims::settle`] gives each key to one
 /// class or to none.
-struct Settled<K, V> {
-    owner: BTreeMap<K, Row<V>>,
+struct Settled<'a, K, V> {
+    owner: BTreeMap<K, Row<'a, V>>,
     /// Keys that no class gets, with the claims.
     shared: Vec<(K, Vec<(u32, PathBuf)>)>,
     /// Claims that gave way: the class, the class it left the key to, and
@@ -1003,7 +1061,7 @@ struct Settled<K, V> {
     lost: Vec<(u32, u32, PathBuf)>,
 }
 
-impl<K: Ord + Copy, V: Ord + Copy> Claims<K, V> {
+impl<'a, K: Ord + Copy, V: Ord + Copy> Claims<'a, K, V> {
     fn new(fixed: Option<u32>) -> Self {
         Self {
             rows: BTreeMap::new(),
@@ -1011,18 +1069,13 @@ impl<K: Ord + Copy, V: Ord + Copy> Claims<K, V> {
         }
     }
 
-    /// Claims `key` with `row`. The same class reaching a key again keeps the
-    /// better `rank`, and the better route with its `value`: how deep root's
-    /// entry reaches is not up to a link. Of equal routes, the larger `value`.
-    fn claim(&mut self, key: K, row: Row<V>) {
+    /// Claims `key` with `row`. The same class reaching a key again keeps what
+    /// is best for each home, and the `value` of the better route: how deep
+    /// root's entry reaches is not up to a link. Of equal routes, the larger.
+    fn claim(&mut self, key: K, row: Row<'a, V>) {
         let rows = self.rows.entry(key).or_default();
         if let Some(old) = rows.iter_mut().find(|old| old.cid == row.cid) {
-            old.rank = old.rank.min(row.rank);
-            match row.found.route.cmp(&old.found.route) {
-                Ordering::Greater => (old.value, old.found) = (row.value, row.found),
-                Ordering::Equal => old.value = old.value.max(row.value),
-                Ordering::Less => {}
-            }
+            old.merge(row);
         } else if self.fixed.is_none() || rows.first().map(|r| r.cid) != self.fixed {
             rows.push(row);
         }
@@ -1030,22 +1083,25 @@ impl<K: Ord + Copy, V: Ord + Copy> Claims<K, V> {
 
     /// The class with the best [`Route`] to a key gets it. When two have it,
     /// no class does: what they reach it by does not say which is right.
-    fn settle(self) -> Settled<K, V> {
+    fn settle(self) -> Settled<'a, K, V> {
         let mut out = Settled {
             owner: BTreeMap::new(),
             shared: Vec::new(),
             lost: Vec::new(),
         };
         for (key, mut rows) in self.rows {
-            let best = rows.iter().map(|r| r.found.route).max();
-            let mut with_best = (0..rows.len()).filter(|&i| Some(rows[i].found.route) == best);
+            let best = rows.iter().map(|r| r.found().route).max();
+            let mut with_best = (0..rows.len()).filter(|&i| Some(rows[i].found().route) == best);
             if let (Some(i), None) = (with_best.next(), with_best.next()) {
                 let row = rows.remove(i);
-                out.lost
-                    .extend(rows.into_iter().map(|r| (r.cid, row.cid, r.found.path)));
+                let lost = rows
+                    .iter()
+                    .map(|r| (r.cid, row.cid, r.found().path.clone()));
+                out.lost.extend(lost);
                 out.owner.insert(key, row);
             } else {
-                let claims = rows.into_iter().map(|r| (r.cid, r.found.path)).collect();
+                let claims = rows.iter().map(|r| (r.cid, r.found().path.clone()));
+                let claims = claims.collect();
                 out.shared.push((key, claims));
             }
         }
@@ -1053,35 +1109,36 @@ impl<K: Ord + Copy, V: Ord + Copy> Claims<K, V> {
     }
 }
 
-impl<K: Ord + Copy, V> Settled<K, V> {
+impl<K: Ord + Copy, V> Settled<'_, K, V> {
     /// Drops each row for which `gives_way` names the class to leave the
     /// object to: the kernel would look at the row before the directory by
-    /// which that class holds it.
+    /// which that class holds it. One home's link that does not give way
+    /// keeps the row, whatever others lead to the object.
     fn yield_links(&mut self, gives_way: impl Fn(&Found) -> Option<u32>) {
-        self.owner.retain(|_, row| match gives_way(&row.found) {
-            Some(kept) if kept != row.cid => {
-                let path = std::mem::take(&mut row.found.path);
-                self.lost.push((row.cid, kept, path));
-                false
+        self.owner.retain(|_, row| {
+            let best = row.found();
+            let mut ways = row.ways.iter().map(|way| &way.found);
+            let stays = |found: &Found| gives_way(found).is_none_or(|kept| kept == row.cid);
+            if ways.any(|found| found.route == best.route && stays(found)) {
+                return true;
             }
-            _ => true,
+            if let Some(kept) = gives_way(best) {
+                self.lost.push((row.cid, kept, best.path.clone()));
+            }
+            false
         });
     }
 }
 
 /// A row of the self class, which gives way to nothing: the daemon's own
 /// configuration names the path.
-fn own<V>(cid: u32, value: V, found: Found) -> Row<V> {
-    Row {
-        cid,
-        value,
-        rank: Rank::Daemon,
-        found: Found {
-            route: Route::Root,
-            link: None,
-            ..found
-        },
-    }
+fn own<'a, V>(cid: u32, value: V, found: Found) -> Row<'a, V> {
+    let found = Found {
+        route: Route::Root,
+        link: None,
+        ..found
+    };
+    Row::new(cid, value, Rank::Daemon, None, found)
 }
 
 /// Whether an entry names one path, not whatever a glob finds.
@@ -1097,14 +1154,15 @@ fn is_roots(r: &dyn Resolver, path: &Path) -> bool {
 
 /// Cuts `rows` to what `map` holds. What others than root can add gives way
 /// by [`Rank`], and within a rank the homes take turns, each in the order of
-/// [`Held`], so that one home cannot use up the rows of the others. The result
-/// depends on the paths only. `taken` rows of the map are the policy's already;
+/// [`Held`], so that one home cannot use up the rows of the others. A row that
+/// more than one home leads to has a turn in each, and the first counts: a path
+/// from elsewhere costs it nothing, and is paid for with a turn of that home.
+/// The result depends on the paths only. `taken` rows of the map are the policy's already;
 /// with more of them and of [`Rank::Root`] than fit, it is an error.
 fn fit<K: Ord + Copy, V>(
     rows: &mut BTreeMap<K, Row<V>>,
     (map, max): (&'static str, usize),
     taken: usize,
-    r: &dyn Resolver,
     class_ids: &[String],
     warnings: &mut Vec<Warning>,
 ) -> Result<(), PolicyError> {
@@ -1112,7 +1170,7 @@ fn fit<K: Ord + Copy, V>(
     if taken + rows.len() <= room {
         return Ok(());
     }
-    let roots = taken + rows.values().filter(|row| row.rank == Rank::Root).count();
+    let roots = taken + rows.values().filter(|row| row.rank() == Rank::Root).count();
     if roots > room {
         return Err(PolicyError::Check(vec![CheckError::TooManyRows {
             map,
@@ -1123,20 +1181,23 @@ fn fit<K: Ord + Copy, V>(
     if taken + rows.len() <= max {
         return Ok(());
     }
-    let mut order: Vec<_> = rows
+    let ways = rows
         .iter()
-        .map(|(key, row)| {
-            let path = row.found.path.as_path();
-            let route = Reverse(row.found.route);
-            (row.rank, r.home_of(path), route, path, *key)
-        })
+        .flat_map(|(key, row)| row.ways.iter().map(move |way| (way, *key)));
+    let mut order: Vec<_> = ways
+        .map(|(way, key)| (way.place.0, way.home, &way.place, key))
         .collect();
     order.sort_unstable();
     let mut turn = 0;
-    let mut turns = Vec::with_capacity(order.len());
-    for (i, &(rank, home, _, _, key)) in order.iter().enumerate() {
+    let mut first = BTreeMap::new();
+    for (i, &(rank, home, _, key)) in order.iter().enumerate() {
         let same = i > 0 && (order[i - 1].0, order[i - 1].1) == (rank, home);
         turn = if same { turn + 1 } else { 0 };
+        let old = first.entry(key).or_insert((rank, turn, home));
+        *old = (*old).min((rank, turn, home));
+    }
+    let mut turns = Vec::with_capacity(first.len());
+    for (key, (rank, turn, home)) in first {
         turns.push((rank, turn, home, key));
     }
     turns.sort_unstable();
@@ -1144,7 +1205,7 @@ fn fit<K: Ord + Copy, V>(
     let mut count: BTreeMap<(u32, bool), usize> = BTreeMap::new();
     for row in out.iter().filter_map(|key| rows.remove(key)) {
         *count
-            .entry((row.cid, row.rank == Rank::Excluded))
+            .entry((row.cid, row.rank() == Rank::Excluded))
             .or_default() += 1;
     }
     warnings.extend(
@@ -1310,7 +1371,7 @@ pub fn compile_with(
     }
 
     // Files an `exclude` takes out of a directory class, by that class.
-    let mut non_members: BTreeMap<(InodeKey, u32), Found> = BTreeMap::new();
+    let mut non_members: Claims<(InodeKey, u32), ()> = Claims::new(None);
     // What `r` only counted: the class, the map, whether it is excluded
     // files, and how many.
     let mut not_held: Vec<(&str, (&'static str, usize), bool, usize)> = Vec::new();
@@ -1370,13 +1431,8 @@ pub fn compile_with(
         warnings.extend(found.escaped.into_iter().map(&escapes));
         not_held.push((&class.id, OBJ_CLASS, false, found.more));
         for found in found.objects {
-            let row = Row {
-                cid,
-                value: (),
-                rank: rank(&found.path),
-                found,
-            };
-            objs.claim(row.found.key, row);
+            let (rank, home) = (rank(&found.path), r.home_of(&found.path));
+            objs.claim(found.key, Row::new(cid, (), rank, home, found));
         }
 
         let glob_rank = |glob: &str, roots: bool| {
@@ -1394,13 +1450,9 @@ pub fn compile_with(
             not_held.push((&class.id, DIR_CLASS, false, found.more));
             for found in found.objects {
                 empty = false;
-                let row = Row {
-                    cid,
-                    value: *depth,
-                    rank: glob_rank(glob, is_roots(r, &found.path)),
-                    found,
-                };
-                dirs.claim(row.found.key, row);
+                let rank = glob_rank(glob, is_roots(r, &found.path));
+                let home = r.home_of(&found.path);
+                dirs.claim(found.key, Row::new(cid, *depth, rank, home, found));
             }
         }
 
@@ -1443,13 +1495,9 @@ pub fn compile_with(
                     // the name itself points.
                     dir.path = path;
                     dir.dirs.insert(0, dir.key);
-                    let row = Row {
-                        cid,
-                        value: (),
-                        rank: glob_rank(parent, roots),
-                        found: dir,
-                    };
-                    names.claim(name_key(row.found.key, name), row);
+                    let (rank, home) = (glob_rank(parent, roots), r.home_of(&dir.path));
+                    let key = name_key(dir.key, name);
+                    names.claim(key, Row::new(cid, (), rank, home, dir));
                 }
             }
             if absent.len() > MAX_NAMED_CHILDREN {
@@ -1463,7 +1511,9 @@ pub fn compile_with(
             if !exclude.is_empty() && !dir_globs.is_empty() {
                 let (files, more) = r.excluded_files(&dir_globs, &exclude, OBJ_CLASS_MAX);
                 for found in files {
-                    non_members.entry((found.key, cid)).or_insert(found);
+                    let home = r.home_of(&found.path);
+                    let key = (found.key, cid);
+                    non_members.claim(key, Row::new(cid, (), Rank::Excluded, home, found));
                 }
                 not_held.push((&class.id, OBJ_CLASS, true, more));
             }
@@ -1494,7 +1544,7 @@ pub fn compile_with(
     let firm: BTreeMap<InodeKey, (u32, u32)> = dirs
         .owner
         .iter()
-        .filter(|(_, row)| row.found.route != Route::Link)
+        .filter(|(_, row)| row.found().route != Route::Link)
         .map(|(key, row)| (*key, (row.cid, row.value)))
         .collect();
     let holder = |dirs: &[InodeKey]| walk(dirs, |key| firm.get(key).copied());
@@ -1514,18 +1564,21 @@ pub fn compile_with(
     dirs.yield_links(gives_way);
     // A file that the directory's class excludes is not in it.
     objs.yield_links(|found| {
-        gives_way(found).filter(|&kept| !non_members.contains_key(&(found.key, kept)))
+        gives_way(found).filter(|&kept| !non_members.rows.contains_key(&(found.key, kept)))
     });
     names.yield_links(gives_way);
 
     // One warning per class and home, for the same reason as below.
     let mut linked: BTreeMap<(u32, &Path), BTreeSet<&Path>> = BTreeMap::new();
     for row in dirs.owner.values() {
-        let path = row.found.path.as_path();
-        if row.found.route == Route::Link
-            && let Some(home) = r.home_of(path)
-        {
-            linked.entry((row.cid, home)).or_default().insert(path);
+        if row.found().route != Route::Link {
+            continue;
+        }
+        for way in &row.ways {
+            if let Some(home) = way.home {
+                let paths = linked.entry((row.cid, home)).or_default();
+                paths.insert(way.found.path.as_path());
+            }
         }
     }
     for ((cid, _), paths) in linked {
@@ -1579,17 +1632,10 @@ pub fn compile_with(
     // directory under a user's `/var/lib/**`) stays in that class.
     // `CLASS_EXCLUDED` would end the kernel's lookup before the walk.
     let mut members: BTreeMap<InodeKey, Row<()>> = non_members
+        .rows
         .into_iter()
-        .filter(|((_, cid), found)| holder(found).is_none_or(|c| c == *cid))
-        .map(|((key, cid), found)| {
-            let row = Row {
-                cid,
-                value: (),
-                rank: Rank::Excluded,
-                found,
-            };
-            (key, row)
-        })
+        .flat_map(|((key, _), rows)| rows.into_iter().map(move |row| (key, row)))
+        .filter(|(_, row)| holder(row.found()).is_none_or(|c| c == row.cid))
         .collect();
     // A file a class owns is in that class, whatever another one excludes.
     members.extend(objs.owner);
@@ -1620,7 +1666,7 @@ pub fn compile_with(
             }
             for found in found {
                 let covered = match members.get(&found.key) {
-                    Some(row) => row.cid == cid && row.rank != Rank::Excluded,
+                    Some(row) => row.cid == cid && row.rank() != Rank::Excluded,
                     None => holder(&found) == Some(cid),
                 };
                 let skipped = |what| Warning::UntaggedPathSkipped {
@@ -1655,9 +1701,9 @@ pub fn compile_with(
         .sum();
     let mut left_out = Vec::new();
     let w = &mut left_out;
-    fit(&mut members, OBJ_CLASS, 0, r, &class_ids, w)?;
-    fit(&mut dirs.owner, DIR_CLASS, 0, r, &class_ids, w)?;
-    fit(&mut names.owner, NAMED, suffix_rows, r, &class_ids, w)?;
+    fit(&mut members, OBJ_CLASS, 0, &class_ids, w)?;
+    fit(&mut dirs.owner, DIR_CLASS, 0, &class_ids, w)?;
+    fit(&mut names.owner, NAMED, suffix_rows, &class_ids, w)?;
     for (id, (name, max), of_excluded, more) in not_held {
         if more == 0 {
             continue;
@@ -1688,17 +1734,17 @@ pub fn compile_with(
     let mut obj_class = Vec::with_capacity(members.len());
     let mut obj_paths = Vec::with_capacity(members.len());
     for (key, row) in members {
-        let excluded = row.rank == Rank::Excluded;
+        let excluded = row.rank() == Rank::Excluded;
         obj_class.push((key, if excluded { CLASS_EXCLUDED } else { row.cid }));
-        obj_paths.push((key, row.found.path));
+        obj_paths.push((key, row.found().path.clone()));
     }
     let mut dir_paths: BTreeMap<InodeKey, PathBuf> = dirs
         .owner
         .iter()
-        .map(|(key, row)| (*key, row.found.path.clone()))
+        .map(|(key, row)| (*key, row.found().path.clone()))
         .collect();
     for (key, row) in &names.owner {
-        if let Some(dir) = row.found.path.parent() {
+        if let Some(dir) = row.found().path.parent() {
             dir_paths
                 .entry(key.dir)
                 .or_insert_with(|| dir.to_path_buf());
