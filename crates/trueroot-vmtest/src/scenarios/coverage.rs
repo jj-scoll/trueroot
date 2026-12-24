@@ -839,14 +839,18 @@ fn xc_level(want: u64, grew: u64, misses: u64, lost: u64) -> Result<()> {
     Ok(())
 }
 
-/// Adds [`XC_BURST`] to the pinned `XCOUNT[idx]`.
-fn xc_bump(idx: u32) -> Result<()> {
+/// The pinned `XCOUNT`.
+fn xcount_map() -> Result<Array<MapData, u64>> {
     let pin = std::path::Path::new(PIN_ROOT)
         .join("maps")
         .join(maps::XCOUNT);
     let data = MapData::from_pin(&pin).with_context(|| format!("opening {}", pin.display()))?;
-    let mut x: Array<MapData, u64> =
-        Array::try_from(Map::Array(data)).context("XCOUNT as Array<u64>")?;
+    Array::try_from(Map::Array(data)).context("XCOUNT as Array<u64>")
+}
+
+/// Adds [`XC_BURST`] to the pinned `XCOUNT[idx]`.
+fn xc_bump(idx: u32) -> Result<()> {
+    let mut x = xcount_map()?;
     let now = x.get(&idx, 0).context("reading XCOUNT")?;
     x.set(idx, &(now + XC_BURST), 0).context("writing XCOUNT")?;
     println!("moved XCOUNT[{idx}] from {now} by {XC_BURST}");
@@ -1027,8 +1031,28 @@ fn execs_of(ctx: &Ctx, pred: impl Fn(&trueroot_events::Process) -> bool) -> Vec<
         .collect()
 }
 
+/// What the burst says about recovery: `skipped` runs of the exec program,
+/// of which `recovered` execs were recorded by the other program. `fits` is
+/// whether this kernel has that program.
+fn recovery_shown(fits: bool, skipped: u64, recovered: u64) -> Result<String> {
+    if !fits {
+        return Ok("NOT TESTED: recovery (this kernel has no program for it)".into());
+    }
+    if recovered > 0 {
+        return Ok(format!(
+            "recovery tested: {recovered} execs recovered, {skipped} runs skipped"
+        ));
+    }
+    ensure!(
+        skipped == 0,
+        "the kernel skipped {skipped} runs and not one exec was recovered"
+    );
+    Ok("NOT TESTED: recovery (the kernel skipped no run of the exec program)".into())
+}
+
 /// Several hundred execs at once: each has an exec event, exactly one, or
-/// is in a loss count of `status.json`.
+/// is in a loss count of `status.json`. Whether any was recovered is up to
+/// the kernel, so the last line says it ([`recovery_shown`]).
 fn exec_burst_recorded_or_counted(ctx: &Ctx) -> Result<()> {
     const PROCS: usize = 600;
     const ROUNDS: usize = 5;
@@ -1037,7 +1061,10 @@ fn exec_burst_recorded_or_counted(ctx: &Ctx) -> Result<()> {
 
     fresh()?;
     let (d, status) = start_ready(ctx, "", &[])?;
-    recovery_attached(&status, recovers())?;
+    let fits = recovers();
+    recovery_attached(&status, fits)?;
+    let recovered_before = xcount_map()?.get(&xcount::EXEC_RECOVERED, 0)?;
+    let mut skipped = 0;
     for round in 1..=ROUNDS {
         let before = ctx.status_json()?;
         // They share one pipe: closing it ends every `read`.
@@ -1092,12 +1119,13 @@ fn exec_burst_recorded_or_counted(ctx: &Ctx) -> Result<()> {
             + grew("pipeline", "queue_drops")
             + field(&after["pipeline"]["ecs"], "dropped_rate")
                 .saturating_sub(field(&before["pipeline"]["ecs"], "dropped_rate"));
+        let skips = grew("cross_hook", "tp_recursion_misses");
+        skipped += skips;
         println!(
             "round {round}: {} of {} execs recorded, {missing} missing, {counted} counted; \
-             skipped runs {}, exec_skipped {}",
+             skipped runs {skips}, exec_skipped {}",
             seen.len(),
             pids.len(),
-            grew("cross_hook", "tp_recursion_misses"),
             grew("drops", "exec_skipped"),
         );
         ensure!(
@@ -1108,6 +1136,8 @@ fn exec_burst_recorded_or_counted(ctx: &Ctx) -> Result<()> {
             after["cross_hook"]
         );
     }
+    let recovered = xcount_map()?.get(&xcount::EXEC_RECOVERED, 0)? - recovered_before;
+    println!("{}", recovery_shown(fits, skipped, recovered)?);
     drop(d);
     fresh()
 }
@@ -1315,7 +1345,19 @@ fn integrity_filtered_views_tamper(ctx: &Ctx) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::xc_level;
+    use super::{recovery_shown, xc_level};
+
+    /// A burst in which nothing was recovered must not read as proof that
+    /// recovery works, and one in which skips stayed unrecovered fails.
+    #[test]
+    fn a_burst_says_whether_recovery_was_tested() {
+        let says = |fits, skipped, recovered| recovery_shown(fits, skipped, recovered).unwrap();
+        assert!(says(true, 11, 9).starts_with("recovery tested: 9 "));
+        assert!(says(true, 0, 0).starts_with("NOT TESTED: recovery"));
+        assert!(says(false, 0, 0).starts_with("NOT TESTED: recovery"));
+        assert!(says(false, 4, 0).starts_with("NOT TESTED: recovery"));
+        assert!(recovery_shown(true, 4, 0).is_err(), "none of 4 recovered");
+    }
 
     /// The fedora failures (kernel 7.2): one kernel-counted skip of the exec
     /// program in 1,300 execs is the kernel's doing, as the daemon has it;
