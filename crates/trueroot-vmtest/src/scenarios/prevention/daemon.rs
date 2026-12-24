@@ -546,46 +546,51 @@ impl Drop for Stuck {
 }
 
 /// Something mounted over a directory of the kernel's, until it is dropped.
-struct Cover {
+pub(in crate::scenarios) struct Cover {
     at: CString,
     from: &'static str,
 }
 
 impl Cover {
     /// Bind-mounts the directory `from` over `at`.
-    fn new(from: &'static str, at: &str) -> Result<Self> {
+    pub(in crate::scenarios) fn new(from: &'static str, at: &str) -> Result<Self> {
         let cover = Self {
             at: CString::new(at)?,
             from,
         };
         let source = CString::new(from)?;
-        // alma9 refuses a mount over /proc/<pid> with `EACCES`, which root
-        // gets around by turning SELinux's enforcement off.
-        const ENFORCING: &str = "/sys/fs/selinux/enforce";
-        let selinux = fs::read_to_string(ENFORCING).is_ok_and(|s| s.trim() == "1");
-        if selinux {
-            fs::write(ENFORCING, "0")?;
-        }
-        // SAFETY: NUL-terminated strings that outlive the call; a bind mount
-        // reads no type and no data.
-        let rc = unsafe {
-            libc::mount(
-                source.as_ptr(),
-                cover.at.as_ptr(),
-                std::ptr::null(),
-                libc::MS_BIND,
-                std::ptr::null(),
-            )
+        let mount = || {
+            // SAFETY: NUL-terminated strings that outlive the call; a bind
+            // mount reads no type and no data.
+            let rc = unsafe {
+                libc::mount(
+                    source.as_ptr(),
+                    cover.at.as_ptr(),
+                    std::ptr::null(),
+                    libc::MS_BIND,
+                    std::ptr::null(),
+                )
+            };
+            if rc == 0 {
+                Ok(())
+            } else {
+                Err(std::io::Error::last_os_error())
+            }
         };
-        let e = std::io::Error::last_os_error();
-        if selinux {
+        // alma9 refuses a mount over /proc/<pid> with `EACCES`, whatever is
+        // mounted: its policy has no `mounton` for a process's directory.
+        // Root gets around that by turning SELinux's enforcement off.
+        const ENFORCING: &str = "/sys/fs/selinux/enforce";
+        let mut done = mount();
+        let refused = matches!(&done, Err(e) if e.raw_os_error() == Some(libc::EACCES))
+            && fs::read_to_string(ENFORCING).is_ok_and(|s| s.trim() == "1");
+        if refused {
+            fs::write(ENFORCING, "0")?;
+            done = mount();
             fs::write(ENFORCING, "1")?;
         }
-        ensure!(
-            rc == 0,
-            "covering {at} (SELinux was enforcing: {selinux}): {e}"
-        );
-        println!("covered {at}; SELinux enforcing: {selinux}");
+        done.with_context(|| format!("covering {at} (SELinux had refused it: {refused})"))?;
+        println!("covered {at}; SELinux enforcement off for the mount: {refused}");
         Ok(cover)
     }
 }

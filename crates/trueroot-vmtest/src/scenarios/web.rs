@@ -216,7 +216,7 @@ impl Drop for Server {
 }
 
 /// `LINEAGE_BY_TGID[pid]` from the pinned map.
-fn mirror_row(pid: u32) -> Result<Option<TaskLineage>> {
+pub(super) fn mirror_row(pid: u32) -> Result<Option<TaskLineage>> {
     let pin = Path::new(PIN_ROOT).join("maps/LINEAGE_BY_TGID");
     let data = MapData::from_pin(&pin).with_context(|| format!("opening {}", pin.display()))?;
     let m: HashMap<MapData, u32, TaskLineage> = HashMap::try_from(Map::from_map_data(data)?)?;

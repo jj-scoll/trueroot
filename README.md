@@ -22,7 +22,7 @@ flowchart LR
 *An illustration of the idea, not captured output.*
 
 > [!NOTE]
-> Pre-release (`0.1.0-rc.2`). Every shipped rule only records, and nothing is
+> Pre-release (`0.1.0-rc.3`). Every shipped rule only records, and nothing is
 > blocked until you turn blocking on. Nothing leaves the host by default.
 > [What it misses](docs/limitations.md).
 
@@ -147,8 +147,8 @@ Download a [pre-release archive](https://github.com/jj-scoll/trueroot/releases),
 check it, and install it on a host with systemd:
 
 ```sh
-name=trueroot-0.1.0-rc.2-x86_64-unknown-linux-musl
-url=https://github.com/jj-scoll/trueroot/releases/download/v0.1.0-rc.2
+name=trueroot-0.1.0-rc.3-x86_64-unknown-linux-musl
+url=https://github.com/jj-scoll/trueroot/releases/download/v0.1.0-rc.3
 curl -fLO "$url/$name.tar.gz" -fLO "$url/SHA256SUMS"
 sha256sum --check --ignore-missing SHA256SUMS &&
   sudo tar -C /root -xzf "$name.tar.gz" &&

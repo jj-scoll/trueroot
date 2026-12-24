@@ -1008,15 +1008,16 @@ fn policy_deny_holds_in_full_ring(ctx: &Ctx) -> Result<()> {
         "want EACCES with the ring full, cat exited {code}: {err}"
     );
     // One `cat` of the canary many times over, not redirections: some shells
-    // open a refused file twice.
-    let (_, _, err) = sh_in(
-        AGENT,
-        &format!("cat $(yes {CANARY} | head -n {OPENS_PAST_ROOM}) >/dev/null; exit 0"),
-    )?;
+    // open a refused file twice. The list is made here: NixOS has no `yes` in
+    // the scenario PATH.
+    let list = [CANARY; OPENS_PAST_ROOM].join(" ");
+    let (_, code, err) = sh_in(AGENT, &format!("cat {list} >/dev/null; exit $?"))?;
     let denied = err.matches("Permission denied").count();
     ensure!(
         denied == OPENS_PAST_ROOM,
-        "want each of {OPENS_PAST_ROOM} opens past the room of both rings denied, got {denied}"
+        "want each of {OPENS_PAST_ROOM} opens past the room of both rings denied, got {denied}; \
+         cat exited {code}: {}",
+        err.lines().take(3).collect::<Vec<_>>().join(" | ")
     );
     in_pause(ready, RING_PAUSE)?;
     let e = ctx
