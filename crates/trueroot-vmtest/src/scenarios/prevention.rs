@@ -5147,15 +5147,24 @@ impl Drop for Sleepers {
 
 /// A restart whose seeding takes longer than `heartbeat_timeout_s`: the
 /// daemon has a hundredth of a CPU meanwhile. It goes on beating, and the
-/// programs of the daemon before it go on refusing.
+/// programs of the daemon before it go on refusing. It starts in the slow
+/// cgroup, so that only the limit is left to write once it seeds: a move
+/// then can take as long as much of the seeding.
 fn restart_enforces_while_it_seeds_slowly(ctx: &Ctx) -> Result<()> {
     const ROOT: &str = "/sys/fs/cgroup";
     const CG: &str = "/sys/fs/cgroup/trueroot-slow";
     const CFG: &str = "enforce_enabled = true\nheartbeat_timeout_s = 3\n";
     const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
     let max = format!("{CG}/cpu.max");
+    let slow_procs = format!("{CG}/cgroup.procs");
+    let own = fs::read_to_string("/proc/self/cgroup").context("reading the own cgroup")?;
+    let home = own.lines().find_map(|l| l.strip_prefix("0::"));
+    let home_procs = format!("{ROOT}{}/cgroup.procs", home.context("no cgroup v2")?);
+    let me = std::process::id().to_string();
     write(&format!("{ROOT}/cgroup.subtree_control"), "+cpu")?;
     fs::create_dir_all(CG).with_context(|| format!("creating {CG}"))?;
+    // A run that failed can have left its limit.
+    write(&max, "max 100000")?;
     let mut d = w1_begin_with(ctx, CFG, &W1_POLICY.replace("MODE", "enforce"), &[])?;
     let read = || fsop_in(AGENT, "read", "cred/key", "").map(|(_, code, _)| code);
     ensure!(
@@ -5164,15 +5173,18 @@ fn restart_enforces_while_it_seeds_slowly(ctx: &Ctx) -> Result<()> {
     );
 
     let mut slow = false;
-    for others in [300, 900, 2_700] {
+    // systemd's default `TasksMax` on a VM of 2 GB is about 2,350.
+    for others in [300, 900, 1_800] {
         let sleepers = Sleepers::new(others)?;
         let st = d.sigterm_and_wait(std::time::Duration::from_secs(20))?;
         ensure!(st.success(), "daemon exit after SIGTERM: {st}");
+        // The daemon starts in the cgroup of its parent, this process.
+        write(&slow_procs, &me)?;
         d = ctx.start_daemon_with(CFG, &[]);
+        write(&home_procs, &me)?;
         until_recording()?;
         let began = Instant::now();
         write(&max, "1000 100000")?;
-        write(&format!("{CG}/cgroup.procs"), &d.pid().to_string())?;
         // The oldest beat seen while it seeds, and the read once a daemon
         // that does not beat would be taken for dead.
         let mut oldest = std::time::Duration::ZERO;
