@@ -3039,6 +3039,7 @@ fn status_drops_without_new_counters_still_parse() {
         ),
         (0, 0, 0, 0, 0, 0)
     );
+    assert_eq!((d.exec_skipped, d.fork_skipped, d.exit_skipped), (0, 0, 0));
 }
 
 // ---- W2: the exec tap -----------------------------------------------------

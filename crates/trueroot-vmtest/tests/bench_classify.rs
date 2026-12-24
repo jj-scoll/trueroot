@@ -320,6 +320,9 @@ fn status_structs_are_destructured_exhaustively() {
         file_change: _,
         record_only_limited: _,
         seq_gap: _,
+        exec_skipped: _,
+        fork_skipped: _,
+        exit_skipped: _,
     } = Drops::default();
     let CatalogueStatus {
         entries: _,

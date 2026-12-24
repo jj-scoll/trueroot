@@ -28,8 +28,9 @@ fn object_declares_every_contract_map() {
     // + SEQ (EDR item 4) + SELF_SEEN (self-protection
     // relief iii-b) + UNTAGGED_OBJ_A/B (issue #83) + XCOUNT (item 8 C)
     // + AV_DENY, AV_CONFIG and AV_DROPS (W2) + ANY_DIR_A/B (W1 open item 7)
-    // + ALERTS and ALERT_SEQ (the overflow ring for alerts) + FOREIGN_CODE.
-    assert_eq!(maps::ALL.len(), 65);
+    // + ALERTS and ALERT_SEQ (the overflow ring for alerts) + FOREIGN_CODE
+    // + RECOVER_WORK.
+    assert_eq!(maps::ALL.len(), 66);
     assert!(maps::ALL.contains(&maps::XCOUNT));
     assert!(maps::ALL.contains(&maps::SELF_SEEN));
     assert!(maps::ALL.contains(&maps::WEB_UNITS));
@@ -181,6 +182,20 @@ fn object_has_the_cross_hook_programs() {
     // `--test-reject-program bprm_execve` loads this in their place.
     let syms = symbols_in(&file, "fexit/bprm_execve");
     assert!(syms.contains(&"test_reject_fexit"), "{syms:?}");
+}
+
+/// The program that makes up for a skipped exec program, with a walk state
+/// of its own: the run it stands in for may be on the same CPU, preempted
+/// in the middle of the other one.
+#[test]
+fn object_has_the_exec_recovery_program() {
+    let file = object::File::parse(EBPF_OBJ).unwrap();
+    let syms = symbols_in(&file, "fexit/bprm_execve");
+    assert!(syms.contains(&"trueroot_xrec"), "{syms:?}");
+    let obj = aya_obj::Object::parse(EBPF_OBJ).unwrap();
+    let size = |m: &str| obj.maps.get(m).map(aya_obj::Map::value_size);
+    assert!(size("RECOVER_WORK").is_some(), "no RECOVER_WORK");
+    assert_eq!(size("RECOVER_WORK"), size(maps::ARGV_WORK));
 }
 
 /// The mark that voids an opener exception: the program on the LSM hook and

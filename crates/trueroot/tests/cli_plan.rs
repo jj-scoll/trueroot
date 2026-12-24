@@ -674,7 +674,7 @@ fn a_tamper_the_daemon_latched_in_the_window_is_incomplete() {
 #[test]
 fn a_kernel_or_daemon_counter_of_lost_records_that_rises_is_incomplete() {
     type Field = fn(&mut Coverage) -> &mut u64;
-    let counters: [(&str, Field); 5] = [
+    let counters: [(&str, Field); 6] = [
         ("kernel_drops.seq_gap", |c| &mut c.kernel_drops.seq_gap),
         ("kernel_drops.scratch_miss", |c| {
             &mut c.kernel_drops.scratch_miss
@@ -684,6 +684,9 @@ fn a_kernel_or_daemon_counter_of_lost_records_that_rises_is_incomplete() {
         }),
         ("kernel_drops.argv_truncated", |c| {
             &mut c.kernel_drops.argv_truncated
+        }),
+        ("kernel_drops.exec_skipped", |c| {
+            &mut c.kernel_drops.exec_skipped
         }),
         ("userspace_drops.telemetry", |c| {
             &mut c.userspace_drops.telemetry

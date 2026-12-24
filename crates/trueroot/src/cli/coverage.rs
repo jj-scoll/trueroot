@@ -88,6 +88,11 @@ pub fn render(e: &Event) -> String {
     );
     let _ = writeln!(
         out,
+        "                        exec_skipped {} fork_skipped {} exit_skipped {}",
+        k.exec_skipped, k.fork_skipped, k.exit_skipped
+    );
+    let _ = writeln!(
+        out,
         "  userspace drops:      telemetry {} alerts {}",
         c.userspace_drops.telemetry, c.userspace_drops.alerts
     );

@@ -171,6 +171,10 @@ impl DropCounters {
             record_only_limited: self.sum(drop_idx::RECORD_ONLY_LIMITED),
             // Not a kernel counter: the ring reader's (`RingReader::seq_gap`).
             seq_gap: 0,
+            // Nor are these: a program that is skipped counts nothing.
+            exec_skipped: 0,
+            fork_skipped: 0,
+            exit_skipped: 0,
         }
     }
 }
@@ -195,6 +199,13 @@ impl SeqCounters {
     }
 }
 
+/// `XCOUNT`'s count of recovered execs.
+pub fn exec_recovered<M: std::borrow::Borrow<MapData>>(xcount: &Array<M, u64>) -> io::Result<u64> {
+    xcount
+        .get(&xcount::EXEC_RECOVERED, 0)
+        .map_err(|e| io::Error::other(format!("map {}: {e}", maps::XCOUNT)))
+}
+
 /// `XCOUNT`: the cross-hook counts (item 8 C, [`crate::xcheck`]).
 pub struct XCounters(Array<MapData, u64>);
 
@@ -215,6 +226,11 @@ impl XCounters {
         };
         let exec_ok = get(xcount::EXEC_OK)?;
         Ok((exec_ok, get(xcount::EXEC_TP)?))
+    }
+
+    /// Execs the recovery program recorded, since the map was made.
+    pub fn recovered(&self) -> io::Result<u64> {
+        exec_recovered(&self.0)
     }
 }
 

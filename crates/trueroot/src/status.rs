@@ -54,6 +54,20 @@ pub struct Drops {
     /// `DROPS`. A rise is `tamper: ring_gap`. Absent in older files.
     #[serde(default)]
     pub seq_gap: u64,
+    /// Execs that left no record: the kernel skipped the exec program and
+    /// the recovery program did not make up for it ([`crate::xcheck::Skipped`]).
+    /// Not read from `DROPS`. Absent in older files, as are the next two.
+    #[serde(default)]
+    pub exec_skipped: u64,
+    /// Runs of the fork program the kernel skipped: at most this many
+    /// forks without a record. New threads and forks of untagged
+    /// processes, which have no record, count too.
+    #[serde(default)]
+    pub fork_skipped: u64,
+    /// Runs of the exit program the kernel skipped: at most this many
+    /// exits without a record. Threads count too.
+    #[serde(default)]
+    pub exit_skipped: u64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -611,8 +625,8 @@ pub struct CrossHookStatus {
     #[serde(default)]
     pub recursion_misses: u64,
     /// Runs of the `sched_process_exec` program the kernel skipped for the
-    /// same reason: execs trueroot did not see. A rise of the gap by these
-    /// is not tamper.
+    /// same reason. A rise of the gap by these is not tamper. Those that
+    /// left no record are `drops.exec_skipped`.
     #[serde(default)]
     pub tp_recursion_misses: u64,
     /// Not armed: this many tasks were in a tracing stop when the check

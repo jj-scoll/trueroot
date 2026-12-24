@@ -446,6 +446,9 @@ pub struct TestSwitches {
     /// in for a kernel that skips every run of it: a child then gets its
     /// lineage from `task_alloc` or not at all.
     pub no_fork_program: bool,
+    /// The exec program (`sched_process_exec`) is not attached, standing in
+    /// for a kernel that skips every run of it.
+    pub no_exec_program: bool,
     /// The inherit-only program and its twin ([`INHERIT_GROUP`]) are not
     /// attached, as before they existed.
     pub no_inherit_program: bool,
@@ -1360,6 +1363,38 @@ fn attach_xok<L>(
     }
 }
 
+/// The program that records an exec the kernel skipped `trueroot_exec` for.
+/// It reads the return value at the slot after one parameter, as
+/// `trueroot_xok` does. The kernels whose `bprm_execve` has another
+/// prototype run tracepoint programs with preemption off, so there the
+/// exec program is not skipped this way.
+const RECOVER: Hook = Hook {
+    name: "bprm_execve_recover",
+    program: "trueroot_xrec",
+    attach: Attach::FExit("bprm_execve"),
+    test_reject: None,
+};
+
+/// Attaches [`RECOVER`] where it fits. The link, or why skipped execs are
+/// only counted; neither where the kernel has the other prototype.
+fn attach_recover<L>(
+    params: &Result<usize, String>,
+    attach: impl FnOnce(&Hook, &'static str) -> Result<L, LoadError>,
+) -> (Option<L>, Option<String>) {
+    if *params != Ok(1) {
+        return (None, None);
+    }
+    match attach(&RECOVER, RECOVER.program) {
+        Ok(link) => (Some(link), None),
+        Err(e) => (
+            None,
+            Some(format!(
+                "skipped execs are counted, not recovered (tier unchanged): {e}"
+            )),
+        ),
+    }
+}
+
 /// The trampoline program of the cross-hook count on `func`
 /// ([`Loaded::cross_hook`]).
 pub struct CrossHookProgram(aya::programs::ProgramFd);
@@ -1374,7 +1409,12 @@ impl CrossHookProgram {
 
     /// The `sched_process_exec` program, the other side of the count.
     pub fn tracepoint(ebpf: &Ebpf) -> Option<Self> {
-        let fd = ebpf.program("trueroot_exec")?.fd().ok()?;
+        Self::named(ebpf, "trueroot_exec")
+    }
+
+    /// The loaded program `name`; `None` when this daemon did not load it.
+    pub fn named(ebpf: &Ebpf, name: &str) -> Option<Self> {
+        let fd = ebpf.program(name)?.fd().ok()?;
         fd.try_clone().ok().map(Self)
     }
 
@@ -1481,6 +1521,9 @@ pub struct Loaded {
     /// The function the cross-hook exec count (item 8 C) is attached to;
     /// `None` when none of its candidates attached, and the check is off.
     pub cross_hook: Option<&'static str>,
+    /// `XCOUNT`'s recovered execs from before this load: the map outlives
+    /// a daemon, the skip count of a program does not.
+    pub exec_recovered_before: u64,
     /// Maps whose incompatible pin was replaced by a fresh map.
     pub state_resets: Vec<String>,
     pub heartbeat: Heartbeat,
@@ -1914,7 +1957,9 @@ pub fn load_and_attach_with(
     let mut unpinned = Vec::new();
     let mut hooks_attached = Vec::new();
     for hook in CORE {
-        if t.no_fork_program && hook.name == "sched_process_fork" {
+        if t.no_fork_program && hook.name == "sched_process_fork"
+            || t.no_exec_program && hook.name == "sched_process_exec"
+        {
             continue;
         }
         let link = attach(&mut ebpf, &btf, hook, hook.program_for(test_reject))?;
@@ -1938,6 +1983,7 @@ pub fn load_and_attach_with(
         hook_reasons: Vec::new(),
         close_observer: None,
         cross_hook: None,
+        exec_recovered_before: 0,
         state_resets,
         heartbeat,
         guard_readiness,
@@ -2105,6 +2151,29 @@ pub fn load_and_attach_with(
         loaded.cross_hook = Some(name);
     }
     loaded.reasons.extend(xok.off);
+    if let Some(Ok(xcount)) = loaded
+        .ebpf
+        .map(maps::XCOUNT)
+        .map(Array::<&MapData, u64>::try_from)
+    {
+        loaded.exec_recovered_before =
+            crate::kernel_maps::exec_recovered(&xcount).unwrap_or_default();
+    }
+    // Only beside the count on the same function: its reader has the map
+    // that says how many were recovered.
+    if loaded.cross_hook == Some(XOK_FUNCS[0]) {
+        let (link, why) = attach_recover(&xok_params[0], |hook, program| {
+            attach(&mut loaded.ebpf, &btf, hook, program)
+        });
+        if let Some(link) = link {
+            loaded.unpinned.push((RECOVER.name, link));
+            loaded.hooks_attached.push(RECOVER.name.to_string());
+        }
+        if let Some(why) = why {
+            log::warn!("{why}");
+            loaded.reasons.push(why);
+        }
+    }
     Ok(loaded)
 }
 
@@ -5241,6 +5310,34 @@ mod tests {
         for h in taken {
             assert!(!XOK_FUNCS.contains(&h.name), "{}", h.name);
         }
+    }
+
+    #[test]
+    fn exec_recovery_attaches_to_the_one_parameter_prototype_only() {
+        let (link, why) = attach_recover(&Ok(1), |h, p| {
+            assert_eq!((h.name, p), ("bprm_execve_recover", "trueroot_xrec"));
+            Ok(())
+        });
+        assert_eq!((link, why), (Some(()), None));
+        for params in [Ok(4), Ok(2), Err("no such function".to_string())] {
+            let out = attach_recover::<()>(&params, |_, _| panic!("{params:?}: loaded"));
+            assert_eq!(out, (None, None));
+        }
+    }
+
+    /// A rejected recovery program is one reason: no hook is failed for
+    /// it, and execs that are skipped are still counted.
+    #[test]
+    fn exec_recovery_rejected_is_a_reason() {
+        let (link, why) = attach_recover::<()>(&Ok(1), |h, _| Err(rejected(h)));
+        assert!(link.is_none());
+        let why = why.expect("a reason");
+        assert!(
+            why.starts_with("skipped execs are counted, not recovered"),
+            "{why}"
+        );
+        assert!(why.contains("tier unchanged"), "{why}");
+        assert!(!why.starts_with(crate::xcheck::OFF_REASON), "{why}");
     }
 
     /// The program is picked by how many parameters `bprm_execve` has:
