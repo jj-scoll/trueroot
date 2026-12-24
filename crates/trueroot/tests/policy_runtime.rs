@@ -10,6 +10,8 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
 use std::time::Duration;
 
+use trueroot::config::Config;
+use trueroot::daemon::start_runtime;
 use trueroot::policy_maps::{
     ACTIVE, MemBackend, MemSet, PENDING, PolicyNames, PolicyRuntime, REJECTED, SHIPPED,
     compile_source, object_coverage, policy_dir,
@@ -608,8 +610,9 @@ fn a_decoy_that_is_left_out_is_reported() {
     assert!(err.contains("untagged_paths entry"), "{err}");
 }
 
-/// The policy file is a pipe that gets its text with the second beat, so
-/// the start ends well only if the heartbeat goes on meanwhile.
+/// As the daemon starts it. The policy file is a pipe that gets its text with
+/// the second beat, so the start ends well only if the heartbeat goes on
+/// meanwhile.
 #[test]
 fn a_start_that_takes_long_keeps_the_heartbeat() {
     let t = tempfile::tempdir().unwrap();
@@ -620,10 +623,13 @@ fn a_start_that_takes_long_keeps_the_heartbeat() {
     // SAFETY: `c` is NUL-terminated and outlives the call.
     assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
     let src = class_x("\"/nothing/here\"", "");
-    let mut rt = PolicyRuntime::new(MemBackend::default(), PolicyNames::default(), t.path(), KEY);
+    let cfg = Config {
+        state_dir: t.path().into(),
+        ..Config::default()
+    };
     let beats = AtomicU32::new(0);
     let (started, waiting) = mpsc::channel::<()>();
-    thread::scope(|s| {
+    let rt = thread::scope(|s| {
         let active = &active;
         s.spawn(move || {
             // Ends a start without beats, which would wait for ever.
@@ -631,12 +637,15 @@ fn a_start_that_takes_long_keeps_the_heartbeat() {
                 fs::write(active, "no beats").unwrap();
             }
         });
-        rt.start_beating(|| {
+        let beat = || {
             if beats.fetch_add(1, Ordering::Relaxed) == 1 {
                 fs::write(active, &src).unwrap();
             }
-        });
+        };
+        let (backend, names) = (MemBackend::default(), PolicyNames::default());
+        let rt = start_runtime(backend, &cfg, &t.path().join("config"), &names, KEY, beat);
         drop(started);
+        rt
     });
     let st = rt.status().lock().unwrap().clone();
     assert_eq!(st.generation, 1, "{:?}", st.last_error);

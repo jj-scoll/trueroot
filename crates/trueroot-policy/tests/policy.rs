@@ -7345,3 +7345,20 @@ fn a_second_link_to_a_file_does_not_undo_the_owners() {
         assert_eq!(class, want, "second: {second}: {:?}", c.warnings);
     }
 }
+
+/// [`FsResolver::dirs`] and [`FsResolver::dirs_without`] hold as many for
+/// each home as their map has rows, and count the rest.
+#[test]
+fn directories_are_held_up_to_the_rows_of_the_map() {
+    let (dir, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    for i in 0..DIR_CLASS_ROWS + 5 {
+        std::fs::create_dir_all(dir.path().join(format!("t/{i:05}"))).unwrap();
+    }
+    std::fs::create_dir_all(other.path().join("t/one")).unwrap();
+    let r = FsResolver::new(vec![dir.path().into(), other.path().into()]).unwrap();
+    let all = r.dirs(&["~/t/*/".into()]);
+    assert_eq!((all.objects.len(), all.more), (DIR_CLASS_ROWS + 1, 5));
+    let (absent, more) = r.dirs_without("~/t/*/", "absent");
+    assert_eq!(absent.len(), NAMED_ROWS + 1);
+    assert_eq!(more, DIR_CLASS_ROWS + 5 - NAMED_ROWS);
+}

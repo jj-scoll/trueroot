@@ -512,15 +512,18 @@ impl FsResolver {
     fn each_child(&self, globs: &[(String, u32)], mut f: impl FnMut(PathBuf, &Path, FileType)) {
         for (glob, depth) in globs {
             for dir in self.dirs(std::slice::from_ref(glob)).objects {
-                // The directory that `dirs` checked, wherever it is by now.
-                if let Ok(found) = Handle::follow(&dir.path)
-                    && found.key(&self.mounts).is_ok_and(|k| k == dir.key)
-                    && let Ok(at) = found.path()
-                {
+                if let Some(at) = self.still_at(&dir) {
                     children(&dir.path, &at, *depth, &mut f);
                 }
             }
         }
+    }
+
+    /// The path without links of `dir`, unless its path leads to another
+    /// object by now.
+    fn still_at(&self, dir: &Found) -> Option<PathBuf> {
+        let now = Handle::follow(&dir.path).ok()?;
+        (now.key(&self.mounts).ok()? == dir.key).then(|| now.path().ok())?
     }
 
     /// The file listed at `at`, a path without links, if there is still a
@@ -2129,6 +2132,26 @@ mod tests {
         let found: Vec<_> = listed.iter().map(|at| r.listed(at)).collect();
         let keys: Vec<_> = found.iter().map(|f| Some(f.as_ref()?.key)).collect();
         assert_eq!(keys, [None, None, Some(key(&a.join("z")))]);
+    }
+
+    /// What takes the place of a directory after `dirs` found it is not
+    /// searched for excluded files.
+    #[test]
+    fn a_directory_is_listed_only_if_it_is_the_one_found() {
+        let (dir, r) = homes();
+        let t = dir.path().join("a/t");
+        for name in ["gone", "kept", "moved", "replaced"] {
+            fs::create_dir(t.join(name)).unwrap();
+        }
+        let mut found = r.dirs(&["~/t/*/".into()]).objects;
+        found.sort_by(|a, b| a.path.cmp(&b.path));
+        fs::remove_dir(t.join("gone")).unwrap();
+        fs::rename(t.join("moved"), t.join("to")).unwrap();
+        symlink("to", t.join("moved")).unwrap();
+        fs::rename(t.join("replaced"), t.join("old")).unwrap();
+        symlink(dir.path().join("b/t"), t.join("replaced")).unwrap();
+        let at: Vec<_> = found.iter().map(|dir| r.still_at(dir)).collect();
+        assert_eq!(at, [None, Some(t.join("kept")), Some(t.join("to")), None]);
     }
 
     /// A file that appears, or takes the place of another, between the two

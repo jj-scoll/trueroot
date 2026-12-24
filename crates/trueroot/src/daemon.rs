@@ -46,7 +46,7 @@ use crate::kernel_fix::{self, Verdict};
 use crate::kernel_maps::{BpfCatalogueMaps, DropCounters, RingCounters, RingReader, XCounters};
 use crate::loader::{self, LoadError, Loaded, PinLayout, TestSwitches};
 use crate::pipeline::{CanaryTap, EventSink, ExecTap, Pipeline, Taps};
-use crate::policy_maps::{self, AyaBackend, PolicyNames, PolicyRuntime};
+use crate::policy_maps::{self, AyaBackend, MapBackend, PolicyNames, PolicyRuntime};
 use crate::probe::{self, ProbeEnv, ProbeResult, Tier, TierDecision};
 use crate::response::skips::ForkSkips;
 use crate::secure;
@@ -1107,14 +1107,27 @@ fn start_policy(
     let backend = AyaBackend::take(&mut l.ebpf)
         .inspect_err(|e| log::error!("policy maps unavailable; no policy applies: {e}"))
         .map_err(|e| format!("policy maps unavailable: {e}"))?;
-    let mut p = PolicyRuntime::new(backend, names.clone(), &cfg.state_dir, key)
-        .with_self_paths(policy_maps::self_paths(cfg, config_path));
-    p.start_beating(|| {
+    Ok(start_runtime(backend, cfg, config_path, names, key, || {
         if let Err(e) = l.heartbeat.beat() {
             log::error!("heartbeat: {e}");
         }
-    });
-    Ok(p)
+    }))
+}
+
+/// The part of [`start_policy`] that needs no kernel. `beat` is called while
+/// the policy compiles, however long that takes.
+pub fn start_runtime<B: MapBackend>(
+    backend: B,
+    cfg: &Config,
+    config_path: &Path,
+    names: &PolicyNames,
+    key: DnsHashKey,
+    beat: impl Fn() + Send,
+) -> PolicyRuntime<B> {
+    let mut p = PolicyRuntime::new(backend, names.clone(), &cfg.state_dir, key)
+        .with_self_paths(policy_maps::self_paths(cfg, config_path));
+    p.start_beating(beat);
+    p
 }
 
 /// Seeds running processes into the kernel's lineage maps (see `seed`).
