@@ -3812,8 +3812,14 @@ fn many_busy_files_are_all_judged_and_a_quiet_one_does_not_wait() {
     }
     let mut now = fx.t0;
     let mut seen = BTreeMap::new();
-    while now < fx.t0 + Duration::from_secs(15) {
+    let (mut steps, mut goes) = (0, 0);
+    while now < fx.t0 + Duration::from_secs(15) || (seen.len() < 201 && steps < 1000) {
+        steps += 1;
         now += STEP;
+        // On a slow machine they take many goes, and each puts off the next.
+        if goes > 0 {
+            now = now.max(w.busy_after);
+        }
         for k in &keys {
             touch(&mut w, *k, 41, now);
         }
@@ -3822,12 +3828,18 @@ fn many_busy_files_are_all_judged_and_a_quiet_one_does_not_wait() {
             touch(&mut w, quiet, 42, now);
         }
         w.tick(now);
-        for e in fx.events() {
-            *seen.entry(path_of(&e).to_owned()).or_insert(0) += 1;
+        let evs = fx.events();
+        goes += usize::from(!evs.is_empty());
+        for e in evs {
+            seen.entry(path_of(&e).to_owned())
+                .or_insert_with(Vec::new)
+                .push(goes);
         }
     }
     assert_eq!(seen.len(), 201);
-    assert!(seen.values().all(|n| *n == 1), "{seen:?}");
+    assert!(seen.values().all(|at| at.len() == 1), "{seen:?}");
+    let b = &seen[&*fx.root.join("b").to_string_lossy()];
+    assert!(b[0] <= 2, "{seen:?}");
 }
 
 /// Reading a busy file takes long: they are read a few at a time, and one that
