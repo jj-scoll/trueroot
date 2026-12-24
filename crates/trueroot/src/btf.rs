@@ -12,7 +12,7 @@
 //! The parser is bounds-checked throughout: malformed BTF is an error,
 //! never a panic.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::fmt;
 
 /// One member path, as `[(struct, member), ...]`: the offsets of a nested
@@ -494,19 +494,21 @@ impl RawBtf {
     }
 
     /// Bit offset of `member` in composite type `id`, descending into
-    /// anonymous struct and union members. `seen` holds the types already
-    /// searched: a type without the member is not searched again, so a type
-    /// that holds itself, or many of another, costs no more than its size.
+    /// anonymous struct and union members. `seen` holds the depth at
+    /// which each type was searched: one without the member is searched again
+    /// only from a smaller depth, where the limit cuts off less. So a type
+    /// that holds itself, or many of another, is searched 9 times at most.
     fn member_bits(
         &self,
         id: usize,
         member: &str,
         depth: u32,
-        seen: &mut BTreeSet<usize>,
+        seen: &mut BTreeMap<usize, u32>,
     ) -> Option<u32> {
-        if depth > 8 || !seen.insert(id) {
+        if depth > 8 || seen.get(&id).is_some_and(|d| *d <= depth) {
             return None;
         }
+        seen.insert(id, depth);
         let p = *self.types.get(id)?;
         let info = self.u32_at(p + 4)?;
         let kflag = info >> 31 == 1;
@@ -541,7 +543,7 @@ impl RawBtf {
             };
             if info & 0xffff != 0
                 && self.name(name) == strukt
-                && let Some(bits) = self.member_bits(id, member, 0, &mut BTreeSet::new())
+                && let Some(bits) = self.member_bits(id, member, 0, &mut BTreeMap::new())
             {
                 if bits % 8 != 0 {
                     return Err(err(format!("{strukt}.{member} is a bitfield")));
@@ -920,6 +922,22 @@ mod tests {
         });
         let got = rx.recv_timeout(std::time::Duration::from_secs(5));
         assert_eq!(got, Ok((true, true, Ok(8))));
+    }
+
+    /// The first way to a type may reach the depth limit inside it; a
+    /// shorter way to the same type still finds the member.
+    #[test]
+    fn type_met_at_the_depth_limit_is_found_higher_up() {
+        let mut b = Builder::new();
+        b.int("long");
+        b.composite(KIND_STRUCT, "", &[("a", 1, 64)]);
+        for inner in 2..10 {
+            b.composite(KIND_STRUCT, "", &[("", inner, 0)]);
+        }
+        // Type 3 holds type 2: at depth 8 through type 10, and at depth 1.
+        b.composite(KIND_STRUCT, "outer", &[("", 10, 0), ("", 3, 0)]);
+        let btf = RawBtf::parse(b.build()).unwrap();
+        assert_eq!(btf.offset("outer", "a"), Ok(8));
     }
 
     /// `bpf_iter__task {meta, task @task_bits}`, `bpf_iter_meta {seq @seq_bits}`.
