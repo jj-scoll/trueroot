@@ -19,7 +19,10 @@
 //! what an earlier process with its pid left in `LINEAGE_BY_TGID`.
 //! While the daemon seeds, that fork is recorded (`record_for_seeding`).
 
-use aya_ebpf::{bindings::task_struct, programs::BtfTracePointContext};
+use aya_ebpf::{
+    bindings::{BPF_NOEXIST, task_struct},
+    programs::BtfTracePointContext,
+};
 use trueroot_common::{KIND_FORK, RawFork, SessionRef, TaskLineage, drop_idx, seed_ctl};
 
 use crate::events::{add_one, fill_header, reserve};
@@ -43,9 +46,8 @@ pub unsafe fn on_fork(ctx: &BtfTracePointContext) {
     if is_empty(&p) {
         let c_tgid = tgid_of(ct);
         if c_tgid != p_tgid {
-            // The exit program did not run for the last process with this
-            // pid. The child has not run yet, so the row is not its own.
-            let _ = LINEAGE_BY_TGID.remove(&c_tgid);
+            // SAFETY: a tracepoint argument is a trusted task pointer.
+            unsafe { drop_stale_row(child, c_tgid) };
         }
         return;
     }
@@ -68,6 +70,27 @@ pub unsafe fn on_fork(ctx: &BtfTracePointContext) {
         mirror(c_tgid, &c);
         foreign::on_fork(pt, p_tgid, ct, c_tgid);
         emit(ct, &c);
+    }
+}
+
+/// Removes the row of the last process with the new process's pid, for which
+/// the exit program did not run.
+///
+/// The row can also be the child's own: `/proc` lists the child before this
+/// program runs, and the record of the fork names it, so seeding may have
+/// written it. Seeding writes the child's task storage first. A row that was
+/// removed here therefore has its value there, and is written again; not over
+/// a row that seeding wrote since, which is at least as new.
+///
+/// # Safety
+/// As for [`lineage_get`].
+#[inline(always)]
+unsafe fn drop_stale_row(child: *mut task_struct, c_tgid: u32) {
+    let _ = LINEAGE_BY_TGID.remove(&c_tgid);
+    // SAFETY: per the function contract; a non-null result is a valid map
+    // value for the program run.
+    if let Some(l) = unsafe { lineage_get(child) } {
+        let _ = LINEAGE_BY_TGID.insert(&c_tgid, unsafe { &*l }, BPF_NOEXIST.into());
     }
 }
 

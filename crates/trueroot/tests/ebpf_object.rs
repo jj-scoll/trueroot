@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use object::{Object, ObjectSection, ObjectSymbol};
 use trueroot::ebpf_obj::EBPF_OBJ;
 use trueroot_common::maps;
@@ -324,21 +326,71 @@ fn object_has_the_exec_recovery_program() {
     assert_eq!(size("RECOVER_WORK"), size(maps::ARGV_WORK));
 }
 
+/// The helper a `call` names, 0 for a call within the object.
+fn helper(insn: &[u8]) -> Option<i32> {
+    (insn[0] == 0x85).then(|| match insn[1] >> 4 {
+        0 => i32::from_le_bytes(insn[4..8].try_into().unwrap()),
+        _ => 0,
+    })
+}
+
+/// The helper calls that can come next after instruction `at`, on any path.
+fn next_calls(code: &[[u8; 8]], at: usize) -> Vec<(usize, i32)> {
+    let (mut open, mut seen, mut found) = (vec![at + 1], BTreeSet::new(), BTreeSet::new());
+    while let Some(i) = open.pop().filter(|i| *i < code.len()) {
+        if !seen.insert(i) {
+            continue;
+        }
+        let insn = &code[i];
+        let to = |off: i64| usize::try_from(i as i64 + 1 + off).unwrap();
+        let off = to(i16::from_le_bytes([insn[2], insn[3]]).into());
+        match insn[0] {
+            0x85 => {
+                found.extend(helper(insn).map(|h| (i, h)));
+            }
+            0x95 => {}
+            0x05 => open.push(off),
+            0x06 => open.push(to(i32::from_le_bytes(insn[4..].try_into().unwrap()).into())),
+            // A 64-bit constant takes two.
+            0x18 => open.push(i + 2),
+            op if matches!(op & 7, 5 | 6) => open.extend([off, i + 1]),
+            _ => open.push(i + 1),
+        }
+    }
+    found.into_iter().collect()
+}
+
 /// A new process can get the pid of one whose exit left a lineage row
 /// behind. With a parent that has no lineage nothing is written over the
 /// row, so the fork program has to remove it.
+///
+/// Seeding may have written the row for this very child, always after the
+/// child's task storage. So the program looks at the storage once the row is
+/// gone, and not before, and writes the row again if there is a value.
 #[test]
 fn the_fork_program_removes_a_map_row() {
+    const UPDATE: i32 = 2;
+    const DELETE: i32 = 3;
+    const STORAGE_GET: i32 = 156;
     let file = object::File::parse(EBPF_OBJ).unwrap();
-    // `call` with the helper's number in `imm`; `src_reg` is 0 for a helper.
-    let deletes = |sec: &str| {
-        let calls = section(&file, sec).chunks_exact(8);
-        calls
-            .filter(|i| i[0] == 0x85 && i[1] >> 4 == 0 && i[4..] == [3, 0, 0, 0])
-            .count()
+    let code = |sec: &str| -> Vec<[u8; 8]> {
+        let insns = section(&file, sec).chunks_exact(8);
+        insns.map(|i| i.try_into().unwrap()).collect()
     };
-    assert_eq!(deletes("tp_btf/sched_process_exit"), 2, "the decoder");
-    assert_eq!(deletes("tp_btf/sched_process_fork"), 1);
+    let deletes = |code: &[[u8; 8]]| -> Vec<usize> {
+        let is_delete = |i: &usize| helper(&code[*i]) == Some(DELETE);
+        (0..code.len()).filter(is_delete).collect()
+    };
+    assert_eq!(deletes(&code("tp_btf/sched_process_exit")).len(), 2);
+    let fork = code("tp_btf/sched_process_fork");
+    let [delete] = deletes(&fork)[..] else {
+        panic!("deletes at {:?}", deletes(&fork));
+    };
+    let [(look, STORAGE_GET)] = next_calls(&fork, delete)[..] else {
+        panic!("after the delete: {:?}", next_calls(&fork, delete));
+    };
+    let then = next_calls(&fork, look);
+    assert!(then.iter().any(|(_, h)| *h == UPDATE), "{then:?}");
 }
 
 /// The mark that voids an opener exception: the program on the LSM hook and

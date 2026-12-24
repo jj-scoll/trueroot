@@ -240,6 +240,8 @@ impl<'a, 'b> Kernel<'a, 'b> {
             },
         };
         match self.maps.task.insert_with(fd, l, flags) {
+            // The storage first, then the row: the fork program relies on it
+            // when it removes a row (`drop_stale_row`).
             Ok(()) => {
                 self.mirror(id, l, flags);
                 Put::Written
