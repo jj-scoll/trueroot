@@ -1234,7 +1234,10 @@ fn denials_continue_during_slow_stop(ctx: &Ctx) -> Result<()> {
         ctx,
         &format!("enforce_enabled = true\n{}", heartbeat_cfg()),
         Some(&format!("{CANARY_CLASS}{ENFORCE_POLICY}")),
-        QUEUE_PAUSE_ARGS,
+        &[
+            "--test-pause-decoder-ms",
+            &QUEUE_PAUSE.as_millis().to_string(),
+        ],
     )?;
     let ready = Instant::now();
     let refused = refused_to_agent_only("daemon up")?;
