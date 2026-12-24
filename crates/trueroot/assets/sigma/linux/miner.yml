@@ -3,7 +3,10 @@ id: trueroot.impact.miner
 status: experimental
 description: >
   A mining pool's stratum address on a command line, or a program named
-  after a common miner. grep looking for such an address does not match.
+  after a common miner. grep looking for such an address does not match,
+  nor does a shell whose command line has the address only as what grep or
+  rg looks for. A shell that also writes or uses one matches: a miner that
+  reads its pool from a file has no address on its own command line.
 author: trueroot
 license: MIT
 logsource:
@@ -19,11 +22,20 @@ detection:
     Image|endswith:
       - grep
       - /rg
+  filter_search_shell:
+    Image|endswith:
+      - /sh
+      - /bash
+      - /dash
+      - /zsh
+    CommandLine|re: "[^a-zA-Z0-9_.-]([a-z]*grep|rg)[ \t][^;|&>\n]*stratum2?[+](tcp|ssl):"
+  selection_two_pools:
+    CommandLine|re: "stratum2?[+](tcp|ssl):[^;|&>\n]*[;|&>\n](.|\n)*stratum2?[+](tcp|ssl):"
   selection_name:
     Image|endswith:
       - /xmrig
       - /minerd
       - /kinsing
       - /kdevtmpfsi
-  condition: (selection_pool and not filter_search) or selection_name
+  condition: (selection_pool and not filter_search and (selection_two_pools or not filter_search_shell)) or selection_name
 level: high
