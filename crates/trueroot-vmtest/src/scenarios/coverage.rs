@@ -21,7 +21,7 @@ use super::lineage::{
     AGENT, CATALOGUE, entity, exec_by_pid, in_chain, install_fixtures, run, show, tags,
 };
 use super::loader::{READY, fresh, start_ready};
-use crate::ctx::{Ctx, DaemonGuard, PIN_ROOT};
+use crate::ctx::{Ctx, DaemonGuard, PIN_ROOT, STALLED};
 
 pub const SCENARIOS: &[Scenario] = &[
     Scenario {
@@ -215,12 +215,10 @@ fn mine(e: &Event) -> bool {
 /// backlog at every start; here the paused consumer does.
 fn start_backlog_reaches_the_pipeline(ctx: &Ctx) -> Result<()> {
     let d = start_with_backlog(ctx)?;
-    let deadline = Instant::now() + BACKLOG_PAUSE + Duration::from_secs(20);
-    let mut got = 0;
-    while got < BACKLOG && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(500));
-        got = ctx.events_matching(mine).len();
-    }
+    // Nothing arrives before the pause is over.
+    let got = ctx
+        .wait_events("exits in the feed", BACKLOG, BACKLOG_PAUSE + STALLED, mine)
+        .len();
     // Two status writes later the counters cover the whole drain.
     std::thread::sleep(Duration::from_secs(2));
     let s = ctx.status_json()?;
