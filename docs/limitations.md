@@ -1418,12 +1418,12 @@ has caught up once, so a backlog that fits in the ring arrives whole
 - **What the ring has no room for.** The kernel refuses the record and
   counts it in `drops.*` by kind; an alert only when `ALERTS` is full too.
   8 MiB is about 65,000 exits or 7,000
-  execs. A larger `ringbuf_bytes` raises this, and costs memory. Three
-  things count towards the unit's `MemoryMax` (1 GiB): the rings, the records
-  held from it at start (roughly 1.1 to 1.5 times the ring's size when it
-  was full), and the event store's queue, which a large backlog fills (some
-  300 MB). By that estimate, not measured with a larger ring, 256 MiB comes
-  close to the limit and 512 MiB is past it.
+  execs. A larger `ringbuf_bytes` raises this, and costs memory: the rings
+  count towards the unit's `MemoryMax` (1 GiB), and so do the records held
+  from them at start (roughly 1.1 to 1.5 times the ring's size when it was
+  full), on top of [the queues](#memory-of-the-queues). By that estimate, not
+  measured with a larger ring, 256 MiB comes close to the limit and 512 MiB
+  is past it.
 - **What arrives while the reader holds a full ring's worth.** At most
   `ringbuf_bytes` of records are held, and 1 MiB more of kernel alerts. Past
   that the newest are dropped, as in an overload at any other time (see
@@ -1970,17 +1970,52 @@ A failed sentinel raises `tamper: trace_view_filtered` or
   the disk. A disk that stays full below the limit keeps telemetry off, past
   midnight too.
 
+## Memory of the queues
+
+An event takes 4.4 kB, one with the most arguments and ancestors the kernel
+records 23 kB (`tests/event_size.rs` measures both, with the allocator's
+rounding). The large queues are therefore bounded by memory as well as by
+number. The most that each can take:
+
+| What | Bound | Memory |
+|---|---|---|
+| Event store queue | 65,536 telemetry events and 10,000 alerts | 320 MiB |
+| ECS file and forward feed queues | 8192 telemetry events and 1024 alerts each | 128 MiB together |
+| Events between the stages, detection queue, a store batch | 6144 events | 138 MiB |
+| File changes for the integrity worker | 16,384 | 163 MiB |
+| Process table | 65,536 processes | 116 MiB |
+
+That is 865 MiB of the unit's `MemoryMax` (1 GiB) if all of them are full of
+the largest records at once, which takes a stopped disk, a stopped integrity
+worker and a host that runs nothing but such commands. It is a sum of measured
+sizes, not a measurement of a daemon in that state. The rings add 9 MiB and
+the records held at start up to 1.5 times that; the rules and the database
+caches need the rest. When only the disk stops, on ordinary events, the store
+queue takes some 290 MB and each feed queue some 36 MB.
+
+An event that does not fit is dropped and counted as for a queue full by
+number. Alerts come first: queued telemetry makes room for them.
+
 ## Process details
 
 - **The daemon remembers 65,536 processes.** Executable, ancestor chain and
   tag origins of an event come from that table. Processes that ended make
-  room first, so a long-running one stays however many come and go. When
-  more than that are running, or were never seen to end because their exit
-  record was lost, the untagged one seen first goes, and tagged ones last.
+  room first, so a long-running one stays however many come and go. One
+  whose exit record was lost is found in `/proc` before a running one has to
+  go: at most once a second the table is compared with the processes that
+  run. When more than that are running, or came within that second, the
+  untagged one seen first goes, and tagged ones last.
   Later events of such a process, and of its children, can lack those
   fields. Tags and verdicts are the kernel's and stay right. Each eviction
   of this kind is counted in `pipeline.live_evicted` and in the coverage
-  event's `userspace_drops.telemetry` (`degraded`).
+  event's `userspace_drops.telemetry` (`degraded`). A process that ended and
+  made room is not counted, although a child that is still running then lacks
+  its ancestors: a daemon that forked twice has such a parent on every host,
+  and coverage would never be `ok`.
+- **A parent is confirmed before it is believed.** When the exit record of a
+  process was lost and its pid is in use again, the start time in `/proc`
+  tells the two apart. At most 1000 parents a second are looked up; past that
+  rate the parent on record is taken as it is.
 
 ## ECS feed
 
@@ -2004,17 +2039,22 @@ A failed sentinel raises `tamper: trace_view_filtered` or
   `dropped_full`. Drop counters alone never change the exit code. While
   the feed is closed the store, the hooks and the heartbeat keep running,
   and `status` keeps exiting 1 until a write succeeds again.
-- **A write that does not return stops that feed only.** On a frozen file
-  system, or a disk or mount that hangs, the ECS file and the forward feed
-  each wait on a thread of their own, behind a queue of 8192 events and room
-  for 1024 alerts more. A slow disk still holds the pipeline back, so that a
-  backlog arrives whole; once the queue is full and one write has taken 2 s,
-  new events are dropped from that feed and counted in its `dropped_queue`
-  (coverage `degraded`). `status` says `STUCK` and exits 1. What is queued is
-  written when the write returns. A stop waits for that too: if the service
-  manager kills the daemon first, the queue is lost and not counted. The event
-  store has its own queue and limits. With the default paths it shares
-  `/var` with the ECS file, so a freeze there stops both.
+- **A feed that does not keep up stops alone.** On a frozen file system, or a
+  disk or mount that hangs or crawls, the ECS file and the forward feed each
+  wait on a thread of their own, behind a queue of 8192 events and room for
+  1024 alerts more ([memory](#memory-of-the-queues)). A full queue holds the
+  pipeline back at first, so that a backlog arrives whole. Once one write has
+  taken 2 s, or the oldest event in the queue has waited 10 s, events are
+  dropped from that feed instead, telemetry before alerts, and counted in its
+  `dropped_queue` (coverage `degraded`); lost coverage events are counted in
+  `dropped_coverage`. `status` says `STUCK` and exits 1, until the write
+  returns or a feed that was too slow has worked off half its queue. What is
+  queued is written then. A stop writes the queue too, as long as no write
+  takes 2 s; else what is queued is counted, logged as lost and given up. The
+  event store has its own queue and limits. With the default paths it shares
+  `/var` with the ECS file, so a freeze there stops both. A daemon that starts
+  while the file system is frozen waits for it as a whole: it opens the feeds'
+  files before the pipeline runs.
 
 ## Login user (`user.audit`)
 
