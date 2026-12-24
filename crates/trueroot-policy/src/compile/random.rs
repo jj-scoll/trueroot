@@ -203,6 +203,25 @@ impl Tree {
         self.add(path, to.is_dir(), uid);
     }
 
+    /// More names for files of the users, each in another directory of theirs.
+    fn second_names(&mut self, r: &mut Random) {
+        for uid in [V, W] {
+            let own = self
+                .paths
+                .iter()
+                .filter(|(p, _)| !p.is_symlink() && self.owners.uid(p) == uid);
+            let (dirs, files): (Vec<_>, Vec<_>) = own.cloned().partition(|(_, is_dir)| *is_dir);
+            for (file, _) in files {
+                let path = r.pick(&dirs).0.join(file.file_name().unwrap());
+                if path.symlink_metadata().is_err() {
+                    let _ = write!(self.log, "\n{uid} {} = {}", path.display(), file.display());
+                    fs::hard_link(file, &path).unwrap();
+                    self.paths.push((path, false));
+                }
+            }
+        }
+    }
+
     /// A user's own links to files and directories of theirs further down.
     fn own_links(&mut self, r: &mut Random) {
         let (at, uid) = *r.pick(&[("srv/v", V), ("srv/w", W), ("home/v", V)]);
@@ -783,9 +802,11 @@ fn slow(policy: &Policy, r: &FsResolver, bounds: Bounds) -> Option<Model> {
     let (file_claims, name_claims) = (slow.files(), slow.names());
     let (mut objs, mut names) = (settle(&file_claims), settle(&name_claims));
     let mut excluded: Rows<InodeKey> = Rows::new();
+    let in_other = |c: &Claim<_>| holder(&c.found.dirs, &dirs).is_some_and(|h| h.0 != c.cid);
+    let of_others = out_of.iter().filter(|c| in_other(c));
+    let of_others: BTreeSet<_> = of_others.map(|c| (c.key, c.cid)).collect();
     for c in out_of {
-        let kept = holder(&c.found.dirs, &dirs).map(|h| h.0);
-        if objs.contains_key(&c.key) || kept.is_some_and(|k| k != c.cid) {
+        if objs.contains_key(&c.key) || of_others.contains(&(c.key, c.cid)) {
             continue;
         }
         let claims = excluded.entry(c.key).or_default();
@@ -1067,16 +1088,18 @@ impl Case {
             };
             counts.guarded += 1;
             counts.contested += usize::from(self.contested(&on, cid, is));
-            if is.whole.guard(&on).is_some_and(|g| g.0 == cid) {
+            let now = is.whole.guard(&on);
+            if now.is_some_and(|g| g.0 == cid) {
                 continue;
             }
-            if by.is_some() && self.named_elsewhere(&on, cid, was) {
+            // By that name another class can get it, but not none.
+            if now.is_some() && by.is_some() && self.named_elsewhere(&on, cid, was) {
                 counts.named_elsewhere += 1;
             } else if !self.permitted(&on, cid, by, was, is) {
                 let key_of = |p: &PathBuf| fsid::inode_key_for(p).unwrap();
                 let at = |key| self.tree.paths.iter().find(|p| key_of(&p.0) == key);
                 let (at_dir, by) = (at(on.dirs()[0]), by.and_then(at));
-                let now = is.whole.guard(&on).map(|(cid, by)| (cid, by.and_then(at)));
+                let now = now.map(|(cid, by)| (cid, by.and_then(at)));
                 self.fail(&format!(
                     "{on:?} in {at_dir:?} was in {cid} by {by:?}, now {now:?}"
                 ));
@@ -1127,7 +1150,9 @@ impl Case {
             if !lost(key) || others || *rank == Rank::Excluded {
                 continue;
             }
-            if !is.contains_key(key) {
+            // The row of a class that excludes the file is not one that holds it.
+            let held = is.get(key).is_some_and(|c| c[0].rank != Rank::Excluded);
+            if !held {
                 let claims = claims.iter().filter(|c| c.key == *key);
                 let (stay, give_way): (Vec<_>, Vec<_>) = claims.partition(|c| c.grade.1);
                 let classes: BTreeSet<_> = stay.iter().map(|c| c.cid).collect();
@@ -1194,6 +1219,9 @@ fn each_case(cases: u64, check: impl Fn(&Case, &Now, &Now, &mut Counts)) -> Coun
         for _ in 0..20 + r.below(40) {
             let uid = *r.pick(&[0, V, V, V, W]);
             tree.act(&mut r, uid);
+        }
+        if seed % 8 == 6 {
+            tree.second_names(&mut r);
         }
         let src = random_policy(&mut r, tree.top(), nested);
         let Ok(policy) = crate::parse(&src) else {
@@ -1364,5 +1392,44 @@ fn a_directory_linked_by_others_gives_an_excluded_file_no_name() {
     tree.link(by_others, &apart, OTHER);
     assert_eq!(row(&tree), Some(CLASS_EXCLUDED));
     tree.link(own, &apart, W);
+    assert_eq!(row(&tree), None);
+}
+
+/// The class of such a directory excludes no file that has another name, which
+/// may be in a directory of another class.
+#[test]
+fn a_directory_linked_by_others_excludes_no_second_name() {
+    let mut tree = Tree::new();
+    let at = |path: &str| tree.top().join(path);
+    let (dir, second) = (at("srv/w/d"), at("srv/w/up"));
+    let (file, link) = (at("srv/w/d/key"), at("srv/a/app"));
+    for dir in [&dir, &second] {
+        fs::create_dir(dir).unwrap();
+        tree.add(dir.clone(), true, W);
+    }
+    fs::write(&file, "").unwrap();
+    tree.add(file.clone(), false, W);
+    fs::hard_link(&file, second.join("key")).unwrap();
+    let class = |id: &str, dirs: &str, exclude: &str| {
+        let top = tree.top().display();
+        format!(
+            "[[object_class]]\nid = \"{id}\"\nhooks = [\"write\"]\n\
+             paths = [\"{top}/{dirs}\"]\nexclude = [{exclude}]\n"
+        )
+    };
+    let (a, c) = (
+        class("a", "srv/w/d/", ""),
+        class("c", "srv/a/*/", "\"key\""),
+    );
+    let policy = crate::parse(&format!("version = 2\n{a}{c}")).unwrap();
+    let key = fsid::inode_key_for(&file).unwrap();
+    let row = |tree: &Tree| {
+        let bounds = [OBJ_CLASS, DIR_CLASS, NAMED];
+        let c = compile_to(&policy, &tree.resolver(), &SelfPaths::default(), bounds);
+        let rows = c.unwrap().obj_class;
+        rows.iter().find(|e| e.0 == key).map(|e| e.1)
+    };
+    assert_eq!(row(&tree), None);
+    tree.link(link, &second, OTHER);
     assert_eq!(row(&tree), None);
 }

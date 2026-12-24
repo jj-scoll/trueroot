@@ -5912,6 +5912,26 @@ fn excluded_files_share_the_rows_members_leave() {
     assert_eq!(c, compile(&parse_ok(&src), &r).unwrap());
 }
 
+/// A file with two names is not excluded if one of them is in a directory of
+/// another class, whichever the search finds first.
+#[test]
+fn a_name_in_another_class_keeps_a_file_from_being_excluded() {
+    let t = tempfile::tempdir().unwrap();
+    let at = |name: &str| t.path().join(name);
+    for dir in ["v/app", "srv/d"] {
+        std::fs::create_dir_all(at(dir)).unwrap();
+    }
+    std::fs::write(at("v/app/key"), "").unwrap();
+    std::fs::hard_link(at("v/app/key"), at("srv/d/key")).unwrap();
+    let app = class2("a", "hooks = [\"write\"]", &quote(t.path(), "/v/app/"), "");
+    let dirs = format!("\"~/**\", {}", quote(t.path(), "/srv/d/"));
+    let both = class2("c", "hooks = [\"write\"]", &dirs, "exclude = [\"key\"]");
+    let r = FsResolver::new(vec![at("v")]).unwrap();
+    let c = compile(&parse_ok(&format!("version = 2\n{app}{both}")), &r).unwrap();
+    assert_eq!(obj_class_of(&c, key_of(&at("v/app/key"))), None);
+    assert_eq!(guard_of(&c, &at("v/app/key")), Some("a"));
+}
+
 /// A link makes a second name of an excluded file only within its home.
 #[test]
 fn a_link_counts_as_a_name_only_in_its_own_home() {

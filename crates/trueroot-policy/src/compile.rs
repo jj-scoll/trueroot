@@ -633,7 +633,9 @@ impl FsResolver {
         homes.map(|h| (self.canonical(h), h.as_path())).collect()
     }
 
-    /// The files `excluded` matches among the children of `globs`.
+    /// The files `excluded` matches among the children of `globs`. In a
+    /// directory that only a link of someone else leads to, not one that has
+    /// other names: they may be in a directory of another class.
     fn excluded_names(
         &self,
         globs: &[(String, u32)],
@@ -641,9 +643,11 @@ impl FsResolver {
         max: usize,
     ) -> Held<'_> {
         let mut held = Held::new(max);
-        self.each_child(globs, excluded, |path, at, kind, out, _| {
+        let only_name = |at: &Path| fs::symlink_metadata(at).is_ok_and(|m| m.nlink() == 1);
+        self.each_child(globs, excluded, |path, at, kind, out, own_dir| {
             if kind.is_file()
                 && out
+                && (own_dir || only_name(at))
                 && let Some(found) = self.listed(at)
             {
                 let home = self.home_of(&path);
@@ -1890,12 +1894,16 @@ fn compile_to(
     // An exclude takes a file out of its own class only: one whose walk
     // reaches another class's directory first (the self class's state
     // directory under a user's `/var/lib/**`) stays in that class.
-    // `CLASS_EXCLUDED` would end the kernel's lookup before the walk.
+    // `CLASS_EXCLUDED` would end the kernel's lookup before the walk. That goes
+    // for each of its paths: a hard link can be in another directory.
     let mut members: BTreeMap<InodeKey, Row<()>> = non_members
         .rows
         .into_iter()
         .flat_map(|((key, _), rows)| rows.into_iter().map(move |row| (key, row)))
-        .filter(|(_, row)| holder(row.found()).is_none_or(|c| c == row.cid))
+        .filter(|(_, row)| {
+            let mut holders = row.ways.iter().filter_map(|way| holder(&way.best.found));
+            holders.all(|cid| cid == row.cid)
+        })
         .collect();
     // A file a class owns is in that class, whatever another one excludes.
     members.extend(objs.owner);
