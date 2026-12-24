@@ -2102,9 +2102,10 @@ fn persist_repo_files_by_lineage(ctx: &Ctx) -> Result<()> {
 /// it as two files, `/usr/bin/git` and `/usr/lib/git-core/git`, and `git
 /// worktree add` checks files out with the second. In an agent's and an
 /// install's session a `git worktree add` of a repository that tracks files
-/// of both classes, and a `git config`, leave no record; a shell's write of
-/// the same file still does. A control daemon that does not except the
-/// second file proves that it writes them on this leg.
+/// of both classes, and a `git config`, are recorded as excepted and as
+/// nothing else; a shell's write of the same file is a match. A control
+/// daemon that does not except the second file proves that it writes them on
+/// this leg.
 fn persist_repo_files_except_git(ctx: &Ctx) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
     const GIT_CORE: &str = "/usr/lib/git-core/git";
@@ -2172,7 +2173,22 @@ fn persist_repo_files_except_git(ctx: &Ctx) -> Result<()> {
         }
         super::policy::agent_opens_canary(ctx)?;
         let all = ctx.events_matching(on_repo_file);
-        ensure!(all.is_empty(), "git was recorded:\n{}", show_all(&all));
+        for (_, who) in sessions {
+            for class in ["persist.repo-tools", "persist.repo-settings"] {
+                let id = format!("{class}.{who}");
+                ensure!(
+                    all.iter().any(|e| rule_id(e) == Some(id.as_str())),
+                    "no {id} record of git:\n{}",
+                    show_all(&all)
+                );
+            }
+        }
+        ensure!(
+            all.iter()
+                .all(|e| effective(e) == Some(Effective::Excepted)),
+            "git was not excepted:\n{}",
+            show_all(&all)
+        );
         for (shell, who) in sessions {
             let script = format!("sh -c 'echo b > {REPOS}/{who}/.mcp.json' & wait $!");
             let (_, code, err) = sh_in(shell, &script)?;
@@ -2180,7 +2196,11 @@ fn persist_repo_files_except_git(ctx: &Ctx) -> Result<()> {
         }
         super::policy::agent_opens_canary(ctx)?;
         let all = ctx.events_matching(on_repo_file);
-        let ids: Vec<_> = all.iter().filter_map(rule_id).collect();
+        let ids: Vec<_> = all
+            .iter()
+            .filter(|e| effective(e) != Some(Effective::Excepted))
+            .filter_map(rule_id)
+            .collect();
         ensure!(
             ids == ["persist.repo-tools.agent", "persist.repo-tools.install"],
             "want one record per shell's write, got:\n{}",
@@ -2322,7 +2342,8 @@ fn cred_system_by_lineage(ctx: &Ctx) -> Result<()> {
     println!("control: {}", show(&e));
     super::policy::end(d)?;
 
-    // Shipped: sudo is excepted; the agent's cat after it still records.
+    // Shipped: sudo's read is recorded as excepted; the agent's cat after it
+    // is a match.
     let d = begin_with(ctx, "", None, &[])?;
     let (_, code, err) = sh_in(AGENT, "sudo -n true")?;
     ensure!(code == 0, "shipped: sudo -n true exited {code}: {err}");
@@ -2335,8 +2356,11 @@ fn cred_system_by_lineage(ctx: &Ctx) -> Result<()> {
     .context("shipped: no record of the agent's cat after sudo")?;
     let sudo = ctx.events_matching(is_sudo);
     ensure!(
-        sudo.is_empty(),
-        "shipped: sudo's read was recorded: {}",
+        !sudo.is_empty()
+            && sudo
+                .iter()
+                .all(|e| effective(e) == Some(Effective::Excepted)),
+        "shipped: sudo's read, want it recorded as excepted: {}",
         sudo.iter().map(show).collect::<Vec<_>>().join("\n")
     );
 
