@@ -356,7 +356,18 @@ pub fn hash_path(
     bucket: &mut TokenBucket,
     md5: bool,
 ) -> HashOutcome {
-    hash_file(path, expect, max_bytes, bucket, md5, &mut |_| {})
+    hash_file(path, expect, max_bytes, bucket, md5, &mut |_| {
+        #[cfg(test)]
+        AFTER_READ.with_borrow_mut(|f| f.iter_mut().for_each(|f| f()));
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Called by [`hash_path`] on this thread after each read of a file: the
+    /// worker's tests change the file there.
+    pub(super) static AFTER_READ: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// [`hash_path`] with a hook called after each read and before the second
