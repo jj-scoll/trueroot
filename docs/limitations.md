@@ -2454,7 +2454,8 @@ File integrity (W3) is off unless `fim_enabled = true`.
 - **A file its rpm package says not to verify is not compared.** With
   `%verify(not filedigest)` a package says that the content changes after the
   install, and `rpm -V` skips it. New content there counts as owned with no
-  checksum: accepted from a package manager, a finding from anyone else.
+  checksum to compare: accepted from a package manager, a finding from anyone
+  else.
 - **Kernel capture, as measured (K-F1 corpus).** On debian12, alma9 and
   ubuntu2404 each of 20 ways to change a file (write, truncate, mmap,
   rename over, link, symlink, unlink, chmod, chown, setxattr, removexattr,
