@@ -1005,6 +1005,13 @@ fn policy_alert_survives_full_queue(ctx: &Ctx) -> Result<()> {
         "want no alert dropped at the queue: pipeline {}",
         s["pipeline"]
     );
+    // The feed's rate limit could have dropped the agent's exec as well, and
+    // then its absence above says nothing about the queue.
+    ensure!(
+        s["pipeline"]["ecs"]["dropped_rate"].as_u64() == Some(0),
+        "the ECS file's rate limit dropped events: pipeline {}",
+        s["pipeline"]
+    );
     let all = ctx.events_matching(on_canary);
     ensure!(
         all.len() == 1,
@@ -1018,6 +1025,9 @@ fn policy_alert_survives_full_queue(ctx: &Ctx) -> Result<()> {
 /// More opens than the reader has room for behind a full queue: 1 MiB, or
 /// 1,092 policy matches of 960 bytes.
 const OPENS_PAST_ROOM: usize = 1500;
+/// How many of them must be delivered at least: a little under the 1,092, in
+/// case the record grows.
+const DELIVERED_AT_LEAST: usize = 1000;
 
 /// Alerts past the room behind a full queue are lost, and reported as lost
 /// alerts, not as telemetry: every open is either delivered or counted.
@@ -1045,9 +1055,9 @@ fn alerts_past_the_queue_room_are_counted(ctx: &Ctx) -> Result<()> {
     };
     println!("{OPENS_PAST_ROOM} opens: {reported} reported, {lost} dropped at the queue");
     ensure!(
-        reported > 0 && lost > 0 && reported + lost as usize == OPENS_PAST_ROOM,
-        "want every open reported or counted, and some of each: {reported} reported, {lost} \
-         counted of {OPENS_PAST_ROOM}; pipeline {}",
+        reported >= DELIVERED_AT_LEAST && lost > 0 && reported + lost as usize == OPENS_PAST_ROOM,
+        "want every open reported or counted, at least {DELIVERED_AT_LEAST} reported and some \
+         counted: {reported} reported, {lost} counted of {OPENS_PAST_ROOM}; pipeline {}",
         s["pipeline"]
     );
     ensure!(
