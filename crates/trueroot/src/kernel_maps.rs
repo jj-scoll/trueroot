@@ -418,9 +418,9 @@ fn read_ring<'a>(
 
 /// The thread that drains `EVENTS` into the pipeline.
 ///
-/// It never waits for the pipeline: a full queue counts a `queue_drops` and
-/// drops the record rather than stall the ring (which would make the kernel
-/// drop instead, uncounted per kind). Held until the queue has room are only
+/// It never waits for the pipeline, which would stall the ring and make the
+/// kernel drop instead, uncounted per kind. When the queue is full, telemetry
+/// is dropped and counted in `queue_drops`. Held until there is room are only
 /// the backlog found at the start, bounded by the ring's size, and the
 /// kernel's alerts, bounded by [`ALERT_ROOM`] ([`Feed`]). Only a stop waits
 /// for room ([`Feed::finish`]). A disconnected pipeline is fatal: the reader

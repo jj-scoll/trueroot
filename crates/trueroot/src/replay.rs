@@ -734,7 +734,8 @@ pub struct CoveragePoint {
     pub watched: Vec<String>,
     /// `kernel_drops.policy_match`: match records the ring buffer refused.
     pub kernel_lost: u64,
-    /// `userspace_drops.alerts`: alerts the store's queue refused.
+    /// `userspace_drops.alerts`: alerts the pipeline queue had no room for,
+    /// or the store's queue refused.
     pub userspace_lost: u64,
     pub store_degraded: bool,
     /// The tier was T2: below it no file hook runs and nothing is recorded.
@@ -765,10 +766,12 @@ pub struct CoveragePoint {
 ///   without storage of its own has no tags;
 /// - `telemetry`, less `detection.unevaluated` (exec events detection did
 ///   not evaluate, which are in it and never on the way to the store):
-///   events the daemon dropped; a full queue drops a ring record of any
-///   kind (`kernel_maps.rs`), a match among them. What is left still holds
-///   lines the ECS file refused and process telemetry the store refused,
-///   neither a match, which no field of the event tells apart.
+///   events the daemon dropped; a ring record the decoder could not read is
+///   of any kind, a match among them, and so is what a full queue dropped
+///   under a daemon from before `pipeline.queue_dropped_alerts`. What is
+///   left still holds lines the ECS file refused and telemetry a full queue
+///   or the store refused, none of it a match, which no field of the event
+///   tells apart.
 ///
 /// Not here: `dir_walk_truncated` (a file below the walk's bound is in no
 /// class when the kernel denies as well, and the counter rises on every
@@ -854,7 +857,8 @@ pub struct Evidence {
     pub gaps: Vec<Gap>,
     /// Match records the kernel counted as dropped between reports.
     pub kernel_lost: u64,
-    /// Alerts the store's queue refused between reports.
+    /// Alerts the pipeline queue had no room for, or the store's queue
+    /// refused, between reports.
     pub userspace_lost: u64,
     /// Reports written while the store was degraded.
     pub store_degraded_reports: u64,
