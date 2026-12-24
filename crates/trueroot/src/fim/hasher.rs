@@ -265,6 +265,9 @@ pub enum HashOutcome {
     InodeChanged(Meta),
     /// Size or times changed during the read, twice.
     ChangedWhileHashing,
+    /// Changed at every read for so long that its metadata has to do, or
+    /// busy and too large to read before it is quiet.
+    Unread(Meta),
     Unreadable(String),
     /// A symlink: its target string, never its target's content.
     Symlink {
