@@ -2737,13 +2737,42 @@ fn pin_fs_id(root: &Path) -> Option<trueroot_common::SelfId> {
 /// tgid, from which on a move updates them in the kernel. The guard also
 /// recognises the self-test's helper, our child, by its parent's tgid.
 fn write_identity(ebpf: &mut Ebpf) -> Result<(), LoadError> {
-    let mut cgroups = crate::cgroup::own_ids().into_iter();
-    for level in 0..DAEMON_CGROUP_LEVELS {
-        let id = cgroups.next().unwrap_or(0);
-        set_slot(ebpf, maps::DAEMON_CGROUP, level, id)?;
-    }
     let tgid = u64::from(std::process::id());
+    level_cgroups(crate::cgroup::own_ids, |ids| {
+        let mut ids = ids.iter().copied();
+        for level in 0..DAEMON_CGROUP_LEVELS {
+            set_slot(ebpf, maps::DAEMON_CGROUP, level, ids.next().unwrap_or(0))?;
+        }
+        set_config(ebpf, config_idx::DAEMON_TGID, tgid)
+    })?;
+    // Also when its cgroups could not be read.
     set_config(ebpf, config_idx::DAEMON_TGID, tgid)
+}
+
+/// Writes the daemon's cgroups until they are still the same after that: a
+/// move meanwhile was before the kernel knew the daemon, or its update is
+/// written over. When they cannot be read, what the kernel has stays.
+fn level_cgroups(
+    mut own: impl FnMut() -> io::Result<Vec<u64>>,
+    mut write: impl FnMut(&[u64]) -> Result<(), LoadError>,
+) -> Result<(), LoadError> {
+    let mut written = None;
+    loop {
+        let now = match own() {
+            Ok(now) => now,
+            Err(e) => {
+                log::warn!(
+                    "the daemon's cgroups cannot be read, so the guard may not know them: {e}"
+                );
+                return Ok(());
+            }
+        };
+        if written.as_ref() == Some(&now) {
+            return Ok(());
+        }
+        write(&now)?;
+        written = Some(now);
+    }
 }
 
 /// Zeroes `CONFIG[DAEMON_TGID]` at a clean exit: the links stay attached,
@@ -2771,6 +2800,31 @@ fn selftest_word(s: Option<bool>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A move after the cgroups were read: the kernel writes the new one, and
+    /// the daemon the old one over it.
+    #[test]
+    fn a_move_while_the_cgroups_are_written_is_followed() {
+        let (at, slot) = (std::cell::Cell::new(1), std::cell::Cell::new(0));
+        let mut to = vec![3, 2];
+        let own = || Ok(vec![at.get()]);
+        level_cgroups(own, |ids| {
+            if let Some(next) = to.pop() {
+                at.set(next);
+                slot.set(next);
+            }
+            slot.set(ids[0]);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!((at.get(), slot.get()), (3, 3));
+    }
+
+    #[test]
+    fn cgroups_that_cannot_be_read_leave_what_is_there() {
+        let own = || Err(io::Error::from_raw_os_error(libc::EMFILE));
+        level_cgroups(own, |ids| panic!("{ids:?} written")).unwrap();
+    }
 
     /// Item 8 E: the functions the kernel lists in `enabled_functions` for
     /// the attached hooks. An LSM hook sits on `bpf_lsm_<hook>` whatever
