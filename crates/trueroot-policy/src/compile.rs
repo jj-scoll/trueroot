@@ -1,6 +1,6 @@
 //! Resolve a policy against the filesystem and lower it to map entries.
 
-use std::cmp::{Ordering, Reverse};
+use std::cmp::Reverse;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
@@ -43,6 +43,9 @@ const SELF_ROWS: usize = 16;
 const OBJ_CLASS: (&str, usize) = ("OBJ_CLASS", OBJ_CLASS_MAX);
 const DIR_CLASS: (&str, usize) = ("DIR_CLASS", DIR_CLASS_MAX);
 const NAMED: (&str, usize) = ("NAMED", NAMED_MAX);
+
+/// How many rows those maps hold, in that order.
+type Bounds = [(&'static str, usize); 3];
 
 /// Who decides what a path leads to, the least to be trusted first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -98,24 +101,77 @@ impl Found {
     }
 }
 
+/// How good a claim a path gives its class to what it leads to; the larger the
+/// better. More than one path can lead to an object, and users can add to
+/// them, so each path has its grade before any is dropped, and the best one
+/// decides for the object. Then another path can only improve a claim.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Grade {
+    route: Route,
+    /// It does not give way to a directory of another class.
+    stays: bool,
+    /// No link is on it, or only links by the owner of what it leads to, which
+    /// is not root's.
+    own: bool,
+}
+
+impl Grade {
+    fn new(found: &Found, stays: bool) -> Self {
+        let own = |link: &LinkInfo| link.own && !link.to_roots;
+        Self {
+            route: found.route,
+            stays,
+            own: found.link.as_ref().is_none_or(own),
+        }
+    }
+
+    /// How far to trust the depth of a directory entry. A user's own link to
+    /// their own directory says as much as the directory's own path; the link
+    /// of someone else does not make an entry deeper.
+    fn of_depth(self) -> (Route, bool) {
+        match self.route {
+            Route::Link if self.stays && self.own => (Route::InPlace, true),
+            route => (route, self.stays),
+        }
+    }
+}
+
+/// What a search returns of the paths that others than root can add to.
+pub struct Hold<'a> {
+    /// How many objects for each home; the rest is counted.
+    pub max: usize,
+    /// Of the paths to one object the best is returned.
+    pub grade: &'a dyn Fn(&Found) -> Grade,
+}
+
+impl Hold<'_> {
+    /// The first `max`, with no regard to other classes.
+    pub fn first(max: usize) -> Self {
+        Self {
+            max,
+            grade: &|found| Grade::new(found, true),
+        }
+    }
+}
+
 /// Turns patterns and executable names into inode keys.
 pub trait Resolver {
     /// Every object `globs` match, minus those `exclude` matches.
-    fn paths(&self, globs: &[String], exclude: &[String]) -> Matches;
+    fn paths(&self, globs: &[String], exclude: &[String], hold: &Hold) -> Matches;
     /// The directories `globs` match. `compile` passes globs that end in `/`.
     /// Defaults to none, for resolvers that predate version 2.
-    fn dirs(&self, _globs: &[String]) -> Matches {
+    fn dirs(&self, _globs: &[String], _hold: &Hold) -> Matches {
         Matches::default()
     }
     /// As `dirs`, those `glob` matches that hold no file `name`, and how many
     /// more there are.
-    fn dirs_without(&self, glob: &str, name: &str) -> (Vec<Found>, usize) {
+    fn dirs_without(&self, glob: &str, name: &str, hold: &Hold) -> (Vec<Found>, usize) {
         let Matches {
             mut objects, more, ..
-        } = self.dirs(&[glob.to_string()]);
+        } = self.dirs(&[glob.to_string()], hold);
         objects.retain(|dir| {
             let file = Pattern::escape(&dir.path.join(name).to_string_lossy());
-            self.paths(&[file], &[]).objects.is_empty()
+            self.paths(&[file], &[], &Hold::first(1)).objects.is_empty()
         });
         (objects, more)
     }
@@ -186,6 +242,9 @@ pub struct Matches {
 pub struct FsResolver {
     pub homes: Vec<PathBuf>,
     mounts: Mounts,
+    /// Whose the files are: a test cannot make those of a second user.
+    #[cfg(test)]
+    owners: Option<random::Owners>,
 }
 
 /// Where a bare `except_openers` name is looked up. Each directory that holds
@@ -256,7 +315,12 @@ impl FsResolver {
 
     /// A resolver for `homes` keyed against an already-read mount table.
     pub fn with_mounts(homes: Vec<PathBuf>, mounts: Mounts) -> Self {
-        Self { homes, mounts }
+        Self {
+            homes,
+            mounts,
+            #[cfg(test)]
+            owners: None,
+        }
     }
 
     /// Homes per [`homes_from_passwd`].
@@ -291,7 +355,7 @@ impl FsResolver {
     /// resolved by the kernel and counts as a link of someone else's: the
     /// object is found, and gives way to every other class that holds it.
     fn look_up(&self, path: &Path) -> Option<(Handle, Found)> {
-        self.follow(path).or_else(|| {
+        let found = self.follow(path).or_else(|| {
             let (at, found) = self.follow(&Handle::follow(path).ok()?.path().ok()?)?;
             let link = LinkInfo {
                 dirs: Vec::new(),
@@ -305,7 +369,12 @@ impl FsResolver {
                 ..found
             };
             Some((at, found))
-        })
+        });
+        #[cfg(test)]
+        if let Some(owners) = &self.owners {
+            return found.map(|(at, found)| (at, owners.see(found)));
+        }
+        found
     }
 
     /// Goes along `path` one name at a time, each opened in the directory
@@ -444,18 +513,17 @@ impl FsResolver {
     /// are root's choice and follow links freely.
     ///
     /// What entries without a wildcard name and what is root's is all
-    /// returned. Of the rest it is the first `max` for each home (see
-    /// [`Held`]).
+    /// returned. Of the rest it is what `hold` says (see [`Held`]).
     fn search(
         &self,
         globs: &[String],
-        max: usize,
+        hold: &Hold,
         keep: &dyn Fn(&Path) -> bool,
         want: fn(&Handle) -> bool,
     ) -> Matches {
         let mut out = Matches::default();
         let mut seen = BTreeSet::new();
-        let mut held = Held::new(max);
+        let mut held = Held::new(hold.max);
         let mut escaped: BTreeMap<&Path, (PathBuf, usize)> = BTreeMap::new();
         let (literal, wild): (Vec<_>, Vec<_>) = globs.iter().partition(|g| is_literal(g));
         for glob in literal.iter().chain(&wild) {
@@ -491,7 +559,8 @@ impl FsResolver {
                         seen.insert(path);
                         out.objects.push(found);
                     } else {
-                        held.add(self.home_of(&path), found);
+                        let grade = (hold.grade)(&found);
+                        held.add(self.home_of(&path), grade, found);
                     }
                 });
             }
@@ -506,14 +575,39 @@ impl FsResolver {
     }
 
     /// Calls `f` for whatever is not a directory in the directories `globs`
-    /// name, each to its depth, with its path, that path without links, and
-    /// its type. Links to directories are not followed: the kernel's walk
-    /// goes up a file's own path.
-    fn each_child(&self, globs: &[(String, u32)], mut f: impl FnMut(PathBuf, &Path, FileType)) {
+    /// name, each to its depth, with its path, that path without links, its
+    /// type, whether `excluded` matches it, and whether the directory is there
+    /// without the links of others. Links to directories are not followed: the
+    /// kernel's walk goes up a file's own path.
+    ///
+    /// Where a link of someone else leads to the directory, `excluded` sees
+    /// the path without links: a link that others can add must not take the
+    /// files there out of the class.
+    fn each_child(
+        &self,
+        globs: &[(String, u32)],
+        excluded: &dyn Fn(&Path) -> bool,
+        mut f: impl FnMut(PathBuf, &Path, FileType, bool, bool),
+    ) {
+        let own = |dir: &Found| dir.link.as_ref().is_none_or(|link| link.own);
+        // Of the links to one directory its owner's comes first, also where
+        // `Grade::new` makes no difference.
+        let grade = |dir: &Found| Grade {
+            own: own(dir),
+            ..Grade::new(dir, true)
+        };
+        let hold = Hold {
+            max: DIR_CLASS_MAX,
+            grade: &grade,
+        };
         for (glob, depth) in globs {
-            for dir in self.dirs(std::slice::from_ref(glob)).objects {
+            for dir in self.dirs(std::slice::from_ref(glob), &hold).objects {
+                let own = own(&dir);
                 if let Some(at) = self.still_at(&dir) {
-                    children(&dir.path, &at, *depth, &mut f);
+                    children(&dir.path, &at, *depth, &mut |path, at, kind| {
+                        let out = excluded(if own { &path } else { at });
+                        f(path, at, kind, out, own);
+                    });
                 }
             }
         }
@@ -539,7 +633,9 @@ impl FsResolver {
         homes.map(|h| (self.canonical(h), h.as_path())).collect()
     }
 
-    /// The files `excluded` matches among the children of `globs`.
+    /// The files `excluded` matches among the children of `globs`. In a
+    /// directory that only a link of someone else leads to, not one that has
+    /// other names: they may be in a directory of another class.
     fn excluded_names(
         &self,
         globs: &[(String, u32)],
@@ -547,19 +643,24 @@ impl FsResolver {
         max: usize,
     ) -> Held<'_> {
         let mut held = Held::new(max);
-        self.each_child(globs, |path, at, kind| {
+        let only_name = |at: &Path| fs::symlink_metadata(at).is_ok_and(|m| m.nlink() == 1);
+        self.each_child(globs, excluded, |path, at, kind, out, own_dir| {
             if kind.is_file()
-                && excluded(&path)
+                && out
+                && (own_dir || only_name(at))
                 && let Some(found) = self.listed(at)
             {
-                held.add(self.home_of(&path), Found { path, ..found });
+                let home = self.home_of(&path);
+                held.add(home, Grade::new(&found, true), Found { path, ..found });
             }
         });
         held
     }
 
     /// Takes out of `held` each file that a child `excluded` does not match
-    /// leads to as well. A link does so only within its home.
+    /// leads to as well. A link does so only within its home, and only if no
+    /// one but the owner of the file made it. No child does so in a directory
+    /// that a link of someone else leads to.
     fn drop_other_names(
         &self,
         globs: &[(String, u32)],
@@ -575,8 +676,8 @@ impl FsResolver {
             );
             (to == self.home_of(path)).then(|| found.key(&self.mounts).ok())?
         };
-        self.each_child(globs, |path, at, kind| {
-            if excluded(&path) {
+        self.each_child(globs, excluded, |path, at, kind, out, own_dir| {
+            if out || !own_dir {
                 return;
             }
             let key = if kind.is_symlink() {
@@ -584,7 +685,13 @@ impl FsResolver {
             } else {
                 self.listed(at).map(|found| found.key)
             };
-            if let Some(key) = key {
+            let own = |key| {
+                let found = self.look_up(at).map(|(_, found)| found);
+                found.is_some_and(|f| f.key == key && f.link.is_none_or(|link| link.own))
+            };
+            if let Some(key) = key.filter(|key| held.holds(key))
+                && (!kind.is_symlink() || own(key))
+            {
                 held.remove(&key);
             }
         });
@@ -665,7 +772,7 @@ fn children(dir: &Path, at: &Path, depth: u32, f: &mut dyn FnMut(PathBuf, &Path,
     }
 }
 
-/// The first `max` files (or directories) of each home, by route, the best
+/// The first `max` files (or directories) of each home, by [`Grade`], the best
 /// first, and then by path. The rest is only counted, so that memory does not
 /// grow with the files.
 struct Held<'a> {
@@ -678,13 +785,13 @@ struct Held<'a> {
 /// Each key with its first path, and those in order.
 #[derive(Default)]
 struct Paths {
-    order: BTreeMap<(Reverse<Route>, PathBuf), InodeKey>,
-    found: BTreeMap<InodeKey, Found>,
+    order: BTreeMap<(Reverse<Grade>, PathBuf), InodeKey>,
+    found: BTreeMap<InodeKey, (Grade, Found)>,
 }
 
-/// Where `found` is in the order of [`Held`].
-fn place(found: &Found) -> (Reverse<Route>, PathBuf) {
-    (Reverse(found.route), found.path.clone())
+/// Where an object is in the order of [`Held`].
+fn place((grade, found): &(Grade, Found)) -> (Reverse<Grade>, PathBuf) {
+    (Reverse(*grade), found.path.clone())
 }
 
 impl<'a> Held<'a> {
@@ -696,23 +803,30 @@ impl<'a> Held<'a> {
         }
     }
 
-    fn add(&mut self, home: Option<&'a Path>, new: Found) {
+    fn add(&mut self, home: Option<&'a Path>, grade: Grade, new: Found) {
         let Paths { order, found } = self.homes.entry(home).or_default();
+        let (key, new) = (new.key, (grade, new));
         let at = place(&new);
-        if let Some(old) = found.get(&new.key).map(place) {
+        if let Some(old) = found.get(&key).map(place) {
             if old <= at {
                 return;
             }
             order.remove(&old);
         }
-        order.insert(at, new.key);
-        found.insert(new.key, new);
+        order.insert(at, key);
+        found.insert(key, new);
         if order.len() > self.max
             && let Some((_, last)) = order.pop_last()
         {
             found.remove(&last);
             self.more += 1;
         }
+    }
+
+    fn holds(&self, key: &InodeKey) -> bool {
+        self.homes
+            .values()
+            .any(|paths| paths.found.contains_key(key))
     }
 
     fn remove(&mut self, key: &InodeKey) {
@@ -724,28 +838,29 @@ impl<'a> Held<'a> {
     }
 
     fn into_objects(self) -> impl Iterator<Item = Found> {
-        self.homes.into_values().flat_map(|p| p.found.into_values())
+        let found = self.homes.into_values().flat_map(|p| p.found.into_values());
+        found.map(|(_, found)| found)
     }
 }
 
 impl Resolver for FsResolver {
-    fn paths(&self, globs: &[String], exclude: &[String]) -> Matches {
+    fn paths(&self, globs: &[String], exclude: &[String], hold: &Hold) -> Matches {
         let excluded = self.excluder(exclude);
-        self.search(globs, OBJ_CLASS_MAX, &|p| !excluded(p), Handle::is_file)
+        self.search(globs, hold, &|p| !excluded(p), Handle::is_file)
     }
 
-    fn dirs(&self, globs: &[String]) -> Matches {
-        self.search(globs, DIR_CLASS_MAX, &|_| true, Handle::is_dir)
+    fn dirs(&self, globs: &[String], hold: &Hold) -> Matches {
+        self.search(globs, hold, &|_| true, Handle::is_dir)
     }
 
     /// Bounded by the names there is room for, not by the directories: the
     /// first ones may all hold the file.
-    fn dirs_without(&self, glob: &str, name: &str) -> (Vec<Found>, usize) {
+    fn dirs_without(&self, glob: &str, name: &str, hold: &Hold) -> (Vec<Found>, usize) {
         let absent = |dir: &Path| {
             !Handle::follow(&dir.join(name))
                 .is_ok_and(|f| f.is_file() && f.key(&self.mounts).is_ok())
         };
-        let found = self.search(&[glob.to_string()], NAMED_MAX, &absent, Handle::is_dir);
+        let found = self.search(&[glob.to_string()], hold, &absent, Handle::is_dir);
         (found.objects, found.more)
     }
 
@@ -765,6 +880,10 @@ impl Resolver for FsResolver {
     /// else, with no link among them or at `path` (whose target could be
     /// anyone's).
     fn root_only(&self, path: &Path) -> bool {
+        #[cfg(test)]
+        if let Some(owners) = &self.owners {
+            return owners.root_only(path);
+        }
         // Without a trailing slash, which would follow the link.
         let path = path.components().as_path();
         !path.is_symlink()
@@ -965,7 +1084,7 @@ pub struct SelfPaths {
 }
 
 /// Which rows stay when a map cannot hold them all, first to last.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Rank {
     /// The self class.
     Daemon,
@@ -992,25 +1111,38 @@ struct Way<'a> {
     home: Option<&'a Path>,
     /// Its place among the rows of `home`, by the path that has the best.
     place: Place,
-    /// By the path with the best [`Route`], which need not be the same one.
-    found: Found,
+    /// By the path with the best [`Grade`], which need not be the same one.
+    best: Judged,
 }
 
 /// The order of the rows of one home in [`fit`].
-type Place = (Rank, Reverse<Route>, PathBuf);
+type Place = (Rank, Reverse<Grade>, PathBuf);
+
+/// A path with what [`Judge`] says of it.
+struct Judged {
+    found: Found,
+    grade: Grade,
+    /// The other class with a directory that covers what it leads to. The path
+    /// gives way to it unless the grade says that it stays.
+    covered: Option<u32>,
+}
 
 impl<'a, V> Row<'a, V> {
-    fn new(cid: u32, value: V, rank: Rank, home: Option<&'a Path>, found: Found) -> Self {
-        let place = (rank, Reverse(found.route), found.path.clone());
-        let ways = vec![Way { home, place, found }];
+    fn new(cid: u32, value: V, rank: Rank, home: Option<&'a Path>, best: Judged) -> Self {
+        let place = (rank, Reverse(best.grade), best.found.path.clone());
+        let ways = vec![Way { home, place, best }];
         Self { cid, value, ways }
     }
 
-    /// The first of the ways with the best route.
-    fn found(&self) -> &Found {
-        let ways = self.ways.iter().map(|way| &way.found);
-        ways.min_by_key(|found| Reverse(found.route))
+    /// The first of the ways with the best grade.
+    fn best(&self) -> &Judged {
+        let ways = self.ways.iter().map(|way| &way.best);
+        ways.min_by_key(|best| Reverse(best.grade))
             .expect("a row has a way")
+    }
+
+    fn found(&self) -> &Found {
+        &self.best().found
     }
 
     fn rank(&self) -> Rank {
@@ -1018,16 +1150,15 @@ impl<'a, V> Row<'a, V> {
         ranks.min().expect("a row has a way")
     }
 
-    /// Adds the ways of `other`, of the same class and object.
+    /// Adds the ways of `other`, of the same class and object. The `value` is
+    /// that of the better one, by [`Grade::of_depth`]; of equal ones, the
+    /// larger.
     fn merge(&mut self, other: Self)
     where
-        V: Ord,
+        V: Ord + Copy,
     {
-        match other.found().route.cmp(&self.found().route) {
-            Ordering::Greater => self.value = other.value,
-            Ordering::Equal if other.value > self.value => self.value = other.value,
-            _ => {}
-        }
+        let value = |row: &Self| (row.best().grade.of_depth(), row.value);
+        self.value = value(self).max(value(&other)).1;
         for new in other.ways {
             match self.ways.binary_search_by_key(&new.home, |way| way.home) {
                 Err(at) => self.ways.insert(at, new),
@@ -1036,8 +1167,8 @@ impl<'a, V> Row<'a, V> {
                     if new.place < old.place {
                         old.place = new.place;
                     }
-                    if new.found.route > old.found.route {
-                        old.found = new.found;
+                    if new.best.grade > old.best.grade {
+                        old.best = new.best;
                     }
                 }
             }
@@ -1073,8 +1204,7 @@ impl<'a, K: Ord + Copy, V: Ord + Copy> Claims<'a, K, V> {
     }
 
     /// Claims `key` with `row`. The same class reaching a key again keeps what
-    /// is best for each home, and the `value` of the better route: how deep
-    /// root's entry reaches is not up to a link. Of equal routes, the larger.
+    /// is best for each home.
     fn claim(&mut self, key: K, row: Row<'a, V>) {
         let rows = self.rows.entry(key).or_default();
         if let Some(old) = rows.iter_mut().find(|old| old.cid == row.cid) {
@@ -1085,51 +1215,90 @@ impl<'a, K: Ord + Copy, V: Ord + Copy> Claims<'a, K, V> {
     }
 
     /// The class with the best [`Route`] to a key gets it. When two have it,
-    /// no class does: what they reach it by does not say which is right.
+    /// no class does: what they reach it by does not say which is right. A row
+    /// all of whose paths give way to a directory of another class takes no
+    /// part: the kernel would look at it before the directory.
     fn settle(self) -> Settled<'a, K, V> {
         let mut out = Settled {
             owner: BTreeMap::new(),
             shared: Vec::new(),
             lost: Vec::new(),
         };
-        for (key, mut rows) in self.rows {
-            let best = rows.iter().map(|r| r.found().route).max();
-            let mut with_best = (0..rows.len()).filter(|&i| Some(rows[i].found().route) == best);
+        for (key, rows) in self.rows {
+            let (mut rows, gone): (Vec<_>, Vec<_>) =
+                rows.into_iter().partition(|r| r.best().grade.stays);
+            let route = |r: &Row<'_, V>| r.found().route;
+            let best = rows.iter().map(route).max();
+            let mut with_best = (0..rows.len()).filter(|&i| Some(route(&rows[i])) == best);
+            let mut owner = None;
             if let (Some(i), None) = (with_best.next(), with_best.next()) {
                 let row = rows.remove(i);
-                let lost = rows
-                    .iter()
-                    .map(|r| (r.cid, row.cid, r.found().path.clone()));
-                out.lost.extend(lost);
+                owner = Some(row.cid);
                 out.owner.insert(key, row);
-            } else {
+            } else if !rows.is_empty() {
                 let claims = rows.iter().map(|r| (r.cid, r.found().path.clone()));
-                let claims = claims.collect();
-                out.shared.push((key, claims));
+                out.shared.push((key, claims.collect()));
+                rows.clear();
+            }
+            for row in rows.iter().chain(&gone) {
+                if let Some(kept) = owner.or(row.best().covered) {
+                    out.lost.push((row.cid, kept, row.found().path.clone()));
+                }
             }
         }
         out
     }
 }
 
-impl<K: Ord + Copy, V> Settled<'_, K, V> {
-    /// Drops each row for which `gives_way` names the class to leave the
-    /// object to: the kernel would look at the row before the directory by
-    /// which that class holds it. One home's link that does not give way
-    /// keeps the row, whatever others lead to the object.
-    fn yield_links(&mut self, gives_way: impl Fn(&Found) -> Option<u32>) {
-        self.owner.retain(|_, row| {
-            let best = row.found();
-            let mut ways = row.ways.iter().map(|way| &way.found);
-            let stays = |found: &Found| gives_way(found).is_none_or(|kept| kept == row.cid);
-            if ways.any(|found| found.route == best.route && stays(found)) {
-                return true;
-            }
-            if let Some(kept) = gives_way(best) {
-                self.lost.push((row.cid, kept, best.path.clone()));
-            }
-            false
-        });
+/// Gives each path its [`Grade`] for a class. What a link of others leads to
+/// may be in a directory of another class already, and which of the two gets
+/// it costs the other its guard. The directory's class does, but for two cases
+/// where only others than root are concerned and it has no guard on reads: the
+/// link is in a directory of the same class (`.env` to `shared/env` in the
+/// document root), or it is by the owner of the file (dotfiles) and that class
+/// would not see them make a hard link either.
+struct Judge<'a> {
+    classes: &'a [&'a ObjectClass],
+    /// The directories that a class holds by a path without such links, with
+    /// the depth: what a link leads to is not held against other links.
+    firm: BTreeMap<InodeKey, (u32, u32)>,
+    /// Files an `exclude` takes out of a directory class, by that class.
+    non_members: Claims<'a, (InodeKey, u32), ()>,
+}
+
+impl Judge<'_> {
+    fn holder<'k>(&self, dirs: impl IntoIterator<Item = &'k InodeKey>) -> Option<u32> {
+        walk(dirs, |key| self.firm.get(key).copied())
+    }
+
+    /// The grade of `found` for class `cid`, and the other class that covers
+    /// what it leads to. For a directory (`inside`) what is in it counts.
+    fn grade(&self, cid: u32, found: &Found, inside: bool) -> (Grade, Option<u32>) {
+        let Some(link) = &found.link else {
+            return (Grade::new(found, true), None);
+        };
+        let kept = self.holder(inside.then_some(&found.key).into_iter().chain(&found.dirs));
+        // A file that the directory's class excludes is not in it.
+        let member = |kept: &u32| !self.non_members.rows.contains_key(&(found.key, *kept));
+        let Some(kept) = kept.filter(|&kept| kept != cid).filter(member) else {
+            return (Grade::new(found, true), None);
+        };
+        // The self class has no entry in `classes`, and gives nothing away.
+        let class = self.classes.get(kept as usize - 1);
+        let lists = |hook: Hook| class.is_none_or(|c| c.hook_set().contains(&hook));
+        let stays = !link.to_roots
+            && !lists(Hook::FileOpen)
+            && (self.holder(&link.dirs) == Some(kept) || link.own && !lists(Hook::InodeLink));
+        (Grade::new(found, stays), Some(kept))
+    }
+
+    fn judge(&self, cid: u32, found: Found, inside: bool) -> Judged {
+        let (grade, covered) = self.grade(cid, &found, inside);
+        Judged {
+            found,
+            grade,
+            covered,
+        }
     }
 }
 
@@ -1141,7 +1310,12 @@ fn own<'a, V>(cid: u32, value: V, found: Found) -> Row<'a, V> {
         link: None,
         ..found
     };
-    Row::new(cid, value, Rank::Daemon, None, found)
+    let judged = Judged {
+        grade: Grade::new(&found, true),
+        found,
+        covered: None,
+    };
+    Row::new(cid, value, Rank::Daemon, None, judged)
 }
 
 /// Whether an entry names one path, not whatever a glob finds.
@@ -1229,8 +1403,11 @@ fn fit<K: Ord + Copy, V>(
 /// The class the kernel's directory walk gives an object in `dirs`, nearest
 /// first: that of the first with an entry (class and depth, from `at`) whose
 /// depth reaches it.
-fn walk(dirs: &[InodeKey], at: impl Fn(&InodeKey) -> Option<(u32, u32)>) -> Option<u32> {
-    let mut levels = dirs.iter().zip(1..=DIR_WALK_DEPTH);
+fn walk<'k>(
+    dirs: impl IntoIterator<Item = &'k InodeKey>,
+    at: impl Fn(&InodeKey) -> Option<(u32, u32)>,
+) -> Option<u32> {
+    let mut levels = dirs.into_iter().zip(1..=DIR_WALK_DEPTH);
     levels.find_map(|(key, level)| at(key).filter(|e| e.1 >= level).map(|e| e.0))
 }
 
@@ -1253,6 +1430,42 @@ fn hook_mask(hooks: &[Hook]) -> u32 {
 /// has no [`SELF_CLASS`].
 pub fn compile(p: &Policy, r: &dyn Resolver) -> Result<CompiledPolicy, PolicyError> {
     compile_with(p, r, &SelfPaths::default())
+}
+
+/// What the entries of one class ask a [`Resolver`] for.
+struct Entries {
+    files: Vec<String>,
+    /// Directory globs ending in `/`, with their depth.
+    dirs: Vec<(String, u32)>,
+    exclude: Vec<String>,
+}
+
+impl Entries {
+    fn new(p: &Policy, class: &ObjectClass) -> Self {
+        // `@web/` entries, once per `[web] roots` entry.
+        let web = |v: &[String]| -> Vec<String> {
+            v.iter()
+                .flat_map(|e| expand_web(e, p.web_roots()))
+                .collect()
+        };
+        // Version 1: every entry is a file glob.
+        let (mut files, mut dirs) = (Vec::new(), Vec::new());
+        for entry in web(&class.paths) {
+            match path_kind(p.version, &entry) {
+                PathKind::File => files.push(entry),
+                PathKind::Dir => dirs.push((entry, 1)),
+                PathKind::Tree => {
+                    let dir = entry.strip_suffix("**").unwrap_or(&entry);
+                    dirs.push((dir.to_string(), TREE_DEPTH));
+                }
+            }
+        }
+        Self {
+            files,
+            dirs,
+            exclude: web(&class.exclude),
+        }
+    }
 }
 
 /// Resolve and lower `p`, adding [`SELF_CLASS`] over `s` when `s` names
@@ -1295,12 +1508,21 @@ pub fn compile(p: &Policy, r: &dyn Resolver) -> Result<CompiledPolicy, PolicyErr
 /// class keeps that only if others than root can change it, the directory's
 /// class does not list `file_open`, and either that class covers the link too
 /// or the link is by the owner of what it leads to and the class does not
-/// list `inode_link`. Two classes with the same route both lose the inode, with
-/// [`Warning::ObjectInTwoClasses`]: picking one would let a hard link
-/// downgrade a file's protection, and failing the whole policy would let any
-/// user void it. The same inode reached twice within one class (hard links,
-/// overlapping globs) is kept once. Directories and names are treated the
-/// same way, each against its own kind.
+/// list `inode_link`; it reports [`Warning::TakenByLink`]. Two classes with the
+/// same route both lose the inode, with [`Warning::ObjectInTwoClasses`]:
+/// picking one would let a hard link downgrade a file's protection, and failing
+/// the whole policy would let any user void it. The same inode reached twice
+/// within one class (hard links, overlapping globs) is kept once. Directories
+/// and names are treated the same way, each against its own kind.
+///
+/// The rule all this must keep: whatever names, links, files or directories
+/// other users add, a file that has a guard without them still has it, or
+/// loses it only to the equal share of its own home, and a collision never
+/// costs a row that the owner's own path gives. So every path is judged by
+/// itself ([`Grade`]) before any is dropped, an object is as good as its best
+/// path, and each home that leads to it pays with a turn of its own. Then a
+/// path that someone adds can only improve what another one gives
+/// (`compile/random.rs` tests this).
 ///
 /// `OBJ_CLASS`, `DIR_CLASS` and `NAMED` rows that do not fit are left out and
 /// counted in a [`Warning::LeftOut`] (see [`fit`]), for the same reason: how
@@ -1313,6 +1535,17 @@ pub fn compile_with(
     r: &dyn Resolver,
     s: &SelfPaths,
 ) -> Result<CompiledPolicy, PolicyError> {
+    compile_to(p, r, s, [OBJ_CLASS, DIR_CLASS, NAMED])
+}
+
+/// [`compile_with`] for maps of these sizes.
+fn compile_to(
+    p: &Policy,
+    r: &dyn Resolver,
+    s: &SelfPaths,
+    bounds: Bounds,
+) -> Result<CompiledPolicy, PolicyError> {
+    let [obj_max, dir_max, named_max] = bounds;
     let mut warnings = check(p).map_err(PolicyError::Check)?;
     let mut errs = Vec::new();
     let v2 = p.version >= 2;
@@ -1336,10 +1569,10 @@ pub fn compile_with(
 
     let self_cid = (!s.dirs.is_empty() || !s.files.is_empty()).then(|| wire_id(classes.len() + 1));
     let mut objs: Claims<InodeKey, ()> = Claims::new(self_cid);
-    let mut dirs: Claims<InodeKey, u32> = Claims::new(self_cid);
     let mut names: Claims<NameKey, ()> = Claims::new(self_cid);
 
     // The self class claims first, so that nothing else can.
+    let mut self_dirs = Vec::new();
     if let Some(cid) = self_cid {
         let globs: Vec<String> = s
             .dirs
@@ -1349,11 +1582,10 @@ pub fn compile_with(
                 format!("{}/", Pattern::escape(d.trim_end_matches('/')))
             })
             .collect();
-        for found in r.dirs(&globs).objects {
-            dirs.claim(found.key, own(cid, TREE_DEPTH, found));
-        }
+        self_dirs = r.dirs(&globs, &Hold::first(dir_max.1)).objects;
         for file in &s.files {
-            let found = r.paths(&[Pattern::escape(&file.to_string_lossy())], &[]);
+            let glob = Pattern::escape(&file.to_string_lossy());
+            let found = r.paths(&[glob], &[], &Hold::first(obj_max.1));
             if found.objects.is_empty()
                 && let (Some(dir), Some(name)) = (r.parent_of(file), file.file_name())
             {
@@ -1374,47 +1606,107 @@ pub fn compile_with(
         }
     }
 
-    // Files an `exclude` takes out of a directory class, by that class.
-    let mut non_members: Claims<(InodeKey, u32), ()> = Claims::new(None);
+    let entries: Vec<Entries> = classes.iter().map(|c| Entries::new(p, c)).collect();
+    let glob_rank = |glob: &str, roots: bool| {
+        if roots {
+            Rank::Root
+        } else if is_literal(glob) {
+            Rank::Literal
+        } else {
+            Rank::Found
+        }
+    };
+    // What the directory entries of all classes lead to, with what else each
+    // search says.
+    let dirs_by = |judge: &Judge| {
+        let mut dirs: Claims<InodeKey, u32> = Claims::new(self_cid);
+        let own_dirs = self_cid
+            .iter()
+            .flat_map(|cid| self_dirs.iter().map(|d| (*cid, d)));
+        for (cid, found) in own_dirs {
+            dirs.claim(found.key, own(cid, TREE_DEPTH, found.clone()));
+        }
+        let mut searches = Vec::new();
+        for (cid, entries) in (1..).zip(&entries) {
+            let hold = Hold {
+                max: dir_max.1,
+                grade: &|found| judge.grade(cid, found, true).0,
+            };
+            let mut all = Matches::default();
+            let mut any = false;
+            for (glob, depth) in &entries.dirs {
+                let found = r.dirs(std::slice::from_ref(glob), &hold);
+                all.escaped.extend(found.escaped);
+                all.more += found.more;
+                for found in found.objects {
+                    any = true;
+                    let rank = glob_rank(glob, is_roots(r, &found.path));
+                    let (key, home) = (found.key, r.home_of(&found.path));
+                    let judged = judge.judge(cid, found, true);
+                    dirs.claim(key, Row::new(cid, *depth, rank, home, judged));
+                }
+            }
+            searches.push((all, any));
+        }
+        (dirs, searches)
+    };
+    // Twice: which directories are held without a link comes first, then the
+    // links are judged by them.
+    let mut judge = Judge {
+        classes: &classes,
+        firm: BTreeMap::new(),
+        non_members: Claims::new(None),
+    };
+    let firm = dirs_by(&judge).0.settle().owner.into_iter();
+    judge.firm = firm
+        .filter(|(_, row)| row.found().route != Route::Link)
+        .map(|(key, row)| (key, (row.cid, row.value)))
+        .collect();
+    let (dirs, searches) = dirs_by(&judge);
+
     // What `r` only counted: the class, the map, whether it is excluded
     // files, and how many.
     let mut not_held: Vec<(&str, (&'static str, usize), bool, usize)> = Vec::new();
-    for (i, class) in classes.iter().enumerate() {
-        let cid = wire_id(i + 1);
-        // `@web/` entries, once per `[web] roots` entry.
-        let web = |v: &[String]| -> Vec<String> {
-            v.iter()
-                .flat_map(|e| expand_web(e, p.web_roots()))
-                .collect()
-        };
-        let (paths, exclude) = (web(&class.paths), web(&class.exclude));
-        // Version 1: every entry is a file glob.
-        let mut files = Vec::new();
-        // Directory globs ending in `/`, with their depth.
-        let mut dir_globs: Vec<(String, u32)> = Vec::new();
-        for entry in &paths {
-            match path_kind(p.version, entry) {
-                PathKind::File => files.push(entry.clone()),
-                PathKind::Dir => dir_globs.push((entry.clone(), 1)),
-                PathKind::Tree => {
-                    let dir = entry.strip_suffix("**").unwrap_or(entry);
-                    dir_globs.push((dir.to_string(), TREE_DEPTH));
-                }
+    for ((cid, class), entries) in (1..).zip(&classes).zip(&entries) {
+        if v2 && !entries.exclude.is_empty() && !entries.dirs.is_empty() {
+            let (files, more) = r.excluded_files(&entries.dirs, &entries.exclude, obj_max.1);
+            for found in files {
+                let (key, home) = ((found.key, cid), r.home_of(&found.path));
+                let judged = judge.judge(cid, found, false);
+                let row = Row::new(cid, (), Rank::Excluded, home, judged);
+                judge.non_members.claim(key, row);
             }
+            not_held.push((&class.id, obj_max, true, more));
         }
+    }
 
+    for (((cid, class), entries), (in_dirs, any_dir)) in
+        (1..).zip(&classes).zip(&entries).zip(searches)
+    {
+        let Entries { files, exclude, .. } = entries;
         // The directories where a file that an entry names does not exist.
+        let hold = Hold {
+            max: named_max.1,
+            grade: &|found| judge.grade(cid, found, true).0,
+        };
         let absent_in = || {
             let entries = files.iter().filter_map(|entry| entry.rsplit_once('/'));
             entries
                 .filter(|(_, name)| v2 && !name.is_empty() && is_literal(name))
-                .map(|(parent, name)| (parent, name, r.dirs_without(&format!("{parent}/"), name)))
+                .map(|(parent, name)| {
+                    let found = r.dirs_without(&format!("{parent}/"), name, &hold);
+                    (parent, name, found)
+                })
                 .collect::<Vec<_>>()
         };
         // Before the files and again after them: one that is created or
         // removed meanwhile has a row by its key or by its name.
         let before = absent_in();
-        let found = r.paths(&files, &exclude);
+        let hold = Hold {
+            max: obj_max.1,
+            grade: &|found| judge.grade(cid, found, false).0,
+        };
+        let found = r.paths(files, exclude, &hold);
         // The files an entry without a wildcard names: `~/` entries once per
         // home, as `r` returns them.
         let literal: BTreeSet<&str> = files
@@ -1436,39 +1728,21 @@ pub fn compile_with(
                 Rank::Found
             }
         };
-        let mut empty = found.objects.is_empty() && class.names.is_empty();
+        let mut empty = found.objects.is_empty() && class.names.is_empty() && !any_dir;
         let empty_at = warnings.len();
         let escapes = |(path, count)| Warning::SymlinkEscapesHome {
             class: class.id.clone(),
             path,
             count,
         };
-        warnings.extend(found.escaped.into_iter().map(&escapes));
-        not_held.push((&class.id, OBJ_CLASS, false, found.more));
+        let escaped = found.escaped.into_iter().chain(in_dirs.escaped);
+        warnings.extend(escaped.map(escapes));
+        not_held.push((&class.id, obj_max, false, found.more));
+        not_held.push((&class.id, dir_max, false, in_dirs.more));
         for found in found.objects {
             let (rank, home) = (rank(&found.path), r.home_of(&found.path));
-            objs.claim(found.key, Row::new(cid, (), rank, home, found));
-        }
-
-        let glob_rank = |glob: &str, roots: bool| {
-            if roots {
-                Rank::Root
-            } else if is_literal(glob) {
-                Rank::Literal
-            } else {
-                Rank::Found
-            }
-        };
-        for (glob, depth) in &dir_globs {
-            let found = r.dirs(std::slice::from_ref(glob));
-            warnings.extend(found.escaped.into_iter().map(&escapes));
-            not_held.push((&class.id, DIR_CLASS, false, found.more));
-            for found in found.objects {
-                empty = false;
-                let rank = glob_rank(glob, is_roots(r, &found.path));
-                let home = r.home_of(&found.path);
-                dirs.claim(found.key, Row::new(cid, *depth, rank, home, found));
-            }
+            let judged = judge.judge(cid, found, false);
+            objs.claim(judged.found.key, Row::new(cid, (), rank, home, judged));
         }
 
         if v2 {
@@ -1477,11 +1751,13 @@ pub fn compile_with(
             let after = absent_in();
             for (_, name, (_, more)) in &after {
                 if name.len() <= NAME_MAX {
-                    not_held.push((&class.id, NAMED, false, *more));
+                    not_held.push((&class.id, named_max, false, *more));
                 }
             }
             for (parent, name, (found, _)) in before.into_iter().chain(after) {
-                for mut dir in found {
+                for dir in found {
+                    let mut judged = judge.judge(cid, dir, true);
+                    let dir = &mut judged.found;
                     let path = dir.path.join(name);
                     let roots = is_roots(r, &path);
                     if roots && absent.insert(name) && name.len() > NAME_MAX {
@@ -1508,7 +1784,7 @@ pub fn compile_with(
                     dir.dirs.insert(0, dir.key);
                     let (rank, home) = (glob_rank(parent, roots), r.home_of(&dir.path));
                     let key = name_key(dir.key, name);
-                    names.claim(key, Row::new(cid, (), rank, home, dir));
+                    names.claim(key, Row::new(cid, (), rank, home, judged));
                 }
             }
             if absent.len() > MAX_NAMED_CHILDREN {
@@ -1517,16 +1793,6 @@ pub fn compile_with(
                     count: absent.len(),
                     max: MAX_NAMED_CHILDREN,
                 });
-            }
-
-            if !exclude.is_empty() && !dir_globs.is_empty() {
-                let (files, more) = r.excluded_files(&dir_globs, &exclude, OBJ_CLASS_MAX);
-                for found in files {
-                    let home = r.home_of(&found.path);
-                    let key = (found.key, cid);
-                    non_members.claim(key, Row::new(cid, (), Rank::Excluded, home, found));
-                }
-                not_held.push((&class.id, OBJ_CLASS, true, more));
             }
         }
 
@@ -1543,41 +1809,8 @@ pub fn compile_with(
         return Err(PolicyError::Check(errs));
     }
 
-    let (mut objs, mut dirs, mut names) = (objs.settle(), dirs.settle(), names.settle());
-    // What a link of others leads to may be in a directory of another class
-    // already, and which of the two gets it costs the other its guard. The
-    // directory's class does, but for two cases where only others than root
-    // are concerned and it has no guard on reads: the link is in a directory
-    // of the same class (`.env` to `shared/env` in the document root), or it
-    // is by the owner of the file (dotfiles) and that class would not see
-    // them make a hard link either. Directories that such a link led to do
-    // not count.
-    let firm: BTreeMap<InodeKey, (u32, u32)> = dirs
-        .owner
-        .iter()
-        .filter(|(_, row)| row.found().route != Route::Link)
-        .map(|(key, row)| (*key, (row.cid, row.value)))
-        .collect();
-    let holder = |dirs: &[InodeKey]| walk(dirs, |key| firm.get(key).copied());
-    // The self class has no entry in `classes`, and gives nothing away.
-    let lists = |cid: u32, hook: Hook| {
-        let class = classes.get(cid as usize - 1);
-        class.is_none_or(|c| c.hook_set().contains(&hook))
-    };
-    let gives_way = |found: &Found| {
-        let link = found.link.as_ref()?;
-        let kept = holder(&found.dirs)?;
-        let stays = !link.to_roots
-            && !lists(kept, Hook::FileOpen)
-            && (holder(&link.dirs) == Some(kept) || link.own && !lists(kept, Hook::InodeLink));
-        (!stays).then_some(kept)
-    };
-    dirs.yield_links(gives_way);
-    // A file that the directory's class excludes is not in it.
-    objs.yield_links(|found| {
-        gives_way(found).filter(|&kept| !non_members.rows.contains_key(&(found.key, kept)))
-    });
-    names.yield_links(gives_way);
+    let (objs, mut dirs, mut names) = (objs.settle(), dirs.settle(), names.settle());
+    let non_members = judge.non_members;
 
     // One warning per class and home, for the same reason as below.
     let mut linked: BTreeMap<(u32, &Path), BTreeSet<&Path>> = BTreeMap::new();
@@ -1588,7 +1821,7 @@ pub fn compile_with(
         for way in &row.ways {
             if let Some(home) = way.home {
                 let paths = linked.entry((row.cid, home)).or_default();
-                paths.insert(way.found.path.as_path());
+                paths.insert(way.best.found.path.as_path());
             }
         }
     }
@@ -1633,6 +1866,26 @@ pub fn compile_with(
         });
     }
 
+    // Links that take what they lead to out of the class of its directory.
+    let mut taken: BTreeMap<(u32, u32), BTreeSet<&Path>> = BTreeMap::new();
+    let files = objs.owner.values().map(|row| (row.cid, row.best()));
+    let in_dirs = dirs.owner.values().map(|row| (row.cid, row.best()));
+    let absent = names.owner.values().map(|row| (row.cid, row.best()));
+    for (cid, best) in files.chain(in_dirs).chain(absent) {
+        if let Some(from) = best.covered {
+            let paths = taken.entry((cid, from)).or_default();
+            paths.insert(best.found.path.as_path());
+        }
+    }
+    for ((cid, from), paths) in taken {
+        warnings.push(Warning::TakenByLink {
+            class: class_name(cid),
+            from: class_name(from),
+            count: paths.len(),
+            path: paths.first().map(PathBuf::from).unwrap_or_default(),
+        });
+    }
+
     let holder = |found: &Found| {
         walk(&found.dirs, |key| {
             dirs.owner.get(key).map(|row| (row.cid, row.value))
@@ -1641,12 +1894,16 @@ pub fn compile_with(
     // An exclude takes a file out of its own class only: one whose walk
     // reaches another class's directory first (the self class's state
     // directory under a user's `/var/lib/**`) stays in that class.
-    // `CLASS_EXCLUDED` would end the kernel's lookup before the walk.
+    // `CLASS_EXCLUDED` would end the kernel's lookup before the walk. That goes
+    // for each of its paths: a hard link can be in another directory.
     let mut members: BTreeMap<InodeKey, Row<()>> = non_members
         .rows
         .into_iter()
         .flat_map(|((key, _), rows)| rows.into_iter().map(move |row| (key, row)))
-        .filter(|(_, row)| holder(row.found()).is_none_or(|c| c == row.cid))
+        .filter(|(_, row)| {
+            let mut holders = row.ways.iter().filter_map(|way| holder(&way.best.found));
+            holders.all(|cid| cid == row.cid)
+        })
         .collect();
     // A file a class owns is in that class, whatever another one excludes.
     members.extend(objs.owner);
@@ -1668,7 +1925,8 @@ pub fn compile_with(
     for rule in by_id {
         let cid = class_index[rule.object_class.as_str()];
         for path in &rule.untagged_paths {
-            let found = r.paths(&[Pattern::escape(path)], &[]).objects;
+            let found = r.paths(&[Pattern::escape(path)], &[], &Hold::first(1));
+            let found = found.objects;
             if found.is_empty() {
                 warnings.push(Warning::UntaggedPathMissing {
                     rule: rule.id.clone(),
@@ -1712,9 +1970,9 @@ pub fn compile_with(
         .sum();
     let mut left_out = Vec::new();
     let w = &mut left_out;
-    fit(&mut members, OBJ_CLASS, 0, &class_ids, w)?;
-    fit(&mut dirs.owner, DIR_CLASS, 0, &class_ids, w)?;
-    fit(&mut names.owner, NAMED, suffix_rows, &class_ids, w)?;
+    fit(&mut members, obj_max, 0, &class_ids, w)?;
+    fit(&mut dirs.owner, dir_max, 0, &class_ids, w)?;
+    fit(&mut names.owner, named_max, suffix_rows, &class_ids, w)?;
     for (id, (name, max), of_excluded, more) in not_held {
         if more == 0 {
             continue;
@@ -2086,6 +2344,9 @@ pub fn compile_with(
 }
 
 #[cfg(test)]
+mod random;
+
+#[cfg(test)]
 mod tests {
     use std::os::unix::fs::symlink;
 
@@ -2126,7 +2387,7 @@ mod tests {
             fs::write(file, "").unwrap();
         }
         let mut listed = Vec::new();
-        r.each_child(&[("~/t/".into(), 2)], |path, at, _| {
+        r.each_child(&[("~/t/".into(), 2)], &|_| false, |path, at, _, _, _| {
             if path.starts_with(&a) {
                 listed.push(at.to_path_buf());
             }
@@ -2151,7 +2412,7 @@ mod tests {
         for name in ["gone", "kept", "moved", "replaced"] {
             fs::create_dir(t.join(name)).unwrap();
         }
-        let mut found = r.dirs(&["~/t/*/".into()]).objects;
+        let mut found = r.dirs(&["~/t/*/".into()], &Hold::first(9)).objects;
         found.sort_by(|a, b| a.path.cmp(&b.path));
         fs::remove_dir(t.join("gone")).unwrap();
         fs::rename(t.join("moved"), t.join("to")).unwrap();
