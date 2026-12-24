@@ -749,7 +749,12 @@ lines (`lineage.burst`). It never denies.
   `mount -t proc`, or from inside a container, matches as well. A host that
   has its own policy, `/var/lib/trueroot/policy/active.toml`, does not get
   the two classes from an upgrade: that file is used in place of the shipped
-  policy, so they have to be copied into it. What a record means:
+  policy. Add the two classes and their rules to a copy of it, which needs
+  `version = 2`, and load the copy with `trueroot policy apply`: that
+  refuses a policy that does not compile and keeps the old one. A file
+  edited in place and not valid leaves no policy in force after a reboot. A
+  build from before these classes refuses their `/file` names. What a record
+  means:
   - *It says that the file was opened for writing*, by which process and
     under which tags. It does not have the value, and does not say that the
     kernel took it: SELinux refuses `disable` once a policy is loaded.
@@ -763,7 +768,8 @@ lines (`lineage.burst`). It never denies.
     `sysctl --system`, and a container engine started from such a shell.
   - *A file with such a name elsewhere can match*: `enforce`, `disable`,
     `load`, `register` or `release_agent` directly in the root of any
-    filesystem (`/tmp/load` where `/tmp` is a mount).
+    filesystem (`/tmp/load` where `/tmp` is a mount), and the others in any
+    directory of the same name, such as `kernel/modprobe` in a source tree.
   - *Not recorded:* a release agent given as a mount option
     (`mount -t cgroup -o release_agent=...`), which only the exec of `mount`
     shows; a write through a descriptor that an untagged process opened; the
