@@ -413,6 +413,8 @@ pub struct TestSwitches {
     pub reject_program: Option<String>,
     /// The ring-buffer reader sleeps this long before it drains.
     pub pause_consumer_ms: u64,
+    /// The pipeline's decoder sleeps this long before its first record.
+    pub pause_decoder_ms: u64,
     /// Exec and exit records are dropped in the decoder, uncounted.
     pub blind_exec: bool,
     /// Allocate memory until the cgroup's OOM killer ends the daemon.

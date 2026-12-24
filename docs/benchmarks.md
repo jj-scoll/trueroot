@@ -82,6 +82,24 @@ Inputs: Linux 6.18.66 with a pinned `.config`; ripgrep 16.0.0 from crates.io; a 
 | `exec_storm` | alma9 | 5.14.0-687.61.1.el9_8 | T2 | 3 | +39.5 % | 60.5 % | within noise | no |
 | `open_storm` | alma9 | 5.14.0-687.61.1.el9_8 | T2 | 3 | -11.7 % | 51.7 % | within noise | no |
 
+### `exec_storm` before and after the reader holds alerts (PR #10)
+
+2026-12-23, `TRUEROOT_VM_TAG=fullring cargo xtask bench --distro ubuntu2404 --workload exec_storm --label <label>`, two runs back to back on the developer machine above, both exit 0. "Before" is the merge base `9193fc2`, "after" is `56c7133`. The host was shared: load average over 5 minutes 8.0 at the start, 7.0 between the runs, 7.4 at the end.
+
+| Build | Workload | Leg | Kernel | Tier | Runs per arm | Overhead | Noise floor | Verdict | Lossy |
+|---|---|---|---|---|---|---|---|---|---|
+| before, `9193fc2` | `exec_storm` | ubuntu2404 | 6.8.0-147-generic | T2 | 10 | +20.4 % | 34.3 % | within noise | yes: `pipeline.ecs.dropped_rate 40082` |
+| after, `56c7133` | `exec_storm` | ubuntu2404 | 6.8.0-147-generic | T2 | 10 | +22.3 % | 19.8 % | overhead | yes: `pipeline.ecs.dropped_rate 40664` |
+
+| Build | `off` median (min to max) | `audit` median (min to max) | Result file |
+|---|---|---|---|
+| before | 2.489 s (2.401 to 3.255) | 2.996 s (2.765 to 3.892) | `ubuntu2404-queue-before.json` |
+| after | 2.485 s (2.339 to 2.829) | 3.039 s (2.885 to 3.444) | `ubuntu2404-queue-after.json` |
+
+- The two verdicts differ because of the noise floor, not the cost: one `off` run of 3.255 s raised the floor of the first run. The two `audit` medians are 1.4 % apart, which is less than the spread of either arm. These runs show no difference between the builds; a difference of a few per cent would not be visible.
+- Both rows are lossy, so both understate the agent's cost.
+- Neither run counted a `pipeline.queue_drops`, so the queue never refused a record. The rows cover the reader's normal path. They say nothing about its cost while it holds alerts in front of a full queue.
+
 ## K-STORE-3: SQLite's share of the binary
 
 `cargo xtask dist` then `cargo xtask size`, 2026-12-01, commit `5a8a2c0`, both exit 0.

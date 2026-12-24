@@ -942,9 +942,11 @@ have denied".
   between two. Some of these are coarse. `telemetry` is read less
   `detection.unevaluated` (exec events detection did not evaluate, which
   never were on the way to the store). What is left still counts lines
-  the ECS file refused and process telemetry the store refused, next to
-  the ring records a full queue or the decoder dropped. Only the last can
-  be a policy match, the event has no field that tells them apart, and
+  the ECS file refused and telemetry the store or a full queue refused,
+  next to the ring records the decoder could not read. Only the last can
+  be a policy match (in reports of a daemon that did not yet have
+  `pipeline.queue_dropped_alerts`, what a full queue refused can be one
+  too), the event has no field that tells them apart, and
   so a host that drops ECS lines reads as incomplete although no match
   was lost. A failed LSM hook whose fentry twin attached still recorded,
   and reads as incomplete too.
@@ -1046,10 +1048,11 @@ have denied".
     stop runs into a limit (see
     [Records that wait in the ring](#records-that-wait-in-the-ring-at-start)),
     the sender is over the 32 records above, or the host is overloaded: the
-    ring is full, or the pipeline queue is full when the reader takes the
-    record just before it sees the stop. That last loss is counted, but
-    `status.json` is not written again after a stop, so the count is not
-    seen.
+    ring is full, or the pipeline queue and the room for alerts behind it
+    (see [Alerts under load](#alerts-under-load)) are full when the reader
+    takes the record just before it sees the stop. That last loss is
+    counted, but `status.json` is not written again after a stop, so the
+    count is not seen.
     systemd stopping the unit sends such a signal. A reload (SIGHUP) is not
     recorded.
   - The signals that count as stopping the daemon are all but 0, SIGHUP,
@@ -1387,8 +1390,10 @@ has caught up once, so a backlog that fits in the ring arrives whole
   300 MB). By that estimate, not measured with a larger ring, 256 MiB comes
   close to the limit and 512 MiB is past it.
 - **What arrives while the reader holds a full ring's worth.** At most
-  `ringbuf_bytes` of records are held; past that the newest are dropped and
-  counted in `pipeline.queue_drops`, as in an overload at any other time.
+  `ringbuf_bytes` of records are held, and 1 MiB more of kernel alerts. Past
+  that the newest are dropped, as in an overload at any other time (see
+  [Alerts under load](#alerts-under-load)): telemetry is counted in
+  `pipeline.queue_drops`, an alert in `pipeline.queue_dropped_alerts`.
 - **What the stages after the queue have no room for**, as at any other
   time: a large backlog comes out in seconds, which is a burst to them. The
   ECS file's rate limit counts it in `pipeline.ecs.dropped_rate`, the store
@@ -1426,6 +1431,40 @@ On a host that is overloaded from the start and stays so, the reader may not
 catch up until the load falls. Until then events and alerts can arrive tens
 of seconds late, `pipeline.queue_drops` does not show it before the reader
 holds all it may, and `canary_missing` is not raised.
+
+## Alerts under load
+
+When the pipeline queue (4096 records) is full, the ring reader drops
+telemetry and holds the kernel's alerts until there is room
+(`policy_alert_survives_full_queue`). Those are policy matches, allowed ones
+too, the records of the launch guard, of self-protection and of the
+antivirus check, and connects that the egress rules would deny. What an
+overload can still do to an alert:
+
+- **More than 1 MiB of them**, about 1,000 policy matches, does not fit. The
+  newest are dropped and counted in `pipeline.queue_dropped_alerts` and in
+  the coverage event's `userspace_drops.alerts`
+  (`alerts_past_the_queue_room_are_counted`). A tagged process can use the
+  room up itself, by opening guarded files in a loop while the queue is full.
+- **A flood of alerts shuts telemetry out.** Records leave in the order they
+  came, so while the reader holds an alert it drops all telemetry, from every
+  process, and held alerts take each slot that comes free. A process that
+  raises alerts faster than they are decoded keeps it so for as long as it
+  runs: no exec (and so no Sigma alert), file change or allowed connect is
+  recorded. `pipeline.queue_drops` counts them, and coverage is degraded.
+- **It can name the wrong program.** An alert is named after the last exec
+  record read for its process. If the queue refused that record, a policy
+  match names the program the process ran before, or its parent's if none is
+  known; its rule, tags and pid are right. An
+  egress alert is looked up by pid alone, so its program is empty, or that of
+  a former owner of the pid.
+- **A full ring still loses it.** The kernel has no room for the record and
+  counts the loss. A denial holds all the same
+  (`policy_deny_holds_in_full_ring`), and the process keeps its tags
+  (`policy_alert_lost_in_full_ring_tags_kept`).
+- **A Sigma alert may never exist.** Sigma rules are matched in userspace, on
+  exec records, which are telemetry. An exec record dropped at the ring or at
+  the queue is matched against no rule. Only the lost record is counted.
 
 ## Exec canary (EDR item 8 D)
 
@@ -2109,7 +2148,9 @@ manager and agent only, with the same block:
   the feed meanwhile. If the shipper is down, the same loop also pushes older
   alerts out of `forward_max_bytes`. The drops are counted as above, so treat
   `degraded` with `userspace_drops.alerts` as a reason to look at the store on
-  the host. A higher rate only makes the loop work harder.
+  the host. The same number also counts alerts that never reached the store:
+  see `pipeline.queue_dropped_alerts` and `store.dropped_alerts` in
+  `status.json`. A higher rate only makes the loop work harder.
 - **A skipped scan is not an alert.** `av_skip` (a file due a scan got no
   verdict) is `event.kind = "event"`, so it stays in the store and the ECS
   feed but not the forward feed. There a skip shows as the coverage event:

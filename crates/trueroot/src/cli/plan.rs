@@ -62,7 +62,9 @@ const LIMITS: [&str; 9] = [
     "Counted as loss: a rise in kernel_drops policy_match, seq_gap, scratch_miss, \
      tgid_map_full or argv_truncated, or in userspace_drops alerts or telemetry (less the \
      exec events detection did not evaluate; it still counts lines the ECS file refused and \
-     telemetry the store refused, which are no policy match and cannot be told apart); any \
+     telemetry a full queue or the store refused, which are no policy match and cannot be \
+     told apart; from a daemon without pipeline.queue_dropped_alerts, what a full queue \
+     refused can be a match too); any \
      tamper in a report; a failed hook of a deny rule's class; fewer than two reports. Not \
      seen: what was lost before the window's first report or after a daemon's last one, a \
      restart that no counter shows (none went down), and alerts still queued when a daemon \
@@ -302,10 +304,10 @@ fn incomplete(r: &Replayed, e: &Evidence, days: &[DayScan], unparsed: u64) -> Ve
             match c.name.as_str() {
                 "kernel_drops.seq_gap" => "record(s) the ring buffer reserved and never delivered",
                 "userspace_drops.telemetry" =>
-                    "event(s) the daemon dropped, of any kind (ring records a full queue or the \
-                     decoder dropped, lines the ECS file refused, telemetry the store refused), \
-                     a policy match among them or not; exec events detection did not evaluate \
-                     are left out",
+                    "event(s) the daemon dropped, of any kind (ring records the decoder could not \
+                     read, telemetry a full queue or the store refused, lines the ECS file \
+                     refused), a policy match among them or not; exec events detection did not \
+                     evaluate are left out",
                 "kernel_drops.tgid_map_full" =>
                     "process(es) with no lineage row, whose threads may have run untagged",
                 _ =>

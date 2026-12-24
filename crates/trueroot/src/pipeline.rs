@@ -8,8 +8,8 @@
 //!
 //! Both hand-offs are bounded (`SyncSender`), so a slow sink applies
 //! backpressure to the decoder and then to the producer, which must use
-//! `try_send` and count a full queue as a drop rather than block the ring
-//! buffer. Each sink is independent: one failing does not skip the others.
+//! `try_send` rather than block the ring buffer: on a full queue it drops and
+//! counts telemetry, and holds alerts (`kernel_maps.rs`). Each sink is independent: one failing does not skip the others.
 //! Decode drops, sink failures and clock fallbacks are counted in shared
 //! atomics and readable while running via [`Pipeline::stats`].
 
@@ -18,6 +18,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{SyncSender, sync_channel};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use trueroot_common::RawExec;
 use trueroot_common::tags;
@@ -76,6 +77,9 @@ pub const START_DONE: Vec<u8> = Vec::new();
 /// Observers of the decoded stream. The default has none.
 #[derive(Default)]
 pub struct Taps {
+    /// The decoder sleeps this long before its first record, so the queue in
+    /// front of it fills (VM tests only: `--test-pause-decoder-ms`).
+    pub pause: Duration,
     pub exec: Option<ExecTap>,
     pub canary: Option<CanaryTap>,
     /// Cleared when the decoder takes [`START_DONE`].
@@ -120,6 +124,7 @@ impl Pipeline {
         let decoder = thread::Builder::new()
             .name("trueroot-decode".into())
             .spawn(move || {
+                thread::sleep(taps.pause);
                 for buf in raw_rx {
                     if buf == START_DONE {
                         if let Some(c) = &taps.catching_up {

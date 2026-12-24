@@ -231,9 +231,9 @@ pub struct UserspaceDrops {
     /// not get (the store may still hold those), or that detection did not
     /// evaluate.
     pub telemetry: u64,
-    /// Alerts and coverage events the store's priority queue refused, or
-    /// alerts that the forward feed did not get; the store may still hold
-    /// those.
+    /// Kernel alerts the full pipeline queue had no room for, alerts the
+    /// store's priority queue refused, or alerts that the forward feed did
+    /// not get; the store may still hold those last ones.
     pub alerts: u64,
 }
 

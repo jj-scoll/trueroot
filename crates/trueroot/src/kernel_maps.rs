@@ -16,8 +16,10 @@ use std::time::{Duration, Instant};
 use aya::Ebpf;
 use aya::maps::ring_buf::RingBufItem;
 use aya::maps::{Array, HashMap as BpfHashMap, Map, MapData, MapError, PerCpuArray, RingBuf};
+use trueroot_common::net::{RawNetConn, verdict};
 use trueroot_common::{
-    ArgKey, CatalogueEntry, FlagKey, InodeKey, WebUnitKey, drop_idx, maps, xcount,
+    ArgKey, CatalogueEntry, FlagKey, InodeKey, KIND_AV_HIT, KIND_LAUNCH_GUARD, KIND_NET_CONN,
+    KIND_POLICY_MATCH, KIND_SELF_PROTECTION, WebUnitKey, drop_idx, maps, xcount,
 };
 
 use crate::catalogue::{CatalogueKeys, CatalogueMaps};
@@ -227,24 +229,59 @@ struct Disconnected;
 /// held here, at most `budget` bytes of records, and goes first. It has
 /// caught up the first time the ring is empty and nothing is held: it then
 /// sends [`START_DONE`] behind the backlog, and from then on a full queue
-/// drops the record, also while the mark itself waits for room. Every drop
-/// counts a `queue_drops`.
+/// drops telemetry, also while the mark itself waits for room.
+///
+/// A kernel alert ([`is_alert`]) is held at any time, up to [`ALERT_ROOM`]
+/// bytes on top of the budget. Telemetry never goes past the budget, so that
+/// room is the alerts' alone. Records leave in the order they came: an alert
+/// is named after the last exec record read for its process.
+///
+/// What finds no room is dropped, the newest first, and counted: an alert in
+/// `queue_dropped_alerts`, anything else in `queue_drops`.
 struct Feed {
     tx: SyncSender<Vec<u8>>,
     queue_drops: Arc<AtomicU64>,
+    queue_dropped_alerts: Arc<AtomicU64>,
     held: VecDeque<Vec<u8>>,
     held_bytes: usize,
-    /// 0 once caught up: no record is held any more.
+    /// For telemetry. 0 once caught up: only alerts are held from then on.
     budget: usize,
     /// [`START_DONE`] is sent, or held.
     done: bool,
 }
 
+/// Bytes of alerts [`Feed`] may hold on top of its budget: about 1,000 policy
+/// matches.
+const ALERT_ROOM: usize = 1 << 20;
+
+/// Whether a ring record is an alert the kernel raised. Policy matches that
+/// allowed the access are included. Of the connects, which share one kind,
+/// only those the egress rules would deny are; a file change is not, since
+/// userspace decides later whether it is a finding.
+fn is_alert(rec: &[u8]) -> bool {
+    let Some(kind) = rec.first_chunk() else {
+        return false;
+    };
+    match u16::from_ne_bytes(*kind) {
+        KIND_POLICY_MATCH | KIND_LAUNCH_GUARD | KIND_SELF_PROTECTION | KIND_AV_HIT => true,
+        KIND_NET_CONN => {
+            rec.get(std::mem::offset_of!(RawNetConn, verdict)) == Some(&verdict::WOULD_DENY)
+        }
+        _ => false,
+    }
+}
+
 impl Feed {
-    fn new(tx: SyncSender<Vec<u8>>, queue_drops: Arc<AtomicU64>, budget: usize) -> Self {
+    fn new(
+        tx: SyncSender<Vec<u8>>,
+        queue_drops: Arc<AtomicU64>,
+        queue_dropped_alerts: Arc<AtomicU64>,
+        budget: usize,
+    ) -> Self {
         Self {
             tx,
             queue_drops,
+            queue_dropped_alerts,
             held: VecDeque::new(),
             held_bytes: 0,
             budget,
@@ -263,8 +300,16 @@ impl Feed {
         } else {
             rec.to_vec()
         };
-        if self.held_bytes + rec.len() > self.budget {
-            self.queue_drops.fetch_add(1, Ordering::Relaxed);
+        let (room, lost) = if is_alert(&rec) {
+            (
+                self.budget.saturating_add(ALERT_ROOM),
+                &self.queue_dropped_alerts,
+            )
+        } else {
+            (self.budget, &self.queue_drops)
+        };
+        if self.held_bytes + rec.len() > room {
+            lost.fetch_add(1, Ordering::Relaxed);
         } else {
             self.held_bytes += rec.len();
             self.held.push_back(rec);
@@ -293,7 +338,7 @@ impl Feed {
         self.flush()?;
         if self.held.is_empty() && !self.done {
             // The budget closes even if the queue is full and the mark has
-            // to wait: a record held behind the mark would still be held,
+            // to wait: telemetry held behind the mark would still be held,
             // uncounted, when the mark ends the catch-up.
             self.done = true;
             self.budget = 0;
@@ -373,12 +418,13 @@ fn read_ring<'a>(
 
 /// The thread that drains `EVENTS` into the pipeline.
 ///
-/// It never waits for the pipeline: a full queue counts a `queue_drops` and
-/// drops the record rather than stall the ring (which would make the kernel
-/// drop instead, uncounted per kind). Only the backlog found at the start is
-/// held until the queue has room, bounded by the ring's size ([`Feed`]), and
-/// only a stop waits for room ([`Feed::finish`]). A disconnected pipeline is
-/// fatal: the reader sets `fatal` and exits.
+/// It never waits for the pipeline, which would stall the ring and make the
+/// kernel drop instead, uncounted per kind. When the queue is full, telemetry
+/// is dropped and counted in `queue_drops`. Held until there is room are only
+/// the backlog found at the start, bounded by the ring's size, and the
+/// kernel's alerts, bounded by [`ALERT_ROOM`] ([`Feed`]). Only a stop waits
+/// for room ([`Feed::finish`]). A disconnected pipeline is fatal: the reader
+/// sets `fatal` and exits.
 ///
 /// Before sending, it checks each record's ring sequence (EDR item 4,
 /// [`crate::ring_seq`]) and keeps the count of records reserved and never
@@ -389,9 +435,13 @@ pub struct RingReader {
     stop: Arc<AtomicBool>,
 }
 
-/// What the reader keeps the ring sequence check's count in.
+/// What the reader counts in, and how it says that it ended early.
 pub struct RingCounters {
+    /// Telemetry dropped because the pipeline queue was full.
     pub queue_drops: Arc<AtomicU64>,
+    /// Alerts dropped because the queue and their room behind it were full.
+    pub queue_dropped_alerts: Arc<AtomicU64>,
+    /// The ring sequence check's count.
     pub seq_gap: Arc<AtomicU64>,
     pub fatal: Arc<AtomicBool>,
 }
@@ -418,10 +468,11 @@ impl RingReader {
     ) -> io::Result<Self> {
         let RingCounters {
             queue_drops,
+            queue_dropped_alerts,
             seq_gap,
             fatal,
         } = counters;
-        let mut feed = Feed::new(tx, queue_drops, ring_bytes);
+        let mut feed = Feed::new(tx, queue_drops, queue_dropped_alerts, ring_bytes);
         let mut ring =
             RingBuf::try_from(take(ebpf, maps::EVENTS)?).map_err(map_err(maps::EVENTS))?;
         let seq = SeqCounters::take(ebpf)
@@ -513,11 +564,16 @@ impl RingReader {
 mod tests {
     use super::*;
     use std::sync::mpsc::{Receiver, sync_channel};
+    use trueroot_common::{
+        KIND_DNS_LEARN, KIND_EXEC, KIND_EXIT, KIND_FILE_CHANGE, KIND_FORK, RawAvHit,
+        RawLaunchGuard, RawPolicyMatch, RawSelfProtection,
+    };
 
     struct Rig {
         feed: Feed,
         rx: Receiver<Vec<u8>>,
         drops: Arc<AtomicU64>,
+        lost_alerts: Arc<AtomicU64>,
         /// [`START_DONE`] was not taken yet.
         catching_up: bool,
     }
@@ -526,30 +582,58 @@ mod tests {
     fn rig(queue: usize, budget: usize) -> Rig {
         let (tx, rx) = sync_channel(queue);
         let drops = Arc::new(AtomicU64::new(0));
+        let lost_alerts = Arc::new(AtomicU64::new(0));
         Rig {
-            feed: Feed::new(tx, drops.clone(), budget),
+            feed: Feed::new(tx, drops.clone(), lost_alerts.clone(), budget),
             rx,
             drops,
+            lost_alerts,
             catching_up: true,
         }
     }
 
+    /// A feed that has caught up, into an empty queue of 4 records.
+    fn settled() -> Rig {
+        let mut r = rig(4, 1024);
+        r.settle();
+        assert!(!r.catching_up);
+        r
+    }
+
+    /// A record of `len` bytes: its kind, where `EventHeader` has it, then
+    /// `id`, which tells it from the others.
+    fn rec(kind: u16, id: u16, len: usize) -> Vec<u8> {
+        let mut r = vec![0; len];
+        r[..2].copy_from_slice(&kind.to_ne_bytes());
+        r[2..4].copy_from_slice(&id.to_ne_bytes());
+        r
+    }
+
+    fn id(rec: &[u8]) -> u16 {
+        u16::from_ne_bytes([rec[2], rec[3]])
+    }
+
     impl Rig {
-        fn send(&mut self, ids: std::ops::Range<u32>) {
+        /// Telemetry, 4 bytes each.
+        fn send(&mut self, ids: std::ops::Range<u16>) {
             for i in ids {
-                self.feed.send(&i.to_le_bytes()).unwrap();
+                self.feed.send(&rec(KIND_EXIT, i, 4)).unwrap();
             }
         }
 
+        fn alert(&mut self, id: u16, len: usize) {
+            self.feed.send(&rec(KIND_POLICY_MATCH, id, len)).unwrap();
+        }
+
         /// Takes what is queued, as the decoder would.
-        fn take(&mut self) -> Vec<u32> {
+        fn take(&mut self) -> Vec<u16> {
             let mut got = Vec::new();
             for r in self.rx.try_iter() {
                 if r == START_DONE {
                     assert!(self.catching_up, "sent twice");
                     self.catching_up = false;
                 } else {
-                    got.push(u32::from_le_bytes(r.try_into().unwrap()));
+                    got.push(id(&r));
                 }
             }
             got
@@ -557,7 +641,7 @@ mod tests {
 
         /// Empty drains, with the decoder taking records between them,
         /// until nothing is held.
-        fn settle(&mut self) -> Vec<u32> {
+        fn settle(&mut self) -> Vec<u16> {
             let mut got = Vec::new();
             while self.feed.drained().unwrap() {
                 got.extend(self.take());
@@ -568,6 +652,10 @@ mod tests {
 
         fn drops(&self) -> u64 {
             self.drops.load(Ordering::Relaxed)
+        }
+
+        fn lost_alerts(&self) -> u64 {
+            self.lost_alerts.load(Ordering::Relaxed)
         }
     }
 
@@ -667,13 +755,131 @@ mod tests {
         let mut r = rig(4, 1024);
         r.send(0..4);
         assert!(r.feed.drained().unwrap(), "the mark waits for room");
-        for i in 4..8u32 {
+        for i in 4..8 {
             // The decoder takes one, one arrives: the queue stays full.
-            assert_eq!(r.rx.try_recv().unwrap(), (i - 4).to_le_bytes());
+            assert_eq!(id(&r.rx.try_recv().unwrap()), i - 4);
             r.send(i..i + 1);
             r.feed.drained().unwrap();
         }
         assert_eq!(r.rx.try_recv().unwrap(), START_DONE);
+    }
+
+    #[test]
+    fn what_counts_as_an_alert() {
+        let zeroed = |kind, len| is_alert(&rec(kind, 0, len));
+        for (kind, len) in [
+            (KIND_POLICY_MATCH, size_of::<RawPolicyMatch>()),
+            (KIND_LAUNCH_GUARD, size_of::<RawLaunchGuard>()),
+            (KIND_SELF_PROTECTION, size_of::<RawSelfProtection>()),
+            (KIND_AV_HIT, size_of::<RawAvHit>()),
+        ] {
+            assert!(zeroed(kind, len), "kind {kind}");
+        }
+        for kind in [
+            KIND_EXEC,
+            KIND_EXIT,
+            KIND_FORK,
+            KIND_FILE_CHANGE,
+            KIND_DNS_LEARN,
+        ] {
+            assert!(!zeroed(kind, 4096), "kind {kind}");
+        }
+
+        // Allowed connects are ordinary traffic and share the kind.
+        let conn = |v: u8| {
+            // SAFETY: `RawNetConn` is integers and arrays of them; all
+            // zeroes is a value of it.
+            let mut c: RawNetConn = unsafe { std::mem::zeroed() };
+            c.hdr.kind = KIND_NET_CONN;
+            c.verdict = v;
+            crate::net_flows::record_bytes(&c)
+        };
+        assert!(is_alert(&conn(verdict::WOULD_DENY)));
+        assert!(!is_alert(&conn(verdict::NO_RULE)));
+        assert!(!is_alert(&conn(verdict::ALLOWED)));
+        let cut = std::mem::offset_of!(RawNetConn, verdict);
+        assert!(!is_alert(&conn(verdict::WOULD_DENY)[..cut]));
+
+        assert!(!is_alert(&[]));
+        assert!(!is_alert(&KIND_POLICY_MATCH.to_ne_bytes()[..1]));
+    }
+
+    /// The defect: once caught up, a full queue dropped a record of any
+    /// kind, the kernel's alerts among them.
+    #[test]
+    fn a_full_queue_keeps_alerts_and_drops_telemetry() {
+        let mut r = settled();
+        r.send(0..6);
+        r.alert(6, 960);
+        r.send(7..8);
+        r.alert(8, 960);
+        assert_eq!(r.settle(), [0, 1, 2, 3, 6, 8]);
+        assert_eq!((r.drops(), r.lost_alerts()), (3, 0));
+    }
+
+    /// An alert is named after the last exec record read for its process, so
+    /// it must stay where it was between the others.
+    #[test]
+    fn nothing_overtakes_a_held_alert() {
+        let mut r = settled();
+        r.send(0..4);
+        r.alert(4, 960);
+        let mut got = vec![id(&r.rx.try_recv().unwrap())];
+        r.send(5..6);
+        got.extend(r.take());
+        r.send(6..7);
+        got.extend(r.settle());
+        assert_eq!(got, [0, 1, 2, 3, 4, 6]);
+        assert_eq!((r.drops(), r.lost_alerts()), (1, 0));
+    }
+
+    /// Telemetry that used the whole start budget leaves the alerts theirs.
+    #[test]
+    fn a_start_backlog_past_its_budget_still_keeps_alerts() {
+        let mut r = rig(4, 10 * 4);
+        r.send(0..15);
+        r.alert(15, 960);
+        let want: Vec<_> = (0..14).chain([15]).collect();
+        assert_eq!(r.settle(), want);
+        assert_eq!((r.drops(), r.lost_alerts()), (1, 0));
+    }
+
+    /// Memory is bounded for alerts too, and what is lost past it is not
+    /// counted as telemetry.
+    #[test]
+    fn past_their_room_the_newest_alerts_are_dropped_and_counted() {
+        let mut r = settled();
+        r.send(0..4);
+        for i in 4..4 + 1030 {
+            r.alert(i, 1024);
+        }
+        assert_eq!((r.drops(), r.lost_alerts()), (0, 6));
+        assert_eq!(r.settle(), (0..4 + 1024).collect::<Vec<_>>());
+    }
+
+    /// The mark must still end the catch-up, or a missing canary is excused
+    /// for ever.
+    #[test]
+    fn an_alert_behind_the_start_mark_is_kept_and_the_mark_still_goes_out() {
+        let mut r = rig(4, 1024);
+        r.send(0..4);
+        assert!(r.feed.drained().unwrap(), "the mark waits for room");
+        r.send(4..5);
+        r.alert(5, 960);
+        assert_eq!(r.settle(), [0, 1, 2, 3, 5]);
+        assert!(!r.catching_up);
+        assert_eq!((r.drops(), r.lost_alerts()), (1, 0));
+    }
+
+    /// A held alert is out of the ring: only the stop can hand it over.
+    #[test]
+    fn a_stop_hands_over_held_alerts() {
+        let mut r = settled();
+        r.send(0..4);
+        r.alert(4, 960);
+        let (got, end) = stop(r, 1 << 20, soon(), 5..7);
+        assert_eq!(got, (0..7).collect::<Vec<_>>());
+        end.unwrap();
     }
 
     #[test]
@@ -691,18 +897,18 @@ mod tests {
         r: Rig,
         ring_bytes: usize,
         until: Instant,
-        mut ring: impl Iterator<Item = u32> + Send + 'static,
-    ) -> (Vec<u32>, Result<(), Disconnected>) {
+        mut ring: impl Iterator<Item = u16> + Send + 'static,
+    ) -> (Vec<u16>, Result<(), Disconnected>) {
         let Rig { feed, rx, .. } = r;
         let t = thread::spawn(move || {
             feed.finish(ring_bytes, until, || {
-                ring.next().map(|i| i.to_le_bytes().to_vec())
+                ring.next().map(|i| rec(KIND_EXIT, i, 4))
             })
         });
         let got = rx
             .iter()
             .filter(|r| *r != START_DONE)
-            .map(|r| u32::from_le_bytes(r.try_into().unwrap()))
+            .map(|r| id(&r))
             .collect();
         (got, t.join().unwrap())
     }

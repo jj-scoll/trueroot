@@ -1259,6 +1259,17 @@ mod daemon_side {
     }
 
     #[test]
+    fn alerts_dropped_at_the_queue_count_as_alerts() {
+        let mut s = open_status();
+        s.pipeline.queue_drops = 1;
+        s.pipeline.queue_dropped_alerts = 2;
+        s.store.dropped_alerts = 7;
+        let snap = snapshot_from_status(&s, (0, 0), vec![], Enforce::Off);
+        assert_eq!(snap.userspace_drops.telemetry, 1);
+        assert_eq!(snap.userspace_drops.alerts, 9);
+    }
+
+    #[test]
     fn snapshot_folds_ecs_drops_into_telemetry() {
         let mut s = open_status();
         s.pipeline.ecs = Some(EcsStatus {
