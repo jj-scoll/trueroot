@@ -45,8 +45,9 @@ block, pass `--expect-tier T1`.
 
 The script also logs `policy error:` and the error if the daemon reports one.
 If the new version refuses a policy that the installed version takes, the
-upgrade counts as failed. If both refuse it, the install goes on: repair the
-file, as after a reboot no policy is in force. A policy that is in force
+upgrade counts as failed. If both refuse it, or it does not fit the kernel
+maps, the install goes on: repair the file, as after a reboot no policy is in
+force. A policy that is in force
 without some of its objects never fails an install.
 
 For a server, use the profile in the archive. It turns on Sigma detection,
@@ -143,6 +144,9 @@ and the event data stay. From v0.1.0-rc.3 to v0.1.0-rc.2:
 What you lose:
 
 - The fixes and the kernel setting rules of rc.3.
+- Part of the daemon's own protection: rc.2 does not guard its run directory,
+  its event feeds or its cgroup, and does not refuse signals that the kernel
+  sends it for a file. Its watchdog does not thaw a frozen cgroup.
 - rc.2 cannot read stored events with `lineage.effective: "excepted"`:
   `trueroot explain` fails on them, and `trueroot plan` calls its evidence
   incomplete while they are in its window.

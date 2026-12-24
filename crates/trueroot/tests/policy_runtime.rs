@@ -57,6 +57,26 @@ fn start_without_active_toml_uses_the_shipped_policy() {
     assert_eq!(rt.object_coverage(), coverage_of(SHIPPED).as_slice());
 }
 
+/// `packaging/install.sh` looks for this text.
+#[test]
+fn a_policy_that_does_not_fit_the_kernel_maps_is_rejected() {
+    let t = tempfile::tempdir().unwrap();
+    write(t.path(), ACTIVE, SHIPPED);
+    let full = MemBackend {
+        capacity: Some(0),
+        ..Default::default()
+    };
+    let mut rt = PolicyRuntime::new(full, PolicyNames::default(), t.path(), KEY);
+    rt.start();
+    let st = rt.status().lock().unwrap().clone();
+    assert_eq!(st.rejected, Some(true));
+    let err = st.last_error.unwrap();
+    assert!(
+        err.contains("active.toml: policy map insert failed"),
+        "{err}"
+    );
+}
+
 #[test]
 fn start_does_not_substitute_the_shipped_policy_for_a_broken_active_toml() {
     let t = tempfile::tempdir().unwrap();

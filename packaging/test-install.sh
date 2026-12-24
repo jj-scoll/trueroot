@@ -132,8 +132,9 @@ export PATH="$T/bin:$PATH"
 # option existed. NO_FIELD: its JSON lacks policy.rejected, and a rejected
 # policy does not change its exit code, as before that field existed. HANGS:
 # `status` takes 10 s. BADPOLICY: it refuses every policy; the others refuse one
-# that says BROKEN, and apply one that says SHARED in part. MUTE: `status
-# --json` fails. CTRL_C: Ctrl-C while that runs, which reaches the process in
+# that says BROKEN, and apply one that says SHARED in part. One that says LARGE
+# compiles but does not fit the kernel maps; LARGE_SHIPPED: its shipped policy
+# is one. MUTE: `status --json` fails. CTRL_C: Ctrl-C while that runs, which reaches the process in
 # `installer` too. CHECK_RC=<n>: what `policy check` exits with.
 fake_bin() {
 	cat >"$1" <<BIN
@@ -145,6 +146,7 @@ BIN
 	cat >>"$1" <<'BIN'
 flag() { grep -q "^# .*$1" "$0"; }
 refuses() { flag BADPOLICY || grep -qs BROKEN "$1"; }
+large() { grep -qs LARGE "$1" || { flag LARGE_SHIPPED && [ ! -s "$1" ]; }; }
 case "$*" in
 --version) echo "trueroot $version" ;;
 "status --help") grep -q '^# .*NO_FLAG' "$0" || echo "  --expect-tier <T>" ;;
@@ -153,7 +155,7 @@ case "$*" in
 	! grep -q '^# .*HANGS' "$0" || for i in 1 2 3 4 5 6 7 8 9 10; do echo x >>"$T/clock"; done
 	[ -e "$T/active" ] || exit 3
 	[ ! -e "$T/rules-bad" ] || exit 1
-	flag NO_FIELD || ! refuses "$T/loaded" || exit 1
+	flag NO_FIELD || { ! refuses "$T/loaded" && ! large "$T/loaded"; } || exit 1
 	case $3:$tier in T0:T? | T1:T1 | T1:T2 | T2:T2) [ "$tier" != Tx ] ;; *) exit 1 ;; esac
 	;;
 "status --json")
@@ -170,6 +172,10 @@ case "$*" in
 	rejected=false
 	if refuses "$T/loaded"; then
 		err='"active.toml: bad \\"names\\""'
+		rejected=true
+	elif large "$T/loaded"; then
+		err='"active.toml: policy map insert failed: map full"'
+		[ -s "$T/loaded" ] || err='"<shipped policy.toml>: policy map insert failed: map full"'
 		rejected=true
 	elif grep -qs SHARED "$T/loaded"; then
 		err='"active.toml: applied with excluded objects: a"'
@@ -240,6 +246,7 @@ archive blocks2 1.2.0 T2
 archive badpolicy 6.0.0 T1 BADPOLICY
 archive badpolicy2 6.1.0 T1 BADPOLICY
 archive nofield 1.0.1 T1 NO_FIELD
+archive largeshipped 6.4.0 T1 LARGE_SHIPPED
 archive mute 6.2.0 T1 MUTE
 archive ctrlc 6.3.0 T1 CTRL_C
 
@@ -1406,6 +1413,19 @@ for why in kernel boot binary; do
 done
 end
 
+# As a power loss can leave it.
+begin a_record_that_was_cut_short_does_not_stop_the_rerun
+for record in "" "T1 yes"; do
+	new_root
+	run v1 install.sh
+	printf %s "$record" >"$R/var/lib/trueroot-install/previous/before"
+	touch "$R/var/lib/trueroot-install/pending"
+	run v2 install.sh
+	check "'$record': exit $rc" rc_is 0
+	check "'$record': binary" installed_is v2
+done
+end
+
 # active <text>: the host's own policy.
 active() {
 	mkdir -p "$R/var/lib/trueroot/policy"
@@ -1447,6 +1467,39 @@ for old in v1 nofield; do
 	check "$old: binary" installed_is v2
 	check "$old: did not name the error" said 'policy error: active.toml: bad .*names'
 	check "$old: did not say whose it is" said 'refuses it too'
+done
+end
+
+# `policy check` only compiles, so the old version seems to take it.
+begin a_policy_that_does_not_fit_the_kernel_maps_does_not_undo_an_upgrade
+new_root
+active own
+run v1 install.sh
+active LARGE
+run v2 install.sh
+check "exit $rc" rc_is 0
+check binary installed_is v2
+check "did not name the error" said 'policy error: active.toml: policy map insert failed'
+check "did not say why it goes on" said 'does not fit the kernel maps'
+end
+
+# That one came with the new version, so going back helps.
+begin a_shipped_policy_that_does_not_fit_undoes_the_upgrade
+new_root
+run v1 install.sh
+run largeshipped install.sh
+check "exit $rc" rc_is 1
+check binary installed_is v1
+end
+
+begin a_shipped_policy_in_force_in_part_can_be_lost_too
+for old in v1 nofield; do
+	new_root
+	run "$old" install.sh
+	echo SHARED >"$T/loaded"
+	run badpolicy install.sh
+	check "$old: exit $rc" rc_is 1
+	check "$old: binary" installed_is "$old"
 done
 end
 

@@ -27,7 +27,8 @@
 # The same happens if the new version refuses the host's policy and the one
 # before it takes it. If that one refuses it too, or that is not known, the log
 # says so and the install goes on. So it does for a policy that is in force
-# without some of its objects.
+# without some of its objects, and for a policy file of the host that does not
+# fit the kernel maps.
 #
 # Ctrl-C or SIGTERM once files are being replaced also puts the previous
 # version back. A dropped SSH session does not stop the run: it goes on to
@@ -351,8 +352,10 @@ ask_host() {
 		code=0
 		timeout 60 "$BIN" policy check "$state/policy/active.toml" >/dev/null 2>&1 || code=$?
 		case $code in 0) took=yes ;; 2) took=no ;; esac
-	elif [ -n "$had" ] && [ -z "$(printf '%s\n' "$now" | policy_error)" ]; then
-		took=yes # the shipped one
+	elif [ -n "$had" ]; then # the shipped one, if it is in force
+		case $(printf '%s\n' "$now" | policy_error) in
+		"" | *": applied with excluded objects: "* | *": egress rules not applied: "*) took=yes ;;
+		esac
 	fi
 	[ -n "$had" ] || had=$(last_tier "$state")
 	had=${had:-unknown}
@@ -384,7 +387,10 @@ trap 'stop=1' INT TERM
 if [ -e "$PENDING" ]; then
 	log "an earlier install did not finish; keeping its backup"
 	if [ -e "$PREV/before" ]; then
-		read -r had took <"$PREV/before"
+		read -r had took <"$PREV/before" || { # cut short by a power loss
+			had=unknown
+			took=unknown
+		}
 	elif ! cmp -s "$BIN" "$PREV/trueroot"; then
 		# An older script's run, and the version it left has answered.
 		had=unknown
@@ -502,6 +508,12 @@ wait_healthy() {
 	[ "$(restarts)" = "$n" ]
 }
 
+# The host's own policy compiles but does not fit the kernel maps, which
+# `policy check` does not see. The error of a shipped one names another file.
+does_not_fit() {
+	case $error in *"active.toml: policy map insert failed"*) ;; *) return 1 ;; esac
+}
+
 # Logs the policy's error, if there is one, and sets `rejected`. Fails if the
 # status cannot be read.
 say_policy() {
@@ -512,7 +524,13 @@ say_policy() {
 	[ -n "$error" ] || return 0
 	log "policy error: $error"
 	case $rejected in
-	true) log "that policy is not in force; test the file with: trueroot policy check FILE" ;;
+	true)
+		if does_not_fit; then
+			log "that policy is not in force: it does not fit the kernel maps"
+		else
+			log "that policy is not in force; test the file with: trueroot policy check FILE"
+		fi
+		;;
 	false) log "the policy is in force, but not all of it" ;;
 	*) log "this version does not say whether the policy is in force" ;;
 	esac
@@ -526,6 +544,10 @@ policy_kept() {
 	}
 	[ -z "$stop" ] || return 1
 	[ "$rejected" = true ] && [ "$changed" = 1 ] || return 0
+	if does_not_fit; then
+		log "another version would most likely reject it too, so the install goes on"
+		return 0
+	fi
 	case $took in
 	yes)
 		why="it refuses the policy, which the version before it takes"
