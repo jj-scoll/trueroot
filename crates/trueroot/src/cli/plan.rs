@@ -451,8 +451,8 @@ fn render(r: &Report) -> String {
 
     let _ = writeln!(
         out,
-        "\nallowed by an allow rule: {}\nno rule matched: {}",
-        r.replay.allowed, r.replay.no_match
+        "\nallowed by an allow rule: {}\nexcepted by except_openers: {}\nno rule matched: {}",
+        r.replay.allowed, r.replay.excepted, r.replay.no_match
     );
     let unresolved: u64 = r.replay.unresolved.iter().map(|u| u.count).sum();
     let _ = writeln!(out, "unresolved: {unresolved}");

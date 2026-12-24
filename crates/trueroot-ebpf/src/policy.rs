@@ -19,13 +19,16 @@
 //!   `file_exec` one with `__FMODE_EXEC` in `f_flags`; `exec_target` is
 //!   `bprm_check_security`'s `bprm->file` (`hooks.rs`);
 //! - an entry matches when `tag_mask & tags != 0` and the opener
-//!   (`current->mm->exe_file`'s inode) is not in its opener set;
+//!   (`current->mm->exe_file`'s inode) is not in its opener set, or is in
+//!   it but runs foreign code (`foreign.rs`): that voids every exception;
 //! - the decision is the first matching enforce-mode deny, else the first
-//!   matching deny, else the first matching allow, else no match.
+//!   matching deny, else the first matching allow, else the first deny that
+//!   only its opener set kept from matching (enforce mode first), which is
+//!   let through and recorded as `EXCEPTED`, else no match.
 //!
-//! One `RawPolicyMatch` is emitted per invocation whose decision is Deny or
-//! Allow (none for no match), stamped with the generation of the set
-//! walked (`CONFIG[POLICY_GEN_A + sel]`).
+//! One `RawPolicyMatch` is emitted per invocation unless the decision is no
+//! match, stamped with the generation of the set walked
+//! (`CONFIG[POLICY_GEN_A + sel]`).
 //!
 //! A task with no lineage tag ends the walk at once, except on `file_open`
 //! of a decoy (`UNTAGGED_OBJ`, issue #83): [`untagged_pick`] decides that
@@ -36,11 +39,12 @@ use aya_ebpf::{bindings::task_struct, helpers::generated::bpf_get_current_task_b
 use trueroot_common::{
     ANY_DIR_CHILD_DEV, ANY_DIR_DEV, DIR_WALK_DEPTH, DirClass, InodeKey, KIND_POLICY_MATCH,
     MAX_RULES_PER_CLASS, NameKey, OpenerKey, RawPolicyMatch, RuleSet, SUFFIX_DEV, SUFFIX_MAX_LEN,
-    action, config_idx, dirs, drop_idx, hook_bit, mode, suffix,
+    action, config_idx, dirs, drop_idx, effective, hook_bit, mode, suffix,
 };
 
 use crate::events::{count_drop, fill_header, reserve_alert_raw, stamp_seq};
 use crate::fim::fim_observe;
+use crate::foreign::is_marked;
 use crate::lineage::{EMPTY, lineage_get};
 use crate::maps::{
     ANY_DIR_A, ANY_DIR_B, DIR_CLASS_A, DIR_CLASS_B, NAMED_A, NAMED_B, OBJ_CLASS_A, OBJ_CLASS_B,
@@ -49,7 +53,7 @@ use crate::maps::{
 };
 use crate::offsets::{
     NO_INODE, OFF_DENTRY_NAME, OFF_DENTRY_PARENT, OFF_FILE_DENTRY, OFF_FILE_FLAGS, OFF_FILE_MODE,
-    OFF_MM_EXE_FILE, OFF_TASK_MM, dentry_key, file_inode_key, rd,
+    OFF_MM_EXE_FILE, OFF_TASK_MM, dentry_key, file_inode_key, rd, tgid_of,
 };
 
 const EACCES: i32 = 13;
@@ -332,18 +336,26 @@ struct Found {
 /// What the rule walk has picked so far.
 #[repr(C)]
 struct Pick {
-    deny: u32,
-    deny_enforce: u32,
-    allow: u32,
+    /// One `RANK_*`, or 0.
+    rank: u32,
+    rule: u32,
     /// The hook bits the picked rule applied on.
     via: u32,
+    /// `effective::EXCEPTION_VOID` when the rule's opener set holds the
+    /// opener and foreign code voided that, else 0.
+    void: u32,
 }
 
-/// [`Best::rank`]: an enforce-mode deny beats an audit-mode deny, which
-/// beats an allow; 0 is no decision.
-const RANK_ENFORCE: u32 = 3;
-const RANK_DENY: u32 = 2;
-const RANK_ALLOW: u32 = 1;
+/// [`Pick::rank`], [`Best::rank`]: an enforce-mode deny beats an audit-mode
+/// deny, which beats an allow, which beats a deny whose opener is excepted;
+/// 0 is no decision.
+const RANK_ENFORCE: u32 = 5;
+const RANK_DENY: u32 = 4;
+const RANK_ALLOW: u32 = 3;
+const RANK_EXCEPTED_ENFORCE: u32 = RANK_ENFORCE - EXCEPTED_BY;
+const RANK_EXCEPTED: u32 = RANK_DENY - EXCEPTED_BY;
+/// How far an exception that holds takes a deny down.
+const EXCEPTED_BY: u32 = 3;
 
 /// The strictest decision over the names of one operation, and the name it
 /// was taken on. [`consider`] says which of two equally strict ones.
@@ -356,6 +368,9 @@ struct Best {
     object: InodeKey,
     dir: InodeKey,
     dentry: u64,
+    /// As [`Pick::void`]; 64 bits, so the struct has no padding for
+    /// [`launder`] to read.
+    void: u64,
 }
 
 /// What every name of one invocation is decided against.
@@ -363,6 +378,8 @@ struct Decide {
     sel: u32,
     hook: u32,
     on: u32,
+    /// `effective::EXCEPTION_VOID` when the process runs foreign code.
+    void: u32,
     tags: u32,
     opener: InodeKey,
 }
@@ -424,30 +441,20 @@ unsafe fn consider(c: &Decide, best: &mut Best, object: InodeKey, dentry: u64) {
         // SAFETY: `skip` is on this stack.
         unsafe { launder(&raw mut skip) };
         // SAFETY: a policy map value, valid for this run.
-        let p = unsafe { pick(rules, c.on, c.tags, c.sel, c.opener, skip) };
-        let rank = if p.deny != NO_RULE {
-            if p.deny_enforce != 0 {
-                RANK_ENFORCE
-            } else {
-                RANK_DENY
-            }
-        } else if p.allow != NO_RULE {
-            RANK_ALLOW
-        } else {
-            0
-        };
+        let p = unsafe { pick(rules, c, skip) };
         // `best.rank` is 0 until a name matched, so only the second name,
         // the old one of a rename or link, can meet its own rank here.
         let old_by_place = f.any_dir == 0;
-        if rank > best.rank || (rank != 0 && rank == best.rank && old_by_place) {
+        if p.rank > best.rank || (p.rank != 0 && p.rank == best.rank && old_by_place) {
             *best = Best {
-                rank,
-                rule_idx: if p.deny != NO_RULE { p.deny } else { p.allow },
+                rank: p.rank,
+                rule_idx: p.rule,
                 via: p.via,
                 class: f.class,
                 object: f.object,
                 dir: f.dir,
                 dentry: f.dentry,
+                void: u64::from(p.void),
             };
         }
     }
@@ -527,19 +534,19 @@ unsafe fn suffix_hit(sel: u32, dentry: u64, word: u32) -> bool {
     s.hit != 0
 }
 
-/// The rules of one class that apply to this invocation: the first deny
-/// (an enforce-mode one over an audit-mode one) and the first allow.
+/// The rule of one class that decides this invocation: the first of the
+/// highest rank.
 ///
 /// # Safety
 /// `rules` must be a policy map value valid for this program run.
 #[inline(always)]
-unsafe fn pick(rules: &RuleSet, on: u32, tags: u32, sel: u32, opener: InodeKey, skip: u32) -> Pick {
+unsafe fn pick(rules: &RuleSet, c: &Decide, skip: u32) -> Pick {
     let n = rules.n;
     let mut pick = Pick {
-        deny: NO_RULE,
-        deny_enforce: 0,
-        allow: NO_RULE,
+        rank: 0,
+        rule: NO_RULE,
         via: 0,
+        void: 0,
     };
     for i in 0..MAX_RULES_PER_CLASS {
         if i as u32 >= n {
@@ -552,23 +559,28 @@ unsafe fn pick(rules: &RuleSet, on: u32, tags: u32, sel: u32, opener: InodeKey, 
         } else {
             e.hooks
         };
-        if skip & (1 << i) == 0
-            && hooks & on != 0
-            && e.tag_mask & tags != 0
-            && !excepted(sel, e.opener_set, opener)
-        {
-            if e.action == action::DENY {
-                let enforce = (e.mode == mode::ENFORCE) as u32;
-                if pick.deny == NO_RULE || (enforce != 0 && pick.deny_enforce == 0) {
-                    pick.deny = e.rule_idx;
-                    pick.deny_enforce = enforce;
-                    pick.via = hooks & on;
-                }
-            } else if e.action == action::ALLOW && pick.allow == NO_RULE {
-                pick.allow = e.rule_idx;
-                if pick.deny == NO_RULE {
-                    pick.via = hooks & on;
-                }
+        if skip & (1 << i) == 0 && hooks & c.on != 0 && e.tag_mask & c.tags != 0 {
+            let named = excepted(c.sel, e.opener_set, c.opener);
+            let holds = named && c.void == 0;
+            let rank = if e.action == action::DENY {
+                let rank = if e.mode == mode::ENFORCE {
+                    RANK_ENFORCE
+                } else {
+                    RANK_DENY
+                };
+                if holds { rank - EXCEPTED_BY } else { rank }
+            } else if e.action == action::ALLOW && !holds {
+                RANK_ALLOW
+            } else {
+                0
+            };
+            if rank > pick.rank {
+                pick = Pick {
+                    rank,
+                    rule: e.rule_idx,
+                    via: hooks & c.on,
+                    void: if named { c.void } else { 0 },
+                };
             }
         }
         // SAFETY: `pick` is on this stack.
@@ -677,6 +689,7 @@ unsafe fn untagged_pick(sel: u32, a: &HookArgs, opener: InodeKey, best: &mut Bes
         object: a.object,
         dir: dentry_key(rd::<u64>(a.dentry, &OFF_DENTRY_PARENT).unwrap_or(0)),
         dentry: a.dentry,
+        void: 0,
     };
     true
 }
@@ -717,11 +730,8 @@ pub unsafe fn policy_hook(a: &HookArgs, lsm: bool) -> i32 {
     if tags == 0 && (hook != hook_bit::FILE_OPEN || config(config_idx::UNTAGGED_N_A + sel) == 0) {
         return 0;
     }
-    let opener = file_inode_key(
-        rd::<u64>(task as u64, &OFF_TASK_MM)
-            .and_then(|mm| rd::<u64>(mm, &OFF_MM_EXE_FILE))
-            .unwrap_or(0),
-    );
+    let mm = rd::<u64>(task as u64, &OFF_TASK_MM).unwrap_or(0);
+    let opener = file_inode_key(rd::<u64>(mm, &OFF_MM_EXE_FILE).unwrap_or(0));
 
     // Each name of the operation is decided on its own, and the strictest
     // decision wins: a rename or link whose source is in a class that has
@@ -734,6 +744,7 @@ pub unsafe fn policy_hook(a: &HookArgs, lsm: bool) -> i32 {
         object: NO_INODE,
         dir: NO_INODE,
         dentry: 0,
+        void: 0,
     };
     if tags == 0 {
         // SAFETY: `hook` is `file_open` here, so `a` is its arguments.
@@ -745,14 +756,18 @@ pub unsafe fn policy_hook(a: &HookArgs, lsm: bool) -> i32 {
         // `file_write`, an exec open also `file_exec`. Four constant masks
         // would have the verifier walk every class lookup once per mask
         // (debian12's file_open passed 1M insns): as an unknown scalar
-        // they share one walk.
-        let mut on = a.hook | a.open_bits;
-        // SAFETY: `on` is on this stack.
-        unsafe { launder(&mut on) };
+        // they share one walk. So is the mark, for the same reason.
+        let mut known = [a.hook | a.open_bits, 0];
+        if is_marked(tgid_of(task as u64), mm) {
+            known[1] = effective::EXCEPTION_VOID;
+        }
+        // SAFETY: `known` is on this stack.
+        unsafe { launder(&raw mut known) };
         let ctx = Decide {
             sel,
             hook: a.hook,
-            on,
+            on: known[0],
+            void: known[1],
             tags,
             opener,
         };
@@ -799,12 +814,28 @@ pub unsafe fn policy_hook(a: &HookArgs, lsm: bool) -> i32 {
             best.via,
             best.class,
         ),
+        RANK_EXCEPTED_ENFORCE => (
+            best.rule_idx,
+            action::DENY,
+            mode::ENFORCE,
+            best.via,
+            best.class,
+        ),
+        RANK_EXCEPTED => (
+            best.rule_idx,
+            action::DENY,
+            mode::AUDIT,
+            best.via,
+            best.class,
+        ),
         _ => return 0,
     };
 
-    let would_deny = act == action::DENY && md == mode::ENFORCE && lsm;
+    let would_deny = best.rank == RANK_ENFORCE && lsm;
     let enabled = config(config_idx::ENFORCE_ENABLED) == 1;
-    let effective = if would_deny && enabled {
+    let effective = if best.rank < RANK_ALLOW {
+        effective::EXCEPTED
+    } else if would_deny && enabled {
         if enforcing() { EFF_DENIED } else { EFF_STALE }
     } else {
         EFF_AUDIT
@@ -839,7 +870,7 @@ pub unsafe fn policy_hook(a: &HookArgs, lsm: bool) -> i32 {
             (*r).class_id = class;
             (*r).action = act;
             (*r).mode = md;
-            (*r).effective = effective;
+            (*r).effective = effective | best.void as u32;
             (*r).policy_gen = config(config_idx::POLICY_GEN_A + sel) as u32;
             // A write open reports `file_write`, an exec open `file_exec`,
             // when only that made the rule apply.

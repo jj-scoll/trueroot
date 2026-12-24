@@ -2,23 +2,23 @@
 //! [`crate::sink::EcsSink`] that writes only what [`wanted`] keeps, and rate
 //! limits only what [`rate_limited`] selects.
 
-use trueroot_events::Event;
+use trueroot_events::{Effective, Event};
 
 use crate::entity::policy_match_is_allow;
 
-/// A positive list: an alert that is not an allow policy match, or a
-/// coverage event. Exec, exit and every other `kind = "event"` stay off the
+/// A positive list: an alert that is not a policy match the policy lets
+/// through (an allow, an excepted opener), or a coverage event. Exec, exit and every other `kind = "event"` stay off the
 /// feed, so a filtered event is never a drop.
 pub fn wanted(e: &Event) -> bool {
-    (e.event.kind == "alert" && !is_allow_match(e)) || e.event.action == "coverage"
+    (e.event.kind == "alert" && !is_let_through(e)) || e.event.action == "coverage"
 }
 
-fn is_allow_match(e: &Event) -> bool {
+fn is_let_through(e: &Event) -> bool {
     e.event.action == "policy_match"
-        && e.lineage
-            .as_ref()
-            .and_then(|l| l.reason.as_deref())
-            .is_some_and(policy_match_is_allow)
+        && e.lineage.as_ref().is_some_and(|l| {
+            l.effective == Some(Effective::Excepted)
+                || l.reason.as_deref().is_some_and(policy_match_is_allow)
+        })
 }
 
 /// Alerts are rate limited on the feed; coverage is never.
@@ -91,6 +91,10 @@ mod tests {
     fn wanted_is_a_positive_list() {
         let deny = policy("deny by rule r on class c; mode enforce", Effective::Denied);
         let allow = policy("allow by rule r on class c; mode audit", Effective::Audit);
+        let excepted = policy(
+            "excepted by rule r on class c; mode enforce",
+            Effective::Excepted,
+        );
         let sigma = Event::sigma_match(at(), EventId::new_at(at()), &exec(), rule(), "high");
         let coverage = Event::coverage(at(), EventId::new_at(at()), Coverage::default());
         let mut future_alert = deny.clone();
@@ -108,7 +112,7 @@ mod tests {
         for e in [&deny, &sigma, &coverage, &future_alert] {
             assert!(wanted(e), "{} should be forwarded", e.event.action);
         }
-        for e in [&exec(), &exit, &allow, &connect] {
+        for e in [&exec(), &exit, &allow, &excepted, &connect] {
             assert!(!wanted(e), "{} should not be forwarded", e.event.action);
         }
     }
