@@ -4103,7 +4103,10 @@ fn opened_by_id(shell: &str, what: &str) -> Result<(u32, Vec<String>, usize)> {
 fn selfprot_own_ids_after_restarts(ctx: &Ctx) -> Result<()> {
     use super::server_profile::{PROFILE, clean, install_packs};
     let cfg = PROFILE.replacen("enforce_enabled = false", "enforce_enabled = true", 1);
-    ensure!(cfg != PROFILE, "the profile sets no enforce_enabled = false");
+    ensure!(
+        cfg != PROFILE,
+        "the profile sets no enforce_enabled = false"
+    );
     clean()?;
     install_packs()?;
     let boot_assess = std::path::Path::new(super::loader::BOOT_ASSESS_PATH);
