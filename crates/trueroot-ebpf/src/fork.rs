@@ -15,7 +15,8 @@
 //!
 //! - A new process of a parent marked in `FOREIGN_CODE` is marked too.
 //!
-//! A parent without lineage is left alone: the child gets none either.
+//! A parent without lineage is left alone: the child gets none either, nor
+//! what an earlier process with its pid left in `LINEAGE_BY_TGID`.
 //! While the daemon seeds, that fork is recorded (`record_for_seeding`).
 
 use aya_ebpf::{bindings::task_struct, programs::BtfTracePointContext};
@@ -23,8 +24,8 @@ use trueroot_common::{KIND_FORK, RawFork, SessionRef, TaskLineage, drop_idx, see
 
 use crate::events::{add_one, fill_header, reserve};
 use crate::foreign;
-use crate::lineage::{is_empty, lineage_get, lineage_store, mirror, orphan_check};
-use crate::maps::{SEED_CTL, SEED_FORKS};
+use crate::lineage::{EMPTY, is_empty, lineage_get, lineage_store, mirror, orphan_check};
+use crate::maps::{LINEAGE_BY_TGID, SEED_CTL, SEED_FORKS};
 use crate::offsets::{OFF_TASK_PID, OFF_TASK_REAL_PARENT, process_start_ns, rd, tgid_of};
 
 /// # Safety
@@ -34,17 +35,20 @@ pub unsafe fn on_fork(ctx: &BtfTracePointContext) {
     let parent: *mut task_struct = ctx.arg(0);
     let child: *mut task_struct = ctx.arg(1);
     record_for_seeding(parent as u64, child as u64);
-    // SAFETY: tracepoint arguments are trusted task pointers.
-    let Some(pp) = (unsafe { lineage_get(parent) }) else {
-        return;
-    };
-    // SAFETY: lineage_get returns a valid map value pointer.
-    let mut p = unsafe { *pp };
-    if is_empty(&p) {
-        return;
-    }
+    // SAFETY: tracepoint arguments are trusted task pointers; lineage_get
+    // returns a valid map value pointer.
+    let mut p = unsafe { lineage_get(parent) }.map_or(EMPTY, |p| unsafe { *p });
     let (pt, ct) = (parent as u64, child as u64);
     let p_tgid = tgid_of(pt);
+    if is_empty(&p) {
+        let c_tgid = tgid_of(ct);
+        if c_tgid != p_tgid {
+            // The exit program did not run for the last process with this
+            // pid. The child has not run yet, so the row is not its own.
+            let _ = LINEAGE_BY_TGID.remove(&c_tgid);
+        }
+        return;
+    }
     if orphan_check(pt, &mut p) != 0 {
         // SAFETY: as above.
         unsafe { lineage_store(parent, &p) };

@@ -324,6 +324,23 @@ fn object_has_the_exec_recovery_program() {
     assert_eq!(size("RECOVER_WORK"), size(maps::ARGV_WORK));
 }
 
+/// A new process can get the pid of one whose exit left a lineage row
+/// behind. With a parent that has no lineage nothing is written over the
+/// row, so the fork program has to remove it.
+#[test]
+fn the_fork_program_removes_a_map_row() {
+    let file = object::File::parse(EBPF_OBJ).unwrap();
+    // `call` with the helper's number in `imm`; `src_reg` is 0 for a helper.
+    let deletes = |sec: &str| {
+        let calls = section(&file, sec).chunks_exact(8);
+        calls
+            .filter(|i| i[0] == 0x85 && i[1] >> 4 == 0 && i[4..] == [3, 0, 0, 0])
+            .count()
+    };
+    assert_eq!(deletes("tp_btf/sched_process_exit"), 2, "the decoder");
+    assert_eq!(deletes("tp_btf/sched_process_fork"), 1);
+}
+
 /// The mark that voids an opener exception: the program on the LSM hook and
 /// its twin, and a map with room for as many processes as the lineage mirror.
 #[test]
