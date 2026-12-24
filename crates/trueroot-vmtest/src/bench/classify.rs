@@ -111,6 +111,8 @@ pub const TABLE: &[(&str, Class)] = &[
     ("pipeline.forward.chunks_deleted", Class::Ignore),
     ("pipeline.forward.redacted", Class::Ignore),
     ("store.error", Class::Ignore),
+    // Retention at work; the alerts lost to it early are `evicted_alerts`.
+    ("store.days_deleted", Class::Ignore),
     // The guard's configuration, not a loss: the policy decides it.
     ("launch_guard", Class::Ignore),
     // Self-protection's configuration: decided at start, not a loss.

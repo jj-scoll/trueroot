@@ -17,6 +17,7 @@ pub mod av;
 pub mod bench;
 pub mod bundle;
 pub mod claims;
+pub mod clock;
 pub mod coverage;
 pub mod ecs;
 pub mod failure;
@@ -97,6 +98,7 @@ pub fn by_module() -> Vec<(&'static str, &'static [Scenario])> {
         ("policy", policy::SCENARIOS),
         ("failure", failure::SCENARIOS),
         ("ecs", ecs::SCENARIOS),
+        ("clock", clock::SCENARIOS),
         ("sigma", sigma::SCENARIOS),
         ("atomic", atomic::SCENARIOS),
         ("av", av::SCENARIOS),
