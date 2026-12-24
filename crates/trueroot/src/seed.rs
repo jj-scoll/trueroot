@@ -109,6 +109,8 @@ pub struct SeedProc {
     pub start_ticks: u64,
     /// `/proc/<pid>/exe` target without a ` (deleted)` suffix.
     pub executable: String,
+    /// Boot time from before `executable` was read; 0 when unknown.
+    pub read_ns: u64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -490,6 +492,7 @@ pub fn seed_existing(
     let mut done: HashMap<u32, SeedRecord> = HashMap::new();
     let mut seen: HashSet<u32> = HashSet::new();
     for pass in 0..2 {
+        let read_ns = crate::clock::boottime_ns().unwrap_or(0);
         for p in list_procs(&mounts)? {
             if !seen.insert(p.tgid) {
                 continue;
@@ -500,6 +503,7 @@ pub fn seed_existing(
                 ppid: p.ppid,
                 start_ticks: p.start_ticks,
                 executable: String::from_utf8_lossy(&p.exe_path).into_owned(),
+                read_ns,
             });
             let mut rec = compute(&p, parent, resolved, npt);
             if is_empty(&rec.lineage) {
