@@ -624,8 +624,8 @@ const LINKS_OWNER: &str = "trueroot-owner";
 const LINKS_OTHER: &str = "trueroot-other";
 const PROTECTED_HARDLINKS: &str = "/proc/sys/fs/protected_hardlinks";
 
-/// One class with files by name and by directory, less what it excludes, and
-/// one over directories that each user fills.
+/// One class with files by name and by directory, less what it excludes, one
+/// over directories that each user fills, and one that guards only changes.
 const LINKS_POLICY: &str = r#"version = 2
 
 [[object_class]]
@@ -640,13 +640,25 @@ paths = [
     "/run/trueroot-links/held/key",
     "/run/trueroot-links/owner/named",
     "/run/trueroot-links/*/private/",
+    "/run/trueroot-links/*/.env",
     "~/notes/*",
 ]
 exclude = ["*.pub"]
 
+[[object_class]]
+id = "links-site"
+hooks = ["write", "namespace"]
+paths = ["/run/trueroot-links/site/**"]
+
 [[rule]]
 id = "audit.links-drop"
 object_class = "links-drop"
+tags = ["AGENT"]
+action = "deny"
+
+[[rule]]
+id = "audit.links-site"
+object_class = "links-site"
 tags = ["AGENT"]
 action = "deny"
 
@@ -665,10 +677,15 @@ const LINKS_FILES: &[(&str, bool)] = &[
     // In the owner's home: by name, and by the directory alone.
     ("owner/named", true),
     ("owner/private/note", true),
+    // In no home, by a link of the owner's.
+    ("site/shared/.env", true),
     // Excluded, and in no class.
     ("owner/private/list.pub", false),
     ("owner/plain", false),
 ];
+
+/// The owner's link, below [`LINKS`], and what it leads to.
+const LINKS_OWN: (&str, &str) = ("site/.env", "site/shared/.env");
 
 /// Links the other user makes, below [`LINKS`], and what they lead to.
 const LINKS_SYMBOLIC: &[(&str, &str)] = &[
@@ -676,6 +693,8 @@ const LINKS_SYMBOLIC: &[(&str, &str)] = &[
     ("other/drop/note", "owner/private/note"),
     ("other/private/list", "owner/private/list.pub"),
     ("other/notes/plain", "owner/plain"),
+    // In no home either, and before the owner's link.
+    ("attic/.env", "site/shared/.env"),
 ];
 const LINKS_HARD: (&str, &str) = ("other/drop/key", "held/key");
 
@@ -717,22 +736,31 @@ fn links_of_others_change_no_class(ctx: &Ctx) -> Result<()> {
 }
 
 fn links_loads(ctx: &Ctx, owner: (u32, u32), other: (u32, u32)) -> Result<()> {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt, chown};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, chown, lchown, symlink};
     const CFG: &str = "enforce_enabled = true\n";
     let at = |file: &str| format!("{LINKS}/{file}");
     fs::create_dir_all(at("held"))?;
-    for (home, (uid, gid)) in [("owner", owner), ("other", other)] {
-        for dir in ["", "/private", "/drop", "/notes"] {
-            let dir = at(&format!("{home}{dir}"));
-            fs::create_dir_all(&dir)?;
-            chown(&dir, Some(uid), Some(gid))?;
-        }
+    let mut dirs = vec![
+        ("site".to_owned(), owner),
+        ("site/shared".to_owned(), owner),
+        ("attic".to_owned(), other),
+    ];
+    for (home, ids) in [("owner", owner), ("other", other)] {
+        let below = ["", "/private", "/drop", "/notes"];
+        dirs.extend(below.map(|dir| (format!("{home}{dir}"), ids)));
+    }
+    for (dir, (uid, gid)) in &dirs {
+        fs::create_dir_all(at(dir))?;
+        chown(at(dir), Some(*uid), Some(*gid))?;
     }
     for (file, _) in LINKS_FILES {
         write(&at(file), "x\n")?;
         fs::set_permissions(at(file), fs::Permissions::from_mode(0o600))?;
         chown(at(file), Some(owner.0), Some(owner.1))?;
     }
+    let (own, to) = LINKS_OWN;
+    symlink(at(to), at(own))?;
+    lchown(at(own), Some(owner.0), Some(owner.1))?;
 
     let mut d = begin(ctx, CFG, Some(LINKS_POLICY))?;
     let g = policy_generation(ctx, "before the links")?;
@@ -2003,10 +2031,13 @@ mod tests {
                 fs::create_dir_all(at(home).join(dir)).unwrap();
             }
         }
-        fs::create_dir(at("held")).unwrap();
+        for dir in ["held", "site/shared", "attic"] {
+            fs::create_dir_all(at(dir)).unwrap();
+        }
         for (file, _) in LINKS_FILES {
             fs::write(at(file), "").unwrap();
         }
+        std::os::unix::fs::symlink(at(LINKS_OWN.1), at(LINKS_OWN.0)).unwrap();
         let src = LINKS_POLICY.replace(LINKS, t.path().to_str().unwrap());
         let key = |path: &Path| fsid::inode_key_for(path).unwrap();
         for linked in [false, true] {
