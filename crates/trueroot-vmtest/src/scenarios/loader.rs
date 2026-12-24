@@ -849,8 +849,9 @@ fn drops_pin_of_8_slots_is_replaced(ctx: &Ctx) -> Result<()> {
 }
 
 /// Where `cargo xtask vmtest` installs `TRUEROOT_VMTEST_PREV_BIN`: a
-/// `trueroot` from before the ring sequence (a248be1 or older), the build an
-/// upgrade replaces (`deploy/dogfood/setup.sh` keeps it as `trueroot.prev`).
+/// `trueroot` from before the `ALERTS` ring, such as the one in the released
+/// v0.1.0-rc.2 tarball, the build an upgrade replaces
+/// (`deploy/dogfood/setup.sh` keeps it as `trueroot.prev`).
 const PREV_BIN: &str = "/usr/local/bin/trueroot-prev";
 
 /// The ring reader's `SEQ` check interval (`ring_seq::CHECK_EVERY`).
@@ -972,28 +973,29 @@ fn sequenced_without_gap(ctx: &Ctx, what: &str, log: &Path) -> Result<()> {
 
 /// The dogfood upgrade (`deploy/dogfood/setup.sh` step 4: install the new
 /// binary, `systemctl restart`) over the pins of a daemon from before the
-/// ring sequence, then the downgrade and the upgrade back. Each start must
+/// `ALERTS` ring, then the downgrade and the upgrade back. Each start must
 /// reach the leg's usual tier and each SIGTERM exit cleanly.
 ///
-/// Upgrade: `SEQ` created and pinned, records stamped, no gap. Downgrade:
-/// the earlier build runs over pins that include `SEQ` while this build's
+/// Upgrade: `ALERTS` created and pinned, records stamped, no gap. Downgrade:
+/// the earlier build runs over pins that include `ALERTS` while this build's
 /// programs, still attached after its clean stop, may stamp records it
 /// reads. Back again: those records, and whatever the earlier build's
 /// programs left in the ring, must not read as a gap.
 fn upgrade_over_prev_pins(ctx: &Ctx) -> Result<()> {
     ensure!(
         Path::new(PREV_BIN).exists(),
-        "{PREV_BIN} is missing: run with TRUEROOT_VMTEST_PREV_BIN=<a musl trueroot from before the ring sequence>"
+        "{PREV_BIN} is missing: run with TRUEROOT_VMTEST_PREV_BIN=<a musl trueroot from before the ALERTS ring, v0.1.0-rc.2 or older>"
     );
     let prev = ctx.with_bin(Path::new(PREV_BIN));
     let seq_pin = maps_dir().join(maps::SEQ);
+    let alerts_pin = maps_dir().join(maps::ALERTS);
     let log = Path::new("/tmp/trueroot-upgrade.log");
     fresh()?;
 
     let old = start_at_usual_tier(&prev, "the earlier build", log)?;
     ensure!(
-        !seq_pin.exists(),
-        "the earlier build pinned SEQ: {PREV_BIN} is not from before the ring sequence"
+        !alerts_pin.exists(),
+        "the earlier build pinned ALERTS: {PREV_BIN} is not from before the ALERTS ring"
     );
     run_true(5)?;
     stop_cleanly(old, "the earlier build", log)?;
@@ -1001,21 +1003,27 @@ fn upgrade_over_prev_pins(ctx: &Ctx) -> Result<()> {
     // Upgrade.
     let what = "this build over the earlier pins";
     let d = start_at_usual_tier(ctx, what, log)?;
-    ensure!(seq_pin.exists(), "SEQ is not pinned after the upgrade");
+    ensure!(
+        seq_pin.exists() && alerts_pin.exists(),
+        "SEQ or ALERTS is not pinned after the upgrade"
+    );
     sequenced_without_gap(ctx, what, log)?;
     stop_cleanly(d, what, log)?;
 
     // Downgrade.
-    let what = "the earlier build over pins with SEQ";
+    let what = "the earlier build over pins with ALERTS";
     let old = start_at_usual_tier(&prev, what, log)?;
-    println!("{what}: SEQ pinned: {}", seq_pin.exists());
+    println!("{what}: ALERTS pinned: {}", alerts_pin.exists());
     run_true(5)?;
     stop_cleanly(old, what, log)?;
 
     // And back.
     let what = "this build after the downgrade";
     let d = start_at_usual_tier(ctx, what, log)?;
-    ensure!(seq_pin.exists(), "SEQ is not pinned after the upgrade back");
+    ensure!(
+        seq_pin.exists() && alerts_pin.exists(),
+        "SEQ or ALERTS is not pinned after the upgrade back"
+    );
     sequenced_without_gap(ctx, what, log)?;
     stop_cleanly(d, what, log)?;
     fresh()
