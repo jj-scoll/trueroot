@@ -515,10 +515,11 @@ fn install_sh_functions(names: &[&str]) -> String {
 #[test]
 fn install_sh_reads_the_tier_and_the_policy_error() {
     let read = |env: &Env| {
-        let functions = install_sh_functions(&["status_tier", "policy_error"]);
+        let names = ["status_tier", "policy_error", "policy_rejected"];
+        let functions = install_sh_functions(&names);
         let json = env.dir.path().join("json");
         fs::write(&json, stdout(&env.trueroot(&["status", "--json"]))).unwrap();
-        ["status_tier", "policy_error"].map(|f| {
+        names.map(|f| {
             let out = Command::new("sh")
                 .args(["-c", &format!("{functions}{f}")])
                 .stdin(fs::File::open(&json).unwrap())
@@ -528,18 +529,65 @@ fn install_sh_reads_the_tier_and_the_policy_error() {
         })
     };
     let env = Env::new();
-    assert_eq!(read(&env), ["", ""], "no daemon");
+    assert_eq!(read(&env), ["", "", ""], "no daemon");
     for tier in ["T0", "T1", "T2"] {
         env.write_status_with(STATUS_T1, std::process::id(), 2_000_000_000, |st| {
             st.tier = tier.into();
         });
-        assert_eq!(read(&env), [format!("{tier}\n"), String::new()]);
+        assert_eq!(read(&env), [&format!("{tier}\n"), "", "null\n"]);
     }
     env.write_status_with(STATUS_T1, std::process::id(), 2_000_000_000, |st| {
         st.policy.last_error = Some("active.toml: bad \"names\"\nline 2".into());
+        st.policy.rejected = Some(true);
     });
     let want = "active.toml: bad \\\"names\\\"\\nline 2\n";
-    assert_eq!(read(&env), ["T1\n", want]);
+    assert_eq!(read(&env), ["T1\n", want, "true\n"]);
+}
+
+/// Whether `call` succeeds, among the health gate's functions of
+/// `packaging/install.sh`, with this binary and `env`'s config.
+fn install_sh_gate(env: &Env, tier: &str, call: &str) -> bool {
+    let gate = install_sh_functions(&["policy_rejected", "status_json_healthy", "healthy"]);
+    // `install.sh` has no config to name: a wrapper adds this one.
+    let bin = env.dir.path().join("trueroot");
+    let wrapper = format!(
+        "#!/bin/sh\necho \"$*\" >>{0:?}/calls\nexec {1:?} \"$@\" --config {0:?}/config.toml\n",
+        env.dir.path(),
+        env!("CARGO_BIN_EXE_trueroot"),
+    );
+    fs::write(&bin, wrapper).unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+    Command::new("sh")
+        .args(["-c", &format!("{gate}{call}")])
+        .env("BIN", &bin)
+        .env("TIER", tier)
+        .status()
+        .unwrap()
+        .success()
+}
+
+/// A policy that is not in force fails `status`, but not the health gate: the
+/// script judges it on its own. What else is wrong still fails the gate.
+#[test]
+fn install_sh_health_gate_leaves_the_policy_out() {
+    let env = Env::new();
+    for (tier, alive, want) in [
+        ("T1", true, true),
+        ("T2", true, false),
+        ("T1", false, false),
+    ] {
+        env.write_status_with(STATUS_T1, std::process::id(), 2_000_000_000, |st| {
+            st.policy.last_error = Some("active.toml: line 1".into());
+            st.policy.rejected = Some(true);
+            st.pipeline.alive = alive;
+        });
+        assert_eq!(code(&env.trueroot(&["status", "--expect-tier", tier])), 1);
+        assert_eq!(
+            install_sh_gate(&env, tier, "healthy"),
+            want,
+            "{tier}, alive {alive}"
+        );
+    }
 }
 
 /// The health gate of `packaging/install.sh`, run against this binary: both
@@ -547,31 +595,14 @@ fn install_sh_reads_the_tier_and_the_policy_error() {
 /// reads `status --json`, agree with `status --expect-tier`.
 #[test]
 fn install_sh_health_gate_agrees_with_status() {
-    let gate = install_sh_functions(&["status_json_healthy", "healthy"]);
     let agree = |what: &str, env: &Env, tier: &str| {
-        // `install.sh` has no config to name: a wrapper adds this one.
-        let bin = env.dir.path().join("trueroot");
-        let wrapper = format!(
-            "#!/bin/sh\necho \"$*\" >>{0:?}/calls\nexec {1:?} \"$@\" --config {0:?}/config.toml\n",
-            env.dir.path(),
-            env!("CARGO_BIN_EXE_trueroot"),
-        );
-        fs::write(&bin, wrapper).unwrap();
-        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
-        let sh = |call: &str| {
-            Command::new("sh")
-                .args(["-c", &format!("{gate}{call}")])
-                .env("BIN", &bin)
-                .env("TIER", tier)
-                .status()
-                .unwrap()
-                .success()
-        };
+        let sh = |call: &str| install_sh_gate(env, tier, call);
         let want = code(&env.trueroot(&["status", "--expect-tier", tier])) == 0;
         assert_eq!(sh("healthy"), want, "{what}, {tier}: healthy");
         let calls = fs::read_to_string(env.dir.path().join("calls")).unwrap();
         assert!(
-            calls.contains(&format!("status --expect-tier {tier}\n")) && !calls.contains("--json"),
+            calls.contains(&format!("status --expect-tier {tier}\n"))
+                && !(want && calls.contains("--json")),
             "healthy did not use --expect-tier: {calls}"
         );
         assert_eq!(sh("status_json_healthy"), want, "{what}, {tier}: json");

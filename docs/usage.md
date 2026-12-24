@@ -39,15 +39,15 @@ the Sigma rule packs, starts the daemon and waits until it is healthy:
 
 `--expect-tier` is the lowest [tier](requirements.md) that counts as healthy.
 Without it, that is T1, which cannot block. On an upgrade it is T2 if the
-version that is running has T2; if none is running, the script says that it
-does not know the tier. To accept an upgrade that can no longer block, pass
-`--expect-tier T1`.
+installed version has T2, or had it when it last started since the boot. If
+neither is known, the script says so. To accept an upgrade that can no longer
+block, pass `--expect-tier T1`.
 
-The script also logs `policy error:` and the error if the daemon reports one,
-for example for an `active.toml` that does not compile. After a reboot, no
-policy would then be in force. If the version before the upgrade ran without an
-error, the upgrade counts as failed. Otherwise the install goes on: read the
-log.
+The script also logs `policy error:` and the error if the daemon reports one.
+If the new version refuses a policy that the installed version takes, the
+upgrade counts as failed. If both refuse it, the install goes on: repair the
+file, as after a reboot no policy is in force. A policy that is in force
+without some of its objects never fails an install.
 
 For a server, use the profile in the archive. It turns on Sigma detection,
 file integrity, the antivirus and the forward feed, and blocks nothing; its
@@ -135,8 +135,10 @@ and the event data stay. From v0.1.0-rc.3 to v0.1.0-rc.2:
    starts, but after a reboot no policy is in force.
 3. Run rc.2's `./install.sh --expect-tier T2` on a host that must block. Without
    the option, rc.2's script also accepts T1.
-4. Run `trueroot status`. The `policy:` line must end in `last error: none`;
-   rc.2's script does not check that.
+4. Run `trueroot status`; rc.2's script does not check the policy. The
+   `policy:` line must end in `last error: none`, or in an error with
+   `applied with excluded objects`: then the policy is in force without the
+   objects it names.
 
 What you lose:
 
