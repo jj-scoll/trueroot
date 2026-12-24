@@ -73,6 +73,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use trueroot_events::{EntityId, Event, EventId, Tag};
 
 use crate::clock::Clock;
+use crate::sink_queue::event_bytes;
 
 const SCHEMA: &str = include_str!("store/schema.sql");
 
@@ -81,6 +82,10 @@ pub const TELEMETRY_QUEUE: usize = 65_536;
 /// Bounded queue for alerts and coverage; overflow is counted as
 /// `dropped_alerts` and `dropped_coverage`.
 pub const PRIORITY_QUEUE: usize = 10_000;
+/// Bound on the memory of both queues together, by [`event_bytes`]. As many
+/// alerts as [`PRIORITY_QUEUE`] allows fit in it, however large
+/// (`tests/event_size.rs`).
+pub const QUEUE_BYTES: usize = 320 << 20;
 const BATCH: usize = 1_024;
 /// The largest buffer, in events, that a drained queue keeps.
 const QUEUE_KEEP: usize = 4 * BATCH;
@@ -228,10 +233,15 @@ fn clamp_day(day: Option<Date>, today: Date, retention_days: u32) -> Date {
     day.filter(|d| *d >= oldest).map_or(today, |d| d.min(today))
 }
 
+/// An event and its [`event_bytes`].
+type Queued = (Box<Event>, usize);
+
 #[derive(Default)]
 struct Queues {
-    prio: VecDeque<Event>,
-    tele: VecDeque<Event>,
+    prio: VecDeque<Queued>,
+    tele: VecDeque<Queued>,
+    /// Memory of both, by [`event_bytes`].
+    bytes: usize,
     paused: bool,
     shutdown: bool,
     busy: bool,
@@ -335,6 +345,7 @@ impl StoreHandle {
     pub fn submit(&self, e: Event) -> SubmitResult {
         let s = &*self.shared;
         let telemetry = is_telemetry(&e);
+        let bytes = event_bytes(&e);
         if telemetry && s.degraded.load(Ordering::Relaxed) {
             s.dropped_telemetry.fetch_add(1, Ordering::Relaxed);
             return SubmitResult::DroppedTelemetry;
@@ -345,18 +356,26 @@ impl StoreHandle {
             return count_drop(s, &e);
         }
         if telemetry {
-            if q.tele.len() >= TELEMETRY_QUEUE {
+            if q.tele.len() >= TELEMETRY_QUEUE || q.bytes + bytes > QUEUE_BYTES {
                 drop(q);
                 return count_drop(s, &e);
             }
-            q.tele.push_back(e);
+            q.tele.push_back((Box::new(e), bytes));
         } else {
             if q.prio.len() >= PRIORITY_QUEUE {
                 drop(q);
                 return count_drop(s, &e);
             }
-            q.prio.push_back(e);
+            // Never refused for its size: telemetry makes room for it.
+            while q.bytes + bytes > QUEUE_BYTES
+                && let Some((old, n)) = q.tele.pop_back()
+            {
+                q.bytes -= n;
+                s.count_lost(&old);
+            }
+            q.prio.push_back((Box::new(e), bytes));
         }
+        q.bytes += bytes;
         drop(q);
         s.work.notify_one();
         SubmitResult::Queued
@@ -1004,12 +1023,15 @@ impl Inner {
                 let mut batch = Vec::with_capacity(BATCH.min(q.prio.len() + q.tele.len()));
                 while batch.len() < BATCH {
                     match q.prio.pop_front().or_else(|| q.tele.pop_front()) {
-                        Some(e) => batch.push(e),
+                        Some((e, n)) => {
+                            q.bytes -= n;
+                            batch.push(*e);
+                        }
                         None => break,
                     }
                 }
-                // After a backlog a buffer can be 250 MB, and a VecDeque
-                // never shrinks. These are empty, so nothing is copied.
+                // A VecDeque never shrinks after a backlog. These are empty,
+                // so nothing is copied.
                 let Queues { prio, tele, .. } = &mut *q;
                 for queue in [prio, tele] {
                     if queue.is_empty() && queue.capacity() > QUEUE_KEEP {
@@ -1549,15 +1571,14 @@ mod tests {
         (q.tele.capacity(), q.prio.capacity())
     }
 
-    /// An event is almost 4 kB in place, so a queue that kept its buffer
-    /// would hold 250 MB for good after one long stall.
+    /// A queue does not keep the buffer of one long stall for good.
     #[test]
     fn a_drained_backlog_gives_the_queue_memory_back() {
         let (kept, _) = capacity_after(20_000, "exec");
         assert!(kept <= QUEUE_KEEP, "kept room for {kept} events");
     }
 
-    /// The same for alerts: 65 MB at `PRIORITY_QUEUE`.
+    /// The same for alerts.
     #[test]
     fn a_drained_alert_flood_gives_the_queue_memory_back() {
         let (_, kept) = capacity_after(PRIORITY_QUEUE as u32, "policy_match");

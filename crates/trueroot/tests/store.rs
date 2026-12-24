@@ -4,7 +4,8 @@ use jiff::{SignedDuration, Timestamp};
 use trueroot::{
     clock::{Clock, FakeClock},
     coverage::{CoverageTracker, Snapshot},
-    store::{Store, StoreConfig, SubmitResult},
+    sink_queue::event_bytes,
+    store::{QUEUE_BYTES, Store, StoreConfig, SubmitResult},
 };
 use trueroot_events::{
     EntityId, Event, EventId, Lineage, Process, Tag, UserspaceDrops,
@@ -310,6 +311,8 @@ fn backpressure_drops_telemetry_never_alerts() {
     }
     assert_eq!(queued_execs, 65_536);
     assert_eq!(dropped, 70_000 - 65_536);
+    // An ordinary backlog is bounded by number, not by size.
+    assert!(65_536 * event_bytes(&exec_at(at, 69_999)) <= QUEUE_BYTES);
 
     f.store.resume_writer();
     f.store.flush();
@@ -868,6 +871,35 @@ fn coverage_of_a_degraded_store_leaves_the_alert_reserve() {
     assert_eq!(emitted, 10, "one a minute");
     assert_eq!(count(&f, "2026-11-24", "coverage"), emitted);
     assert_eq!(count(&f, "2026-11-24", "exec"), stored);
+}
+
+/// While the store cannot write, its queue is bounded by memory too: large
+/// telemetry fills it before 65,536 events do. Alerts then take the place of
+/// queued telemetry, so none is refused.
+#[test]
+fn the_queue_is_bounded_by_bytes_and_alerts_go_first() {
+    let f = fixture(AT);
+    f.store.pause_writer();
+    let h = f.store.handle();
+    let mut big = exec_at(ts(AT), 1);
+    big.process.as_mut().unwrap().args = vec![String::new(); 512];
+    let size = event_bytes(&big);
+    let room = QUEUE_BYTES / size;
+    let queued = (0..room + 100)
+        .filter(|_| h.submit(big.clone()) == SubmitResult::Queued)
+        .count();
+    assert_eq!(queued, room, "{size} bytes each");
+    assert_eq!(f.store.dropped_telemetry(), 100);
+    for _ in 0..500 {
+        assert_eq!(h.submit(alert_at(ts(AT), 2)), SubmitResult::Queued);
+    }
+    assert_eq!(f.store.dropped_alerts(), 0);
+    let made_way = f.store.dropped_telemetry() - 100;
+    let need = 500 * event_bytes(&alert_at(ts(AT), 2)) / size;
+    assert!((1..=need as u64 + 1).contains(&made_way), "{made_way}");
+    f.store.resume_writer();
+    f.store.flush();
+    assert_eq!(count(&f, "2026-11-24", "policy_match"), 500);
 }
 
 /// A store full of alerts refuses coverage events too. That is no lost alert,
