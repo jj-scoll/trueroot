@@ -413,6 +413,26 @@ impl Ctx {
         events
     }
 
+    /// [`Ctx::events_matching`] once there are `n`, or fewer when no more have
+    /// come for `stall` ([`wait_progress`]): the caller says what is missing.
+    pub fn wait_events(
+        &self,
+        what: &str,
+        n: usize,
+        stall: Duration,
+        pred: impl Fn(&Event) -> bool,
+    ) -> Vec<Event> {
+        let mut events = Vec::new();
+        let waited = wait_progress(what, n as u64, stall, || {
+            events = self.events_matching(&pred);
+            events.len() as u64
+        });
+        if let Err(e) = waited {
+            println!("{e:#}");
+        }
+        events
+    }
+
     /// Runs `trueroot <args>` to completion and captures its output.
     pub fn trueroot_cli(&self, args: &[&str]) -> Output {
         Command::new(&self.bin)
