@@ -253,12 +253,13 @@ until the next start. What it cannot know of is below.
   its parent runs now: it is tagged even if it was forked before its parent
   ran the agent.
 - **A tree that forks faster than it can be tagged is not followed for
-  ever.** Seeding stops 2 seconds after its first pass, or after 1,000
-  rounds, and says so.
+  ever.** Seeding ends when a round finds nothing left to tag. It gives up 2
+  seconds after its first pass, or after 1,000 rounds, and says so.
 - **A program on a mount the daemon does not see** (in another mount
   namespace) is matched by its name only, not by its file.
-- **Only the first thread is given tags.** Every thread has its own copy. One
-  that runs already keeps what it had, and so does what it forks.
+- **Only the first thread is given tags.** A thread that holds no copy of its
+  own uses those of its process. One that already holds a copy keeps it when
+  seeding adds inherited tags, and so does what it forks.
 - **What a value from an earlier daemon lacks is not all added.** Inherited
   tags are; a tag of the program the process itself runs is not.
 - **Two events within one clock tick.** A process is told apart by its pid
