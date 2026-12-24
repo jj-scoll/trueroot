@@ -7,9 +7,11 @@
 //! (`trueroot_common::fsid`). `stat`'s `st_dev` is not that value on btrfs
 //! or overlayfs, so nothing here derives a key from `Metadata`.
 
+use std::ffi::OsString;
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
+use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
@@ -29,9 +31,8 @@ fn is_hang_type(fstype: &str) -> bool {
 }
 
 /// `\040`-style octal escapes, as mountinfo writes a space, tab, newline or
-/// backslash in a path.
-fn unescape(field: &str) -> PathBuf {
-    let b = field.as_bytes();
+/// backslash in a path. Every other byte stands for itself.
+pub(super) fn unescape(b: &[u8]) -> PathBuf {
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
@@ -50,7 +51,7 @@ fn unescape(field: &str) -> PathBuf {
             }
         }
     }
-    PathBuf::from(String::from_utf8_lossy(&out).into_owned())
+    PathBuf::from(OsString::from_vec(out))
 }
 
 /// Which mount points hold a filesystem that can hang.
@@ -61,15 +62,19 @@ pub struct HangFs {
 }
 
 impl HangFs {
-    /// Parses `/proc/self/mountinfo` text; malformed lines are skipped.
-    pub fn from_mountinfo(text: &str) -> Self {
-        let mounts = text
-            .lines()
+    /// Parses `/proc/self/mountinfo`; malformed lines are skipped. Fields
+    /// end at a space and nowhere else: a mount point can hold any other
+    /// white space as it is.
+    pub fn from_mountinfo(mountinfo: impl AsRef<[u8]>) -> Self {
+        let mounts = mountinfo
+            .as_ref()
+            .split(|&b| b == b'\n')
             .filter_map(|line| {
-                let (left, right) = line.split_once(" - ")?;
-                let point = left.split_ascii_whitespace().nth(4)?;
-                let fstype = right.split_ascii_whitespace().next()?;
-                Some((unescape(point), is_hang_type(fstype)))
+                let dash = line.windows(3).position(|w| w == b" - ")?;
+                let point = line[..dash].split(|&b| b == b' ').nth(4)?;
+                let fstype = line[dash + 3..].split(|&b| b == b' ').next()?;
+                let hang = std::str::from_utf8(fstype).is_ok_and(is_hang_type);
+                Some((unescape(point), hang))
             })
             .collect();
         Self { mounts }
@@ -104,12 +109,13 @@ pub struct MountView {
 
 impl MountView {
     pub fn read() -> io::Result<Self> {
-        Ok(Self::parse(&fs::read_to_string("/proc/self/mountinfo")?))
+        Ok(Self::parse(fs::read("/proc/self/mountinfo")?))
     }
 
-    pub fn parse(mountinfo: &str) -> Self {
+    pub fn parse(mountinfo: impl AsRef<[u8]>) -> Self {
+        let mountinfo = mountinfo.as_ref();
         Self {
-            mounts: Mounts::parse(mountinfo),
+            mounts: Mounts::parse(&String::from_utf8_lossy(mountinfo)),
             hang: HangFs::from_mountinfo(mountinfo),
         }
     }

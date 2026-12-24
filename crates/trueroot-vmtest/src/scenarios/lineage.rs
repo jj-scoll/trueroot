@@ -291,7 +291,7 @@ fn spawn(argv: &[&str]) -> Result<Child> {
 /// [`spawn`] with stdin a pipe, for a script that waits on `read -r _`
 /// until the scenario drops the returned gate (EOF). A fixed `sleep` raced
 /// the daemon's start, which grew by seconds when W4 added the net programs.
-fn spawn_gated(argv: &[&str]) -> Result<(Child, std::process::ChildStdin)> {
+pub(super) fn spawn_gated(argv: &[&str]) -> Result<(Child, std::process::ChildStdin)> {
     let mut child = command(argv)
         .stdin(Stdio::piped())
         .spawn()

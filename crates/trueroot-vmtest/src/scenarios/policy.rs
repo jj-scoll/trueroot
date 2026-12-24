@@ -7,21 +7,23 @@
 //! catalogue plus `lt-pmsh` (a `/bin/sh` copy tagged PKG_MANAGER).
 
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::fs;
 use std::io;
-use std::path::Path;
-use std::process::Stdio;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use trueroot_common::{InodeKey, fsid, tags};
-use trueroot_events::{Effective, Event, Mode};
+use trueroot_events::{Effective, Event, Mode, Tag};
 use trueroot_policy::Decision;
 
 use super::lineage::{
     AGENT, CATALOGUE, EV, LT_NPM, command, copy_exe, entity, exec_by_pid, in_chain,
-    install_fixtures, show,
+    install_fixtures, show, spawn_gated, tags as lineage_tags,
 };
 use super::loader::{fresh, start_ready};
 use super::prevention::LT_HEAD;
@@ -35,6 +37,11 @@ pub const SCENARIOS: &[Scenario] = &[
         "corrupt_policy_keeps_old_maps",
         &[],
         corrupt_policy_keeps_old_maps,
+    ),
+    s(
+        "names_that_are_not_utf8_blind_nothing",
+        &[],
+        names_that_are_not_utf8_blind_nothing,
     ),
     s("explain_end_to_end", &[], explain_end_to_end),
     s(
@@ -365,6 +372,101 @@ object_class = "trueroot-canary"
 tags = ["AGENT"]
 action = "deny"
 "#;
+
+/// A mount point and a line of `/etc/passwd` with a byte that is not UTF-8.
+/// Both are undone on drop.
+struct OddNames {
+    mount: PathBuf,
+    passwd: Vec<u8>,
+}
+
+impl OddNames {
+    fn put() -> Result<Self> {
+        let passwd = fs::read("/etc/passwd")?;
+        let mount = PathBuf::from(OsStr::from_bytes(b"/var/tmp/trueroot-odd-\xff"));
+        fs::create_dir_all(&mount)?;
+        let odd = Self { mount, passwd };
+        let out = Command::new("mount")
+            .args(["-t", "tmpfs", "tmpfs"])
+            .arg(&odd.mount)
+            .output()?;
+        ensure!(out.status.success(), "mount: {out:?}");
+        let mut with = odd.passwd.clone();
+        with.extend_from_slice(b"lt-odd:x:64999:64999:\xff:/nonexistent:/bin/false\n");
+        fs::write("/etc/passwd", with)?;
+        for (file, name) in [
+            ("/proc/self/mountinfo", &b"trueroot-odd-\xff "[..]),
+            ("/etc/passwd", b":\xff:"),
+        ] {
+            ensure!(
+                fs::read(file)?.windows(name.len()).any(|w| w == name),
+                "{file} does not hold the byte"
+            );
+        }
+        Ok(odd)
+    }
+}
+
+impl Drop for OddNames {
+    fn drop(&mut self) {
+        let _ = fs::write("/etc/passwd", &self.passwd);
+        let _ = Command::new("umount").arg("-l").arg(&self.mount).status();
+        let _ = fs::remove_dir(&self.mount);
+    }
+}
+
+/// The names of mounts, users and processes are chosen by others and can
+/// hold any byte. With such a name in each place the daemon still loads its
+/// policy at a first start, tags an agent that ran before it and one that
+/// starts later, and applies a new policy.
+fn names_that_are_not_utf8_blind_nothing(ctx: &Ctx) -> Result<()> {
+    fresh()?;
+    remove_dir(POLICY_DIR)?;
+    remove_dir(WORK)?;
+    install_fixtures()?;
+    ctx.install_test_catalogue(&catalogue());
+    let odd = OddNames::put()?;
+
+    let (mut old, gate) = spawn_gated(&[
+        AGENT,
+        "-c",
+        r"printf '\377' >/proc/$$/comm; read -r _; exec /bin/true",
+    ])?;
+    let pid = old.id();
+    let ran = (|| -> Result<DaemonGuard> {
+        let end = Instant::now() + Duration::from_secs(5);
+        while fs::read(format!("/proc/{pid}/comm"))? != b"\xff\n" {
+            ensure!(Instant::now() < end, "the agent did not rename itself");
+            sleep(Duration::from_millis(20));
+        }
+        let (d, status) = start_ready(ctx, "", &[])?;
+        ensure!(
+            status["policy"]["last_error"].is_null()
+                && status["policy"]["generation"].as_u64() > Some(0),
+            "policy not loaded at start: {}",
+            status["policy"]
+        );
+        drop(gate);
+        let e = exec_by_pid(ctx, pid, "true")?;
+        ensure!(
+            lineage_tags(&e).contains(&Tag::Agent),
+            "the agent that ran before the daemon is not tagged: {}",
+            show(&e)
+        );
+        Ok(d)
+    })();
+    // On a failed start the gate drops with the closure, so `wait` returns.
+    let _ = old.wait();
+    let d = ran?;
+
+    agent_opens_canary(ctx)?;
+    let file = format!("{WORK}/odd.toml");
+    write(&file, SHIPPED_POLICY)?;
+    apply(ctx, &file)?;
+    agent_opens_canary(ctx)?;
+    drop(odd);
+    end(d)
+}
 
 /// ~1000 opens/s by one AGENT shell (`: < canary`, no fork per open) while
 /// 20 applies alternate X and Y. Every open has exactly one event, and each

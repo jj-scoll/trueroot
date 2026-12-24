@@ -591,7 +591,7 @@ pub fn pid_record(pid: u32) -> io::Result<String> {
 
 /// `/proc/<pid>/stat`: the state (field 3) and the starttime (field 22).
 fn proc_stat(pid: u32) -> io::Result<(char, u64)> {
-    let stat = fs::read_to_string(format!("/proc/{pid}/stat"))?;
+    let stat = crate::entity::read_stat(pid)?;
     parse_stat(&stat).ok_or_else(|| io::Error::other(format!("unparsable /proc/{pid}/stat")))
 }
 
@@ -738,6 +738,14 @@ mod tests {
         let p = d.path().join("trueroot.pid");
         fs::write(&p, contents).unwrap();
         (d, p)
+    }
+
+    #[test]
+    fn a_process_whose_name_is_not_utf8_has_state_and_start_time() {
+        let c = crate::entity::process_called(b"agent\xff");
+        let (state, start) = proc_stat(c.0.id()).unwrap();
+        assert!(matches!(state, 'S' | 'R'), "{state}");
+        assert_ne!(start, 0);
     }
 
     #[test]

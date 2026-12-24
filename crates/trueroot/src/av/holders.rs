@@ -12,7 +12,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::Path;
 
 use trueroot_common::InodeKey;
-use trueroot_common::fsid::{Mounts, encode_kernel_dev};
+use trueroot_common::fsid::{Mounts, encode_kernel_dev, read_lossy};
 
 /// The `(kernel s_dev, ino, exec)` of each file-backed line of a
 /// `/proc/<pid>/maps` text. Anonymous lines (inode 0) and malformed lines
@@ -64,7 +64,7 @@ fn holds(proc_root: &Path, pid: u32, key: InodeKey, mounts: &Mounts) -> bool {
     if exe == key {
         return true;
     }
-    fs::read_to_string(proc_root.join(pid.to_string()).join("maps")).is_ok_and(|m| {
+    read_lossy(proc_root.join(pid.to_string()).join("maps")).is_ok_and(|m| {
         parse_maps(&m)
             .into_iter()
             .any(|(dev, ino, exec)| exec && dev == key.dev && ino == key.ino)

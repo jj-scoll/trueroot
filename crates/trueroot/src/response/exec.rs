@@ -654,7 +654,7 @@ impl Procs for HostProcs {
     }
 
     fn describe(&self, m: &MemberRec) -> Member {
-        let stat = std::fs::read_to_string(format!("/proc/{}/stat", m.tgid)).unwrap_or_default();
+        let stat = crate::entity::read_stat(m.tgid).unwrap_or_default();
         let state = stat
             .rfind(')')
             .and_then(|i| stat[i + 1..].split_ascii_whitespace().next())
@@ -737,6 +737,20 @@ mod tests {
     use crate::response::sock::Command;
 
     const BOOT: &str = "0a1b2c3d-4e5f-6789-abcd-ef0123456789";
+
+    #[test]
+    fn a_member_whose_name_is_not_utf8_is_described_with_state_and_start() {
+        let c = crate::entity::process_called(b"agent\xff");
+        let m = MemberRec {
+            tgid: c.0.id(),
+            start_ns: 0,
+            threads: 1,
+        };
+        let got = HostProcs::new(None, BOOT.into()).describe(&m);
+        assert_ne!(got.state, "?");
+        assert_ne!(got.entity_id, EntityId::new(BOOT, c.0.id(), 0));
+    }
+
     const ROOT: Peer = Peer { pid: 5150, uid: 0 };
     const T: SessionRef = SessionRef {
         root_tgid: 4200,

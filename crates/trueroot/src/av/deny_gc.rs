@@ -28,6 +28,7 @@ use trueroot_common::InodeKey;
 use trueroot_common::fsid::{BTRFS_SUPER_MAGIC, Mounts, encode_kernel_dev, fs_magic};
 
 use crate::av::cache::Cookie;
+use crate::av::opener::unescape;
 use crate::secure;
 
 /// The kernel's `MAX_HANDLE_SZ`.
@@ -207,7 +208,7 @@ pub fn dead(
 
 /// Opens saved handles on the file systems mounted now.
 pub struct Probe {
-    mountinfo: String,
+    mountinfo: Vec<u8>,
     mounts: Mounts,
     /// A directory on the file system with each kernel device asked for.
     dirs: BTreeMap<u64, Option<File>>,
@@ -215,9 +216,9 @@ pub struct Probe {
 
 impl Probe {
     pub fn read() -> io::Result<Self> {
-        let mountinfo = fs::read_to_string("/proc/self/mountinfo")?;
+        let mountinfo = fs::read("/proc/self/mountinfo")?;
         Ok(Self {
-            mounts: Mounts::parse(&mountinfo),
+            mounts: Mounts::parse(&String::from_utf8_lossy(&mountinfo)),
             mountinfo,
             dirs: BTreeMap::new(),
         })
@@ -254,50 +255,24 @@ impl Probe {
 }
 
 /// The mount points of `mountinfo` whose device is `dev`.
-fn mount_points(mountinfo: &str, dev: u64) -> Vec<PathBuf> {
+fn mount_points(mountinfo: &[u8], dev: u64) -> Vec<PathBuf> {
     mountinfo
-        .lines()
+        .split(|&b| b == b'\n')
         .filter_map(|line| {
-            let mut f = line.split_ascii_whitespace();
-            let (maj, min) = f.nth(2)?.split_once(':')?;
+            let mut f = line.split(|&b| b == b' ');
+            let (maj, min) = std::str::from_utf8(f.nth(2)?).ok()?.split_once(':')?;
             let point = f.nth(1)?;
             (encode_kernel_dev(maj.parse().ok()?, min.parse().ok()?) == dev)
-                .then(|| PathBuf::from(unescape(point)))
+                .then(|| unescape(point))
         })
         .collect()
-}
-
-/// A mountinfo path with its `\ooo` octal escapes (space, tab, newline,
-/// backslash) undone.
-fn unescape(field: &str) -> String {
-    let b = field.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        let octal = (b[i] == b'\\')
-            .then(|| b.get(i + 1..i + 4))
-            .flatten()
-            .and_then(|d| std::str::from_utf8(d).ok())
-            .and_then(|d| u8::from_str_radix(d, 8).ok());
-        match octal {
-            Some(byte) => {
-                out.push(byte);
-                i += 4;
-            }
-            None => {
-                out.push(b[i]);
-                i += 1;
-            }
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// An open directory that is on the file system with kernel device `dev`.
 /// A mount point can be covered by another mount, so what was opened is
 /// keyed again and anything on another device is passed over: a handle
 /// opened on the wrong file system would be stale for the wrong reason.
-fn mount_dir(mountinfo: &str, mounts: &Mounts, dev: u64) -> Option<File> {
+fn mount_dir(mountinfo: &[u8], mounts: &Mounts, dev: u64) -> Option<File> {
     mount_points(mountinfo, dev).into_iter().find_map(|point| {
         let dir = fs::OpenOptions::new()
             .read(true)
@@ -356,18 +331,25 @@ fn open_handle(dir: &File, handle: &FileHandle) -> io::Result<File> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
 
     #[test]
     fn mount_points_are_picked_by_device_and_unescaped() {
-        let info = "\
+        let info = b"\
 22 1 8:1 / / rw - ext4 /dev/sda1 rw
 23 22 0:21 / /tmp rw - tmpfs tmpfs rw
 24 22 8:1 /srv /mnt/my\\040disk rw shared:1 - ext4 /dev/sda1 rw
+25 22 8:1 /odd /mnt/a\xff\x0cb rw - ext4 /dev/sda1 rw
 garbage
 ";
         assert_eq!(
             mount_points(info, encode_kernel_dev(8, 1)),
-            [PathBuf::from("/"), PathBuf::from("/mnt/my disk")]
+            [
+                PathBuf::from("/"),
+                PathBuf::from("/mnt/my disk"),
+                PathBuf::from(OsStr::from_bytes(b"/mnt/a\xff\x0cb")),
+            ]
         );
         assert_eq!(
             mount_points(info, encode_kernel_dev(0, 21)),
@@ -389,8 +371,8 @@ garbage
 
     #[test]
     fn unescape_leaves_other_backslashes() {
-        assert_eq!(unescape("a\\134b\\011c"), "a\\b\tc");
-        assert_eq!(unescape("a\\b\\9"), "a\\b\\9");
+        assert_eq!(unescape(b"a\\134b\\011c"), Path::new("a\\b\tc"));
+        assert_eq!(unescape(b"a\\b\\9"), Path::new("a\\b\\9"));
     }
 
     #[test]
