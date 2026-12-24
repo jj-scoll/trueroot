@@ -885,8 +885,13 @@ fn the_queue_is_bounded_by_bytes_and_alerts_go_first() {
     big.process.as_mut().unwrap().args = vec![String::new(); 512];
     let size = event_bytes(&big);
     let room = QUEUE_BYTES / size;
+    let mut oldest = big.clone();
+    oldest.event.id = EventId::new_at(ts(AT));
     let queued = (0..room + 100)
-        .filter(|_| h.submit(big.clone()) == SubmitResult::Queued)
+        .filter(|i| {
+            let e = if *i == 0 { &oldest } else { &big };
+            h.submit(e.clone()) == SubmitResult::Queued
+        })
         .count();
     assert_eq!(queued, room, "{size} bytes each");
     assert_eq!(f.store.dropped_telemetry(), 100);
@@ -900,6 +905,10 @@ fn the_queue_is_bounded_by_bytes_and_alerts_go_first() {
     f.store.resume_writer();
     f.store.flush();
     assert_eq!(count(&f, "2026-11-24", "policy_match"), 500);
+    assert!(
+        f.store.get_event(&oldest.event.id).is_none(),
+        "it went first"
+    );
 }
 
 /// A store full of alerts refuses coverage events too. That is no lost alert,

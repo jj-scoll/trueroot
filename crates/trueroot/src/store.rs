@@ -366,9 +366,9 @@ impl StoreHandle {
                 drop(q);
                 return count_drop(s, &e);
             }
-            // Never refused for its size: telemetry makes room for it.
+            // Never refused for its size: the oldest telemetry makes room.
             while q.bytes + bytes > QUEUE_BYTES
-                && let Some((old, n)) = q.tele.pop_back()
+                && let Some((old, n)) = q.tele.pop_front()
             {
                 q.bytes -= n;
                 s.count_lost(&old);

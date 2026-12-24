@@ -1994,7 +1994,7 @@ caches need the rest. When only the disk stops, on ordinary events, the store
 queue takes some 290 MB and each feed queue some 36 MB.
 
 An event that does not fit is dropped and counted as for a queue full by
-number. Alerts come first: queued telemetry makes room for them.
+number. Alerts come first: the oldest queued telemetry makes room for them.
 
 ## Process details
 
