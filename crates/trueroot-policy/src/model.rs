@@ -138,14 +138,15 @@ pub struct ObjectClass {
     #[serde(default)]
     pub suffixes: Vec<String>,
     /// Version 2: names guarded in every directory, for files whose
-    /// location cannot be listed (a repository's). `file` is that name
-    /// anywhere, `dir/file` that name in a directory called `dir`, and
-    /// `dir/sub/` every name directly in a `sub` that is in a `dir`, and
-    /// `sub` itself when it is renamed or linked into place. Literal and
-    /// case-sensitive. A path any class guards by `paths` stays in that
-    /// class. `paths` must then be there and empty (`paths = []`), and
-    /// `exclude` holds plain file names, left out of the `dir/sub/` entries
-    /// of every class.
+    /// location cannot be listed (a repository's, a kernel setting's).
+    /// `file` is that name anywhere, `dir/file` that name in a directory
+    /// called `dir`, `/file` that name in the root directory of any
+    /// filesystem, wherever it is mounted, and `dir/sub/` every name
+    /// directly in a `sub` that is in a `dir`, and `sub` itself when it is
+    /// renamed or linked into place. Literal and case-sensitive. A path any
+    /// class guards by `paths` stays in that class. `paths` must then be
+    /// there and empty (`paths = []`), and `exclude` holds plain file names,
+    /// left out of the `dir/sub/` entries of every class.
     #[serde(default)]
     pub names: Vec<String>,
 }
@@ -155,7 +156,8 @@ pub struct ObjectClass {
 pub enum AnyDirName<'a> {
     /// `file`
     File(&'a str),
-    /// `dir/file`
+    /// `dir/file`, and `/file` with the directory `/`: what the kernel
+    /// calls the root of every filesystem.
     In(&'a str, &'a str),
     /// `dir/sub/`
     Children(&'a str, &'a str),
@@ -170,8 +172,9 @@ pub fn parse_name(entry: &str) -> Result<AnyDirName<'_>, &'static str> {
     let name = match parts[..] {
         [file] => AnyDirName::File(file),
         [dir, sub, ""] => AnyDirName::Children(dir, sub),
+        ["", file] => AnyDirName::In("/", file),
         [dir, file] => AnyDirName::In(dir, file),
-        _ => return Err("is not file, dir/file or dir/sub/"),
+        _ => return Err("is not file, /file, dir/file or dir/sub/"),
     };
     let (dir, last) = match name {
         AnyDirName::File(f) => (None, f),
@@ -181,7 +184,7 @@ pub fn parse_name(entry: &str) -> Result<AnyDirName<'_>, &'static str> {
         .iter()
         .any(|c| matches!(*c, "" | "." | ".." | "~"))
     {
-        return Err("is not file, dir/file or dir/sub/");
+        return Err("is not file, /file, dir/file or dir/sub/");
     }
     if dir.is_some_and(|d| d.len() > trueroot_common::DIR_WORD_LEN) {
         return Err("has a directory name longer than 8 bytes");

@@ -24,8 +24,8 @@ use trueroot::sink::EcsSink;
 use trueroot_common::{
     AUDIT_UNSET, EventHeader, InodeKey, KIND_EXEC, KIND_EXIT, KIND_FORK, KIND_LAUNCH_GUARD,
     KIND_POLICY_MATCH, KIND_SELF_PROTECTION, RAW_VERSION, RawExec, RawExit, RawFork,
-    RawLaunchGuard, RawPolicyMatch, RawSelfProtection, TaskLineage, dirs, guard_flag, hook_bit,
-    match_kind, self_flag, self_hook, tags,
+    RawLaunchGuard, RawPolicyMatch, RawSelfProtection, TaskLineage, dirs, effective, guard_flag,
+    hook_bit, match_kind, self_flag, self_hook, tags,
 };
 use trueroot_events::{
     ArgvSource, EntityId, Event, FsDirectory, GuardInfo, MatchKind, Mode, SelfProtInfo, Tag,
@@ -788,6 +788,60 @@ fn policy_match_records_the_opener_key() {
         .lineage
         .unwrap();
     assert_eq!(l.opener, None);
+}
+
+/// An open by an excepted program is on record as that, and one whose
+/// exception was void says so: the denial names a program the policy lists.
+#[test]
+fn policy_match_says_excepted_and_when_an_exception_was_void() {
+    let clock = FakeClock::at(&Timestamp::now().to_string());
+    let mut c = cache();
+    let mut m: RawPolicyMatch = zeroed();
+    m.hdr = header::<RawPolicyMatch>(KIND_POLICY_MATCH, 10, 1, 100, tags::AGENT);
+    m.class_id = 1;
+    m.policy_gen = 5;
+    m.action = 1;
+    m.mode = 1;
+    m.opener = InodeKey { dev: 3, ino: 77 };
+    let names = PolicyNames::default();
+    names.publish(
+        5,
+        GenNames {
+            egress_rule_ids: vec![],
+            units: vec![],
+            rule_ids: vec!["cred.ssh".into()],
+            class_ids: vec!["ssh".into()],
+            paths: Default::default(),
+        },
+    );
+    c.set_policy_names(names);
+    let mut seen = |effective| {
+        m.effective = effective;
+        let e = c.observe(RawEvent::PolicyMatch(m), &*clock).unwrap();
+        (e.event.severity, e.lineage.unwrap())
+    };
+
+    let (severity, l) = seen(effective::EXCEPTED);
+    assert_eq!(severity, Some(1));
+    assert_eq!(l.effective, Some(Effective::Excepted));
+    assert_eq!(
+        l.reason.as_deref(),
+        Some("excepted from rule cred.ssh on class ssh; mode enforce")
+    );
+    assert!(!l.opener.unwrap().foreign_code);
+
+    // 1 is a denial; the bit says why the exception did not hold.
+    let (severity, l) = seen(1 | effective::EXCEPTION_VOID);
+    assert_eq!(severity, Some(73));
+    assert_eq!(l.effective, Some(Effective::Denied));
+    assert_eq!(
+        l.reason.as_deref(),
+        Some(
+            "deny by rule cred.ssh on class ssh; mode enforce; its exception is void: \
+             the process mapped code from a file that not only root can write"
+        )
+    );
+    assert!(l.opener.unwrap().foreign_code);
 }
 
 /// W1: every kernel `policy_match` names its hook, and one from a hook that
@@ -1622,6 +1676,7 @@ fn allow_helper_agrees_with_formatter() {
         (1, 1, 1, false), // enforce deny
         (1, 0, 0, false), // audit
         (1, 0, 2, false), // audit, stale heartbeat
+        (1, 1, 4, false), // excepted
     ];
     for (action, mode, effective, allow) in cases {
         m.action = action;
@@ -1984,6 +2039,35 @@ fn kernel_thread_exit_is_not_an_event() {
     );
     let ev = c.observe(exit_of(40, 2, 400), &*clock).unwrap();
     assert_eq!(ev.process.unwrap().executable, "/sbin/modprobe");
+}
+
+/// A program the kernel started itself has kthreadd as its parent, and so has
+/// a child that such a program starts with `CLONE_PARENT`. The exec says so,
+/// and links to nothing: who made the kernel start it is not known.
+#[test]
+fn a_kernel_started_helper_names_kthreadd_as_its_parent() {
+    let clock = FakeClock::at("2026-11-24T12:00:00Z");
+    let mut c = cache();
+    let ev = observe(
+        &mut c,
+        raw_exec(41, 2, 410, 0, 0, "/tmp/helper", &["/tmp/helper", "x"]),
+        &*clock,
+    );
+    let p = ev.process.unwrap();
+    assert_eq!(p.executable, "/tmp/helper");
+    assert_eq!(p.args, ["/tmp/helper", "x"]);
+    assert_eq!(p.parent.map(|p| p.pid), Some(2));
+    let l = ev.lineage.unwrap();
+    assert_eq!(l.chain.len(), 1);
+    assert!(l.tag_origin.is_empty());
+    assert_eq!(l.tags.unwrap_or_default(), []);
+    // Any other parent the cache does not hold stays unnamed.
+    let ev = observe(
+        &mut c,
+        raw_exec(42, 77, 420, 0, 0, "/bin/x", &["x"]),
+        &*clock,
+    );
+    assert_eq!(ev.process.unwrap().parent, None);
 }
 
 /// N1: pid 500 execs and exits; the pid is then reused by a subshell that
@@ -2381,6 +2465,7 @@ fn seed_proc(tgid: u32, ppid: u32, start_ticks: u64, exe: &str) -> SeedProc {
         ppid,
         start_ticks,
         executable: exe.to_owned(),
+        read_ns: 0,
     }
 }
 

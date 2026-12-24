@@ -117,21 +117,37 @@ fn private(path: &Path, truncate: bool) -> io::Result<fs::File> {
         .open(path)
 }
 
+/// How much the journal may grow before it is rewritten, when what is
+/// pending takes less than this.
+const SLACK: u64 = 256 << 10;
+
 pub struct Journal {
     path: PathBuf,
+    /// Its size, and what that was when it was last rewritten.
+    len: u64,
+    compacted: u64,
 }
 
 impl Journal {
     pub fn new(dir: &Path) -> Self {
+        let path = dir.join(JOURNAL);
         Self {
-            path: dir.join(JOURNAL),
+            len: fs::metadata(&path).map_or(0, |m| m.len()),
+            compacted: 0,
+            path,
         }
     }
 
     pub fn append(&mut self, j: &Journalled) -> io::Result<()> {
         let mut line = serde_json::to_vec(&Line::from(j)).map_err(io::Error::other)?;
         line.push(b'\n');
+        self.len += line.len() as u64;
         private(&self.path, false)?.write_all(&line)
+    }
+
+    /// Whether most of it is lines a newer one replaced: time to compact.
+    pub fn grown(&self) -> bool {
+        self.len - self.compacted > self.compacted.max(SLACK)
     }
 
     /// What was pending when the journal was last written, in inode order.
@@ -157,6 +173,9 @@ impl Journal {
             serde_json::to_writer(&mut buf, &Line::from(j)).map_err(io::Error::other)?;
             buf.push(b'\n');
         }
+        // Also when the write fails: the next try is after as much again.
+        self.compacted = buf.len() as u64;
+        self.len = self.compacted;
         private(&self.path, true)?.write_all(&buf)
     }
 }
@@ -312,6 +331,34 @@ mod tests {
         assert_eq!(Journal::replay(d.path()), [journalled(2, &[3])]);
         j.compact(&[]).unwrap();
         assert!(Journal::replay(d.path()).is_empty());
+    }
+
+    #[test]
+    fn a_journal_that_doubled_or_outgrew_its_slack_is_to_be_compacted() {
+        let d = tempfile::tempdir().unwrap();
+        let one = journalled(1, &[1]);
+        let mut j = Journal::new(d.path());
+        j.append(&one).unwrap();
+        let line = j.len;
+        while !j.grown() {
+            j.append(&one).unwrap();
+        }
+        assert!((SLACK..=SLACK + line).contains(&j.len));
+        assert!(
+            Journal::new(d.path()).grown(),
+            "what a last run left counts"
+        );
+        // As much as is still pending may be appended.
+        let many = vec![one.clone(); 2 * j.len as usize / line as usize];
+        j.compact(&many).unwrap();
+        let live = j.len;
+        assert!(live > SLACK && !j.grown());
+        while !j.grown() {
+            j.append(&one).unwrap();
+        }
+        assert!((2 * live..=2 * live + line).contains(&j.len));
+        let size = fs::metadata(d.path().join(JOURNAL)).unwrap().len();
+        assert_eq!(size, j.len);
     }
 
     #[test]

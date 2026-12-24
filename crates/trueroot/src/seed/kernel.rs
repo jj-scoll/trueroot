@@ -82,6 +82,7 @@ pub(super) fn list(proc: &Procfs) -> io::Result<Listing> {
 
 fn read(proc: &Procfs, mounts: &Mounts, id: Id) -> Read {
     let pid = id.tgid;
+    let read_ns = crate::clock::boottime_ns().unwrap_or(0);
     match live(proc, id) {
         None => return Read::Gone,
         Some(s) if s.kernel => return Read::Kernel,
@@ -117,6 +118,7 @@ fn read(proc: &Procfs, mounts: &Mounts, id: Id) -> Read {
         argv,
         cgroup: cgroup.unwrap_or_default().to_vec(),
         exe_path: if ended { Vec::new() } else { path },
+        read_ns,
     })
 }
 
@@ -401,6 +403,49 @@ mod tests {
         kill.join().unwrap();
         assert_eq!(p.argv, Vec::<Vec<u8>>::new());
         assert_eq!(String::from_utf8_lossy(&p.exe_path), "");
+    }
+
+    /// The entity cache takes an exec from before `read_ns` for one that the
+    /// program read here came after, so no exec during the read may be.
+    #[test]
+    fn the_time_of_a_read_is_from_before_it() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("5");
+        std::fs::create_dir(&dir).unwrap();
+        std::os::unix::fs::symlink("/bin/node", dir.join("exe")).unwrap();
+        std::fs::write(dir.join("cmdline"), "node\0").unwrap();
+        std::fs::write(dir.join("cgroup"), "0::/a\n").unwrap();
+        let text = line(5, "node", "S", 0, 1);
+        let next = dir.join("next");
+        std::fs::write(&next, &text).unwrap();
+        // The first file read. It waits for the writer, which leaves a plain
+        // file for the later reads.
+        let first = dir.join("stat");
+        let path = std::ffi::CString::new(first.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: `path` is NUL-terminated and outlives the call.
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        let writer = std::thread::spawn(move || {
+            let mut to = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&first)
+                .unwrap();
+            let during = crate::clock::boottime_ns().unwrap();
+            std::fs::rename(next, first).unwrap();
+            std::io::Write::write_all(&mut to, &text).unwrap();
+            during
+        });
+        let before = crate::clock::boottime_ns().unwrap();
+        let id = Id {
+            tgid: 5,
+            start_ticks: 4242,
+        };
+        let proc = Procfs::under(root.path()).unwrap();
+        let Read::Proc(p) = read(&proc, &Mounts::read().unwrap(), id) else {
+            panic!("not read");
+        };
+        let during = writer.join().unwrap();
+        assert_eq!(p.exe_path, b"/bin/node");
+        assert!((before..=during).contains(&p.read_ns), "{}", p.read_ns);
     }
 
     /// Another process's directory mounted over this one's.

@@ -87,6 +87,8 @@ pub struct ProcInfo {
     /// The cgroup v2 path of `/proc/<pid>/cgroup` (its `0::` line); empty
     /// when there is none.
     pub cgroup: Vec<u8>,
+    /// Boot time from before any of this was read; 0 when unknown.
+    pub read_ns: u64,
 }
 
 /// Where one seeded tag came from: the process whose own match added it.
@@ -128,6 +130,8 @@ pub struct SeedProc {
     pub start_ticks: u64,
     /// `/proc/<pid>/exe` target without a ` (deleted)` suffix.
     pub executable: String,
+    /// Boot time from before `executable` was read; 0 when unknown.
+    pub read_ns: u64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -604,6 +608,7 @@ mod tests {
             exe_path: format!("/bin/{name}").into_bytes(),
             argv: argv.iter().map(|a| a.as_bytes().to_vec()).collect(),
             cgroup: Vec::new(),
+            read_ns: 0,
         }
     }
 

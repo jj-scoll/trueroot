@@ -84,6 +84,12 @@ pub static SEED_FORKS: HashMap<SessionRef, [SessionRef; 2], SEED_FORKS_MAX> = Ha
 #[btf_map]
 pub static SEED_CTL: Array<u64, { seed_ctl::LEN as usize }> = Array::new();
 
+/// tgid -> the `mm` in which the process mapped code from a file that not
+/// only root can write (`foreign.rs`). As many as `LINEAGE_BY_TGID`: only
+/// processes with lineage are marked.
+#[btf_map]
+pub static FOREIGN_CODE: HashMap<u32, u64, 65536> = HashMap::new();
+
 /// pid -> bprm rounds between `security_bprm_check` and exec (plan: LRU,
 /// 16 384).
 #[btf_map]

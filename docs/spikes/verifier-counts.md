@@ -506,3 +506,29 @@ self-protection programs stay under 22,000, but for `move_mount` (debian12
 16,598 -> 31,928). The largest program is now debian12's `file_open`, at
 57.5 % of the 1,000,000 limit. The antivirus programs were not loaded in
 these runs.
+
+## Excepted opens and foreign code
+
+An excepted open is recorded, and an exception is void once the process has
+mapped executable code from a file that not only root can write. Both add
+outcomes to the decision.
+Each outcome (deny or allow, enforce or audit, `effective`) reached the record
+as constants, so the verifier walked the record path once per outcome and per
+ring, and debian12 rejected `inode_rename` at the 1,000,000 limit. The outcome
+now goes through `launder` (a helper copies it onto itself), which makes it
+one unknown state. "Before" is the right-hand value of the table above;
+"after" is from local VM runs on 2026-12-23 (one daemon start each):
+
+| hook | fedora 7.2 | alma9 5.14 | debian12 6.1 |
+|---|---:|---:|---:|
+| `file_open` | 159,229 -> 144,765 | 115,747 -> 117,832 | 575,084 -> 474,082 |
+| `inode_rename` | 109,666 -> 83,974 | 49,177 -> 47,367 | 412,319 -> 380,002 |
+| `inode_link` | 109,574 -> 83,475 | 48,787 -> 46,961 | 405,699 -> 377,504 |
+| `exec_target` | 63,086 -> 47,074 | 26,652 -> 26,338 | 318,758 -> 256,743 |
+| `inode_unlink` | 66,482 -> 49,053 | 29,828 -> 28,342 | 232,325 -> 216,203 |
+| `inode_setattr` | 66,893 -> 49,480 | 30,239 -> 28,764 | 232,459 -> 181,332 |
+| `inode_create` | 74,051 -> 56,063 | 40,113 -> 37,683 | 209,787 -> 119,789 |
+| `sched_process_exec` | 159,885 -> 159,930 | 200,592 -> 200,635 | 147,877 -> 158,159 |
+
+ubuntu2404 was not measured. The largest program is still debian12's
+`file_open`, at 47.4 % of the limit.

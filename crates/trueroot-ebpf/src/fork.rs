@@ -13,6 +13,8 @@
 //!   the child's identity, current parent and inherited lineage), so a
 //!   process that never execs still has a cache entry (RULING 10).
 //!
+//! - A new process of a parent marked in `FOREIGN_CODE` is marked too.
+//!
 //! A parent without lineage is left alone: the child gets none either.
 //! While the daemon seeds, that fork is recorded (`record_for_seeding`).
 
@@ -20,6 +22,7 @@ use aya_ebpf::{bindings::task_struct, programs::BtfTracePointContext};
 use trueroot_common::{KIND_FORK, RawFork, SessionRef, TaskLineage, drop_idx, seed_ctl};
 
 use crate::events::{add_one, fill_header, reserve};
+use crate::foreign;
 use crate::lineage::{is_empty, lineage_get, lineage_store, mirror, orphan_check};
 use crate::maps::{SEED_CTL, SEED_FORKS};
 use crate::offsets::{OFF_TASK_PID, OFF_TASK_REAL_PARENT, process_start_ns, rd, tgid_of};
@@ -59,6 +62,7 @@ pub unsafe fn on_fork(ctx: &BtfTracePointContext) {
     unsafe { lineage_store(child, &c) };
     if c_tgid != p_tgid {
         mirror(c_tgid, &c);
+        foreign::on_fork(pt, p_tgid, ct, c_tgid);
         emit(ct, &c);
     }
 }

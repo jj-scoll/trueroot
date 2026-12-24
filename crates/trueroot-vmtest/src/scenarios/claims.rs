@@ -50,7 +50,7 @@ pub const CLAIMS: &[(&str, &[&str])] = &[
             "crates/trueroot/src/replay.rs",
         ],
     ),
-    // `ecs.rs` imports helpers from `failure.rs`, so ecs claims it too.
+    // `ecs.rs` and `clock.rs` import helpers from `failure.rs`, so they claim it too.
     (
         "failure",
         &["crates/trueroot-vmtest/src/scenarios/failure.rs"],
@@ -59,6 +59,13 @@ pub const CLAIMS: &[(&str, &[&str])] = &[
         "ecs",
         &[
             "crates/trueroot-vmtest/src/scenarios/ecs.rs",
+            "crates/trueroot-vmtest/src/scenarios/failure.rs",
+        ],
+    ),
+    (
+        "clock",
+        &[
+            "crates/trueroot-vmtest/src/scenarios/clock.rs",
             "crates/trueroot-vmtest/src/scenarios/failure.rs",
         ],
     ),
@@ -95,6 +102,7 @@ pub const CLAIMS: &[(&str, &[&str])] = &[
         "fim",
         &[
             "crates/trueroot-vmtest/src/scenarios/fim.rs",
+            "crates/trueroot-vmtest/src/scenarios/fim/",
             "crates/trueroot-vmtest/src/fim_op.rs",
             "crates/trueroot/src/fim/",
             "crates/trueroot/src/cli/fim.rs",
@@ -170,6 +178,12 @@ pub const CLAIMS: &[(&str, &[&str])] = &[
             "packaging/profiles/",
             "crates/trueroot/assets/sigma/",
         ],
+    ),
+    // The classes it tests are in the shipped policy, which every scenario
+    // loads.
+    (
+        "kernel_settings",
+        &["crates/trueroot-vmtest/src/scenarios/kernel_settings.rs"],
     ),
     (
         "bundle",
@@ -399,10 +413,10 @@ mod tests {
     }
 
     #[test]
-    fn a_file_claimed_by_two_modules_selects_both_in_run_order() {
+    fn a_file_claimed_by_several_modules_selects_all_in_run_order() {
         assert_eq!(
             select(&["crates/trueroot-vmtest/src/scenarios/failure.rs"]),
-            Selection::Modules(vec!["failure", "ecs"])
+            Selection::Modules(vec!["failure", "ecs", "clock"])
         );
     }
 

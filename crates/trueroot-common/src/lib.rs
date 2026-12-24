@@ -415,6 +415,9 @@ pub mod xcount {
 pub mod maps {
     pub const TASK_LINEAGE: &str = "TASK_LINEAGE";
     pub const LINEAGE_BY_TGID: &str = "LINEAGE_BY_TGID";
+    /// tgid -> the address of the `mm_struct` in which that process mapped
+    /// code from a file that not only root can write.
+    pub const FOREIGN_CODE: &str = "FOREIGN_CODE";
     pub const EXEC_SCRATCH: &str = "EXEC_SCRATCH";
     pub const CATALOGUE_INODE: &str = "CATALOGUE_INODE";
     pub const CATALOGUE_ARGV: &str = "CATALOGUE_ARGV";
@@ -551,6 +554,7 @@ pub mod maps {
     pub const ALL: &[&str] = &[
         TASK_LINEAGE,
         LINEAGE_BY_TGID,
+        FOREIGN_CODE,
         EXEC_SCRATCH,
         CATALOGUE_INODE,
         CATALOGUE_ARGV,
@@ -712,6 +716,16 @@ pub const fn dir_word(name: &[u8]) -> Option<u64> {
         i += 1;
     }
     Some(u64::from_ne_bytes(w))
+}
+
+/// `RawPolicyMatch.effective`, beside 0 to 2.
+pub mod effective {
+    /// A deny rule applies and its `except_openers` name the opener.
+    pub const EXCEPTED: u32 = 4;
+    /// A bit beside 0 to 2: the picked rule's `except_openers` name the
+    /// opener, which had mapped code from a file that not only root can
+    /// write, so the exception did not hold.
+    pub const EXCEPTION_VOID: u32 = 1 << 8;
 }
 
 /// `RawPolicyMatch.dirs`: the names of the directories the file is in, each
@@ -982,7 +996,7 @@ pub struct RawPolicyMatch {
     pub class_id: u32,
     pub action: u32,
     pub mode: u32,
-    /// 0 audit, 1 denied, 2 audit-because-stale-heartbeat.
+    /// 0 audit, 1 denied, 2 audit-because-stale-heartbeat; or [`effective`].
     pub effective: u32,
     /// Generation of the policy set the kernel walked
     /// (`CONFIG[POLICY_GEN_A + sel]`); 0 when never written.

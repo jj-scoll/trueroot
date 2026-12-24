@@ -296,6 +296,7 @@ impl World for Sim {
             exe_path: path.into_bytes(),
             argv: vec![p.exe.into()],
             cgroup: Vec::new(),
+            read_ns: self.steps,
         })
     }
 
@@ -566,6 +567,10 @@ fn a_process_without_an_exe_is_read_again() {
         } else {
             assert_eq!(sim.wrong(), []);
             assert_eq!(gaps.reason(), None);
+            // The time is that of the read its program is from.
+            let p = stats.procs.iter().find(|p| p.tgid == agent).unwrap();
+            assert_eq!(p.executable, "/bin/agent");
+            assert!(p.read_ns >= 25, "{p:?}");
         }
     }
 }

@@ -226,6 +226,8 @@ const SHIPPED_CLASSES: &[&str] = &[
     "persist.repo-hooks",
     "persist.repo-tools",
     "persist.repo-settings",
+    "kernel.helper",
+    "kernel.mac",
 ];
 
 /// Shipped classes that also have a `<class>.web` rule (`WEB_RUNTIME`,
@@ -244,6 +246,8 @@ const WEB_RULED: &[&str] = &[
     "persist.privilege",
     "persist.shell-rc",
     "persist.php",
+    "kernel.helper",
+    "kernel.mac",
 ];
 
 /// `.web` rules that match `WEB_SPAWN` only: the runtime reads these files
@@ -253,7 +257,7 @@ const WEB_SPAWN_ONLY: &[&str] = &["cred.tokens.web"];
 
 /// Shipped classes with a `<class>.handoff` rule (`HANDOFF`), audit: the
 /// ten `cred.*` and six `persist.*` classes of the handoff-tag addendum
-/// §4.5 (owner answer 8, 2026-12-10).
+/// §4.5 (owner answer 8, 2026-12-10), and the two `kernel.*` classes.
 const HANDOFF_RULED: &[&str] = &[
     "cred.ssh",
     "cred.tokens",
@@ -271,6 +275,8 @@ const HANDOFF_RULED: &[&str] = &[
     "persist.login",
     "persist.privilege",
     "persist.path",
+    "kernel.helper",
+    "kernel.mac",
 ];
 /// The canary's `HANDOFF` rule, named after `audit.canary`, not its class.
 const CANARY_HANDOFF: &str = "audit.canary.handoff";
@@ -3135,12 +3141,61 @@ fn except_opener_skips_deny() {
         &r,
     );
     let x = class_for(&c, "x");
-    assert_eq!(evaluate(&c, x, tags::AGENT, ik(50)), Decision::NoMatch);
+    // Not refused, and not unseen: the open is on record as excepted.
+    assert_eq!(
+        evaluate(&c, x, tags::AGENT, ik(50)),
+        Decision::Excepted {
+            rule: 0,
+            mode: Mode::Enforce
+        }
+    );
     assert_eq!(
         evaluate(&c, x, tags::AGENT, ik(51)),
         Decision::Deny {
             rule: 0,
             mode: Mode::Enforce
+        }
+    );
+    // The rule does not apply to this tag: there is nothing to except.
+    assert_eq!(
+        evaluate(&c, x, tags::WEB_RUNTIME, ik(50)),
+        Decision::NoMatch
+    );
+}
+
+/// An exception is the weakest answer: any rule that does apply is the one
+/// reported. Of two exceptions, the enforce-mode deny's.
+#[test]
+fn an_exception_is_reported_only_when_nothing_else_applies() {
+    let r = FakeResolver::default()
+        .path("/x", &[ik(1)])
+        .exe("ssh", &[ik(50)]);
+    let ssh = "except_openers = [\"ssh\"]";
+    let c = compile_x(
+        &[
+            rule("a.audit", "\"AGENT\"", "deny", ssh),
+            rule(
+                "b.enforce",
+                "\"AGENT\"",
+                "deny",
+                &format!("mode = \"enforce\"\n{ssh}"),
+            ),
+            rule("c.allow", "\"PKG_MANAGER\"", "allow", ""),
+        ],
+        &r,
+    );
+    let x = class_for(&c, "x");
+    assert_eq!(
+        evaluate(&c, x, tags::AGENT, ik(50)),
+        Decision::Excepted {
+            rule: rule_for(&c, "b.enforce"),
+            mode: Mode::Enforce
+        }
+    );
+    assert_eq!(
+        evaluate(&c, x, tags::AGENT | tags::PKG_MANAGER, ik(50)),
+        Decision::Allow {
+            rule: rule_for(&c, "c.allow")
         }
     );
 }
@@ -4938,7 +4993,9 @@ fn names_that_the_kernel_cannot_match_are_refused() {
     for bad in [
         "",
         "/",
-        "/a",
+        "//",
+        "/a/",
+        "/..",
         "a/",
         "a//",
         "/a/b",
@@ -5011,6 +5068,151 @@ fn names_that_the_kernel_cannot_match_are_refused() {
                 what: "names".into()
             })
     );
+}
+
+/// `/file` is that name directly in the root of a filesystem, wherever that
+/// is mounted: the kernel calls every such directory `/`. The paths here are
+/// what is below the mount point.
+#[test]
+fn a_name_in_the_root_of_a_filesystem_matches_there_only() {
+    let c = compile2(
+        r#"
+[[object_class]]
+id = "knob"
+hooks = ["file_write"]
+paths = []
+names = ["/enforce"]
+"#,
+        &FakeResolver::default(),
+    );
+    let knob = class_for(&c, "knob");
+    for (path, want) in [
+        ("/enforce", Some(knob)),
+        ("/r/enforce", None),
+        ("/r/s/enforce", None),
+        ("/enforce/x", None),
+        ("/enforced", None),
+        ("/enforc", None),
+    ] {
+        assert_eq!(class_in_any_dir(&c, path), want, "{path}");
+    }
+}
+
+/// The kernel settings the shipped policy records a write to. A path here
+/// starts at the root of the file's own filesystem, as the kernel sees it:
+/// `/enforce` is selinuxfs, `/register` binfmt_misc, `/sys/kernel/..` procfs.
+#[test]
+fn shipped_policy_records_writes_to_kernel_settings() {
+    let c = compile(&parse_ok(SHIPPED), &FakeResolver::default()).unwrap();
+    let class =
+        |path: &str| class_in_any_dir(&c, path).map(|id| c.class_ids[(id - 1) as usize].as_str());
+    let (helper, mac) = (Some("kernel.helper"), Some("kernel.mac"));
+    for (path, want) in [
+        ("/sys/kernel/core_pattern", helper),
+        ("/sys/kernel/modprobe", helper),
+        ("/sys/kernel/hotplug", helper),
+        ("/sys/kernel/poweroff_cmd", helper),
+        // sysfs
+        ("/kernel/uevent_helper", helper),
+        // binfmt_misc
+        ("/register", helper),
+        // A version 1 cgroup hierarchy has it in its root only.
+        ("/release_agent", helper),
+        // selinuxfs
+        ("/enforce", mac),
+        ("/disable", mac),
+        ("/load", mac),
+        // securityfs, the root of apparmorfs, and sysfs
+        ("/apparmor/.replace", mac),
+        ("/apparmor/.remove", mac),
+        ("/.replace", mac),
+        ("/.remove", mac),
+        ("/module/apparmor/parameters/mode", mac),
+        // Near misses: other settings, and the names in ordinary places.
+        ("/sys/kernel/core_uses_pid", None),
+        ("/sys/kernel/hostname", None),
+        ("/sys/kernel/modules_disabled", None),
+        ("/sys/fs/file-max", None),
+        ("/sbin/modprobe", None),
+        ("/etc/core_pattern", None),
+        ("/status", None),
+        ("/python3.13", None),
+        ("/cgroup.procs", None),
+        ("/notify_on_release", None),
+        ("/r/register", None),
+        ("/r/release_agent", None),
+        ("/r/enforce", None),
+        ("/r/disable", None),
+        ("/r/load", None),
+        ("/r/.replace", None),
+        ("/.load", None),
+        ("/access", None),
+        ("/apparmor/.load", None),
+        ("/apparmor/.access", None),
+        ("/apparmor/profiles", None),
+        ("/module/zswap/parameters/enabled", None),
+        ("/etc/apparmor.d/local/x", None),
+    ] {
+        assert_eq!(class(path), want, "{path}");
+    }
+    for id in ["kernel.helper", "kernel.mac"] {
+        let cls = class_for(&c, id);
+        for (tag, who) in [
+            (tags::AGENT, "agent"),
+            (tags::PKG_INSTALL, "install"),
+            (tags::ORPHAN_OF, "install"),
+            (tags::WEB_RUNTIME, "web"),
+            (tags::WEB_SPAWN, "web"),
+            (tags::HANDOFF, "handoff"),
+        ] {
+            assert_eq!(
+                evaluate(&c, cls, tag, ik(9)),
+                Decision::Deny {
+                    rule: rule_for(&c, &format!("{id}.{who}")),
+                    mode: Mode::Audit
+                },
+                "{id} {who}"
+            );
+        }
+        // The system's own work: a package manager started by no tagged
+        // process, systemd, a container runtime.
+        for tag in [0, tags::PKG_MANAGER] {
+            assert_eq!(evaluate(&c, cls, tag, ik(9)), Decision::NoMatch, "{id}");
+        }
+    }
+}
+
+/// The kernel looks a file's own name up before its directory's. So a
+/// setting's name must not match in a directory that another class guards
+/// with a `dir/sub/` entry: the file would leave that class, and its hooks.
+#[test]
+fn shipped_kernel_names_take_no_file_from_another_class() {
+    let p = parse_ok(SHIPPED);
+    let c = compile(&p, &FakeResolver::default()).unwrap();
+    let (kernel, others): (Vec<_>, Vec<_>) = p
+        .object_class
+        .iter()
+        .partition(|o| o.id.starts_with("kernel."));
+    let files: Vec<&str> = kernel
+        .iter()
+        .flat_map(|o| &o.names)
+        .filter_map(|n| n.rsplit('/').next().filter(|f| !f.is_empty()))
+        .collect();
+    let mut checked = 0;
+    for o in others {
+        for dir in o.names.iter().filter(|n| n.ends_with('/')) {
+            for file in &files {
+                let path = format!("/r/{dir}{file}");
+                assert_eq!(
+                    class_in_any_dir(&c, &path),
+                    Some(class_for(&c, &o.id)),
+                    "{path}"
+                );
+                checked += 1;
+            }
+        }
+    }
+    assert!(checked > 0, "no class with a dir/sub/ entry");
 }
 
 /// Every per-repository name the shipped policy lists, what it leaves out,
@@ -5090,7 +5292,8 @@ fn shipped_repo_rules_except_every_system_git() {
         for tag in [tags::AGENT, tags::PKG_INSTALL] {
             for (name, key) in gits {
                 let d = evaluate(&c, class_for(&c, id), tag, key);
-                assert_eq!(d == Decision::NoMatch, excepted, "{id} {tag} {name}: {d:?}");
+                let got = matches!(d, Decision::Excepted { .. });
+                assert_eq!(got, excepted, "{id} {tag} {name}: {d:?}");
             }
         }
     }

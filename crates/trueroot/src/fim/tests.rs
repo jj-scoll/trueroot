@@ -3207,3 +3207,760 @@ fn a_watched_directory_that_is_gone_has_everything_scanned_only_once() {
     let named = [("fim.unexpected_change".to_owned(), true)];
     assert_eq!(told(&evs, &f), named, "{evs:#?}");
 }
+
+/// Untagged process `n`, as the entity cache would describe it.
+fn person(n: u32) -> Who {
+    let id = EntityId::new("boot0000", n, 1234);
+    let process: Process = serde_json::from_value(json!({
+        "entity_id": id, "pid": n, "executable": "/usr/bin/tee",
+    }))
+    .unwrap();
+    let lineage: Lineage = serde_json::from_value(json!({"schema_version": 1})).unwrap();
+    (process, User::new("1000", "1000"), lineage)
+}
+
+/// Opens `key` for writing and closes it, as process `n`.
+fn touch(w: &mut Worker, key: InodeKey, n: u32, now: Instant) {
+    open_write(w, key, n, now);
+    w.handle(change(raw(fim_op::CLOSE_WRITE, key)), now);
+}
+
+fn open_write(w: &mut Worker, key: InodeKey, n: u32, now: Instant) {
+    let mut r = raw(fim_op::OPEN_WRITE, key);
+    r.hdr.start_ns = 1234;
+    let writer = Some(Box::new(person(n)));
+    let raw = Box::new(r);
+    w.handle(FimMsg::Change { raw, writer }, now);
+}
+
+fn sha(text: &[u8]) -> String {
+    hex(&Sha256::digest(text))
+}
+
+fn hash_of(e: &Event) -> Option<&str> {
+    let hash = e.file.as_ref()?.hash.as_ref()?;
+    Some(&hash.sha256)
+}
+
+fn journal_len(fx: &Fx) -> u64 {
+    fs::metadata(fx.cfg.fim_dir().join("journal.jsonl")).map_or(0, |m| m.len())
+}
+
+/// Less than [`SETTLE`]: a file touched this often is never quiet.
+const STEP: Duration = Duration::from_millis(50);
+
+#[test]
+fn a_change_put_back_while_the_file_stays_busy_is_reported() {
+    let fx = Fx::new("");
+    let mut w = fx.adopted(Capture::Hooks);
+    let a = fx.put("a", "changed");
+    let key = w.index.key_of(&a).unwrap();
+    let mut now = fx.t0;
+    let mut seen = Vec::new();
+    while now < fx.t0 + Duration::from_secs(12) {
+        now += STEP;
+        touch(&mut w, key, 41, now);
+        w.tick(now);
+        seen.extend(fx.events());
+    }
+    assert_eq!(seen.len(), 1, "judged while busy, once: {seen:#?}");
+    assert_eq!(hash_of(&seen[0]), Some(sha(b"changed").as_str()));
+    assert_eq!(fim_of(&seen[0]).op, FimOp::CloseWrite);
+    assert_eq!(rule_of(&seen[0]), Some("fim.unexpected_change"));
+    assert_eq!(seen[0].process.as_ref().unwrap().pid, 41);
+
+    // Put back while it is busy, and quiet at last: that is seen too.
+    fx.put("a", "one");
+    touch(&mut w, key, 41, now);
+    now += SETTLE;
+    w.tick(now);
+    let evs = fx.events();
+    assert_eq!(evs.len(), 1, "{evs:#?}");
+    assert_eq!(hash_of(&evs[0]), Some(sha(b"one").as_str()));
+
+    // The next change is its own writer's, and nothing is left.
+    fx.put("a", "last");
+    touch(&mut w, key, 42, now);
+    w.tick(now + SETTLE);
+    let evs = fx.events();
+    assert_eq!(evs.len(), 1, "{evs:#?}");
+    assert_eq!(evs[0].process.as_ref().unwrap().pid, 42);
+    assert_eq!(w.status(now).hash_backlog, 0);
+    assert!(w.side.is_empty());
+    assert!(Journal::replay(&fx.cfg.fim_dir()).is_empty());
+}
+
+#[test]
+fn a_short_burst_of_writes_is_one_finding() {
+    let fx = Fx::new("");
+    let mut w = fx.adopted(Capture::Hooks);
+    let key = w.index.key_of(&fx.root.join("a")).unwrap();
+    let mut now = fx.t0;
+    for i in 0..100 {
+        now += STEP;
+        fx.put("a", &format!("write {i}"));
+        touch(&mut w, key, 41, now);
+        w.tick(now);
+    }
+    w.tick(now + SETTLE);
+    let evs = fx.events();
+    assert_eq!(evs.len(), 1, "{evs:#?}");
+    assert_eq!(hash_of(&evs[0]), Some(sha(b"write 99").as_str()));
+}
+
+/// An hour of writes, each with other content.
+#[test]
+fn a_constantly_written_file_is_a_bounded_number_of_findings() {
+    let fx = Fx::new("");
+    let mut w = fx.adopted(Capture::Hooks);
+    let key = w.index.key_of(&fx.root.join("a")).unwrap();
+    let mut now = fx.t0;
+    let (mut at, mut i) = (Vec::new(), 0);
+    while now < fx.t0 + Duration::from_secs(3500) {
+        now += STEP;
+        i += 1;
+        if i % 10 == 0 {
+            fx.put("a", &format!("write {i}"));
+        }
+        touch(&mut w, key, 41, now);
+        w.tick(now);
+        at.extend(fx.events().iter().map(|_| now - fx.t0));
+    }
+    assert!((10..=20).contains(&at.len()), "{at:?}");
+    assert!(at[0] <= Duration::from_secs(11), "{at:?}");
+    let widest = at.windows(2).map(|w| w[1] - w[0]).max().unwrap();
+    assert!(widest <= Duration::from_secs(301), "{at:?}");
+}
+
+#[test]
+fn the_journal_of_one_busy_file_is_bounded() {
+    let fx = Fx::new("");
+    let mut w = fx.adopted(Capture::Hooks);
+    let key = w.index.key_of(&fx.root.join("a")).unwrap();
+    let mut peak = 0;
+    for i in 0..5_000 {
+        // Another process each time: each line differs.
+        touch(&mut w, key, i, fx.t0);
+        peak = peak.max(journal_len(&fx));
+    }
+    assert!(peak < 512 << 10, "{peak} bytes for one pending inode");
+    let left = Journal::replay(&fx.cfg.fim_dir());
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].pending.opener, Some(person(0).0.entity_id));
+}
+
+/// Killed while the file is busy: the next start judges it, with its writer.
+#[test]
+fn a_busy_file_is_judged_after_a_restart() {
+    let fx = Fx::new("");
+    let mut w = fx.adopted(Capture::Hooks);
+    let key = w.index.key_of(&fx.root.join("a")).unwrap();
+    let mut now = fx.t0;
+    for text in ["changed", "changed again"] {
+        fx.put("a", text);
+        // Past the first judgement, and short of the second.
+        for _ in 0..220 {
+            now += STEP;
+            touch(&mut w, key, 41, now);
+            w.tick(now);
+        }
+    }
+    assert_eq!(fx.events().len(), 1, "the second has not been judged");
+    drop(w);
+    let mut w = fx.worker(Capture::Hooks);
+    w.start(fx.t0);
+    let evs = fx.events();
+    assert_eq!(evs.len(), 1, "{evs:#?}");
+    assert_eq!(hash_of(&evs[0]), Some(sha(b"changed again").as_str()));
+    assert_eq!(evs[0].process.as_ref().unwrap().pid, 41);
+}
+
+#[test]
+fn a_busy_file_that_is_removed_is_reported_while_it_is_written() {
+    let fx = Fx::new("");
+    let mut w = fx.adopted(Capture::Hooks);
+    let a = fx.root.join("a");
+    let (key, dir) = (
+        w.index.key_of(&a).unwrap(),
+        w.index.key_of(&fx.root).unwrap(),
+    );
+    open_write(&mut w, key, 41, fx.t0);
+    fs::remove_file(&a).unwrap();
+    let mut r = raw(fim_op::UNLINK, key);
+    r.parent = dir;
+    r.name[..1].copy_from_slice(b"a");
+    w.handle(change(r), fx.t0);
+    let mut now = fx.t0;
+    while now < fx.t0 + Duration::from_secs(11) {
+        now += STEP;
+        // It is still open, and written through another name of its.
+        w.handle(change(raw(fim_op::TRUNCATE, key)), now);
+        w.tick(now);
+    }
+    let evs = fx.events();
+    assert_eq!(evs.len(), 1, "{evs:#?}");
+    assert_eq!(fim_of(&evs[0]).op, FimOp::Unlink);
+    assert!(evs[0].file.as_ref().unwrap().hash.is_none());
+}
+
+/// A file that is renamed again and again while it is written: names it no
+/// longer has, and that the baseline never had, are not kept.
+#[test]
+fn the_names_of_a_busy_file_do_not_pile_up() {
+    let fx = Fx::new("");
+    let mut w = fx.adopted(Capture::Hooks);
+    let dir = w.index.key_of(&fx.root).unwrap();
+    let key = w.index.key_of(&fx.root.join("a")).unwrap();
+    open_write(&mut w, key, 41, fx.t0);
+    let mut name = "a".to_owned();
+    for i in 0..1_000 {
+        let next = format!("n{i}");
+        fs::rename(fx.root.join(&name), fx.root.join(&next)).unwrap();
+        let mut r = raw(fim_op::RENAME, key);
+        (r.parent, r.new_parent) = (dir, dir);
+        r.name[..name.len()].copy_from_slice(name.as_bytes());
+        r.new_name[..next.len()].copy_from_slice(next.as_bytes());
+        w.handle(change(r), fx.t0);
+        name = next;
+    }
+    let paths = &w.side[&key].paths;
+    assert!(paths.len() <= 64, "{} names", paths.len());
+    assert!(paths.contains(&fx.root.join("a")), "the baseline has it");
+    assert!(paths.contains(&fx.root.join("n999")), "it has it now");
+    w.tick(fx.t0 + SETTLE);
+    let mut got: Vec<String> = fx.events().iter().map(|e| path_of(e).to_owned()).collect();
+    got.sort();
+    let want = ["a", "n999"].map(|n| fx.root.join(n).to_string_lossy().into_owned());
+    assert_eq!(got, want);
+}
+
+/// Another link of it, made before, is renamed whenever one more name would
+/// reach a power of two: that record adds two, and no count is skipped.
+#[test]
+fn two_names_at_once_do_not_get_past_the_limit() {
+    let fx = Fx::new("");
+    let mut w = fx.adopted(Capture::Hooks);
+    let dir = w.index.key_of(&fx.root).unwrap();
+    let key = w.index.key_of(&fx.root.join("a")).unwrap();
+    for i in 0..20 {
+        fs::hard_link(fx.root.join("a"), fx.root.join(format!("l{i}"))).unwrap();
+    }
+    open_write(&mut w, key, 41, fx.t0);
+    let (mut name, mut links, mut most) = ("a".to_owned(), 0, 0);
+    for i in 0..1_000 {
+        let n = w.side[&key].paths.len();
+        let (from, to) = if n > 60 && (n + 1).is_power_of_two() && links < 20 {
+            links += 1;
+            (format!("l{}", links - 1), format!("m{links}"))
+        } else {
+            let to = format!("n{i}");
+            (std::mem::replace(&mut name, to.clone()), to)
+        };
+        fs::rename(fx.root.join(&from), fx.root.join(&to)).unwrap();
+        let mut r = raw(fim_op::RENAME, key);
+        (r.parent, r.new_parent) = (dir, dir);
+        r.name[..from.len()].copy_from_slice(from.as_bytes());
+        r.new_name[..to.len()].copy_from_slice(to.as_bytes());
+        w.handle(change(r), fx.t0);
+        most = most.max(w.side[&key].paths.len());
+    }
+    assert!(links > 0);
+    assert!(most <= 64, "{most} names");
+}
+
+/// Touches `key` until `until`, and returns what was reported.
+fn keep_busy(
+    fx: &Fx,
+    w: &mut Worker,
+    key: InodeKey,
+    now: &mut Instant,
+    until: Instant,
+) -> Vec<Event> {
+    let mut seen = Vec::new();
+    while *now < until {
+        *now += STEP;
+        touch(w, key, 41, *now);
+        w.tick(*now);
+        seen.extend(fx.events());
+    }
+    seen
+}
+
+/// Reads of up to 8 KiB while a file is busy.
+fn slow_hashing() -> Fx {
+    let mut fx = Fx::new("");
+    fx.cfg.fim_hash_bytes_per_s = 64 << 10;
+    fx
+}
+
+#[test]
+fn a_large_busy_file_is_reported_unread_and_read_when_it_is_quiet() {
+    let fx = slow_hashing();
+    let a = fx.put("a", &"x".repeat(12 << 10));
+    let mut w = fx.worker(Capture::Hooks);
+    w.start(fx.t0);
+    fx.events();
+    let key = w.index.key_of(&a).unwrap();
+    let mut now = fx.t0;
+
+    // Opened for writing, not written: nothing to report.
+    let until = now + Duration::from_secs(11);
+    assert!(keep_busy(&fx, &mut w, key, &mut now, until).is_empty());
+
+    let text = "y".repeat(13 << 10);
+    fs::write(&a, &text).unwrap();
+    let until = now + Duration::from_secs(60);
+    let evs = keep_busy(&fx, &mut w, key, &mut now, until);
+    assert_eq!(evs.len(), 1, "{evs:#?}");
+    assert_eq!(hash_of(&evs[0]), None);
+    let file = evs[0].file.as_ref().unwrap();
+    assert_eq!(file.size, Some(13 << 10));
+    let reason = evs[0].lineage.as_ref().unwrap().reason.as_deref().unwrap();
+    assert!(reason.contains("not known yet"), "{reason}");
+    assert!(!fim_of(&evs[0]).skipped_by_size);
+
+    now += Duration::from_secs(5);
+    w.tick(now);
+    let evs = fx.events();
+    assert_eq!(evs.len(), 1, "{evs:#?}");
+    assert_eq!(hash_of(&evs[0]), Some(sha(text.as_bytes()).as_str()));
+    assert!(w.side.is_empty());
+    assert_eq!(w.status(now).scans, 1, "none but the first");
+}
+
+/// The look at it while it was busy came after its last write.
+#[test]
+fn a_large_busy_file_is_read_when_no_write_follows_its_report() {
+    let fx = slow_hashing();
+    let mut w = fx.adopted(Capture::Hooks);
+    let text = "y".repeat(13 << 10);
+    let a = fx.put("a", &text);
+    let key = w.index.key_of(&a).unwrap();
+    let mut now = fx.t0;
+    let mut evs = Vec::new();
+    while evs.is_empty() && now < fx.t0 + Duration::from_secs(20) {
+        let until = now + STEP;
+        evs = keep_busy(&fx, &mut w, key, &mut now, until);
+    }
+    assert_eq!(evs.len(), 1, "{evs:#?}");
+    assert_eq!(hash_of(&evs[0]), None);
+    w.tick(now + Duration::from_secs(5));
+    let evs = fx.events();
+    assert_eq!(evs.len(), 1, "{evs:#?}");
+    assert_eq!(hash_of(&evs[0]), Some(sha(text.as_bytes()).as_str()));
+    assert_eq!(evs[0].process.as_ref().unwrap().pid, 41);
+}
+
+/// Judged while a process has it open: what that one writes afterwards comes
+/// without a record, and is read all the same.
+#[test]
+fn a_busy_file_that_is_still_open_is_read_again_when_it_is_quiet() {
+    let fx = Fx::new("");
+    let mut w = fx.adopted(Capture::Hooks);
+    let a = fx.put("a", "changed");
+    let key = w.index.key_of(&a).unwrap();
+    open_write(&mut w, key, 41, fx.t0);
+    let mut now = fx.t0;
+    let mut evs = Vec::new();
+    while evs.is_empty() && now < fx.t0 + Duration::from_secs(20) {
+        now += STEP;
+        w.handle(change(raw(fim_op::TRUNCATE, key)), now);
+        w.tick(now);
+        evs = fx.events();
+    }
+    assert_eq!(evs.len(), 1, "{evs:#?}");
+    fs::write(&a, "through the same descriptor").unwrap();
+    w.tick(now + Duration::from_secs(5));
+    let evs = fx.events();
+    assert_eq!(evs.len(), 1, "{evs:#?}");
+    assert_eq!(evs[0].process.as_ref().unwrap().pid, 41);
+}
+
+/// Its content is not read, so nobody can tell that it is what it was.
+#[test]
+fn a_large_busy_file_rewritten_with_the_same_content_is_reported() {
+    let fx = slow_hashing();
+    let text = "x".repeat(12 << 10);
+    let a = fx.put("a", &text);
+    let mut w = fx.worker(Capture::Hooks);
+    w.start(fx.t0);
+    fx.events();
+    let key = w.index.key_of(&a).unwrap();
+    thread::sleep(Duration::from_millis(20));
+    fs::write(&a, &text).unwrap();
+    let mut now = fx.t0;
+    let until = now + Duration::from_secs(60);
+    let evs = keep_busy(&fx, &mut w, key, &mut now, until);
+    assert_eq!(evs.len(), 1, "{evs:#?}");
+    assert_eq!(hash_of(&evs[0]), None);
+}
+
+/// Its hash is asked for by every scan until it is there, also after a stop.
+#[test]
+fn a_file_reported_unread_is_read_by_the_next_start() {
+    let fx = slow_hashing();
+    let a = fx.put("a", "small");
+    let mut w = fx.worker(Capture::Hooks);
+    w.start(fx.t0);
+    fx.events();
+    let key = w.index.key_of(&a).unwrap();
+    fs::write(&a, "y".repeat(13 << 10)).unwrap();
+    let mut now = fx.t0;
+    let until = now + Duration::from_secs(11);
+    assert_eq!(keep_busy(&fx, &mut w, key, &mut now, until).len(), 1);
+    drop(w);
+    fs::remove_file(fx.cfg.fim_dir().join("journal.jsonl")).unwrap();
+    fx.worker(Capture::Hooks).start(fx.t0);
+    let evs = fx.events();
+    assert_eq!(evs.len(), 1, "{evs:#?}");
+    assert!(hash_of(&evs[0]).is_some());
+}
+
+#[test]
+fn a_large_busy_append_only_file_is_reported_when_its_beginning_changes() {
+    let mut fx = Fx::new("content = \"append_only\"");
+    fx.cfg.fim_hash_bytes_per_s = 64 << 10;
+    let a = fx.put("a", &"x".repeat(9 << 10));
+    let mut w = fx.worker(Capture::Hooks);
+    w.start(fx.t0);
+    fx.events();
+    let key = w.index.key_of(&a).unwrap();
+    let mut now = fx.t0;
+
+    fs::write(&a, "x".repeat(10 << 10)).unwrap();
+    let until = now + Duration::from_secs(25);
+    let evs = keep_busy(&fx, &mut w, key, &mut now, until);
+    assert!(evs.is_empty(), "it only grew: {evs:#?}");
+
+    fs::write(&a, "y".repeat(10 << 10)).unwrap();
+    let until = now + Duration::from_secs(25);
+    let evs = keep_busy(&fx, &mut w, key, &mut now, until);
+    assert_eq!(evs.len(), 1, "{evs:#?}");
+}
+
+/// Opened and closed, never written: its old content is not read again.
+#[test]
+fn a_large_busy_append_only_file_that_is_not_written_is_not_read() {
+    let mut fx = Fx::new("content = \"append_only\"");
+    let rate = 64 << 10;
+    fx.cfg.fim_hash_bytes_per_s = rate;
+    let a = fx.put("a", &"x".repeat(40 << 10));
+    let mut w = fx.worker(Capture::Hooks);
+    w.start(fx.t0);
+    fx.events();
+    let key = w.index.key_of(&a).unwrap();
+    w.bucket = TokenBucket::new(rate, rate, Instant::now());
+    let mut now = fx.t0;
+    let until = now + Duration::from_secs(11);
+    assert!(keep_busy(&fx, &mut w, key, &mut now, until).is_empty());
+    assert!(w.bucket.take(rate, Instant::now()), "some of it was read");
+}
+
+/// The record of `op` comes before what it does, and the look at a busy file
+/// falls in between. Returns the event of the change.
+fn done_after_the_busy_look(op: u8) -> Event {
+    let fx = Fx::new("");
+    let mut w = fx.adopted(Capture::Hooks);
+    let a = fx.root.join("a");
+    let key = w.index.key_of(&a).unwrap();
+    let mut now = fx.t0;
+    let until = now + Duration::from_secs(10);
+    assert!(keep_busy(&fx, &mut w, key, &mut now, until).is_empty());
+    now += STEP;
+    w.handle(change(raw(op, key)), now);
+    w.tick(now);
+    assert!(fx.events().is_empty());
+    assert!(w.settler.busy(now).is_empty(), "it was looked at");
+
+    // Stands in for what `op` does: it writes no record.
+    fs::write(&a, "done now").unwrap();
+    w.tick(now + Duration::from_secs(5));
+    let evs = fx.events();
+    assert_eq!(evs.len(), 1, "{evs:#?}");
+    assert_eq!(w.status(now).scans, 1, "none but the first");
+    assert!(w.side.is_empty());
+    evs[0].clone()
+}
+
+#[test]
+fn a_truncate_that_is_done_after_the_busy_look_is_reported() {
+    let e = done_after_the_busy_look(fim_op::TRUNCATE);
+    assert_eq!(fim_of(&e).op, FimOp::Truncate);
+}
+
+#[test]
+fn an_attribute_change_that_is_done_after_the_busy_look_is_reported() {
+    let e = done_after_the_busy_look(fim_op::SETXATTR);
+    assert_eq!(fim_of(&e).op, FimOp::Setxattr);
+    let e = done_after_the_busy_look(fim_op::REMOVEXATTR);
+    assert_eq!(fim_of(&e).op, FimOp::Removexattr);
+}
+
+/// Writes to `path` through one descriptor until it is dropped.
+struct Scribbler(Arc<AtomicBool>, Option<JoinHandle<()>>);
+
+impl Scribbler {
+    fn new(path: &Path) -> Self {
+        use std::io::Write as _;
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut f = fs::OpenOptions::new().append(true).open(path).unwrap();
+        let seen = stop.clone();
+        let t = thread::spawn(move || {
+            while !seen.load(Ordering::Relaxed) {
+                f.write_all(b"z").unwrap();
+                thread::sleep(Duration::from_millis(1));
+            }
+        });
+        Self(stop, Some(t))
+    }
+}
+
+impl Drop for Scribbler {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+        self.1.take().unwrap().join().unwrap();
+    }
+}
+
+/// Held open and written: no record tells of it, and every read fails.
+#[test]
+fn a_file_that_changes_under_every_read_is_reported_without_scans() {
+    let mut fx = Fx::new("");
+    // One read of it takes long enough to be written to.
+    fx.cfg.fim_hash_bytes_per_s = 1 << 20;
+    let a = fx.put("a", &"x".repeat(200 << 10));
+    let mut w = fx.worker(Capture::Hooks);
+    w.start(fx.t0);
+    fx.events();
+    let key = w.index.key_of(&a).unwrap();
+    // Nothing saved up: a read waits, and the file is written meanwhile.
+    while w.bucket.take(1 << 10, Instant::now()) {}
+    let scribbler = Scribbler::new(&a);
+    open_write(&mut w, key, 41, fx.t0);
+    let mut now = fx.t0;
+    let mut at = Vec::new();
+    while now < fx.t0 + Duration::from_secs(25) {
+        now += Duration::from_millis(500);
+        w.tick(now);
+        at.extend(
+            fx.events()
+                .iter()
+                .map(|e| (now - fx.t0, hash_of(e).is_some())),
+        );
+    }
+    assert_eq!(at.len(), 1, "{at:?}");
+    assert!(at[0].0 <= Duration::from_secs(13) && !at[0].1, "{at:?}");
+    let st = w.status(now);
+    assert_eq!(st.scans, 1, "no scan for it");
+    assert!(st.lost.is_empty(), "{:?}", st.lost);
+
+    drop(scribbler);
+    now += Duration::from_secs(5);
+    w.tick(now);
+    let evs = fx.events();
+    assert_eq!(evs.len(), 1, "{evs:#?}");
+    let text = fs::read(&a).unwrap();
+    assert_eq!(hash_of(&evs[0]), Some(sha(&text).as_str()));
+    assert_eq!(evs[0].process.as_ref().unwrap().pid, 41);
+    assert!(w.side.is_empty());
+}
+
+/// The scan leaves it to the settler, and does not scan again and again.
+#[test]
+fn a_scan_does_not_repeat_for_a_file_that_is_written_all_the_time() {
+    let mut fx = Fx::new("");
+    fx.cfg.fim_hash_bytes_per_s = 1 << 20;
+    let a = fx.put("a", &"x".repeat(200 << 10));
+    let mut w = fx.worker(Capture::Hooks);
+    w.start(fx.t0);
+    fx.events();
+    // Nothing saved up: a read waits, and the file is written meanwhile.
+    while w.bucket.take(1 << 10, Instant::now()) {}
+    let scribbler = Scribbler::new(&a);
+    thread::sleep(Duration::from_millis(20));
+    w.mark_dirty(None);
+    let mut now = fx.t0 + RETRY;
+    w.tick(now);
+    assert_eq!(w.doubted.len(), 1);
+    let mut seen = Vec::new();
+    for _ in 0..50 {
+        now += Duration::from_millis(500);
+        w.tick(now);
+        seen.extend(fx.events());
+    }
+    drop(scribbler);
+    assert_eq!(seen.len(), 1, "{seen:#?}");
+    assert_eq!(rule_of(&seen[0]), Some("fim.unexpected_change"));
+    let st = w.status(now);
+    assert_eq!(st.scans, 2);
+    assert!(st.lost.is_empty(), "{:?}", st.lost);
+}
+
+#[test]
+fn many_busy_files_are_all_judged_and_a_quiet_one_does_not_wait() {
+    let fx = Fx::new("");
+    let mut w = fx.adopted(Capture::Hooks);
+    let quiet = w.index.key_of(&fx.root.join("b")).unwrap();
+    let keys: Vec<InodeKey> = (0..200)
+        .map(|n| {
+            let p = fx.put(&format!("n{n}"), "busy");
+            hasher::lstat_key(&p).unwrap()
+        })
+        .collect();
+    for (n, k) in keys.iter().enumerate() {
+        w.index.insert(*k, fx.root.join(format!("n{n}")));
+    }
+    let mut now = fx.t0;
+    let mut seen = BTreeMap::new();
+    while now < fx.t0 + Duration::from_secs(15) {
+        now += STEP;
+        for k in &keys {
+            touch(&mut w, *k, 41, now);
+        }
+        if now == fx.t0 + Duration::from_secs(10) - STEP {
+            fx.put("b", "changed");
+            touch(&mut w, quiet, 42, now);
+        }
+        w.tick(now);
+        for e in fx.events() {
+            *seen.entry(path_of(&e).to_owned()).or_insert(0) += 1;
+        }
+    }
+    assert_eq!(seen.len(), 201);
+    assert!(seen.values().all(|n| *n == 1), "{seen:?}");
+}
+
+/// Reading a busy file takes long: they are read a few at a time, and one that
+/// settles meanwhile is judged in between.
+#[test]
+fn busy_files_that_are_slow_to_read_get_a_part_of_the_time() {
+    let fx = slow_hashing();
+    let mut w = fx.adopted(Capture::Hooks);
+    let quiet = w.index.key_of(&fx.root.join("b")).unwrap();
+    let mut keys = Vec::new();
+    for n in 0..8 {
+        let p = fx.put(&format!("n{n}"), &"x".repeat(7 << 10));
+        keys.push(hasher::lstat_key(&p).unwrap());
+        w.index.insert(keys[n], p);
+    }
+    let mut now = fx.t0;
+    let mut ticks: Vec<Vec<String>> = Vec::new();
+    while ticks.iter().flatten().count() < 9 && now < fx.t0 + Duration::from_secs(300) {
+        now += STEP;
+        for k in &keys {
+            touch(&mut w, *k, 41, now);
+        }
+        // Quiet one step after the first of the others are due.
+        if now == fx.t0 + Duration::from_secs(10) + 2 * STEP - SETTLE {
+            fx.put("b", "changed");
+            touch(&mut w, quiet, 42, now);
+        }
+        // Nothing saved up: each read of one waits.
+        while w.bucket.take(1 << 10, Instant::now()) {}
+        w.tick(now);
+        let evs = fx.events();
+        if !evs.is_empty() || !ticks.is_empty() {
+            ticks.push(evs.iter().map(|e| path_of(e).to_owned()).collect());
+        }
+    }
+    assert!(ticks[0].len() <= 2, "{ticks:?}");
+    assert_eq!(w.turn, Some(fs::metadata(&fx.root).unwrap().uid()));
+    let b = fx.root.join("b").to_string_lossy().into_owned();
+    assert_eq!(ticks[1], [b], "{ticks:?}");
+    let all: BTreeSet<&String> = ticks.iter().flatten().collect();
+    assert_eq!(all.len(), 9, "{ticks:?}");
+}
+
+#[test]
+fn the_files_of_each_owner_take_turns() {
+    let key = |ino| InodeKey { dev: 1, ino };
+    // 1 to 5 are one user's, the last two others'.
+    let owner = |k: InodeKey| (k.ino > 5).then_some(k.ino as u32);
+    let got = in_turn((1..=7).map(key).collect(), owner, Some(7));
+    assert_eq!(got, [1, 6, 7, 2, 3, 4, 5].map(key));
+
+    // One at a time, when each takes long: the others' do not wait for all five.
+    let mut left: Vec<InodeKey> = (1..=7).map(key).collect();
+    let (mut got, mut last) = (Vec::new(), Some(7));
+    while let Some(k) = in_turn(left.clone(), owner, last).first().copied() {
+        last = owner(k);
+        left.retain(|l| *l != k);
+        got.push(k);
+    }
+    assert_eq!(got, [1, 6, 7, 2, 3, 4, 5].map(key));
+}
+
+/// Another writer's object is at the name a package manager's was: what the
+/// package manager did does not vouch for it, also when it is not quiet.
+#[test]
+fn a_package_manager_does_not_vouch_for_anothers_busy_file() {
+    let fx = Fx::new("");
+    let mut w = fx.adopted(Capture::Hooks);
+    let (a, dir) = (fx.root.join("a"), w.index.key_of(&fx.root).unwrap());
+    let old = w.index.key_of(&a).unwrap();
+    let (id, who) = pkg_manager();
+    let mut r = raw(fim_op::OPEN_WRITE, old);
+    r.hdr.start_ns = 1234;
+    let writer = Some(Box::new(who));
+    let msg = FimMsg::Change {
+        raw: Box::new(r),
+        writer,
+    };
+    w.handle(msg, fx.t0);
+
+    let new = hasher::lstat_key(&fx.put("n", "not the package's")).unwrap();
+    w.index.insert(new, fx.root.join("n"));
+    open_write(&mut w, new, 41, fx.t0);
+    fs::rename(fx.root.join("n"), &a).unwrap();
+    let mut r = raw(fim_op::RENAME, new);
+    (r.parent, r.new_parent, r.hdr.start_ns) = (dir, dir, 1234);
+    (r.name[0], r.new_name[0]) = (b'n', b'a');
+    let writer = Some(Box::new(person(41)));
+    let msg = FimMsg::Change {
+        raw: Box::new(r),
+        writer,
+    };
+    w.handle(msg, fx.t0);
+    w.handle(FimMsg::Exit(id), fx.t0);
+
+    let mut now = fx.t0;
+    let until = now + Duration::from_secs(11);
+    let evs = keep_busy(&fx, &mut w, new, &mut now, until);
+    let of_a: Vec<_> = evs.iter().filter(|e| path_of(e).ends_with("/a")).collect();
+    assert_eq!(of_a.len(), 1, "{evs:#?}");
+    assert_eq!(fim_of(of_a[0]).verdict, FimVerdict::Finding);
+    assert_eq!(of_a[0].process.as_ref().unwrap().pid, 41);
+}
+
+/// The other way round: the package manager's own object is at the name, and
+/// the one it replaced is still busy.
+#[test]
+fn a_package_managers_file_is_accepted_while_the_one_it_replaced_is_busy() {
+    let fx = Fx::new("");
+    let mut w = fx.adopted(Capture::Hooks);
+    let (a, dir) = (fx.root.join("a"), w.index.key_of(&fx.root).unwrap());
+    let old = w.index.key_of(&a).unwrap();
+    open_write(&mut w, old, 41, fx.t0);
+
+    let (id, who) = pkg_manager();
+    let new = hasher::lstat_key(&fx.put("n", "the package's")).unwrap();
+    w.index.insert(new, fx.root.join("n"));
+    fs::rename(fx.root.join("n"), &a).unwrap();
+    let mut r = raw(fim_op::RENAME, new);
+    (r.parent, r.new_parent, r.hdr.start_ns) = (dir, dir, 1234);
+    (r.name[0], r.new_name[0]) = (b'n', b'a');
+    let writer = Some(Box::new(who));
+    let msg = FimMsg::Change {
+        raw: Box::new(r),
+        writer,
+    };
+    w.handle(msg, fx.t0);
+    w.handle(FimMsg::Exit(id), fx.t0);
+
+    let mut now = fx.t0;
+    let until = now + Duration::from_secs(11);
+    let evs = keep_busy(&fx, &mut w, old, &mut now, until);
+    assert_eq!(evs.len(), 1, "{evs:#?}");
+    assert_eq!(fim_of(&evs[0]).verdict, FimVerdict::AcceptedGenerated);
+    assert_eq!(evs[0].process.as_ref().unwrap().pid, 77);
+}

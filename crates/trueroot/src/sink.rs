@@ -11,10 +11,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 use jiff::civil::Date;
-use jiff::tz::TimeZone;
 use trueroot_events::Event;
 
-use crate::clock::Clock;
+use crate::clock::{Clock, RetentionClock, day_of};
 use crate::config::EcsLimits;
 use crate::ecs_chunks::{Chunk, ChunkKey, chunk_name, list_chunks, plan_sweep};
 use crate::pipeline::EventSink;
@@ -119,7 +118,9 @@ struct OpenChunk {
 /// After every rotation, and at construction, chunks older than the
 /// retention window are deleted, then the oldest others until the total fits
 /// `max_bytes`. The open chunk is never deleted, so the total can exceed the
-/// cap by up to one chunk.
+/// cap by up to one chunk. In the first hour after a start or a clock step no
+/// chunk is old (see [`RetentionClock`]), so the first write `sweep_every`
+/// after the last sweep looks for old chunks again.
 ///
 /// Each event is a single `write_all` of one `\n`-terminated JSON line to an
 /// `O_APPEND` file (see [`JsonLines`] for what a failed write does to the
@@ -161,6 +162,8 @@ pub struct EcsSink {
     bucket: TokenBucket,
     last_reopen: Option<Instant>,
     last_full_sweep: Option<Instant>,
+    last_sweep: Instant,
+    ages: RetentionClock,
     /// Test hook: `(kind, once)`; see [`EcsSink::inject_write_error_for_test`].
     inject: Option<(io::ErrorKind, bool)>,
     /// Test hook for chunk opens: see [`EcsSink::inject_open_error_for_test`].
@@ -191,7 +194,7 @@ fn injected_error(kind: io::ErrorKind) -> io::Error {
 }
 
 fn today(clock: &dyn Clock) -> Date {
-    TimeZone::UTC.to_datetime(clock.now_utc()).date()
+    day_of(clock.now_utc())
 }
 
 /// Opens (creating if needed) the chunk file for appending; returns it with
@@ -258,6 +261,7 @@ impl EcsSink {
         let mut sink = Self {
             dir: dir.to_owned(),
             owner,
+            ages: RetentionClock::new(clock.clone(), "ECS sink"),
             clock,
             bucket: TokenBucket::new(limits.rate_bytes_per_s, limits.burst_bytes, now),
             limits,
@@ -265,6 +269,7 @@ impl EcsSink {
             cur: None,
             last_reopen: Some(now),
             last_full_sweep: None,
+            last_sweep: now,
             inject: None,
             inject_open,
             logged_close: None,
@@ -286,7 +291,7 @@ impl EcsSink {
         let day = today(&*self.clock);
         let key = self.resume_key(day);
         self.open_key(key);
-        self.sweep();
+        self.sweep(self.limits.max_bytes);
     }
 
     /// Test hook: while `Some`, every file write fails with `kind`
@@ -463,15 +468,8 @@ impl EcsSink {
             .iter()
             .filter(|c| c.key != key && Some(c.key) != open)
         {
-            match fs::remove_file(&victim.path) {
-                Ok(()) => {
-                    self.stats.chunks_deleted.fetch_add(1, Ordering::Relaxed);
-                }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => {
-                    log::warn!("deleting {}: {e}", victim.path.display());
-                    return Err(err);
-                }
+            if self.delete_chunk(&victim.path, "storage full").is_err() {
+                return Err(err);
             }
             match self.try_open(key) {
                 Ok(()) => return Ok(()),
@@ -482,9 +480,27 @@ impl EcsSink {
         Err(err)
     }
 
-    /// Deletes expired and over-cap chunks (never the open one) and
-    /// refreshes `stats.bytes`. A listing failure skips the sweep.
-    fn sweep(&mut self) {
+    /// Deletes one chunk, logged and counted. One that is already gone is
+    /// `Ok`; a failure is logged.
+    fn delete_chunk(&self, path: &Path, why: &str) -> io::Result<()> {
+        match fs::remove_file(path) {
+            Ok(()) => {
+                log::info!("ECS sink: deleted {}: {why}", path.display());
+                self.stats.chunks_deleted.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => {
+                log::warn!("deleting {}: {e}", path.display());
+                Err(e)
+            }
+        }
+    }
+
+    /// Deletes expired chunks and what is over `max_bytes` (never the open
+    /// one) and refreshes `stats.bytes`. A listing failure skips the sweep.
+    fn sweep(&mut self, max_bytes: u64) {
+        self.last_sweep = Instant::now();
         let Some(cur) = &self.cur else { return };
         let chunks = match list_chunks(&self.dir) {
             Ok(c) => c,
@@ -493,25 +509,21 @@ impl EcsSink {
                 return;
             }
         };
-        let plan = plan_sweep(
-            &chunks,
-            cur.key,
-            today(&*self.clock),
-            self.limits.retention_days,
-            self.limits.max_bytes,
-        );
+        let retention_days = self.limits.retention_days;
+        let expired = self.ages.expired(retention_days);
+        let plan = plan_sweep(&chunks, cur.key, &expired, max_bytes);
         let mut total: u64 = chunks.iter().map(|c| c.bytes).sum();
         for key in plan {
             let Some(Chunk { path, bytes, .. }) = chunks.iter().find(|c| c.key == key) else {
                 continue;
             };
-            match fs::remove_file(path) {
-                Ok(()) => {
-                    total -= bytes;
-                    self.stats.chunks_deleted.fetch_add(1, Ordering::Relaxed);
-                }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => total -= bytes,
-                Err(e) => log::warn!("deleting {}: {e}", path.display()),
+            let why = if expired(key.day) {
+                format!("older than {retention_days} days")
+            } else {
+                format!("over the limit of {max_bytes} bytes")
+            };
+            if self.delete_chunk(path, &why).is_ok() {
+                total -= bytes;
             }
         }
         self.stats.bytes.store(total, Ordering::Relaxed);
@@ -584,15 +596,8 @@ impl EcsSink {
             return Err(last);
         };
         for victim in chunks.iter().filter(|c| c.key != open) {
-            match fs::remove_file(&victim.path) {
-                Ok(()) => {
-                    self.stats.chunks_deleted.fetch_add(1, Ordering::Relaxed);
-                }
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => {
-                    log::warn!("deleting {}: {e}", victim.path.display());
-                    return Err(last);
-                }
+            if self.delete_chunk(&victim.path, "storage full").is_err() {
+                return Err(last);
             }
             match self.attempt(line) {
                 Ok(()) => return Ok(()),
@@ -619,12 +624,7 @@ impl EcsSink {
                     out: JsonLines::new(f),
                     bytes,
                 });
-                match fs::remove_file(self.dir.join(chunk_name(old))) {
-                    Ok(()) => {
-                        self.stats.chunks_deleted.fetch_add(1, Ordering::Relaxed);
-                    }
-                    Err(e) => log::warn!("deleting {}: {e}", chunk_name(old)),
-                }
+                let _ = self.delete_chunk(&self.dir.join(chunk_name(old)), "storage full");
             }
             Err(e) => {
                 log::warn!("rotating after ENOSPC: {e}");
@@ -672,10 +672,10 @@ impl EcsSink {
             return Ok(());
         }
 
+        let day = self.ages.today();
         let Some(cur) = &self.cur else {
             return Ok(());
         };
-        let day = today(&*self.clock);
         let next = if day != cur.key.day {
             Some(self.resume_key(day))
         } else if cur.bytes > 0 && cur.bytes + line.len() as u64 > self.limits.chunk_bytes {
@@ -688,7 +688,7 @@ impl EcsSink {
         };
         if let Some(key) = next {
             match self.rotate_to(key, now) {
-                Ok(()) => self.sweep(),
+                Ok(()) => self.sweep(self.limits.max_bytes),
                 Err(e) if is_full(&e) => {
                     // The old chunk stays open; the feed is full, not closed.
                     self.refresh_bytes();
@@ -705,6 +705,9 @@ impl EcsSink {
                     return Ok(());
                 }
             }
+        } else if now.saturating_duration_since(self.last_sweep) >= self.limits.sweep_every {
+            // For age only: the size limit is kept at rotation.
+            self.sweep(u64::MAX);
         }
 
         let err = match self.attempt(&line) {

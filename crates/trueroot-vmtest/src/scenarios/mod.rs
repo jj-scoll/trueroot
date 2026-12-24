@@ -17,11 +17,13 @@ pub mod av;
 pub mod bench;
 pub mod bundle;
 pub mod claims;
+pub mod clock;
 pub mod coverage;
 pub mod ecs;
 pub mod failure;
 pub mod fim;
 pub mod install;
+pub mod kernel_settings;
 pub mod lineage;
 pub mod loader;
 pub mod memory;
@@ -99,6 +101,7 @@ pub fn by_module() -> Vec<(&'static str, &'static [Scenario])> {
         ("policy", policy::SCENARIOS),
         ("failure", failure::SCENARIOS),
         ("ecs", ecs::SCENARIOS),
+        ("clock", clock::SCENARIOS),
         ("sigma", sigma::SCENARIOS),
         ("atomic", atomic::SCENARIOS),
         ("av", av::SCENARIOS),
@@ -112,6 +115,7 @@ pub fn by_module() -> Vec<(&'static str, &'static [Scenario])> {
         ("web", web::SCENARIOS),
         ("install", install::SCENARIOS),
         ("server_profile", server_profile::SCENARIOS),
+        ("kernel_settings", kernel_settings::SCENARIOS),
         ("bundle", bundle::SCENARIOS),
         ("bench", bench::SCENARIOS),
         ("memory", memory::SCENARIOS),

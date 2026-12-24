@@ -24,6 +24,12 @@ pub enum Decision {
         rule: u32,
         mode: Mode,
     },
+    /// A deny covers the access and excepts the opener. The access proceeds
+    /// and is on record as excepted.
+    Excepted {
+        rule: u32,
+        mode: Mode,
+    },
 }
 
 /// Decide an open of an object in `class_id` by a process with lineage
@@ -35,14 +41,19 @@ pub enum Decision {
 /// 2. Walk entries `0..min(n, MAX_RULES_PER_CLASS)`, which are in ascending
 ///    `rule_idx` (rule id order). An entry **matches** when
 ///    `tag_mask & tags != 0` (the process carries any of the rule's tags)
-///    **and** it is not excepted: an entry with `opener_set != 0` is skipped
-///    when `(opener_set, opener)` is in `openers`. Exceptions are per rule.
+///    **and** it is not excepted: an entry with `opener_set != 0` does not
+///    match when `(opener_set, opener)` is in `openers`. Exceptions are per
+///    rule. The kernel honours none for a process that mapped code from a
+///    file that not only root can write; for that, pass an `opener` no set
+///    holds.
 /// 3. If any matching entry is a deny, the result is `Deny`: the first
 ///    matching enforce-mode deny if there is one, else the first matching
 ///    deny. Deny always beats allow, whatever the order.
 /// 4. Else, if any matching entry is an allow, the result is `Allow` with the
 ///    first one.
-/// 5. Else `NoMatch`. An untagged process (`tags == 0`) never matches,
+/// 5. Else, if a deny was excepted, `Excepted` with it (of several, chosen as
+///    in 3).
+/// 6. Else `NoMatch`. An untagged process (`tags == 0`) never matches,
 ///    because `check` forbids rules with empty tags.
 ///
 /// An entry with an unknown `action` is ignored, and any `mode` other than
@@ -71,6 +82,7 @@ pub fn evaluate_name(
     let n = (set.n as usize).min(MAX_RULES_PER_CLASS);
     let mut deny: Option<(u32, Mode)> = None;
     let mut allow: Option<u32> = None;
+    let mut except: Option<(u32, Mode)> = None;
     for (i, e) in set.rules[..n].iter().enumerate() {
         if gated & (1 << i) != 0 && !hit {
             continue;
@@ -78,13 +90,10 @@ pub fn evaluate_name(
         if e.tag_mask & tags == 0 {
             continue;
         }
-        if e.opener_set != 0
+        let excepted = e.opener_set != 0
             && c.openers
                 .iter()
-                .any(|o| o.set == e.opener_set && o.exe == opener)
-        {
-            continue;
-        }
+                .any(|o| o.set == e.opener_set && o.exe == opener);
         match e.action {
             ACTION_DENY => {
                 let mode = if e.mode == MODE_ENFORCE {
@@ -92,24 +101,26 @@ pub fn evaluate_name(
                 } else {
                     Mode::Audit
                 };
-                match deny {
+                let pick = if excepted { &mut except } else { &mut deny };
+                match pick {
                     None | Some((_, Mode::Audit)) if mode == Mode::Enforce => {
-                        deny = Some((e.rule_idx, mode));
+                        *pick = Some((e.rule_idx, mode));
                     }
-                    None => deny = Some((e.rule_idx, mode)),
+                    None => *pick = Some((e.rule_idx, mode)),
                     _ => {}
                 }
             }
-            ACTION_ALLOW => {
+            ACTION_ALLOW if !excepted => {
                 allow.get_or_insert(e.rule_idx);
             }
             _ => {}
         }
     }
-    match (deny, allow) {
-        (Some((rule, mode)), _) => Decision::Deny { rule, mode },
-        (None, Some(rule)) => Decision::Allow { rule },
-        (None, None) => Decision::NoMatch,
+    match (deny, allow, except) {
+        (Some((rule, mode)), _, _) => Decision::Deny { rule, mode },
+        (None, Some(rule), _) => Decision::Allow { rule },
+        (None, None, Some((rule, mode))) => Decision::Excepted { rule, mode },
+        (None, None, None) => Decision::NoMatch,
     }
 }
 
@@ -134,7 +145,8 @@ fn suffix_hit(c: &CompiledPolicy, word: u32, name: &str) -> bool {
     })
 }
 
-/// The class whose `names` hold `path` (absolute), for a file no class holds
+/// The class whose `names` hold `path` (absolute; for a `/file` entry, from the
+/// root of the file's own filesystem), for a file no class holds
 /// by its inode, its directory's or an absent file's name: the kernel looks
 /// `names` up last, and only for a write or a change of names. In order, the
 /// name with its directory's name, the name alone, and the directory with
@@ -142,7 +154,11 @@ fn suffix_hit(c: &CompiledPolicy, word: u32, name: &str) -> bool {
 /// class".
 pub fn class_in_any_dir(c: &CompiledPolicy, path: &str) -> Option<u32> {
     let mut up = path.rsplit('/');
-    let mut part = || up.next().unwrap_or("").as_bytes();
+    // The kernel calls the root of a filesystem `/`, and it is its own parent.
+    let mut part = || match up.next() {
+        None | Some("") => b"/".as_slice(),
+        Some(p) => p.as_bytes(),
+    };
     let (name, parent, grandparent) = (part(), part(), part());
     let row = |dev, ino, name: &[u8]| {
         let mut key = NameKey {

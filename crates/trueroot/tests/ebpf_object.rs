@@ -28,9 +28,9 @@ fn object_declares_every_contract_map() {
     // + SEQ (EDR item 4) + SELF_SEEN (self-protection
     // relief iii-b) + UNTAGGED_OBJ_A/B (issue #83) + XCOUNT (item 8 C)
     // + AV_DENY, AV_CONFIG and AV_DROPS (W2) + ANY_DIR_A/B (W1 open item 7)
-    // + ALERTS and ALERT_SEQ (the overflow ring for alerts)
+    // + ALERTS and ALERT_SEQ (the overflow ring for alerts) + FOREIGN_CODE
     // + SEED_FORKS and SEED_CTL (forks during seeding).
-    assert_eq!(maps::ALL.len(), 66);
+    assert_eq!(maps::ALL.len(), 67);
     assert!(maps::ALL.contains(&maps::XCOUNT));
     assert!(maps::ALL.contains(&maps::SELF_SEEN));
     assert!(maps::ALL.contains(&maps::WEB_UNITS));
@@ -198,6 +198,24 @@ fn object_has_the_cross_hook_programs() {
     // `--test-reject-program bprm_execve` loads this in their place.
     let syms = symbols_in(&file, "fexit/bprm_execve");
     assert!(syms.contains(&"test_reject_fexit"), "{syms:?}");
+}
+
+/// The mark that voids an opener exception: the program on the LSM hook and
+/// its twin, and a map with room for as many processes as the lineage mirror.
+#[test]
+fn object_has_the_foreign_code_programs() {
+    let file = object::File::parse(EBPF_OBJ).unwrap();
+    for (sec, prog) in [
+        ("lsm/mmap_file", "trueroot_fcode"),
+        ("fentry/security_mmap_file", "trueroot_fcodef"),
+    ] {
+        let syms = symbols_in(&file, sec);
+        assert!(syms.contains(&prog), "{sec}: {syms:?}");
+        assert!(prog.starts_with("trueroot_") && prog.len() <= 15, "{prog}");
+    }
+    let obj = aya_obj::Object::parse(EBPF_OBJ).unwrap();
+    let rows = |m: &str| obj.maps.get(m).expect("map missing").max_entries();
+    assert_eq!(rows(maps::FOREIGN_CODE), rows(maps::LINEAGE_BY_TGID));
 }
 
 /// Every offset the loader writes exists in the object (`override_global`
@@ -419,7 +437,7 @@ fn object_has_the_av_mmap_program_and_maps() {
     use trueroot_common::{AvDenyEntry, InodeKey, av_config_idx, av_drop_idx};
     let file = object::File::parse(EBPF_OBJ).unwrap();
     let lsm = symbols_in(&file, "lsm/mmap_file");
-    assert_eq!(lsm, ["trueroot_avmmap"]);
+    assert!(lsm.contains(&"trueroot_avmmap"), "{lsm:?}");
     assert!("trueroot_avmmap".len() <= 15);
     let obj = aya_obj::Object::parse(EBPF_OBJ).unwrap();
     let deny = obj.maps.get(maps::AV_DENY).expect("AV_DENY missing");

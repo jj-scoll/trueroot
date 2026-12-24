@@ -151,7 +151,7 @@ pub fn judge(
                 FimVerdict::AcceptedGenerated,
                 Some(t.clone()),
                 format!(
-                    "written by a package manager; {} owns it and records no checksum for it",
+                    "written by a package manager; {} owns it and gives no checksum to compare",
                     t.source
                 ),
             ),
@@ -194,7 +194,7 @@ pub fn judge(
         TruthAnswer::ConfigDiffers(t) => {
             format!("{} lists it as a configuration file that differs", t.source)
         }
-        TruthAnswer::Owned(t) => format!("{} owns it and records no checksum for it", t.source),
+        TruthAnswer::Owned(t) => format!("{} owns it and gives no checksum to compare", t.source),
         TruthAnswer::Unknown => "nothing vouches for it".to_owned(),
         TruthAnswer::Unavailable(why) => format!("truth source unreadable: {why}"),
     };
@@ -420,7 +420,7 @@ mod tests {
         check(&d, FimVerdict::Finding, Some("fim.offline_change"), false);
     }
 
-    /// A dpkg conffile: the package owns it and records no checksum
+    /// A dpkg conffile: the package owns it and gives no checksum to compare
     /// (rulings, seventh round item 1). Judged as row 6, never as a match.
     #[test]
     fn owned_without_checksum_is_generated_never_a_match() {
@@ -428,7 +428,8 @@ mod tests {
         let d = judge(&set(Judge::Truth), Some(&pkg()), false, &t);
         check(&d, FimVerdict::AcceptedGenerated, None, false);
         assert_eq!(d.truth, Some(truth(FimStrength::Weak)));
-        assert!(d.reason.contains("no checksum"), "{}", d.reason);
+        let why = "owns it and gives no checksum to compare";
+        assert!(d.reason.contains(why), "{}", d.reason);
         // Ownership alone vouches for nothing, whatever the strength.
         let t = TruthAnswer::Owned(truth(FimStrength::Strong));
         let d = judge(&set(Judge::Truth), None, true, &t);
@@ -440,6 +441,7 @@ mod tests {
             Some("fim.unexpected_change"),
             false,
         );
+        assert!(d.reason.contains(why), "{}", d.reason);
     }
 
     #[test]

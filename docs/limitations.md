@@ -675,6 +675,18 @@ lines (`lineage.burst`). It never denies.
   line per rule and entry; `policy check` prints the same line. On a host
   without the tools the shipped policy names (`gh`, `docker`, `uv`, ...)
   the line is expected.
+- **An opener exception is void only for code mapped from a file that not
+  only root can write.** The kernel marks a process with lineage when it
+  maps such a file for execution, and its `except_openers` entries then do
+  not count, for it and for what it forks, until it execs. Not marked: code
+  from files only root can write, code that is not mapped from a file (what
+  an interpreter reads, for one), and code a process had mapped before the
+  daemon first started. The process's own program is not held against it: an
+  entry that names a program a user can write trusts that file. A program
+  that loads its own libraries from a home directory (a `pip --user` or
+  `nvm` install) is marked too, so an exception for it does not hold.
+  Decoy rules for untagged processes honour their exceptions unmarked, and
+  those opens are not recorded.
 - **A credential class without `inode_rename` and `inode_link` lets the
   credential be moved or linked out.** A directory class covers a file by
   where its name is. If a credential class lists only `file_open`, a tagged
@@ -755,12 +767,13 @@ lines (`lineage.burst`). It never denies.
 - **The default AGENT rules stay audit.** K3 (`docs/spikes/k3.md`, outcome
   (b)) found 65 legitimate agent opens of these classes in one day, so
   `<class>.agent` rules ship in audit for the records and are not
-  enforce-ready; only `<class>.install` rules are, with two exceptions.
+  enforce-ready; only `<class>.install` rules are, with three exceptions.
   `cred.agent-tokens.install` covers whole agent directories, and to
   enforce it could break an agent's own installer. The
   `persist.repo-*.install` rules have had no audit period, and those for
   hooks and tool files also match `ORPHAN_OF`, which an agent carries once
-  its parent exits.
+  its parent exits. The `kernel.*.install` rules match both tags and have
+  had no audit period either.
 - **`~/.aws/credentials` is readable by agents.** It is in `cred.aws-sso`
   with the AWS SSO config and cache (spec §2 G3), so `tofu`, boto3 and the
   aws CLI keep working under an agent: an `AGENT` lineage's read is neither
@@ -774,6 +787,64 @@ lines (`lineage.burst`). It never denies.
   rename, or a home with no `~/.aws` when the policy is applied, leaves it
   unprotected until the next apply (see the rename-replace limitation
   above).
+- **A write to a kernel setting is recorded as an open, by name.** Two
+  classes, audit only, cover settings that change what the kernel runs or
+  enforces. `kernel.helper`: `core_pattern`, `modprobe`, `hotplug` and
+  `poweroff_cmd` in `/proc/sys/kernel`, `/sys/kernel/uevent_helper`,
+  binfmt_misc's `register` and `release_agent` of a version 1 cgroup
+  hierarchy. `kernel.mac`: SELinux's `enforce`, `disable` and `load`,
+  AppArmor's `.replace`, `.remove` and module parameters. They match by
+  name, because the kernel makes these files' inodes as they are asked for
+  and differently in every mount. So a write through a second
+  `mount -t proc`, or from inside a container, matches as well. A host that
+  has its own policy, `/var/lib/trueroot/policy/active.toml`, does not get
+  the two classes from an upgrade: that file is used in place of the shipped
+  policy. Add the two classes and their rules to a copy of it, which needs
+  `version = 2`, and load the copy with `trueroot policy apply`: that
+  refuses a policy that does not compile and keeps the old one. A file
+  edited in place and not valid leaves no policy in force after a reboot. A
+  build from before these classes refuses their `/file` names. What a record
+  means:
+  - *It says that the file was opened for writing*, by which process and
+    under which tags. It does not have the value, and does not say that the
+    kernel took it: SELinux refuses `disable` once a policy is loaded.
+    `file.path` is the name alone; `lineage.fs_directory` has the rest,
+    `sys/kernel` for `core_pattern` and `.` for a file in the root of its
+    filesystem, such as `enforce`.
+  - *Only a tagged process leaves one.* systemd, a container engine or a
+    package manager that no tagged process started leaves none. A package
+    that a tagged shell installs can: one that loads an SELinux module or an
+    AppArmor profile, or registers a binfmt_misc handler. So can
+    `sysctl --system`, and a container engine started from such a shell.
+  - *A file with such a name elsewhere can match*: `enforce`, `disable`,
+    `load`, `register`, `release_agent`, `.replace` or `.remove` directly in
+    the root of any filesystem (`/tmp/load` where `/tmp` is a mount), and the
+    others in any directory of the same name, such as `kernel/modprobe` in a
+    source tree.
+  - *Not recorded:* a release agent given as a mount option
+    (`mount -t cgroup -o release_agent=...`), which only the exec of `mount`
+    shows; a write through a descriptor that an untagged process opened; the
+    helper path of a single driver (drbd's `usermode_helper`); SELinux
+    booleans; AppArmor's `.load`, which only adds a profile, and the files
+    of an AppArmor policy namespace; other security modules.
+  - *Files that set the same things at boot are not in these classes*:
+    `sysctl.d`, `modprobe.d`, `binfmt.d` and `apparmor.d` under `/etc`, and
+    `/etc/selinux/config`. A tagged process that writes one leaves no
+    `kernel.*` record, and neither does the untagged process that applies it
+    at the next boot. File integrity monitoring, which is off by default, has
+    the first two in its list.
+- **A program the kernel starts itself has no lineage.** The program named in
+  `core_pattern` or `release_agent` is started by a kernel thread, not by the
+  process that wrote the name or the one that crashed. So it carries no tag,
+  no rule for a tagged process applies to it, and nothing in its records
+  links it to the write. That it ran is on record: its exec event has the
+  path, the arguments and the user, and `process.parent.pid` 2 (kthreadd).
+  A program that has this parent was started by the kernel, or by such a
+  program that passed its own parent on (`CLONE_PARENT`). That event is
+  not an alert: kernels start such programs in normal work, for example a
+  distribution's core dump handler. A program the kernel waits for, as it does
+  for `modprobe`, is the child of a kernel worker instead; its exec event has
+  no `process.parent`, like that of any process whose parent is not known.
 - **Below T2 a rename exchange is recorded once.** At T1 and T0 the
   `security_inode_rename` fentry twin records the policy matches. It runs
   once per `renameat2(RENAME_EXCHANGE)` call, while the LSM hook runs a
@@ -1497,10 +1568,10 @@ holds all it may, and `canary_missing` is not raised.
 
 ## Alerts under load
 
-The kernel's alerts are policy matches, allowed ones too, the records of the
-launch guard, of self-protection and of the antivirus check, and connects
-that the egress rules would deny. Telemetry is dropped before them in two
-places:
+The kernel's alerts are policy matches, allowed and excepted ones too, the
+records of the launch guard, of self-protection and of the antivirus check,
+and connects that the egress rules would deny. Telemetry is dropped before
+them in two places:
 
 - When the ring buffer (`EVENTS`) is full, the kernel writes an alert to a
   second ring of 1 MiB, `ALERTS`
@@ -1842,6 +1913,29 @@ A failed sentinel raises `tamper: trace_view_filtered` or
   (aya has no lookup-and-delete for hash maps). A connect counted in
   between is in neither this window's row nor the next. It is not counted
   as a loss. Tagged connects are sent one by one and are not affected.
+- **Some flow rows name no program.** A row is up to one window old when it
+  is drained, and the kernel records only the pid. The daemon compares the
+  times of the row's first and last call with the exec and exit records of
+  that pid (`net_flow_names_program_before_exec`,
+  `net_flow_pid_reuse_not_misnamed`). `process.executable` is empty, and
+  `process.entity_id` still right, when one process called from two programs
+  in one window, connected before its first recorded exec, has exec'd more
+  than once since, or called before the daemon started. When the pid had
+  another holder during or since the calls, the row has the pid only, with a
+  start time of 0 in `process.entity_id`, and counts in
+  `net.user.unattributed`. So does a row drained while the ring reader is more
+  than 5 s behind or needs that long to get past records that are still being
+  written, or just before a stop. Rows wait for the reader in memory:
+  a `SIGKILL` of the daemon loses those of one drain, uncounted. A process
+  forked shortly before the daemon started, and not seen by the seeding, has
+  no program in its rows until it execs.
+- **A lost exec or exit record can still misname a flow row.** The times above
+  come from the ring buffer. When an exec record is dropped, the process's
+  rows name its program from before that exec, as its other events do. When an
+  exit record is dropped and the pid goes to a process that never execs, its
+  rows name the old process. `drops.exec`, `drops.exit` and
+  `pipeline.queue_drops` count such losses. Alerts that arrive faster than the
+  pipeline takes them cause the last one, and a user can cause such alerts.
 - **A connected UDP socket counts once.** `connect()` on a UDP socket is
   counted and evaluated; the `send()` calls that follow run no hook.
   Measured in `net_udp_sendmsg_counted`: ten sends on a connected socket
@@ -1974,6 +2068,26 @@ A failed sentinel raises `tamper: trace_view_filtered` or
   After a full disk it needs an eighth of the limit (at most 256 MiB) free on
   the disk. A disk that stays full below the limit keeps telemetry off, past
   midnight too.
+- **Old files stay for an hour after a start or a clock step.** Day files,
+  ECS chunks and quarantined files are dated by the wall clock, so a wrong
+  clock makes all of them look old. Nothing is deleted for its age until the
+  wall clock has run evenly with the boot clock for an hour
+  (`clock_step_keeps_alerts`). A suspend of a day or more starts the hour
+  again, because the kernel can take its length from a hardware clock that is
+  wrong; a shorter one does not. The size limits still apply. A daemon that
+  never runs for an hour at a time deletes by size only, and nothing from
+  quarantine, which refuses new files at `quarantine_max_bytes`.
+- **A clock that stays wrong for longer than an hour is believed.** If it is
+  ahead by more than the retention, the files from before the daemon started
+  are deleted. What was stored since the start is kept for at least the full
+  retention, whatever its date; a restart forgets that. Quarantined files are
+  deleted by the same rule, and there is no other copy of them.
+- **What is dated in the future stays longer.** A file stored while the clock
+  was ahead is kept until that date plus the retention. The size limits can
+  take day files and ECS chunks earlier.
+- **Each file deleted has a log line and is counted** since the daemon
+  started: `store.days_deleted` and `pipeline.ecs.chunks_deleted` in
+  `status.json`, for age and for size alike.
 
 ## ECS feed
 
@@ -1989,7 +2103,8 @@ A failed sentinel raises `tamper: trace_view_filtered` or
 - **Files rotate by size; ship them promptly.** A chunk
   (`events-YYYY-MM-DD.N.jsonl`) is closed at `ecs_chunk_bytes` (64 MiB) and
   the next one started, and a forwarder that falls behind loses whole
-  chunks to the cap or the age sweep without notice. The rate and cap
+  chunks to the cap or the age sweep, with only a log line and
+  `pipeline.ecs.chunks_deleted` to show it. The rate and cap
   defaults are measured in a VM, not on a real desktop.
 - **A closed or full feed reads unhealthy.** While the ECS directory cannot
   be opened, or the last write failed for lack of space, `trueroot status`
@@ -2489,6 +2604,11 @@ File integrity (W3) is off unless `fim_enabled = true`.
   there. A match is reported as `truth.strength = weak` and counted in
   `weak_accepts`. rpm digests are stronger but the database is still a
   root-writable file; changes to either database are themselves watched.
+- **A file its rpm package says not to verify is not compared.** With
+  `%verify(not filedigest)` a package says that the content changes after the
+  install, and `rpm -V` skips it. New content there counts as owned with no
+  checksum to compare: accepted from a package manager, a finding from anyone
+  else.
 - **Kernel capture, as measured (K-F1 corpus).** On debian12, alma9 and
   ubuntu2404 each of 20 ways to change a file (write, truncate, mmap,
   rename over, link, symlink, unlink, chmod, chown, setxattr, removexattr,
@@ -2558,6 +2678,25 @@ File integrity (W3) is off unless `fim_enabled = true`.
   longer than that is left to the next scan, and one that is done after the
   first read and taken back before the second is not seen. Neither is
   counted.
+- **A file that is written all the time is judged now and then, not at every
+  write.** One that is never quiet for `fim_settle_ms`, or changes whenever it
+  is read, is judged as it is after five times that, at least 10 seconds, and
+  once more when it is quiet. While each look reports another state the next
+  is twice as far off, up to 5 minutes. What such a file held only between two
+  looks is not seen, and not counted. A busy file larger than an eighth of
+  `fim_hash_bytes_per_s` (4 MiB by default) is not read: a change is reported
+  without a hash, from its size, times and attributes, and with the hash once
+  it is quiet. The 10 seconds, the 5 minutes and the eighth are fixed, not
+  settings. In an `append_only` set such a file is reported when its old
+  content is no longer its beginning. To tell, each look at one that was
+  written reads all of the old content, up to `fim_max_hash_bytes`, and other
+  files wait for that read. A file that took long to read is not read again
+  for three times as long.
+- **A large busy file that is rewritten with the same content is reported.**
+  Its content is not read while it is busy, so nobody can tell yet, and
+  waiting for a quiet moment would let a file that never has one go
+  unreported. A second change that leaves the size and attributes as they were
+  is reported when the file is quiet.
 - **Only `security.*` extended attributes are tracked.** A file's
   `security.*` attributes (capabilities, SELinux label, IMA and EVM) are
   part of its state, so adding, changing or removing one is a change.
