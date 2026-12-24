@@ -239,9 +239,10 @@ deliberate trade-off of the Phase 1 design, not a bug. The tag catalogue is
 At its start the daemon gives the processes that already run the tags they
 would have had (seeding). It does so as soon as its core programs are
 attached, and records every fork meanwhile, so a tree that forks all the
-time is followed to its tips. What cannot be seeded is counted: `trueroot
-status` prints a reason that starts with `running processes were not all
-seeded`, and the coverage is `degraded` until the next start.
+time is followed to its tips. A process that seeding knows it may have
+missed is counted: `trueroot status` prints a reason that starts with
+`running processes were not all seeded`, and the coverage is `degraded`
+until the next start. What it cannot know of is below.
 
 - **A process whose parent exited before seeding began looks like any
   orphan.** `/proc` names init as its parent and nothing links it to the
@@ -254,6 +255,12 @@ seeded`, and the coverage is `degraded` until the next start.
 - **A tree that forks faster than it can be tagged is not followed for
   ever.** Seeding stops 2 seconds after its first pass, or after 1,000
   rounds, and says so.
+- **A program on a mount the daemon does not see** (in another mount
+  namespace) is matched by its name only, not by its file.
+- **Only the first thread is given tags.** Every thread has its own copy. One
+  that runs already keeps what it had, and so does what it forks.
+- **What a value from an earlier daemon lacks is not all added.** Inherited
+  tags are; a tag of the program the process itself runs is not.
 - **Two events within one clock tick.** A process is told apart by its pid
   and its start time in clock ticks (10 ms on most kernels). A pid that is
   freed and used again within one tick is taken for the same process.
