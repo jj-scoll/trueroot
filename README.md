@@ -134,16 +134,32 @@ watchdog and the CLI.
 
 ## Try it
 
-There are no prebuilt binaries yet, so you build from source, and the build
-needs [Nix](https://nixos.org). You need a Linux kernel of 5.13 or later
-with BTF. Blocking also needs BPF-LSM active and kernel 5.14 or later;
-without it trueroot still records
+You need a Linux kernel of 5.13 or later with BTF. Blocking also needs
+BPF-LSM active and kernel 5.14 or later; without it trueroot still records
 ([docs/requirements.md](docs/requirements.md)).
 
-CI tests x86_64 only. You can build for ARM64 (aarch64), but that build has
+CI tests x86_64 only. There is an ARM64 (aarch64) build too, but it has
 never been run in a test. Serverless container platforms such as AWS Fargate
 cannot be covered: trueroot has to load programs into the host's kernel, and
 they do not allow that.
+
+Download a [pre-release archive](https://github.com/jj-scoll/trueroot/releases),
+check it, and install it on a host with systemd:
+
+```sh
+name=trueroot-0.1.0-rc.2-x86_64-unknown-linux-musl
+url=https://github.com/jj-scoll/trueroot/releases/download/v0.1.0-rc.2
+curl -fLO "$url/$name.tar.gz" -fLO "$url/SHA256SUMS"
+sha256sum --check --ignore-missing SHA256SUMS &&
+  sudo tar -C /root -xzf "$name.tar.gz" &&
+  sudo "/root/$name/install.sh"
+```
+
+`sudo "/root/$name/uninstall.sh"` removes it and keeps the config and event
+data. [docs/usage.md](docs/usage.md) covers the server profile, upgrades and
+how to verify where an archive was built.
+
+Or build it from source, which needs [Nix](https://nixos.org):
 
 ```sh
 nix develop -c cargo xtask dist --target x86_64-unknown-linux-musl
