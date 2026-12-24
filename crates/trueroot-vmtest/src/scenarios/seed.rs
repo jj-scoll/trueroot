@@ -20,7 +20,7 @@ use trueroot_events::{MatchKind, Tag};
 use super::lineage::{
     AGENT, CATALOGUE, exec_by_pid, install_fixtures, origin_kind, show, spawn_gated, tags,
 };
-use super::loader::{fresh, start_ready};
+use super::loader::{READY, fresh, print_log, start_ready};
 use super::{Scenario, T2_LEGS};
 use crate::ctx::{Ctx, DaemonGuard, PIN_ROOT, losses_text, wait_until};
 
@@ -505,6 +505,21 @@ impl Drop for Cover {
     }
 }
 
+/// Whether the daemon's log says that seeding waited for the kernel's
+/// programs and then set rows again. The race this closes is not tested.
+fn levelled(log: &Path) -> Result<()> {
+    let text = print_log(log);
+    let rows = text.lines().find_map(|l| {
+        let (_, rows) = l.split_once("rows set again after membarrier: ")?;
+        rows.parse::<u64>().ok()
+    });
+    ensure!(
+        rows.is_some_and(|n| n > 0),
+        "no row was set again after a wait: {rows:?}"
+    );
+    Ok(())
+}
+
 /// A mount over an agent's `/proc/<pid>` hides it from everything that reads
 /// `/proc` by path. Seeding still finds it.
 fn seed_sees_a_covered_proc_entry(ctx: &Ctx) -> Result<()> {
@@ -520,7 +535,11 @@ fn seed_sees_a_covered_proc_entry(ctx: &Ctx) -> Result<()> {
             !Path::new(&format!("/proc/{pid}/stat")).exists(),
             "/proc/{pid} is not covered"
         );
-        let (d, status) = start_ready(ctx, "", &[])?;
+        let log = Path::new(DIR).join("daemon.log");
+        let d = ctx.start_daemon_logged("", &[], &log);
+        let status = ctx.wait_status(d.pid(), READY);
+        levelled(&log)?;
+        let status = status?;
         all_loaded(ctx, &status)?;
         drop(cover);
         drop(gate);

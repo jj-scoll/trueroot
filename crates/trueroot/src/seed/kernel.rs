@@ -232,7 +232,7 @@ pub(super) struct Kernel<'a, 'b> {
     mounts: Mounts,
     npt: u64,
     began: Instant,
-    /// Rows `LINEAGE_BY_TGID` did not take.
+    /// Rows `LINEAGE_BY_TGID` did not take, or that may be old.
     pub unmirrored: u64,
     fork_errors: bool,
 }
@@ -408,10 +408,14 @@ impl World for Kernel<'_, '_> {
     fn level(&mut self, ids: &BTreeSet<Id>) {
         // SAFETY: membarrier(2) with this command takes no pointer.
         let r = unsafe { libc::syscall(libc::SYS_membarrier, libc::MEMBARRIER_CMD_GLOBAL, 0, 0) };
-        if r != 0 {
+        let waited = if r == 0 {
+            "after membarrier"
+        } else {
             let e = io::Error::last_os_error();
             log::warn!("seed: cannot wait for the programs that run: {e}");
-        }
+            "without a wait"
+        };
+        let mut rows = 0;
         for &id in ids {
             self.progress();
             let pidfd = match self.open(id) {
@@ -424,13 +428,24 @@ impl World for Kernel<'_, '_> {
                 }
             };
             let fd = pidfd.as_raw_fd();
-            if let Ok(Some(held)) = self.maps.task.get(fd) {
-                until_level(&held, |row| {
-                    self.mirror(id, row, BPF_ANY);
-                    self.maps.task.get(fd).ok().flatten()
-                });
+            match self.maps.task.get(fd) {
+                Ok(Some(held)) => {
+                    until_level(&held, |row| {
+                        self.mirror(id, row, BPF_ANY);
+                        self.maps.task.get(fd).ok().flatten()
+                    });
+                    rows += 1;
+                }
+                // It is gone.
+                Ok(None) => {}
+                Err(e) => {
+                    log::warn!("seed: reading the value of {}: {e}", id.tgid);
+                    self.unmirrored += 1;
+                }
             }
         }
+        // The VM scenario `seed_sees_a_covered_proc_entry` reads this line.
+        log::info!("seed: rows set again {waited}: {rows}");
     }
 
     fn progress(&mut self) {
