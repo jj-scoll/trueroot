@@ -8,7 +8,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use glob::{MatchOptions, Pattern};
-use trueroot_common::fsid::{self, Mounts};
+use trueroot_common::fsid::{self, Handle, Mounts};
 use trueroot_common::{
     ANY_DIR_CHILD_DEV, ANY_DIR_DEV, ANY_DIR_MAX, CLASS_EXCLUDED, DIR_CLASS_MAX, DIR_WALK_DEPTH,
     DirClass, InodeKey, LAUNCH_PARENTS_MAX, LaunchCfg, MAX_RULES_PER_CLASS, NAMED_MAX, NameKey,
@@ -68,24 +68,16 @@ pub trait Resolver {
     }
     /// The files that `exclude` takes out of the directories `globs` name,
     /// each to its depth: for each home the first `max` in path order, and
-    /// how many more there are.
+    /// how many more there are. Only files that a name `exclude` matches,
+    /// never the difference of two searches: that has what appeared between
+    /// them. Defaults to none.
     fn excluded_files(
         &self,
-        globs: &[(String, u32)],
-        exclude: &[String],
+        _globs: &[(String, u32)],
+        _exclude: &[String],
         _max: usize,
     ) -> (Vec<(PathBuf, InodeKey)>, usize) {
-        let children: Vec<String> = globs
-            .iter()
-            .flat_map(|(glob, depth)| {
-                (0..*depth).map(move |d| format!("{glob}*{}", "/*".repeat(d as usize)))
-            })
-            .collect();
-        let kept = self.paths(&children, exclude).objects;
-        let kept: BTreeSet<InodeKey> = kept.into_iter().map(|(_, key)| key).collect();
-        let mut out = self.paths(&children, &[]).objects;
-        out.retain(|(_, key)| !kept.contains(key));
-        (out, 0)
+        (Vec::new(), 0)
     }
     /// The inodes an `except_openers` entry names.
     fn exe(&self, name: &str) -> Vec<InodeKey>;
@@ -242,22 +234,168 @@ impl FsResolver {
     }
 
     /// Calls `f` for whatever is not a directory in the directories `globs`
-    /// name, each to its depth. Links to directories are not followed: the
-    /// kernel's walk goes up a file's own path.
-    fn each_child(&self, globs: &[(String, u32)], mut f: impl FnMut(PathBuf, FileType)) {
+    /// name, each to its depth, with its path, that path without links, and
+    /// its type. Links to directories are not followed: the kernel's walk
+    /// goes up a file's own path.
+    fn each_child(&self, globs: &[(String, u32)], mut f: impl FnMut(PathBuf, &Path, FileType)) {
         for (glob, depth) in globs {
-            let dirs = self.dirs(std::slice::from_ref(glob)).into_iter();
-            let mut todo: Vec<(PathBuf, u32)> = dirs.map(|(dir, _)| (dir, *depth)).collect();
-            while let Some((dir, depth)) = todo.pop() {
-                for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
-                    match entry.file_type() {
-                        Ok(t) if !t.is_dir() => f(entry.path(), t),
-                        Ok(_) if depth > 1 => todo.push((entry.path(), depth - 1)),
-                        _ => {}
-                    }
+            for (dir, key) in self.dirs(std::slice::from_ref(glob)) {
+                // The directory that `dirs` checked, wherever it is by now.
+                if let Ok(found) = Handle::follow(&dir)
+                    && found.key(&self.mounts).is_ok_and(|k| k == key)
+                    && let Ok(at) = found.path()
+                {
+                    children(&dir, &at, *depth, &mut f);
                 }
             }
         }
+    }
+
+    /// The key of the file listed at `at`, a path without links, if there is
+    /// still a file at that path and not only one that links lead to.
+    fn listed_key(&self, at: &Path) -> Option<InodeKey> {
+        let found = Handle::open(at).ok()?;
+        if !found.is_file() || found.path().ok()? != at {
+            return None;
+        }
+        found.key(&self.mounts).ok()
+    }
+
+    /// Each home with its path without links.
+    fn real_homes(&self) -> Vec<(PathBuf, &Path)> {
+        let homes = self.homes.iter();
+        homes.map(|h| (self.canonical(h), h.as_path())).collect()
+    }
+
+    /// The files `excluded` matches among the children of `globs`.
+    fn excluded_names(
+        &self,
+        globs: &[(String, u32)],
+        excluded: &dyn Fn(&Path) -> bool,
+        max: usize,
+    ) -> Held<'_> {
+        let mut held = Held::new(max);
+        self.each_child(globs, |path, at, kind| {
+            if kind.is_file()
+                && excluded(&path)
+                && let Some(key) = self.listed_key(at)
+            {
+                held.add(self.home_of(&path), path, key);
+            }
+        });
+        held
+    }
+
+    /// Takes out of `held` each file that a child `excluded` does not match
+    /// leads to as well. A link does so only within its home.
+    fn drop_other_names(
+        &self,
+        globs: &[(String, u32)],
+        excluded: &dyn Fn(&Path) -> bool,
+        held: &mut Held,
+    ) {
+        let homes = self.real_homes();
+        let linked_key = |path: &Path, at: &Path| {
+            let found = Handle::follow(at).ok()?;
+            let to = innermost(
+                homes.iter().map(|(h, home)| (h.as_path(), *home)),
+                &found.path().ok()?,
+            );
+            (to == self.home_of(path)).then(|| found.key(&self.mounts).ok())?
+        };
+        self.each_child(globs, |path, at, kind| {
+            if excluded(&path) {
+                return;
+            }
+            let key = if kind.is_symlink() {
+                linked_key(&path, at)
+            } else {
+                self.listed_key(at)
+            };
+            if let Some(key) = key {
+                held.remove(&key);
+            }
+        });
+    }
+}
+
+/// The home `path` is in, of homes given as where they are and their name.
+fn innermost<'a>(
+    homes: impl Iterator<Item = (&'a Path, &'a Path)>,
+    path: &Path,
+) -> Option<&'a Path> {
+    homes
+        .filter(|(at, _)| path.starts_with(at))
+        .max_by_key(|(at, _)| at.components().count())
+        .map(|(_, home)| home)
+}
+
+/// Calls `f` as [`FsResolver::each_child`] does, below `dir`, whose path
+/// without links is `at`.
+fn children(dir: &Path, at: &Path, depth: u32, f: &mut dyn FnMut(PathBuf, &Path, FileType)) {
+    for entry in fs::read_dir(at).into_iter().flatten().flatten() {
+        let (path, at) = (dir.join(entry.file_name()), entry.path());
+        match entry.file_type() {
+            Ok(t) if !t.is_dir() => f(path, &at, t),
+            Ok(_) if depth > 1 => children(&path, &at, depth - 1, f),
+            _ => {}
+        }
+    }
+}
+
+/// The first `max` files (or directories) of each home, in path order. The
+/// rest is only counted, so that memory does not grow with the files.
+struct Held<'a> {
+    max: usize,
+    homes: BTreeMap<Option<&'a Path>, Paths>,
+    /// How many did not fit. One with more than one name can count twice.
+    more: usize,
+}
+
+/// Each key's first path, both ways.
+#[derive(Default)]
+struct Paths {
+    keys: BTreeMap<PathBuf, InodeKey>,
+    paths: BTreeMap<InodeKey, PathBuf>,
+}
+
+impl<'a> Held<'a> {
+    fn new(max: usize) -> Self {
+        Self {
+            max,
+            homes: BTreeMap::new(),
+            more: 0,
+        }
+    }
+
+    fn add(&mut self, home: Option<&'a Path>, path: PathBuf, key: InodeKey) {
+        let Paths { keys, paths } = self.homes.entry(home).or_default();
+        if let Some(first) = paths.get(&key) {
+            if *first <= path {
+                return;
+            }
+            keys.remove(first);
+        }
+        keys.insert(path.clone(), key);
+        paths.insert(key, path);
+        if keys.len() > self.max
+            && let Some((_, last)) = keys.pop_last()
+        {
+            paths.remove(&last);
+            self.more += 1;
+        }
+    }
+
+    fn remove(&mut self, key: &InodeKey) {
+        for Paths { keys, paths } in self.homes.values_mut() {
+            if let Some(path) = paths.remove(key) {
+                keys.remove(&path);
+            }
+        }
+    }
+
+    fn into_objects(self) -> impl Iterator<Item = (PathBuf, InodeKey)> {
+        self.homes.into_values().flat_map(|p| p.keys)
     }
 }
 
@@ -351,11 +489,7 @@ impl Resolver for FsResolver {
     }
 
     fn home_of(&self, path: &Path) -> Option<&Path> {
-        self.homes
-            .iter()
-            .filter(|h| path.starts_with(h))
-            .max_by_key(|h| h.components().count())
-            .map(PathBuf::as_path)
+        innermost(self.homes.iter().map(|h| (h.as_path(), h.as_path())), path)
     }
 
     /// True if every directory above `path` is root's and writable by no one
@@ -371,9 +505,9 @@ impl Resolver for FsResolver {
             })
     }
 
-    /// No more than `max` paths a home are held at a time, and only those
-    /// are looked up on disk. A file that a name `exclude` does not match
-    /// leads to as well is not one of them.
+    /// Only what a name `exclude` matches is taken, so a file that appears
+    /// between the two searches is not. A file that a child `exclude` does
+    /// not match leads to as well is not taken either.
     fn excluded_files(
         &self,
         globs: &[(String, u32)],
@@ -381,37 +515,12 @@ impl Resolver for FsResolver {
         max: usize,
     ) -> (Vec<(PathBuf, InodeKey)>, usize) {
         let excluded = self.excluder(exclude);
-        let mut first: BTreeMap<Option<&Path>, BTreeSet<PathBuf>> = BTreeMap::new();
-        let mut more = 0;
-        self.each_child(globs, |path, kind| {
-            if kind.is_file() && excluded(&path) {
-                let held = first.entry(self.home_of(&path)).or_default();
-                held.insert(path);
-                if held.len() > max {
-                    held.pop_last();
-                    more += 1;
-                }
-            }
-        });
-        let mut out = BTreeMap::new();
-        for path in first.into_values().flatten() {
-            if let Ok(key) = self.mounts.inode_key_for(&path) {
-                out.entry(key).or_insert(path);
-            }
+        let mut held = self.excluded_names(globs, &excluded, max);
+        if !held.homes.is_empty() {
+            self.drop_other_names(globs, &excluded, &mut held);
         }
-        if !out.is_empty() {
-            self.each_child(globs, |path, _| {
-                if !excluded(&path)
-                    && let Ok(key) = self.mounts.inode_key_for(&path)
-                {
-                    out.remove(&key);
-                }
-            });
-        }
-        (
-            out.into_iter().map(|(key, path)| (path, key)).collect(),
-            more,
-        )
+        let more = held.more;
+        (held.into_objects().collect(), more)
     }
 
     fn exe(&self, name: &str) -> Vec<InodeKey> {
@@ -1512,4 +1621,83 @@ pub fn compile_with(
         untagged_obj,
         untagged_paths,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::symlink;
+
+    use super::*;
+
+    fn key(path: &Path) -> InodeKey {
+        fsid::inode_key_for(path).unwrap()
+    }
+
+    /// Homes `a` and `b` and a directory `o` outside them, with a `t` each.
+    fn homes() -> (tempfile::TempDir, FsResolver) {
+        let dir = tempfile::tempdir().unwrap();
+        for at in ["a", "b", "o"] {
+            fs::create_dir_all(dir.path().join(at).join("t")).unwrap();
+        }
+        let homes = ["a", "b"].map(|h| dir.path().join(h)).to_vec();
+        (dir, FsResolver::new(homes).unwrap())
+    }
+
+    /// What takes the place of a listed file before it is looked up, or of
+    /// its directory, is not that file.
+    #[test]
+    fn a_listed_file_is_looked_up_only_where_it_was_listed() {
+        let (dir, r) = homes();
+        let (a, b, o) = (
+            dir.path().join("a/t"),
+            dir.path().join("b/t"),
+            dir.path().join("o/t"),
+        );
+        fs::create_dir(a.join("d")).unwrap();
+        for file in [
+            a.join("x"),
+            a.join("d/y"),
+            a.join("z"),
+            b.join("y"),
+            o.join("x"),
+        ] {
+            fs::write(file, "").unwrap();
+        }
+        let mut listed = Vec::new();
+        r.each_child(&[("~/t/".into(), 2)], |path, at, _| {
+            if path.starts_with(&a) {
+                listed.push(at.to_path_buf());
+            }
+        });
+        listed.sort();
+        assert_eq!(listed.len(), 3, "{listed:?}");
+        fs::remove_file(a.join("x")).unwrap();
+        symlink(o.join("x"), a.join("x")).unwrap();
+        fs::rename(a.join("d"), a.join("e")).unwrap();
+        symlink(&b, a.join("d")).unwrap();
+        let found: Vec<_> = listed.iter().map(|at| r.listed_key(at)).collect();
+        assert_eq!(found, [None, None, Some(key(&a.join("z")))]);
+    }
+
+    /// A file that appears, or takes the place of another, between the two
+    /// searches is not excluded unless `exclude` matches its name.
+    #[test]
+    fn only_a_name_that_exclude_matches_is_excluded() {
+        let (dir, r) = homes();
+        let t = dir.path().join("a/t");
+        for name in ["x.pub", "y.pub", "old"] {
+            fs::write(t.join(name), "").unwrap();
+        }
+        let globs = [("~/t/".into(), 1)];
+        let exclude = ["*.pub".to_string()];
+        let excluded = r.excluder(&exclude);
+        let mut held = r.excluded_names(&globs, &excluded, 10);
+        fs::write(t.join("new"), "").unwrap();
+        fs::write(t.join("other"), "").unwrap();
+        fs::rename(t.join("other"), t.join("old")).unwrap();
+        fs::rename(t.join("y.pub"), t.join("y")).unwrap();
+        r.drop_other_names(&globs, &excluded, &mut held);
+        let got: Vec<_> = held.into_objects().collect();
+        assert_eq!(got, [(t.join("x.pub"), key(&t.join("x.pub")))]);
+    }
 }

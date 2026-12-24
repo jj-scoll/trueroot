@@ -19,9 +19,9 @@ use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::fs;
 use std::io;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::InodeKey;
 
@@ -142,6 +142,10 @@ pub fn inode_key_for(path: &Path) -> io::Result<InodeKey> {
 /// `statx(2)` with type, mode, inode and mount id. `flags` is passed
 /// through (e.g. `AT_SYMLINK_NOFOLLOW`), with `AT_STATX_SYNC_AS_STAT` added.
 pub fn statx(path: &Path, flags: libc::c_int) -> io::Result<libc::statx> {
+    statx_at(libc::AT_FDCWD, path, flags)
+}
+
+fn statx_at(dir: libc::c_int, path: &Path, flags: libc::c_int) -> io::Result<libc::statx> {
     let c = CString::new(path.as_os_str().as_bytes())?;
     // SAFETY: an all-zero statx is a valid value (integers and padding).
     let mut stx: libc::statx = unsafe { core::mem::zeroed() };
@@ -150,7 +154,7 @@ pub fn statx(path: &Path, flags: libc::c_int) -> io::Result<libc::statx> {
     // both outlive the call.
     let rc = unsafe {
         libc::statx(
-            libc::AT_FDCWD,
+            dir,
             c.as_ptr(),
             flags | libc::AT_STATX_SYNC_AS_STAT,
             mask,
@@ -161,6 +165,60 @@ pub fn statx(path: &Path, flags: libc::c_int) -> io::Result<libc::statx> {
         return Err(io::Error::last_os_error());
     }
     Ok(stx)
+}
+
+/// A file or directory, opened once and without access to its contents
+/// (`O_PATH`), so that its type, its key and its path are of one object,
+/// whatever takes its name meanwhile.
+pub struct Handle {
+    file: fs::File,
+    stx: libc::statx,
+}
+
+impl Handle {
+    /// Opens `path`. A symlink at the end is not followed.
+    pub fn open(path: &Path) -> io::Result<Self> {
+        Self::open_path(path, libc::O_NOFOLLOW)
+    }
+
+    /// Opens what `path` leads to, symlinks followed.
+    pub fn follow(path: &Path) -> io::Result<Self> {
+        Self::open_path(path, 0)
+    }
+
+    fn open_path(path: &Path, flags: libc::c_int) -> io::Result<Self> {
+        let c = CString::new(path.as_os_str().as_bytes())?;
+        // SAFETY: `c` is NUL-terminated and outlives the call.
+        let fd = unsafe { libc::open(c.as_ptr(), libc::O_PATH | libc::O_CLOEXEC | flags) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `open` returned this descriptor and nothing else owns it.
+        let file = unsafe { fs::File::from_raw_fd(fd) };
+        let stx = statx_at(file.as_raw_fd(), Path::new(""), libc::AT_EMPTY_PATH)?;
+        Ok(Self { file, stx })
+    }
+
+    pub fn key(&self, mounts: &Mounts) -> io::Result<InodeKey> {
+        mounts.key(&self.stx)
+    }
+
+    fn is(&self, kind: libc::mode_t) -> bool {
+        libc::mode_t::from(self.stx.stx_mode) & libc::S_IFMT == kind
+    }
+
+    pub fn is_file(&self) -> bool {
+        self.is(libc::S_IFREG)
+    }
+
+    pub fn is_dir(&self) -> bool {
+        self.is(libc::S_IFDIR)
+    }
+
+    /// Where the object is now, without a symlink in the path.
+    pub fn path(&self) -> io::Result<PathBuf> {
+        fs::read_link(format!("/proc/self/fd/{}", self.file.as_raw_fd()))
+    }
 }
 
 /// `statfs(2).f_type` of the filesystem holding `path`.

@@ -108,6 +108,22 @@ impl Resolver for FakeResolver {
             })
             .collect()
     }
+    fn excluded_files(
+        &self,
+        globs: &[(String, u32)],
+        exclude: &[String],
+        _max: usize,
+    ) -> (Vec<(PathBuf, InodeKey)>, usize) {
+        let children = globs.iter().flat_map(|(glob, depth)| {
+            (0..*depth).map(move |d| format!("{glob}*{}", "/*".repeat(d as usize)))
+        });
+        let files = children.filter(|_| !exclude.is_empty()).flat_map(|g| {
+            let keys = self.excluded.get(&g).cloned().unwrap_or_default();
+            let file = move |k: InodeKey| (PathBuf::from(format!("{g}#{}", k.ino)), k);
+            keys.into_iter().map(file)
+        });
+        (files.collect(), 0)
+    }
     fn parent_of(&self, path: &Path) -> Option<InodeKey> {
         self.parents.get(path).copied()
     }
@@ -5864,6 +5880,62 @@ fn excluded_files_share_the_rows_members_leave() {
         assert_eq!(class_of(p), want, "{i}");
     }
     assert_eq!(c, compile(&parse_ok(&src), &r).unwrap());
+}
+
+/// A link makes a second name of an excluded file only within its home.
+#[test]
+fn a_link_counts_as_a_name_only_in_its_own_home() {
+    let dir = tempfile::tempdir().unwrap();
+    let (a, b) = (dir.path().join("a"), dir.path().join("b"));
+    for home in [&a, &b] {
+        std::fs::create_dir_all(home.join("t")).unwrap();
+        std::fs::write(home.join("t/x.pub"), "").unwrap();
+        std::fs::write(home.join("t/y.pub"), "").unwrap();
+    }
+    std::os::unix::fs::symlink(b.join("t/x.pub"), a.join("t/x")).unwrap();
+    std::os::unix::fs::symlink("y.pub", a.join("t/y")).unwrap();
+    let r = FsResolver::new(vec![a.clone(), b.clone()]).unwrap();
+    let (mut files, _) = r.excluded_files(&[("~/t/".into(), 1)], &["*.pub".into()], 9);
+    files.sort();
+    let paths: Vec<_> = files.into_iter().map(|(path, _)| path).collect();
+    assert_eq!(
+        paths,
+        [a.join("t/x.pub"), b.join("t/x.pub"), b.join("t/y.pub")]
+    );
+}
+
+/// A resolver whose directory gains a file with each search.
+struct Growing(std::cell::Cell<u64>);
+
+impl Resolver for Growing {
+    fn paths(&self, globs: &[String], _exclude: &[String]) -> Matches {
+        let n = if globs.is_empty() {
+            0
+        } else {
+            self.0.get() + 1
+        };
+        self.0.set(n);
+        Matches {
+            objects: (0..n).map(|i| (format!("/d/{i}").into(), ik(i))).collect(),
+            ..Matches::default()
+        }
+    }
+    fn dirs(&self, _globs: &[String]) -> Vec<(PathBuf, InodeKey)> {
+        vec![("/d".into(), ik(99))]
+    }
+    fn exe(&self, _name: &str) -> Vec<InodeKey> {
+        vec![]
+    }
+}
+
+/// A file that appears between two searches is not taken for an excluded
+/// one: no `exclude` matches its name.
+#[test]
+fn a_file_that_appears_while_searching_is_not_excluded() {
+    let src = "version = 2\n[[object_class]]\nid = \"x\"\nhook = \"file_open\"\n\
+               paths = [\"/d/\"]\nexclude = [\"*.pub\"]\n";
+    let c = compile(&parse_ok(src), &Growing(0.into())).unwrap();
+    assert_eq!(c.obj_class, []);
 }
 
 /// For each home at most `max` excluded files are looked up, the first in

@@ -1074,23 +1074,25 @@ mod tests {
     ];
     const DIRS: &[(&str, InodeKey)] = &[("/home/u/.ssh", SSH_DIR), ("/etc/systemd/system", UNITS)];
 
+    /// Whether one of `list` matches `path`, or its name if it has no `/`.
+    fn hit(list: &[String], path: &str) -> bool {
+        list.iter().any(|g| {
+            let name = path.rsplit('/').next().unwrap_or(path);
+            let on = if g.contains('/') { path } else { name };
+            glob::Pattern::new(g).is_ok_and(|p| {
+                p.matches_with(
+                    on,
+                    glob::MatchOptions {
+                        require_literal_separator: true,
+                        ..Default::default()
+                    },
+                )
+            })
+        })
+    }
+
     impl Resolver for Fake {
         fn paths(&self, globs: &[String], exclude: &[String]) -> Matches {
-            let hit = |list: &[String], path: &str| {
-                list.iter().any(|g| {
-                    let name = path.rsplit('/').next().unwrap_or(path);
-                    let on = if g.contains('/') { path } else { name };
-                    glob::Pattern::new(g).is_ok_and(|p| {
-                        p.matches_with(
-                            on,
-                            glob::MatchOptions {
-                                require_literal_separator: true,
-                                ..Default::default()
-                            },
-                        )
-                    })
-                })
-            };
             Matches {
                 objects: FILES
                     .iter()
@@ -1106,6 +1108,20 @@ mod tests {
                 .filter(|(d, _)| globs.iter().any(|g| g.trim_end_matches('/') == *d))
                 .map(|(d, k)| (PathBuf::from(d), *k))
                 .collect()
+        }
+
+        fn excluded_files(
+            &self,
+            globs: &[(String, u32)],
+            exclude: &[String],
+            _max: usize,
+        ) -> (Vec<(PathBuf, InodeKey)>, usize) {
+            let children: Vec<String> = globs.iter().map(|(g, _)| format!("{g}*")).collect();
+            let files = FILES
+                .iter()
+                .filter(|(p, _)| hit(&children, p) && hit(exclude, p))
+                .map(|(p, k)| (PathBuf::from(p), *k));
+            (files.collect(), 0)
         }
 
         fn parent_of(&self, path: &Path) -> Option<InodeKey> {
