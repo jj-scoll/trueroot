@@ -843,6 +843,36 @@ fn a_process_forked_before_its_parent_became_an_agent_is_not_tagged() {
     }
 }
 
+/// A web server's shell forks a job that runs a web runtime, which gives
+/// itself no WEB_SPAWN: it has the shell's. The shell's next program does not
+/// take it away, if the shell was read before that.
+#[test]
+fn a_web_runtime_under_a_web_servers_shell_keeps_its_tag() {
+    for becomes in ["agent", "web"] {
+        for at in 1..=45 {
+            let mut sim = Sim::new();
+            let server = sim.fork(1);
+            sim.exec(server, "web");
+            let sh = sim.fork(server);
+            sim.exec(sh, "sh");
+            sim.script = Some(Box::new(move |s, n| {
+                if n == at {
+                    let job = s.fork(sh);
+                    s.exec(job, "web");
+                    s.exec(sh, becomes);
+                    // Nothing tells what an unread one ran before.
+                    let unread = !s.procs[&sh].read;
+                    for pid in [sh, job] {
+                        s.procs.get_mut(&pid).unwrap().excused |= unread;
+                    }
+                }
+            }));
+            sim.run();
+            assert_eq!(sim.wrong(), [], "{becomes}, at {at}");
+        }
+    }
+}
+
 /// A package manager from before the start has read as one, and becomes an
 /// agent before its value is written. Its child still gets what the package
 /// manager hands on, which the kernel never knew.

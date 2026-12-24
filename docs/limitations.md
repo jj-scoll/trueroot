@@ -265,6 +265,8 @@ reported.
   finds the child in `/proc` in the instant before its fork is on record, or
   it reads and tags the parent in the instant before the kernel's program for
   that exec has stored its own value. The tag too many is not reported.
+  A web runtime that a web server's shell starts during the start lacks
+  `WEB_SPAWN` if the shell runs an agent or an install before it is read.
 - **A tree that forks faster than it can be tagged is not followed for
   ever.** Seeding ends when a round finds nothing left to tag. It gives up 2
   seconds after its first pass, or after 1,000 rounds, and says so. It also

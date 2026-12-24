@@ -468,9 +468,12 @@ impl<W: World> Tree<'_, W> {
                 // the kernel does not know of the program that was found. If
                 // it holds that program's tags it does know, and has handed
                 // them to every child since: one that lacks them is older.
-                // WEB_SPAWN says nothing: a child gets its own.
-                let known =
-                    k.tags | inherited.as_ref().map_or(0, |i| i.lineage.tags) | tags::WEB_SPAWN;
+                // A missing WEB_SPAWN says so only of a program without tags of
+                // its own: with some, it can be the one the kernel knows.
+                let above = inherited.as_ref().map_or(0, |i| i.lineage.tags);
+                let own = want.lineage.tags & !(above | tags::WEB_SPAWN) | want.lineage.child_tags;
+                let spawn = if own == 0 { 0 } else { tags::WEB_SPAWN };
+                let known = k.tags | above | spawn;
                 let unknown =
                     want.lineage.tags & !known != 0 || want.lineage.child_tags & !k.child_tags != 0;
                 if n.bare && fresh && !n.recorded && unknown {
