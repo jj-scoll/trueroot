@@ -744,8 +744,9 @@ pub fn snapshot_from_status(
             record_only_limited: d.record_only_limited,
             seq_gap: d.seq_gap,
         },
-        // Records lost between the ring buffer and the sinks: queue full,
-        // undecodable, or refused by the store; `sink_failures` (sink writes
+        // Records lost between the ring buffer and the sinks: telemetry the
+        // full queue refused, undecodable records, telemetry the store
+        // refused; `sink_failures` (sink writes
         // that returned an error; the ECS sink counts its own failed writes
         // in `ecs.write_errors` instead); and the ECS sink's counted drops
         // (rate limit, cap, closed sink, write errors; the store may still
@@ -771,17 +772,22 @@ pub fn snapshot_from_status(
                         .as_ref()
                         .map_or(0, SigmaStatus::unevaluated),
                 ),
-            // Alerts the store refused, and alerts the forward feed did not
-            // get (rate, full, closed, write errors; the store may still
-            // hold those). Coverage lines are never counted in either; the
-            // store has `dropped_coverage` for them, in `status.json` only.
-            alerts: status.store.dropped_alerts.saturating_add(
-                status
-                    .pipeline
-                    .forward
-                    .as_ref()
-                    .map_or(0, EcsStatus::dropped),
-            ),
+            // Kernel alerts the pipeline queue had no room for, alerts the
+            // store refused, and alerts the forward feed did not get (rate,
+            // full, closed, write errors; the store may still hold those).
+            // Coverage lines are never counted in either; the store has
+            // `dropped_coverage` for them, in `status.json` only.
+            alerts: status
+                .pipeline
+                .queue_dropped_alerts
+                .saturating_add(status.store.dropped_alerts)
+                .saturating_add(
+                    status
+                        .pipeline
+                        .forward
+                        .as_ref()
+                        .map_or(0, EcsStatus::dropped),
+                ),
         },
         // A store that never opened has nowhere to write: degraded.
         store_degraded: status.store.degraded || !status.store.open,

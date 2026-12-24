@@ -239,8 +239,13 @@ pub struct PipelineStatus {
     /// Events stamped with the daemon's `now` because the boot clock could
     /// not be read.
     pub clock_fallbacks: u64,
-    /// Ring-buffer records dropped because the pipeline queue was full.
+    /// Telemetry from the ring buffer dropped because the pipeline queue was
+    /// full.
     pub queue_drops: u64,
+    /// Kernel alerts dropped because the queue was full and so was the room
+    /// the ring reader holds them in. 0 in files written by an older daemon,
+    /// which counted them in `queue_drops`.
+    pub queue_dropped_alerts: u64,
     /// The ECS file sink. `None` in files written by an older daemon (and
     /// before the pipeline starts): status reports it as not reported and
     /// does not count it against the exit code.
@@ -270,6 +275,7 @@ impl PipelineStatus {
             sink_failures: s.sink_failures,
             clock_fallbacks: s.clock_fallbacks,
             queue_drops: 0,
+            queue_dropped_alerts: 0,
             ecs: None,
             forward: None,
             sigma: None,

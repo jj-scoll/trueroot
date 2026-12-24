@@ -42,7 +42,9 @@ pub const OVERSLEEP_NS: u64 = 2_000_000_000;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Noise {
     /// Sum of the loss counters: `DROPS.exec`, the ring reader's
-    /// `queue_drops` and the pipeline's decode failures.
+    /// `queue_drops` and the pipeline's decode failures. Not its
+    /// `queue_dropped_alerts`: a canary's records are telemetry, so losing
+    /// one never counts there.
     pub losses: u64,
     /// The consumer is paused (`--test-pause-consumer-ms`), or the
     /// pipeline is still taking the records that waited in the ring at start.

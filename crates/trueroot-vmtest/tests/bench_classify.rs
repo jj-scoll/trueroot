@@ -360,6 +360,7 @@ fn status_structs_are_destructured_exhaustively() {
         sink_failures: _,
         clock_fallbacks: _,
         queue_drops: _,
+        queue_dropped_alerts: _,
         ecs: _,
         forward: _,
         sigma: _,

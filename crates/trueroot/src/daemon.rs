@@ -500,6 +500,7 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
     };
     let mut fim_ring_drops = 0;
     let queue_drops = Arc::new(AtomicU64::new(0));
+    let queue_dropped_alerts = Arc::new(AtomicU64::new(0));
     let ring_fatal = Arc::new(AtomicBool::new(false));
     // EDR item 4: ring records reserved and never delivered.
     let seq_gap = Arc::new(AtomicU64::new(0));
@@ -509,6 +510,7 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
             p.raw_sender(),
             RingCounters {
                 queue_drops: queue_drops.clone(),
+                queue_dropped_alerts: queue_dropped_alerts.clone(),
                 seq_gap: seq_gap.clone(),
                 fatal: ring_fatal.clone(),
             },
@@ -614,6 +616,7 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
         if let Some(p) = &pipeline {
             status.pipeline = PipelineStatus::from_snapshot(&p.stats());
             status.pipeline.queue_drops = queue_drops.load(Ordering::Relaxed);
+            status.pipeline.queue_dropped_alerts = queue_dropped_alerts.load(Ordering::Relaxed);
             if let Some(e) = &ecs_stats {
                 status.pipeline.ecs = Some(EcsStatus::from_stats(e));
             }

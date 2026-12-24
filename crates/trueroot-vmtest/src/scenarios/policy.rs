@@ -68,6 +68,16 @@ pub const SCENARIOS: &[Scenario] = &[
         T2_LEGS,
         policy_deny_holds_in_full_ring,
     ),
+    s(
+        "policy_alert_survives_full_queue",
+        &[],
+        policy_alert_survives_full_queue,
+    ),
+    s(
+        "alerts_past_the_queue_room_are_counted",
+        &[],
+        alerts_past_the_queue_room_are_counted,
+    ),
 ];
 
 const fn s(
@@ -895,6 +905,167 @@ fn policy_deny_holds_in_full_ring(ctx: &Ctx) -> Result<()> {
         "want EACCES with the ring full, cat exited {code}: {err}"
     );
     match_refused(ctx)?;
+    end(d)
+}
+
+/// How long the decoder takes no record in the full-queue scenarios. The
+/// flood and the opens that must meet a full queue happen within it.
+const QUEUE_PAUSE: Duration = Duration::from_secs(20);
+const QUEUE_PAUSE_ARGS: &[&str] = &["--test-pause-decoder-ms", "20000"];
+
+/// Floods execs until the pipeline queue, which the paused decoder does not
+/// empty, refuses a record. The reader keeps emptying the ring, so the ring
+/// is not what is full.
+fn fill_queue(ctx: &Ctx) -> Result<()> {
+    let full = |s: &serde_json::Value| s["pipeline"]["queue_drops"].as_u64() > Some(0);
+    let start = Instant::now();
+    let ran = super::coverage::flood(|| ctx.status_json().is_ok_and(|s| full(&s)))?;
+    let took = start.elapsed();
+    let s = ctx.status_json()?;
+    println!(
+        "ran {ran} execs of /bin/true in {took:?}; queue_drops {}; drops {}",
+        s["pipeline"]["queue_drops"], s["drops"]
+    );
+    ensure!(
+        full(&s),
+        "the queue did not fill: pipeline {}",
+        s["pipeline"]
+    );
+    ensure!(
+        dropped(&s, "policy_match") == 0,
+        "the ring refused a policy match, so it was full too: drops {}",
+        s["drops"]
+    );
+    Ok(())
+}
+
+/// Runs `script`, which opens the canary, in lt-agent while the decoder of a
+/// daemon that was ready at `ready` still pauses. Its pid.
+fn open_in_pause(ready: Instant, script: &str) -> Result<u32> {
+    let (pid, code, err) = sh_in(AGENT, script)?;
+    let opened = ready.elapsed();
+    println!("lt-agent {pid} had opened the canary {opened:?} after the daemon was ready");
+    ensure!(code == 0, "opening the canary exited {code}: {err}");
+    // The pause began up to a second before `ready`.
+    ensure!(
+        opened + Duration::from_secs(1) < QUEUE_PAUSE,
+        "the pause was over before the canary was opened: {opened:?}"
+    );
+    Ok(pid)
+}
+
+fn on_canary(e: &Event) -> bool {
+    is_policy(e) && file_path(e) == Some(CANARY)
+}
+
+/// An alert raised while the pipeline queue is full is still delivered. What
+/// the queue refuses is telemetry, and coverage reports it as that.
+fn policy_alert_survives_full_queue(ctx: &Ctx) -> Result<()> {
+    let d = begin_with(ctx, "coverage_interval_s = 3600\n", None, QUEUE_PAUSE_ARGS)?;
+    let ready = Instant::now();
+    fill_queue(ctx)?;
+    let agent_pid = open_in_pause(ready, CAT_CANARY)?;
+
+    let e = ctx
+        .wait_event(on_canary, QUEUE_PAUSE.saturating_sub(ready.elapsed()) + EV)
+        .context("no policy event for the open that met a full queue")?;
+    println!("after the pause: {}", show(&e));
+    ensure!(
+        rule_id(&e) == Some("audit.canary")
+            && super::lineage::tags(&e).contains(&trueroot_events::Tag::Agent),
+        "want audit.canary with AGENT: {}",
+        show(&e)
+    );
+    // The agent's exec record came before its alert, so had the queue taken
+    // it, it would be here by now.
+    let of_agent = ctx.events_matching(|e| {
+        e.event.action == "exec" && e.process.as_ref().is_some_and(|p| p.pid == agent_pid)
+    });
+    ensure!(
+        of_agent.is_empty(),
+        "lt-agent's exec was recorded, so the queue was not full at the open: {}",
+        show(&of_agent[0])
+    );
+
+    ctx.wait_event(
+        |e| {
+            super::coverage::is_coverage(e)
+                && super::coverage::coverage(e).is_some_and(|c| {
+                    c.userspace_drops.telemetry > 0
+                        && c.userspace_drops.alerts == 0
+                        && c.status == trueroot_events::CoverageStatus::Degraded
+                })
+        },
+        EV,
+    )
+    .context("no degraded coverage event that counts lost telemetry and no lost alert")?;
+    let s = ctx.status_json()?;
+    ensure!(
+        s["pipeline"]["queue_dropped_alerts"].as_u64() == Some(0),
+        "want no alert dropped at the queue: pipeline {}",
+        s["pipeline"]
+    );
+    let all = ctx.events_matching(on_canary);
+    ensure!(
+        all.len() == 1,
+        "want one policy event for the one open, got {}: {}",
+        all.len(),
+        all.iter().map(show).collect::<Vec<_>>().join("\n")
+    );
+    end(d)
+}
+
+/// More opens than the reader has room for behind a full queue: 1 MiB, or
+/// 1,092 policy matches of 960 bytes.
+const OPENS_PAST_ROOM: usize = 1500;
+
+/// Alerts past the room behind a full queue are lost, and reported as lost
+/// alerts, not as telemetry: every open is either delivered or counted.
+fn alerts_past_the_queue_room_are_counted(ctx: &Ctx) -> Result<()> {
+    let d = begin_with(ctx, "coverage_interval_s = 3600\n", None, QUEUE_PAUSE_ARGS)?;
+    let ready = Instant::now();
+    fill_queue(ctx)?;
+    // In one process, without a fork: nothing but alerts.
+    open_in_pause(
+        ready,
+        &format!(
+            "i=0; while [ $i -lt {OPENS_PAST_ROOM} ]; do : <{CANARY} || exit 1; i=$((i+1)); done"
+        ),
+    )?;
+
+    let deadline = ready + QUEUE_PAUSE + EV;
+    let (reported, lost, s) = loop {
+        let s = ctx.status_json()?;
+        let lost = s["pipeline"]["queue_dropped_alerts"].as_u64().unwrap_or(0);
+        let reported = ctx.events_matching(on_canary).len();
+        if reported + lost as usize >= OPENS_PAST_ROOM || Instant::now() >= deadline {
+            break (reported, lost, s);
+        }
+        sleep(Duration::from_millis(500));
+    };
+    println!("{OPENS_PAST_ROOM} opens: {reported} reported, {lost} dropped at the queue");
+    ensure!(
+        reported > 0 && lost > 0 && reported + lost as usize == OPENS_PAST_ROOM,
+        "want every open reported or counted, and some of each: {reported} reported, {lost} \
+         counted of {OPENS_PAST_ROOM}; pipeline {}",
+        s["pipeline"]
+    );
+    ensure!(
+        dropped(&s, "policy_match") == 0,
+        "the ring refused a policy match: drops {}",
+        s["drops"]
+    );
+    ctx.wait_event(
+        |e| {
+            super::coverage::is_coverage(e)
+                && super::coverage::coverage(e).is_some_and(|c| {
+                    c.userspace_drops.alerts == lost
+                        && c.status == trueroot_events::CoverageStatus::Degraded
+                })
+        },
+        EV,
+    )
+    .with_context(|| format!("no degraded coverage event that counts {lost} lost alerts"))?;
     end(d)
 }
 
