@@ -204,7 +204,9 @@ impl Tree {
     }
 
     /// More names for files of the users, each in another directory of theirs.
-    fn second_names(&mut self, r: &mut Random) {
+    /// Returns those directories.
+    fn second_names(&mut self, r: &mut Random) -> Vec<PathBuf> {
+        let mut at = Vec::new();
         for uid in [V, W] {
             let own = self
                 .paths
@@ -212,14 +214,17 @@ impl Tree {
                 .filter(|(p, _)| !p.is_symlink() && self.owners.uid(p) == uid);
             let (dirs, files): (Vec<_>, Vec<_>) = own.cloned().partition(|(_, is_dir)| *is_dir);
             for (file, _) in files {
-                let path = r.pick(&dirs).0.join(file.file_name().unwrap());
+                let dir = &r.pick(&dirs).0;
+                let path = dir.join(file.file_name().unwrap());
                 if path.symlink_metadata().is_err() {
                     let _ = write!(self.log, "\n{uid} {} = {}", path.display(), file.display());
                     fs::hard_link(file, &path).unwrap();
                     self.paths.push((path, false));
+                    at.push(dir.clone());
                 }
             }
         }
+        at
     }
 
     /// A user's own links to files and directories of theirs further down.
@@ -387,7 +392,8 @@ impl Tree {
     }
 }
 
-fn random_policy(r: &mut Random, top: &Path, nested: bool) -> String {
+/// With `excludes` the first class leaves something out.
+fn random_policy(r: &mut Random, top: &Path, nested: bool, excludes: bool) -> String {
     const PATHS: &[&str] = &[
         "T/srv/*/.env",
         "T/srv/*/app/.env",
@@ -434,7 +440,8 @@ fn random_policy(r: &mut Random, top: &Path, nested: bool) -> String {
         if nested && i < 2 {
             paths.insert(*r.pick([TREES, NAMES][i]));
         }
-        let exclude: Vec<_> = r.one_in(3).then(|| *r.pick(EXCLUDE)).into_iter().collect();
+        let exclude = excludes && i == 0 || r.one_in(3);
+        let exclude: Vec<_> = exclude.then(|| *r.pick(EXCLUDE)).into_iter().collect();
         let _ = write!(
             src,
             "[[object_class]]\nid = \"{id}\"\nhooks = [{}]\npaths = {:?}\nexclude = {exclude:?}\n",
@@ -1220,10 +1227,11 @@ fn each_case(cases: u64, check: impl Fn(&Case, &Now, &Now, &mut Counts)) -> Coun
             let uid = *r.pick(&[0, V, V, V, W]);
             tree.act(&mut r, uid);
         }
+        let mut second = Vec::new();
         if seed % 8 == 6 {
-            tree.second_names(&mut r);
+            second = tree.second_names(&mut r);
         }
-        let src = random_policy(&mut r, tree.top(), nested);
+        let src = random_policy(&mut r, tree.top(), nested, seed % 8 == 6);
         let Ok(policy) = crate::parse(&src) else {
             panic!("{src}");
         };
@@ -1239,6 +1247,10 @@ fn each_case(cases: u64, check: impl Fn(&Case, &Now, &Now, &mut Counts)) -> Coun
         case.tree.log.push_str("\nadditions:");
         if r.one_in(2) {
             case.tree.crowd(&mut r);
+        }
+        for dir in second {
+            let at = case.tree.top().join(r.pick(&["srv/a", "srv/z", "home/a"]));
+            case.tree.link(at.join(r.pick(DIRS)), &dir, OTHER);
         }
         for _ in 0..5 + r.below(25) {
             if r.one_in(3) {
