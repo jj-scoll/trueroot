@@ -30,10 +30,11 @@
 //! records every fork in `SEED_FORKS`, before it looks up what the parent
 //! holds. A child therefore either inherits in the kernel, or is on record
 //! by the time its parent is seeded. The walk and the record are read again
-//! until a round writes nothing (`tree.rs`), so a tree that forks all the time is
-//! followed to its tips, through parents that exited. The record also says
-//! what a child must not get: one forked before its parent exec'd an agent
-//! is not the agent's.
+//! until a round writes nothing and finds no process that was gone before it
+//! was seen to hold its tags (`tree.rs`), so a tree that forks all the time
+//! is followed to its tips, through parents that exited. The record also
+//! says what a child must not get: one forked before its parent exec'd an
+//! agent is not the agent's.
 //!
 //! `/proc` is read through a procfs instance of the daemon's own, which a
 //! mount over `/proc/<pid>` does not cover. What could not be seeded is
