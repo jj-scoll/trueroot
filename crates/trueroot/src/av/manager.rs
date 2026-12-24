@@ -41,7 +41,7 @@ use super::respond::{self, Action, FileMeta, MatchCtx, Outcome, OwnExe};
 use super::rules::{RuleStore, Source, excluded_roots, path_is_excluded};
 use super::worker::{self, Hello};
 use super::{holders, outbox, report, sweep};
-use crate::clock::Clock;
+use crate::clock::{Clock, RetentionClock, day_of};
 use crate::config::{AvLimits, Config};
 
 /// How long past the scan deadline the manager waits for a worker's answer
@@ -59,6 +59,10 @@ const REQUEUE_MAX: u8 = 3;
 const TICK: Duration = Duration::from_millis(100);
 /// How often summaries are emitted and the rule store is looked at.
 const HOUSEKEEPING: Duration = Duration::from_secs(1);
+/// How often expired quarantine items are looked for, in boot time. Not left
+/// to the sweeps: the one at start is too early for the [`RetentionClock`],
+/// and the next can be a week away.
+const PURGE_EVERY: Duration = Duration::from_secs(300);
 const CACHE_CAP: usize = 65_536;
 const DEDUP_CAP: usize = 4096;
 /// Most dropped jobs waiting for their `av_skip`; past that they are only
@@ -414,6 +418,8 @@ struct Shared {
     /// `None` once the manager is shut down.
     events: Mutex<Option<SyncSender<Event>>>,
     clock: Arc<dyn Clock>,
+    /// Which quarantined items are old enough to purge.
+    ages: Mutex<RetentionClock>,
     spawn: Spawn,
     /// What `respond` reads: mode, enforce switch, alert-only paths.
     cfg: Config,
@@ -773,13 +779,23 @@ impl Shared {
         self.outbox_refused.fetch_add(d.refused, Ordering::Relaxed);
     }
 
+    fn ages(&self) -> MutexGuard<'_, RetentionClock> {
+        self.ages.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Deletes quarantined items past `quarantine_retention_days`, one
-    /// `av_purge` each.
+    /// `av_purge` each. An item is the only copy of its file, so the wall
+    /// clock alone is not believed ([`RetentionClock`]).
     fn purge_expired(&self) {
         let Some(store) = &self.store else { return };
+        let days = self.cfg.quarantine_retention_days;
+        let expired = self.ages().expired(u32::try_from(days).unwrap_or(u32::MAX));
         let now = self.clock.now_utc();
         let mut out = Vec::new();
-        for id in store.expired(now, self.cfg.quarantine_retention_days) {
+        for id in store.expired(now, days) {
+            if !store.get(&id).is_some_and(|sc| expired(day_of(sc.at))) {
+                continue;
+            }
             match store.purge(&id) {
                 Ok(sc) => out.push(report::purge_event(
                     now,
@@ -1084,6 +1100,8 @@ fn opener_thread(sh: &Shared) {
         match step {
             Step::Flush => {}
             Step::Housekeep => {
+                // Notes the day, for items stored now, by the CLI too.
+                sh.ages().today();
                 let now = sh.clock.now_utc();
                 let mut g = sh.lock();
                 for s in g.dedup.due_summaries(now) {
@@ -1180,28 +1198,41 @@ fn rules_changed(sh: &Shared) {
 }
 
 /// The sweeper: every file under the watch directories, at start, after a
-/// rule change and every `av_sweep_interval_s`.
+/// rule change and every `av_sweep_interval_s`. It also purges expired
+/// quarantine items, before each sweep and every [`PURGE_EVERY`].
 fn sweep_thread(sh: &Shared) {
     let homes = trueroot_common::fsid::read_lossy("/etc/passwd")
         .map(|passwd| trueroot_policy::homes_from_passwd(&passwd))
         .unwrap_or_default();
+    let boot = || sh.clock.boot_ns().map(Duration::from_nanos);
     let mut next = Instant::now();
+    let mut purged = boot();
     loop {
         let mut g = sh.lock();
-        loop {
+        let sweep = loop {
             if g.stop {
                 return;
             }
             let running = g.state == ScannerState::Running && g.up > 0;
             if running && (g.sweep_wanted || Instant::now() >= next) {
                 g.sweep_wanted = false;
-                break;
+                break true;
+            }
+            if boot()
+                .zip(purged)
+                .is_some_and(|(now, at)| now >= at + PURGE_EVERY)
+            {
+                break false;
             }
             g = sh.wait(g, TICK);
-        }
+        };
         drop(g);
-        next = Instant::now() + sh.limits.sweep_every;
+        purged = boot();
         sh.purge_expired();
+        if !sweep {
+            continue;
+        }
+        next = Instant::now() + sh.limits.sweep_every;
         let view = match MountView::read() {
             Ok(view) => view,
             Err(e) => {
@@ -1336,6 +1367,7 @@ impl Manager {
             watch_dirs: cfg.av_watch_dirs.clone(),
             sigs_dir: store.dir().to_owned(),
             events: Mutex::new(Some(events)),
+            ages: Mutex::new(RetentionClock::new(clock.clone(), "quarantine")),
             clock,
             spawn: Box::new(spawn),
             cfg: cfg.clone(),

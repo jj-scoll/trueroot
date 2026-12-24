@@ -3,6 +3,7 @@
 use std::time::{Duration, Instant};
 
 use jiff::civil::{Date, date};
+use trueroot::clock::past_retention;
 use trueroot::ecs_chunks::{
     Chunk, ChunkKey, chunk_name, list_chunks, oldest_evictable, parse_chunk_name, plan_sweep,
 };
@@ -10,6 +11,11 @@ use trueroot::token_bucket::TokenBucket;
 
 fn key(day: Date, n: i64) -> ChunkKey {
     ChunkKey { day, n }
+}
+
+/// On the 25th, with a retention of 3 days.
+fn expired(day: Date) -> bool {
+    past_retention(day, date(2026, 11, 25), 3)
 }
 
 fn chunk(day: Date, n: i64, bytes: u64) -> Chunk {
@@ -85,7 +91,7 @@ fn sweep_deletes_by_age_then_cap_never_open() {
         chunk(date(2026, 11, 25), 0, 10),
     ];
     let open = key(date(2026, 11, 25), 0);
-    let plan = plan_sweep(&chunks, open, date(2026, 11, 25), 3, 15);
+    let plan = plan_sweep(&chunks, open, expired, 15);
     assert_eq!(
         plan,
         vec![
@@ -100,7 +106,7 @@ fn sweep_deletes_by_age_then_cap_never_open() {
 fn sweep_never_returns_open_even_over_cap() {
     let open = key(date(2026, 11, 25), 0);
     let chunks = [chunk(date(2026, 11, 25), 0, 100)];
-    assert!(plan_sweep(&chunks, open, date(2026, 11, 25), 3, 10).is_empty());
+    assert!(plan_sweep(&chunks, open, expired, 10).is_empty());
 }
 
 #[test]
@@ -111,7 +117,7 @@ fn sweep_with_future_day_chunks_respects_cap() {
         chunk(date(2026, 11, 26), 0, 10),
     ];
     // Sorted by key, the future chunk is last; the open chunk is never planned.
-    let plan = plan_sweep(&chunks, open, date(2026, 11, 25), 3, 10);
+    let plan = plan_sweep(&chunks, open, expired, 10);
     assert_eq!(plan, vec![key(date(2026, 11, 26), 0)]);
 }
 
