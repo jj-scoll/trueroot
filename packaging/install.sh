@@ -354,7 +354,8 @@ ask_host() {
 		case $code in 0) took=yes ;; 2) took=no ;; esac
 	elif [ -n "$had" ]; then # the shipped one, if it is in force
 		case $(printf '%s\n' "$now" | policy_error) in
-		"" | *": applied with excluded objects: "* | *": egress rules not applied: "*) took=yes ;;
+		"" | *": applied with excluded objects: "* | *": applied with objects left out: "* | \
+			*": egress rules not applied: "*) took=yes ;;
 		esac
 	fi
 	[ -n "$had" ] || had=$(last_tier "$state")
@@ -508,10 +509,13 @@ wait_healthy() {
 	[ "$(restarts)" = "$n" ]
 }
 
-# The host's own policy compiles but does not fit the kernel maps, which
-# `policy check` does not see. The error of a shipped one names another file.
+# The host's own policy does not fit the kernel maps, which `policy check` of
+# an older version does not see. The error of a shipped one names another file.
 does_not_fit() {
-	case $error in *"active.toml: policy map insert failed"*) ;; *) return 1 ;; esac
+	case $error in
+	*"active.toml: policy map insert failed"* | *"active.toml: "*" rows of the kernel map "*) ;;
+	*) return 1 ;;
+	esac
 }
 
 # Logs the policy's error, if there is one, and sets `rejected`. Fails if the

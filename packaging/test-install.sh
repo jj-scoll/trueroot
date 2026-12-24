@@ -132,9 +132,9 @@ export PATH="$T/bin:$PATH"
 # option existed. NO_FIELD: its JSON lacks policy.rejected, and a rejected
 # policy does not change its exit code, as before that field existed. HANGS:
 # `status` takes 10 s. BADPOLICY: it refuses every policy; the others refuse one
-# that says BROKEN, and apply one that says SHARED in part. One that says LARGE
-# compiles but does not fit the kernel maps; LARGE_SHIPPED: its shipped policy
-# is one. MUTE: `status --json` fails. CTRL_C: Ctrl-C while that runs, which reaches the process in
+# that says BROKEN, and apply one that says SHARED or LEFT_OUT in part. One that
+# says LARGE compiles but does not fit the kernel maps, and with ROWS the error
+# counts the rows; LARGE_SHIPPED: its shipped policy is one. MUTE: `status --json` fails. CTRL_C: Ctrl-C while that runs, which reaches the process in
 # `installer` too. CHECK_RC=<n>: what `policy check` exits with.
 fake_bin() {
 	cat >"$1" <<BIN
@@ -175,10 +175,13 @@ case "$*" in
 		rejected=true
 	elif large "$T/loaded"; then
 		err='"active.toml: policy map insert failed: map full"'
-		[ -s "$T/loaded" ] || err='"<shipped policy.toml>: policy map insert failed: map full"'
+		! grep -qs ROWS "$T/loaded" || err='"active.toml: bad a; the policy takes 5000 rows of the kernel map OBJ_CLASS, which has room for 4096"'
+		[ -s "$T/loaded" ] || err='"<shipped policy.toml>: the policy takes 5000 rows of the kernel map OBJ_CLASS, which has room for 4096"'
 		rejected=true
 	elif grep -qs SHARED "$T/loaded"; then
 		err='"active.toml: applied with excluded objects: a"'
+	elif grep -qs LEFT_OUT "$T/loaded"; then
+		err='"active.toml: applied with objects left out: a"'
 	fi
 	no_field='$^'
 	! flag NO_FIELD || no_field='"rejected"'
@@ -1472,15 +1475,17 @@ end
 
 # `policy check` only compiles, so the old version seems to take it.
 begin a_policy_that_does_not_fit_the_kernel_maps_does_not_undo_an_upgrade
-new_root
-active own
-run v1 install.sh
-active LARGE
-run v2 install.sh
-check "exit $rc" rc_is 0
-check binary installed_is v2
-check "did not name the error" said 'policy error: active.toml: policy map insert failed'
-check "did not say why it goes on" said 'does not fit the kernel maps'
+for own in LARGE 'LARGE ROWS'; do
+	new_root
+	active own
+	run v1 install.sh
+	active "$own"
+	run v2 install.sh
+	check "'$own': exit $rc" rc_is 0
+	check "'$own': binary" installed_is v2
+	check "'$own': did not name the error" said 'policy error: active.toml: '
+	check "'$own': did not say why it goes on" said 'does not fit the kernel maps'
+done
 end
 
 # That one came with the new version, so going back helps.
@@ -1494,12 +1499,14 @@ end
 
 begin a_shipped_policy_in_force_in_part_can_be_lost_too
 for old in v1 nofield; do
-	new_root
-	run "$old" install.sh
-	echo SHARED >"$T/loaded"
-	run badpolicy install.sh
-	check "$old: exit $rc" rc_is 1
-	check "$old: binary" installed_is "$old"
+	for part in SHARED LEFT_OUT; do
+		new_root
+		run "$old" install.sh
+		echo "$part" >"$T/loaded"
+		run badpolicy install.sh
+		check "$old, $part: exit $rc" rc_is 1
+		check "$old, $part: binary" installed_is "$old"
+	done
 done
 end
 

@@ -1232,13 +1232,17 @@ impl<B: MapBackend> PolicyRuntime<B> {
 const EGRESS_KEY_UNSET: &str = "egress rules not applied: the DNS name hash key is not set";
 /// The same of one applied without some objects, which follow.
 const EXCLUDED: &str = "applied with excluded objects: ";
+/// The same of one whose objects do not all fit the kernel maps.
+const LEFT_OUT: &str = "applied with objects left out: ";
 
 /// `policy.last_error` of a daemon without `policy.rejected`: the policy is in
 /// force, but not all of it. The file it came from is before the first `: `.
 pub(crate) fn says_in_force(last_error: &str) -> bool {
-    last_error
-        .split_once(": ")
-        .is_some_and(|(_, e)| e.starts_with(EXCLUDED) || e.starts_with(EGRESS_KEY_UNSET))
+    last_error.split_once(": ").is_some_and(|(_, e)| {
+        [EXCLUDED, LEFT_OUT, EGRESS_KEY_UNSET]
+            .iter()
+            .any(|part| e.starts_with(part))
+    })
 }
 
 pub const ACTIVE: &str = "active.toml";

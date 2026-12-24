@@ -800,6 +800,7 @@ fn status_code_with(edit: impl FnOnce(&mut Status)) -> (i32, String) {
 #[test]
 fn status_exits_1_only_when_the_policy_is_not_in_force() {
     const EXCLUDED: &str = "/p/active.toml: applied with excluded objects: /a in \"x\" and \"y\"";
+    const LEFT_OUT: &str = "/p/active.toml: applied with objects left out: 3 of class \"x\"";
     const NO_EGRESS: &str =
         "<shipped policy.toml>: egress rules not applied: the DNS name hash key is not set";
     const BROKEN: &str = "/p/active.toml: line 1: applied with excluded objects: is no key";
@@ -811,6 +812,7 @@ fn status_exits_1_only_when_the_policy_is_not_in_force() {
         (Some(false), Some("a text of a later version"), 0),
         (None, None, 0),
         (None, Some(EXCLUDED), 0),
+        (None, Some(LEFT_OUT), 0),
         (None, Some(NO_EGRESS), 0),
         (None, Some(BROKEN), 1),
         (None, Some("policy maps unavailable: no such map"), 1),
