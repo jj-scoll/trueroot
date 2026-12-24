@@ -1986,6 +1986,35 @@ fn kernel_thread_exit_is_not_an_event() {
     assert_eq!(ev.process.unwrap().executable, "/sbin/modprobe");
 }
 
+/// A program the kernel started itself has kthreadd as its parent, which no
+/// other program can have. The exec says so, and links to nothing: who made
+/// the kernel start it is not known.
+#[test]
+fn a_kernel_started_helper_names_kthreadd_as_its_parent() {
+    let clock = FakeClock::at("2026-11-24T12:00:00Z");
+    let mut c = cache();
+    let ev = observe(
+        &mut c,
+        raw_exec(41, 2, 410, 0, 0, "/tmp/helper", &["/tmp/helper", "x"]),
+        &*clock,
+    );
+    let p = ev.process.unwrap();
+    assert_eq!(p.executable, "/tmp/helper");
+    assert_eq!(p.args, ["/tmp/helper", "x"]);
+    assert_eq!(p.parent.map(|p| p.pid), Some(2));
+    let l = ev.lineage.unwrap();
+    assert_eq!(l.chain.len(), 1);
+    assert!(l.tag_origin.is_empty());
+    assert_eq!(l.tags.unwrap_or_default(), []);
+    // Any other parent the cache does not hold stays unnamed.
+    let ev = observe(
+        &mut c,
+        raw_exec(42, 77, 420, 0, 0, "/bin/x", &["x"]),
+        &*clock,
+    );
+    assert_eq!(ev.process.unwrap().parent, None);
+}
+
 /// N1: pid 500 execs and exits; the pid is then reused by a subshell that
 /// never execs (invisible to the cache), whose child execs. The child was
 /// forked after the old entity exited, so it must not link to it.

@@ -7,6 +7,7 @@ use serde_json::Value;
 use trueroot_events::{EntityId, Event};
 
 use super::engine::Lookup;
+use crate::entity::KTHREADD_PID;
 
 /// The Sigma fields the view answers. A rule reading any other field is
 /// unsupported. `Tags` is trueroot's own: the exec's lineage tags by their
@@ -137,7 +138,8 @@ pub struct Built {
 
 /// The view of exec event `e`. Parent fields come only from `parents`; an
 /// event that names a parent the table does not hold leaves them absent and
-/// sets `parent_miss`. An event with no process gives an empty view.
+/// sets `parent_miss`, unless that is kthreadd, which never exec'd. An event
+/// with no process gives an empty view.
 pub fn build(e: &Event, parents: &Parents, users: &Users) -> Built {
     let mut fields = Vec::with_capacity(SUPPORTED.len());
     let mut parent_miss = false;
@@ -152,7 +154,7 @@ pub fn build(e: &Event, parents: &Parents, users: &Users) -> Built {
                     fields.push(("ParentImage", Value::String(exe.to_owned())));
                     fields.push(("ParentCommandLine", Value::String(cmdline.to_owned())));
                 }
-                None => parent_miss = true,
+                None => parent_miss = parent.pid != KTHREADD_PID,
             }
         }
     }
@@ -267,6 +269,15 @@ mod tests {
         assert!(b.view.values("ParentImage").is_empty());
         assert!(b.view.values("ParentCommandLine").is_empty());
         assert!(b.parent_miss);
+    }
+
+    /// kthreadd is never in the table: it never exec'd.
+    #[test]
+    fn a_kernel_parent_is_not_a_miss() {
+        let child = exec(11, Some(2), "/tmp/helper", &["/tmp/helper"], "0");
+        let b = view_of(&child);
+        assert!(b.view.values("ParentImage").is_empty());
+        assert!(!b.parent_miss);
     }
 
     #[test]
