@@ -105,7 +105,7 @@ const USAGE: &str = "usage: trueroot-vmtest run <scenario|all> --distro <leg> [-
                      trueroot-vmtest helper bpf-obj-get <path> [rdwr|rdonly|wronly]\n       \
                      trueroot-vmtest helper bpf-obj-get-own <rdwr|rdonly|wronly>\n       \
                      trueroot-vmtest helper bpf-walk <prog|map|link>\n       \
-                     trueroot-vmtest helper bpf-fds-by-id <prog|link> <id>...\n       \
+                     trueroot-vmtest helper bpf-fds-by-id <prog|link|map> <id>...\n       \
                      trueroot-vmtest helper bpf-prog-load <kprobe|kprobe-probe|kprobe-named|kprobe-16|socket|...>\n       \
                      trueroot-vmtest helper open-repeat <path> <n> <pause_s>\n       \
                      trueroot-vmtest helper finit-module <path>\n       \
@@ -589,12 +589,13 @@ fn bpf_walk(what: &str) -> std::io::Result<()> {
     }
 }
 
-/// Opens each program or link of `ids` by id and prints one `<id>=ok` or
+/// Opens each program, link or map of `ids` by id and prints one `<id>=ok` or
 /// `<id>=<errno>` for each, on one line.
 fn bpf_fds_by_id(what: &str, ids: &[String]) -> ExitCode {
     let cmd = match what {
         "prog" => 13,
         "link" => 30,
+        "map" => BPF_MAP_GET_FD_BY_ID,
         _ => return usage(),
     };
     let mut out = Vec::new();

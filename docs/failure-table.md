@@ -222,7 +222,8 @@ and kernel-code hooks are not attached (`self_protection.state` is `off` with
 the reason); the file class still reports through the inode twins. At T2 it is
 `enforce` or `audit`, or `partial`, with the reason and `degraded` coverage,
 when the by-id guard does not know all of trueroot's own objects. A restart keeps that guard complete
-(`selfprot_own_ids_after_restarts`). Any
+(`selfprot_own_ids_after_restarts`), and its new maps and links are guarded
+from the start (`selfprot_new_objects_while_seeding`). Any
 lineage, tagged or not, is refused a signal that the kernel would send the
 daemon for a file (`F_SETOWN` with `O_ASYNC`; `file_send_sigiotask`;
 `kernel_sent_signal_refused`): the kernel does not say who asked for it, and

@@ -1642,13 +1642,25 @@ have denied".
   group. Those resolved on the build host (7.3.7).
 
 - **trueroot's own BPF objects are guarded by id once the daemon has
-  written their ids** into `SELF_IDS`, right after it attached the hooks. In
-  the moments before, a tagged process can get its new maps, programs and
-  links by id. The links of the daemon before it keep their ids there until
+  written their ids** into `SELF_IDS`: those of its maps before it attaches
+  anything, of each link right after it is attached, of the four core
+  programs before seeding, and of its other programs once every hook is
+  attached. The links of the daemon before it keep their ids there until
   the kernel has freed them, for at most 2 s; its programs do not, since a
   program's fd detaches nothing. The map has room for 256 ids. If one does
   not fit or cannot be read, the log names it, `self_protection.state` is
   `partial` with the reason, and coverage reads `degraded`.
+  - At a restart the programs of the daemon before it refuse a tagged
+    process by these ids. At a first start nothing does until the
+    self-protection hooks are attached, after seeding.
+  - An object is not guarded in the moment between its creation and the
+    write of its id.
+  - After seeding, until every hook is attached (1 to 6 s in our VM runs),
+    the new programs outside the core group are not guarded, nor are old
+    programs whose place in the map the new ids took. With the most hooks
+    that includes the core programs at the very end. All links and maps are.
+  - If the daemon dies in that time, those old programs stay without their
+    ids until the next complete start. The links and maps keep theirs.
   - `trueroot status` prints that reason but still exits 0, so `install.sh`
     accepts such a daemon. A script must read
     `status.self_protection.state` from `trueroot status --json`.
@@ -1658,7 +1670,10 @@ have denied".
     killed or crashed while it still kept the rows of the old links, there are
     too few on every distro (computed, not run): rc.3 then leaves some or all
     of its programs and links unguarded at every start until the reboot, and
-    its state still says `enforce`. Also, a map of the newer version stays
+    its state still says `enforce`. The same can happen after a crash while
+    rc.4 attached its hooks, if that start had also replaced a map, as after
+    a change of `ringbuf_bytes`: with 48 hooks one id too many (computed),
+    and one more for a map that rc.3 replaces again. Also, a map of the newer version stays
     pinned until the reboot.
 
 - **The bpffs holding the pins: its own mounts only, not yet run on any
