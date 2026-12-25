@@ -636,7 +636,11 @@ lines (`lineage.burst`). It never denies.
     check` and the log name both classes and the first such symlink; coverage
     does not change. A symlinked directory is judged by the class that holds
     what is in the directory it leads to.
-  - Two paths of the same kind cancel out: the file is in neither class.
+  - Of two paths through symlinks, one whose symlinks are all by the owner of
+    what it leads to is better than one with a symlink of someone else,
+    unless only root can change what is at that place. The class that listed
+    the other one does not get the file, as above.
+  - Two paths that are equally good cancel out: the file is in neither class.
   - If one of the classes that lost a file has a deny rule, coverage has the
     tamper kind `object_in_two_classes` and `status` is `degraded`. Treat it
     as a finding.
@@ -644,7 +648,15 @@ lines (`lineage.burst`). It never denies.
     alias has it) in a class over a directory, so that the making of one is
     recorded, and keep `fs.protected_hardlinks = 1`, the default of the
     common distributions: users can then hard-link only files they own or can
-    write.
+    write. A symlink that others make to a second name of a file, outside
+    the class, can give the file to the symlink's class.
+  - `exclude` goes by name. A file with a matching name in a directory of the
+    class is taken out, also if someone else made that name or a symlink to
+    that directory. It can then be in no class at all, also where a directory
+    entry or `names` of another class would cover it. Of a file with more
+    than one hard link one name per home is looked at, so the order of the
+    paths can decide. List a file that has to stay guarded by its path: such
+    an entry goes before any `exclude`.
   - List `file_open` or `inode_link` in a class over directories that users
     can write.
   - A very long symlink is not judged by its owner: the file goes to any
@@ -653,7 +665,8 @@ lines (`lineage.burst`). It never denies.
     `names`.
   - If a protected directory in a home, such as `~/.ssh`, is itself a symlink,
     list the directory it leads to as well; `policy check` and the log name
-    it.
+    it. Without that entry a symlink of someone else to a single file in the
+    directory gives that file to the symlink's class.
   - For files below a bind mount, list the mounted directory itself or one
     below it. The kernel goes on from there in the mount's source, not in the
     directories above the mount point.
