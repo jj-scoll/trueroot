@@ -524,7 +524,7 @@ fn first<K: Ord + Clone>(claims: Vec<Claim<K>>, max: usize) -> Vec<Claim<K>> {
 }
 
 /// One class for each object: of those with a path that stays, the one with
-/// the best route; none if two have it.
+/// the best one; none if two have it.
 fn settle<K: Ord + Clone>(claims: &[Claim<K>]) -> Rows<K> {
     let mut objects: BTreeMap<K, BTreeMap<u32, Vec<Claim<K>>>> = BTreeMap::new();
     for c in claims {
@@ -534,8 +534,8 @@ fn settle<K: Ord + Clone>(claims: &[Claim<K>]) -> Rows<K> {
     let mut out = Rows::new();
     for (key, mut classes) in objects {
         classes.retain(|_, claims| best(claims).1);
-        let route = classes.values().map(|claims| best(claims).0).max();
-        classes.retain(|_, claims| Some(best(claims).0) == route);
+        let grade = classes.values().map(|claims| best(claims)).max();
+        classes.retain(|_, claims| Some(best(claims)) == grade);
         if classes.len() == 1 {
             out.extend(classes.into_values().map(|claims| (key.clone(), claims)));
         }
@@ -1045,37 +1045,44 @@ impl Case {
     /// `by`, is in another class now. All need a link of [`OTHER`] to it, or
     /// to a directory between it and `by`, and concern only what the class had
     /// by a link itself, or a directory with no guard on reads where that link
-    /// is beside what it leads to.
+    /// is beside what it leads to. A link to the same thing as the class's own
+    /// has to be as good.
     fn permitted(&self, on: &Object, cid: u32, by: Option<InodeKey>, was: &Now, is: &Now) -> bool {
+        let had = match (by, on) {
+            (Some(by), _) => best(&was.slow.dirs[&by]),
+            (None, Object::File(key, _)) => best(&was.slow.objs[key]),
+            (None, Object::New(name, dirs)) => best(&was.slow.names[&(dirs[0], name.clone())]),
+        };
         let links = |cid2: u32, found: &Found, grade: (Route, bool, bool)| {
             cid2 != cid && grade.0 == Route::Link && grade.1 && self.is_others(found)
         };
+        // Only the object that gave the class its guard is contested.
+        let as_good = |grade, itself: bool| !itself || had.0 != Route::Link || grade >= had;
         let to_it: Vec<&Found> = match on {
             Object::File(key, _) => {
                 let claims = is.slow.file_claims.iter().filter(|c| c.key == *key);
                 let claims = claims.filter(|c| links(c.cid, &c.found, c.grade));
+                let claims = claims.filter(|c| as_good(c.grade, by.is_none()));
                 claims.map(|c| &c.found).collect()
             }
             Object::New(name, dirs) => {
                 let claims = is.slow.name_claims.iter();
                 let claims = claims.filter(|c| c.key.0 == dirs[0] && c.key.1 == *name);
                 let claims = claims.filter(|c| links(c.cid, &c.found, c.grade));
+                let claims = claims.filter(|c| as_good(c.grade, by.is_none()));
                 claims.map(|c| &c.found).collect()
             }
         };
         let Some(by) = by else {
-            let route = match on {
-                Object::File(key, _) => best(&was.slow.objs[key]).0,
-                Object::New(name, dirs) => best(&was.slow.names[&(dirs[0], name.clone())]).0,
-            };
-            return route == Route::Link && !to_it.is_empty();
+            return had.0 == Route::Link && !to_it.is_empty();
         };
         let between = on.dirs().iter().take_while(|k| **k != by).chain([&by]);
         let between: BTreeSet<_> = between.collect();
         let above = is.slow.dir_claims.iter();
         let above = above.filter(|c| between.contains(&c.key) && links(c.cid, &c.found, c.grade));
+        let above = above.filter(|c| as_good(c.grade, c.key == by));
         let above: Vec<_> = above.map(|c| &c.found).collect();
-        if best(&was.slow.dirs[&by]).0 == Route::Link {
+        if had.0 == Route::Link {
             return !(to_it.is_empty() && above.is_empty());
         }
         let hooks = classes(&self.policy)[cid as usize - 1].hook_set();
@@ -1162,8 +1169,10 @@ impl Case {
             if !held {
                 let claims = claims.iter().filter(|c| c.key == *key);
                 let (stay, give_way): (Vec<_>, Vec<_>) = claims.partition(|c| c.grade.1);
-                let classes: BTreeSet<_> = stay.iter().map(|c| c.cid).collect();
-                let alike = classes.len() > 1 && stay.iter().all(|c| c.grade.0 == Route::Link);
+                let grade = stay.iter().map(|c| c.grade).max();
+                let first = stay.iter().filter(|c| Some(c.grade) == grade);
+                let classes: BTreeSet<_> = first.map(|c| c.cid).collect();
+                let alike = classes.len() > 1 && grade.is_some_and(|g| g.0 == Route::Link);
                 if alike || stay.is_empty() && !give_way.is_empty() {
                     continue;
                 }
@@ -1444,4 +1453,81 @@ fn a_directory_linked_by_others_excludes_no_second_name() {
     assert_eq!(row(&tree), None);
     tree.link(link, &second, OTHER);
     assert_eq!(row(&tree), None);
+}
+
+/// Of two links to one object, the one by its owner decides: with the shipped
+/// policy and a home whose dotfiles are links, for a directory and a file.
+#[test]
+fn a_link_of_others_does_not_undo_the_owners() {
+    let shipped = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../trueroot/assets/policy.toml"
+    );
+    let mut tree = Tree::new();
+    let (home, web) = (tree.top().join("home/v"), tree.top().join("srv/z"));
+    let (dir, npmrc) = (home.join("dotfiles/ssh"), home.join("dotfiles/npmrc"));
+    fs::create_dir_all(&dir).unwrap();
+    tree.add(home.join("dotfiles"), true, V);
+    tree.add(dir.clone(), true, V);
+    let key = dir.join("id_ed25519");
+    for file in [&key, &npmrc] {
+        fs::write(file, "").unwrap();
+        tree.add(file.clone(), false, V);
+    }
+    tree.link(home.join(".ssh"), &dir, V);
+    tree.link(home.join(".npmrc"), &npmrc, V);
+    let src = fs::read_to_string(shipped).unwrap();
+    let src = src.replace("/var/www/html", web.to_str().unwrap());
+    let policy = crate::parse(&src).unwrap();
+    let guards = |tree: &Tree| {
+        let c = compile_to(&policy, &tree.resolver(), &SelfPaths::default(), WHOLE).unwrap();
+        let rows = Compiled::of_policy(&c);
+        [&key, &npmrc].map(|file| {
+            let up = file.ancestors().take(5);
+            let up: Vec<_> = up.map(|p| fsid::inode_key_for(p).unwrap()).collect();
+            let guard = rows.guard(&Object::File(up[0], up[1..].to_vec()));
+            guard.and_then(|(cid, _)| c.class_name(cid).map(String::from))
+        })
+    };
+    let own = ["cred.ssh", "cred.tokens"].map(|id| Some(id.to_string()));
+    assert_eq!(guards(&tree), own);
+    tree.link(web.join("uploads"), &dir, OTHER);
+    assert_eq!(guards(&tree), own);
+    tree.link(web.join(".env"), &npmrc, OTHER);
+    assert_eq!(guards(&tree), own);
+}
+
+/// Nor where the class of the file's directory excludes the file.
+#[test]
+fn a_link_of_others_does_not_undo_the_owners_to_an_excluded_file() {
+    let mut tree = Tree::new();
+    let dir = tree.top().join("srv/v/keys");
+    let file = dir.join("x.pub");
+    fs::create_dir(&dir).unwrap();
+    tree.add(dir, true, V);
+    fs::write(&file, "").unwrap();
+    tree.add(file.clone(), false, V);
+    tree.link(tree.top().join("srv/v/.env"), &file, V);
+    let class = |id: &str, path: &str, exclude: &str| {
+        let top = tree.top().display();
+        format!(
+            "[[object_class]]\nid = \"{id}\"\nhooks = [\"file_open\"]\n\
+             paths = [\"{top}/srv/{path}\"]\nexclude = [{exclude}]\n"
+        )
+    };
+    let src = [
+        class("a", "v/keys/", "\"*.pub\""),
+        class("b", "*/.env", ""),
+        class("c", "*/f", ""),
+    ];
+    let policy = crate::parse(&format!("version = 2\n{}", src.concat())).unwrap();
+    let key = fsid::inode_key_for(&file).unwrap();
+    let row = |tree: &Tree| {
+        let c = compile_to(&policy, &tree.resolver(), &SelfPaths::default(), WHOLE);
+        let rows = c.unwrap().obj_class;
+        rows.iter().find(|e| e.0 == key).map(|e| e.1)
+    };
+    assert_eq!(row(&tree), Some(2));
+    tree.link(tree.top().join("srv/a/f"), &file, OTHER);
+    assert_eq!(row(&tree), Some(2));
 }

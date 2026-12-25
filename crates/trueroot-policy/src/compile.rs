@@ -1274,10 +1274,11 @@ impl<'a, K: Ord + Copy, V: Ord + Copy> Claims<'a, K, V> {
         }
     }
 
-    /// The class with the best [`Route`] to a key gets it. When two have it,
-    /// no class does: what they reach it by does not say which is right. A row
-    /// all of whose paths give way to a directory of another class takes no
-    /// part: the kernel would look at it before the directory.
+    /// The class with the best [`Grade`] for a key gets it, so of two links the
+    /// one by the owner of what they lead to. When two have it, no class does:
+    /// what they reach it by does not say which is right. A row all of whose
+    /// paths give way to a directory of another class takes no part: the
+    /// kernel would look at it before the directory.
     fn settle(self) -> Settled<'a, K, V> {
         let mut out = Settled {
             owner: BTreeMap::new(),
@@ -1287,9 +1288,9 @@ impl<'a, K: Ord + Copy, V: Ord + Copy> Claims<'a, K, V> {
         for (key, rows) in self.rows {
             let (mut rows, gone): (Vec<_>, Vec<_>) =
                 rows.into_iter().partition(|r| r.best().grade.stays);
-            let route = |r: &Row<'_, V>| r.found().route;
-            let best = rows.iter().map(route).max();
-            let mut with_best = (0..rows.len()).filter(|&i| Some(route(&rows[i])) == best);
+            let grade = |r: &Row<'_, V>| r.best().grade;
+            let best = rows.iter().map(grade).max();
+            let mut with_best = (0..rows.len()).filter(|&i| Some(grade(&rows[i])) == best);
             let mut owner = None;
             if let (Some(i), None) = (with_best.next(), with_best.next()) {
                 let row = rows.remove(i);
@@ -1567,14 +1568,15 @@ impl Entries {
 /// `LAUNCH_PARENTS_MAX` executables are an error here, for the same reason.
 /// `OBJ_CLASS` holds one class per inode. One that two classes resolve to goes
 /// to the class with the better [`Route`] to it, so that a link others than
-/// root can make takes nothing out of the class whose own path holds it. The
+/// root can make takes nothing out of the class whose own path holds it. Of
+/// two such links, one by the owner of what it leads to is the better. The
 /// other class reports [`Warning::KeptByOtherClass`]. It does so too where
 /// such a link leads to what a directory of another class covers. The link's
 /// class keeps that only if others than root can change it, the directory's
 /// class does not list `file_open`, and either that class covers the link too
 /// or the link is by the owner of what it leads to and the class does not
-/// list `inode_link`; it reports [`Warning::TakenByLink`]. Two classes with the
-/// same route both lose the inode, with [`Warning::ObjectInTwoClasses`]:
+/// list `inode_link`; it reports [`Warning::TakenByLink`]. Two classes with
+/// equally good paths both lose the inode, with [`Warning::ObjectInTwoClasses`]:
 /// picking one would let a hard link downgrade a file's protection, and failing
 /// the whole policy would let any user void it. The same inode reached twice
 /// within one class (hard links, overlapping globs) is kept once. Directories
