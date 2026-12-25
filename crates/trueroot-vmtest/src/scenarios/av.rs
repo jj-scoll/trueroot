@@ -364,6 +364,19 @@ fn scanner_worker_crash_is_unscanned(ctx: &Ctx) -> Result<()> {
     // The crashes can be over within one heartbeat; the next one must come.
     let later = beat_after(ctx, beat)?;
 
+    let down = scanner_down_without_rules(ctx, &d, later);
+    drop(d);
+    // The manifest still names the deleted files: with this store no later
+    // daemon in the same VM could start a worker.
+    remove_tree(&Path::new(STATE_DIR).join("sigs"))?;
+    down?;
+    fresh()
+}
+
+/// The last part of [`scanner_worker_crash_is_unscanned`]. Deletes the rule
+/// files; the caller clears the rest of the store. `beat` is the last
+/// heartbeat seen.
+fn scanner_down_without_rules(ctx: &Ctx, d: &DaemonGuard, beat: u64) -> Result<()> {
     // No worker can start any more: the rule files are gone and the workers
     // are dead. A scan is what notices a dead worker, so ask for some.
     for entry in fs::read_dir(Path::new(STATE_DIR).join("sigs"))? {
@@ -395,9 +408,8 @@ fn scanner_worker_crash_is_unscanned(ctx: &Ctx) -> Result<()> {
         ensure!(Instant::now() < deadline, "no degraded coverage while down");
         sleep(Duration::from_millis(100));
     }
-    beat_after(ctx, later)?;
-    drop(d);
-    fresh()
+    beat_after(ctx, beat)?;
+    Ok(())
 }
 
 fn av_oversize_is_skipped_not_clean(ctx: &Ctx) -> Result<()> {
