@@ -700,13 +700,18 @@ const LINKS_FILES: &[(&str, bool)] = &[
     ("owner/private/twice", true),
     // In no home, by a link of the owner's.
     ("site/shared/.env", true),
+    // In no directory of a class, by a link of the owner's.
+    ("owner/linked", true),
     // Excluded, and in no class.
     ("owner/private/list.pub", false),
     ("owner/plain", false),
 ];
 
-/// The owner's link, below [`LINKS`], and what it leads to.
-const LINKS_OWN: (&str, &str) = ("site/.env", "site/shared/.env");
+/// The owner's links, below [`LINKS`], and what they lead to.
+const LINKS_OWN: &[(&str, &str)] = &[
+    ("site/.env", "site/shared/.env"),
+    ("owner/notes/linked", "owner/linked"),
+];
 
 /// The owner's second name for a file, below [`LINKS`], and the first.
 const LINKS_TWICE: (&str, &str) = ("owner/spare/twice", "owner/private/twice");
@@ -722,6 +727,8 @@ const LINKS_SYMBOLIC: &[(&str, &str)] = &[
 ];
 /// The directory of the second name, for a class that excludes that name.
 const LINKS_DIRECTORY: (&str, &str) = ("other/mounts/spare", "owner/spare");
+/// For another class, to a file that the owner's link leads to as well.
+const LINKS_SECOND: (&str, &str) = ("other/drop/linked", "owner/linked");
 const LINKS_HARD: (&str, &str) = ("other/drop/key", "held/key");
 
 /// `fs.protected_hardlinks`, off until this is dropped.
@@ -784,9 +791,10 @@ fn links_loads(ctx: &Ctx, owner: (u32, u32), other: (u32, u32)) -> Result<()> {
         fs::set_permissions(at(file), fs::Permissions::from_mode(0o600))?;
         chown(at(file), Some(owner.0), Some(owner.1))?;
     }
-    let (own, to) = LINKS_OWN;
-    symlink(at(to), at(own))?;
-    lchown(at(own), Some(owner.0), Some(owner.1))?;
+    for (own, to) in LINKS_OWN {
+        symlink(at(to), at(own))?;
+        lchown(at(own), Some(owner.0), Some(owner.1))?;
+    }
     let (second, first) = LINKS_TWICE;
     fs::hard_link(at(first), at(second))?;
 
@@ -795,7 +803,11 @@ fn links_loads(ctx: &Ctx, owner: (u32, u32), other: (u32, u32)) -> Result<()> {
     links_guarded(ctx, "before the links", g, false)?;
 
     let mut script = "set -e".to_owned();
-    let symbolic = || LINKS_SYMBOLIC.iter().chain([&LINKS_DIRECTORY]);
+    let symbolic = || {
+        LINKS_SYMBOLIC
+            .iter()
+            .chain([&LINKS_DIRECTORY, &LINKS_SECOND])
+    };
     for (link, to) in symbolic() {
         script += &format!("; ln -s {} {}", at(to), at(link));
     }
@@ -866,7 +878,7 @@ fn links_guarded(ctx: &Ctx, when: &str, g: u64, linked: bool) -> Result<()> {
     let policy = ctx.status_json()?["policy"].take();
     let error = policy["last_error"].as_str().unwrap_or_default();
     println!("{when}: policy {policy}");
-    let kept = "object_class \"links-drop\": 3 path(s) that not only root can change lead to \
+    let kept = "object_class \"links-drop\": 4 path(s) that not only root can change lead to \
                 what object_class \"links-private\" guards";
     let reported = if linked {
         error.contains(kept)
@@ -2218,8 +2230,9 @@ mod tests {
     use super::*;
 
     /// What `links_of_others_change_no_class` expects, without the kernel, a
-    /// second user, and two of the links: the hard link needs a directory of
-    /// root's, and `exclude` tells the link to a directory from the owner's.
+    /// second user, and three of the links: the hard link needs a directory of
+    /// root's, and for the links to a directory and to `owner/linked` it
+    /// matters whose they are.
     #[test]
     fn links_policy_holds_the_same_files_with_and_without_links() {
         let t = tempfile::tempdir().unwrap();
@@ -2235,7 +2248,9 @@ mod tests {
         for (file, _) in LINKS_FILES {
             fs::write(at(file), "").unwrap();
         }
-        std::os::unix::fs::symlink(at(LINKS_OWN.1), at(LINKS_OWN.0)).unwrap();
+        for (link, to) in LINKS_OWN {
+            std::os::unix::fs::symlink(at(to), at(link)).unwrap();
+        }
         fs::hard_link(at(LINKS_TWICE.1), at(LINKS_TWICE.0)).unwrap();
         let src = LINKS_POLICY.replace(LINKS, t.path().to_str().unwrap());
         let key = |path: &Path| fsid::inode_key_for(path).unwrap();
