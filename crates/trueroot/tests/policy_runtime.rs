@@ -1,9 +1,17 @@
 //! `PolicyRuntime` (start, `reload_pending`, the coverage hand-off) over the
 //! in-memory backend and a temp state dir.
 
+use std::ffi::CString;
 use std::fs;
+use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::thread;
+use std::time::Duration;
 
+use trueroot::config::Config;
+use trueroot::daemon::start_runtime;
 use trueroot::policy_maps::{
     ACTIVE, MemBackend, MemSet, PENDING, PolicyNames, PolicyRuntime, REJECTED, SHIPPED,
     compile_source, object_coverage, policy_dir,
@@ -52,8 +60,53 @@ fn start_without_active_toml_uses_the_shipped_policy() {
     rt.start();
     let st = rt.status().lock().unwrap().clone();
     assert_eq!((st.generation, st.last_error), (1, None));
+    assert_eq!(st.rejected, Some(false));
     assert!(names.get(1).is_some(), "names published for generation 1");
     assert_eq!(rt.object_coverage(), coverage_of(SHIPPED).as_slice());
+}
+
+/// `packaging/install.sh` looks for this text.
+#[test]
+fn a_policy_that_does_not_fit_the_kernel_maps_is_rejected() {
+    let t = tempfile::tempdir().unwrap();
+    write(t.path(), ACTIVE, SHIPPED);
+    let full = MemBackend {
+        capacity: Some(0),
+        ..Default::default()
+    };
+    let mut rt = PolicyRuntime::new(full, PolicyNames::default(), t.path(), KEY);
+    rt.start();
+    let st = rt.status().lock().unwrap().clone();
+    assert_eq!(st.rejected, Some(true));
+    let err = st.last_error.unwrap();
+    assert!(
+        err.contains("active.toml: policy map insert failed"),
+        "{err}"
+    );
+
+    // The same found by the compiler: more suffixes than `NAMED` has room for.
+    let mut src = "version = 2\n".to_owned();
+    for i in 0..100 {
+        let suffixes = [0, 1, 2, 3, 4, 5]
+            .map(|s| format!("\".s{i}x{s}\""))
+            .join(", ");
+        src += &format!(
+            "[[object_class]]\nid = \"c{i}\"\nhooks = [\"namespace\"]\n\
+             paths = [\"/nonexistent-trueroot-test\"]\nsuffixes = [{suffixes}]\n"
+        );
+    }
+    write(t.path(), ACTIVE, &src);
+    let (mut rt, _) = runtime(t.path());
+    rt.start();
+    let st = rt.status().lock().unwrap().clone();
+    assert_eq!((st.generation, st.rejected), (0, Some(true)));
+    let err = st.last_error.unwrap();
+    // 16 rows are kept for trueroot's own files.
+    let max = trueroot_common::NAMED_MAX - 16;
+    let want = format!(
+        "/active.toml: the policy takes 600 rows of the kernel map NAMED, which has room for {max}"
+    );
+    assert!(err.ends_with(&want), "{err}");
 }
 
 #[test]
@@ -64,6 +117,7 @@ fn start_does_not_substitute_the_shipped_policy_for_a_broken_active_toml() {
     rt.start();
     let st = rt.status().lock().unwrap().clone();
     assert_eq!(st.generation, 0, "nothing applied");
+    assert_eq!(st.rejected, Some(true));
     let err = st.last_error.expect("the failure is reported");
     assert!(
         err.contains("active.toml") && err.contains("line 1"),
@@ -104,7 +158,18 @@ fn reload_pending_accepts_to_active_and_rejects_to_rejected() {
     let st = rt.status().lock().unwrap().clone();
     assert_eq!(st.generation, 2);
     assert!(st.last_error.unwrap().contains("pending.toml"));
+    assert_eq!(st.rejected, Some(true));
     assert_eq!(rt.object_coverage(), good_cov.as_slice());
+
+    // The next one that applies clears it.
+    write(t.path(), PENDING, &good);
+    rt.reload_pending();
+    assert_eq!(rt.status().lock().unwrap().rejected, Some(false));
+
+    // One that cannot be read was asked for too.
+    fs::create_dir(dir.join(PENDING)).unwrap();
+    rt.reload_pending();
+    assert_eq!(rt.status().lock().unwrap().rejected, Some(true));
 }
 
 /// G3: a user hard-linking one file into two classes must not leave the
@@ -155,6 +220,7 @@ action = "deny"
     rt.start();
     let st = rt.status().lock().unwrap().clone();
     assert_eq!(st.generation, 1, "the policy applied: {:?}", st.last_error);
+    assert_eq!(st.rejected, Some(false), "in force, but not all of it");
     let err = st.last_error.expect("the collision is reported");
     for want in ["creds", "keys", "netrc", "key"] {
         assert!(err.contains(want), "{want:?} not in {err}");
@@ -358,6 +424,7 @@ fn load_without_a_hash_key_applies_file_rules_and_reports_egress_off() {
         "the file rules applied: {:?}",
         st.last_error
     );
+    assert_eq!(st.rejected, Some(false), "in force, but not all of it");
     assert_eq!(rt.object_coverage(), coverage_of(SHIPPED).as_slice());
     assert!(!names.get(1).unwrap().rule_ids.is_empty());
     let err = st
@@ -387,4 +454,263 @@ fn enforce_egress_in_pending_is_rejected_and_active_kept() {
     assert!(err.contains("K-EG-1"), "{err}");
     // The shipped rule is still the live one.
     assert_eq!(live(&rt).egress_rules[&1].tag_mask, tags::PKG_INSTALL);
+}
+
+// A policy that does not fit the kernel maps.
+
+/// A version 2 class `x` over `paths`, with one enforce rule.
+fn class_x(paths: &str, extra: &str) -> String {
+    format!(
+        "version = 2\n[[object_class]]\nid = \"x\"\nhook = \"file_open\"\n\
+         paths = [{paths}]\n{extra}\n[[rule]]\nid = \"r\"\nobject_class = \"x\"\n\
+         tags = [\"AGENT\"]\naction = \"deny\"\nmode = \"enforce\"\n"
+    )
+}
+
+/// Starts a runtime on `src` with maps that hold `capacity` rows each.
+fn start_with_capacity(state: &Path, src: &str, capacity: usize) -> PolicyRuntime<MemBackend> {
+    write(state, ACTIVE, src);
+    let backend = MemBackend {
+        capacity: Some(capacity),
+        ..MemBackend::default()
+    };
+    let mut rt = PolicyRuntime::new(backend, PolicyNames::default(), state, KEY);
+    rt.start();
+    rt
+}
+
+/// `last_error` and class `x`'s coverage, once a policy has applied.
+fn applied(rt: &PolicyRuntime<MemBackend>) -> (String, ObjectCoverage) {
+    let st = rt.status().lock().unwrap().clone();
+    assert_eq!(st.generation, 1, "not applied: {:?}", st.last_error);
+    let err = st.last_error.expect("what was left out is reported");
+    // `packaging/install.sh` and `trueroot status` look for this text.
+    assert!(
+        err.contains("/active.toml: applied with objects left out: "),
+        "{err}"
+    );
+    (err, rt.object_coverage()[0].clone())
+}
+
+#[test]
+fn excluded_files_that_do_not_fit_are_members() {
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path().join("d");
+    fs::create_dir(&dir).unwrap();
+    for i in 0..4100 {
+        fs::write(dir.join(format!("{i:04}.pub")), "").unwrap();
+    }
+    fs::write(dir.join("listed"), "").unwrap();
+    let d = dir.display();
+    let src = class_x(
+        &format!("\"{d}/\", \"{d}/listed\""),
+        "exclude = [\"*.pub\"]",
+    );
+    let rt = start_with_capacity(t.path(), &src, 4096);
+    let (err, cov) = applied(&rt);
+    assert_eq!(live(&rt).obj_class.len(), 4096);
+    assert!(live(&rt).obj_class.values().any(|&c| c == 1), "listed");
+    assert!(err.contains("5 excluded file(s)"), "{err}");
+    assert!(err.len() < 1000, "one line for all of them: {err}");
+    // More is guarded than the file asks for, not less.
+    assert_eq!(cov.state, trueroot_events::ObjectState::Enforce, "{cov:?}");
+    assert!(cov.reason.contains("5 excluded file(s)"), "{cov:?}");
+}
+
+#[test]
+fn objects_that_do_not_fit_are_left_out_and_reported() {
+    for (what, capacity) in [("OBJ_CLASS", 4096), ("DIR_CLASS", 1024), ("NAMED", 512)] {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("d");
+        fs::create_dir(&root).unwrap();
+        for i in 0..capacity + 4 {
+            let at = root.join(format!("{i:04}"));
+            match what {
+                "OBJ_CLASS" => fs::write(at, "").unwrap(),
+                _ => fs::create_dir(at).unwrap(),
+            }
+        }
+        let paths = match what {
+            "OBJ_CLASS" => format!("\"{}/*\"", root.display()),
+            "DIR_CLASS" => format!("\"{}/*/\"", root.display()),
+            _ => format!("\"{}/*/absent\"", root.display()),
+        };
+        let rt = start_with_capacity(t.path(), &class_x(&paths, ""), capacity);
+        let (err, cov) = applied(&rt);
+        let set = live(&rt);
+        let rows = set.obj_class.len() + set.dir_class.len() + set.named.len();
+        assert_eq!(rows, capacity, "{what}");
+        assert!(
+            err.contains(what) && err.contains("4 object(s)"),
+            "{what}: {err}"
+        );
+        // Not all of the class is guarded, so it cannot read `enforce`.
+        assert_eq!(
+            cov.state,
+            trueroot_events::ObjectState::Audit,
+            "{what}: {cov:?}"
+        );
+        assert!(cov.reason.contains("4 object(s)"), "{what}: {cov:?}");
+    }
+}
+
+// A link others than root can make, to what root's own path covers. `/etc`
+// and `/etc/passwd` are only looked up (every compile reads the latter).
+
+/// Starts a runtime on class `sys` over `sys_paths` and class `<web>` over
+/// `web_paths`, each with an enforce rule.
+fn start_two(
+    state: &Path,
+    web: &str,
+    sys_paths: &str,
+    web_paths: &str,
+) -> PolicyRuntime<MemBackend> {
+    let class = |id: &str, paths: &str| {
+        format!(
+            "[[object_class]]\nid = \"{id}\"\nhooks = [\"file_open\", \"write\"]\n\
+             paths = [{paths}]\n[[rule]]\nid = \"r.{id}\"\nobject_class = \"{id}\"\n\
+             tags = [\"AGENT\"]\naction = \"deny\"\nmode = \"enforce\"\n"
+        )
+    };
+    let src = format!(
+        "version = 2\n{}{}",
+        class("sys", sys_paths),
+        class(web, web_paths)
+    );
+    start_with_capacity(state, &src, 4096)
+}
+
+#[test]
+fn a_link_others_can_make_takes_nothing_out_of_roots_class() {
+    link_takes_nothing("/etc/passwd", "/etc/passwd", false);
+}
+
+#[test]
+fn a_link_others_can_make_takes_no_directory_out_of_roots_class() {
+    link_takes_nothing("/etc/", "/etc", true);
+}
+
+/// Also where root's class names the directory of the file.
+#[test]
+fn a_link_others_can_make_takes_nothing_out_of_roots_directory() {
+    link_takes_nothing("/etc/", "/etc/passwd", false);
+}
+
+/// `sys` is what root's class names, `target` what the link leads to; the
+/// other class names the link, as a directory if `tree`.
+fn link_takes_nothing(sys: &str, target: &str, tree: bool) {
+    use trueroot_events::ObjectState;
+    // Before and after `sys` in id order.
+    for web in ["app", "web"] {
+        let t = tempfile::tempdir().unwrap();
+        let link = t.path().join("link");
+        std::os::unix::fs::symlink(target, &link).unwrap();
+        let at = format!("\"{}{}\"", link.display(), if tree { "/" } else { "" });
+        let rt = start_two(t.path(), web, &format!("{sys:?}"), &at);
+        let what = format!("{sys} with a link to {target} in {web}");
+        let st = rt.status().lock().unwrap().clone();
+        assert_eq!(st.generation, 1, "{what}: {:?}", st.last_error);
+
+        let sys_id = if web < "sys" { 2 } else { 1 };
+        let key = trueroot_common::fsid::inode_key_for(Path::new(target)).unwrap();
+        let set = live(&rt);
+        let file = set.obj_class.get(&key).copied();
+        let dir = |p: &str| {
+            let key = trueroot_common::fsid::inode_key_for(Path::new(p)).unwrap();
+            set.dir_class.get(&key).map(|d| d.class_id)
+        };
+        // As the kernel looks: the file's own row, then its directory's.
+        let got = if tree {
+            dir("/etc")
+        } else {
+            file.or_else(|| dir("/etc"))
+        };
+        assert_eq!(got, Some(sys_id), "{what}");
+
+        let cov = |id: &str| {
+            let all = rt.object_coverage();
+            all.iter().find(|c| c.class == id).cloned().unwrap()
+        };
+        assert_eq!(cov("sys").state, ObjectState::Enforce, "{what}");
+        // The other class lost its object, and says so.
+        let link = link.display().to_string();
+        assert_ne!(cov(web).state, ObjectState::Enforce, "{what}");
+        assert!(cov(web).reason.contains(&link), "{what}: {:?}", cov(web));
+        assert!(st.last_error.is_some_and(|e| e.contains(&link)), "{what}");
+        assert!(st.collision, "{what}: reported as tamper");
+    }
+}
+
+/// The same with the shipped policy: `.env` in the document root, linked to
+/// a file of `persist.privilege`.
+#[test]
+fn a_link_in_the_document_root_takes_nothing_out_of_a_shipped_class() {
+    let t = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink("/etc/passwd", t.path().join(".env")).unwrap();
+    let roots = format!("roots = [\"{}\"]", t.path().display());
+    let src = SHIPPED.replace("roots = [\"/var/www/html\"]", &roots);
+    assert_ne!(src, SHIPPED);
+    let (_, c) = compile_source(&src, &Default::default()).unwrap();
+    let key = trueroot_common::fsid::inode_key_for(Path::new("/etc/passwd")).unwrap();
+    let class = c.obj_class.iter().find(|(k, _)| *k == key).map(|e| e.1);
+    assert_eq!(
+        class.and_then(|id| c.class_name(id)),
+        Some("persist.privilege")
+    );
+}
+
+/// A decoy that audits nothing is reported; the policy is in force.
+#[test]
+fn a_decoy_that_is_left_out_is_reported() {
+    let t = tempfile::tempdir().unwrap();
+    let file = t.path().join("elsewhere");
+    fs::write(&file, "").unwrap();
+    let src = format!(
+        "{}[[rule]]\nid = \"decoy\"\nobject_class = \"x\"\nuntagged_paths = [{file:?}]\n\
+         action = \"deny\"\n",
+        class_x("\"/nonexistent-trueroot-test/\"", "")
+    );
+    let (err, _) = applied(&start_with_capacity(t.path(), &src, 4096));
+    assert!(err.contains("untagged_paths entry"), "{err}");
+}
+
+/// As the daemon starts it. The policy file is a pipe that gets its text with
+/// the second beat, so the start ends well only if the heartbeat goes on
+/// meanwhile.
+#[test]
+fn a_start_that_takes_long_keeps_the_heartbeat() {
+    let t = tempfile::tempdir().unwrap();
+    let dir = policy_dir(t.path());
+    fs::create_dir_all(&dir).unwrap();
+    let active = dir.join(ACTIVE);
+    let c = CString::new(active.as_os_str().as_bytes()).unwrap();
+    // SAFETY: `c` is NUL-terminated and outlives the call.
+    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+    let src = class_x("\"/nothing/here\"", "");
+    let cfg = Config {
+        state_dir: t.path().into(),
+        ..Config::default()
+    };
+    let beats = AtomicU32::new(0);
+    let (started, waiting) = mpsc::channel::<()>();
+    let rt = thread::scope(|s| {
+        let active = &active;
+        s.spawn(move || {
+            // Ends a start without beats, which would wait for ever.
+            if waiting.recv_timeout(Duration::from_secs(20)) == Err(RecvTimeoutError::Timeout) {
+                fs::write(active, "no beats").unwrap();
+            }
+        });
+        let beat = || {
+            if beats.fetch_add(1, Ordering::Relaxed) == 1 {
+                fs::write(active, &src).unwrap();
+            }
+        };
+        let (backend, names) = (MemBackend::default(), PolicyNames::default());
+        let rt = start_runtime(backend, &cfg, &t.path().join("config"), &names, KEY, beat);
+        drop(started);
+        rt
+    });
+    let st = rt.status().lock().unwrap().clone();
+    assert_eq!(st.generation, 1, "{:?}", st.last_error);
 }

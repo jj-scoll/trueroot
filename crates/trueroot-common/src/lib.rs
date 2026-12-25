@@ -467,7 +467,10 @@ pub mod xcount {
     pub const EXEC_OK: u32 = 0;
     /// Times the `sched_process_exec` tracepoint program ran.
     pub const EXEC_TP: u32 = 1;
-    // 2..=7 are reserved for the fork and exit pairs.
+    /// Execs the recovery program recorded in place of the
+    /// `sched_process_exec` program, which had not run for them.
+    pub const EXEC_RECOVERED: u32 = 2;
+    // 3..=7 are reserved for the fork and exit pairs.
     pub const LEN: u32 = 8;
 }
 
@@ -511,6 +514,8 @@ pub mod maps {
     pub const OPENERS_B: &str = "OPENERS_B";
     /// Per-CPU scratch for the exec program's argv walk (kernel-only value).
     pub const ARGV_WORK: &str = "ARGV_WORK";
+    /// `ARGV_WORK` for the program that records a skipped exec.
+    pub const RECOVER_WORK: &str = "RECOVER_WORK";
 
     // W1. Names only: the eBPF object does not declare these maps yet, and
     // `ALL` must equal the object's maps (`object_declares_every_contract_map`
@@ -641,6 +646,7 @@ pub mod maps {
         OPENERS_A,
         OPENERS_B,
         ARGV_WORK,
+        RECOVER_WORK,
         NET_STATS,
         NET_CTL,
         NET_FLOWS,
@@ -844,6 +850,12 @@ pub const DIR_WALK_DEPTH: u32 = 4;
 /// parents": an existing file a class's `exclude` matched.
 pub const CLASS_EXCLUDED: u32 = u32::MAX;
 
+/// The class of a file the kernel holds without its place in the tree: it
+/// was opened by handle (`open_by_handle_at`) while no name of it was
+/// cached, so its dentry is its own parent and has no name. No directory or
+/// name entry can match it. The daemon's policy has one built-in rule on it.
+pub const CLASS_UNPLACED: u32 = u32::MAX - 1;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub struct SessionRef {
@@ -938,6 +950,13 @@ impl UnitKey {
         Some(k)
     }
 }
+
+/// Capacities of the `OBJ_CLASS_*`, `DIR_CLASS_*`, `RULES_*` and `OPENERS_*`
+/// maps, which `compile` keeps a policy to.
+pub const OBJ_CLASS_MAX: usize = 4096;
+pub const DIR_CLASS_MAX: usize = 1024;
+pub const RULES_MAX: usize = 1024;
+pub const OPENERS_MAX: usize = 1024;
 
 /// Capacity of each `NAMED_*` map: `(directory, name)` rows for files a
 /// class guards before they exist, one per absent name per existing parent
@@ -1230,6 +1249,11 @@ pub struct GuardTest {
     pub seen: u32,
     pub _pad: u32,
 }
+
+/// Rows of `SELF_IDS`. The map is pinned, so another number replaces it at
+/// an upgrade. A restart needs the rows of the new daemon and those of the
+/// old links at once (`trueroot::self_ids`).
+pub const SELF_IDS_ROWS: u32 = 256;
 
 /// `SELF_IDS` key: one of the daemon's own BPF objects.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]

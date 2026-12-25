@@ -101,7 +101,7 @@ fn refresh_after_replace_adds_new_inode_then_removes_old() {
 /// same kernel key for one file (and for a symlink to it).
 #[test]
 fn catalogue_and_policy_keys_agree() {
-    use trueroot_policy::{FsResolver, Resolver};
+    use trueroot_policy::{FsResolver, Hold, Resolver};
     let root = tempfile::tempdir().unwrap();
     let target = root.path().join("opt/agent-real");
     write_exe(&target, "#!/bin/sh\n");
@@ -113,10 +113,10 @@ fn catalogue_and_policy_keys_agree() {
     let pol = FsResolver::new(vec![]).unwrap();
     let link = root.path().join("bin/agent");
     let obj: Vec<InodeKey> = pol
-        .paths(&[link.to_str().unwrap().to_owned()], &[])
+        .paths(&[link.to_str().unwrap().to_owned()], &[], &Hold::first(1))
         .objects
         .into_iter()
-        .map(|(_, k)| k)
+        .map(|f| f.key)
         .collect();
     assert_eq!(cat_keys.len(), 1);
     assert_eq!(obj, cat_keys);

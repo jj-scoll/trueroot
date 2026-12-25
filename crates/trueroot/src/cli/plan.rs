@@ -60,7 +60,7 @@ const LIMITS: [&str; 9] = [
      (dir_walk_truncated is not counted); an inode that was in two classes is flagged only \
      when one of them had a deny rule then.",
     "Counted as loss: a rise in kernel_drops policy_match, seq_gap, scratch_miss, \
-     tgid_map_full or argv_truncated, or in userspace_drops alerts or telemetry (less the \
+     tgid_map_full, argv_truncated or exec_skipped, or in userspace_drops alerts or telemetry (less the \
      exec events detection did not evaluate; it still counts lines the ECS file refused and \
      telemetry a full queue or the store refused, which are no policy match and cannot be \
      told apart; from a daemon without pipeline.queue_dropped_alerts, what a full queue \
@@ -303,6 +303,9 @@ fn incomplete(r: &Replayed, e: &Evidence, days: &[DayScan], unparsed: u64) -> Ve
             c.name,
             match c.name.as_str() {
                 "kernel_drops.seq_gap" => "record(s) the ring buffer reserved and never delivered",
+                "kernel_drops.exec_skipped" =>
+                    "exec(s) the kernel skipped trueroot's exec program for, whose processes may \
+                     have run untagged",
                 "userspace_drops.telemetry" =>
                     "event(s) the daemon dropped, of any kind (ring records the decoder could not \
                      read, telemetry a full queue or the store refused, lines the ECS file \
@@ -323,8 +326,8 @@ fn incomplete(r: &Replayed, e: &Evidence, days: &[DayScan], unparsed: u64) -> Ve
             c.name,
             match c.name.as_str() {
                 "object_in_two_classes" =>
-                    "an inode was in two classes, one with a deny rule, so neither class held \
-                     it and its opens left no record",
+                    "an inode was in two classes, and one with a deny rule did not hold it, \
+                     so its opens left no record of that rule",
                 "ring_gap" => "ring records were reserved and never delivered",
                 "links_removed" | "links_replaced" =>
                     "a hook's link was gone or replaced, so the hook may not have run",
@@ -472,8 +475,10 @@ fn render(r: &Report) -> String {
     let s = &r.replay.skipped;
     let _ = writeln!(
         out,
-        "skipped: {} on trueroot's own files, {} decode problems, {} unreadable",
+        "skipped: {} on trueroot's own files, {} on files opened by handle, {} decode problems, {} \
+         unreadable",
         s.self_class,
+        s.unplaced,
         s.decode_problem,
         s.unreadable + r.scan.unparsed
     );

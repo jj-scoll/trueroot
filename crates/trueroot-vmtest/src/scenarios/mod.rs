@@ -111,9 +111,11 @@ pub fn by_module() -> Vec<(&'static str, &'static [Scenario])> {
         ("net_dns", net_dns::SCENARIOS),
         ("net_egress", net_egress::SCENARIOS),
         ("prevention", prevention::SCENARIOS),
+        ("gaps", prevention::gaps::SCENARIOS),
         ("response", response::SCENARIOS),
         ("web", web::SCENARIOS),
         ("install", install::SCENARIOS),
+        ("install_upgrade", install::upgrade::SCENARIOS),
         ("server_profile", server_profile::SCENARIOS),
         ("kernel_settings", kernel_settings::SCENARIOS),
         ("bundle", bundle::SCENARIOS),
@@ -123,9 +125,18 @@ pub fn by_module() -> Vec<(&'static str, &'static [Scenario])> {
 }
 
 /// Scenarios an `all` run leaves out because they need an input the run
-/// does not stage; run them by name. `upgrade_over_prev_pins` needs an
-/// earlier daemon build (`TRUEROOT_VMTEST_PREV_BIN`, see `xtask vmtest`).
-pub const BY_NAME_ONLY: &[&str] = &["upgrade_over_prev_pins"];
+/// does not stage; run them by name. `upgrade_over_prev_pins` and
+/// `selfprot_own_ids_over_rollback` need an earlier daemon build
+/// (`TRUEROOT_VMTEST_PREV_BIN`, see `xtask vmtest`), the
+/// `install_upgrade_*` ones two release archives (`install::upgrade`).
+pub const BY_NAME_ONLY: &[&str] = &[
+    "upgrade_over_prev_pins",
+    "selfprot_own_ids_over_rollback",
+    "install_upgrade_from_release",
+    "install_upgrade_short_stall",
+    "install_upgrade_lasting_fault",
+    "install_upgrade_crash",
+];
 
 /// Every registered scenario, in run order.
 pub fn all() -> Vec<Scenario> {
@@ -188,6 +199,8 @@ pub const SLOW: &[(&str, u32)] = &[
     ("av_exec_load_anon_bounded", 363),
     // Two health gates of 15 s and one of 60 s that must fail. Estimate.
     ("install_bad_upgrade_uninstall", 110),
+    // Six gates of 15 s and one of 60 s that must fail. Estimate.
+    ("install_upgrade_keeps_tier_and_policy", 165),
     ("fim_offline_change_reported_at_start", 75),
     ("boot_assess_fallback", 51),
     // Five starts, each with some 2,000 processes. Estimate.
@@ -201,10 +214,14 @@ pub const SLOW: &[(&str, u32)] = &[
     ("cross_hook_fallback_balanced", 28),
     ("cross_hook_starved_detected", 25),
     ("cross_hook_trampoline_starved_detected", 25),
+    // Five rounds of 600 processes. Estimate.
+    ("exec_burst_recorded_or_counted", 25),
     ("policy_swap_no_gap", 27),
     // 242 s at 20,000 execs per arm; 2,000 since, so about a tenth. Estimate.
     ("guard_exec_cost_reported", 25),
     ("egress_enforce_branch_is_gated", 22),
+    // Six loads, most of thousands of files, and three starts. Estimate.
+    ("policy_loads_past_map_capacity", 25),
     ("net_tagged_connect_is_per_event", 21),
 ];
 

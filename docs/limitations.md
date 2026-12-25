@@ -245,9 +245,9 @@ missed is counted: `trueroot status` prints a reason that starts with
 until the next start. The same line says so when the catalogue could not be
 read or applied at the start: seeding then matches no program, and is not
 repeated when a later refresh succeeds. What it cannot know of is below.
-`forks were not recorded` includes each fork during seeding that the kernel
-skipped the fork program for. That count is host-wide, so it is an upper
-bound: such a child may have been found in `/proc` all the same, or have
+`runs of the fork program were skipped by the kernel` counts forks during
+seeding that are therefore on no record. That count is host-wide, so it is an
+upper bound: such a child may have been found in `/proc` all the same, or have
 nothing to do with an agent. On a busy host with a preemptible kernel the
 coverage can therefore be `degraded` until the next start although nothing
 was missed. A kernel before 5.12 does not count them, and there they are not
@@ -261,23 +261,29 @@ reported.
   way round, a child forked before the start is taken as a child of what
   its parent runs now: it is tagged even if it was forked before its parent
   ran the agent. The same can happen to a child forked during the start, if
-  the daemon finds it in `/proc` in the instant before its fork is on record
-  and its parent then runs the agent before the daemon reads it. The tag too
-  many is not reported.
+  its parent then runs the agent and one of two moments is hit: the daemon
+  finds the child in `/proc` in the instant before its fork is on record, or
+  it reads and tags the parent in the instant before the kernel's program for
+  that exec has stored its own value. The tag too many is not reported.
+  A web runtime that a web server's shell starts during the start lacks
+  `WEB_SPAWN` if the shell runs an agent or an install before it is read.
 - **A tree that forks faster than it can be tagged is not followed for
   ever.** Seeding ends when a round finds nothing left to tag. It gives up 2
   seconds after its first pass, or after 1,000 rounds, and says so. It also
   says so when it has read the record of forks 10 times in a row and each time
   found a parent it knew nothing of. A child of such a parent may then have a
   tag too many. Any user can cause this with a few forks at the right moments.
-- **The daemon's own process is protected only after seeding.** The other
-  programs load after it, and then the kernel is told which process is the
-  daemon. Until then a signal to it, a ptrace or a freeze of it is neither
-  refused nor recorded. On a restart that is so although the programs of the
-  earlier daemon are still attached; those keep protecting its pins and BPF
-  objects. Seeding takes its first pass over all processes, which has no time
-  limit, then at most 2 seconds, and what is left of the round and the
-  listing under way at that moment.
+- **On a first start the daemon's own process is protected only after
+  seeding.** The programs that do so load after it. Until then a signal to the
+  daemon, a ptrace or a freeze of it is neither refused nor recorded. The same
+  holds for a restart after the pinned programs were removed, and for an
+  upgrade from a release without these programs or with another layout of the
+  maps they read (`CONFIG`, `DAEMON_CGROUP`): the new daemon then replaces
+  those maps, and the old programs do not see what it writes. On any other
+  restart the programs of the earlier daemon are still attached, and protect
+  the new one from just before seeding begins. Seeding takes its first pass
+  over all processes, which has no time limit, then at most 2 seconds, and
+  what is left of the round and the listing under way at that moment.
 - **A program on a mount the daemon does not see** (in another mount
   namespace) is matched by its name only, not by its file.
 - **Only the first thread is given tags.** A thread that holds no copy of its
@@ -294,8 +300,19 @@ reported.
   exec, the orphan mark) is lost for that process. The other way round, an exec
   or an orphan mark that is under way during the daemon's write can store a
   value without the tags just written. The daemon adds them again in its next
-  round. If the process has exited by then, what it forked in between can stay
-  untagged, and that is not reported.
+  round, and before the last one it waits until every kernel program that was
+  running has ended (`membarrier`). Three cases are left, and none is
+  reported beyond what is said here:
+  - The process has exited by then. What it forked in between can stay
+    untagged.
+  - Seeding stopped at its limit, which is reported, but not for which
+    process. There is no round after the wait then.
+  - The kernel does not wait: with `nohz_full` or without `membarrier`, which
+    the daemon logs, and with a single CPU online. The programs have then very
+    likely ended, but that is not certain where the kernel can interrupt them.
+    One that had not can leave the process without the inherited tags, or
+    leave only the copy that the network programs read without them, until its
+    next exec.
 - **Without a procfs of its own the daemon reads `/proc`,** where root can
   mount something over a process's directory. A process that cannot be read
   is counted; one whose files are replaced by plausible ones is not. The use
@@ -520,7 +537,8 @@ reported.
   `rails credentials:edit` that makes `master.key`) is not guarded until
   the next apply (`policy apply`, or a daemon restart). The plain names
   above are guarded before they exist, but a class can guard at most 8
-  such names, and the `NAMED` table bounds the homes (G-26).
+  such names in places that only root can write, and the `NAMED` table
+  bounds the homes (G-26).
 - **App config still not covered:** WebLogic's
   `security/SerializedSystemIni.dat`, which lives in the WebLogic domain
   directory, not under a document root (a glob there would need a
@@ -678,12 +696,64 @@ lines (`lineage.burst`). It never denies.
   process cannot do the replacing where the class lists `inode_rename` (the
   `namespace` alias): the rename hook also looks up the file being
   replaced.
-- **An `ObjectInTwoClasses` warning on a credential path is a possible
-  tamper signal.** A process that can write the user's files can run
-  `ln ~/.ssh/id_ed25519 ~/.aws/x`; at the next apply (every
-  `nixos-rebuild switch` reloads it) the key's inode is in two classes and
-  is excluded from both. Coverage `status` does not degrade for it today;
-  a follow-up is planned. Treat the warning as a finding.
+- **A file that two classes reach goes to the class with the better path,
+  and to neither when the paths are equal.** The kernel map holds one class
+  per file. When a policy is applied (every `nixos-rebuild switch` reloads
+  it), the best path is one that only root can change: every directory on it
+  is root's and writable by no one else (or sticky, where the next entry is
+  root's own), and so is every place where it passes a symlink. Next is a
+  path in a directory that others can write. Last is a path through a symlink
+  that others can replace. Directories, and names that do not exist yet, are
+  decided in the same way. Each path is judged by itself and the best one
+  counts, so another path to a file never makes a class's claim worse.
+  - A symlink that others make to a file or directory of root's therefore
+    takes nothing out of root's class, also where that class holds the file
+    only through a directory entry. The class that listed the link does not get
+    the file: `policy check`, the log, `policy.last_error` and the class's
+    coverage `reason` name the first such path and their number, and the
+    class reads `audit` at best.
+  - One kind of symlink does take its file out of the class of the directory
+    the file is in: where that class lists no `file_open` and holds the
+    symlink's directory too, or where the symlink is by the file's owner and
+    the class lists no `inode_link`. So the file that `.env -> shared/env` in
+    the document root leads to is in the class for `.env` files. `policy
+    check` and the log name both classes and the first such symlink; coverage
+    does not change. A symlinked directory is judged by the class that holds
+    what is in the directory it leads to.
+  - Of two paths through symlinks, one whose symlinks are all by the owner of
+    what it leads to is better than one with a symlink of someone else,
+    unless only root can change what is at that place. The class that listed
+    the other one does not get the file, as above.
+  - Two paths that are equally good cancel out: the file is in neither class.
+  - If one of the classes that lost a file has a deny rule, coverage has the
+    tamper kind `object_in_two_classes` and `status` is `degraded`. Treat it
+    as a finding.
+  - A hard link is a name like any other. List `inode_link` (the `namespace`
+    alias has it) in a class over a directory, so that the making of one is
+    recorded, and keep `fs.protected_hardlinks = 1`, the default of the
+    common distributions: users can then hard-link only files they own or can
+    write. A symlink that others make to a second name of a file, outside
+    the class, can give the file to the symlink's class.
+  - `exclude` goes by name. A file with a matching name in a directory of the
+    class is taken out, also if someone else made that name or a symlink to
+    that directory. It can then be in no class at all, also where a directory
+    entry or `names` of another class would cover it. Of a file with more
+    than one hard link one name per home is looked at, so the order of the
+    paths can decide. List a file that has to stay guarded by its path: such
+    an entry goes before any `exclude`.
+  - List `file_open` or `inode_link` in a class over directories that users
+    can write.
+  - A very long symlink is not judged by its owner: the file goes to any
+    other class that holds it.
+  - Guard an important file by its path as well, not only by a class's
+    `names`.
+  - If a protected directory in a home, such as `~/.ssh`, is itself a symlink,
+    list the directory it leads to as well; `policy check` and the log name
+    it. Without that entry a symlink of someone else to a single file in the
+    directory gives that file to the symlink's class.
+  - For files below a bind mount, list the mounted directory itself or one
+    below it. The kernel goes on from there in the mount's source, not in the
+    directories above the mount point.
 - **An `except_openers` name that resolves to no executable excepts
   nothing.** Names resolve when a policy is applied, so a program
   installed later is not excepted until the next apply. Each apply logs
@@ -779,8 +849,82 @@ lines (`lineage.burst`). It never denies.
   21 empty homes fit besides it, or 19 with an empty `~/.aws`. Homes with
   those files present use fewer. Each `NAMED` map's locked memory went
   from 16 KiB to 28 KiB on debian12 and from 31 KiB to 61 KiB on alma9.
-  On a host over the limit the apply fails with a map-full error and the
-  previous policy stays loaded; nothing is dropped silently.
+  On a host over the limit the policy still loads, without the names that
+  do not fit (see the next entry).
+- **A policy that does not fit the kernel maps loads without the rest.**
+  Files, directories and names of files that do not exist take a row each
+  in `OBJ_CLASS` (4096), `DIR_CLASS` (1024) and `NAMED` (512). When there
+  are more, rows go in this order: trueroot's own files; what lies outside
+  every home where only root can write; the paths the policy spells out;
+  what its wildcards find; and last the files a class excludes. Within
+  one of these the homes take turns, so one home cannot use up the rows of
+  the others. What more than one home leads to has a turn in each of them,
+  and the first counts.
+  - That does not hold from one of them to the next: what wildcards find in
+    one home can take the rows of files excluded in another, which are then
+    guarded.
+  - The homes are `/root` and those `/etc/passwd` lists for users with a uid
+    of 1000 or more and for the web servers' accounts, wherever they are.
+    Everything else shares the turns of one more home, also the homes of
+    users that only a directory service (LDAP, SSSD) knows.
+  - An excluded file without a row is guarded like the rest of its class,
+    so an ordinary read of it can be recorded, or denied by a rule in
+    enforce.
+  - A file, directory or name without a row is not guarded, unless a
+    directory entry of its class covers it. Its class then reads `audit` in
+    coverage at best, never `enforce`.
+  - Both are reported with one count per class and map: as a warning by
+    `policy check` and in the daemon's log, in `policy.last_error` and in
+    the class's coverage `reason`. Nothing names the files. The count can
+    be too high where a file has more than one name.
+  - A policy that needs more rows than there are for what only root can
+    write is still refused, by `policy check` as by the daemon. 16 rows of
+    each of the three maps are kept for trueroot's own files, so that is
+    more than 4080, 1008 or 496 rows, the last less those its `suffixes`
+    take. A policy within those 16 rows of the limit may have loaded in
+    earlier versions and is refused now.
+  - A policy can have at most 1022 classes with rules. `RULES` has 1024 rows,
+    and two are for the built-in classes. 0.1.0-rc.3 had room for 1023.
+  - `install.sh` does not undo an upgrade when the new version refuses the
+    host's own policy for its size. It keeps the new version, logs the policy's
+    error and exits 0. The old rules stay in force until the next reboot, and
+    after it no policy is in force. `trueroot status` exits 1 until a policy
+    that fits is loaded. Test the policy with the new version's `policy check`
+    before the upgrade ([Install and use](usage.md#install-and-run-systemd)).
+  - A name of more than 31 bytes that does not exist cannot be guarded. In
+    a place that only root can write it refuses the policy; elsewhere it is
+    reported in the same way and guarded from the first apply after the
+    file exists.
+  - An `untagged_paths` entry that leads to a file its class does not
+    cover, or that another rule already names, audits nothing. It never
+    refuses the policy: `policy check` prints a warning and
+    `policy.last_error` names the entry.
+- **The time to load a policy grows with the files on the host, without a
+  bound.** Every directory that a wildcard or a directory entry of the
+  policy leads to is read to its end, and most of what matches is looked up
+  on disk.
+  - The daemon keeps its heartbeat while it loads a policy, so over a
+    restart the policy already in force stays so. After a reboot none is in
+    force until the load ends, however long that takes: nothing is denied
+    or recorded by it.
+  - The install script waits 60 seconds for a healthy daemon after an
+    upgrade, and the NixOS module waits 30 seconds for the daemon before it
+    applies a changed policy. A load that takes longer can make the script
+    put the earlier version back, or the module report that the policy was
+    not applied.
+  - The memory does not grow with the files. Of what a wildcard finds in a
+    home, and of the files a class excludes there, no more is held than the
+    map has rows, for each home and class; the rest is counted. It still
+    grows with the number of homes and classes, with what only root can
+    write, and with a pattern that has a `**` before its last component,
+    which holds the names of all it walks through. The shipped policy has
+    no such pattern.
+  - A daemon that still reaches its `MemoryMax` while it loads is killed,
+    starts again and loads again. With enforcement on, a boot is confirmed
+    only by `boot_assess_good_after_s` of heartbeats after the load. After
+    `boot_assess_max_failed` boots in a row (3 by default) that were not,
+    the daemon only observes until `trueroot enforce rearm`, also once the
+    cause is gone.
 - **The default AGENT rules stay audit.** K3 (`docs/spikes/k3.md`, outcome
   (b)) found 65 legitimate agent opens of these classes in one day, so
   `<class>.agent` rules ship in audit for the records and are not
@@ -967,8 +1111,42 @@ lines (`lineage.burst`). It never denies.
 - **Writes through a descriptor opened before tagging are not decided.**
   The hooks decide opens and name changes; a descriptor opened before the
   process was tagged (or passed to it) writes without a new decision.
-- **No hook is listed as failed on any leg at this build**
-  (`docs/spikes/w1-hooks.md`): no leg-specific hook gaps to state.
+- **A file opened by handle can be recorded without its name.** A process
+  with `CAP_DAC_READ_SEARCH` can open a file with `open_by_handle_at`. When
+  the kernel has no name of that file cached, it does not know which
+  directory the file is in, and no class that covers it by directory or by
+  name can match. The built-in rule `unplaced.file` on the class
+  `trueroot.unplaced` records such an open, or a change made through it, for
+  each tag on the hooks where a deny rule covers that tag. `file.path` is
+  `unplaced:[<inode>]`; the device and the inode say which file it was. What
+  this does not do:
+  - It only records. The operation is allowed in enforce mode too, also where
+    the rule for the file's own path would refuse it, and also on trueroot's
+    own files. A file that a class holds by inode (a path that named an
+    existing file when the policy was applied) is found as usual, and so is
+    any file whose name is cached.
+  - It cannot tell a guarded file from another. A tagged backup tool or file
+    server that opens by handle gives one record per such open, and
+    `except_openers` does not apply to this rule. The kernel's own NFS server
+    has no tag and gives none.
+  - An untagged process gives no record, except on a decoy.
+  - File integrity hears of a write through such a descriptor only for a file
+    it knows by inode; the next rescan finds the others.
+  - It is told apart by a kernel flag for entries made from a handle
+    (`DCACHE_DISCONNECTED`). An entry whose name the kernel finds later is
+    walked as usual.
+- **A POSIX ACL change is recorded as an attribute change.** Its record says
+  `inode_setxattr` or `inode_removexattr`, on kernels that ask `inode_set_acl`
+  and `inode_remove_acl` for it as well, and a class covers it with those
+  names or with `write`. On a kernel without the ACL hooks the xattr hooks
+  see the change, and the ACL hooks are in neither `hooks_attached` nor
+  `hooks_failed`. File integrity does not track ACLs: a change that leaves the
+  file's mode as it was is not reported by it. On XFS the ioctl
+  `XFS_IOC_ATTRMULTI_BY_HANDLE` (needs `CAP_SYS_ADMIN`) changes an ACL without
+  asking any LSM hook, so such a change is neither recorded nor refused.
+- **No hook was listed as failed on any leg in the recorded runs**
+  (`docs/spikes/w1-hooks.md`): no leg-specific hook gaps to state. The two ACL
+  hooks are newer than those runs.
 
 ## Plan (replay)
 
@@ -998,10 +1176,11 @@ have denied".
   compare in more detail.
 - **Any change to any class makes every rule read as not recorded.** Which
   files a class holds depends on the other classes: a file or directory
-  that two classes reach is in neither, the nearest directory entry of any
-  class takes a file, an exclusion yields to another class's file, and
-  classes claim in id order. A policy that had such an overlap recorded
-  nothing for those files, and a candidate without it would watch them.
+  that two classes reach is in one of them or in neither, the nearest
+  directory entry of any class takes a file, an exclusion yields to another
+  class's file, and classes claim in id order. A policy that had such an
+  overlap recorded nothing for those files, and a candidate without it would
+  watch them.
   The signatures cannot tell which classes overlapped, so every rule's
   signature covers every class: a candidate that adds, drops or renames a
   class, changes a path or an exclusion of one, or changes `[web] roots`
@@ -1013,7 +1192,9 @@ have denied".
   file of the built-in `trueroot.self` class, and every untagged rule
   excepts the daemon's executable. Both come from the daemon's
   configuration, not the policy, and `plan` compiles the candidate
-  without them. A file that was the daemon's own during the window and is
+  without them. Records of the built-in `trueroot.unplaced` class (files
+  opened by handle) name no path, so they are skipped and counted, not
+  replayed. A file that was the daemon's own during the window and is
   not any more (after a change of `state_dir`) was not recorded for the
   class that names it today, and `plan` does not notice.
 - **A store from before the signatures always reads as incomplete.**
@@ -1079,10 +1260,12 @@ have denied".
 - **What clears "complete" besides those.** A rise between reports in
   `kernel_drops.seq_gap` (ring records never delivered), `scratch_miss`
   or `argv_truncated` (an exec decided without all its inputs, so a
-  process may have gone untagged), `tgid_map_full`, or
+  process may have gone untagged), `exec_skipped` (an exec no program
+  decided), `tgid_map_full`, or
   `userspace_drops.telemetry`; a report with any `tamper` value, or
   whose `last_tamper` is from a tick in the window; a report whose
-  `hooks_failed` names a hook that a deny rule's class listens on; and a
+  `hooks_failed` names a hook that a deny rule's class listens on (an ACL
+  hook counts as its attribute hook); and a
   window with fewer than two reports, as a loss is a counter's rise
   between two. Some of these are coarse. `telemetry` is read less
   `detection.unevaluated` (exec events detection did not evaluate, which
@@ -1124,9 +1307,10 @@ have denied".
   counter rises on every open that deep on the host. Such a file is never
   in the record and never denied.
 - **The two-class flag covers deny classes only.** `tamper` has
-  `object_in_two_classes` only while one of the two classes has a deny
-  rule (in any mode) in the recording policy. An inode that two classes
-  with only allow rules cancelled out left no record and no flag. A
+  `object_in_two_classes` only while a class that lost a file to the other
+  has a deny rule (in any mode) in the recording policy, or, where both lost
+  it, while one of the two has. An inode that two classes with only allow
+  rules cancelled out left no record and no flag. A
   candidate that adds a deny rule on either class has a signature no
   report lists and exits 1. One that turns the existing allow rule into a
   deny keeps its signature (the action is not in it): if the hard link
@@ -1144,8 +1328,18 @@ have denied".
 
 - **Freezing the daemon is reported and undone, not prevented.** Untagged
   root can SIGSTOP the daemon or freeze its cgroup. Until the watchdog's next
-  pass (every 10 s) nothing is written, and events beyond what the ring
-  buffers hold are lost.
+  pass (every 10 s) nothing is written. What happened meanwhile waits in the
+  ring buffers, and a part of it can still be lost, telemetry before alerts,
+  all of it counted:
+  - What the rings have no room for: in the kernel's `drops.*` counters.
+  - Telemetry that the rings did hold. When the daemon runs again it empties
+    them faster than it can decode, and what the pipeline queue (4096
+    records) has no room for is dropped, in `pipeline.queue_drops`. Only at a
+    start is [such a backlog held](#records-that-wait-in-the-ring-at-start).
+  - Alerts, once more than 1 MiB of them wait behind that queue: in
+    `pipeline.queue_dropped_alerts` (see
+    [Alerts under load](#alerts-under-load)).
+
   At T2 the signal itself is one of those records (next item): the daemon
   writes it if it runs again, not if it is killed first.
   Every pass that finds it stopped or frozen says so in the journal, and the
@@ -1469,6 +1663,43 @@ have denied".
   `super_block.s_magic`) from BTF; a kernel without one loses only this
   group. Those resolved on the build host (7.3.7).
 
+- **trueroot's own BPF objects are guarded by id once the daemon has
+  written their ids** into `SELF_IDS`: those of its maps before it attaches
+  anything, of each link right after it is attached, of the four core
+  programs before seeding, and of its other programs once every hook is
+  attached. The links of the daemon before it keep their ids there until
+  the kernel has freed them, for at most 2 s; its programs do not, since a
+  program's fd detaches nothing. The map has room for 256 ids. If one does
+  not fit or cannot be read, the log names it, `self_protection.state` is
+  `partial` with the reason, and coverage reads `degraded`.
+  - At a restart the programs of the daemon before it refuse a tagged
+    process by these ids. At a first start nothing does until the
+    self-protection hooks are attached, after seeding.
+  - An object is not guarded in the moment between its creation and the
+    write of its id.
+  - After seeding, until every hook is attached (1 to 6 s in our VM runs),
+    the new programs outside the core group are not guarded, nor are old
+    programs whose place in the map the new ids took. With the most hooks
+    that includes the core programs at the very end. All links and maps are.
+  - If the daemon dies in that time, those old programs stay without their
+    ids until the next complete start. The links and maps keep theirs.
+  - `trueroot status` prints that reason but still exits 0, so `install.sh`
+    accepts such a daemon. A script must read
+    `status.self_protection.state` from `trueroot status --json`.
+  - After a rollback from 0.1.0-rc.4 to 0.1.0-rc.3, reboot. rc.3 writes its ids
+    before it deletes those of rc.4. With the server profile that takes all 256
+    rows on Fedora (measured), Ubuntu and Debian 13 (computed). If rc.4 was
+    killed or crashed while it still kept the rows of the old links, there are
+    too few on every distro (computed, not run): rc.3 then leaves some or all
+    of its programs and links unguarded at every start until the reboot, and
+    its state still says `enforce`. The same can happen after a crash while
+    rc.4 attached its hooks, if that start had also replaced a map, as after
+    a change of `ringbuf_bytes`: with 48 hooks one id too many (computed),
+    and one more for a map that rc.3 replaces again. Also, a map of the newer
+    version stays pinned until the reboot. Check the policy before that reboot:
+    rc.3 refuses some policies that rc.4 loads
+    ([how to go back](usage.md#go-back-to-the-previous-version)).
+
 - **The bpffs holding the pins: its own mounts only, not yet run on any
   leg.** `sb_umount`, `move_mount` and `sb_mount` refuse, with `EPERM`, a
   tagged unmount of a mount of that bpffs (lazy too), a `move_mount(2)` of
@@ -1571,12 +1802,12 @@ has caught up once, so a backlog that fits in the ring arrives whole
 - **What the ring has no room for.** The kernel refuses the record and
   counts it in `drops.*` by kind; an alert only when `ALERTS` is full too.
   8 MiB is about 65,000 exits or 7,000
-  execs. A larger `ringbuf_bytes` raises this, and costs memory. Three
-  things count towards the unit's `MemoryMax` (1 GiB): the rings, the records
-  held from it at start (roughly 1.1 to 1.5 times the ring's size when it
-  was full), and the event store's queue, which a large backlog fills (some
-  300 MB). By that estimate, not measured with a larger ring, 256 MiB comes
-  close to the limit and 512 MiB is past it.
+  execs. A larger `ringbuf_bytes` raises this, and costs memory: the rings
+  count towards the unit's `MemoryMax` (1 GiB), and so do the records held
+  from them at start (roughly 1.1 to 1.5 times the ring's size when it was
+  full), on top of [the queues](#memory-of-the-queues). By that estimate, not
+  measured with a larger ring, 256 MiB comes close to the limit and 512 MiB
+  is past it.
 - **What arrives while the reader holds a full ring's worth.** At most
   `ringbuf_bytes` of records are held, and 1 MiB more of kernel alerts. Past
   that the newest are dropped, as in an overload at any other time (see
@@ -1598,8 +1829,15 @@ stop, whichever is first, so a host that keeps filling the rings cannot hold
 the stop up. What is left stays in the pinned rings for the next start, and
 is lost if the pins are removed first (a reboot does that). A stop at any
 time also waits until the event store has written its queue (at most 65,536
-events). If the service manager kills the daemon before all that is done,
-what the daemon had read and not yet written is lost and not counted.
+events), which has no time limit. The shipped units kill a stop after 90 s
+(`TimeoutStopSec=`). If the daemon is killed before all that is done, what it
+had read and not yet written is lost and not counted.
+
+Enforcement does not end with a stop: the pinned links go on until
+`heartbeat_timeout_s` after the last heartbeat, so that a restart leaves no
+gap. The heartbeat goes on while a stop writes its queues, for at most 90 s. A
+stop that takes longer than both together, with no service manager to kill it,
+fails open, and the watchdog reports a stalled daemon.
 
 If the event pipeline has died, a stop that still has a record to deliver
 logs `event pipeline disconnected` and the daemon exits with an error, so
@@ -1695,7 +1933,14 @@ exit is `exit_missing`; two in a row are `missing`. The round state is in
   `late`, not `missing`, when any of those counters moved, so an attacker
   that also floods the ring hides one miss per round. The loss itself is
   still reported (`drops.*`, and `ring_gap` for records reserved and never
-  delivered). The exception is the start: until the pipeline has taken the backlog, a
+  delivered). Runs of the exec or exit program that the kernel skipped
+  (`drops.exec_skipped`, `drops.exit_skipped`) are not among those
+  counters: an exit skipped for two canaries in a row, or one exec that its
+  recovery misses too, raises `canary_missing` on a healthy host. A feed
+  that holds the pipeline back for longer than the deadline (see
+  [ECS feed](#ecs-feed)) could possibly do so too, if the decoder has to
+  wait but no queue overflows; this has not been seen. The exception is
+  the start: until the pipeline has taken the backlog, a
   round can be `late` with no loss reported (see
   [Records that wait in the ring](#records-that-wait-in-the-ring-at-start)).
 - **Only exec and exit are exercised**: not fork, file, net or FIM
@@ -1752,18 +1997,14 @@ opposite verdict.
   `cross_hook.recursion_misses`). A fall of the gap is weighed against
   the skips of the last hour, so they never raise `trampoline_starved`;
   on an older kernel they are only covered by the rate.
-- **A skipped run of the exec program is forgiven too, and hides that
-  exec.** A kernel that runs tracepoint programs preemptibly skips the
-  `sched_process_exec` program the same way (seen under an exec flood on
-  a 7.2 kernel) and counts it in that program's `recursion_misses`
-  (`cross_hook.tp_recursion_misses`). Each is an exec trueroot did not
-  see: no event, no lineage. A rise of the gap is weighed against the
-  skips of the last hour, so load is not `hook_starved`, and so an
-  attacker who can provoke skips (heavy exec load on such a kernel, by
-  any user) hides that many execs from `hook_starved` as well as from
-  the event stream. The count is the only sign: a
-  `tp_recursion_misses` that grows is lost visibility. A window explained
-  by skips may become a reference, and carries its skip count with it.
+- **A skipped run of the exec program is forgiven too.** A kernel that
+  runs tracepoint programs preemptibly (seen on 7.2) skips the
+  `sched_process_exec` program the same way and counts it in that
+  program's `recursion_misses` (`cross_hook.tp_recursion_misses`). A
+  rise of the gap is weighed against the skips of the last hour, so they
+  are not `hook_starved`. What becomes of such an exec is in the next
+  section. A window explained by skips may become a reference, and
+  carries its skip count with it.
   The allowance is larger than what the skips explain: the rise is net
   (from the lowest point the gap reached in the hour) and the skips are
   gross (all of the hour's), so whatever pulled the gap down in that
@@ -1854,6 +2095,77 @@ opposite verdict.
   kernel-side blind. `cross_hook_balanced` proves the two counts stay
   level under real execs.
 - **Off at Tx** (nothing is loaded).
+
+## Skipped runs of the exec, fork and exit programs
+
+A kernel that runs tracepoint programs preemptibly does not run one on a
+CPU where the same program is already running. The kernel counts each
+skip, and trueroot reads those counts once a second.
+
+- **A skipped exec is recorded by a second program.** An fexit program on
+  `bprm_execve` (`bprm_execve_recover` in `hooks_attached`) finds that the
+  exec program did not run for this exec and does its work before the
+  process returns to user space: the event, the tags, the lineage. It
+  exists only where `bprm_execve` has one parameter. Kernels with the
+  older prototype run tracepoint programs with preemption off.
+- **What that program misses is counted in `drops.exec_skipped`**, in
+  `trueroot status` and in coverage (`kernel_drops.exec_skipped`), about
+  three seconds later, and a rise reads `degraded`. These execs have no
+  event, and the process keeps the tags from before the exec: a tag it
+  would have gained there is missing from it and its descendants, so rules
+  for that tag do not apply to them. The launch guard still judges them
+  while it is armed: it is an LSM program and runs before. While it is not
+  armed its audit record is lost too. Counted this way are:
+  - an exec whose recovery was skipped as well;
+  - an exec by a thread that is not the leader of its process, and any
+    other exec whose start the recovery program has no record of;
+  - on a first start, an exec between the attach of the exec program and
+    that of the recovery program, which comes last. Seeding is in between
+    and can take seconds;
+  - every skipped exec where the recovery program is not attached although
+    `bprm_execve` has one parameter: the kernel refused it, or the exec
+    count is not on `bprm_execve`. A line in `reasons` says which.
+- **Some skipped execs are not counted.** Those while no daemon runs: the
+  pinned programs go on, but a daemon counts only the skips of the programs
+  it loaded itself. And those in about the last three seconds before a
+  daemon stops.
+- **The count can hide a later loss.** An exec that a tracer holds for more
+  than three seconds after the skip is counted as lost and then recovered.
+  The count does not go down again, so the next exec that is really lost
+  does not raise it.
+- **A recovered exec of a thread can carry the wrong script.** If the
+  leader's own exec of the same file failed before, its record is still
+  there and is taken for the thread's: the script, and the tag that comes
+  from it, are then the leader's.
+- **An exec hidden without a skip can lower the count.** The recovery
+  program records such an exec too, and trueroot subtracts what it
+  recorded from what was skipped. `tamper: hook_starved` reports that
+  case.
+- **`drops.fork_skipped` and `drops.exit_skipped` are upper bounds, and do
+  not degrade coverage.** Both programs run for every thread, and only a
+  new process of a tagged parent and the last thread of a process have a
+  record to lose; the count does not say which were skipped.
+- **`drops.fork_skipped` is not `response.fork_skipped`.** The first counts
+  every skip since the daemon attached the fork program, the second only
+  those while a kill without fork closure ran.
+- **After a skipped fork the child can lose its tags for good.** It has no
+  fork event. Where `response.inheritance` lists a program besides the fork
+  program, that one gives the child its lineage. Until it execs, its network
+  traffic has no tags, and it is missing from a session that the response
+  path lists from the lineage table, as it does where it cannot use the task
+  iterator. Where `response.inheritance` lists none, or lists the fentry
+  twin (`security_task_alloc`) and the kernel skipped that as well, the
+  child has no lineage at all: its next exec starts from an empty one, and
+  it and its descendants stay without every tag they should have inherited.
+  Only `drops.fork_skipped` hints at it.
+- **After a skipped exit of a last thread there is no exit event**, and the
+  process's row stays in the kernel's lineage table (65,536 rows, none is
+  evicted) until a new process gets its pid: the fork program removes or
+  overwrites it then. If that fork is skipped as well, the new process can
+  take the dead one's tags. A restart clears such rows only when no
+  program stayed attached in between. The daemon's own table finds such a
+  process in `/proc` (see [Process details](#process-details)); that does not
+  touch the kernel's row.
 
 ## Hook-site integrity (EDR item 8 E)
 
@@ -2145,6 +2457,61 @@ A failed sentinel raises `tamper: trace_view_filtered` or
   started: `store.days_deleted` and `pipeline.ecs.chunks_deleted` in
   `status.json`, for age and for size alike.
 
+## Memory of the queues
+
+An event takes 4.4 kB, one with the most arguments and ancestors the kernel
+records 23 kB (`tests/event_size.rs` measures both, with the allocator's
+rounding). The large queues are therefore bounded by memory as well as by
+number. The most that each can take:
+
+| What | Bound | Memory |
+|---|---|---|
+| Event store queue | 65,536 telemetry events and 10,000 alerts | 320 MiB |
+| ECS file and forward feed queues | 8192 telemetry events and 1024 alerts each | 128 MiB together |
+| Events between the stages, detection queue, a store batch | 6144 events | 138 MiB |
+| File changes for the integrity worker | 16,384 | 163 MiB |
+| Process table | 65,536 processes | 116 MiB |
+
+That is 865 MiB of the unit's `MemoryMax` (1 GiB) if all of them are full of
+the largest records at once, which takes a stopped disk, a stopped integrity
+worker and a host that runs nothing but such commands. It is a sum of measured
+sizes, not a measurement of a daemon in that state. The rings add 9 MiB and
+the records held at start up to 1.5 times that; the rules and the database
+caches need the rest. When only the disk stops, on ordinary events, the store
+queue takes some 290 MB and each feed queue some 36 MB.
+
+An event that does not fit is dropped and counted as for a queue full by
+number. Alerts come first: the oldest queued telemetry makes room for them.
+
+## Process details
+
+- **The daemon remembers 65,536 processes.** Executable, ancestor chain and
+  tag origins of an event come from that table. Processes that ended make
+  room first, so a long-running one stays however many come and go. One
+  whose exit record was lost is found in `/proc` before a running one has to
+  go: at most once a second the table is compared with the processes that
+  run. When more than that are running, or came within that second, the
+  untagged one seen first goes, and tagged ones last.
+  Later events of such a process, and of its children, can lack those
+  fields. Tags and verdicts are the kernel's and stay right. Each eviction
+  of this kind is counted in `pipeline.live_evicted` and in the coverage
+  event's `userspace_drops.processes_forgotten` (`degraded`). No event is lost,
+  so `plan` does not count it as a loss. A process that ended and
+  made room is not counted, although a child that is still running then lacks
+  its ancestors: the table does not know whether an ended process has a child
+  that runs.
+- **A parent is confirmed before it is believed.** When the exit record of a
+  process was lost and its pid is in use again, the start time in `/proc`
+  tells the two apart. Two cases are left, and both need that lost record:
+  - At most 1000 parents a second are looked up. Past that rate the parent on
+    record is taken as it is, and counted in `pipeline.parents_unchecked` (in
+    `trueroot status` too; no coverage event, since nearly all of them are
+    right). One process that forked without an exec can use the rate up with
+    file changes or policy matches of its own.
+  - When the later owner of the pid has ended too (a double fork), `/proc`
+    has nobody to compare with, and the former owner is named as the parent.
+    It cannot be told from a parent that has just ended.
+
 ## ECS feed
 
 - **The ECS JSON-lines feed is lossy by design.** Process start and exit
@@ -2168,6 +2535,28 @@ A failed sentinel raises `tamper: trace_view_filtered` or
   `dropped_full`. Drop counters alone never change the exit code. While
   the feed is closed the store, the hooks and the heartbeat keep running,
   and `status` keeps exiting 1 until a write succeeds again.
+- **A feed that does not keep up stops alone.** On a frozen file system, or a
+  disk or mount that hangs or crawls, the ECS file and the forward feed each
+  wait on a thread of their own, behind a queue of 8192 events and room for
+  1024 alerts more ([memory](#memory-of-the-queues)). A full queue holds the
+  pipeline back at first, so that a short backlog arrives whole. While it
+  does, a busy host can lose telemetry for all outputs, the event store
+  included; it is counted in `pipeline.queue_drops`. Once one write has taken
+  2 s, or the feed has held the pipeline back for 10 s in all since its queue
+  was last empty, events are dropped from that feed instead
+  and counted in its `dropped_queue` (coverage `degraded`). Telemetry goes
+  first: for an alert the oldest that is queued. Lost coverage events are
+  counted in `dropped_coverage`. `status` says `STUCK` and exits 1, until the
+  write returns or the queue is half empty; after those 10 s, until it is
+  empty. A feed whose queue never runs empty gets the 10 s only once, however
+  long ago it used them.
+  What is queued is written then. A stop gives each feed 5 s to write its
+  queue and close its file. What is left then is given up: it is counted and
+  its number logged, with the event being written, which can still arrive. The
+  event store has its own queue and limits. With the default paths it shares
+  `/var` with the ECS file, so a freeze there stops both. A daemon that starts
+  while the file system is frozen waits for it as a whole: it opens the feeds'
+  files before the pipeline runs.
 
 ## Login user (`user.audit`)
 
@@ -2985,6 +3374,13 @@ File integrity (W3) is off unless `fim_enabled = true`.
   that CPU. That is not a skipped run and `recursion_misses` does not
   count it. It applies to the fork program and to the fentry twin, not to
   the LSM programs. trueroot does not detect it.
+- **Before 6.2 a lineage read can fail in the same way.** When the fork
+  program removes the row a dead process left, it reads the new process's
+  task storage, in case seeding has just tagged that process and the row
+  was its own. If that read fails the row stays removed. Until the process
+  execs, its network traffic has no tags, and it is missing from a session
+  that the response path lists from that table, as it does where it cannot
+  use the task iterator. trueroot does not detect it.
 - **A kernel bug can discard a task's lineage storage: run a kernel with
   the fix.** trueroot keeps each task's lineage in task storage. On an
   affected kernel a fork that fails early can discard the forking task's
@@ -3073,9 +3469,10 @@ File integrity (W3) is off unless `fim_enabled = true`.
   kernel. It does not count these skips.
 - **A lineage row can outlive its process.** The lineage programs on fork
   and exec read a task's lineage from its task storage and, when it has
-  none, from its `LINEAGE_BY_TGID` row. The row is keyed by pid; when its
-  exit record was lost the row stays, and a later process with the same
-  pid and no task storage is given the earlier process's tags and session
+  none, from its `LINEAGE_BY_TGID` row. The row is keyed by pid; when the
+  exit program did not run the row stays until a fork gives the pid to a
+  new process. If the fork program does not run for that fork either, the
+  new process is given the earlier process's tags and session
   at its next fork or exec. The fork deny does not use the row (above);
   the lineage in events and the member list of a session can still be
   wrong for such a process.

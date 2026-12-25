@@ -11,6 +11,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, ensure};
 use aya::sys::{Stats, enable_stats};
+use trueroot_common::maps;
 use trueroot_events::{ArgvSource, Effective, Event, ObjectState};
 
 use super::coverage::{coverage, is_coverage};
@@ -22,13 +23,27 @@ use super::loader::{READY, fresh, start_ready};
 use super::policy::{
     LT_PMSH, apply, begin_with, effective, file_path, is_policy, remove_dir, rule_id, sh_in, write,
 };
+use super::seed::{recording, remove_cgroup, slot, until_recording};
 use super::{LEGS, Scenario, T1_LEGS, T2_LEGS};
 use crate::bench::arms::alive;
 use crate::bench::workloads::net_storm::{ns_per_run, read_stats_of};
 use crate::ctx::{Ctx, DaemonGuard};
 
 mod daemon;
+pub mod gaps;
 pub(super) use daemon::Cover;
+
+/// Where the by-id guard is tested over restarts: every T2 leg but NixOS, as
+/// the server profile's packs have no test there.
+const OWN_IDS_LEGS: &[&str] = &[
+    "fedora",
+    "debian12",
+    "ubuntu2404",
+    "alma9",
+    "ubuntu2604",
+    "al2023",
+    "debian13",
+];
 
 pub const SCENARIOS: &[Scenario] = &[
     Scenario {
@@ -242,6 +257,22 @@ pub const SCENARIOS: &[Scenario] = &[
         run: selfprot_tagged_denied,
     },
     Scenario {
+        name: "selfprot_own_ids_after_restarts",
+        distros: OWN_IDS_LEGS,
+        run: selfprot_own_ids_after_restarts,
+    },
+    // By name only (`super::BY_NAME_ONLY`): needs TRUEROOT_VMTEST_PREV_BIN.
+    Scenario {
+        name: "selfprot_own_ids_over_rollback",
+        distros: OWN_IDS_LEGS,
+        run: selfprot_own_ids_over_rollback,
+    },
+    Scenario {
+        name: "selfprot_new_objects_while_seeding",
+        distros: T2_LEGS,
+        run: selfprot_new_objects_while_seeding,
+    },
+    Scenario {
         name: "suffix_rule_survives_preemption",
         distros: T2_LEGS,
         run: suffix_rule_survives_preemption,
@@ -317,6 +348,11 @@ pub const SCENARIOS: &[Scenario] = &[
         run: stale_heartbeat_fails_open_w1,
     },
     Scenario {
+        name: "restart_enforces_while_it_seeds_slowly",
+        distros: T2_LEGS,
+        run: restart_enforces_while_it_seeds_slowly,
+    },
+    Scenario {
         name: "boot_assess_fallback",
         distros: T2_LEGS,
         run: boot_assess_fallback,
@@ -353,6 +389,18 @@ const HOOKS: [&str; 11] = [
     "inode_removexattr",
 ];
 
+/// The hooks not every kernel has: a kernel without them asks the xattr
+/// hooks about a POSIX ACL.
+const ACL_HOOKS: [&str; 2] = ["inode_set_acl", "inode_remove_acl"];
+
+/// Whether this kernel has the function `name`.
+fn kernel_has(name: &str) -> Result<bool> {
+    let symbols = fs::read_to_string("/proc/kallsyms").context("reading /proc/kallsyms")?;
+    Ok(symbols
+        .lines()
+        .any(|l| l.split_whitespace().nth(2) == Some(name)))
+}
+
 fn strings(v: &serde_json::Value) -> Vec<String> {
     v.as_array()
         .map(|a| {
@@ -371,7 +419,8 @@ fn print_hooks(status: &serde_json::Value) {
 }
 
 /// At T2 every inode hook's LSM program is attached and no twin is; below
-/// T2 (no BPF-LSM) every twin is attached instead.
+/// T2 (no BPF-LSM) every twin is attached instead. An ACL hook the kernel
+/// does not have is neither attached nor failed.
 fn w1_hooks_attach_all_legs(ctx: &Ctx) -> Result<()> {
     fresh()?;
     let (d, status) = start_ready(ctx, "", &[])?;
@@ -382,8 +431,13 @@ fn w1_hooks_attach_all_legs(ctx: &Ctx) -> Result<()> {
     if t2 {
         ensure!(has("file_open"), "file_open not attached: {attached:?}");
     }
-    for hook in HOOKS {
+    for hook in HOOKS.into_iter().chain(ACL_HOOKS) {
         let twin = format!("security_{hook}");
+        if ACL_HOOKS.contains(&hook) && !kernel_has(&twin)? {
+            println!("this kernel has no {twin}");
+            ensure!(!has(hook) && !has(&twin), "{hook} attached: {attached:?}");
+            continue;
+        }
         let (want, not) = if t2 {
             (hook, twin.as_str())
         } else {
@@ -3518,7 +3572,7 @@ fn sp_end(d: DaemonGuard) -> Result<()> {
 
 /// `shell -c "trueroot-vmtest helper <args>"`: (shell pid, the helper's
 /// stdout, trimmed). The helper prints `ok` or the errno's name.
-fn helper_in(shell: &str, args: &str) -> Result<(u32, String)> {
+pub(super) fn helper_in(shell: &str, args: &str) -> Result<(u32, String)> {
     let script = format!("{VMTEST} helper {args}; exit $?");
     let child = command(&[shell, "-c", &script])
         .stdout(std::process::Stdio::piped())
@@ -4032,6 +4086,287 @@ fn sp_status(ctx: &Ctx, state: &str) -> Result<serde_json::Value> {
         "self_protection.state, want {state}: {sp}"
     );
     Ok(sp)
+}
+
+/// The ids of the running daemon's programs or links (`key` is `prog_id:` or
+/// `link_id:`), each with the hook, from its link pins.
+pub(super) fn own_ids(key: &str) -> Result<Vec<(u32, String)>> {
+    let dir = super::loader::links_dir();
+    let mut out = Vec::new();
+    for entry in fs::read_dir(&dir).with_context(|| format!("listing {}", dir.display()))? {
+        let p = entry?.path();
+        let id = trueroot::loader::pinned_id(&p, key)
+            .with_context(|| format!("no {key} for {}", p.display()))?;
+        out.push((id, p.file_name().unwrap_or_default().display().to_string()));
+    }
+    Ok(out)
+}
+
+/// Those of `ids` (`what`: `prog`, `link` or `map`) that `shell` got an fd
+/// of, and the shell's pid. An answer other than an fd or `ENOENT` is an
+/// error.
+fn got_by_id(shell: &str, what: &str, ids: &[u32]) -> Result<(u32, Vec<u32>)> {
+    let list: Vec<String> = ids.iter().map(u32::to_string).collect();
+    let (pid, got) = helper_in(shell, &format!("bpf-fds-by-id {what} {}", list.join(" ")))?;
+    let mut opened = Vec::new();
+    for id in ids {
+        let answer = got
+            .split(' ')
+            .find_map(|w| w.strip_prefix(&format!("{id}=")))
+            .with_context(|| format!("no answer for {what} {id}: {got:?}"))?;
+        if answer == "ok" {
+            opened.push(*id);
+        } else {
+            ensure!(
+                answer == libc::ENOENT.to_string(),
+                "{what} {id}: errno {answer}"
+            );
+        }
+    }
+    Ok((pid, opened))
+}
+
+/// The hooks whose `what` (`prog` or `link`) `shell` got an fd of by id, the
+/// shell's pid, and how many there are.
+pub(super) fn opened_by_id(shell: &str, what: &str) -> Result<(u32, Vec<String>, usize)> {
+    let own = own_ids(&format!("{what}_id:"))?;
+    let ids: Vec<u32> = own.iter().map(|(id, _)| *id).collect();
+    let (pid, got) = got_by_id(shell, what, &ids)?;
+    let n = own.len();
+    let opened = own.into_iter().filter(|(id, _)| got.contains(id));
+    Ok((pid, opened.map(|(_, hook)| hook).collect(), n))
+}
+
+/// Every program and link of the daemon stays out of a tagged lineage's
+/// reach by id over restarts, with the server profile, which attaches the
+/// most hooks: the rows of two daemons do not fit in `SELF_IDS`. The second
+/// daemon follows a clean stop, the third a kill, the fourth a clean stop.
+fn selfprot_own_ids_after_restarts(ctx: &Ctx) -> Result<()> {
+    use super::server_profile::{clean, install_packs};
+    let cfg = enforcing_profile()?;
+    clean()?;
+    install_packs()?;
+    let boot_assess = std::path::Path::new(super::loader::BOOT_ASSESS_PATH);
+    let mut d = sp_begin(ctx, &cfg)?;
+    let mut failed = Vec::new();
+    for start in 1..=4 {
+        if start > 1 {
+            if start == 3 {
+                d.sigkill();
+            } else {
+                d.sigterm_and_wait(std::time::Duration::from_secs(20))?;
+            }
+            // The starts would count as boots that never confirmed.
+            super::loader::remove_file_if_present(boot_assess)?;
+            d = start_ready(ctx, &cfg, &[])?.0;
+        }
+        failed.extend(own_ids_in_reach(ctx, &format!("start {start}"))?);
+    }
+    ensure!(
+        failed.is_empty(),
+        "a tagged process reached the daemon's own objects by id: {failed:?}"
+    );
+    sp_end(d)?;
+    clean()
+}
+
+/// The server profile with enforcement on.
+fn enforcing_profile() -> Result<String> {
+    use super::server_profile::PROFILE;
+    let cfg = PROFILE.replacen("enforce_enabled = false", "enforce_enabled = true", 1);
+    ensure!(
+        cfg != PROFILE,
+        "the profile sets no enforce_enabled = false"
+    );
+    Ok(cfg)
+}
+
+/// What is wrong with the by-id guard of the running daemon, `at` in each
+/// line: its programs and links a tagged process opened by id, and a
+/// self-protection state other than `enforce`.
+fn own_ids_in_reach(ctx: &Ctx, at: &str) -> Result<Vec<String>> {
+    let mut failed = Vec::new();
+    let state = ctx.status_json()?["self_protection"]["state"].clone();
+    for (what, hook) in [("prog", "bpf_prog"), ("link", "bpf")] {
+        let (_, open, n) = opened_by_id("/bin/sh", what)?;
+        ensure!(open.len() == n && n > 0, "untagged: {} of {n}", open.len());
+        let (pid, open, _) = opened_by_id(AGENT, what)?;
+        println!(
+            "{at}, {state}: tagged got {} of {n} {what} ids {open:?}",
+            open.len()
+        );
+        if open.is_empty() {
+            self_record(ctx, pid, Some(hook))?;
+        } else {
+            failed.push(format!("{at}: {} of {n} {what}s", open.len()));
+        }
+    }
+    if state != "enforce" {
+        failed.push(format!("{at}: self_protection.state is {state}"));
+    }
+    Ok(failed)
+}
+
+/// The keys of the pinned `SELF_IDS`.
+fn self_id_rows() -> Result<std::collections::BTreeSet<trueroot_common::SelfId>> {
+    use aya::maps::{HashMap, Map, MapData};
+    use trueroot_common::SelfId;
+    let pin = super::loader::maps_dir().join(trueroot_common::maps::SELF_IDS);
+    let data = MapData::from_pin(&pin).with_context(|| format!("opening {}", pin.display()))?;
+    let map: HashMap<_, SelfId, u8> = HashMap::try_from(Map::HashMap(data))?;
+    Ok(map.keys().collect::<std::result::Result<_, _>>()?)
+}
+
+/// The same after a rollback: this build with the server profile, then the
+/// earlier release twice. 0.1.0-rc.3 inserts its rows before it deletes this
+/// build's, so both must fit in `SELF_IDS` at once
+/// (`a_rollback_to_rc3_fits_in_self_ids_for_every_profile_and_distro` counts
+/// them on the host).
+fn selfprot_own_ids_over_rollback(ctx: &Ctx) -> Result<()> {
+    use super::server_profile::{clean, install_packs};
+    let (prev, earlier, this) = super::loader::earlier_release(ctx)?;
+    println!("rollback from {this} to {earlier}");
+    let cfg = enforcing_profile()?;
+    clean()?;
+    install_packs()?;
+    let boot_assess = std::path::Path::new(super::loader::BOOT_ASSESS_PATH);
+    let mut d = sp_begin(ctx, &cfg)?;
+    let mut failed = own_ids_in_reach(ctx, "this build")?;
+    for start in 1..=2 {
+        d.sigterm_and_wait(std::time::Duration::from_secs(20))?;
+        // The starts would count as boots that never confirmed.
+        super::loader::remove_file_if_present(boot_assess)?;
+        let before = self_id_rows()?;
+        d = start_ready(&prev, &cfg, &[])?.0;
+        let after = self_id_rows()?;
+        println!(
+            "rollback start {start}: {} rows before, {} after, {} at once",
+            before.len(),
+            after.len(),
+            before.union(&after).count()
+        );
+        failed.extend(own_ids_in_reach(&prev, &format!("rollback start {start}"))?);
+    }
+    ensure!(
+        failed.is_empty(),
+        "a tagged process reached the daemon's own objects by id: {failed:?}"
+    );
+    sp_end(d)?;
+    clean()
+}
+
+/// The ids of the BPF objects daemon `pid` holds an fd of, by the `key` line
+/// of the fdinfo (`link_id:`, `prog_id:`). They have no pin before all of
+/// them are attached. A link's fdinfo names its program too.
+fn held_ids(pid: u32, key: &str) -> Result<Vec<u32>> {
+    let dir = format!("/proc/{pid}/fdinfo");
+    let mut out = std::collections::BTreeSet::new();
+    for fd in fs::read_dir(&dir).with_context(|| format!("listing {dir}"))? {
+        // One that was closed meanwhile.
+        let Ok(info) = fs::read_to_string(fd?.path()) else {
+            continue;
+        };
+        let id = info.lines().find_map(|l| l.strip_prefix(key));
+        out.extend(id.and_then(|id| id.trim().parse::<u32>().ok()));
+    }
+    Ok(out.into_iter().collect())
+}
+
+/// A restarted daemon's new objects are out of a tagged lineage's reach by id
+/// from the moment they exist, not only once all hooks are attached: the
+/// programs of the daemon before it go on refusing, and need the ids. While
+/// it seeds, slowed down, those are the links and programs of the core group
+/// and a map that did not fit any more (another ring size makes a new
+/// `EVENTS`); after that, the links as they come.
+fn selfprot_new_objects_while_seeding(ctx: &Ctx) -> Result<()> {
+    const CFG: &str = "enforce_enabled = true\n";
+    let events = std::path::Path::new(crate::ctx::PIN_ROOT)
+        .join("maps")
+        .join(maps::EVENTS);
+    let events = || trueroot::loader::pinned_id(&events, "map_id:").context("no EVENTS");
+    let slow = SlowCgroup::new()?;
+    let mut d = sp_begin(ctx, CFG)?;
+    let mut failed = std::collections::BTreeSet::new();
+    let mut seeding = false;
+    for (others, ring) in [(300, 1 << 20), (900, 2 << 20), (1_800, 4 << 20)] {
+        let sleepers = Sleepers::new(others)?;
+        let st = d.sigterm_and_wait(std::time::Duration::from_secs(20))?;
+        ensure!(st.success(), "daemon exit after SIGTERM: {st}");
+        let old_links: Vec<u32> = own_ids("link_id:")?.iter().map(|(id, _)| *id).collect();
+        let old_events = events()?;
+        d = slow.start(ctx, &format!("{CFG}ringbuf_bytes = {ring}\n"))?;
+        until_recording()?;
+        slow.limit()?;
+        let new_events = events()?;
+        ensure!(new_events != old_events, "EVENTS was not replaced");
+        let new = [
+            ("link", held_ids(d.pid(), "link_id:")?),
+            ("prog", held_ids(d.pid(), "prog_id:")?),
+            ("map", vec![new_events]),
+        ];
+        let mut lines = Vec::new();
+        let mut open = Vec::new();
+        for (what, ids) in &new {
+            ensure!(!ids.is_empty(), "the daemon holds no {what}");
+            let (_, all) = got_by_id("/bin/sh", what, ids)?;
+            ensure!(all == *ids, "untagged: {what} {all:?} of {ids:?}");
+            let (_, got) = got_by_id(AGENT, what, ids)?;
+            lines.push(format!("{} of {} new {what}s", got.len(), ids.len()));
+            if !got.is_empty() {
+                open.push(format!("seeding: {what}"));
+            }
+        }
+        // The guard works and the shell is tagged: the old ids are refused.
+        let (_, got) = got_by_id(AGENT, "link", &old_links)?;
+        ensure!(got.is_empty(), "tagged: old links {got:?}");
+        seeding = recording();
+        println!("{others} more processes, seeding {seeding}: tagged got {lines:?}");
+        slow.free()?;
+        if seeding {
+            failed.extend(open);
+            let began = Instant::now();
+            let (mut looks, mut most) = (0, 0);
+            loop {
+                let ids = held_ids(d.pid(), "link_id:")?;
+                let (_, got) = got_by_id(AGENT, "link", &ids)?;
+                (looks, most) = (looks + 1, most.max(got.len()));
+                let up = ctx.status_json().is_ok_and(|s| s["pid"] == d.pid());
+                if up {
+                    break;
+                }
+                ensure!(
+                    began.elapsed() < std::time::Duration::from_secs(120),
+                    "the daemon does not come up"
+                );
+            }
+            println!(
+                "until the daemon was up, {:?}: tagged got at most {most} new links, \
+                 {looks} looks",
+                began.elapsed()
+            );
+            if most > 0 {
+                failed.insert("after seeding: link".to_string());
+            }
+        }
+        ctx.wait_status(d.pid(), std::time::Duration::from_secs(120))?;
+        drop(sleepers);
+        if seeding {
+            break;
+        }
+    }
+    sp_status(ctx, "enforce")?;
+    for what in ["prog", "link"] {
+        let (_, open, n) = opened_by_id(AGENT, what)?;
+        ensure!(open.is_empty(), "once up: {} of {n} {what}s", open.len());
+    }
+    sp_end(d)?;
+    slow.remove()?;
+    ensure!(seeding, "seeding was always over too soon");
+    ensure!(
+        failed.is_empty(),
+        "a tagged process got the daemon's new objects by id: {failed:?}"
+    );
+    Ok(())
 }
 
 /// G-18..G-22 by use: a tagged lineage is refused every route to the daemon
@@ -5114,9 +5449,147 @@ fn stale_heartbeat_fails_open_w1(ctx: &Ctx) -> Result<()> {
     w1_end(d)
 }
 
+/// Sleeping processes, for seeding to look at. Killed on drop.
+pub(super) struct Sleepers(Vec<std::process::Child>);
+
+impl Sleepers {
+    pub(super) fn new(n: usize) -> Result<Self> {
+        let mut all = Self(Vec::new());
+        for _ in 0..n {
+            let child = std::process::Command::new("sleep").arg("600").spawn();
+            all.0.push(child.context("spawning sleep")?);
+        }
+        Ok(all)
+    }
+}
+
+impl Drop for Sleepers {
+    fn drop(&mut self) {
+        for child in &mut self.0 {
+            let _ = child.kill();
+        }
+        for child in &mut self.0 {
+            let _ = child.wait();
+        }
+    }
+}
+
+/// A cgroup that gives a daemon a hundredth of a CPU while it seeds. The
+/// daemon starts in it, so that only the limit is left to write once it
+/// seeds: a move then can take as long as much of the seeding.
+struct SlowCgroup {
+    max: String,
+    procs: String,
+    home_procs: String,
+}
+
+impl SlowCgroup {
+    const DIR: &str = "/sys/fs/cgroup/trueroot-slow";
+
+    fn new() -> Result<Self> {
+        const ROOT: &str = "/sys/fs/cgroup";
+        let own = fs::read_to_string("/proc/self/cgroup").context("reading the own cgroup")?;
+        let home = own.lines().find_map(|l| l.strip_prefix("0::"));
+        let slow = Self {
+            max: format!("{}/cpu.max", Self::DIR),
+            procs: format!("{}/cgroup.procs", Self::DIR),
+            home_procs: format!("{ROOT}{}/cgroup.procs", home.context("no cgroup v2")?),
+        };
+        write(&format!("{ROOT}/cgroup.subtree_control"), "+cpu")?;
+        fs::create_dir_all(Self::DIR).with_context(|| format!("creating {}", Self::DIR))?;
+        // A run that failed can have left its limit.
+        slow.free()?;
+        Ok(slow)
+    }
+
+    /// A daemon in the cgroup of its parent, this process.
+    fn start(&self, ctx: &Ctx, cfg: &str) -> Result<DaemonGuard> {
+        let me = std::process::id().to_string();
+        write(&self.procs, &me)?;
+        let d = ctx.start_daemon_with(cfg, &[]);
+        write(&self.home_procs, &me)?;
+        Ok(d)
+    }
+
+    fn limit(&self) -> Result<()> {
+        write(&self.max, "1000 100000")
+    }
+
+    fn free(&self) -> Result<()> {
+        write(&self.max, "max 100000")
+    }
+
+    fn remove(&self) -> Result<()> {
+        remove_cgroup(Self::DIR)
+    }
+}
+
+/// A restart whose seeding takes longer than `heartbeat_timeout_s`: the
+/// daemon has a hundredth of a CPU meanwhile ([`SlowCgroup`]). It goes on
+/// beating, and the programs of the daemon before it go on refusing.
+fn restart_enforces_while_it_seeds_slowly(ctx: &Ctx) -> Result<()> {
+    const CFG: &str = "enforce_enabled = true\nheartbeat_timeout_s = 3\n";
+    const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+    let slow_cg = SlowCgroup::new()?;
+    let mut d = w1_begin_with(ctx, CFG, &W1_POLICY.replace("MODE", "enforce"), &[])?;
+    let read = || fsop_in(AGENT, "read", "cred/key", "").map(|(_, code, _)| code);
+    ensure!(
+        read()? == EACCES,
+        "the read is not refused before the restart"
+    );
+
+    let mut slow = false;
+    // systemd's default `TasksMax` on a VM of 2 GB is about 2,350.
+    for others in [300, 900, 1_800] {
+        let sleepers = Sleepers::new(others)?;
+        let st = d.sigterm_and_wait(std::time::Duration::from_secs(20))?;
+        ensure!(st.success(), "daemon exit after SIGTERM: {st}");
+        d = slow_cg.start(ctx, CFG)?;
+        until_recording()?;
+        let began = Instant::now();
+        slow_cg.limit()?;
+        // The oldest beat seen while it seeds, and the read once a daemon
+        // that does not beat would be taken for dead.
+        let mut oldest = std::time::Duration::ZERO;
+        let mut late = None;
+        while late.is_none() && recording() {
+            let beat = slot(maps::HEARTBEAT, 0).context("no HEARTBEAT")?;
+            let age = trueroot::clock::boottime_ns()?.saturating_sub(beat);
+            oldest = oldest.max(std::time::Duration::from_nanos(age));
+            if began.elapsed() > TIMEOUT + std::time::Duration::from_secs(1) {
+                let code = read()?;
+                late = recording().then_some(code);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        slow_cg.free()?;
+        ctx.wait_status(d.pid(), std::time::Duration::from_secs(120))?;
+        drop(sleepers);
+        println!("{others} more processes: oldest beat {oldest:?}, late read {late:?}");
+        ensure!(oldest < TIMEOUT, "no beat for {oldest:?} during seeding");
+        if let Some(code) = late {
+            ensure!(code == EACCES, "during seeding the read gave {code}");
+            slow = true;
+            break;
+        }
+    }
+    w1_end(d)?;
+    slow_cg.remove()?;
+    ensure!(slow, "seeding was never slower than the heartbeat timeout");
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{DEFAULT_CLASSES, SHIPPED_POLICY, cpu_flag};
+    use super::super::{NIXOS, T2_LEGS};
+    use super::{DEFAULT_CLASSES, OWN_IDS_LEGS, SHIPPED_POLICY, cpu_flag};
+
+    /// A new T2 leg gets the restart and rollback scenarios too.
+    #[test]
+    fn own_ids_legs_are_the_t2_legs_but_nixos() {
+        let t2 = T2_LEGS.iter().filter(|d| **d != NIXOS);
+        assert!(t2.eq(OWN_IDS_LEGS), "{OWN_IDS_LEGS:?}");
+    }
 
     /// `default_policy_loads_clean` matches the coverage event by its object
     /// count, so a class added to the shipped policy and not here makes it

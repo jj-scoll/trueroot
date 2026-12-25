@@ -29,8 +29,10 @@ use trueroot_common::{
 use trueroot_events::{Effective, Event, EventId, Mode, Tag, Tamper, TamperRecord};
 use trueroot_policy::{
     ACTION_DENY, Action, CompiledPolicy, Decision, MODE_ENFORCE, Policy, SELF_CLASS,
-    class_in_any_dir, evaluate_name, evaluate_untagged, expand_web,
+    UNPLACED_CLASS, class_in_any_dir, evaluate_name, evaluate_untagged, expand_web,
 };
+
+use crate::loader::policy_hook_of;
 
 /// The key the replay evaluates with when the opener was not recorded: it is
 /// in no opener set.
@@ -66,6 +68,9 @@ pub enum Skip {
     DecodeProblem,
     /// On the built-in `trueroot.self` class, which no policy file defines.
     SelfClass,
+    /// On the built-in `trueroot.unplaced` class: a file whose path is not
+    /// known, so no class of the candidate can be tried on it.
+    Unplaced,
     /// No tags, no file or an unknown hook name.
     Unreadable,
 }
@@ -89,6 +94,9 @@ impl Recorded {
         }
         if l.object_class.as_deref() == Some(SELF_CLASS) {
             return Err(Skip::SelfClass);
+        }
+        if l.object_class.as_deref() == Some(UNPLACED_CLASS) {
+            return Err(Skip::Unplaced);
         }
         let file = e.file.as_ref().ok_or(Skip::Unreadable)?;
         let hook = match l.hook.as_deref() {
@@ -500,6 +508,8 @@ pub struct UnresolvedGroup {
 pub struct Skipped {
     /// On the built-in `trueroot.self` class.
     pub self_class: u64,
+    /// On the built-in `trueroot.unplaced` class.
+    pub unplaced: u64,
     pub decode_problem: u64,
     pub unreadable: u64,
 }
@@ -567,6 +577,7 @@ impl Tally {
         let r = match Recorded::from_event(e) {
             Ok(r) => r,
             Err(Skip::SelfClass) => return self.skipped.self_class += 1,
+            Err(Skip::Unplaced) => return self.skipped.unplaced += 1,
             Err(Skip::DecodeProblem) => return self.skipped.decode_problem += 1,
             Err(Skip::Unreadable) => return self.skipped.unreadable += 1,
         };
@@ -685,9 +696,9 @@ impl Tally {
 /// - which files its class holds: the id, paths, `names` and exclusions of every
 ///   class of the policy, with `@web/` expanded by `[web] roots` and read
 ///   as policy version 1 or 2. Every class counts because a file or
-///   directory two classes reach is in neither, the nearest directory entry
-///   of any class takes a file, an exclusion yields to another class, and
-///   classes claim in id order;
+///   directory two classes reach is in one of them or in neither, the
+///   nearest directory entry of any class takes a file, and an exclusion
+///   yields to another class;
 /// - its class's hooks and suffixes;
 /// - its tags or decoy paths, `suffix_only` and its `except_openers`.
 ///
@@ -791,6 +802,8 @@ pub struct CoveragePoint {
 ///   kind;
 /// - `scratch_miss`, `argv_truncated`: an exec decided without all of its
 ///   inputs, so a process may have gone untagged;
+/// - `exec_skipped`: an exec no program decided, so its process kept the
+///   tags from before it;
 /// - `tgid_map_full`: a process whose lineage has no mirror row, so a thread
 ///   without storage of its own has no tags;
 /// - `telemetry`, less `detection.unevaluated` (exec events detection did
@@ -805,14 +818,16 @@ pub struct CoveragePoint {
 /// Not here: `dir_walk_truncated` (a file below the walk's bound is in no
 /// class when the kernel denies as well, and the counter rises on every
 /// such open), `ancestor_walk_truncated` (it reads as "no terminal", which
-/// adds `AGENT_UNSAFE_LAUNCH`: more is recorded, not less), and the
-/// counters of records the replay does not read (`exec`, `exit`, `fork`,
+/// adds `AGENT_UNSAFE_LAUNCH`: more is recorded, not less),
+/// `fork_skipped` and `exit_skipped` (upper bounds), and the counters of
+/// records the replay does not read (`exec`, `exit`, `fork`,
 /// `file_change`) or of the launch guard (`guard_*`).
-pub const LOSS_COUNTERS: [&str; 5] = [
+pub const LOSS_COUNTERS: [&str; 6] = [
     "kernel_drops.seq_gap",
     "kernel_drops.scratch_miss",
     "kernel_drops.tgid_map_full",
     "kernel_drops.argv_truncated",
+    "kernel_drops.exec_skipped",
     "userspace_drops.telemetry",
 ];
 
@@ -831,6 +846,7 @@ impl CoveragePoint {
                 c.kernel_drops.scratch_miss,
                 c.kernel_drops.tgid_map_full,
                 c.kernel_drops.argv_truncated,
+                c.kernel_drops.exec_skipped,
                 c.userspace_drops
                     .telemetry
                     .saturating_sub(c.detection.as_ref().map_or(0, |d| d.unevaluated)),
@@ -1008,8 +1024,10 @@ pub fn evidence(
         for k in kinds {
             *tamper.entry(k.as_str()).or_default() += 1;
         }
-        for h in hooks.iter().filter(|h| p.hooks_failed.contains(h)) {
-            *failed.entry(h).or_default() += 1;
+        for h in hooks {
+            if p.hooks_failed.iter().any(|f| policy_hook_of(f) == h) {
+                *failed.entry(h).or_default() += 1;
+            }
         }
     }
     let counts = |m: BTreeMap<&str, u64>| {
@@ -1043,11 +1061,11 @@ pub fn deny_rules(p: &Policy) -> Vec<WatchedRule> {
 
 #[cfg(test)]
 mod tests {
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
     use std::time::Duration;
 
     use trueroot_events::{Coverage, EntityId, File, Lineage, Opener, Process, Rule};
-    use trueroot_policy::{Matches, Resolver, compile, parse};
+    use trueroot_policy::{Found, Hold, Matches, Resolver, compile, parse};
 
     use super::*;
 
@@ -1074,38 +1092,67 @@ mod tests {
     ];
     const DIRS: &[(&str, InodeKey)] = &[("/home/u/.ssh", SSH_DIR), ("/etc/systemd/system", UNITS)];
 
+    impl Fake {
+        fn file(&self, path: &str, key: InodeKey) -> Found {
+            Found {
+                dirs: self.parent_of(Path::new(path)).into_iter().collect(),
+                ..Found::new(path, key)
+            }
+        }
+    }
+
+    /// Whether one of `list` matches `path`, or its name if it has no `/`.
+    fn hit(list: &[String], path: &str) -> bool {
+        list.iter().any(|g| {
+            let name = path.rsplit('/').next().unwrap_or(path);
+            let on = if g.contains('/') { path } else { name };
+            glob::Pattern::new(g).is_ok_and(|p| {
+                p.matches_with(
+                    on,
+                    glob::MatchOptions {
+                        require_literal_separator: true,
+                        ..Default::default()
+                    },
+                )
+            })
+        })
+    }
+
     impl Resolver for Fake {
-        fn paths(&self, globs: &[String], exclude: &[String]) -> Matches {
-            let hit = |list: &[String], path: &str| {
-                list.iter().any(|g| {
-                    let name = path.rsplit('/').next().unwrap_or(path);
-                    let on = if g.contains('/') { path } else { name };
-                    glob::Pattern::new(g).is_ok_and(|p| {
-                        p.matches_with(
-                            on,
-                            glob::MatchOptions {
-                                require_literal_separator: true,
-                                ..Default::default()
-                            },
-                        )
-                    })
-                })
-            };
+        fn paths(&self, globs: &[String], exclude: &[String], _hold: &Hold) -> Matches {
             Matches {
                 objects: FILES
                     .iter()
                     .filter(|(p, _)| hit(globs, p) && !hit(exclude, p))
-                    .map(|(p, k)| (PathBuf::from(p), *k))
+                    .map(|(p, k)| self.file(p, *k))
                     .collect(),
-                escaped: Vec::new(),
+                ..Matches::default()
             }
         }
 
-        fn dirs(&self, globs: &[String]) -> Vec<(PathBuf, InodeKey)> {
-            DIRS.iter()
+        fn dirs(&self, globs: &[String], _hold: &Hold) -> Matches {
+            let found = DIRS
+                .iter()
                 .filter(|(d, _)| globs.iter().any(|g| g.trim_end_matches('/') == *d))
-                .map(|(d, k)| (PathBuf::from(d), *k))
-                .collect()
+                .map(|(d, k)| Found::new(d, *k));
+            Matches {
+                objects: found.collect(),
+                ..Matches::default()
+            }
+        }
+
+        fn excluded_files(
+            &self,
+            globs: &[(String, u32)],
+            exclude: &[String],
+            _max: usize,
+        ) -> (Vec<Found>, usize) {
+            let children: Vec<String> = globs.iter().map(|(g, _)| format!("{g}*")).collect();
+            let files = FILES
+                .iter()
+                .filter(|(p, _)| hit(&children, p) && hit(exclude, p))
+                .map(|(p, k)| self.file(p, *k));
+            (files.collect(), 0)
         }
 
         fn parent_of(&self, path: &Path) -> Option<InodeKey> {
@@ -1720,6 +1767,8 @@ action = "deny"
         let mut own = e.clone();
         own.lineage.as_mut().unwrap().object_class = Some(SELF_CLASS.into());
         assert_eq!(Recorded::from_event(&own), Err(Skip::SelfClass));
+        own.lineage.as_mut().unwrap().object_class = Some("trueroot.unplaced".into());
+        assert_eq!(Recorded::from_event(&own), Err(Skip::Unplaced));
         let mut odd = e;
         odd.lineage.as_mut().unwrap().hook = Some("no_such_hook".into());
         assert_eq!(Recorded::from_event(&odd), Err(Skip::Unreadable));
@@ -2070,7 +2119,7 @@ action = "deny"
         // seq_gap: 5, 8, then a restart and 2. telemetry stands still.
         for (p, gap) in points.iter_mut().zip([5, 8, 2, 2, 2]) {
             p.other_lost[0] = gap;
-            p.other_lost[4] = 9;
+            p.other_lost[5] = 9;
         }
         let e = evidence(&points, since, until, 60, &rules, &hooks);
         assert_eq!(counts(&e.other_lost), [("kernel_drops.seq_gap", 5)]);
@@ -2119,6 +2168,18 @@ action = "deny"
         let e = evidence(&points, since, until, 60, &rules, &hooks);
         assert_eq!(counts(&e.hooks_failed), [("inode_unlink", 1)]);
         assert!(!e.complete());
+
+        // A class lists an ACL hook by its attribute hook's name. A report
+        // with both failed counts once.
+        let hooks = ["inode_setxattr".to_owned()];
+        let mut points = clean.clone();
+        points[0].hooks_failed = vec!["inode_remove_acl".into()];
+        assert!(evidence(&points, since, until, 60, &rules, &hooks).complete());
+        points[1].hooks_failed = vec!["inode_set_acl".into()];
+        assert!(!evidence(&points, since, until, 60, &rules, &hooks).complete());
+        points[2].hooks_failed = vec!["inode_setxattr".into(), "inode_set_acl".into()];
+        let e = evidence(&points, since, until, 60, &rules, &hooks);
+        assert_eq!(counts(&e.hooks_failed), [("inode_setxattr", 2)]);
     }
 
     #[test]
@@ -2244,6 +2305,8 @@ action = "deny"
         cov.kernel_drops.scratch_miss = 4;
         cov.kernel_drops.tgid_map_full = 5;
         cov.kernel_drops.argv_truncated = 6;
+        cov.kernel_drops.exec_skipped = 11;
+        cov.kernel_drops.fork_skipped = 98;
         cov.kernel_drops.ancestor_walk_truncated = 7;
         // 2 of the 10 are exec events detection did not evaluate.
         cov.userspace_drops.telemetry = 10;
@@ -2272,7 +2335,7 @@ action = "deny"
                 userspace_lost: 2,
                 store_degraded: false,
                 t2: true,
-                other_lost: [3, 4, 5, 6, 8],
+                other_lost: [3, 4, 5, 6, 11, 8],
                 walks_cut: 7,
                 tamper: vec![Tamper::RingGap],
                 last_tamper: Some(last),

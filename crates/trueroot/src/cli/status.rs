@@ -3,11 +3,12 @@
 //!
 //! Exit 0 when the daemon is alive at T2 with a healthy pipeline, 1 when
 //! alive below T2 or with an unhealthy pipeline (not started, a thread died,
-//! the ECS sink or forward feed closed or out of space, the detection thread
-//! dead, or Sigma rules that failed to load) or with an antivirus scanner
-//! that is configured and not running, 3 when it is not running (no status
-//! file, or its pid is dead). Drop and scanner counters never affect the
-//! exit code.
+//! the ECS sink or forward feed closed, stuck or out of space, the detection
+//! thread dead, or Sigma rules that failed to load) or with an antivirus
+//! scanner that is configured and not running, 3 when it is not running (no
+//! status file, or its pid is dead). Drop and scanner counters never affect
+//! the exit code. Also 1 when the policy asked for last is not in force; one
+//! in force without some of its objects is a warning only.
 //!
 //! `--expect-tier` replaces the T2 in that rule: 0 at that tier or better.
 //! It also exits 1 until the daemon's first heartbeat.
@@ -86,11 +87,8 @@ pub fn run(cfg: &Config, json: bool, expect_tier: Option<Tier>) -> u8 {
         ns / 1_000_000_000 > cfg.heartbeat_timeout_s
     });
     let p = &st.pipeline;
-    let ecs_unhealthy = p.ecs.as_ref().is_some_and(|e| !e.open || e.last_write_full);
-    let forward_unhealthy = p
-        .forward
-        .as_ref()
-        .is_some_and(|f| !f.open || f.last_write_full);
+    let ecs_unhealthy = p.ecs.as_ref().is_some_and(feed_unhealthy);
+    let forward_unhealthy = p.forward.as_ref().is_some_and(feed_unhealthy);
     // `sigma` is present exactly when `sigma_rules_dir` is configured.
     let sigma_unhealthy = p
         .sigma
@@ -101,7 +99,8 @@ pub fn run(cfg: &Config, json: bool, expect_tier: Option<Tier>) -> u8 {
     // A configured scanner that is not running; its counters never count.
     let scanner_unhealthy = st.scanner.as_ref().is_some_and(|s| s.state != "running");
     let below = rank(tier) < rank(expect_tier.unwrap_or(Tier::T2));
-    u8::from(below || stale || pipeline_unhealthy || scanner_unhealthy)
+    let no_policy = st.policy.not_in_force();
+    u8::from(below || stale || pipeline_unhealthy || scanner_unhealthy || no_policy)
 }
 
 /// Tiers in order, the best highest.
@@ -203,6 +202,14 @@ pub fn render(st: &Status, d: &TierDecision, age_ns: Option<u64>, timeout_s: u64
         "policy: generation {}, last error: {err}",
         st.policy.generation
     );
+    if st.policy.not_in_force() {
+        let _ = writeln!(
+            out,
+            "policy: REJECTED: the policy asked for last is not in force"
+        );
+    } else if st.policy.last_error.is_some() {
+        let _ = writeln!(out, "policy: warning: in force, but not all of it");
+    }
     if let Some(e) = &st.enforcement {
         let line = match (e.configured, e.armed, e.reason.as_deref()) {
             (false, ..) => "off (enforce_enabled = false)".to_owned(),
@@ -213,6 +220,10 @@ pub fn render(st: &Status, d: &TierDecision, age_ns: Option<u64>, timeout_s: u64
             ),
         };
         let _ = writeln!(out, "enforcement: {line}");
+    }
+    if let Some(s) = &st.self_protection {
+        // The reason is among those above.
+        let _ = writeln!(out, "self-protection: {}", sanitize(&s.state));
     }
     let _ = writeln!(out, "hooks attached: {}", names(&st.hooks_attached));
     let _ = writeln!(out, "hooks failed: {}", names(&st.hooks_failed));
@@ -270,6 +281,11 @@ pub fn render(st: &Status, d: &TierDecision, age_ns: Option<u64>, timeout_s: u64
         dr.ancestor_walk_truncated,
         dr.dir_walk_truncated,
         dr.record_only_limited
+    );
+    let _ = writeln!(
+        out,
+        "       exec_skipped {}, fork_skipped {}, exit_skipped {}",
+        dr.exec_skipped, dr.fork_skipped, dr.exit_skipped
     );
     let _ = writeln!(
         out,
@@ -335,8 +351,14 @@ pub fn render(st: &Status, d: &TierDecision, age_ns: Option<u64>, timeout_s: u64
         let dd = &p.decode_drops;
         let _ = writeln!(
             out,
-            "pipeline: {alive}; decode drops truncated {}, unknown_kind {}, version {}; sink failures {}; clock fallbacks {}",
-            dd.truncated, dd.unknown_kind, dd.version, p.sink_failures, p.clock_fallbacks
+            "pipeline: {alive}; decode drops truncated {}, unknown_kind {}, version {}; sink failures {}; clock fallbacks {}; live processes forgotten {}; parents not checked {}",
+            dd.truncated,
+            dd.unknown_kind,
+            dd.version,
+            p.sink_failures,
+            p.clock_fallbacks,
+            p.live_evicted,
+            p.parents_unchecked
         );
         let Some(e) = &p.ecs else {
             let _ = writeln!(out, "ecs: not reported (older daemon)");
@@ -436,11 +458,22 @@ fn render_sigma(out: &mut String, s: &SigmaStatus) {
     );
 }
 
+/// A JSON-lines feed that is closed, out of space, stuck or too slow.
+fn feed_unhealthy(e: &EcsStatus) -> bool {
+    !e.open || e.last_write_full || e.stalled
+}
+
 /// The state line of one JSON-lines feed (`ecs`, `forward`).
 fn render_feed(out: &mut String, name: &str, e: &EcsStatus) {
     let counters = format!(
-        "dropped rate {}, full {}, closed {}, write errors {}; chunks deleted {}",
-        e.dropped_rate, e.dropped_full, e.dropped_closed, e.write_errors, e.chunks_deleted
+        "dropped rate {}, full {}, closed {}, queue {}, coverage {}, write errors {}; chunks deleted {}",
+        e.dropped_rate,
+        e.dropped_full,
+        e.dropped_closed,
+        e.dropped_queue,
+        e.dropped_coverage,
+        e.write_errors,
+        e.chunks_deleted
     );
     if !e.open {
         let why = e
@@ -448,6 +481,12 @@ fn render_feed(out: &mut String, name: &str, e: &EcsStatus) {
             .as_deref()
             .map_or("no reason recorded".into(), sanitize);
         let _ = writeln!(out, "{name}: CLOSED: {why}");
+        let _ = writeln!(out, "{name} drops: {counters}");
+    } else if e.stalled {
+        let _ = writeln!(
+            out,
+            "{name}: STUCK: writes to its directory do not return, or are too slow"
+        );
         let _ = writeln!(out, "{name} drops: {counters}");
     } else if e.last_write_full {
         let _ = writeln!(out, "{name}: LAST WRITE FAILED: disk full");
@@ -461,6 +500,24 @@ fn render_feed(out: &mut String, name: &str, e: &EcsStatus) {
 mod tests {
     use super::*;
     use crate::fim::FimStatus;
+    use crate::status::SelfProtStatus;
+
+    #[test]
+    fn render_shows_skipped_programs() {
+        let mut st = Status {
+            tier: "T2".into(),
+            ..Status::default()
+        };
+        st.drops.exec_skipped = 3;
+        st.drops.fork_skipped = 4;
+        st.drops.exit_skipped = 5;
+        let (d, _) = decision(&st);
+        let out = render(&st, &d, None, 30);
+        assert!(
+            out.contains("       exec_skipped 3, fork_skipped 4, exit_skipped 5\n"),
+            "{out}"
+        );
+    }
 
     #[test]
     fn render_shows_fim_line_and_file_change_drop() {
@@ -493,6 +550,31 @@ mod tests {
             ),
             "{on}"
         );
+    }
+
+    /// The state too, not only the reason of a `partial` one. An older
+    /// daemon reports none.
+    #[test]
+    fn render_shows_the_self_protection_state() {
+        let mut st = Status {
+            tier: "T2".into(),
+            ..Status::default()
+        };
+        let (d, _) = decision(&st);
+        let none = render(&st, &d, None, 30);
+        assert!(!none.contains("self-protection:"), "{none}");
+        for state in ["enforce", "audit", "partial", "off"] {
+            st.self_protection = Some(SelfProtStatus {
+                state: state.into(),
+                hooks: Vec::new(),
+                reason: None,
+            });
+            let out = render(&st, &d, None, 30);
+            assert!(
+                out.contains(&format!("\nself-protection: {state}\n")),
+                "{out}"
+            );
+        }
     }
 
     /// W5 Task 6: one line per mark and isolation, and the last action;

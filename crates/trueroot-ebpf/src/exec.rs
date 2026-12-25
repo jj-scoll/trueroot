@@ -28,15 +28,23 @@
 //! `m5` = (`bprm->file` inode, cgroup leaf) in `WEB_UNITS` (web-runtime
 //! slice 4); a unit entry has no gate rows and no unsafe flags, so it
 //! takes no slot.
+//!
+//! **Skipped runs.** The kernel does not run a tracing program on a CPU
+//! where that program is already running. `on_exec` takes the exec's
+//! `EXEC_SCRATCH` row, so a row still there when `bprm_execve` returns 0
+//! is an exec it did not run for, and `on_recover` does its work then:
+//! the same task, before it returns to user space.
 
 use aya_ebpf::{
     bindings::task_struct,
-    helpers::generated::{bpf_probe_read_kernel_str, bpf_probe_read_user},
-    programs::{BtfTracePointContext, FEntryContext},
+    helpers::generated::{
+        bpf_get_current_task_btf, bpf_probe_read_kernel_str, bpf_probe_read_user,
+    },
+    programs::{BtfTracePointContext, FEntryContext, FExitContext},
 };
 use trueroot_common::{
     CatalogueEntry, ExecScratch, InodeKey, KIND_EXEC, KIND_LAUNCH_GUARD, RawExec, RawLaunchGuard,
-    config_idx, drop_idx, guard_flag, match_kind, tags,
+    config_idx, drop_idx, guard_flag, match_kind, tags, xcount,
 };
 
 use core::ptr::write_bytes;
@@ -46,9 +54,11 @@ use crate::argv::{
     ArgvWork, ExecVars, argv_token, gate_token, read_args, set_arg_key, set_basename_key,
     set_flag_key, set_gate_key, vr, vw,
 };
-use crate::events::{count_drop, current_pid, fill_header, reserve, reserve_alert};
+use crate::events::{count_drop, count_x, current_pid, fill_header, reserve, reserve_alert};
 use crate::lineage::{is_empty, lineage_get, lineage_store, mirror, orphan_check};
-use crate::maps::{ARGV_WORK, CATALOGUE_ARGV, CATALOGUE_INODE, EXEC_SCRATCH, UNSAFE_FLAGS};
+use crate::maps::{
+    ARGV_WORK, CATALOGUE_ARGV, CATALOGUE_INODE, EXEC_SCRATCH, RECOVER_WORK, UNSAFE_FLAGS,
+};
 use crate::offsets::{
     NO_INODE, OFF_BPRM_ARGC, OFF_BPRM_FILE, OFF_BPRM_FILENAME, OFF_BPRM_INTERP, OFF_DENTRY_NAME,
     OFF_FILE_DENTRY, OFF_MM_ARG_END, OFF_MM_ARG_START, OFF_TASK_MM, file_inode_key, login_of,
@@ -212,6 +222,54 @@ unsafe fn unsafe_flag(w: *mut ArgvWork, have: u32) -> bool {
 
 /// # Safety
 /// Must be called from the `sched_process_exec` BTF tracepoint.
+#[inline(always)]
+pub unsafe fn on_exec(ctx: &BtfTracePointContext) {
+    let Some(w) = ARGV_WORK.get_ptr_mut(0) else {
+        return;
+    };
+    // SAFETY: the tracepoint's arguments; `w` is this CPU's work value.
+    unsafe { record(ctx.arg(0), ctx.arg::<u64>(1) as u32, ctx.arg(2), w) };
+    // After another thread's exec the task has the leader's pid. A row the
+    // leader left there (its own exec failed) is not this exec's, and
+    // `on_recover` must not take it for one.
+    let _ = EXEC_SCRATCH.remove(&current_pid());
+}
+
+/// Records the exec that has just succeeded if [`on_exec`] did not run for
+/// it. An exec by a thread that was not the leader has its row under the
+/// pid it had before, so it is not found here and stays a counted loss.
+///
+/// # Safety
+/// Must be called from the fexit of a `bprm_execve` with one parameter,
+/// when it returned 0.
+#[inline(always)]
+pub unsafe fn on_recover(ctx: &FExitContext) {
+    let pid = current_pid();
+    // SAFETY: a plain map lookup; the value is copied out.
+    let Some(last) = (unsafe { EXEC_SCRATCH.get(&pid) }).map(|s| s.last) else {
+        return;
+    };
+    let bprm: u64 = ctx.arg(0);
+    // The last round is the file now running; any other row is left over.
+    if last != file_inode_key(rd::<u64>(bprm, &OFF_BPRM_FILE).unwrap_or(0)) {
+        return;
+    }
+    let Some(w) = RECOVER_WORK.get_ptr_mut(0) else {
+        return;
+    };
+    count_x(xcount::EXEC_RECOVERED);
+    // SAFETY: the current task as a trusted pointer; `bprm` is freed only
+    // after `bprm_execve` has returned to its caller; `w` is this CPU's
+    // work value, which no other program uses.
+    unsafe { record(bpf_get_current_task_btf(), pid, bprm, w) };
+}
+
+/// The new lineage and the `RawExec` of `task`, which has just executed
+/// `bprm`; `old_pid` is the pid that ran the bprm rounds.
+///
+/// # Safety
+/// `task` must be a trusted task pointer and `w` this CPU's value of a work
+/// map that only the calling program uses.
 ///
 /// The body runs in phases. Each phase leaves its results in `w.v` /
 /// `w.l` (map memory, volatile) and the next reads them back, so the
@@ -220,16 +278,10 @@ unsafe fn unsafe_flag(w: *mut ArgvWork, have: u32) -> bool {
 /// failed read doubled the paths through the rest of the program, and the
 /// first Task 9 build hit the 1M-instruction limit.
 #[inline(always)]
-pub unsafe fn on_exec(ctx: &BtfTracePointContext) {
-    let task: *mut task_struct = ctx.arg(0);
-    let old_pid = ctx.arg::<u64>(1) as u32;
-    let bprm: u64 = ctx.arg(2);
+unsafe fn record(task: *mut task_struct, old_pid: u32, bprm: u64, w: *mut ArgvWork) {
     let t = task as u64;
     crate::foreign::on_exec(t);
 
-    let Some(w) = ARGV_WORK.get_ptr_mut(0) else {
-        return;
-    };
     // SAFETY: `w` is this CPU's work value; every access below stays
     // inside it, and every `v` field is read only with `vr`.
     unsafe {
@@ -237,7 +289,7 @@ pub unsafe fn on_exec(ctx: &BtfTracePointContext) {
         write_bytes(v.cast::<u8>(), 0, size_of::<ExecVars>());
 
         // Phase 1: the lineage before this exec, and the bprm rounds.
-        // SAFETY: tracepoint arguments are trusted task pointers.
+        // SAFETY: the caller's `task` is a trusted task pointer.
         match lineage_get(task) {
             Some(p) => {
                 (*w).l = *p;

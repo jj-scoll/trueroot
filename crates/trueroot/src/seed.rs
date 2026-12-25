@@ -154,6 +154,9 @@ pub struct SeedStats {
 /// How the line in `status.json` `reasons` about [`SeedGaps`] starts.
 pub const GAP_REASON: &str = "running processes were not all seeded";
 
+/// What it says of [`SeedGaps::forks_skipped`], after the number.
+pub const SKIPPED: &str = "runs of the fork program were skipped by the kernel, on the whole host";
+
 /// Where a running process may have been left without the tags it should
 /// have, so that a gap is reported and not silent.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -165,8 +168,11 @@ pub struct SeedGaps {
     pub unresolved: u64,
     /// The kernel refused the value.
     pub unwritten: u64,
-    /// Forks the kernel had no room to record, or skipped the program for.
+    /// Forks the kernel had no room to record.
     pub forks_lost: u64,
+    /// Runs of the fork program that the kernel skipped, on the whole host:
+    /// the most forks that can be missing from the record for it.
+    pub forks_skipped: u64,
     /// Seeding reached its limit before it had made sure that nothing is
     /// left to tag.
     pub incomplete: bool,
@@ -187,6 +193,7 @@ impl SeedGaps {
             (self.unresolved, "had an ancestor that exited unread"),
             (self.unwritten, "could not be written"),
             (self.forks_lost, "forks were not recorded"),
+            (self.forks_skipped, SKIPPED),
         ]
         .into_iter()
         .filter(|(n, _)| *n > 0)
@@ -511,17 +518,21 @@ fn ctl_map(dir: &Path) -> Result<Array<MapData, u64>, String> {
 }
 
 /// When seeding gives up on a tree that forks faster than it can be tagged.
-/// The daemon beats its heartbeat right before and right after seeding: with
-/// the first pass, which has no limit, this has to stay below
-/// `heartbeat_timeout_s` (30 s by default, 3 s at least).
+/// The first pass has no limit: it ends when every process listed was read.
 const LIMIT: Limit = Limit {
     rounds: 1000,
     time: Duration::from_secs(2),
 };
 
 /// Seeds every running process (see the module docs) through the pinned maps
-/// in `dir`.
-pub fn seed_existing(dir: &Path, resolved: &ResolvedCatalogue) -> Result<SeedStats, String> {
+/// in `dir`. `beat` beats the heartbeat, and is called for each process: all
+/// of them can take longer than `heartbeat_timeout_s`, one that hangs must
+/// not look alive.
+pub fn seed_existing(
+    dir: &Path,
+    resolved: &ResolvedCatalogue,
+    beat: &dyn Fn(),
+) -> Result<SeedStats, String> {
     let open = |name| Ok::<_, String>(Map::HashMap(pinned(dir, name)?));
     let task = TaskStorageMap::new(pinned(dir, maps::TASK_LINEAGE)?);
     let mut by_tgid =
@@ -532,10 +543,14 @@ pub fn seed_existing(dir: &Path, resolved: &ResolvedCatalogue) -> Result<SeedSta
         by_tgid: &mut by_tgid,
         forks: &mut forks,
     };
-    seed_with(&mut maps, resolved).map_err(|e| e.to_string())
+    seed_with(&mut maps, resolved, beat).map_err(|e| e.to_string())
 }
 
-fn seed_with(maps: &mut SeedMaps<'_>, resolved: &ResolvedCatalogue) -> io::Result<SeedStats> {
+fn seed_with(
+    maps: &mut SeedMaps<'_>,
+    resolved: &ResolvedCatalogue,
+    beat: &dyn Fn(),
+) -> io::Result<SeedStats> {
     let npt = ns_per_tick();
     let (proc, shared) = match Procfs::detached() {
         Ok(own) => (own, false),
@@ -544,7 +559,7 @@ fn seed_with(maps: &mut SeedMaps<'_>, resolved: &ResolvedCatalogue) -> io::Resul
             (Procfs::mounted()?, true)
         }
     };
-    let mut kernel = Kernel::new(maps, proc, npt)?;
+    let mut kernel = Kernel::new(maps, proc, npt, beat)?;
     let mut stats = tree::seed(&mut kernel, resolved, npt, LIMIT)?;
     stats.gaps.unwritten += kernel.unmirrored;
     stats.gaps.forks_unread = kernel.fork_errors();
@@ -564,7 +579,8 @@ mod tests {
     pub(super) const NS: u64 = 10_000_000;
     pub(super) const AGENT_EXE: InodeKey = InodeKey { dev: 1, ino: 10 };
     const NODE_EXE: InodeKey = InodeKey { dev: 1, ino: 11 };
-    const PM_EXE: InodeKey = InodeKey { dev: 1, ino: 12 };
+    pub(super) const PM_EXE: InodeKey = InodeKey { dev: 1, ino: 12 };
+    pub(super) const WEB_EXE: InodeKey = InodeKey { dev: 1, ino: 13 };
 
     fn entry(id: u32, self_tags: u32, child_tags: u32, class: u32) -> CatalogueEntry {
         CatalogueEntry {
@@ -577,13 +593,15 @@ mod tests {
 
     /// agent (id 1, exe, AGENT); node interpreter (id 0); "cli.js" under
     /// node (id 2, AGENT); lt-pm (id 3, gated: PKG_INSTALL for `install`);
-    /// basename build-script-build (id 4, PKG_INSTALL).
+    /// basename build-script-build (id 4, PKG_INSTALL); web server (id 6,
+    /// exe, WEB_RUNTIME).
     pub(super) fn catalogue() -> ResolvedCatalogue {
         let mut c = ResolvedCatalogue {
             inode: BTreeMap::from([
                 (AGENT_EXE, (entry(1, tags::AGENT, 0, 0), "/a".into())),
                 (NODE_EXE, (entry(0, 0, 0, interp::NODE), "/n".into())),
                 (PM_EXE, (entry(3, 0, 0, 0), "/pm".into())),
+                (WEB_EXE, (entry(6, tags::WEB_RUNTIME, 0, 0), "/web".into())),
             ]),
             ..Default::default()
         };
@@ -963,7 +981,7 @@ mod tests {
     /// Whether a running process called `name` is in the list to seed.
     fn listed(name: &[u8]) -> bool {
         let c = process_called(name);
-        kernel::list(&Procfs::mounted().unwrap())
+        kernel::list(&Procfs::mounted().unwrap(), &|| {})
             .unwrap()
             .procs
             .iter()

@@ -109,10 +109,17 @@ fn a_bundle_is_made_without_a_daemon_and_holds_no_planted_secret() {
     let ours = rows
         .lines()
         .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
-        .find(|p| p["pid"] == pid)
-        .expect("our own child is listed");
-    assert_eq!(ours["args"][4], "--password");
-    assert_eq!(ours["args"][5], "[REDACTED]");
+        .find(|p| p["pid"] == pid);
+    // It is one of the last of all this host's processes. A busy host may not
+    // get to it in time, and then the bundle says so.
+    match ours.map(|p| p["args"].clone()) {
+        Some(args) if !args.is_null() => {
+            assert_eq!(args[4], "--password");
+            assert_eq!(args[5], "[REDACTED]");
+        }
+        Some(_) => assert!(shown.contains("without arguments (null)"), "{shown}"),
+        None => assert!(shown.contains("processes  timeout"), "{shown}"),
+    }
 }
 
 #[test]

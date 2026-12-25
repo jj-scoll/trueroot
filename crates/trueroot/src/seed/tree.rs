@@ -1,6 +1,6 @@
 //! The seeding algorithm, apart from the kernel it runs against.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::io;
 use std::time::Duration;
 
@@ -61,6 +61,14 @@ pub(super) trait World {
     /// it holds another by now.
     fn replace(&mut self, id: Id, from: &TaskLineage, to: &TaskLineage) -> Put;
     fn elapsed(&self) -> Duration;
+    /// Called for each process that seeding comes to.
+    fn progress(&mut self);
+    /// Whether the kernel holds a value for it; also when that is not known.
+    fn holds(&self, id: Id) -> bool;
+    /// Waits for the kernel's programs that run now: one that began before a
+    /// write of seeding can still write what it read before that. Then sets
+    /// the rows of `ids` to what their storage holds.
+    fn level(&mut self, ids: &BTreeSet<Id>);
 }
 
 /// When seeding stops although there may be more to do.
@@ -85,6 +93,11 @@ struct Node {
     /// catalogue by then, so they saw every exec of this process.
     recorded: bool,
     image: Image,
+    /// The kernel held nothing for it when it was first read. What it holds
+    /// later is from seeding, or from an exec that did not know what it was.
+    bare: bool,
+    /// Read since its lineage was last worked out.
+    fresh: bool,
     /// Its lineage, once it has one.
     rec: Option<SeedRecord>,
     /// The part of `rec` the kernel did not know when it handled the
@@ -113,6 +126,8 @@ impl Node {
             parent,
             recorded,
             image,
+            bare: false,
+            fresh: false,
             rec: None,
             gives: None,
             batch: 0,
@@ -127,9 +142,11 @@ impl Node {
             Read::Gone => Image::Gone,
             Read::Kernel => Image::Kernel,
             Read::Proc(mut p) => {
-                if let Some(parent) = self.parent.filter(|_| self.recorded) {
+                // Without a ppid its stat could not be read.
+                if let Some(parent) = self.parent.filter(|_| self.recorded || p.ppid == 0) {
                     p.ppid = parent.tgid;
                 }
+                self.fresh = true;
                 Image::Read(p)
             }
         };
@@ -145,6 +162,8 @@ struct Tree<'a, W> {
     first_pass: bool,
     /// When to stop, known after the first pass.
     until: Option<Duration>,
+    /// Written since [`World::level`].
+    written: BTreeSet<Id>,
     /// Batches of forks read so far.
     batches: u32,
     /// [`WALKS`] were not enough: somebody's parent may be a wrong guess.
@@ -160,6 +179,10 @@ struct Tree<'a, W> {
 /// child it forked without it is in the next batch of forks: the rounds
 /// follow a growing tree to its tips, and end when one finds nothing left to
 /// tag. A child that got everything from the kernel is no reason for another.
+///
+/// An exec or an orphan mark that was under way during a write puts the older
+/// value back. So the last round is one after [`World::level`]: whatever still
+/// runs then began after the writes, and read them.
 pub(super) fn seed(
     world: &mut impl World,
     resolved: &ResolvedCatalogue,
@@ -173,6 +196,7 @@ pub(super) fn seed(
         nodes: BTreeMap::new(),
         first_pass: true,
         until: None,
+        written: BTreeSet::new(),
         batches: 0,
         behind: false,
         seeded: 0,
@@ -204,12 +228,13 @@ pub(super) fn seed(
         }
         if !changed {
             (listing, changed) = t.last()?;
-            if !changed {
+            if !changed && !t.level() {
                 break (listing, false);
             }
         }
         rounds += 1;
         if rounds >= limit.rounds || t.late() {
+            t.level();
             break (listing, true);
         }
     };
@@ -236,8 +261,11 @@ impl<W: World> Tree<'_, W> {
             if self.late() {
                 return Ok((listing, true));
             }
-            let image = self.world.read(id);
-            self.nodes.entry(id).and_modify(|n| n.look(image));
+            self.world.progress();
+            if let Some(mut n) = self.nodes.remove(&id) {
+                self.look(id, &mut n);
+                self.nodes.insert(id, n);
+            }
         }
         let changed = self.settle(&ids, false);
         let listed: HashSet<Id> = listing.procs.iter().map(|(id, _)| *id).collect();
@@ -271,6 +299,15 @@ impl<W: World> Tree<'_, W> {
         }
         self.behind = true;
         all
+    }
+
+    /// Whether anything was written since the last call.
+    fn level(&mut self) -> bool {
+        let written = std::mem::take(&mut self.written);
+        if !written.is_empty() {
+            self.world.level(&written);
+        }
+        !written.is_empty()
     }
 
     fn late(&self) -> bool {
@@ -360,12 +397,20 @@ impl<W: World> Tree<'_, W> {
     }
 
     fn settle_one(&mut self, id: Id, quick: bool) -> bool {
+        self.world.progress();
         let Some(mut n) = self.nodes.remove(&id) else {
             return false;
         };
         let changed = self.give(id, &mut n, quick);
         self.nodes.insert(id, n);
         changed
+    }
+
+    fn look(&mut self, id: Id, n: &mut Node) {
+        if matches!(n.image, Image::Unread) {
+            n.bare = !self.world.holds(id);
+        }
+        n.look(self.world.read(id));
     }
 
     fn give(&mut self, id: Id, n: &mut Node, quick: bool) -> bool {
@@ -388,7 +433,7 @@ impl<W: World> Tree<'_, W> {
         // it can get a tag its parent has only from a later exec.
         let from = parent.and_then(|p| if n.recorded { &p.gives } else { &p.rec }.clone());
         if !quick && matches!(n.image, Image::Unread) {
-            n.look(self.world.read(id));
+            self.look(id, n);
         }
         let want = match &n.image {
             Image::Kernel => return false,
@@ -401,6 +446,7 @@ impl<W: World> Tree<'_, W> {
         if is_empty(&want.lineage) {
             return false;
         }
+        let fresh = std::mem::take(&mut n.fresh);
         let (mut wrote, mut again) = (false, false);
         let mut rec = want.clone();
         let mut base = n.gives.take();
@@ -418,6 +464,21 @@ impl<W: World> Tree<'_, W> {
             }
             Put::Exists(k) => {
                 rec.lineage = k;
+                // It has exec'd since it was read, or was read a second time:
+                // the kernel does not know of the program that was found. If
+                // it holds that program's tags it does know, and has handed
+                // them to every child since: one that lacks them is older.
+                // A missing WEB_SPAWN says so only of a program without tags of
+                // its own: with some, it can be the one the kernel knows.
+                let above = inherited.as_ref().map_or(0, |i| i.lineage.tags);
+                let own = want.lineage.tags & !(above | tags::WEB_SPAWN) | want.lineage.child_tags;
+                let spawn = if own == 0 { 0 } else { tags::WEB_SPAWN };
+                let known = k.tags | above | spawn;
+                let unknown =
+                    want.lineage.tags & !known != 0 || want.lineage.child_tags & !k.child_tags != 0;
+                if n.bare && fresh && !n.recorded && unknown {
+                    base = with(Some(want.clone()), base.as_ref());
+                }
                 let owed = with(base.clone(), inherited.as_ref());
                 let l = owed.map(|o| merged(&k, &o.lineage, inherited.as_ref(), &want.lineage));
                 let l = l.filter(|l| *l != k);
@@ -445,6 +506,7 @@ impl<W: World> Tree<'_, W> {
             }
         }
         if wrote {
+            self.written.insert(id);
             *if self.first_pass {
                 &mut self.seeded
             } else {

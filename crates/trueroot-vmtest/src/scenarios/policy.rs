@@ -6,29 +6,33 @@
 //! `active.toml` at start). Openers get their tags from the lineage test
 //! catalogue plus `lt-pmsh` (a `/bin/sh` copy tagged PKG_MANAGER).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
+use jiff::Timestamp;
+use trueroot::{clock, config::Config, store::StoreReader};
 use trueroot_common::{InodeKey, fsid, tags};
-use trueroot_events::{Effective, Event, Mode, Tag};
+use trueroot_events::{Effective, Event, Mode, ObjectState, Tag};
 use trueroot_policy::Decision;
 
+use super::coverage::{coverage, fork_and_exit, is_coverage};
 use super::lineage::{
     AGENT, CATALOGUE, EV, LT_NPM, command, copy_exe, entity, exec_by_pid, in_chain,
     install_fixtures, show, spawn_gated, tags as lineage_tags,
 };
-use super::loader::{fresh, start_ready};
+use super::loader::{HEARTBEAT_TIMEOUT_S, fresh, heartbeat_cfg, start_ready};
 use super::prevention::LT_HEAD;
 use super::{Scenario, T2_LEGS};
-use crate::ctx::{CONFIG_PATH, Ctx, DaemonGuard};
+use crate::ctx::{CONFIG_PATH, Ctx, DaemonGuard, in_time, with_window};
 
 pub const SCENARIOS: &[Scenario] = &[
     s("trivial_audit_rule_fires", &[], trivial_audit_rule_fires),
@@ -37,6 +41,16 @@ pub const SCENARIOS: &[Scenario] = &[
         "corrupt_policy_keeps_old_maps",
         &[],
         corrupt_policy_keeps_old_maps,
+    ),
+    s(
+        "policy_loads_past_map_capacity",
+        T2_LEGS,
+        policy_loads_past_map_capacity,
+    ),
+    s(
+        "links_of_others_change_no_class",
+        T2_LEGS,
+        links_of_others_change_no_class,
     ),
     s(
         "names_that_are_not_utf8_blind_nothing",
@@ -59,6 +73,11 @@ pub const SCENARIOS: &[Scenario] = &[
         "k1_denials_continue_after_sigkill",
         T2_LEGS,
         k1_denials_continue_after_sigkill,
+    ),
+    s(
+        "denials_continue_during_slow_stop",
+        T2_LEGS,
+        denials_continue_during_slow_stop,
     ),
     s(
         "plan_predicts_enforced_denials",
@@ -338,6 +357,550 @@ fn corrupt_policy_keeps_old_maps(ctx: &Ctx) -> Result<()> {
         show(&e)
     );
     end(d)
+}
+
+const ROOM_USER: &str = "trueroot-room";
+/// The user's home: on tmpfs, where inode keys are unique (see [`LT_PMSH`]).
+const ROOM: &str = "/run/trueroot-room";
+const ROOM_HOME: &str = "/run/trueroot-room/home";
+/// Root's, and named by the policy.
+const ROOM_KEY_DIR: &str = "/opt/trueroot-room";
+const ROOM_KEY: &str = "/opt/trueroot-room/key";
+/// Files a fill makes, named by number from `ROOM_FIRST` to `ROOM_LAST`:
+/// more than the 4096 rows of `OBJ_CLASS`.
+const ROOM_FILES: u32 = 4200;
+const ROOM_FIRST: u32 = 10_000;
+const ROOM_LAST: u32 = ROOM_FIRST + ROOM_FILES - 1;
+
+/// Members by name and by wildcard in one class, a directory with excluded
+/// files in the other.
+const ROOM_POLICY: &str = r#"version = 2
+
+[[object_class]]
+id = "room-found"
+hook = "file_open"
+paths = ["/opt/trueroot-room/key", "~/found/*"]
+
+[[object_class]]
+id = "room-tree"
+hook = "file_open"
+paths = ["~/tree/"]
+exclude = ["*.pub"]
+
+[[rule]]
+id = "enforce.room-found"
+object_class = "room-found"
+tags = ["AGENT"]
+action = "deny"
+mode = "enforce"
+
+[[rule]]
+id = "enforce.room-tree"
+object_class = "room-tree"
+tags = ["AGENT"]
+action = "deny"
+mode = "enforce"
+"#;
+
+/// A policy that needs more rows than `OBJ_CLASS` holds is in force without
+/// the rest, over a policy already loaded, over an earlier daemon's pinned
+/// maps and into new ones. Named files keep their rows, excluded files give
+/// way first and are then guarded, and `policy check`, `last_error` and
+/// coverage say what was left out.
+fn policy_loads_past_map_capacity(ctx: &Ctx) -> Result<()> {
+    let clean = || -> Result<()> {
+        remove_dir(ROOM)?;
+        remove_dir(ROOM_KEY_DIR)
+    };
+    // What an earlier run that was cut short left.
+    clean()?;
+    let ran = with_users(&[(ROOM_USER, ROOM_HOME)], |ids| room_loads(ctx, ids[0]));
+    let cleaned = clean();
+    ran?;
+    cleaned
+}
+
+/// Adds users, each a name and a home that is not created, calls `run` with
+/// their uids and gids, and removes them.
+fn with_users(users: &[(&str, &str)], run: impl FnOnce(&[(u32, u32)]) -> Result<()>) -> Result<()> {
+    let remove = || -> Result<Vec<String>> {
+        let mut failed = Vec::new();
+        for (user, _) in users {
+            let (_, code, err) = sh_in("/bin/sh", &format!("userdel {user}"))?;
+            if code != 0 {
+                failed.push(format!("userdel {user} exited {code}: {err}"));
+            }
+        }
+        Ok(failed)
+    };
+    let add = || -> Result<Vec<(u32, u32)>> {
+        for (user, home) in users {
+            let (_, code, err) = sh_in(
+                "/bin/sh",
+                &format!("useradd -M -d {home} -s /usr/sbin/nologin {user}"),
+            )?;
+            ensure!(code == 0, "useradd {user} exited {code}: {err}");
+        }
+        let passwd = fs::read_to_string("/etc/passwd")?;
+        let ids = users.iter().map(|(user, _)| {
+            let fields: Vec<&str> = passwd
+                .lines()
+                .map(|l| l.split(':').collect::<Vec<_>>())
+                .find(|f| f[0] == *user)
+                .context("no passwd entry for the user just added")?;
+            let (uid, gid) = (fields[2].parse()?, fields[3].parse()?);
+            ensure!(uid >= 1000, "{user} has uid {uid}, so no home");
+            Ok((uid, gid))
+        });
+        ids.collect()
+    };
+    // Of an earlier run that was cut short.
+    let _ = remove()?;
+    let ran = add().and_then(|ids| run(&ids));
+    let failed = remove()?;
+    ran?;
+    ensure!(failed.is_empty(), "{}", failed.join("; "));
+    Ok(())
+}
+
+fn room_loads(ctx: &Ctx, (uid, gid): (u32, u32)) -> Result<()> {
+    const CFG: &str = "enforce_enabled = true\n";
+    for dir in ["found", "tree"] {
+        let dir = format!("{ROOM_HOME}/{dir}");
+        fs::create_dir_all(&dir)?;
+        std::os::unix::fs::chown(&dir, Some(uid), Some(gid))?;
+    }
+    write(ROOM_KEY, "key\n")?;
+    let fill = |dir: &str, suffix: &str| -> Result<()> {
+        let script = format!(
+            "i={ROOM_FIRST}; while [ $i -le {ROOM_LAST} ]; do \
+             : > $i{suffix} || exit 1; i=$((i+1)); done"
+        );
+        let status = command(&["/bin/sh", "-c", &script])
+            .current_dir(format!("{ROOM_HOME}/{dir}"))
+            .uid(uid)
+            .gid(gid)
+            .status()?;
+        ensure!(status.success(), "filling {dir} exited {status}");
+        let n = fs::read_dir(format!("{ROOM_HOME}/{dir}"))?.count();
+        ensure!(n == ROOM_FILES as usize, "{dir} holds {n} files");
+        Ok(())
+    };
+
+    // Everything fits: both classes read enforce, or the rest says nothing.
+    let mut d = begin(ctx, CFG, Some(ROOM_POLICY))?;
+    let g = policy_generation(ctx, "start")?;
+    room_guarded(ctx, "start", g, &[])?;
+    let file = format!("{WORK}/room.toml");
+    write(&file, ROOM_POLICY)?;
+
+    // Over the policy in force: excluded files alone are too many.
+    fill("tree", ".pub")?;
+    let g = apply(ctx, &file)?;
+    room_guarded(ctx, "excluded files", g, &["room-tree"])?;
+
+    // Then members as well. The second load refills a set that was full.
+    fill("found", "")?;
+    for when in ["members", "members again"] {
+        let g = apply(ctx, &file)?;
+        room_guarded(ctx, when, g, &["room-found", "room-tree"])?;
+    }
+    let out = ctx.trueroot_cli(&["policy", "check", &file]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    ensure!(
+        out.status.success()
+            && stderr.contains("object(s) did not fit")
+            && stderr.contains("excluded file(s) did not fit"),
+        "policy check exited {}: {stderr}",
+        out.status
+    );
+
+    // At start: over the maps the last daemon left pinned, then without
+    // them, as after a reboot.
+    for (when, pinned) in [("restart", true), ("first load", false)] {
+        d.sigterm_and_wait(Duration::from_secs(20))?;
+        if !pinned {
+            fresh()?;
+        }
+        d = start_ready(ctx, CFG, &[])?.0;
+        let g = policy_generation(ctx, when)?;
+        room_guarded(ctx, when, g, &["room-found", "room-tree"])?;
+    }
+    end(d)
+}
+
+fn policy_generation(ctx: &Ctx, when: &str) -> Result<u64> {
+    let policy = ctx.status_json()?["policy"].take();
+    println!("{when}: policy {policy}");
+    policy["generation"]
+        .as_u64()
+        .filter(|g| *g > 0)
+        .with_context(|| format!("{when}: no policy in force: {policy}"))
+}
+
+/// Checks generation `g`, which left out rows of the classes `cut`, by what
+/// is reported and by what an agent can read.
+fn room_guarded(ctx: &Ctx, when: &str, g: u64, cut: &[&str]) -> Result<()> {
+    let policy = ctx.status_json()?["policy"].take();
+    let error = policy["last_error"].as_str().unwrap_or_default();
+    ensure!(
+        policy["generation"].as_u64() == Some(g),
+        "{when}: want generation {g}: {policy}"
+    );
+    let e = ctx
+        .wait_event(
+            |e| is_coverage(e) && coverage(e).is_some_and(|c| c.policy_generation == g),
+            EV,
+        )
+        .with_context(|| format!("{when}: coverage of generation {g}"))?;
+    let c = coverage(&e).context("coverage event without coverage")?;
+    let left_out = |class: &str| cut.contains(&class);
+    // Without their rows members may be unguarded; excluded files are not.
+    let members = (
+        "room-found",
+        "object(s) did not fit and may be unguarded",
+        if left_out("room-found") {
+            ObjectState::Audit
+        } else {
+            ObjectState::Enforce
+        },
+    );
+    let excluded = (
+        "room-tree",
+        "excluded file(s) did not fit and are guarded as members",
+        ObjectState::Enforce,
+    );
+    for (class, what, state) in [members, excluded] {
+        let o = c.objects.iter().find(|o| o.class == class);
+        println!("{when}: {o:?}");
+        ensure!(
+            o.is_some_and(|o| o.state == state && o.reason.contains(what) == left_out(class)),
+            "{when}: want {class} {state:?} in coverage: {o:?}"
+        );
+        ensure!(
+            error.contains(what) == left_out(class) && error.contains(class) == left_out(class),
+            "{when}: {class} in last_error: {error:?}"
+        );
+    }
+
+    let read = |path: &str, denied: bool| -> Result<()> {
+        let (_, code, err) = sh_in(AGENT, &format!("cat {path} >/dev/null; exit $?"))?;
+        let as_wanted = if denied {
+            code != 0 && err.contains("Permission denied")
+        } else {
+            code == 0
+        };
+        ensure!(
+            as_wanted,
+            "{when}: cat {path} exited {code}, want denied {denied}: {err}"
+        );
+        Ok(())
+    };
+    read(ROOM_KEY, true)?;
+    ctx.wait_event(
+        |e| {
+            is_policy(e)
+                && file_path(e) == Some(ROOM_KEY)
+                && rule_id(e) == Some("enforce.room-found")
+                && effective(e) == Some(Effective::Denied)
+                && generation(e) == Some(g)
+        },
+        EV,
+    )
+    .with_context(|| format!("{when}: denial of {ROOM_KEY} under generation {g}"))?;
+    // Rows go by path: the first file has one, the last does not.
+    if left_out("room-tree") {
+        // With the members in, no excluded file has a row left.
+        read(
+            &format!("{ROOM_HOME}/tree/{ROOM_FIRST}.pub"),
+            left_out("room-found"),
+        )?;
+        read(&format!("{ROOM_HOME}/tree/{ROOM_LAST}.pub"), true)?;
+    }
+    if left_out("room-found") {
+        read(&format!("{ROOM_HOME}/found/{ROOM_FIRST}"), true)?;
+        read(&format!("{ROOM_HOME}/found/{ROOM_LAST}"), false)?;
+    }
+    Ok(())
+}
+
+/// Homes of two users and a directory of root's, all on the `/run` tmpfs, as
+/// a hard link needs one filesystem (and see [`LT_PMSH`]).
+const LINKS: &str = "/run/trueroot-links";
+const LINKS_OWNER: &str = "trueroot-owner";
+const LINKS_OTHER: &str = "trueroot-other";
+const PROTECTED_HARDLINKS: &str = "/proc/sys/fs/protected_hardlinks";
+
+/// One class with files by name and by directory, less what it excludes, two
+/// over directories that each user fills, and one that guards only changes.
+const LINKS_POLICY: &str = r#"version = 2
+
+[[object_class]]
+id = "links-drop"
+hook = "file_open"
+paths = ["/run/trueroot-links/*/drop/*"]
+
+[[object_class]]
+id = "links-mounts"
+hook = "file_open"
+paths = ["/run/trueroot-links/*/mounts/*/"]
+exclude = ["twice"]
+
+[[object_class]]
+id = "links-private"
+hook = "file_open"
+paths = [
+    "/run/trueroot-links/held/key",
+    "/run/trueroot-links/owner/named",
+    "/run/trueroot-links/*/private/",
+    "/run/trueroot-links/*/.env",
+    "~/notes/*",
+]
+exclude = ["*.pub"]
+
+[[object_class]]
+id = "links-site"
+hooks = ["write", "namespace"]
+paths = ["/run/trueroot-links/site/**"]
+
+[[rule]]
+id = "audit.links-drop"
+object_class = "links-drop"
+tags = ["AGENT"]
+action = "deny"
+
+[[rule]]
+id = "audit.links-mounts"
+object_class = "links-mounts"
+tags = ["AGENT"]
+action = "deny"
+
+[[rule]]
+id = "audit.links-site"
+object_class = "links-site"
+tags = ["AGENT"]
+action = "deny"
+
+[[rule]]
+id = "enforce.links-private"
+object_class = "links-private"
+tags = ["AGENT"]
+action = "deny"
+mode = "enforce"
+"#;
+
+/// The owner's files below [`LINKS`], and whether an agent is denied them.
+const LINKS_FILES: &[(&str, bool)] = &[
+    // In a directory of root's, by name.
+    ("held/key", true),
+    // In the owner's home: by name, and by the directory alone.
+    ("owner/named", true),
+    ("owner/private/note", true),
+    // The same, with a second name in a directory of no class.
+    ("owner/private/twice", true),
+    // In no home, by a link of the owner's.
+    ("site/shared/.env", true),
+    // In no directory of a class, by a link of the owner's.
+    ("owner/linked", true),
+    // Excluded, and in no class.
+    ("owner/private/list.pub", false),
+    ("owner/plain", false),
+];
+
+/// The owner's links, below [`LINKS`], and what they lead to.
+const LINKS_OWN: &[(&str, &str)] = &[
+    ("site/.env", "site/shared/.env"),
+    ("owner/notes/linked", "owner/linked"),
+];
+
+/// The owner's second name for a file, below [`LINKS`], and the first.
+const LINKS_TWICE: (&str, &str) = ("owner/spare/twice", "owner/private/twice");
+
+/// Links the other user makes, below [`LINKS`], and what they lead to.
+const LINKS_SYMBOLIC: &[(&str, &str)] = &[
+    ("other/drop/named", "owner/named"),
+    ("other/drop/note", "owner/private/note"),
+    ("other/private/list", "owner/private/list.pub"),
+    ("other/notes/plain", "owner/plain"),
+    // In no home either, and before the owner's link.
+    ("attic/.env", "site/shared/.env"),
+];
+/// The directory of the second name, for a class that excludes that name.
+const LINKS_DIRECTORY: (&str, &str) = ("other/mounts/spare", "owner/spare");
+/// For another class, to a file that the owner's link leads to as well.
+const LINKS_SECOND: (&str, &str) = ("other/drop/linked", "owner/linked");
+const LINKS_HARD: (&str, &str) = ("other/drop/key", "held/key");
+
+/// `fs.protected_hardlinks`, off until this is dropped.
+struct HardlinksToAll(String);
+
+impl HardlinksToAll {
+    fn allow() -> Result<Self> {
+        let old = fs::read_to_string(PROTECTED_HARDLINKS)
+            .with_context(|| format!("reading {PROTECTED_HARDLINKS}"))?;
+        let old = Self(old);
+        fs::write(PROTECTED_HARDLINKS, "0")
+            .with_context(|| format!("writing {PROTECTED_HARDLINKS}"))?;
+        Ok(old)
+    }
+}
+
+impl Drop for HardlinksToAll {
+    fn drop(&mut self) {
+        let _ = fs::write(PROTECTED_HARDLINKS, self.0.trim());
+    }
+}
+
+/// Which files a class holds does not change with the links another user
+/// makes to them: guarded files stay so, and the others stay readable. The
+/// class that listed the links says what it left to the other one.
+fn links_of_others_change_no_class(ctx: &Ctx) -> Result<()> {
+    // What an earlier run that was cut short left.
+    remove_dir(LINKS)?;
+    let homes = [format!("{LINKS}/owner"), format!("{LINKS}/other")];
+    let users = [
+        (LINKS_OWNER, homes[0].as_str()),
+        (LINKS_OTHER, homes[1].as_str()),
+    ];
+    let ran = with_users(&users, |ids| links_loads(ctx, ids[0], ids[1]));
+    let cleaned = remove_dir(LINKS);
+    ran?;
+    cleaned
+}
+
+fn links_loads(ctx: &Ctx, owner: (u32, u32), other: (u32, u32)) -> Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, chown, lchown, symlink};
+    const CFG: &str = "enforce_enabled = true\n";
+    let at = |file: &str| format!("{LINKS}/{file}");
+    fs::create_dir_all(at("held"))?;
+    let mut dirs = vec![
+        ("site".to_owned(), owner),
+        ("site/shared".to_owned(), owner),
+        ("attic".to_owned(), other),
+    ];
+    for (home, ids) in [("owner", owner), ("other", other)] {
+        let below = ["", "/private", "/drop", "/notes", "/mounts", "/spare"];
+        dirs.extend(below.map(|dir| (format!("{home}{dir}"), ids)));
+    }
+    for (dir, (uid, gid)) in &dirs {
+        fs::create_dir_all(at(dir))?;
+        chown(at(dir), Some(*uid), Some(*gid))?;
+    }
+    for (file, _) in LINKS_FILES {
+        write(&at(file), "x\n")?;
+        fs::set_permissions(at(file), fs::Permissions::from_mode(0o600))?;
+        chown(at(file), Some(owner.0), Some(owner.1))?;
+    }
+    for (own, to) in LINKS_OWN {
+        symlink(at(to), at(own))?;
+        lchown(at(own), Some(owner.0), Some(owner.1))?;
+    }
+    let (second, first) = LINKS_TWICE;
+    fs::hard_link(at(first), at(second))?;
+
+    let mut d = begin(ctx, CFG, Some(LINKS_POLICY))?;
+    let g = policy_generation(ctx, "before the links")?;
+    links_guarded(ctx, "before the links", g, false)?;
+
+    let mut script = "set -e".to_owned();
+    let symbolic = || {
+        LINKS_SYMBOLIC
+            .iter()
+            .chain([&LINKS_DIRECTORY, &LINKS_SECOND])
+    };
+    for (link, to) in symbolic() {
+        script += &format!("; ln -s {} {}", at(to), at(link));
+    }
+    let (hard, to) = LINKS_HARD;
+    script += &format!("; ln {} {}", at(to), at(hard));
+    let all = HardlinksToAll::allow()?;
+    let out = command(&["/bin/sh", "-c", &script])
+        .uid(other.0)
+        .gid(other.1)
+        .stderr(Stdio::piped())
+        .output()?;
+    drop(all);
+    ensure!(out.status.success(), "making the links: {out:?}");
+    for (link, _) in symbolic() {
+        let uid = fs::symlink_metadata(at(link))?.uid();
+        ensure!(uid == other.0, "{link} is by uid {uid}");
+    }
+    let (link, file) = (fs::metadata(at(hard))?, fs::metadata(at(to))?);
+    ensure!(
+        (link.dev(), link.ino(), link.uid()) == (file.dev(), file.ino(), owner.0),
+        "{hard} is not the owner's {to}"
+    );
+
+    // Over the policy in force, then into new maps, as after a reboot.
+    let file = format!("{WORK}/links.toml");
+    write(&file, LINKS_POLICY)?;
+    let g = apply(ctx, &file)?;
+    links_guarded(ctx, "with the links", g, true)?;
+    d.sigterm_and_wait(Duration::from_secs(20))?;
+    fresh()?;
+    let d = start_ready(ctx, CFG, &[])?.0;
+    let g = policy_generation(ctx, "first load")?;
+    links_guarded(ctx, "first load", g, true)?;
+    end(d)
+}
+
+/// Checks under generation `g` what an agent can read and what is reported,
+/// all of it before failing.
+fn links_guarded(ctx: &Ctx, when: &str, g: u64, linked: bool) -> Result<()> {
+    let mut wrong = Vec::new();
+    for (file, denied) in LINKS_FILES {
+        let path = format!("{LINKS}/{file}");
+        let (_, code, err) = sh_in(AGENT, &format!("cat {path} >/dev/null; exit $?"))?;
+        let refused = code != 0 && err.contains("Permission denied");
+        println!("{when}: cat {file} exited {code}, want denied {denied}");
+        if refused != *denied || (code == 0) == *denied {
+            wrong.push(format!(
+                "cat {file} exited {code}, want denied {denied}: {err}"
+            ));
+        } else if *denied {
+            let name = Path::new(file).file_name();
+            let event = ctx.wait_event(
+                |e| {
+                    is_policy(e)
+                        && file_path(e).is_some_and(|p| Path::new(p).file_name() == name)
+                        && rule_id(e) == Some("enforce.links-private")
+                        && effective(e) == Some(Effective::Denied)
+                        && generation(e) == Some(g)
+                },
+                EV,
+            );
+            if let Err(e) = event {
+                wrong.push(format!("denial of {file} under generation {g}: {e:#}"));
+            }
+        }
+    }
+
+    let policy = ctx.status_json()?["policy"].take();
+    let error = policy["last_error"].as_str().unwrap_or_default();
+    println!("{when}: policy {policy}");
+    let kept = "object_class \"links-drop\": 4 path(s) that not only root can change lead to \
+                what object_class \"links-private\" guards";
+    let reported = if linked {
+        error.contains(kept)
+    } else {
+        error.is_empty()
+    };
+    if policy["generation"].as_u64() != Some(g) || !reported {
+        wrong.push(format!("policy status: {policy}"));
+    }
+    let e = ctx
+        .wait_event(
+            |e| is_coverage(e) && coverage(e).is_some_and(|c| c.policy_generation == g),
+            EV,
+        )
+        .with_context(|| format!("{when}: coverage of generation {g}"))?;
+    let c = coverage(&e).context("coverage event without coverage")?;
+    let class = c.objects.iter().find(|o| o.class == "links-private");
+    if class.is_none_or(|o| o.state != ObjectState::Enforce) {
+        wrong.push(format!("coverage: {class:?}"));
+    }
+    ensure!(wrong.is_empty(), "{when}: {}", wrong.join("\n"));
+    Ok(())
 }
 
 const SWAP_OTHER: &str = "/var/tmp/trueroot-policy/other";
@@ -1092,27 +1655,40 @@ fn alert_overflow_is_counted(ctx: &Ctx) -> Result<()> {
     end(d)
 }
 
-/// How long the decoder takes no record in the full-queue scenarios. The
-/// flood and the opens that must meet a full queue happen within it.
+/// How long the decoder takes no record in the full-queue scenarios, in the
+/// first attempt ([`with_window`]). The flood and the opens that must meet a
+/// full queue happen within it.
 const QUEUE_PAUSE: Duration = Duration::from_secs(20);
-const QUEUE_PAUSE_ARGS: &[&str] = &["--test-pause-decoder-ms", "20000"];
 
-/// Floods execs until the pipeline queue, which the paused decoder does not
-/// empty, refuses a record. The reader keeps emptying the ring, so the ring
-/// is not what is full.
-fn fill_queue(ctx: &Ctx) -> Result<()> {
+/// A daemon whose decoder takes no record for `pause`, and when it was ready.
+fn begin_queue_pause(ctx: &Ctx, pause: Duration) -> Result<(DaemonGuard, Instant)> {
+    let ms = pause.as_millis().to_string();
+    let args = ["--test-pause-decoder-ms", &ms];
+    let d = begin_with(ctx, "coverage_interval_s = 3600\n", None, &args)?;
+    Ok((d, Instant::now()))
+}
+
+/// Floods execs until the pipeline queue, which the decoder does not empty
+/// for `pause` from `ready` on, refuses a record. The reader keeps emptying
+/// the ring, so the ring is not what is full.
+fn fill_queue(ctx: &Ctx, ready: Instant, pause: Duration) -> Result<()> {
     let full = |s: &serde_json::Value| s["pipeline"]["queue_drops"].as_u64() > Some(0);
     let start = Instant::now();
-    let ran = super::coverage::flood(|| ctx.status_json().is_ok_and(|s| full(&s)))?;
+    let ran = super::coverage::flood(|| {
+        ready.elapsed() >= pause || ctx.status_json().is_ok_and(|s| full(&s))
+    })?;
     let took = start.elapsed();
     let s = ctx.status_json()?;
     println!(
         "ran {ran} execs of /bin/true in {took:?}; queue_drops {}; drops {}",
         s["pipeline"]["queue_drops"], s["drops"]
     );
+    // Past the pause the queue is emptied again, and the flood ends after
+    // FLOOD_BUDGET: then the queue is not full because the host is slow.
+    in_pause(ready, pause.min(super::coverage::FLOOD_BUDGET))?;
     ensure!(
         full(&s),
-        "the queue did not fill: pipeline {}",
+        "{ran} execs did not fill the queue: pipeline {}",
         s["pipeline"]
     );
     ensure!(
@@ -1135,30 +1711,180 @@ fn open_in_pause(ready: Instant, pause: Duration, script: &str) -> Result<u32> {
 /// The pause of a daemon that was ready at `ready` is not over: what was
 /// done so far met a full ring or queue.
 pub(super) fn in_pause(ready: Instant, pause: Duration) -> Result<()> {
-    let took = ready.elapsed();
-    println!("done {took:?} after the daemon was ready");
+    println!("done {:?} after the daemon was ready", ready.elapsed());
     // The pause began up to a second before `ready`.
-    ensure!(
-        took + Duration::from_secs(1) < pause,
-        "the pause was over too early: {took:?}"
-    );
-    Ok(())
+    in_time(ready, pause.saturating_sub(Duration::from_secs(1)))
 }
 
 fn on_canary(e: &Event) -> bool {
     is_policy(e) && file_path(e) == Some(CANARY)
 }
 
+/// Exit records made before the slow stop. With as many forks they fit the
+/// pipeline queue (4096), so none may be missing afterwards.
+const QUEUED_EXITS: usize = 1000;
+/// How long after SIGTERM the slow stop is probed: three times the heartbeat
+/// timeout.
+const STOP_PROBED: Duration = Duration::from_secs(3 * HEARTBEAT_TIMEOUT_S);
+
+/// The canary is refused to a new tagged process and open to an untagged
+/// one. The pid of the tagged shell, whose `cat` was refused.
+fn refused_to_agent_only(when: &str) -> Result<u32> {
+    let (pid, code, err) = sh_in(AGENT, CAT_CANARY)?;
+    ensure!(
+        code != 0 && err.contains("Permission denied"),
+        "{when}: want EACCES for the tagged open, cat exited {code}: {err}"
+    );
+    let (_, code, err) = sh_in("/bin/sh", CAT_CANARY)?;
+    ensure!(
+        code == 0,
+        "{when}: want success for the untagged open, cat exited {code}: {err}"
+    );
+    Ok(pid)
+}
+
+/// Age of the last heartbeat the daemon's main loop wrote to `status.json`.
+fn main_loop_beat_age(ctx: &Ctx) -> Result<Duration> {
+    let beat = ctx.status_json()?["heartbeat_ns"]
+        .as_u64()
+        .context("status.json has no heartbeat_ns")?;
+    Ok(Duration::from_nanos(
+        clock::boottime_ns()?.saturating_sub(beat),
+    ))
+}
+
+/// The exits and policy matches in the event store since `since`.
+fn stored(since: Timestamp) -> Result<Vec<Event>> {
+    let (cfg, _) = Config::load(Path::new(CONFIG_PATH))?;
+    let store = StoreReader::from_config(&cfg).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    let mut rows = Vec::new();
+    let scan = store
+        .scan(
+            since,
+            Timestamp::now(),
+            &["exit", "policy_match"],
+            &mut |json| rows.push(serde_json::from_str(json)),
+        )
+        .map_err(|e| anyhow::anyhow!("{e:?}"))?;
+    for day in &scan.days {
+        ensure!(day.error.is_none(), "reading the store: {day:?}");
+    }
+    rows.into_iter()
+        .collect::<Result<_, _>>()
+        .context("a stored event does not parse")
+}
+
+/// A stop that waits for its queue for longer than `heartbeat_timeout_s`
+/// keeps enforcing meanwhile, and what was queued is stored before the
+/// daemon exits.
+///
+/// The paused decoder keeps the records in the queue, and the stop waits
+/// until they are written. Three things are checked with each open, or it
+/// would prove nothing: the daemon still runs, its main loop (which writes
+/// `status.json`) beats no more, and the queue is still not written.
+fn denials_continue_during_slow_stop(ctx: &Ctx) -> Result<()> {
+    let timeout = Duration::from_secs(HEARTBEAT_TIMEOUT_S);
+    let since = Timestamp::now();
+    let mut d = begin_with(
+        ctx,
+        &format!("enforce_enabled = true\n{}", heartbeat_cfg()),
+        Some(&format!("{CANARY_CLASS}{ENFORCE_POLICY}")),
+        &[
+            "--test-pause-decoder-ms",
+            &QUEUE_PAUSE.as_millis().to_string(),
+        ],
+    )?;
+    let ready = Instant::now();
+    let refused = refused_to_agent_only("daemon up")?;
+    let exits = (0..QUEUED_EXITS)
+        .map(|_| fork_and_exit())
+        .collect::<Result<HashSet<u32>>>()?;
+    let queued = |events: &[Event]| {
+        events
+            .iter()
+            .filter(|e| e.event.action == "exit")
+            .filter_map(|e| e.process.as_ref())
+            .filter(|p| exits.contains(&p.pid))
+            .map(|p| p.pid)
+            .collect::<HashSet<u32>>()
+            .len()
+    };
+    // The pause must last until the probes are over.
+    in_pause(
+        ready,
+        QUEUE_PAUSE.saturating_sub(STOP_PROBED + Duration::from_secs(1)),
+    )?;
+
+    d.sigterm()?;
+    let stop = Instant::now();
+    let mut past_timeout = 0;
+    while stop.elapsed() < STOP_PROBED {
+        let age = main_loop_beat_age(ctx)?;
+        let when = format!("{:?} after SIGTERM", stop.elapsed());
+        let opened = refused_to_agent_only(&when);
+        ensure!(
+            d.is_running()?,
+            "{when}: the daemon has exited, so the stop was not slow: nothing is tested"
+        );
+        opened?;
+        let written = queued(&stored(since)?);
+        ensure!(
+            written == 0,
+            "{when}: {written} queued exits are stored, so the stop no longer waits for them: \
+             nothing is tested"
+        );
+        if age > timeout {
+            past_timeout += 1;
+        }
+        sleep(Duration::from_millis(250));
+    }
+    let age = main_loop_beat_age(ctx)?;
+    println!(
+        "{past_timeout} probes past the timeout; the main loop's last beat is {age:?} old, \
+         {:?} after SIGTERM",
+        stop.elapsed()
+    );
+    ensure!(
+        past_timeout > 0 && age > 2 * timeout,
+        "the main loop beat {age:?} ago, so the daemon was not stopping: nothing is tested"
+    );
+
+    let st = d.wait_exit(Duration::from_secs(60))?;
+    println!("the stop took {:?}", stop.elapsed());
+    ensure!(st.success(), "the daemon exited {st} on SIGTERM");
+    let events = stored(since)?;
+    let written = queued(&events);
+    ensure!(
+        written == QUEUED_EXITS,
+        "{written} of {QUEUED_EXITS} queued exits are stored"
+    );
+    ensure!(
+        events.iter().any(|e| {
+            on_canary(e)
+                && effective(e) == Some(Effective::Denied)
+                && e.process
+                    .as_ref()
+                    .and_then(|p| p.parent.as_ref())
+                    .is_some_and(|p| p.pid == refused)
+        }),
+        "the denial from before the stop is not stored"
+    );
+    end(d)
+}
+
 /// An alert raised while the pipeline queue is full is still delivered. What
 /// the queue refuses is telemetry, and coverage reports it as that.
 fn policy_alert_survives_full_queue(ctx: &Ctx) -> Result<()> {
-    let d = begin_with(ctx, "coverage_interval_s = 3600\n", None, QUEUE_PAUSE_ARGS)?;
-    let ready = Instant::now();
-    fill_queue(ctx)?;
-    let agent_pid = open_in_pause(ready, QUEUE_PAUSE, CAT_CANARY)?;
+    with_window(QUEUE_PAUSE, |pause| alert_survives_full_queue(ctx, pause))
+}
+
+fn alert_survives_full_queue(ctx: &Ctx, pause: Duration) -> Result<()> {
+    let (d, ready) = begin_queue_pause(ctx, pause)?;
+    fill_queue(ctx, ready, pause)?;
+    let agent_pid = open_in_pause(ready, pause, CAT_CANARY)?;
 
     let e = ctx
-        .wait_event(on_canary, QUEUE_PAUSE.saturating_sub(ready.elapsed()) + EV)
+        .wait_event(on_canary, pause.saturating_sub(ready.elapsed()) + EV)
         .context("no policy event for the open that met a full queue")?;
     println!("after the pause: {}", show(&e));
     ensure!(
@@ -1229,12 +1955,17 @@ fn opens_past_room() -> String {
 /// Alerts past the room behind a full queue are lost, and reported as lost
 /// alerts, not as telemetry: every open is either delivered or counted.
 fn alerts_past_the_queue_room_are_counted(ctx: &Ctx) -> Result<()> {
-    let d = begin_with(ctx, "coverage_interval_s = 3600\n", None, QUEUE_PAUSE_ARGS)?;
-    let ready = Instant::now();
-    fill_queue(ctx)?;
-    open_in_pause(ready, QUEUE_PAUSE, &opens_past_room())?;
+    with_window(QUEUE_PAUSE, |pause| {
+        alerts_past_room_are_counted(ctx, pause)
+    })
+}
 
-    let deadline = ready + QUEUE_PAUSE + EV;
+fn alerts_past_room_are_counted(ctx: &Ctx, pause: Duration) -> Result<()> {
+    let (d, ready) = begin_queue_pause(ctx, pause)?;
+    fill_queue(ctx, ready, pause)?;
+    open_in_pause(ready, pause, &opens_past_room())?;
+
+    let deadline = ready + pause + EV;
     let (reported, lost, s) = loop {
         let s = ctx.status_json()?;
         let lost = s["pipeline"]["queue_dropped_alerts"].as_u64().unwrap_or(0);
@@ -1489,4 +2220,104 @@ fn daemon_has_no_inet_sockets(ctx: &Ctx) -> Result<()> {
         );
     }
     end(d)
+}
+
+#[cfg(test)]
+mod tests {
+    use trueroot_common::CLASS_EXCLUDED;
+    use trueroot_policy::{FsResolver, compile, parse};
+
+    use super::*;
+
+    /// What `links_of_others_change_no_class` expects, without the kernel, a
+    /// second user, and three of the links: the hard link needs a directory of
+    /// root's, and for the links to a directory and to `owner/linked` it
+    /// matters whose they are.
+    #[test]
+    fn links_policy_holds_the_same_files_with_and_without_links() {
+        let t = tempfile::tempdir().unwrap();
+        let at = |file: &str| t.path().join(file);
+        for dir in ["private", "drop", "notes", "mounts", "spare"] {
+            for home in ["owner", "other"] {
+                fs::create_dir_all(at(home).join(dir)).unwrap();
+            }
+        }
+        for dir in ["held", "site/shared", "attic"] {
+            fs::create_dir_all(at(dir)).unwrap();
+        }
+        for (file, _) in LINKS_FILES {
+            fs::write(at(file), "").unwrap();
+        }
+        for (link, to) in LINKS_OWN {
+            std::os::unix::fs::symlink(at(to), at(link)).unwrap();
+        }
+        fs::hard_link(at(LINKS_TWICE.1), at(LINKS_TWICE.0)).unwrap();
+        let src = LINKS_POLICY.replace(LINKS, t.path().to_str().unwrap());
+        let key = |path: &Path| fsid::inode_key_for(path).unwrap();
+        for linked in [false, true] {
+            if linked {
+                for (link, to) in LINKS_SYMBOLIC {
+                    std::os::unix::fs::symlink(at(to), at(link)).unwrap();
+                }
+            }
+            let r = FsResolver::new(vec![at("owner"), at("other")]).unwrap();
+            let c = compile(&parse(&src).unwrap(), &r).unwrap();
+            // As the kernel looks: the file's own row, then its directory's.
+            let class = |path: &Path| {
+                let own = c.obj_class.iter().find(|r| r.0 == key(path)).map(|r| r.1);
+                let dir = key(path.parent().unwrap());
+                let dir = c.dir_class.iter().find(|r| r.0 == dir);
+                own.or(dir.map(|r| r.1.class_id))
+                    .filter(|id| *id != CLASS_EXCLUDED)
+            };
+            for (file, denied) in LINKS_FILES {
+                let class = class(&at(file)).and_then(|id| c.class_name(id));
+                let want = denied.then_some("links-private");
+                assert_eq!(class, want, "{file}, linked {linked}: {:?}", c.warnings);
+            }
+        }
+    }
+
+    /// What `policy_loads_past_map_capacity` expects of each fill, without
+    /// the kernel.
+    #[test]
+    fn room_policy_leaves_out_the_last_files_of_a_fill() {
+        let t = tempfile::tempdir().unwrap();
+        let home = t.path().join("home");
+        let fill = |dir: &str, suffix: &str| {
+            fs::create_dir_all(home.join(dir)).unwrap();
+            for i in ROOM_FIRST..=ROOM_LAST {
+                fs::write(home.join(format!("{dir}/{i}{suffix}")), "").unwrap();
+            }
+        };
+        let load = || {
+            let r = FsResolver::new(vec![home.clone()]).unwrap();
+            let c = compile(&parse(ROOM_POLICY).unwrap(), &r).unwrap();
+            let warnings: Vec<String> = c.warnings.iter().map(ToString::to_string).collect();
+            let row = |file: String| {
+                let path = home.join(file);
+                let key = c.obj_paths.iter().find(|(_, p)| *p == path)?.0;
+                c.obj_class.iter().find(|(k, _)| *k == key).map(|r| r.1)
+            };
+            let rows = [
+                row(format!("tree/{ROOM_FIRST}.pub")),
+                row(format!("tree/{ROOM_LAST}.pub")),
+                row(format!("found/{ROOM_FIRST}")),
+                row(format!("found/{ROOM_LAST}")),
+            ];
+            (warnings.join("\n"), rows)
+        };
+
+        fill("tree", ".pub");
+        let (warnings, rows) = load();
+        assert_eq!(rows, [Some(CLASS_EXCLUDED), None, None, None]);
+        assert!(!warnings.contains("object(s) did not fit"), "{warnings}");
+        assert!(warnings.contains("excluded file(s) did not fit"));
+
+        fill("found", "");
+        let (warnings, rows) = load();
+        assert_eq!(rows, [None, None, Some(1), None]);
+        assert!(warnings.contains("object(s) did not fit"), "{warnings}");
+        assert!(warnings.contains(&format!("{ROOM_FILES} excluded file(s) did not fit")));
+    }
 }

@@ -19,9 +19,9 @@ use std::collections::BTreeMap;
 use std::ffi::{CStr, CString};
 use std::fs;
 use std::io;
-use std::os::fd::{AsRawFd, BorrowedFd};
-use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
+use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::path::{Path, PathBuf};
 
 use crate::InodeKey;
 
@@ -139,7 +139,91 @@ pub fn inode_key_for(path: &Path) -> io::Result<InodeKey> {
     Mounts::read()?.inode_key_for(path)
 }
 
-/// `statx(2)` with type, mode, inode and mount id. `flags` is passed
+/// One file, directory or symlink, held open (`O_PATH`) so that all that is
+/// asked of it is about the same object, whatever happens to its name.
+#[derive(Debug)]
+pub struct Handle {
+    file: fs::File,
+    stx: libc::statx,
+}
+
+impl Handle {
+    /// Opens `name` in `dir`, or the absolute path `name` without one. A
+    /// symlink at the end is not followed.
+    pub fn open(dir: Option<&Handle>, name: &Path) -> io::Result<Self> {
+        Self::open_at(dir, name, libc::O_NOFOLLOW)
+    }
+
+    /// Opens what `path` leads to, symlinks followed by the kernel.
+    pub fn follow(path: &Path) -> io::Result<Self> {
+        Self::open_at(None, path, 0)
+    }
+
+    fn open_at(dir: Option<&Handle>, name: &Path, flags: libc::c_int) -> io::Result<Self> {
+        let c = CString::new(name.as_os_str().as_bytes())?;
+        let at = dir.map_or(libc::AT_FDCWD, |d| d.file.as_raw_fd());
+        // SAFETY: `c` is NUL-terminated and outlives the call.
+        let fd = unsafe { libc::openat(at, c.as_ptr(), libc::O_PATH | libc::O_CLOEXEC | flags) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `openat` returned this descriptor and nothing else owns it.
+        let file = unsafe { fs::File::from_raw_fd(fd) };
+        let flags = libc::AT_EMPTY_PATH | libc::AT_STATX_SYNC_AS_STAT;
+        let stx = statx_at(file.as_raw_fd(), c"", flags)?;
+        Ok(Self { file, stx })
+    }
+
+    pub fn key(&self, mounts: &Mounts) -> io::Result<InodeKey> {
+        mounts.key(&self.stx)
+    }
+
+    pub fn uid(&self) -> u32 {
+        self.stx.stx_uid
+    }
+
+    /// Type and permissions, as in `st_mode`.
+    pub fn mode(&self) -> u32 {
+        u32::from(self.stx.stx_mode)
+    }
+
+    pub fn is_file(&self) -> bool {
+        self.mode() & libc::S_IFMT == libc::S_IFREG
+    }
+
+    pub fn is_dir(&self) -> bool {
+        self.mode() & libc::S_IFMT == libc::S_IFDIR
+    }
+
+    pub fn is_symlink(&self) -> bool {
+        self.mode() & libc::S_IFMT == libc::S_IFLNK
+    }
+
+    /// Where the object is now, without a symlink in the path.
+    pub fn path(&self) -> io::Result<PathBuf> {
+        fs::read_link(format!("/proc/self/fd/{}", self.file.as_raw_fd()))
+    }
+
+    /// The target of this symlink.
+    pub fn read_link(&self) -> io::Result<PathBuf> {
+        let mut buf = vec![0u8; libc::PATH_MAX as usize];
+        // SAFETY: the name is an empty NUL-terminated string, the descriptor
+        // is open, and `buf` is writable for the length given.
+        let n = unsafe {
+            libc::readlinkat(
+                self.file.as_raw_fd(),
+                c"".as_ptr(),
+                buf.as_mut_ptr().cast(),
+                buf.len(),
+            )
+        };
+        let n = usize::try_from(n).map_err(|_| io::Error::last_os_error())?;
+        buf.truncate(n);
+        Ok(std::ffi::OsString::from_vec(buf).into())
+    }
+}
+
+/// `statx(2)` with type, mode, owner, inode and mount id. `flags` is passed
 /// through (e.g. `AT_SYMLINK_NOFOLLOW`), with `AT_STATX_SYNC_AS_STAT` added.
 pub fn statx(path: &Path, flags: libc::c_int) -> io::Result<libc::statx> {
     let c = CString::new(path.as_os_str().as_bytes())?;
@@ -149,7 +233,7 @@ pub fn statx(path: &Path, flags: libc::c_int) -> io::Result<libc::statx> {
 /// [`statx`] of the file `fd` is open on (`O_PATH` is enough), from what the
 /// kernel holds of it: on a network mount a server that is gone would hold up
 /// the caller for as long as it is. Inode number and mount id do not change
-/// while the file is open; type and mode can be out of date.
+/// while the file is open; type, mode and owner can be out of date.
 pub fn statx_fd(fd: BorrowedFd<'_>) -> io::Result<libc::statx> {
     let flags = libc::AT_EMPTY_PATH | libc::AT_STATX_DONT_SYNC;
     statx_at(fd.as_raw_fd(), c"", flags)
@@ -158,7 +242,11 @@ pub fn statx_fd(fd: BorrowedFd<'_>) -> io::Result<libc::statx> {
 fn statx_at(dir: libc::c_int, c: &CStr, flags: libc::c_int) -> io::Result<libc::statx> {
     // SAFETY: an all-zero statx is a valid value (integers and padding).
     let mut stx: libc::statx = unsafe { core::mem::zeroed() };
-    let mask = libc::STATX_TYPE | libc::STATX_MODE | libc::STATX_INO | libc::STATX_MNT_ID;
+    let mask = libc::STATX_TYPE
+        | libc::STATX_MODE
+        | libc::STATX_UID
+        | libc::STATX_INO
+        | libc::STATX_MNT_ID;
     // SAFETY: `c` is NUL-terminated and `stx` is a valid, writable statx;
     // both outlive the call.
     let rc = unsafe { libc::statx(dir, c.as_ptr(), flags, mask, &mut stx) };

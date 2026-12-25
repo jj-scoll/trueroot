@@ -497,47 +497,112 @@ fn expect_tier_exits_3_when_the_daemon_is_not_running() {
     assert_eq!(code(&env.trueroot(&["status", "--expect-tier", "T0"])), 3);
 }
 
+/// These functions of `packaging/install.sh`, as they are in it.
+fn install_sh_functions(names: &[&str]) -> String {
+    let script = include_str!("../../../packaging/install.sh");
+    names
+        .iter()
+        .map(|name| {
+            let from = script.find(&format!("\n{name}() {{\n")).expect(name) + 1;
+            let len = script[from..].find("\n}\n").expect(name) + 3;
+            &script[from..from + len]
+        })
+        .collect()
+}
+
+/// What `packaging/install.sh` reads from this binary's `status --json` about
+/// the tier and the policy.
+#[test]
+fn install_sh_reads_the_tier_and_the_policy_error() {
+    let read = |env: &Env| {
+        let names = ["status_tier", "policy_error", "policy_rejected"];
+        let functions = install_sh_functions(&names);
+        let json = env.dir.path().join("json");
+        fs::write(&json, stdout(&env.trueroot(&["status", "--json"]))).unwrap();
+        names.map(|f| {
+            let out = Command::new("sh")
+                .args(["-c", &format!("{functions}{f}")])
+                .stdin(fs::File::open(&json).unwrap())
+                .output()
+                .unwrap();
+            stdout(&out)
+        })
+    };
+    let env = Env::new();
+    assert_eq!(read(&env), ["", "", ""], "no daemon");
+    for tier in ["T0", "T1", "T2"] {
+        env.write_status_with(STATUS_T1, std::process::id(), 2_000_000_000, |st| {
+            st.tier = tier.into();
+        });
+        assert_eq!(read(&env), [&format!("{tier}\n"), "", "null\n"]);
+    }
+    env.write_status_with(STATUS_T1, std::process::id(), 2_000_000_000, |st| {
+        st.policy.last_error = Some("active.toml: bad \"names\"\nline 2".into());
+        st.policy.rejected = Some(true);
+    });
+    let want = "active.toml: bad \\\"names\\\"\\nline 2\n";
+    assert_eq!(read(&env), ["T1\n", want, "true\n"]);
+}
+
+/// Whether `call` succeeds, among the health gate's functions of
+/// `packaging/install.sh`, with this binary and `env`'s config.
+fn install_sh_gate(env: &Env, tier: &str, call: &str) -> bool {
+    let gate = install_sh_functions(&["policy_rejected", "status_json_healthy", "healthy"]);
+    // `install.sh` has no config to name: a wrapper adds this one.
+    let bin = env.dir.path().join("trueroot");
+    let wrapper = format!(
+        "#!/bin/sh\necho \"$*\" >>{0:?}/calls\nexec {1:?} \"$@\" --config {0:?}/config.toml\n",
+        env.dir.path(),
+        env!("CARGO_BIN_EXE_trueroot"),
+    );
+    fs::write(&bin, wrapper).unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+    Command::new("sh")
+        .args(["-c", &format!("{gate}{call}")])
+        .env("BIN", &bin)
+        .env("TIER", tier)
+        .status()
+        .unwrap()
+        .success()
+}
+
+/// A policy that is not in force fails `status`, but not the health gate: the
+/// script judges it on its own. What else is wrong still fails the gate.
+#[test]
+fn install_sh_health_gate_leaves_the_policy_out() {
+    let env = Env::new();
+    for (tier, alive, want) in [
+        ("T1", true, true),
+        ("T2", true, false),
+        ("T1", false, false),
+    ] {
+        env.write_status_with(STATUS_T1, std::process::id(), 2_000_000_000, |st| {
+            st.policy.last_error = Some("active.toml: line 1".into());
+            st.policy.rejected = Some(true);
+            st.pipeline.alive = alive;
+        });
+        assert_eq!(code(&env.trueroot(&["status", "--expect-tier", tier])), 1);
+        assert_eq!(
+            install_sh_gate(&env, tier, "healthy"),
+            want,
+            "{tier}, alive {alive}"
+        );
+    }
+}
+
 /// The health gate of `packaging/install.sh`, run against this binary: both
 /// the way that uses `--expect-tier`, and the way for older binaries that
 /// reads `status --json`, agree with `status --expect-tier`.
 #[test]
 fn install_sh_health_gate_agrees_with_status() {
-    let script = include_str!("../../../packaging/install.sh");
-    let functions = |names: &[&str]| -> String {
-        names
-            .iter()
-            .map(|name| {
-                let from = script.find(&format!("\n{name}() {{\n")).expect(name) + 1;
-                let len = script[from..].find("\n}\n").expect(name) + 3;
-                &script[from..from + len]
-            })
-            .collect()
-    };
-    let gate = functions(&["status_json_healthy", "healthy"]);
     let agree = |what: &str, env: &Env, tier: &str| {
-        // `install.sh` has no config to name: a wrapper adds this one.
-        let bin = env.dir.path().join("trueroot");
-        let wrapper = format!(
-            "#!/bin/sh\necho \"$*\" >>{0:?}/calls\nexec {1:?} \"$@\" --config {0:?}/config.toml\n",
-            env.dir.path(),
-            env!("CARGO_BIN_EXE_trueroot"),
-        );
-        fs::write(&bin, wrapper).unwrap();
-        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
-        let sh = |call: &str| {
-            Command::new("sh")
-                .args(["-c", &format!("{gate}{call}")])
-                .env("BIN", &bin)
-                .env("TIER", tier)
-                .status()
-                .unwrap()
-                .success()
-        };
+        let sh = |call: &str| install_sh_gate(env, tier, call);
         let want = code(&env.trueroot(&["status", "--expect-tier", tier])) == 0;
         assert_eq!(sh("healthy"), want, "{what}, {tier}: healthy");
         let calls = fs::read_to_string(env.dir.path().join("calls")).unwrap();
         assert!(
-            calls.contains(&format!("status --expect-tier {tier}\n")) && !calls.contains("--json"),
+            calls.contains(&format!("status --expect-tier {tier}\n"))
+                && !(want && calls.contains("--json")),
             "healthy did not use --expect-tier: {calls}"
         );
         assert_eq!(sh("status_json_healthy"), want, "{what}, {tier}: json");
@@ -730,6 +795,51 @@ fn status_code_with(edit: impl FnOnce(&mut Status)) -> (i32, String) {
     (code(&out), stdout(&out))
 }
 
+/// Exit 1 only for a policy that is not in force. A status without
+/// `policy.rejected` is an older daemon's; `None` here writes it as one.
+#[test]
+fn status_exits_1_only_when_the_policy_is_not_in_force() {
+    const EXCLUDED: &str = "/p/active.toml: applied with excluded objects: /a in \"x\" and \"y\"";
+    const LEFT_OUT: &str = "/p/active.toml: applied with objects left out: 3 of class \"x\"";
+    const NO_EGRESS: &str =
+        "<shipped policy.toml>: egress rules not applied: the DNS name hash key is not set";
+    const BROKEN: &str = "/p/active.toml: line 1: applied with excluded objects: is no key";
+    for (rejected, error, want) in [
+        (Some(true), Some(BROKEN), 1),
+        (Some(true), Some(EXCLUDED), 1),
+        (Some(false), None, 0),
+        (Some(false), Some(EXCLUDED), 0),
+        (Some(false), Some("a text of a later version"), 0),
+        (None, None, 0),
+        (None, Some(EXCLUDED), 0),
+        (None, Some(LEFT_OUT), 0),
+        (None, Some(NO_EGRESS), 0),
+        (None, Some(BROKEN), 1),
+        (None, Some("policy maps unavailable: no such map"), 1),
+    ] {
+        let env = Env::new();
+        let base = STATUS_T1.replace("\"T1\"", "\"T2\"");
+        env.write_status_with(&base, std::process::id(), 2_000_000_000, |st| {
+            st.policy.last_error = error.map(str::to_owned);
+            st.policy.rejected = rejected;
+        });
+        if rejected.is_none() {
+            let path = env.dir.path().join("run/status.json");
+            let mut v: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            v["policy"].as_object_mut().unwrap().remove("rejected");
+            fs::write(&path, v.to_string()).unwrap();
+        }
+        let out = env.trueroot(&["status"]);
+        let s = stdout(&out);
+        let what = format!("{rejected:?}, {error:?}:\n{s}");
+        assert_eq!(code(&out), want, "{what}");
+        assert_eq!(s.contains("policy: REJECTED"), want == 1, "{what}");
+        let warned = want == 0 && error.is_some();
+        assert_eq!(s.contains("policy: warning"), warned, "{what}");
+    }
+}
+
 #[test]
 fn status_text_shows_the_boot_fallback() {
     let (_, s) = status_code_with(|st| {
@@ -815,6 +925,24 @@ fn status_exit_1_when_ecs_last_write_full() {
     });
     assert_eq!(c, 1, "{s}");
     assert!(s.contains("ecs: LAST WRITE FAILED: disk full"), "{s}");
+}
+
+#[test]
+fn status_exits_1_when_a_feed_is_stuck() {
+    let stuck = EcsStatus {
+        open: true,
+        stalled: true,
+        dropped_queue: 9,
+        dropped_coverage: 3,
+        ..EcsStatus::default()
+    };
+    let (c, s) = status_code_with(|st| st.pipeline.ecs = Some(stuck.clone()));
+    assert_eq!(c, 1, "{s}");
+    assert!(s.contains("ecs: STUCK"), "{s}");
+    assert!(s.contains("queue 9, coverage 3"), "{s}");
+    let (c, s) = status_code_with(|st| st.pipeline.forward = Some(stuck.clone()));
+    assert_eq!(c, 1, "{s}");
+    assert!(s.contains("forward: STUCK"), "{s}");
 }
 
 #[test]

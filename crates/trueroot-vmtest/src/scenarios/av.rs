@@ -19,7 +19,7 @@ use super::coverage::{coverage, is_coverage};
 use super::lineage::{EV, command, copy_exe, show, write_exe};
 use super::loader::{READY, fresh};
 use super::{Scenario, T2_LEGS};
-use crate::ctx::{CONFIG_PATH, Ctx, DaemonGuard};
+use crate::ctx::{CONFIG_PATH, Ctx, DaemonGuard, in_time, with_window};
 
 pub const SCENARIOS: &[Scenario] = &[
     Scenario {
@@ -364,6 +364,19 @@ fn scanner_worker_crash_is_unscanned(ctx: &Ctx) -> Result<()> {
     // The crashes can be over within one heartbeat; the next one must come.
     let later = beat_after(ctx, beat)?;
 
+    let down = scanner_down_without_rules(ctx, &d, later);
+    drop(d);
+    // The manifest still names the deleted files: with this store no later
+    // daemon in the same VM could start a worker.
+    remove_tree(&Path::new(STATE_DIR).join("sigs"))?;
+    down?;
+    fresh()
+}
+
+/// The last part of [`scanner_worker_crash_is_unscanned`]. Deletes the rule
+/// files; the caller clears the rest of the store. `beat` is the last
+/// heartbeat seen.
+fn scanner_down_without_rules(ctx: &Ctx, d: &DaemonGuard, beat: u64) -> Result<()> {
     // No worker can start any more: the rule files are gone and the workers
     // are dead. A scan is what notices a dead worker, so ask for some.
     for entry in fs::read_dir(Path::new(STATE_DIR).join("sigs"))? {
@@ -395,9 +408,8 @@ fn scanner_worker_crash_is_unscanned(ctx: &Ctx) -> Result<()> {
         ensure!(Instant::now() < deadline, "no degraded coverage while down");
         sleep(Duration::from_millis(100));
     }
-    beat_after(ctx, later)?;
-    drop(d);
-    fresh()
+    beat_after(ctx, beat)?;
+    Ok(())
 }
 
 fn av_oversize_is_skipped_not_clean(ctx: &Ctx) -> Result<()> {
@@ -469,15 +481,17 @@ fn av_rule_store_not_scanned(ctx: &Ctx) -> Result<()> {
 /// so the wait for its `av_match` and the 349-exec storm must both fit inside
 /// it for the repeats to make one summary. The storm took 0.30-0.57 s on the
 /// Lima legs and 1.54 s on nixos in the 2026-12-02 baseline; 4 s is the
-/// smallest whole number of seconds at least twice the slowest.
-const REPEAT_INTERVAL_S: u64 = 4;
+/// smallest whole number of seconds at least twice the slowest. A host that
+/// needs more gets a longer interval ([`with_window`]).
+const REPEAT_INTERVAL: Duration = Duration::from_secs(4);
 
 fn av_repeat_hits_collapse(ctx: &Ctx) -> Result<()> {
-    let d = av_begin(
-        ctx,
-        &format!("av_dedup_interval_s = {REPEAT_INTERVAL_S}\n"),
-        &[],
-    )?;
+    with_window(REPEAT_INTERVAL, |every| repeat_hits_collapse(ctx, every))
+}
+
+fn repeat_hits_collapse(ctx: &Ctx, every: Duration) -> Result<()> {
+    let cfg = format!("av_dedup_interval_s = {}\n", every.as_secs());
+    let d = av_begin(ctx, &cfg, &[])?;
     let exe = marked_exe("again")?;
     let first = Instant::now();
     run_exe(&exe)?;
@@ -489,17 +503,14 @@ fn av_repeat_hits_collapse(ctx: &Ctx) -> Result<()> {
     }
     println!("349 execs in {:?}", start.elapsed());
     println!("first exec to last repeat: {:?}", first.elapsed());
-    ensure!(
-        first.elapsed() < Duration::from_secs(REPEAT_INTERVAL_S),
-        "the first exec to the last repeat took {:?}, longer than the dedup interval",
-        first.elapsed()
-    );
+    // The other half is for the daemon, which counts an exec after it ran.
+    in_time(first, every / 2)?;
 
     let is_summary = |e: &Event| scan_of(e).is_some_and(|s| s.repeat_count.is_some());
     let summary = ctx
         .wait_event(
             |e| is_av(e, "av_hit", &exe) && is_summary(e),
-            Duration::from_secs(2 * REPEAT_INTERVAL_S + 10),
+            2 * every + Duration::from_secs(10),
         )
         .context("no av_hit summary")?;
     let hits = ctx.events_matching(|e| is_av(e, "av_hit", &exe));

@@ -201,9 +201,22 @@ impl Rig {
         deny: Box<dyn DenyMap + Send>,
         spawn: impl Fn() -> io::Result<Link> + Send + Sync + 'static,
     ) -> Rig {
+        Self::start_queue(dir, cfg, fake, clock, deny, 4096, spawn)
+    }
+
+    /// `queue` events fit between the manager and the test.
+    fn start_queue(
+        dir: tempfile::TempDir,
+        cfg: Config,
+        fake: Fake,
+        clock: Arc<dyn Clock>,
+        deny: Box<dyn DenyMap + Send>,
+        queue: usize,
+        spawn: impl Fn() -> io::Result<Link> + Send + Sync + 'static,
+    ) -> Rig {
         fs::create_dir_all(dir.path().join("files")).unwrap();
         let store = RuleStore::load(&cfg.sigs_dir()).unwrap();
-        let (tx, rx) = sync_channel(4096);
+        let (tx, rx) = sync_channel(queue);
         let mgr = Manager::start_with_deny(&cfg, store, tx, clock, deny, spawn);
         Rig {
             dir,
@@ -401,6 +414,49 @@ fn timeout_kills_and_replaces_the_worker() {
     r.scan(&plain);
     assert_eq!(r.verdict(&plain), Some(Verdict::Clean));
     assert!(r.fake.spawns() >= 2);
+}
+
+/// Idle means reported: while the event of a file that was not scanned
+/// waits for its reader, the scanner is not idle. The queue has no room, so
+/// the event is out only once the test takes it.
+#[test]
+fn the_scanner_is_busy_until_a_skip_is_reported() {
+    for (tag, reason, down) in [
+        ("big", SkipReason::Size, false),     // the opener skips it
+        ("HANG", SkipReason::Timeout, false), // a worker gives up on it
+        ("plain", SkipReason::Down, true),    // nothing is there to scan it
+    ] {
+        let fake = Fake::default();
+        fake.spawn_fails.store(down, Ordering::SeqCst);
+        let dir = tmp();
+        let cfg = config(
+            dir.path(),
+            "av_max_scan_bytes = 1048576\nav_strict_grace_s = 5\n",
+        );
+        let f = fake.clone();
+        let spawn = move || f.spawn();
+        let clock = Arc::new(SystemClock);
+        let deny = Box::new(NoDenyMap);
+        let r = Rig::start_queue(dir, cfg, fake, clock, deny, 0, spawn);
+        if down {
+            wait("the scanner to be down", || {
+                r.mgr().snapshot().state == ScannerState::Down
+            });
+        }
+        let p = r.file(tag, "");
+        if reason == SkipReason::Size {
+            let f = File::options().write(true).open(&p).unwrap();
+            f.set_len((1 << 20) + 1).unwrap();
+        }
+        assert!(r.submit(&p));
+        wait("the skip to be counted", || r.unscanned(reason) == 1);
+        let unreported = r.mgr().snapshot().backlog;
+        // Taken before any assert: a stop waits for the send.
+        let event = r.rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        assert_eq!(event.event.action, "av_skip");
+        assert_eq!(unreported, 1, "{reason:?}");
+        r.idle();
+    }
 }
 
 #[test]

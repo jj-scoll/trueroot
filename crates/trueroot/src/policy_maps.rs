@@ -22,12 +22,15 @@ use trueroot_common::net::{
     SET_CIDRS_MAX, SET_NAMES_MAX, SET_PORTS_MAX,
 };
 use trueroot_common::{
-    DirClass, InodeKey, LaunchCfg, NameKey, OpenerKey, RuleSet, UnitKey, UntaggedEntry, config_idx,
-    hook_bit, maps,
+    CLASS_UNPLACED, DirClass, InodeKey, LaunchCfg, NameKey, OpenerKey, RuleSet, UnitKey,
+    UntaggedEntry, config_idx, hook_bit, maps,
 };
 use trueroot_events::ObjectCoverage;
-use trueroot_policy::{CompiledPolicy, FsResolver, Policy, PolicyError, SelfPaths, Warning};
+use trueroot_policy::{
+    CompiledPolicy, FsResolver, Policy, PolicyError, SelfPaths, UNPLACED_CLASS, Warning,
+};
 
+use crate::heartbeat;
 use crate::status::PolicyStatus;
 
 /// One of the per-set policy maps.
@@ -276,7 +279,10 @@ fn map(op: &'static str) -> impl Fn(io::Error) -> ApplyError {
 /// A class that keeps some files but lost others to a hard-link collision
 /// (`Warning::ObjectInTwoClasses`) never reads `enforce` (its excluded
 /// inodes are guarded by nothing; `enforce` becomes `audit`), and its
-/// `reason` names the excluded paths.
+/// `reason` names the excluded paths. Nor does one whose objects did not all
+/// fit the kernel maps (`Warning::LeftOut`) or are left to another class
+/// (`Warning::KeptByOtherClass`); excluded files that did not fit are
+/// guarded, so they are only named in the `reason`.
 pub fn object_coverage(p: &Policy, c: &CompiledPolicy) -> Vec<ObjectCoverage> {
     use trueroot_events::{Mode, ObjectState};
     use trueroot_policy::Action;
@@ -330,11 +336,21 @@ pub fn object_coverage(p: &Policy, c: &CompiledPolicy) -> Vec<ObjectCoverage> {
                 .collect();
             excluded.sort_unstable();
             excluded.dedup();
-            let (state, reason) = if !resolved {
-                let why = if excluded.is_empty() {
-                    "its paths match no files on this host"
-                } else {
+            let left_out: Vec<&Warning> = c
+                .warnings
+                .iter()
+                .filter(|w| left_out_of(w).is_some_and(|id| id == class.id))
+                .collect();
+            let unguarded = left_out
+                .iter()
+                .any(|w| !matches!(w, Warning::LeftOut { excluded: true, .. }));
+            let (state, mut reason) = if !resolved {
+                let why = if !excluded.is_empty() {
                     "all matching objects excluded: inode in two classes"
+                } else if unguarded {
+                    "the kernel maps hold none of its objects for it"
+                } else {
+                    "its paths match no files on this host"
                 };
                 (ObjectState::Uncovered, why.to_owned())
             } else {
@@ -345,16 +361,17 @@ pub fn object_coverage(p: &Policy, c: &CompiledPolicy) -> Vec<ObjectCoverage> {
                 } else {
                     (ObjectState::Uncovered, "no deny rule names this class")
                 };
+                // Some objects are guarded by nothing: the class as a whole
+                // cannot claim `enforce` (P3), and says what it lost.
+                let lost = !excluded.is_empty() || unguarded;
+                let state = if lost && state == ObjectState::Enforce {
+                    ObjectState::Audit
+                } else {
+                    state
+                };
                 if excluded.is_empty() {
                     (state, why.to_owned())
                 } else {
-                    // Some objects are guarded by nothing: the class as a
-                    // whole cannot claim `enforce` (P3), and says what it lost.
-                    let state = if state == ObjectState::Enforce {
-                        ObjectState::Audit
-                    } else {
-                        state
-                    };
                     let paths: Vec<String> =
                         excluded.iter().map(|p| p.display().to_string()).collect();
                     (
@@ -367,6 +384,9 @@ pub fn object_coverage(p: &Policy, c: &CompiledPolicy) -> Vec<ObjectCoverage> {
                     )
                 }
             };
+            for w in left_out {
+                reason.push_str(&format!("; {w}"));
+            }
             ObjectCoverage {
                 class: class.id.clone(),
                 state,
@@ -856,6 +876,9 @@ impl GenNames {
     }
 
     pub fn class(&self, class_id: u32) -> Option<&str> {
+        if class_id == CLASS_UNPLACED {
+            return Some(UNPLACED_CLASS);
+        }
         let i = class_id.checked_sub(1)? as usize;
         self.class_ids.get(i).map(String::as_str)
     }
@@ -973,8 +996,19 @@ pub fn self_paths(cfg: &crate::config::Config, config_path: &Path) -> SelfPaths 
     }
 }
 
-/// Whether a hard-link collision in `c` touches a class of `p` with a deny
-/// rule: both classes lose the inode, so a deny is silently not applied.
+/// The class that `w` says is not guarded as the policy file has it, because
+/// something did not fit the kernel maps or stays in another class.
+fn left_out_of(w: &Warning) -> Option<&str> {
+    match w {
+        Warning::LeftOut { class, .. }
+        | Warning::NameNotGuarded { class, .. }
+        | Warning::KeptByOtherClass { class, .. } => Some(class),
+        _ => None,
+    }
+}
+
+/// Whether an inode of `c` that two classes of `p` reached cost one of them
+/// with a deny rule its hold on it, so that a deny is silently not applied.
 fn deny_collision(p: &Policy, c: &CompiledPolicy) -> bool {
     use trueroot_policy::Action;
     let denies = |class: &str| {
@@ -985,6 +1019,7 @@ fn deny_collision(p: &Policy, c: &CompiledPolicy) -> bool {
     c.warnings.iter().any(|w| {
         matches!(w, Warning::ObjectInTwoClasses { first, second, .. }
             if denies(first) || denies(second))
+            || matches!(w, Warning::KeptByOtherClass { class, .. } if denies(class))
     })
 }
 
@@ -1026,6 +1061,7 @@ impl<B: MapBackend> PolicyRuntime<B> {
             status: Arc::new(Mutex::new(PolicyStatus {
                 generation,
                 last_error: None,
+                rejected: None,
                 objects: Vec::new(),
                 class_hooks: Vec::new(),
                 watched: Vec::new(),
@@ -1074,10 +1110,19 @@ impl<B: MapBackend> PolicyRuntime<B> {
         f(&mut self.status.lock().unwrap_or_else(PoisonError::into_inner));
     }
 
+    /// The policy asked for is not in force, because of `error`.
+    fn reject(&self, error: String) {
+        self.set_status(|s| {
+            s.last_error = Some(error);
+            s.rejected = Some(true);
+        });
+    }
+
     /// Compile and apply `src`; on success publish its names and clear
     /// `last_error`, on failure record it there. Returns the generation.
     fn load(&mut self, src: &str, origin: &Path) -> Result<u64, String> {
         let mut collisions: Vec<String> = Vec::new();
+        let mut left_out: Vec<String> = Vec::new();
         let mut egress_skipped = false;
         let key = self.key;
         let result = compile_source(src, &self.self_paths)
@@ -1102,6 +1147,11 @@ impl<B: MapBackend> PolicyRuntime<B> {
                         collisions.push(w.to_string());
                     } else {
                         log::warn!("policy {}: {w}", origin.display());
+                        if left_out_of(w).is_some()
+                            || matches!(w, Warning::UntaggedPathSkipped { .. })
+                        {
+                            left_out.push(w.to_string());
+                        }
                     }
                 }
                 // Publish names before the flip: the first record decided
@@ -1149,24 +1199,25 @@ impl<B: MapBackend> PolicyRuntime<B> {
                 s.collision = self.collision;
                 s.untagged_entries = self.untagged_entries;
                 // An applied policy that excluded colliding inodes, or left
-                // out its egress rules, is still reported, so the loss of
-                // protection is not silent.
+                // out its egress rules, a decoy or what did not fit, is
+                // still reported, so the loss of protection is not silent.
                 let mut lost = Vec::new();
                 if !collisions.is_empty() {
-                    lost.push(format!(
-                        "applied with excluded objects: {}",
-                        collisions.join("; ")
-                    ));
+                    lost.push(format!("{EXCLUDED}{}", collisions.join("; ")));
+                }
+                if !left_out.is_empty() {
+                    lost.push(format!("{LEFT_OUT}{}", left_out.join("; ")));
                 }
                 if egress_skipped {
                     lost.push(EGRESS_KEY_UNSET.to_owned());
                 }
                 s.last_error = (!lost.is_empty())
                     .then(|| format!("{}: {}", origin.display(), lost.join("; ")));
+                s.rejected = Some(false);
             }),
             Err(e) => {
                 log::error!("policy not applied; the kernel keeps what it had: {e}");
-                self.set_status(|s| s.last_error = Some(e.clone()));
+                self.reject(e.clone());
             }
         }
         result
@@ -1194,9 +1245,15 @@ impl<B: MapBackend> PolicyRuntime<B> {
             Err(e) => {
                 let msg = format!("reading {}: {e}", active.display());
                 log::error!("policy not loaded: {msg}");
-                self.set_status(|s| s.last_error = Some(msg));
+                self.reject(msg);
             }
         }
+    }
+
+    /// [`Self::start`] with `beat` called meanwhile: what an earlier daemon
+    /// left in force stays so while this one compiles.
+    pub fn start_beating(&mut self, beat: impl Fn() + Send) {
+        heartbeat::beating(heartbeat::INTERVAL, beat, || self.start());
     }
 
     /// On SIGHUP: apply `pending.toml` if present. Success renames it to
@@ -1212,7 +1269,7 @@ impl<B: MapBackend> PolicyRuntime<B> {
             Err(e) => {
                 let msg = format!("reading {}: {e}", pending.display());
                 log::error!("policy not applied: {msg}");
-                self.set_status(|s| s.last_error = Some(msg));
+                self.reject(msg);
                 return;
             }
         };
@@ -1230,6 +1287,20 @@ impl<B: MapBackend> PolicyRuntime<B> {
 
 /// `policy.last_error` of a policy applied without its egress rules.
 const EGRESS_KEY_UNSET: &str = "egress rules not applied: the DNS name hash key is not set";
+/// The same of one applied without some objects, which follow.
+const EXCLUDED: &str = "applied with excluded objects: ";
+/// The same of one whose objects do not all fit the kernel maps.
+const LEFT_OUT: &str = "applied with objects left out: ";
+
+/// `policy.last_error` of a daemon without `policy.rejected`: the policy is in
+/// force, but not all of it. The file it came from is before the first `: `.
+pub(crate) fn says_in_force(last_error: &str) -> bool {
+    last_error.split_once(": ").is_some_and(|(_, e)| {
+        [EXCLUDED, LEFT_OUT, EGRESS_KEY_UNSET]
+            .iter()
+            .any(|part| e.starts_with(part))
+    })
+}
 
 pub const ACTIVE: &str = "active.toml";
 pub const PENDING: &str = "pending.toml";

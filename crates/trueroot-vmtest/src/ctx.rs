@@ -89,6 +89,148 @@ pub fn wait_until(
     }
 }
 
+/// How long work that is waited for by its progress may stand still.
+pub const STALLED: Duration = Duration::from_secs(20);
+/// How long it may take in all, however steadily it goes on.
+const PROGRESS_CEILING: Duration = Duration::from_secs(300);
+/// How often [`wait_progress`] counts.
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(200);
+
+/// Judges work by whether it goes on, not by how long it takes: that depends
+/// on how busy the host is.
+struct Progress {
+    goal: u64,
+    /// See [`wait_progress`].
+    stall: Duration,
+    best: u64,
+    /// When the last sample was taken, and how long there has been no
+    /// progress, both by the samples alone.
+    last: Duration,
+    still: Duration,
+}
+
+impl Progress {
+    fn new(goal: u64, stall: Duration) -> Self {
+        Self {
+            goal,
+            stall,
+            best: 0,
+            last: Duration::ZERO,
+            still: Duration::ZERO,
+        }
+    }
+
+    /// Takes the `count` read at `at` (since the start). True once the goal
+    /// is reached; an error when the work stands still or is at the ceiling.
+    fn sample(&mut self, at: Duration, count: u64) -> Result<bool> {
+        if count >= self.goal {
+            return Ok(true);
+        }
+        // A guest that was not run for a while, or an observer that was not,
+        // says nothing about the work: a gap counts as one second at most.
+        self.still += at.saturating_sub(self.last).min(Duration::from_secs(1));
+        self.last = at;
+        if count > self.best {
+            (self.best, self.still) = (count, Duration::ZERO);
+        }
+        let (best, goal) = (self.best, self.goal);
+        ensure!(
+            self.still < self.stall,
+            "stopped at {best} of {goal}: no progress for {:?}, {:.1} s after the start",
+            self.stall,
+            at.as_secs_f64()
+        );
+        ensure!(
+            at < PROGRESS_CEILING,
+            "still going on at {best} of {goal} after {PROGRESS_CEILING:?} ({:.0}/s)",
+            rate(best, at)
+        );
+        Ok(false)
+    }
+}
+
+fn rate(count: u64, took: Duration) -> f64 {
+    count as f64 / took.as_secs_f64()
+}
+
+/// Waits until `count` is at `goal`, for as long as it keeps growing: an
+/// error when it has not grown for `stall`, and after five minutes in all.
+/// Prints how long it took and the rate.
+pub fn wait_progress(
+    what: &str,
+    goal: u64,
+    stall: Duration,
+    mut count: impl FnMut() -> u64,
+) -> Result<()> {
+    let start = Instant::now();
+    let mut progress = Progress::new(goal, stall);
+    loop {
+        let now = count();
+        let at = start.elapsed();
+        if progress
+            .sample(at, now)
+            .with_context(|| format!("waiting for {what}"))?
+        {
+            println!("{what}: {now} in {at:.1?} ({:.0}/s)", rate(now, at));
+            return Ok(());
+        }
+        sleep(PROGRESS_INTERVAL);
+    }
+}
+
+/// The work of a scenario took longer than a setting of the daemon (a pause,
+/// an interval) left for it. Such a run says nothing about the daemon.
+#[derive(Debug)]
+pub struct TooSlow {
+    took: Duration,
+    usable: Duration,
+}
+
+impl std::fmt::Display for TooSlow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (took, usable) = (self.took, self.usable);
+        write!(
+            f,
+            "the host was too slow: the work took {took:.1?} and had to be done in {usable:.1?}"
+        )
+    }
+}
+
+impl std::error::Error for TooSlow {}
+
+/// [`TooSlow`] unless what began at `start` was done within `usable`.
+pub fn in_time(start: Instant, usable: Duration) -> Result<()> {
+    let took = start.elapsed();
+    if took < usable {
+        return Ok(());
+    }
+    Err(TooSlow { took, usable }.into())
+}
+
+/// How often [`with_window`] tries, each time with twice the window.
+const WINDOWS: u32 = 3;
+
+/// Runs `attempt` with `first` as the pause or interval of the daemon that its
+/// work has to fit in, and again, from the start and with twice as long a
+/// one, when the work did not ([`TooSlow`]). Any other end is the scenario's.
+/// If the work never fits, that is an error too: nothing was tested.
+pub fn with_window(first: Duration, attempt: impl Fn(Duration) -> Result<()>) -> Result<()> {
+    let (mut n, mut window) = (1, first);
+    loop {
+        let end = attempt(window);
+        match &end {
+            Err(e) if e.is::<TooSlow>() => {
+                println!("attempt {n} of {WINDOWS}, window {window:?}: {e:#}");
+            }
+            _ => return end,
+        }
+        if n == WINDOWS {
+            return end.with_context(|| format!("nothing was tested in {WINDOWS} attempts"));
+        }
+        (n, window) = (n + 1, window * 2);
+    }
+}
+
 pub struct Ctx {
     /// The leg name passed with `--distro`.
     pub distro: String,
@@ -150,6 +292,13 @@ impl DaemonGuard {
     /// Sends SIGTERM and waits up to `timeout` for the process to exit, then
     /// reaps it. On timeout the process is SIGKILLed and an error returned.
     pub fn sigterm_and_wait(&mut self, timeout: Duration) -> Result<std::process::ExitStatus> {
+        self.sigterm()?;
+        self.wait_exit(timeout).context("after SIGTERM")
+    }
+
+    /// Sends SIGTERM and returns at once. When that fails the process is
+    /// SIGKILLed.
+    pub fn sigterm(&mut self) -> Result<()> {
         ensure!(self.child.is_some(), "daemon {} already reaped", self.pid);
         let pid = i32::try_from(self.pid).context("pid out of range")?;
         // SAFETY: kill(2) with a pid we spawned and have not reaped yet, so
@@ -159,7 +308,15 @@ impl DaemonGuard {
             self.sigkill();
             bail!("kill(SIGTERM, {pid}): {e}");
         }
-        self.wait_exit(timeout).context("after SIGTERM")
+        Ok(())
+    }
+
+    /// False once the process has ended, reaped or not.
+    pub fn is_running(&mut self) -> Result<bool> {
+        match &mut self.child {
+            Some(child) => Ok(child.try_wait()?.is_none()),
+            None => Ok(false),
+        }
     }
 
     /// Waits up to `timeout` for the process to exit without a signal from
@@ -321,6 +478,26 @@ impl Ctx {
             .poll()
             .unwrap_or_else(|e| panic!("{e:#}"));
         events.retain(|e| pred(e));
+        events
+    }
+
+    /// [`Ctx::events_matching`] once there are `n`, or fewer when no more have
+    /// come for `stall` ([`wait_progress`]): the caller says what is missing.
+    pub fn wait_events(
+        &self,
+        what: &str,
+        n: usize,
+        stall: Duration,
+        pred: impl Fn(&Event) -> bool,
+    ) -> Vec<Event> {
+        let mut events = Vec::new();
+        let waited = wait_progress(what, n as u64, stall, || {
+            events = self.events_matching(&pred);
+            events.len() as u64
+        });
+        if let Err(e) = waited {
+            println!("{e:#}");
+        }
         events
     }
 
@@ -854,6 +1031,125 @@ mod tests {
         assert!(msg.contains("100ms"), "{msg}");
     }
 
+    /// Feeds `count` of the time to a [`Progress`] for 300,000, every
+    /// `every`; when and how it ended.
+    fn judge(every: Duration, count: impl Fn(Duration) -> u64) -> (Duration, Result<(), String>) {
+        let mut p = Progress::new(300_000, STALLED);
+        let mut at = Duration::ZERO;
+        loop {
+            match p.sample(at, count(at)) {
+                Ok(true) => return (at, Ok(())),
+                Err(e) => return (at, Err(e.to_string())),
+                Ok(false) => at += every,
+            }
+        }
+    }
+
+    const TICK: Duration = Duration::from_millis(200);
+
+    #[test]
+    fn progress_on_a_slow_host_is_waited_for() {
+        // 2,000 a second: 150 s for what a quiet host does in 12 s.
+        let (at, end) = judge(TICK, |at| at.as_secs() * 2_000);
+        assert_eq!(end, Ok(()));
+        assert_eq!(at, Duration::from_secs(150));
+    }
+
+    #[test]
+    fn work_that_stops_or_never_starts_is_an_error() {
+        // As fast as on a quiet host, until it hangs.
+        let (at, end) = judge(TICK, |at| (at.as_secs() * 25_000).min(100_000));
+        assert_eq!(at, Duration::from_secs(4) + STALLED);
+        assert_eq!(
+            end.unwrap_err(),
+            "stopped at 100000 of 300000: no progress for 20s, 24.0 s after the start"
+        );
+        let (at, end) = judge(TICK, |_| 0);
+        assert_eq!(at, STALLED);
+        assert!(end.unwrap_err().starts_with("stopped at 0 of 300000"));
+    }
+
+    #[test]
+    fn steady_work_ends_at_the_ceiling() {
+        let (at, end) = judge(TICK, |at| at.as_secs());
+        assert_eq!(at, PROGRESS_CEILING);
+        assert_eq!(
+            end.unwrap_err(),
+            "still going on at 300 of 300000 after 300s (1/s)"
+        );
+        // The goal reached by then counts, however late the last look.
+        let late = PROGRESS_CEILING + STALLED;
+        assert!(Progress::new(9, STALLED).sample(late, 9).unwrap());
+    }
+
+    /// While the guest does not run, neither does the work.
+    #[test]
+    fn a_pause_of_the_whole_guest_is_no_stall() {
+        let mut p = Progress::new(300_000, STALLED);
+        assert!(!p.sample(TICK, 5_000).unwrap());
+        assert!(!p.sample(TICK + 3 * STALLED, 5_000).unwrap());
+        assert!(p.sample(TICK * 2 + 3 * STALLED, 300_000).unwrap());
+    }
+
+    fn too_slow() -> Result<()> {
+        in_time(Instant::now(), Duration::ZERO)
+    }
+
+    /// The windows `attempt` was given, and how it ended.
+    fn windows(attempt: impl Fn(usize) -> Result<()>) -> (Vec<u64>, Result<(), String>) {
+        let given = std::cell::RefCell::new(Vec::new());
+        let end = with_window(Duration::from_secs(10), |window| {
+            given.borrow_mut().push(window.as_secs());
+            attempt(given.borrow().len())
+        });
+        (given.into_inner(), end.map_err(|e| format!("{e:#}")))
+    }
+
+    #[test]
+    fn work_that_fits_its_window_is_done_once() {
+        in_time(Instant::now(), Duration::from_secs(60)).unwrap();
+        assert_eq!(windows(|_| Ok(())), (vec![10], Ok(())));
+    }
+
+    #[test]
+    fn a_missed_window_is_tried_again_with_a_longer_one() {
+        let slow_once = |n| if n == 1 { too_slow() } else { Ok(()) };
+        assert_eq!(windows(slow_once), (vec![10, 20], Ok(())));
+        // Also when the caller said what it was doing.
+        let named = |n| slow_once(n).context("filling the queue");
+        assert_eq!(windows(named), (vec![10, 20], Ok(())));
+    }
+
+    #[test]
+    fn a_window_that_is_always_missed_is_an_error_about_the_host() {
+        let (given, end) = windows(|_| too_slow());
+        assert_eq!(given, [10, 20, 40]);
+        let e = end.unwrap_err();
+        assert!(
+            e.starts_with("nothing was tested in 3 attempts: the host was too slow: "),
+            "{e}"
+        );
+    }
+
+    /// What the scenario finds wrong is never tried again, whatever came
+    /// before it.
+    #[test]
+    fn a_finding_ends_the_attempts() {
+        let (given, end) = windows(|_| bail!("an alert was lost"));
+        assert_eq!((given, end), (vec![10], Err("an alert was lost".into())));
+        let (given, end) = windows(|n| {
+            if n == 1 {
+                too_slow()
+            } else {
+                bail!("an alert was lost")
+            }
+        });
+        assert_eq!(
+            (given, end),
+            (vec![10, 20], Err("an alert was lost".into()))
+        );
+    }
+
     #[test]
     fn wait_event_times_out() {
         let root = temp_dir("timeout");
@@ -1102,6 +1398,25 @@ mod tests {
             d.sigterm_and_wait(Duration::from_secs(1)).is_err(),
             "already reaped"
         );
+    }
+
+    /// An ended child that nobody has waited for is a zombie, which a
+    /// `kill(pid, 0)` would still find.
+    #[test]
+    fn a_zombie_is_not_running() {
+        let root = temp_dir("zombie");
+        let c = ctx(&root, "sleep", &["30"]);
+        let mut d = c.start_daemon("");
+        assert!(d.is_running().unwrap());
+        d.sigterm().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let stat = format!("/proc/{}/stat", d.pid());
+        while !fs::read_to_string(&stat).unwrap().contains(") Z ") {
+            assert!(Instant::now() < deadline, "no zombie");
+            sleep(POLL_INTERVAL);
+        }
+        assert!(!d.is_running().unwrap());
+        assert!(!d.wait_exit(Duration::from_secs(1)).unwrap().success());
     }
 
     #[test]

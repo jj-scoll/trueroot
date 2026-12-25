@@ -76,6 +76,21 @@ pub struct KernelDrops {
     /// counts it). Absent from older events, omitted when 0.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub seq_gap: u64,
+    /// Additive: execs that left no record because the kernel skipped the
+    /// exec program and nothing made up for it (the daemon counts them).
+    /// Omitted when 0, as are the next two.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub exec_skipped: u64,
+    /// Additive: runs of the fork program the kernel skipped. An upper
+    /// bound on the forks not recorded: it runs for every new thread and
+    /// process, and only a process of a tagged parent has a record.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub fork_skipped: u64,
+    /// Additive: runs of the exit program the kernel skipped. An upper
+    /// bound on the exits not recorded: it runs for every thread, and only
+    /// the last one of a process has a record.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub exit_skipped: u64,
 }
 
 fn is_zero(n: &u64) -> bool {
@@ -95,8 +110,9 @@ pub enum Tamper {
     /// replaced by a non-directory). The daemon removes the impostor and
     /// pins its link again.
     LinksReplaced,
-    /// An inode is in two object classes, one of them with a deny rule, so
-    /// the policy guards it in neither (W1): a hard link can do that.
+    /// Two object classes reached an inode, and one with a deny rule does
+    /// not hold it (W1): the other class has it, or neither. A link can do
+    /// that.
     ObjectInTwoClasses,
     /// Ring-buffer records were reserved and never delivered (EDR item 4):
     /// `kernel_drops.seq_gap` rose on this tick. trueroot never discards a
@@ -167,6 +183,8 @@ pub struct GuardCoverage {
 /// How the daemon protects itself (`coverage.self_protection`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SelfProtCoverage {
+    /// `uncovered` with `hooks` listed: they run, and some of the daemon's
+    /// own BPF objects are not known to them (`tier_reasons` names them).
     pub state: ObjectState,
     /// The self-protection hooks that are attached.
     pub hooks: Vec<String>,
@@ -242,6 +260,11 @@ pub struct UserspaceDrops {
     /// store's priority queue refused, or alerts that the forward feed did
     /// not get; the store may still hold those last ones.
     pub alerts: u64,
+    /// Running processes the daemon had no room to remember. No event is
+    /// lost; later ones of such a process lack its details. Additive:
+    /// omitted when 0.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub processes_forgotten: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

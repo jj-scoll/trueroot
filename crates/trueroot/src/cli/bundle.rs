@@ -1015,7 +1015,7 @@ fn processes(
         })
         .unwrap_or(0);
     let pids = pids(ctx)?;
-    let (mut shortened, mut unmasked) = (0, 0);
+    let (mut shortened, mut unmasked) = (0, false);
     let masking = Instant::now();
     for (i, &pid) in pids.iter().enumerate() {
         let share = sink.room() / (pids.len() - i);
@@ -1063,7 +1063,14 @@ fn processes(
             let (args, cut) = arguments(&dir, left.min(ARGS_CAP));
             (args.into(), cut)
         } else {
-            unmasked += 1;
+            // Said now: the section may not get to its end either.
+            if !unmasked {
+                sink.gap(&format!(
+                    "processes from pid {pid} on are listed without arguments \
+                     (null): masking those of the others took too long"
+                ));
+            }
+            unmasked = true;
             (Value::Null, false)
         };
         row["args"] = args;
@@ -1084,12 +1091,6 @@ fn processes(
             sink.gap(&format!("{} processes were left out", pids.len() - i));
             break;
         }
-    }
-    if unmasked > 0 {
-        sink.gap(&format!(
-            "{unmasked} processes are listed without arguments (null): \
-             masking those of the others took too long"
-        ));
     }
     if shortened > 0 {
         sink.lock().truncated = true;

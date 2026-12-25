@@ -54,11 +54,13 @@
 //! - `helper fork-probe <file>`: forks every 100 ms and appends `ok` or
 //!   `errno <n>` to `file` (`bomb.rs`).
 //! - `helper fork-fail <n> <file>`: `n` forks that fail at the cgroup's
-//!   task limit; writes the count of failures to `file` (`bomb.rs`).
+//!   task limit; appends its progress to `file` (`bomb.rs`).
 //! - `helper fork-chain <dir> <stay|leave> <step_us> <max>`: a chain of
 //!   processes that each fork the next (`fork_chain.rs`).
 //! - `helper suffix-race <dir> <rounds>`: two processes on one CPU whose
 //!   names go through a rule's suffix scan (`suffix_race.rs`).
+//! - `helper gap <op> <path> [<arg>]`: the actions of the `gaps` scenarios
+//!   (`gap_op.rs`).
 
 use std::ffi::CString;
 use std::fs::File;
@@ -78,6 +80,7 @@ use trueroot_vmtest::soak;
 mod bomb;
 mod fim_op;
 mod fork_chain;
+mod gap_op;
 mod suffix_race;
 
 /// How long `expect-tag` waits for the exec to reach the ECS log.
@@ -102,6 +105,7 @@ const USAGE: &str = "usage: trueroot-vmtest run <scenario|all> --distro <leg> [-
                      trueroot-vmtest helper bpf-obj-get <path> [rdwr|rdonly|wronly]\n       \
                      trueroot-vmtest helper bpf-obj-get-own <rdwr|rdonly|wronly>\n       \
                      trueroot-vmtest helper bpf-walk <prog|map|link>\n       \
+                     trueroot-vmtest helper bpf-fds-by-id <prog|link|map> <id>...\n       \
                      trueroot-vmtest helper bpf-prog-load <kprobe|kprobe-probe|kprobe-named|kprobe-16|socket|...>\n       \
                      trueroot-vmtest helper open-repeat <path> <n> <pause_s>\n       \
                      trueroot-vmtest helper finit-module <path>\n       \
@@ -121,7 +125,8 @@ const USAGE: &str = "usage: trueroot-vmtest run <scenario|all> --distro <leg> [-
                      trueroot-vmtest helper fork-probe <file>\n       \
                      trueroot-vmtest helper fork-fail <n> <file>\n       \
                      trueroot-vmtest helper fork-chain <dir> <stay|leave> <step_us> <max>\n       \
-                     trueroot-vmtest helper suffix-race <dir> <rounds>";
+                     trueroot-vmtest helper suffix-race <dir> <rounds>\n       \
+                     trueroot-vmtest helper gap <op> <path> [<arg>]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -189,6 +194,9 @@ fn main() -> ExitCode {
             report(obj_get_own(mode))
         }
         [helper, kind, what] if helper == "helper" && kind == "bpf-walk" => report(bpf_walk(what)),
+        [helper, kind, what, ids @ ..] if helper == "helper" && kind == "bpf-fds-by-id" => {
+            bpf_fds_by_id(what, ids)
+        }
         [helper, kind, ty] if helper == "helper" && kind == "bpf-prog-load" => {
             report(prog_load(ty))
         }
@@ -257,6 +265,9 @@ fn main() -> ExitCode {
         }
         [helper, kind, op, path, rest @ ..] if helper == "helper" && kind == "fim-op" => {
             fim_op::cli(op, path, rest.first().map(String::as_str))
+        }
+        [helper, kind, op, path, rest @ ..] if helper == "helper" && kind == "gap" => {
+            gap_op::cli(op, path, rest.first().map(String::as_str))
         }
         _ => {
             eprintln!("{USAGE}");
@@ -576,6 +587,32 @@ fn bpf_walk(what: &str) -> std::io::Result<()> {
             Err(e) => return Err(e),
         }
     }
+}
+
+/// Opens each program, link or map of `ids` by id and prints one `<id>=ok` or
+/// `<id>=<errno>` for each, on one line.
+fn bpf_fds_by_id(what: &str, ids: &[String]) -> ExitCode {
+    let cmd = match what {
+        "prog" => 13,
+        "link" => 30,
+        "map" => BPF_MAP_GET_FD_BY_ID,
+        _ => return usage(),
+    };
+    let mut out = Vec::new();
+    for id in ids {
+        let Ok(n) = id.parse::<u32>() else {
+            return usage();
+        };
+        let mut a = [0u8; 128];
+        a[0..4].copy_from_slice(&n.to_ne_bytes());
+        let got = match bpf(cmd, &mut a) {
+            Ok(_) => "ok".to_string(),
+            Err(e) => e.raw_os_error().unwrap_or(-1).to_string(),
+        };
+        out.push(format!("{id}={got}"));
+    }
+    println!("{}", out.join(" "));
+    ExitCode::SUCCESS
 }
 
 const BPF_PROG_LOAD: libc::c_long = 5;

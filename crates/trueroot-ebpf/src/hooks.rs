@@ -1,4 +1,4 @@
-//! The W1 inode hooks: eleven BPF-LSM programs (the optional LSM groups,
+//! The W1 inode hooks: thirteen BPF-LSM programs (the optional LSM groups,
 //! T2) and, for each, an fentry twin on `security_<hook>` that runs the same
 //! walk where the LSM program is not attached and can never deny. The same
 //! pair on `bprm_check_security` gives the `exec_target` hook bit (issue
@@ -9,7 +9,11 @@
 //!
 //! Argument positions. Eight hooks have had the same parameters since
 //! before 5.14 and are read at fixed positions (the prototypes each leg's
-//! kernel BTF gives are in `docs/spikes/w1-hooks.md`). `inode_setattr`,
+//! kernel BTF gives are in `docs/spikes/w1-hooks.md`). So are
+//! `inode_set_acl` and `inode_remove_acl`, which are newer (6.2, and some
+//! older kernels by backport) and have always had the leading parameter; the
+//! loader checks that and leaves them out on a kernel without them, which
+//! asks the xattr hooks for an ACL. `inode_setattr`,
 //! `inode_setxattr` and `inode_removexattr` gained a leading user-namespace
 //! or idmap parameter in some kernels (and the hook and its `security_`
 //! function do not always agree: alma9's 5.14 has it on
@@ -315,4 +319,18 @@ moved_hook_pairs! {
     [trueroot_irxa, trueroot_irxaf, trueroot_irxa1, trueroot_irxa1f],
     "inode_removexattr", "security_inode_removexattr", ret 2,
     |d, _next| changes(hook_bit::INODE_REMOVEXATTR, d)
+}
+
+// A POSIX ACL is the extended attribute `system.posix_acl_access` (or
+// `_default`), and is one to the policy whichever hook the kernel asks.
+hook_pair! {
+    /// `inode_set_acl(idmap or userns, dentry, acl_name, kacl)`.
+    trueroot_isac, trueroot_isacf, "inode_set_acl", "security_inode_set_acl", ret 4,
+    |c| changes(hook_bit::INODE_SETXATTR, c.arg(1))
+}
+
+hook_pair! {
+    /// `inode_remove_acl(idmap or userns, dentry, acl_name)`.
+    trueroot_irac, trueroot_iracf, "inode_remove_acl", "security_inode_remove_acl", ret 3,
+    |c| changes(hook_bit::INODE_REMOVEXATTR, c.arg(1))
 }

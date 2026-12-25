@@ -30,7 +30,7 @@ use super::policy::remove_dir;
 use super::{Scenario, T1_LEGS, T2_LEGS};
 use crate::bench::arms::alive;
 use crate::bench::procfs::clk_tck;
-use crate::ctx::{Ctx, DaemonGuard, PIN_ROOT, TRUEROOT_BIN};
+use crate::ctx::{Ctx, DaemonGuard, PIN_ROOT, STALLED, TRUEROOT_BIN, wait_progress};
 
 pub const SCENARIOS: &[Scenario] = &[
     s(
@@ -1995,6 +1995,15 @@ fn sunreclaim_kb() -> Result<u64> {
         .context("no SUnreclaim line")
 }
 
+/// How many forks `helper fork-fail` has made and how many of them failed, by
+/// the last whole line of its file.
+fn forks_made(text: &str) -> (u64, u64) {
+    text.rsplit_once('\n')
+        .and_then(|(whole, _)| whole.lines().last()?.split_once(' '))
+        .and_then(|(made, failed)| Some((made.parse().ok()?, failed.parse().ok()?)))
+        .unwrap_or_default()
+}
+
 /// The growth of `SUnreclaim` (kB, may be negative) over `n` forks of a
 /// tagged process that all fail after `task_alloc`, with a daemon started
 /// with `extra`: from before the forks to its lowest in the 6 s after.
@@ -2023,7 +2032,10 @@ fn failed_forks_growth_kb(ctx: &Ctx, n: u64, extra: &[&str], writer: Option<&str
                  trueroot-vmtest helper fork-fail {n} {FILE}"
             ),
         )?;
-        let done = wait_for("the failed forks", || Path::new(FILE).exists());
+        let forks = || forks_made(&fs::read_to_string(FILE).unwrap_or_default());
+        let hook = writer.unwrap_or("nothing");
+        let what = format!("failed forks with {hook} on task_alloc");
+        let done = wait_progress(&what, n, STALLED, || forks().0);
         // Else `task_alloc` wrote nothing and the comparison shows nothing.
         let tagged = stored_lineage(child.id());
         // The lowest reading over 6 s: the kernel frees task storage after
@@ -2033,7 +2045,7 @@ fn failed_forks_growth_kb(ctx: &Ctx, n: u64, extra: &[&str], writer: Option<&str
             sleep(Duration::from_millis(500));
             after = after.and_then(|least| Ok(least.min(sunreclaim_kb()?)));
         }
-        let failed = fs::read_to_string(FILE).unwrap_or_default();
+        let (_, failed) = forks();
         let _ = child.kill();
         let _ = child.wait();
         done?;
@@ -2041,11 +2053,7 @@ fn failed_forks_growth_kb(ctx: &Ctx, n: u64, extra: &[&str], writer: Option<&str
             tagged?.is_some_and(|l| l.agent_session.root_tgid != 0),
             "the forking process has no session"
         );
-        ensure!(
-            failed.trim().parse() == Ok(n),
-            "{} of {n} forks failed with EAGAIN",
-            failed.trim()
-        );
+        ensure!(failed == n, "{failed} of {n} forks failed with EAGAIN");
         Ok(i64::try_from(after?).unwrap_or(i64::MAX) - i64::try_from(before).unwrap_or(0))
     })();
     let _ = fs::remove_file(FILE);
@@ -2091,7 +2099,7 @@ fn fork_skips() -> Option<u64> {
 mod tests {
     use std::time::Duration;
 
-    use super::{CpuSample, slow_kill, some_total_us, steal_and_total};
+    use super::{CpuSample, forks_made, slow_kill, some_total_us, steal_and_total};
 
     const STAT: &str = "cpu  100 5 50 800 20 3 2 20 90 4\n\
                         cpu0 50 2 25 400 10 1 1 10 45 2\nctxt 7\n";
@@ -2113,6 +2121,19 @@ mod tests {
             cpu,
             100,
         )
+    }
+
+    #[test]
+    fn forks_made_reads_the_last_whole_line() {
+        for (text, want) in [
+            ("", (0, 0)),
+            ("10", (0, 0)),
+            ("1000 1000\n", (1000, 1000)),
+            ("1000 1000\n2000 1999\n30", (2000, 1999)),
+            ("1000 1000\n2000 1999\n3000 29", (2000, 1999)),
+        ] {
+            assert_eq!(forks_made(text), want, "{text:?}");
+        }
     }
 
     #[test]

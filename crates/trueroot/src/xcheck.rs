@@ -38,9 +38,10 @@
 //!
 //! Runs the kernel says it skipped (each program's `recursion_misses`)
 //! are explained and are no verdict, as far as they go: the trampoline
-//! program's explain a fall, the tracepoint program's a rise (those are
-//! execs trueroot did not see, on a kernel that runs tracepoint programs
-//! preemptibly, but nobody hid them). So are execs a tracer is holding. A
+//! program's explain a fall, the tracepoint program's a rise (on a kernel
+//! that runs tracepoint programs preemptibly; nobody hid those execs, and
+//! [`Skipped`] counts the ones that left no record). So are execs a tracer
+//! is holding. A
 //! traced exec stops (`PTRACE_EVENT_EXEC`) after the tracepoint and
 //! before `bprm_execve` returns, for as long as the tracer likes, so a
 //! fall of K is weighed against the tasks in a tracing stop.
@@ -80,8 +81,7 @@ pub const HISTORY: usize = 60;
 pub struct Misses {
     /// The fexit program: each is a count `EXEC_OK` may lack.
     pub trampoline: u64,
-    /// The `sched_process_exec` program: each is an exec `EXEC_TP` lacks,
-    /// and that trueroot did not see.
+    /// The `sched_process_exec` program: each is an exec `EXEC_TP` lacks.
     pub tracepoint: u64,
 }
 
@@ -290,6 +290,45 @@ impl XCheck {
     }
 }
 
+/// Readings an exec may take from the skip to the end of its recovery: a
+/// skip without one for this long is a loss.
+pub const SETTLE: usize = 3;
+
+/// Execs that left no record because the kernel skipped the exec program.
+#[derive(Debug, Default)]
+pub struct Skipped {
+    misses: u64,
+    recovered: u64,
+    /// The last [`SETTLE`] readings of the skips without a recovery.
+    open: VecDeque<u64>,
+    lost: u64,
+}
+
+impl Skipped {
+    /// One reading, `misses` taken before `recovered`: runs of the exec
+    /// program the kernel skipped, and execs the recovery program recorded,
+    /// both since this daemon attached them. The execs lost so far.
+    ///
+    /// The recovery program also records an exec that was kept from the
+    /// exec program without a skip. Those are [`Tamper::HookStarved`]; they
+    /// make this count too low by as many.
+    pub fn observe(&mut self, misses: u64, recovered: u64) -> u64 {
+        // Both only grow: a reading that failed (0) is the last one again.
+        self.misses = self.misses.max(misses);
+        self.recovered = self.recovered.max(recovered);
+        if self.open.len() == SETTLE {
+            self.open.pop_front();
+        }
+        self.open
+            .push_back(self.misses.saturating_sub(self.recovered));
+        if self.open.len() == SETTLE {
+            let settled = self.open.iter().copied().min().unwrap_or(0);
+            self.lost = self.lost.max(settled);
+        }
+        self.lost
+    }
+}
+
 /// Tasks stopped under ptrace, from `proc` (`/proc`): what [`XCheck`] is
 /// given as the execs a tracer may be holding.
 pub fn traced_stops(proc: &std::path::Path) -> u64 {
@@ -373,6 +412,48 @@ mod tests {
             "{json}"
         );
         assert_eq!(serde_json::from_str::<Status>(&json).unwrap(), s);
+    }
+
+    #[test]
+    fn a_skipped_exec_nobody_recovered_is_lost() {
+        let mut s = Skipped::default();
+        assert_eq!(s.observe(0, 0), 0);
+        let seen: Vec<u64> = (0..SETTLE + 1).map(|_| s.observe(2, 0)).collect();
+        assert_eq!(seen, [0, 0, 2, 2]);
+        // Two more, one of them recovered.
+        let seen: Vec<u64> = (0..SETTLE).map(|_| s.observe(4, 1)).collect();
+        assert_eq!(seen, [2, 2, 3]);
+    }
+
+    #[test]
+    fn a_recovered_exec_is_never_lost() {
+        let mut s = Skipped::default();
+        // Read between the skip and the recovery, again and again.
+        for n in 1..50 {
+            assert_eq!(s.observe(n, n - 1), 0, "reading {n}");
+            assert_eq!(s.observe(n, n), 0, "reading {n}");
+        }
+    }
+
+    #[test]
+    fn a_loss_is_not_taken_back() {
+        let mut s = Skipped::default();
+        for _ in 0..SETTLE {
+            s.observe(5, 0);
+        }
+        // A recovery that came late, then a reading that failed.
+        for _ in 0..2 * SETTLE {
+            assert_eq!(s.observe(5, 5), 5);
+        }
+        assert_eq!(s.observe(0, 0), 5);
+    }
+
+    #[test]
+    fn more_recovered_than_skipped_is_no_loss() {
+        let mut s = Skipped::default();
+        for _ in 0..2 * SETTLE {
+            assert_eq!(s.observe(1, 9), 0);
+        }
     }
 
     /// Feeds `gaps` as (`100 + gap`, 100) readings; the verdict of each.

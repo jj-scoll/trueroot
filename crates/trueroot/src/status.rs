@@ -16,7 +16,9 @@ use crate::av::manager::ScannerSnapshot;
 use crate::config::{AvMode, AvStrict, Config};
 use crate::detect::SigmaStats;
 use crate::kernel_fix::KernelCheck;
+use crate::policy_maps;
 use crate::sink::EcsStats;
+use crate::sink_queue::STALL_AFTER;
 
 pub const FILE_NAME: &str = "status.json";
 
@@ -54,6 +56,20 @@ pub struct Drops {
     /// `DROPS`. A rise is `tamper: ring_gap`. Absent in older files.
     #[serde(default)]
     pub seq_gap: u64,
+    /// Execs that left no record: the kernel skipped the exec program and
+    /// the recovery program did not make up for it ([`crate::xcheck::Skipped`]).
+    /// Not read from `DROPS`. Absent in older files, as are the next two.
+    #[serde(default)]
+    pub exec_skipped: u64,
+    /// Runs of the fork program the kernel skipped: at most this many
+    /// forks without a record. New threads and forks of untagged
+    /// processes, which have no record, count too.
+    #[serde(default)]
+    pub fork_skipped: u64,
+    /// Runs of the exit program the kernel skipped: at most this many
+    /// exits without a record. Threads count too.
+    #[serde(default)]
+    pub exit_skipped: u64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,6 +82,12 @@ pub struct CatalogueStatus {
 pub struct PolicyStatus {
     pub generation: u64,
     pub last_error: Option<String>,
+    /// The policy asked for last is not in force: `last_error` says why.
+    /// `false` with a `last_error`: it is in force, but not all of it.
+    /// `None`: no policy was asked for, or an older daemon wrote the file
+    /// ([`Self::not_in_force`]).
+    #[serde(default)]
+    pub rejected: Option<bool>,
     /// Issue #83 (B2): decoy files of untagged rules in the policy in force
     /// (a missing one is a compile warning, not counted).
     #[serde(default)]
@@ -89,11 +111,24 @@ pub struct PolicyStatus {
     /// table. Not written to `status.json`: it decides `launch_guard`.
     #[serde(skip)]
     pub launch_mode: Option<u32>,
-    /// That policy put an inode in two classes, one of them with a deny
-    /// rule (`Warning::ObjectInTwoClasses`): reported as tamper. Not
+    /// Two classes of that policy reached one inode, and one with a deny
+    /// rule does not hold it (`Warning::ObjectInTwoClasses`,
+    /// `Warning::KeptByOtherClass`): reported as tamper. Not
     /// written to `status.json` itself; `tamper` carries it.
     #[serde(skip)]
     pub collision: bool,
+}
+
+impl PolicyStatus {
+    /// The policy asked for last is not in force. For the status of an older
+    /// daemon, which has no `rejected`, the error's text decides.
+    pub fn not_in_force(&self) -> bool {
+        self.rejected.unwrap_or_else(|| {
+            self.last_error
+                .as_deref()
+                .is_some_and(|e| !policy_maps::says_in_force(e))
+        })
+    }
 }
 
 /// Raw records `decode` dropped, by reason.
@@ -121,17 +156,28 @@ pub struct EcsStatus {
     pub dropped_rate: u64,
     pub dropped_full: u64,
     pub dropped_closed: u64,
+    /// Lines that found the feed's queue full while a write was stuck or the
+    /// feed too slow, or that a stop did not get written in time.
+    pub dropped_queue: u64,
+    /// Coverage events refused the same way. Not in [`Self::dropped`], nor in
+    /// the coverage event's drop counters.
+    pub dropped_coverage: u64,
     pub write_errors: u64,
+    /// The write under way has not returned for `sink_queue::STALL_AFTER` (a
+    /// frozen file system, or a disk or mount that hangs), or the feed is so
+    /// slow that events are dropped. The other feeds go on.
+    pub stalled: bool,
     /// Secrets masked in command lines; always 0 for `ecs_dir`.
     pub redacted: u64,
 }
 
 impl EcsStatus {
-    /// Events the ECS feed did not get: the four drop counters, summed.
+    /// Events the ECS feed did not get: the five drop counters, summed.
     pub fn dropped(&self) -> u64 {
         self.dropped_rate
             .saturating_add(self.dropped_full)
             .saturating_add(self.dropped_closed)
+            .saturating_add(self.dropped_queue)
             .saturating_add(self.write_errors)
     }
 
@@ -149,6 +195,13 @@ impl EcsStatus {
             dropped_rate: s.dropped_rate.load(Ordering::Relaxed),
             dropped_full: s.dropped_full.load(Ordering::Relaxed),
             dropped_closed: s.dropped_closed.load(Ordering::Relaxed),
+            dropped_queue: s.dropped_queue.load(Ordering::Relaxed),
+            dropped_coverage: s.dropped_coverage.load(Ordering::Relaxed),
+            stalled: s.behind.load(Ordering::Relaxed)
+                || s.writing_since
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .is_some_and(|t| t.elapsed() >= STALL_AFTER),
             write_errors: s.write_errors.load(Ordering::Relaxed),
             redacted: s.redacted.load(Ordering::Relaxed),
         }
@@ -239,6 +292,15 @@ pub struct PipelineStatus {
     /// Events stamped with the daemon's `now` because the boot clock could
     /// not be read.
     pub clock_fallbacks: u64,
+    /// Processes the full entity cache forgot although no record says that
+    /// they ended. Their later events, and their children's, can lack the
+    /// executable, the chain and the tag origins; tags and rules are
+    /// unaffected.
+    pub live_evicted: u64,
+    /// Events whose process has a cached parent that was not looked up in
+    /// `/proc`, because too many came at once. Not a loss: the parent is wrong only when its
+    /// exit record was lost and its pid is in use again.
+    pub parents_unchecked: u64,
     /// Telemetry from the ring buffer dropped because the pipeline queue was
     /// full.
     pub queue_drops: u64,
@@ -274,6 +336,8 @@ impl PipelineStatus {
             },
             sink_failures: s.sink_failures,
             clock_fallbacks: s.clock_fallbacks,
+            live_evicted: s.live_evicted,
+            parents_unchecked: s.parents_unchecked,
             queue_drops: 0,
             queue_dropped_alerts: 0,
             ecs: None,
@@ -346,11 +410,12 @@ pub struct EnforcementStatus {
 /// Self-protection (W1 Task 11), as `loader::selfprot_status` derives it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SelfProtStatus {
-    /// `enforce`, `audit` or `off`.
+    /// `enforce`, `audit`, `off`, or `partial`: the hooks are attached, and
+    /// some of the daemon's own BPF objects are not known to them.
     pub state: String,
     /// The self-protection hooks attached; empty when `off`.
     pub hooks: Vec<String>,
-    /// Why it is `off`; none otherwise.
+    /// Why it is `off` or `partial`; none otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
@@ -611,8 +676,8 @@ pub struct CrossHookStatus {
     #[serde(default)]
     pub recursion_misses: u64,
     /// Runs of the `sched_process_exec` program the kernel skipped for the
-    /// same reason: execs trueroot did not see. A rise of the gap by these
-    /// is not tamper.
+    /// same reason. A rise of the gap by these is not tamper. Those that
+    /// left no record are `drops.exec_skipped`.
     #[serde(default)]
     pub tp_recursion_misses: u64,
     /// Not armed: this many tasks were in a tracing stop when the check

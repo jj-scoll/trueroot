@@ -320,6 +320,9 @@ fn status_structs_are_destructured_exhaustively() {
         file_change: _,
         record_only_limited: _,
         seq_gap: _,
+        exec_skipped: _,
+        fork_skipped: _,
+        exit_skipped: _,
     } = Drops::default();
     let CatalogueStatus {
         entries: _,
@@ -328,6 +331,7 @@ fn status_structs_are_destructured_exhaustively() {
     let PolicyStatus {
         generation: _,
         last_error: _,
+        rejected: _,
         untagged_entries: _,
         objects: _,
         class_hooks: _,
@@ -350,6 +354,9 @@ fn status_structs_are_destructured_exhaustively() {
         dropped_rate: _,
         dropped_full: _,
         dropped_closed: _,
+        dropped_queue: _,
+        dropped_coverage: _,
+        stalled: _,
         write_errors: _,
         redacted: _,
     } = EcsStatus::default();
@@ -360,6 +367,8 @@ fn status_structs_are_destructured_exhaustively() {
         decode_drops: _,
         sink_failures: _,
         clock_fallbacks: _,
+        live_evicted: _,
+        parents_unchecked: _,
         queue_drops: _,
         queue_dropped_alerts: _,
         ecs: _,

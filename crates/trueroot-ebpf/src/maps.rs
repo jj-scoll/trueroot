@@ -27,9 +27,9 @@ use trueroot_common::{
     ALERT_RING_BYTES, ANY_DIR_MAX, ArgKey, AvDenyEntry, CatalogueEntry, DAEMON_CGROUP_LEVELS,
     DirClass, EventHeader, ExecScratch, FimWatch, FlagKey, GuardTest, InodeKey, IsoAllowKey,
     IsolationState, LAUNCH_PARENTS_MAX, LAUNCH_UNITS_MAX, LaunchCfg, NAMED_MAX, NameKey, OpenerKey,
-    RuleSet, SEED_FORKS_MAX, SelfId, SelfSeen, SelfSeenKey, SessionMark, SessionRef, TaskLineage,
-    UNTAGGED_OBJ_MAX, UnitKey, UntaggedEntry, WEB_UNITS_MAX, WebUnitKey, av_config_idx,
-    av_drop_idx, config_idx, drop_idx, iso_stat, seed_ctl, xcount,
+    RuleSet, SEED_FORKS_MAX, SELF_IDS_ROWS, SelfId, SelfSeen, SelfSeenKey, SessionMark, SessionRef,
+    TaskLineage, UNTAGGED_OBJ_MAX, UnitKey, UntaggedEntry, WEB_UNITS_MAX, WebUnitKey,
+    av_config_idx, av_drop_idx, config_idx, drop_idx, iso_stat, seed_ctl, xcount,
 };
 
 /// Lineage per task (BPF task storage). aya-ebpf 0.3 has no `TaskStorage`
@@ -240,10 +240,11 @@ pub static GUARD_SCRATCH: LruHashMap<u32, GuardWork, 1024> = LruHashMap::new();
 pub static GUARD_TEST: Array<GuardTest, 1> = Array::new();
 
 /// The daemon's own maps, programs and links (set; value unused), which
-/// self-protection keeps from tagged lineages. The loader writes the
-/// current ids and deletes the rest (`loader::write_self_ids`).
+/// self-protection keeps from tagged lineages. The loader adds ids as it
+/// loads and then deletes the rest (`self_ids.rs`); a daemon that found no
+/// room for all says so in its status.
 #[btf_map]
-pub static SELF_IDS: HashMap<SelfId, u8, 256> = HashMap::new();
+pub static SELF_IDS: HashMap<SelfId, u8, { SELF_IDS_ROWS as usize }> = HashMap::new();
 
 /// Self-protection's repeat collapse (`selfprot::first_in_window`): the
 /// last record of each key and the repeats counted since (kernel-only;
@@ -255,6 +256,11 @@ pub static SELF_SEEN: LruHashMap<SelfSeenKey, SelfSeen, 4096> = LruHashMap::new(
 /// the BPF stack limit).
 #[btf_map]
 pub static ARGV_WORK: PerCpuArray<ArgvWork, 1> = PerCpuArray::new();
+
+/// [`ARGV_WORK`] for the recovery program (`exec::on_recover`): it can run
+/// on a CPU where the exec program was preempted with its walk half done.
+#[btf_map]
+pub static RECOVER_WORK: PerCpuArray<ArgvWork, 1> = PerCpuArray::new();
 
 /// W3. Watched objects by inode (plan D5: 16 384).
 #[btf_map]

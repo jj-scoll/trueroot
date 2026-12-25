@@ -90,14 +90,18 @@ STUB
 # refused until reset-failed. Like the daemon, it loads the rules once, at the
 # start: `rules-bad` is there when the config names a rules directory that is
 # missing, that group or others can write to, or that has a rule saying FAILS.
+# The policy it loaded is in `loaded`; `start` leaves a running one alone.
 cat >"$T/bin/systemctl" <<'STUB'
 #!/bin/sh
 echo "$*" >>"$T/systemctl.log"
 case "$*" in
 "restart trueroot.service "* | "start trueroot.service "*)
 	[ ! -e "$T/start-limit-hit" ] || exit 1
+	if [ "${1#start}" = "$1" ] || [ ! -e "$T/active" ]; then
+		cat "$TRUEROOT_INSTALL_ROOT/var/lib/trueroot/policy/active.toml" >"$T/loaded" 2>/dev/null
+	fi
 	touch "$T/active"
-	rm -f "$T/rules-bad"
+	rm -f "$T/rules-bad" "$T/polls"
 	etc=$TRUEROOT_INSTALL_ROOT/etc/trueroot
 	rules=$(sed -n 's/^sigma_rules_dir = "\(.*\)"$/\1/p' "$etc/config.toml" 2>/dev/null)
 	if [ -n "$rules" ]; then
@@ -123,9 +127,17 @@ STUB
 chmod +x "$T"/bin/*
 export PATH="$T/bin:$PATH"
 
-# fake_bin <file> <version> <tier> [NO_FLAG] [CRASHES] [HANGS]: a trueroot
-# that is healthy at <tier> while its service runs. NO_FLAG: `status` lacks
-# --expect-tier, as before that option existed. HANGS: `status` takes 10 s.
+# fake_bin <file> <version> <tier> [flags]: a trueroot that is healthy at <tier>
+# while its service runs. NO_FLAG: `status` lacks --expect-tier, as before that
+# option existed. NO_FIELD: its JSON lacks policy.rejected, and a rejected
+# policy does not change its exit code, as before that field existed. HANGS:
+# `status` takes 10 s. BADPOLICY: it refuses every policy; the others refuse one
+# that says BROKEN, and apply one that says SHARED or LEFT_OUT in part. One that
+# says LARGE compiles but does not fit the kernel maps, and with ROWS the error
+# counts the rows; LARGE_SHIPPED: its shipped policy is one. MUTE: `status --json` fails. CTRL_C: Ctrl-C while that runs, which reaches the process in
+# `installer` too. CHECK_RC=<n>: what `policy check` exits with.
+# BLIPS: the fifth and sixth `status` say unhealthy. FADES: every one from the
+# fifth on.
 fake_bin() {
 	cat >"$1" <<BIN
 #!/bin/sh
@@ -134,6 +146,9 @@ tier=$3
 version=$2
 BIN
 	cat >>"$1" <<'BIN'
+flag() { grep -q "^# .*$1" "$0"; }
+refuses() { flag BADPOLICY || grep -qs BROKEN "$1"; }
+large() { grep -qs LARGE "$1" || { flag LARGE_SHIPPED && [ ! -s "$1" ]; }; }
 case "$*" in
 --version) echo "trueroot $version" ;;
 "status --help") grep -q '^# .*NO_FLAG' "$0" || echo "  --expect-tier <T>" ;;
@@ -142,6 +157,11 @@ case "$*" in
 	! grep -q '^# .*HANGS' "$0" || for i in 1 2 3 4 5 6 7 8 9 10; do echo x >>"$T/clock"; done
 	[ -e "$T/active" ] || exit 3
 	[ ! -e "$T/rules-bad" ] || exit 1
+	echo x >>"$T/polls"
+	polls=$(wc -l <"$T/polls")
+	! grep -q '^# .*BLIPS' "$0" || [ "$polls" -lt 5 ] || [ "$polls" -gt 6 ] || exit 1
+	! grep -q '^# .*FADES' "$0" || [ "$polls" -lt 5 ] || exit 1
+	flag NO_FIELD || { ! refuses "$T/loaded" && ! large "$T/loaded"; } || exit 1
 	case $3:$tier in T0:T? | T1:T1 | T1:T2 | T2:T2) [ "$tier" != Tx ] ;; *) exit 1 ;; esac
 	;;
 "status --json")
@@ -149,7 +169,33 @@ case "$*" in
 		echo '{"reason":"no status file","running":false}'
 		exit 3
 	}
-	sed "s/@TIER@/$tier/" "${STATUS_JSON:-$T/status.json}"
+	! flag MUTE || exit 70
+	if flag CTRL_C && [ -e "$T/installer" ]; then
+		kill -s INT "$(cat "$T/installer")"
+		exit 130
+	fi
+	err=null
+	rejected=false
+	if refuses "$T/loaded"; then
+		err='"active.toml: bad \\"names\\""'
+		rejected=true
+	elif large "$T/loaded"; then
+		err='"active.toml: policy map insert failed: map full"'
+		! grep -qs ROWS "$T/loaded" || err='"active.toml: bad a; the policy takes 5000 rows of the kernel map OBJ_CLASS, which has room for 4096"'
+		[ -s "$T/loaded" ] || err='"<shipped policy.toml>: the policy takes 5000 rows of the kernel map OBJ_CLASS, which has room for 4096"'
+		rejected=true
+	elif grep -qs SHARED "$T/loaded"; then
+		err='"active.toml: applied with excluded objects: a"'
+	elif grep -qs LEFT_OUT "$T/loaded"; then
+		err='"active.toml: applied with objects left out: a"'
+	fi
+	no_field='$^'
+	! flag NO_FIELD || no_field='"rejected"'
+	sed "s/@TIER@/$tier/; s/@ERR@/$err/; s/@REJECTED@/$rejected/; /$no_field/d" "${STATUS_JSON:-$T/status.json}"
+	;;
+"policy check "*)
+	[ -z "${CHECK_RC:-}" ] || exit "$CHECK_RC"
+	! refuses "$3" || exit 2
 	;;
 "enable-bpf-lsm --revert") rm "$TRUEROOT_INSTALL_ROOT/etc/default/grub.d/99-trueroot-lsm.cfg" ;;
 *) exit 64 ;;
@@ -176,6 +222,12 @@ cat >"$T/status.json" <<'JSON'
       },
       "started": true
     },
+    "policy": {
+      "generation": 1,
+      "last_error": @ERR@,
+      "rejected": @REJECTED@,
+      "untagged_entries": 0
+    },
     "scanner": null,
     "tier": "@TIER@"
   },
@@ -198,6 +250,17 @@ archive crashes 4.0.0 T1 CRASHES
 archive old 0.9.0 T1 NO_FLAG
 archive oldbad 0.9.1 Tx NO_FLAG
 archive hangs 5.0.0 Tx HANGS
+archive blips 4.1.0 T1 BLIPS
+archive blipcrash 4.2.0 T1 BLIPS CRASHES
+archive fades 4.3.0 T1 FADES
+archive blocks 1.1.0 T2
+archive blocks2 1.2.0 T2
+archive badpolicy 6.0.0 T1 BADPOLICY
+archive badpolicy2 6.1.0 T1 BADPOLICY
+archive nofield 1.0.1 T1 NO_FIELD
+archive largeshipped 6.4.0 T1 LARGE_SHIPPED
+archive mute 6.2.0 T1 MUTE
+archive ctrlc 6.3.0 T1 CTRL_C
 
 # One this host cannot run.
 printf '#!/nonexistent\n' >"$T/alien.bin"
@@ -229,7 +292,7 @@ new_root() {
 	mkdir -p "$R/run/systemd/system" "$R/etc/systemd/system" "$R/var/log" "$R/usr/local/bin"
 	echo keep >"$R/etc/systemd/system/other.service"
 	echo keep >"$R/usr/local/bin/other"
-	rm -f "$T/active" "$T/start-limit-hit" "$T/rules-bad" "$T/no-space"
+	rm -f "$T/active" "$T/loaded" "$T/installer" "$T/start-limit-hit" "$T/rules-bad" "$T/no-space"
 	: >"$T/restarts"
 	: >"$T/systemctl.log"
 	: >"$T/clock"
@@ -430,6 +493,30 @@ begin crash_loop_rolls_back
 run crashes install.sh
 check "exit $rc" rc_is 1
 check binary installed_is v2
+end
+
+# Crashed while unhealthy, and healthy again after systemd's restart.
+begin crash_behind_a_blip_rolls_back
+run blipcrash install.sh
+check "exit $rc" rc_is 1
+check binary installed_is v2
+end
+
+begin lasting_unhealthiness_rolls_back
+run fades install.sh
+check "exit $rc" rc_is 1
+check binary installed_is v2
+end
+
+# Such as a feed whose disk stalls for 2 s.
+begin short_unhealthiness_keeps_the_new_version
+cp -r "$R" "$T/before-blips"
+run blips install.sh
+check "exit $rc" rc_is 0
+check binary installed_is blips
+# As it was, for the tests below.
+rm -rf "${R:?}"
+mv "$T/before-blips" "$R"
 end
 
 # Killed after the new binary went in: the next run must not take the
@@ -1270,6 +1357,256 @@ json_gate_rejects json_gate_dead_pipeline 's/"alive": true/"alive": false/'
 json_gate_rejects json_gate_closed_feed 's/"open": true/"open": false/'
 json_gate_rejects json_gate_full_disk 's/"last_write_full": false/"last_write_full": true/'
 json_gate_rejects json_gate_stopped_scanner 's/"scanner": null,/"scanner": {\n      "state": "failed"\n    },/'
+
+# An upgrade must not take away what the host had: the tier that blocks, and a
+# policy that compiles.
+new_root
+run blocks install.sh
+begin an_upgrade_that_no_longer_blocks_rolls_back
+run v2 install.sh
+check "exit $rc" rc_is 1
+check binary installed_is blocks
+check "did not say why" said 'the host had T2'
+check leftovers no_leftovers
+end
+
+begin an_upgrade_that_still_blocks_is_accepted
+run blocks2 install.sh
+check "exit $rc" rc_is 0
+check binary installed_is blocks2
+end
+
+# The version that a kill left in place is not what the host had.
+begin rerun_after_a_kill_knows_the_tier_from_before
+rm -f "$T/signalled"
+SIGNAL=KILL sh -c 'sh "$1"' sh "$T/v2/install.sh" >"$T/err" 2>&1 || :
+check "the kill did not leave the new version" installed_is v2
+run v2 install.sh
+check "exit $rc" rc_is 1
+check binary installed_is blocks2
+check leftovers no_leftovers
+end
+
+begin a_lower_tier_can_be_asked_for
+run v2 install.sh --expect-tier T1
+check "exit $rc" rc_is 0
+check binary installed_is v2
+end
+
+# A killed run of an older script left no record of the host. The version from
+# before is still installed, so its daemon can say.
+begin rerun_after_an_older_script_asks_the_daemon
+new_root
+run blocks install.sh
+rm -f "$R/var/lib/trueroot-install/previous/before"
+cp "$T/blocks/trueroot" "$R/var/lib/trueroot-install/previous/trueroot"
+touch "$R/var/lib/trueroot-install/pending"
+run v2 install.sh
+check "exit $rc" rc_is 1
+check binary installed_is blocks
+end
+
+# last_start <tier> <kernel> [state directory]: the record a start of the
+# daemon leaves.
+last_start() {
+	mkdir -p "$R${3:-/var/lib/trueroot}"
+	printf '{\n  "kernel_release": "%s",\n  "tier": "%s"\n}' "$2" "$1" \
+		>"$R${3:-/var/lib/trueroot}/last-probe.json"
+}
+begin a_stopped_daemon_had_the_tier_of_its_last_start
+last_start T2 "$(uname -r)"
+rm "$T/active"
+run v2 install.sh
+check "exit $rc" rc_is 1
+check binary installed_is blocks
+check "did not say why" said 'the host had T2'
+end
+
+begin the_last_start_is_looked_up_where_the_config_says
+echo 'state_dir = "/srv/trueroot" # "here"' >"$R/etc/trueroot/config.toml"
+last_start T1 "$(uname -r)"
+last_start T2 "$(uname -r)" /srv/trueroot
+rm "$T/active"
+run v2 install.sh
+check "exit $rc" rc_is 1
+rm "$R/etc/trueroot/config.toml"
+end
+
+begin a_last_start_that_proves_nothing_is_not_used
+for why in kernel boot binary; do
+	new_root
+	run blocks install.sh
+	last_start T2 "$(uname -r)"
+	case $why in
+	kernel) last_start T2 0.0.0 ;;
+	boot) touch -d @1 "$R/var/lib/trueroot/last-probe.json" ;;
+	binary) cp "$T/blocks2/trueroot" "$R/usr/local/bin/trueroot" ;;
+	esac
+	rm "$T/active"
+	run v2 install.sh
+	check "$why: exit $rc" rc_is 0
+	check "$why: did not say so" said 'tier the host had is unknown'
+done
+end
+
+# As a power loss can leave it.
+begin a_record_that_was_cut_short_does_not_stop_the_rerun
+for record in "" "T1 yes"; do
+	new_root
+	run v1 install.sh
+	printf %s "$record" >"$R/var/lib/trueroot-install/previous/before"
+	touch "$R/var/lib/trueroot-install/pending"
+	run v2 install.sh
+	check "'$record': exit $rc" rc_is 0
+	check "'$record': binary" installed_is v2
+done
+end
+
+# active <text>: the host's own policy.
+active() {
+	mkdir -p "$R/var/lib/trueroot/policy"
+	echo "$1" >"$R/var/lib/trueroot/policy/active.toml"
+}
+begin an_upgrade_that_loses_the_policy_rolls_back
+for own in "" own; do
+	new_root
+	run v1 install.sh
+	[ -z "$own" ] || active "$own"
+	run badpolicy install.sh
+	check "'$own': exit $rc" rc_is 1
+	check "'$own': binary" installed_is v1
+	check "'$own': did not name the error" said 'policy error: active.toml: bad .*names'
+	check "'$own': did not say why" said "it refuses the policy, which"
+	check "'$own': leftovers" no_leftovers
+done
+end
+
+begin rerun_after_a_kill_knows_the_policy_from_before
+rm -f "$T/signalled"
+SIGNAL=KILL sh -c 'sh "$1"' sh "$T/badpolicy/install.sh" >"$T/err" 2>&1 || :
+check "the kill did not leave the new version" installed_is badpolicy
+run badpolicy install.sh
+check "exit $rc" rc_is 1
+check binary installed_is v1
+end
+
+# The file has changed since the old daemon read it. With NO_FIELD, that is an
+# older version, whose status says less.
+begin a_policy_the_old_version_refuses_too_does_not_undo_an_upgrade
+for old in v1 nofield; do
+	new_root
+	active own
+	run "$old" install.sh
+	active BROKEN
+	run v2 install.sh
+	check "$old: exit $rc" rc_is 0
+	check "$old: binary" installed_is v2
+	check "$old: did not name the error" said 'policy error: active.toml: bad .*names'
+	check "$old: did not say whose it is" said 'refuses it too'
+done
+end
+
+# `policy check` only compiles, so the old version seems to take it.
+begin a_policy_that_does_not_fit_the_kernel_maps_does_not_undo_an_upgrade
+for own in LARGE 'LARGE ROWS'; do
+	new_root
+	active own
+	run v1 install.sh
+	active "$own"
+	run v2 install.sh
+	check "'$own': exit $rc" rc_is 0
+	check "'$own': binary" installed_is v2
+	check "'$own': did not name the error" said 'policy error: active.toml: '
+	check "'$own': did not say why it goes on" said 'does not fit the kernel maps'
+done
+end
+
+# That one came with the new version, so going back helps.
+begin a_shipped_policy_that_does_not_fit_undoes_the_upgrade
+new_root
+run v1 install.sh
+run largeshipped install.sh
+check "exit $rc" rc_is 1
+check binary installed_is v1
+end
+
+begin a_shipped_policy_in_force_in_part_can_be_lost_too
+for old in v1 nofield; do
+	for part in SHARED LEFT_OUT; do
+		new_root
+		run "$old" install.sh
+		echo "$part" >"$T/loaded"
+		run badpolicy install.sh
+		check "$old, $part: exit $rc" rc_is 1
+		check "$old, $part: binary" installed_is "$old"
+	done
+done
+end
+
+begin a_policy_in_force_in_part_does_not_undo_an_upgrade
+new_root
+active own
+run v1 install.sh
+active SHARED
+run v2 install.sh
+check "exit $rc" rc_is 0
+check binary installed_is v2
+check "did not name the error" said 'policy error: .*excluded'
+check "did not say that it is in force" said 'the policy is in force'
+end
+
+begin a_policy_the_old_version_cannot_check_is_said_to_be_unknown
+new_root
+active own
+run v1 install.sh
+CHECK_RC=70 run badpolicy install.sh
+check "exit $rc" rc_is 0
+check "did not name the error" said 'policy error: active.toml: bad .*names'
+check "did not say so" said 'not known'
+end
+
+# A policy that was refused while the installed version ran.
+begin installing_the_same_version_again_only_says_the_policy_error
+new_root
+run v1 install.sh
+echo BROKEN >"$T/loaded"
+run v1 install.sh
+check "exit $rc" rc_is 0
+check "did not name the error" said 'policy error: active.toml: bad .*names'
+end
+
+# There was no policy to lose, or the host's daemon could not load it either.
+new_root
+begin a_policy_error_on_a_first_install_is_said
+run badpolicy install.sh
+check "exit $rc" rc_is 0
+check "did not name the error" said 'policy error: active.toml: bad .*names'
+check "unknown tier on a first install" [ -z "$(grep 'is unknown' "$T/err")" ]
+end
+
+begin a_policy_error_from_before_the_upgrade_is_said
+run badpolicy2 install.sh
+check "exit $rc" rc_is 0
+check binary installed_is badpolicy2
+check "did not name the error" said 'policy error: active.toml: bad .*names'
+end
+
+begin a_status_that_cannot_be_read_is_not_no_error
+new_root
+run v1 install.sh
+run mute install.sh
+check "exit $rc" rc_is 1
+check binary installed_is v1
+check "did not say why" said 'status could not be read'
+end
+
+begin ctrl_c_while_the_status_is_read_rolls_back
+rc=0
+sh -c 'echo $$ >"$T/installer"; exec sh "$1"' sh "$T/ctrlc/install.sh" >"$T/err" 2>&1 || rc=$?
+check "exit $rc" rc_is 1
+check binary installed_is v1
+check "did not say so" said 'interrupted'
+end
 
 # A host with data, pins and a symlinked log directory.
 populate() {

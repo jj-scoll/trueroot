@@ -30,7 +30,9 @@
 //! - **Mode:** a rule without `mode` is audit.
 //! - **Overflow:** more than `MAX_RULES_PER_CLASS` rules on one class is a
 //!   [`check`] error, and [`compile`] runs `check`, so rules are never
-//!   silently truncated.
+//!   silently truncated. So is a policy that needs more rows than a kernel
+//!   map has; what others than root add to it is left out first
+//!   ([`Warning::LeftOut`]).
 //! - **Inode keys:** the kernel's `(i_sb->s_dev, ino)`, computed by
 //!   `trueroot_common::fsid` (shared with the catalogue), never `stat`'s
 //!   `st_dev`.
@@ -43,7 +45,9 @@
 //!   per-user profiles need absolute paths (see `compile.rs` `EXE_DIRS`).
 //! - **Homes:** a `~/` match that resolves (through a symlinked file or
 //!   directory) outside its home is dropped and reported as
-//!   [`Warning::SymlinkEscapesHome`]. Absolute patterns follow links.
+//!   [`Warning::SymlinkEscapesHome`], one for each entry and home. Absolute
+//!   patterns follow links. A directory entry in a home that a link leads to
+//!   is a [`Warning::LinkedDirectory`].
 //! - **Unknown keys:** rejected at every level of the policy file
 //!   (`deny_unknown_fields`, as the plan specifies for this file).
 
@@ -55,8 +59,9 @@ mod model;
 
 pub use check::{CheckError, Warning, check};
 pub use compile::{
-    CompiledLaunch, CompiledPolicy, FsResolver, Matches, Resolver, SELF_CLASS, SELF_RULE,
-    SelfPaths, WEB_SERVICE_USERS, compile, compile_with, homes_from_passwd,
+    CompiledLaunch, CompiledPolicy, Found, FsResolver, Grade, Hold, LinkInfo, Matches, Resolver,
+    Route, SELF_CLASS, SELF_RULE, SelfPaths, UNPLACED_CLASS, UNPLACED_RULE, WEB_SERVICE_USERS,
+    compile, compile_with, homes_from_passwd,
 };
 pub use egress::{CompiledEgress, EgressDecision, EgressQuery, compile_egress, evaluate_egress};
 pub use eval::{

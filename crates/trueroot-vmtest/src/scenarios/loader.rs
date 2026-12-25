@@ -6,23 +6,28 @@
 //! pinned under [`PIN_ROOT`], no status file. Each removes its pins again on
 //! the way out so the next scenario's program counts start at zero.
 
+use std::collections::BTreeMap;
 use std::fs;
-use std::io;
+use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, sleep};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, ensure};
-
+use anyhow::{Context, Result, anyhow, ensure};
+use aya::maps::{MapError, MapInfo, MapType};
+use aya_obj::generated::bpf_map_type;
+use trueroot::config::Config;
+use trueroot::ebpf_obj::EBPF_OBJ;
 use trueroot_common::{config_idx, maps};
-use trueroot_events::{Event, Tamper};
+use trueroot_events::{Effective, Event, Tag, Tamper};
 
 use super::coverage::{coverage, is_coverage};
-use super::policy::{POLICY_DIR, remove_dir, write};
+use super::lineage::{AGENT, CATALOGUE, EV, command, install_fixtures, show, tags};
+use super::policy::{POLICY_DIR, effective, file_path, is_policy, remove_dir, rule_id, write};
 use super::{LEGS, Scenario, T1_LEGS, T2_LEGS};
 use crate::ctx::{CONFIG_PATH, Ctx, DaemonGuard, PIN_ROOT, STATUS_PATH, wait_until};
 
@@ -134,12 +139,12 @@ pub(super) fn links_dir() -> std::path::PathBuf {
     Path::new(PIN_ROOT).join("links")
 }
 
-fn maps_dir() -> std::path::PathBuf {
+pub(super) fn maps_dir() -> std::path::PathBuf {
     Path::new(PIN_ROOT).join("maps")
 }
 
 /// The daemon's default `state_dir/boot-assess.json`.
-const BOOT_ASSESS_PATH: &str = "/var/lib/trueroot/boot-assess.json";
+pub(super) const BOOT_ASSESS_PATH: &str = "/var/lib/trueroot/boot-assess.json";
 
 /// Removes every pin, the status file and `boot-assess.json`. The last is
 /// removed because every daemon start on one VM counts as a boot assessment,
@@ -859,20 +864,132 @@ fn drops_pin_of_8_slots_is_replaced(ctx: &Ctx) -> Result<()> {
     fresh()
 }
 
-/// Where `cargo xtask vmtest` installs `TRUEROOT_VMTEST_PREV_BIN`: a
-/// `trueroot` from before the `ALERTS` ring, such as the one in the released
-/// v0.1.0-rc.2 tarball, the build an upgrade replaces
+/// What the loader compares before it takes over a pinned map (aya's
+/// `create_pinned_by_name`): all but `map_extra`, which [`MapInfo`] does not
+/// give and no map of the object sets.
+#[derive(Clone, Debug, PartialEq)]
+struct MapDef {
+    ty: MapType,
+    key: u32,
+    value: u32,
+    entries: u32,
+    flags: u32,
+}
+
+/// The maps of this build, as its daemon asks the kernel for them.
+fn build_maps() -> Result<BTreeMap<String, MapDef>> {
+    let obj = aya_obj::Object::parse(EBPF_OBJ).context("parsing the eBPF object")?;
+    let ring = u32::try_from(Config::default().ringbuf_bytes)?;
+    maps::ALL
+        .iter()
+        .map(|&name| {
+            let m = obj
+                .maps
+                .get(name)
+                .with_context(|| format!("{name} is not in the object"))?;
+            let ty = bpf_map_type::try_from(m.map_type())
+                .map_err(MapError::from)
+                .and_then(MapType::try_from)
+                .with_context(|| format!("the type of {name}"))?;
+            // The kernel takes no value size for a ring, and aya passes none.
+            let value = if ty == MapType::RingBuf {
+                0
+            } else {
+                m.value_size()
+            };
+            let entries = if name == maps::EVENTS {
+                ring
+            } else {
+                m.max_entries()
+            };
+            let def = MapDef {
+                ty,
+                key: m.key_size(),
+                value,
+                entries,
+                flags: m.map_flags(),
+            };
+            Ok((name.to_owned(), def))
+        })
+        .collect()
+}
+
+/// A pinned map: which one the kernel has there, and its definition.
+#[derive(Clone, Debug)]
+struct Pin {
+    id: u32,
+    def: MapDef,
+}
+
+/// Every pinned map, as the kernel describes it.
+fn pinned_maps() -> Result<BTreeMap<String, Pin>> {
+    entries(&maps_dir())?
+        .into_iter()
+        .map(|name| {
+            let info = MapInfo::from_pin(maps_dir().join(&name))
+                .with_context(|| format!("reading the pin {name}"))?;
+            let def = MapDef {
+                ty: info
+                    .map_type()
+                    .with_context(|| format!("the type of the pin {name}"))?,
+                key: info.key_size(),
+                value: info.value_size(),
+                entries: info.max_entries(),
+                flags: info.map_flags(),
+            };
+            Ok((name, Pin { id: info.id(), def }))
+        })
+        .collect()
+}
+
+/// What a start over other pins changes, as sorted map names.
+#[derive(Debug, Default, PartialEq)]
+struct MapChanges {
+    /// Pinned with another definition: the daemon has to reset them.
+    replaced: Vec<String>,
+    /// Not pinned yet.
+    created: Vec<String>,
+}
+
+/// What a build with the maps `wanted` has to change when it starts over
+/// `pins`. Worked out from the two sets of definitions at every run, so that
+/// a map changed later is expected without anybody adding it to a list.
+fn map_changes(pins: &BTreeMap<String, Pin>, wanted: &BTreeMap<String, MapDef>) -> MapChanges {
+    let mut c = MapChanges::default();
+    for (name, def) in wanted {
+        match pins.get(name) {
+            None => c.created.push(name.clone()),
+            Some(pin) if pin.def != *def => c.replaced.push(name.clone()),
+            Some(_) => {}
+        }
+    }
+    c
+}
+
+/// The maps a daemon's log reports as reset, sorted.
+fn logged_resets(log: &str) -> Vec<String> {
+    let mut names: Vec<String> = log
+        .lines()
+        .filter_map(|l| l.split_once("coverage trueroot_state_reset: "))
+        .map(|(_, name)| name.trim().to_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// Where `cargo xtask vmtest` installs `TRUEROOT_VMTEST_PREV_BIN`: the
+/// `trueroot` of an earlier release, the build an upgrade replaces
 /// (`deploy/dogfood/setup.sh` keeps it as `trueroot.prev`).
 const PREV_BIN: &str = "/usr/local/bin/trueroot-prev";
 
 /// The ring reader's `SEQ` check interval (`ring_seq::CHECK_EVERY`).
 const SEQ_CHECK_EVERY: Duration = Duration::from_secs(2);
 
-/// Starts `ctx`'s daemon with its log in `log`, waits for its first beat
-/// and checks it runs at the leg's usual tier: T2, or T1 on the legs
-/// without BPF LSM.
+/// Starts `ctx`'s daemon with [`UPGRADE_CFG`] and its log in `log`, waits for
+/// its first beat and checks it runs at the leg's usual tier: T2, or T1 on the
+/// legs without BPF LSM.
 fn start_at_usual_tier(ctx: &Ctx, what: &str, log: &Path) -> Result<DaemonGuard> {
-    let d = ctx.start_daemon_logged("", &[], log);
+    let d = ctx.start_daemon_logged(UPGRADE_CFG, &[], log);
     let status = ctx.wait_status(d.pid(), READY).with_context(|| {
         format!(
             "starting {what}; log:\n{}",
@@ -925,6 +1042,52 @@ fn start_with_config_kept(
         "{what} has policy generation {now} after {generation}"
     );
     *generation = now;
+    Ok(d)
+}
+
+/// [`start_with_config_kept`] over the pins another build left, for a build
+/// with the maps `wanted`. The pins whose definition differs are replaced, and
+/// each is reported as `trueroot_state_reset`; every other pin is still the
+/// same map (its id says so), and each wanted map is pinned as wanted.
+fn start_over_pins(
+    ctx: &Ctx,
+    what: &str,
+    log: &Path,
+    generation: &mut u64,
+    wanted: &BTreeMap<String, MapDef>,
+) -> Result<DaemonGuard> {
+    let before = pinned_maps()?;
+    let want = map_changes(&before, wanted);
+    let d = start_with_config_kept(ctx, what, log, generation)?;
+    let after = pinned_maps()?;
+    let replaced: Vec<String> = before
+        .iter()
+        .filter(|(name, old)| after.get(*name).is_none_or(|new| new.id != old.id))
+        .map(|(name, _)| name.clone())
+        .collect();
+    let text = fs::read_to_string(log).with_context(|| format!("reading {}", log.display()))?;
+    let logged = logged_resets(&text);
+    println!(
+        "{what}: maps replaced {replaced:?}, reported as reset {logged:?}, created {:?}",
+        want.created
+    );
+    ensure!(
+        replaced == want.replaced,
+        "{what} replaced the maps {replaced:?}; {:?} have another definition",
+        want.replaced
+    );
+    ensure!(
+        logged == want.replaced,
+        "{what} reports the maps {logged:?} as reset, not {:?}",
+        want.replaced
+    );
+    for (name, def) in wanted {
+        let now = after.get(name).map(|p| &p.def);
+        ensure!(
+            now == Some(def),
+            "{what}: the pin {name} is {now:?}, not {def:?}"
+        );
+    }
     Ok(d)
 }
 
@@ -1024,10 +1187,14 @@ fn sequenced_without_gap(ctx: &Ctx, what: &str, log: &Path) -> Result<()> {
     Ok(())
 }
 
-/// A file that no tagged process has to open, and a policy that audits it. In
-/// the words of v0.1.0-rc.2, which does not know all of today's.
-const UPGRADE_DECOY: &str = "/var/tmp/trueroot-upgrade/decoy";
-const UPGRADE_DECOY_POLICY: &str = r#"version = 1
+const UPGRADE_CFG: &str = "enforce_enabled = true\n";
+pub(super) const UPGRADE_DIR: &str = "/var/tmp/trueroot-upgrade";
+/// A file that no tagged process has to open; the policy audits it.
+pub(super) const UPGRADE_DECOY: &str = "/var/tmp/trueroot-upgrade/decoy";
+/// A file that the policy denies to an agent.
+pub(super) const UPGRADE_SECRET: &str = "/var/tmp/trueroot-upgrade/secret";
+/// In the words of v0.1.0-rc.2, which does not know all of today's.
+pub(super) const UPGRADE_POLICY: &str = r#"version = 1
 
 [[object_class]]
 id = "decoy"
@@ -1040,83 +1207,231 @@ object_class = "decoy"
 untagged_paths = ["/var/tmp/trueroot-upgrade/decoy"]
 action = "deny"
 mode = "audit"
+
+[[object_class]]
+id = "secret"
+hook = "file_open"
+paths = ["/var/tmp/trueroot-upgrade/secret"]
+
+[[rule]]
+id = "secret.agent"
+object_class = "secret"
+tags = ["AGENT"]
+action = "deny"
+mode = "enforce"
 "#;
 
-/// The dogfood upgrade (`deploy/dogfood/setup.sh` step 4: install the new
-/// binary, `systemctl restart`) over the pins of a daemon from before the
-/// `ALERTS` ring, then the downgrade and the upgrade back. Each start must
-/// reach the leg's usual tier and each SIGTERM exit cleanly. `CONFIG` is kept
-/// throughout: the policy generation goes on from build to build, and the
-/// decoy count of the earlier build's policy is still there after the
-/// upgrade, which writes only the other set.
-///
-/// Upgrade: `ALERTS` created and pinned, records stamped, no gap. Downgrade:
-/// the earlier build runs over pins that include `ALERTS` while this build's
-/// programs, still attached after its clean stop, may stamp records it
-/// reads. Back again: those records, and whatever the earlier build's
-/// programs left in the ring, must not read as a gap.
-fn upgrade_over_prev_pins(ctx: &Ctx) -> Result<()> {
+/// A process that was started as an agent and is a plain shell since. That it
+/// is tagged is then written only in the sensor's maps: its program, its
+/// arguments and its parent say nothing, so a daemon that lost the tag cannot
+/// seed it again from `/proc`.
+pub(super) struct TaggedShell {
+    child: Child,
+    ask: ChildStdin,
+    answers: BufReader<ChildStdout>,
+}
+
+impl TaggedShell {
+    pub(super) fn start() -> Result<Self> {
+        let script = format!(
+            "exec /bin/sh -c 'while read -r _; do \
+             if true < {UPGRADE_SECRET}; then echo opened; else echo refused; fi; done'"
+        );
+        let mut child = command(&[AGENT, "-c", &script])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .context("spawning lt-agent")?;
+        let ask = child.stdin.take().context("child stdin not piped")?;
+        let answers = BufReader::new(child.stdout.take().context("child stdout not piped")?);
+        Ok(Self {
+            child,
+            ask,
+            answers,
+        })
+    }
+
+    pub(super) fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    /// The shell itself, not a child of it, opens [`UPGRADE_SECRET`]. Whether
+    /// it could.
+    pub(super) fn opens_the_secret(&mut self) -> Result<bool> {
+        self.ask
+            .write_all(b"\n")
+            .context("asking the tagged shell")?;
+        let mut answer = String::new();
+        self.answers.read_line(&mut answer)?;
+        match answer.trim() {
+            "opened" => Ok(true),
+            "refused" => Ok(false),
+            other => Err(anyhow!("the tagged shell answered {other:?}")),
+        }
+    }
+}
+
+impl Drop for TaggedShell {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Under the daemon just started, `agent` still has its tag and
+/// [`UPGRADE_POLICY`] is in force: [`UPGRADE_SECRET`] is denied to it (on
+/// `T1_LEGS`, which cannot deny, the open is recorded) and to nobody else.
+/// The daemon has replaced the links of the one before it by its first beat,
+/// so the answer is from its own programs.
+fn policy_holds(ctx: &Ctx, agent: &mut TaggedShell, what: &str) -> Result<()> {
+    let status = ctx.status_json()?;
+    ensure!(
+        status["policy"]["last_error"].is_null(),
+        "{what}: policy {}",
+        status["policy"]
+    );
+    fs::read(UPGRADE_SECRET)
+        .with_context(|| format!("{what}: an untagged read of {UPGRADE_SECRET}"))?;
+    let opened = agent.opens_the_secret()?;
+    let pid = agent.pid();
+    let e = ctx
+        .wait_event(
+            |e| {
+                is_policy(e)
+                    && file_path(e) == Some(UPGRADE_SECRET)
+                    && e.process.as_ref().is_some_and(|p| p.pid == pid)
+            },
+            EV,
+        )
+        .with_context(|| {
+            format!("{what}: no record of the tagged shell's open (opened: {opened})")
+        })?;
+    println!(
+        "{what}: tagged shell {pid} opened the secret: {opened}; rule {:?}, effective {:?}, tags {:?}",
+        rule_id(&e),
+        effective(&e),
+        tags(&e)
+    );
+    ensure!(
+        rule_id(&e) == Some("secret.agent") && tags(&e).contains(&Tag::Agent),
+        "{what}: the record of the open: {}",
+        show(&e)
+    );
+    if T2_LEGS.contains(&ctx.distro.as_str()) {
+        ensure!(
+            !opened && effective(&e) == Some(Effective::Denied),
+            "{what}: the open was not denied (opened: {opened}): {}",
+            show(&e)
+        );
+    } else {
+        ensure!(opened, "{what}: the open failed on a leg that cannot deny");
+    }
+    Ok(())
+}
+
+/// What `trueroot --version` prints: the release, and the commit.
+fn version(ctx: &Ctx) -> Result<String> {
+    let out = ctx.trueroot_cli(&["--version"]);
+    ensure!(out.status.success(), "--version exited {}", out.status);
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
+/// `ctx` with the daemon of [`PREV_BIN`], its version, and this build's.
+pub(super) fn earlier_release(ctx: &Ctx) -> Result<(Ctx, String, String)> {
     ensure!(
         Path::new(PREV_BIN).exists(),
-        "{PREV_BIN} is missing: run with TRUEROOT_VMTEST_PREV_BIN=<a musl trueroot from before the ALERTS ring, v0.1.0-rc.2 or older>"
+        "{PREV_BIN} is missing: run with TRUEROOT_VMTEST_PREV_BIN=<the musl trueroot of an earlier release>"
     );
     let prev = ctx.with_bin(Path::new(PREV_BIN));
-    let seq_pin = maps_dir().join(maps::SEQ);
-    let alerts_pin = maps_dir().join(maps::ALERTS);
+    let (from, to) = (version(&prev)?, version(ctx)?);
+    ensure!(from != to, "{PREV_BIN} is this build: {to}");
+    Ok((prev, from, to))
+}
+
+/// The dogfood upgrade (`deploy/dogfood/setup.sh` step 4: install the new
+/// binary, `systemctl restart`) over the pins of an earlier release, then the
+/// downgrade and the upgrade back. Each start must reach the leg's usual tier
+/// and each SIGTERM exit cleanly.
+///
+/// Any release will do that this build differs from in at least one pinned
+/// map; without such a map the run would be a restart, and is refused. Which
+/// maps differ is worked out ([`map_changes`]). From v0.1.0-rc.2, which has no
+/// `ALERTS` ring, several are new.
+///
+/// Through all four starts:
+/// - exactly the maps with another definition are reset, and reported;
+/// - a process tagged under the first daemon stays tagged, and the policy
+///   keeps the protected file from it ([`policy_holds`]);
+/// - `CONFIG` is kept: the policy generation goes on from build to build, and
+///   the decoy count of the earlier build's policy is still there after the
+///   upgrade, which writes only the other set.
+///
+/// The earlier build runs over pins it may not know, while this build's
+/// programs, still attached after its clean stop, may stamp records it
+/// reads. After the upgrade back those records, and whatever the earlier
+/// build's programs left in the ring, must not read as a gap.
+fn upgrade_over_prev_pins(ctx: &Ctx) -> Result<()> {
+    let (prev, from, to) = earlier_release(ctx)?;
+    println!("upgrade from {from} to {to}");
     let log = Path::new("/tmp/trueroot-upgrade.log");
     let mut generation = 0;
     fresh()?;
 
+    install_fixtures()?;
+    ctx.install_test_catalogue(CATALOGUE);
     write(UPGRADE_DECOY, "x\n")?;
-    write(&format!("{POLICY_DIR}/active.toml"), UPGRADE_DECOY_POLICY)?;
-    let old = start_with_config_kept(&prev, "the earlier build", log, &mut generation)?;
-    ensure!(
-        !alerts_pin.exists(),
-        "the earlier build pinned ALERTS: {PREV_BIN} is not from before the ALERTS ring"
-    );
+    write(UPGRADE_SECRET, "x\n")?;
+    write(&format!("{POLICY_DIR}/active.toml"), UPGRADE_POLICY)?;
+    let what = "the earlier build";
+    let old = start_with_config_kept(&prev, what, log, &mut generation)?;
+    let mut agent = TaggedShell::start()?;
+    policy_holds(&prev, &mut agent, what)?;
     run_true(5)?;
-    stop_cleanly(old, "the earlier build", log)?;
-    let decoys = config_idx::UNTAGGED_N_A + live_policy_set()?;
+    stop_cleanly(old, what, log)?;
+    let set = live_policy_set()?;
+    let decoys = config_idx::UNTAGGED_N_A + set;
     ensure!(
         pinned_config(decoys)? == 1,
         "the earlier build counts {} decoys, not 1",
         pinned_config(decoys)?
     );
-    // From here on each build has its own shipped policy.
-    remove_dir(POLICY_DIR)?;
 
-    // Upgrade.
-    let what = "this build over the earlier pins";
-    let d = start_with_config_kept(ctx, what, log, &mut generation)?;
+    let pins = pinned_maps()?;
+    let ours = build_maps()?;
+    let changes = map_changes(&pins, &ours);
+    println!("maps that differ from {from} to {to}: {changes:?}");
     ensure!(
-        pinned_config(decoys)? == 1,
-        "{what}: the decoy count of the earlier policy is {}, not 1",
+        changes != MapChanges::default(),
+        "no pinned map is new or changed from {from} to {to}: this would test a restart, not an upgrade"
+    );
+    let theirs = pins.into_iter().map(|(name, p)| (name, p.def)).collect();
+
+    let what = "this build over the earlier pins";
+    let d = start_over_pins(ctx, what, log, &mut generation, &ours)?;
+    ensure!(
+        live_policy_set()? != set && pinned_config(decoys)? == 1,
+        "{what}: policy set {} is live after {set}, and the decoy count of the earlier policy is {}, not 1",
+        live_policy_set()?,
         pinned_config(decoys)?
     );
-    ensure!(
-        seq_pin.exists() && alerts_pin.exists(),
-        "SEQ or ALERTS is not pinned after the upgrade"
-    );
+    policy_holds(ctx, &mut agent, what)?;
     sequenced_without_gap(ctx, what, log)?;
     stop_cleanly(d, what, log)?;
 
-    // Downgrade.
-    let what = "the earlier build over pins with ALERTS";
-    let old = start_with_config_kept(&prev, what, log, &mut generation)?;
-    println!("{what}: ALERTS pinned: {}", alerts_pin.exists());
+    let what = "the earlier build after the downgrade";
+    let old = start_over_pins(&prev, what, log, &mut generation, &theirs)?;
+    policy_holds(&prev, &mut agent, what)?;
     run_true(5)?;
     stop_cleanly(old, what, log)?;
 
-    // And back.
-    let what = "this build after the downgrade";
-    let d = start_with_config_kept(ctx, what, log, &mut generation)?;
-    ensure!(
-        seq_pin.exists() && alerts_pin.exists(),
-        "SEQ or ALERTS is not pinned after the upgrade back"
-    );
+    let what = "this build after the upgrade back";
+    let d = start_over_pins(ctx, what, log, &mut generation, &ours)?;
+    policy_holds(ctx, &mut agent, what)?;
     sequenced_without_gap(ctx, what, log)?;
     stop_cleanly(d, what, log)?;
-    remove_dir("/var/tmp/trueroot-upgrade")?;
+    drop(agent);
+    remove_dir(POLICY_DIR)?;
+    remove_dir(UPGRADE_DIR)?;
     fresh()
 }
 
@@ -1270,11 +1585,81 @@ mod tests {
         fresh_in(&pins, &status, &ba).unwrap();
     }
 
+    /// This build's maps, pinned as they are.
+    fn own_pins() -> BTreeMap<String, Pin> {
+        (1..)
+            .zip(build_maps().unwrap())
+            .map(|(id, (name, def))| (name, Pin { id, def }))
+            .collect()
+    }
+
     #[test]
-    fn the_upgrade_policy_counts_one_decoy() {
-        let p = trueroot_policy::parse(UPGRADE_DECOY_POLICY).unwrap();
+    fn a_start_over_the_same_maps_changes_none() {
+        let ours = build_maps().unwrap();
+        assert_eq!(ours.len(), maps::ALL.len());
+        assert_eq!(map_changes(&own_pins(), &ours), MapChanges::default());
+    }
+
+    /// Each property the loader compares makes a map one to reset, and a map
+    /// that no pin exists for is one to create.
+    #[test]
+    fn a_map_that_differs_is_replaced_and_a_missing_one_created() {
+        let ours = build_maps().unwrap();
+        let edits: [fn(&mut MapDef); 5] = [
+            |d| d.ty = MapType::LruHash,
+            |d| d.key += 4,
+            |d| d.value += 24,
+            |d| d.entries += 1,
+            |d| d.flags ^= 1,
+        ];
+        for (i, edit) in edits.iter().enumerate() {
+            let mut pins = own_pins();
+            edit(&mut pins.get_mut(maps::FOREIGN_CODE).unwrap().def);
+            pins.remove(maps::ALERTS);
+            // A map only the earlier build has is left alone.
+            let gone = pins[maps::CONFIG].clone();
+            pins.insert("GONE".to_owned(), gone);
+            let want = MapChanges {
+                replaced: vec![maps::FOREIGN_CODE.to_owned()],
+                created: vec![maps::ALERTS.to_owned()],
+            };
+            assert_eq!(map_changes(&pins, &ours), want, "edit {i}");
+        }
+    }
+
+    /// The daemon's ring size is the config's, and `MapDef` leaves out
+    /// `map_extra`, which the loader compares too.
+    #[test]
+    fn build_maps_are_what_the_loader_asks_for() {
+        let ours = build_maps().unwrap();
+        let ring = &ours[maps::EVENTS];
+        assert_eq!(u64::from(ring.entries), Config::default().ringbuf_bytes);
+        assert_eq!((ring.key, ring.value), (0, 0));
+        let obj = aya_obj::Object::parse(EBPF_OBJ).unwrap();
+        for name in maps::ALL {
+            assert_eq!(obj.maps[*name].map_extra(), 0, "{name}");
+        }
+    }
+
+    #[test]
+    fn logged_resets_are_read_from_the_daemon_log() {
+        let log = "<6>INFO started\n\
+                   <4>WARN coverage trueroot_state_reset: NET_STATS\n\
+                   <4>WARN pinned map NET_STATS has max_entries 18, the object wants 19\n\
+                   <4>WARN coverage trueroot_state_reset: DROPS\n";
+        assert_eq!(logged_resets(log), ["DROPS", "NET_STATS"]);
+        assert!(logged_resets("<6>INFO started\n").is_empty());
+    }
+
+    #[test]
+    fn the_upgrade_policy_counts_one_decoy_and_guards_the_secret() {
+        let p = trueroot_policy::parse(UPGRADE_POLICY).unwrap();
         trueroot_policy::check(&p).unwrap();
         assert_eq!(p.rule[0].untagged_paths, [UPGRADE_DECOY]);
+        assert_eq!(p.object_class[1].paths, [UPGRADE_SECRET]);
+        for file in [UPGRADE_DECOY, UPGRADE_SECRET] {
+            assert!(Path::new(file).starts_with(UPGRADE_DIR), "{file}");
+        }
     }
 
     #[test]

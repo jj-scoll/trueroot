@@ -36,22 +36,23 @@ use crate::clock::{Clock, SystemClock};
 use crate::config::Config;
 use crate::coverage::{self, CoverageEmitter, CoverageTracker};
 use crate::detect::{self, DetectOpts, Detector};
-use crate::entity::{self, EntityCache};
+use crate::entity::{self, EntityCache, ProcFs};
 use crate::fim;
 use crate::forward;
-use crate::heartbeat;
+use crate::heartbeat::{self, Heartbeat};
 use crate::identity::Identity;
 use crate::integrity;
 use crate::kernel_fix::{self, Verdict};
 use crate::kernel_maps::{BpfCatalogueMaps, DropCounters, RingCounters, RingReader, XCounters};
 use crate::loader::{self, LoadError, Loaded, PinLayout, TestSwitches};
 use crate::pipeline::{CanaryTap, EventSink, ExecTap, Pipeline, Taps};
-use crate::policy_maps::{self, AyaBackend, PolicyNames, PolicyRuntime};
+use crate::policy_maps::{self, AyaBackend, MapBackend, PolicyNames, PolicyRuntime};
 use crate::probe::{self, ProbeEnv, ProbeResult, Tier, TierDecision};
 use crate::response::skips::ForkSkips;
 use crate::secure;
 use crate::seed::{self, SeedGaps, SeedProc, SeedRecord, SeedStats};
 use crate::sink::{EcsSink, EcsStats};
+use crate::sink_queue::{BEHIND_AFTER, Limits, QueuedSink, STALL_AFTER, STOP_AFTER};
 use crate::status::{
     CatalogueStatus, EcsStatus, EnforcementStatus, PipelineStatus, ResponseStatus, ScannerStatus,
     SigmaStatus, Status, StatusFile, StoreStatus,
@@ -72,8 +73,25 @@ use trueroot_common::net::DnsHashKey;
 /// or a running watchdog pass may hold it briefly).
 const LOCK_WAIT: Duration = Duration::from_secs(10);
 
+/// How often the entity cache, once full, may look for processes that are gone
+/// although no exit record came.
+const PROC_SWEEP_EVERY: Duration = Duration::from_secs(1);
+
 /// Depth of each hand-off queue in the event pipeline.
-const PIPELINE_QUEUE: usize = 4096;
+pub const PIPELINE_QUEUE: usize = 4096;
+
+/// Events that may wait for one file feed: as many as the two pipeline queues
+/// hold, so a short freeze of its file system loses none of them.
+const FEED_QUEUE: usize = 2 * PIPELINE_QUEUE;
+/// What one file feed may hold. The worst case of every queue together is in
+/// docs/limitations.md ("Memory of the queues").
+pub const FEED: Limits = Limits {
+    depth: FEED_QUEUE,
+    bytes: 48 << 20,
+    stall: STALL_AFTER,
+    behind: BEHIND_AFTER,
+    stop: STOP_AFTER,
+};
 
 /// `--test-alloc-balloon` waits this long before it allocates, so a VM
 /// scenario can count the attached programs while the daemon still lives.
@@ -208,6 +226,7 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
     };
     let cat_status = Arc::new(CatalogueCounters::default());
     let mut seeded = Seeded::new();
+    let mut self_ids_short = None;
     let mut loaded = if decision.tier == Tier::Tx {
         if refused {
             // Remove all pinned state when the kernel is refused.
@@ -217,19 +236,23 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
         }
         None
     } else {
-        let mut on_core = |ebpf: &aya::Ebpf| {
+        let mut on_core = |ebpf: &aya::Ebpf, heartbeat: &Heartbeat| {
             let skips = ForkSkips::of(ebpf);
             let skips = || skips.as_ref().and_then(ForkSkips::read);
-            seeded = Seeded::run(&pins, &cat_status, &skips);
+            // The loader beats next, and fails if that does.
+            let beat = || drop(heartbeat.beat());
+            seeded = Seeded::run(&pins, &cat_status, &skips, &beat);
         };
         match load_or_reprobe(&mut decision, &load_cfg, &pins, t, &mut on_core) {
             Ok(mut l) => {
                 loader::adopt_or_replace(&pins, &mut l)
                     .with_context(|| format!("pinning links under {}", pins.links().display()))?;
-                match loader::write_self_ids(&mut l, &pins) {
-                    Ok(n) => log::info!("self-protection: {n} object ids in SELF_IDS"),
-                    Err(e) => log::error!("self-protection: writing SELF_IDS: {e}"),
+                let ids = loader::write_self_ids(&mut l, &pins);
+                log::info!("self-protection: {} object ids in SELF_IDS", ids.written);
+                for what in &ids.missing {
+                    log::error!("self-protection: not in SELF_IDS: {what}");
                 }
+                self_ids_short = ids.reason();
                 decision.tier = l.tier;
                 decision.reasons.append(&mut l.reasons);
                 status.hooks_attached = l.hooks_attached.clone();
@@ -253,11 +276,17 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
     };
     status.tier = decision.tier.to_string();
     status.reasons = decision.reasons.clone();
-    status.self_protection = Some(loader::selfprot_status(
+    let self_protection = loader::selfprot_status(
         decision.tier,
         &status.hooks_attached,
         armed,
-    ));
+        self_ids_short.as_deref(),
+    );
+    // Off already has its reason among the tier's.
+    if self_protection.state == "partial" {
+        status.reasons.extend(self_ids_short);
+    }
+    status.self_protection = Some(self_protection);
     log_tier(&decision);
     log::info!(
         "hooks attached: {:?}; failed: {:?}; pins under {}",
@@ -321,6 +350,16 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
             .inspect_err(|e| log::warn!("cross-hook counters unavailable: {e}"))
             .ok()
             .map(|c| (variant, c, program, XCheck::new(xcheck::threshold(variant))))
+    });
+    // The tracepoint programs a kernel may skip, for `drops.*_skipped`.
+    let mut skips = loaded.as_ref().map(|l| {
+        let programs = ["trueroot_exec", "trueroot_fork", "trueroot_exit"]
+            .map(|name| loader::CrossHookProgram::named(&l.ebpf, name));
+        (
+            programs,
+            l.exec_recovered_before,
+            xcheck::Skipped::default(),
+        )
     });
     let fim_maps = loaded.as_mut().filter(|_| cfg.fim_enabled).and_then(|l| {
         fim::maps::FimMaps::take(&mut l.ebpf, &pins)
@@ -638,6 +677,22 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
             status.drops = d.read();
         }
         status.drops.seq_gap = seq_gap.load(Ordering::Relaxed);
+        if let Some((programs, before, check)) = skips.as_mut() {
+            let [exec, fork, exit] = programs.each_ref().map(|p| {
+                p.as_ref()
+                    .and_then(|p| p.recursion_misses().ok())
+                    .unwrap_or(0)
+            });
+            // Read after the skips: a recovery in between is no loss.
+            let recovered = cross_hook
+                .as_ref()
+                .and_then(|(_, counters, ..)| counters.recovered().ok())
+                .unwrap_or(0)
+                .saturating_sub(*before);
+            status.drops.exec_skipped = check.observe(exec, recovered);
+            status.drops.fork_skipped = fork;
+            status.drops.exit_skipped = exit;
+        }
         if let Some(f) = &fim {
             status.fim = Some(f.snapshot());
             // A record the ring buffer had no room for: scan to find it.
@@ -654,6 +709,7 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
             status.policy = p.lock().unwrap_or_else(PoisonError::into_inner).clone();
         } else if let Some(e) = &policy_unavailable {
             status.policy.last_error = Some(e.clone());
+            status.policy.rejected = Some(true);
         }
         let canary_missing = match canary.as_mut() {
             Some(c) => {
@@ -836,6 +892,16 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
     }
 
     log::info!("stopping; pinned links stay attached until the next start or the watchdog");
+    let beating = loaded.as_ref().and_then(|l| {
+        let heartbeat = l.heartbeat.clone();
+        heartbeat::Beating::start(
+            move || heartbeat.beat(),
+            heartbeat::INTERVAL,
+            heartbeat::STOP_MAX,
+        )
+        .inspect_err(|e| log::warn!("no heartbeat during the stop: {e}"))
+        .ok()
+    });
     // The reader holds a pipeline sender: stop it first (context RULING 10).
     if let Some(r) = ring {
         r.stop();
@@ -876,6 +942,7 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
     }
     // Last: the pipeline's store sink must have drained first.
     drop(store);
+    drop(beating);
     // The links stay attached: a process that later gets this pid must not
     // be protected as the daemon.
     if let Some(l) = loaded.as_mut()
@@ -930,7 +997,7 @@ fn load_or_reprobe(
     cfg: &Config,
     pins: &PinLayout,
     t: &TestSwitches,
-    on_core: &mut dyn FnMut(&aya::Ebpf),
+    on_core: &mut dyn FnMut(&aya::Ebpf, &Heartbeat),
 ) -> Result<Loaded, LoadError> {
     let first = loader::load_and_attach_with(decision.tier, cfg, pins, t, on_core);
     let Err(e) = &first else { return first };
@@ -1117,10 +1184,27 @@ fn start_policy(
     let backend = AyaBackend::take(&mut l.ebpf)
         .inspect_err(|e| log::error!("policy maps unavailable; no policy applies: {e}"))
         .map_err(|e| format!("policy maps unavailable: {e}"))?;
+    Ok(start_runtime(backend, cfg, config_path, names, key, || {
+        if let Err(e) = l.heartbeat.beat() {
+            log::error!("heartbeat: {e}");
+        }
+    }))
+}
+
+/// The part of [`start_policy`] that needs no kernel. `beat` is called while
+/// the policy compiles, however long that takes.
+pub fn start_runtime<B: MapBackend>(
+    backend: B,
+    cfg: &Config,
+    config_path: &Path,
+    names: &PolicyNames,
+    key: DnsHashKey,
+    beat: impl Fn() + Send,
+) -> PolicyRuntime<B> {
     let mut p = PolicyRuntime::new(backend, names.clone(), &cfg.state_dir, key)
         .with_self_paths(policy_maps::self_paths(cfg, config_path));
-    p.start();
-    Ok(p)
+    p.start_beating(beat);
+    p
 }
 
 /// What is done as soon as the core programs run.
@@ -1143,10 +1227,12 @@ impl Seeded {
     /// seeding, which matches against it too, need not look for the execs of
     /// a process whose fork is on record.
     /// `skips` reads how often the kernel has skipped the fork program.
+    /// `beat` beats the heartbeat.
     fn run(
         pins: &PinLayout,
         cat_status: &CatalogueCounters,
         skips: &dyn Fn() -> Option<u64>,
+        beat: &dyn Fn(),
     ) -> Self {
         let mut s = Self::new();
         let applied = match BpfCatalogueMaps::open(&pins.maps()) {
@@ -1160,7 +1246,7 @@ impl Seeded {
                 Err(e.to_string())
             }
         };
-        s.seed = seed_running(&pins.maps(), s.refresher.current(), applied, skips);
+        s.seed = seed_running(&pins.maps(), s.refresher.current(), applied, skips, beat);
         s
     }
 }
@@ -1176,10 +1262,11 @@ fn seed_running(
     resolved: &ResolvedCatalogue,
     applied: Result<(), String>,
     skips: &dyn Fn() -> Option<u64>,
+    beat: &dyn Fn(),
 ) -> SeedStats {
     let before = skips();
     let recording = seed::record_forks(maps);
-    let seeded = seed::seed_existing(maps, resolved);
+    let seeded = seed::seed_existing(maps, resolved, beat);
     // Also when seeding failed: nobody empties the record after this.
     let lost = recording.and(seed::stop_recording(maps));
     // Host-wide, so an upper bound; 0 on a kernel without the count.
@@ -1191,9 +1278,9 @@ fn seed_running(
         },
         ..SeedStats::default()
     });
-    s.gaps.forks_lost = skipped;
+    s.gaps.forks_skipped = skipped;
     match lost {
-        Ok(lost) => s.gaps.forks_lost += lost,
+        Ok(lost) => s.gaps.forks_lost = lost,
         Err(e) => {
             log::error!("seed: the fork record: {e}");
             s.gaps.failed.get_or_insert(e);
@@ -1254,6 +1341,7 @@ fn start_pipeline(
     );
     let ecs_stats = sink.stats();
     let mut cache = EntityCache::new(boot_id, 65_536);
+    cache.set_running(Box::new(ProcFs), PROC_SWEEP_EVERY);
     cache.set_catalogue(resolved);
     cache.add_seeded(seeded, seed::ns_per_tick());
     cache.set_policy_names(policy_names);
@@ -1269,18 +1357,25 @@ fn start_pipeline(
     // Again now that the ECS sink has created `ecs_dir`: a `forward_dir`
     // that is a symlink to it is only visible once both exist.
     cfg.check()?;
-    let mut sinks: Vec<Box<dyn EventSink + Send>> = vec![Box::new(sink)];
+    // The two file feeds each have a queue and a thread, so that a stuck write
+    // to one stops neither the other nor the store.
+    let ecs = QueuedSink::spawn("trueroot-ecs", sink, |_| true, ecs_stats.clone(), FEED)
+        .context("starting the ECS feed's thread")?;
+    let mut sinks: Vec<Box<dyn EventSink + Send>> = vec![Box::new(ecs)];
     // Alerts and coverage only, for a log shipper, so with known secrets
     // masked; like the ECS sink it prepares its directory itself and starts
     // closed if it cannot.
-    let forward_stats = cfg.forward_dir.as_ref().map(|d| {
+    let mut forward_stats = None;
+    if let Some(d) = &cfg.forward_dir {
         let f = EcsSink::new(d, secure::ROOT_UID, clock.clone(), cfg.forward_limits())
             .with_filters(forward::wanted, forward::rate_limited)
             .redacting();
         let stats = f.stats();
+        let f = QueuedSink::spawn("trueroot-fwd", f, forward::wanted, stats.clone(), FEED)
+            .context("starting the forward feed's thread")?;
         sinks.push(Box::new(f));
-        stats
-    });
+        forward_stats = Some(stats);
+    }
     if let Some(h) = store {
         sinks.push(Box::new(h));
     }
@@ -1677,7 +1772,7 @@ mod tests {
         let pins = PinLayout {
             root: dir.path().into(),
         };
-        let gap = Seeded::run(&pins, &counters, &|| None)
+        let gap = Seeded::run(&pins, &counters, &|| None, &|| {})
             .seed
             .gaps
             .reason()
@@ -1691,10 +1786,16 @@ mod tests {
         let run = |before: Option<u64>, after: Option<u64>| {
             let counts = std::cell::RefCell::new(vec![after, before]);
             let skips = || counts.borrow_mut().pop().flatten();
-            seed_running(dir.path(), &ResolvedCatalogue::default(), Ok(()), &skips)
+            seed_running(
+                dir.path(),
+                &ResolvedCatalogue::default(),
+                Ok(()),
+                &skips,
+                &|| {},
+            )
         };
-        assert_eq!(run(Some(2), Some(5)).gaps.forks_lost, 3);
-        assert_eq!(run(Some(5), Some(5)).gaps.forks_lost, 0);
-        assert_eq!(run(None, None).gaps.forks_lost, 0, "no such count");
+        assert_eq!(run(Some(2), Some(5)).gaps.forks_skipped, 3);
+        assert_eq!(run(Some(5), Some(5)).gaps.forks_skipped, 0);
+        assert_eq!(run(None, None).gaps.forks_skipped, 0, "no such count");
     }
 }

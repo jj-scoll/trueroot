@@ -1,7 +1,7 @@
 //! Task 8: raw decode, entity cache, ECS JSON-lines sink. Raw records are
 //! byte buffers built here; nothing touches BPF.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
@@ -16,11 +16,12 @@ use trueroot::config::Config;
 use trueroot::decode::{
     DecodeCounters, DecodeError, DecodeStats, RawEvent, decode, decode_counted,
 };
-use trueroot::entity::EntityCache;
+use trueroot::entity::{EntityCache, ProcFs, Procs};
 use trueroot::pipeline::{EventSink, Pipeline, START_DONE, Taps};
 use trueroot::policy_maps::{GenNames, PolicyNames};
 use trueroot::seed::{SeedOrigin, SeedProc, SeedRecord};
-use trueroot::sink::EcsSink;
+use trueroot::sink::{EcsSink, EcsStats};
+use trueroot::sink_queue::{Limits, QueuedSink, STALL_AFTER};
 use trueroot_common::{
     AUDIT_UNSET, EventHeader, InodeKey, KIND_EXEC, KIND_EXIT, KIND_FORK, KIND_LAUNCH_GUARD,
     KIND_POLICY_MATCH, KIND_SELF_PROTECTION, RAW_VERSION, RawExec, RawExit, RawFork,
@@ -1040,6 +1041,43 @@ fn policy_match_by_bare_name_says_where_the_file_is() {
     let mut m = raw_repo_file("pre-commit", &[b"hooks"], dirs::ROOT);
     m.dir_info = 200 | dirs::ROOT;
     assert_eq!(fs_directory(m), at("hooks", true));
+}
+
+/// A file opened by handle whose name the kernel does not know: its dentry
+/// is called "/" and is its own parent. The record says so, rather than
+/// name the root directory.
+#[test]
+fn policy_match_on_a_file_without_a_place_says_so() {
+    let clock = FakeClock::at("2026-11-24T12:00:00Z");
+    let mut m = raw_repo_file("/", &[], dirs::ROOT);
+    m.policy_gen = 5;
+    m.class_id = trueroot_common::CLASS_UNPLACED;
+    m.rule_idx = 0;
+    m.parent = m.object;
+    let ino = m.object.ino.to_string();
+    let mut c = cache();
+    let names = PolicyNames::default();
+    names.publish(
+        5,
+        GenNames {
+            rule_ids: vec!["unplaced.file".into()],
+            ..GenNames::default()
+        },
+    );
+    c.set_policy_names(names);
+    let ev = c.observe(RawEvent::PolicyMatch(m), &*clock).unwrap();
+    let file = ev.file.unwrap();
+    assert_eq!(file.path, format!("unplaced:[{ino}]"));
+    assert_eq!((file.inode, file.directory), (Some(ino), None));
+    let l = ev.lineage.unwrap();
+    assert_eq!(l.object_class.as_deref(), Some("trueroot.unplaced"));
+    assert_eq!(l.fs_directory, None);
+    let reason = l.reason.unwrap();
+    assert!(
+        reason.contains("by rule unplaced.file on class trueroot.unplaced")
+            && reason.ends_with("; the file was reached by handle, so its path is not known"),
+        "{reason}"
+    );
 }
 
 /// The kernel sends the directory names with every policy match. Where a
@@ -2475,6 +2513,8 @@ fn status_publishes_pipeline_health_and_reads_old_files() {
         },
         sink_failures: 4,
         clock_fallbacks: 5,
+        live_evicted: 7,
+        parents_unchecked: 8,
         alive: true,
     };
     let s = PipelineStatus::from_snapshot(&snap);
@@ -2487,9 +2527,11 @@ fn status_publishes_pipeline_health_and_reads_old_files() {
             s.decode_drops.unknown_kind,
             s.decode_drops.zero_start,
             s.sink_failures,
-            s.clock_fallbacks
+            s.clock_fallbacks,
+            s.live_evicted,
+            s.parents_unchecked
         ),
-        (2, 6, 4, 5)
+        (2, 6, 4, 5, 7, 8)
     );
     let failed = PipelineStatus::failed("no dir".into());
     assert!(!failed.started);
@@ -3061,6 +3103,245 @@ fn live_web_runtimes_never_grow_the_cache_past_its_cap() {
     }
 }
 
+/// `n` short-lived processes: each execs and exits.
+fn churn(c: &mut EntityCache, clock: &dyn Clock, n: u32) {
+    for i in 0..n {
+        let start = 1_000 + u64::from(i);
+        observe(
+            c,
+            raw_exec(1000 + i, 1, start, 0, 0, "/bin/true", &["true"]),
+            clock,
+        );
+        observe_exit(c, 1000 + i, 1, start, clock);
+    }
+}
+
+/// A long-lived process, tagged or not, is not evicted for processes that
+/// have come and gone since: its own events keep their executable and
+/// origin, and its children their parent.
+#[test]
+fn a_live_process_outlives_cache_churn() {
+    let clock = FakeClock::at("2026-11-24T12:00:00Z");
+    for tag in [tags::AGENT, 0] {
+        let mut c = EntityCache::new(BOOT.to_owned(), 8);
+        let evicted = c.live_evicted();
+        let agent = raw_exec(10, 1, 100, tag, tag, "/usr/bin/agent", &["agent"]);
+        observe(&mut c, agent, &*clock);
+        churn(&mut c, &*clock, 50);
+        let me = EntityId::new(BOOT, 10, 100);
+        let mut child = raw_exec(20, 10, 5_000, tag, 0, "/bin/cat", &["cat"]);
+        child.hdr.lineage.parent_tgid_at_fork = 10;
+        let ev = observe(&mut c, child, &*clock);
+        let l = ev.lineage.unwrap();
+        assert_eq!(l.chain.first(), Some(&me), "tag {tag}: {:?}", l.chain);
+        assert_eq!(l.chain.len(), 2);
+        if tag != 0 {
+            assert_eq!(l.tag_origin[0].entity, me);
+        }
+        let own = observe_exit(&mut c, 10, 1, 100, &*clock);
+        assert_eq!(own.process.unwrap().executable, "/usr/bin/agent");
+        assert!(c.len() <= 8, "{}", c.len());
+        assert_eq!(evicted.load(Ordering::Relaxed), 0);
+    }
+}
+
+/// With more live processes than the cache holds, some must go: untagged
+/// ones first, and each is counted. One that exited is not.
+#[test]
+fn evicting_a_live_process_is_counted() {
+    let clock = FakeClock::at("2026-11-24T12:00:00Z");
+    let mut c = EntityCache::new(BOOT.to_owned(), 8);
+    let evicted = c.live_evicted();
+    let agent = raw_exec(10, 1, 100, tags::AGENT, tags::AGENT, "/bin/agent", &["a"]);
+    observe(&mut c, agent, &*clock);
+    churn(&mut c, &*clock, 20);
+    assert_eq!(evicted.load(Ordering::Relaxed), 0, "only exited ones went");
+    // Fills the cache with live ones; three do not fit.
+    for i in 0..10u32 {
+        let start = 9_000 + u64::from(i);
+        let e = raw_exec(3000 + i, 1, start, 0, 0, "/bin/sleep", &["sleep"]);
+        observe(&mut c, e, &*clock);
+    }
+    assert_eq!(c.len(), 8);
+    assert_eq!(evicted.load(Ordering::Relaxed), 3);
+    assert!(!c.chain(&EntityId::new(BOOT, 10, 100)).is_empty());
+    assert!(c.chain(&EntityId::new(BOOT, 3000, 9_000)).is_empty());
+}
+
+/// A pid seen again under another start time: its former owner is gone, even
+/// if its exit record was lost. It is evicted first, and not counted.
+#[test]
+fn a_reused_pid_ends_its_former_owner() {
+    let clock = FakeClock::at("2026-11-24T12:00:00Z");
+    let mut c = EntityCache::new(BOOT.to_owned(), 4);
+    let evicted = c.live_evicted();
+    observe(
+        &mut c,
+        raw_exec(5, 1, 50, 0, 0, "/bin/init", &["i"]),
+        &*clock,
+    );
+    for i in 0..10u64 {
+        // Seconds apart: starts in one clock tick are the same process.
+        let start = (i + 1) * 1_000_000_000;
+        let e = raw_exec(7, 1, start, tags::AGENT, tags::AGENT, "/bin/a", &["a"]);
+        observe(&mut c, e, &*clock);
+    }
+    assert_eq!(c.len(), 4);
+    assert_eq!(evicted.load(Ordering::Relaxed), 0);
+    assert!(!c.chain(&EntityId::new(BOOT, 5, 50)).is_empty());
+}
+
+/// The processes that run, by pid and start tick, and how often each question
+/// was asked.
+#[derive(Default)]
+struct FakeProc {
+    ticks: Mutex<HashMap<u32, u64>>,
+    listed: AtomicU64,
+    read: AtomicU64,
+}
+
+impl FakeProc {
+    fn with(ticks: &[(u32, u64)]) -> Arc<Self> {
+        Arc::new(Self {
+            ticks: Mutex::new(ticks.iter().copied().collect()),
+            ..Self::default()
+        })
+    }
+}
+
+struct Proc(Arc<FakeProc>);
+
+impl Procs for Proc {
+    fn pids(&self) -> Option<HashSet<u32>> {
+        self.0.listed.fetch_add(1, Ordering::Relaxed);
+        Some(self.0.ticks.lock().unwrap().keys().copied().collect())
+    }
+    fn start_ticks(&self, pid: u32) -> std::io::Result<Option<u64>> {
+        self.0.read.fetch_add(1, Ordering::Relaxed);
+        Ok(self.0.ticks.lock().unwrap().get(&pid).copied())
+    }
+}
+
+/// The real `/proc`: this process is listed with the start time its own `stat`
+/// gives, a child that was waited for is not there.
+#[test]
+fn proc_tells_who_runs() {
+    let me = std::process::id();
+    assert!(ProcFs.pids().unwrap().contains(&me));
+    let stat = fs::read_to_string("/proc/self/stat").unwrap();
+    let ticks = trueroot::entity::stat_start_ticks(&stat);
+    assert!(ticks.is_some());
+    assert_eq!(ProcFs.start_ticks(me).unwrap(), ticks);
+    let mut child = std::process::Command::new("true").spawn().unwrap();
+    child.wait().unwrap();
+    assert_eq!(ProcFs.start_ticks(child.id()).unwrap(), None);
+}
+
+/// A process whose exit record was lost is not kept as if it ran: it goes
+/// before one that does, tagged or not, and is not counted. Its pid may belong
+/// to another process by then.
+#[test]
+fn a_lost_exit_record_does_not_push_out_a_live_process() {
+    let clock = FakeClock::at("2026-11-24T12:00:00Z");
+    for tag in [0, tags::AGENT] {
+        let mut c = EntityCache::new(BOOT.to_owned(), 8);
+        // Pid 1000 runs too, but as a later process than the one cached.
+        let proc = FakeProc::with(&[(10, 100), (1000, 999_999)]);
+        c.set_running(Box::new(Proc(proc)), Duration::ZERO);
+        let evicted = c.live_evicted();
+        let service = raw_exec(10, 1, 100 * SEED_NPT, 0, 0, "/usr/bin/served", &["s"]);
+        observe(&mut c, service, &*clock);
+        for i in 0..50u32 {
+            let start = (200 + u64::from(i)) * SEED_NPT;
+            let e = raw_exec(1000 + i, 1, start, tag, 0, "/bin/true", &["true"]);
+            observe(&mut c, e, &*clock);
+        }
+        let own = observe_exit(&mut c, 10, 1, 100 * SEED_NPT, &*clock);
+        assert_eq!(own.process.unwrap().executable, "/usr/bin/served", "{tag}");
+        assert_eq!(evicted.load(Ordering::Relaxed), 0, "{tag}");
+        assert_eq!(c.len(), 8);
+    }
+}
+
+/// `/proc` is not read for every event, however many processes come and go:
+/// not for an eviction, and not for the parent of each new process.
+#[test]
+fn process_churn_does_not_read_proc_for_every_event() {
+    let clock = FakeClock::at("2026-11-24T12:00:00Z");
+    let mut c = EntityCache::new(BOOT.to_owned(), 64);
+    // All of them run, so nothing can be marked as ended.
+    let all: Vec<(u32, u64)> = (0..20_000)
+        .map(|i| (1000 + i, 200 + u64::from(i)))
+        .collect();
+    let proc = FakeProc::with(&all);
+    c.set_running(Box::new(Proc(proc.clone())), Duration::from_secs(3600));
+    let unchecked = c.parents_unchecked();
+    let begun = Instant::now();
+    for (pid, tick) in all {
+        // Each is the child of the one before.
+        let e = raw_exec(pid, pid - 1, tick * SEED_NPT, 0, 0, "/bin/sh", &["sh"]);
+        observe(&mut c, e, &*clock);
+    }
+    assert_eq!(proc.listed.load(Ordering::Relaxed), 1);
+    let read = proc.read.load(Ordering::Relaxed);
+    let most = 64 + 1000 * (2 + begun.elapsed().as_secs());
+    assert!(read > 0 && read <= most, "{read} reads, at most {most}");
+    // Every process but the first has a parent in the cache.
+    let unchecked = unchecked.load(Ordering::Relaxed);
+    assert!(read + unchecked >= 19_999, "{read} read, {unchecked} not");
+}
+
+/// A pid passed from G, whose exit record was lost, to a process that only
+/// forks and so has no record: that one's child is not a child of G.
+#[test]
+fn a_reused_pid_does_not_make_its_former_owner_a_parent() {
+    let clock = FakeClock::at("2026-11-24T12:00:00Z");
+    let g = EntityId::new(BOOT, 7, 100 * SEED_NPT);
+    // Whom pid 7 belongs to now, and whether G is the parent of a process
+    // started at tick 300. When nobody has it, G ended after that at the
+    // latest now: its exit record can still be on the way.
+    for (now, expect) in [
+        (Some(100), true),
+        (Some(200), false),
+        (Some(300), true),
+        (None, true),
+    ] {
+        let mut c = cache();
+        let proc = FakeProc::with(&now.map(|t| (7, t)).into_iter().collect::<Vec<_>>());
+        c.set_running(Box::new(Proc(proc)), Duration::ZERO);
+        let e = raw_exec(7, 1, 100 * SEED_NPT, 0, 0, "/bin/g", &["g"]);
+        observe(&mut c, e, &*clock);
+        let child = raw_exec(20, 7, 300 * SEED_NPT, 0, 0, "/bin/cat", &["cat"]);
+        let ev = observe(&mut c, child, &*clock);
+        let parent = ev.process.unwrap().parent.map(|p| p.entity_id);
+        assert_eq!(parent, expect.then(|| g.clone()), "pid 7 now: {now:?}");
+        // The same for a process that is known only by its exit.
+        let ev = observe_exit(&mut c, 21, 7, 300 * SEED_NPT, &*clock);
+        let parent = ev.process.unwrap().parent.map(|p| p.entity_id);
+        assert_eq!(
+            parent,
+            expect.then(|| g.clone()),
+            "exit, pid 7 now: {now:?}"
+        );
+    }
+}
+
+/// The exit of a pid's later owner says that the former one ended too.
+#[test]
+fn an_exit_record_ends_the_former_owner_of_its_pid() {
+    let clock = FakeClock::at("2026-11-24T12:00:00Z");
+    let mut c = cache();
+    let e = raw_exec(7, 1, 100 * SEED_NPT, 0, 0, "/bin/g", &["g"]);
+    observe(&mut c, e, &*clock);
+    observe_exit(&mut c, 7, 1, 200 * SEED_NPT, &*clock);
+    let parent_of = |c: &mut EntityCache, pid, tick| {
+        let e = raw_exec(pid, 7, tick * SEED_NPT, 0, 0, "/bin/cat", &["cat"]);
+        observe(c, e, &*clock).process.unwrap().parent
+    };
+    assert!(parent_of(&mut c, 20, 300).is_none());
+    assert!(parent_of(&mut c, 21, 150).is_some(), "started before that");
+}
+
 /// I4: the new drop counters are optional in `status.json`, so a file
 /// written by an older daemon still parses.
 #[test]
@@ -3082,6 +3363,7 @@ fn status_drops_without_new_counters_still_parse() {
         ),
         (0, 0, 0, 0, 0, 0)
     );
+    assert_eq!((d.exec_skipped, d.fork_skipped, d.exit_skipped), (0, 0, 0));
 }
 
 // ---- W2: the exec tap -----------------------------------------------------
@@ -3472,4 +3754,465 @@ fn write_open_builds_no_event() {
         l.unwrap().reason.as_deref(),
         Some("known_bad_mmap; decode problem: unknown effective value 9")
     );
+}
+
+// ---- a queue of its own for each file feed --------------------------------
+
+/// Notes each event it is given, then waits until the test lets go.
+struct Stuck {
+    seen: Arc<Mutex<Vec<Event>>>,
+    release: std::sync::mpsc::Receiver<()>,
+}
+
+impl EventSink for Stuck {
+    fn write(&mut self, e: &Event) -> std::io::Result<()> {
+        self.seen.lock().unwrap().push(e.clone());
+        // An error means the test dropped the sender: write on.
+        let _ = self.release.recv();
+        Ok(())
+    }
+}
+
+const STALL: Duration = Duration::from_millis(100);
+
+/// Longer than anything here takes, on a busy machine too.
+const LONG: Duration = Duration::from_secs(60);
+
+/// A queue of `depth` events for a sink that must not take longer than
+/// `stall` for one write.
+fn limits(depth: usize, stall: Duration) -> Limits {
+    Limits {
+        depth,
+        bytes: 64 << 20,
+        stall,
+        behind: LONG,
+        stop: LONG,
+    }
+}
+
+/// True once `ok` holds, false after [`LONG`].
+fn eventually(mut ok: impl FnMut() -> bool) -> bool {
+    let end = Instant::now() + LONG;
+    while !ok() {
+        if Instant::now() > end {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    true
+}
+
+/// Takes `each` for a write, and panics on the pids in `panics`.
+struct Slow {
+    each: Duration,
+    panics: &'static [u32],
+    seen: Arc<Mutex<Vec<Event>>>,
+}
+
+impl EventSink for Slow {
+    fn write(&mut self, e: &Event) -> std::io::Result<()> {
+        std::thread::sleep(self.each);
+        let pid = e.process.as_ref().unwrap().pid;
+        assert!(!self.panics.contains(&pid), "a bug in the sink");
+        self.seen.lock().unwrap().push(e.clone());
+        Ok(())
+    }
+}
+
+fn pids(events: &Mutex<Vec<Event>>) -> Vec<u32> {
+    let events = events.lock().unwrap();
+    events
+        .iter()
+        .map(|e| e.process.as_ref().unwrap().pid)
+        .collect()
+}
+
+/// A file feed whose write does not return (a frozen or hung file system)
+/// stops neither the other sinks nor the decoder. What its queue has no room
+/// for is counted; the queue keeps room for alerts, and goes out when the
+/// write returns.
+#[test]
+fn a_stuck_sink_stops_only_itself() {
+    let (stuck, others) = (Arc::default(), Arc::new(Mutex::new(Vec::new())));
+    let stats = Arc::new(EcsStats::default());
+    let (hold, release) = std::sync::mpsc::channel();
+    let sink = Stuck {
+        seen: Arc::clone(&stuck),
+        release,
+    };
+    let queued =
+        QueuedSink::spawn("test-feed", sink, |_| true, stats.clone(), limits(4, STALL)).unwrap();
+    let clock = FakeClock::at("2026-11-24T12:00:00Z");
+    let p = Pipeline::start(
+        cache(),
+        vec![Box::new(queued), Box::new(Collect(others.clone()))],
+        clock.clone(),
+        64,
+        None,
+    );
+    let tx = p.raw_sender();
+    for pid in 10..50 {
+        let e = raw_exec(pid, 1, u64::from(pid), 0, 0, "/bin/a", &["a"]);
+        tx.send(bytes_of(&e)).unwrap();
+    }
+    let all = eventually(|| others.lock().unwrap().len() == 40);
+    let mut alert = sample_events(&clock, 1).remove(0);
+    alert.event.action = "policy_match".into();
+    p.event_sender().send(alert).unwrap();
+    let alert_too = eventually(|| others.lock().unwrap().len() == 41);
+    let dropped = stats.dropped_queue.load(Ordering::Relaxed);
+    // Let go before any assert: a stop waits for the write.
+    drop(hold);
+    drop(tx);
+    p.shutdown();
+    assert!(all, "the other sink got the events while one was stuck");
+    assert!(alert_too);
+    let stuck = stuck.lock().unwrap();
+    assert_eq!(dropped, 35, "one being written, four queued");
+    assert_eq!(stuck.len(), 6);
+    assert_eq!(stuck[5].event.action, "policy_match");
+}
+
+/// A coverage event is never counted as a drop, on a stuck feed either; it
+/// has a counter of its own.
+#[test]
+fn a_stuck_sink_does_not_count_coverage_events() {
+    let stats = Arc::new(EcsStats::default());
+    let (hold, release) = std::sync::mpsc::channel();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = Stuck {
+        seen: seen.clone(),
+        release,
+    };
+    let mut q =
+        QueuedSink::spawn("test-feed", sink, |_| true, stats.clone(), limits(1, STALL)).unwrap();
+    let mut e = sample_events(&FakeClock::at("2026-11-24T12:00:00Z"), 1).remove(0);
+    e.event.action = "coverage".into();
+    for _ in 0..1_100 {
+        q.write(&e).unwrap();
+        assert!(eventually(|| !seen.lock().unwrap().is_empty()));
+    }
+    assert_eq!(stats.dropped_queue.load(Ordering::Relaxed), 0);
+    let status = trueroot::status::EcsStatus::from_stats(&stats);
+    // One is being written, 1 + 1024 are queued.
+    assert_eq!(status.dropped_coverage, 74);
+    assert_eq!(status.dropped(), 0);
+    e.event.action = "policy_match".into();
+    q.write(&e).unwrap();
+    assert_eq!(stats.dropped_queue.load(Ordering::Relaxed), 1);
+    drop(hold);
+}
+
+/// A sink that is only slow holds the pipeline back, as it always did, and
+/// loses nothing: a backlog at start or stop reaches the file whole.
+#[test]
+fn a_slow_sink_loses_nothing() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let stats = Arc::new(EcsStats::default());
+    let slow = Slow {
+        each: Duration::from_millis(1),
+        panics: &[],
+        seen: seen.clone(),
+    };
+    let limits = limits(4, LONG);
+    let queued = QueuedSink::spawn("test-feed", slow, |_| true, stats.clone(), limits).unwrap();
+    let clock = FakeClock::at("2026-11-24T12:00:00Z");
+    let p = Pipeline::start(cache(), vec![Box::new(queued)], clock, 4, None);
+    let tx = p.raw_sender();
+    for pid in 10..210 {
+        let e = raw_exec(pid, 1, u64::from(pid), 0, 0, "/bin/a", &["a"]);
+        tx.send(bytes_of(&e)).unwrap();
+    }
+    drop(tx);
+    p.shutdown();
+    assert_eq!(pids(&seen), (10..210).collect::<Vec<_>>());
+    assert_eq!(stats.dropped_queue.load(Ordering::Relaxed), 0);
+}
+
+/// A feed that is too slow for good does not hold the others to its own rate,
+/// although no write is stuck and no event waits long in its short queue. What
+/// it misses is counted, and its status says so until it has caught up. Then a
+/// burst is waited for again.
+#[test]
+fn a_sink_that_cannot_keep_up_stops_only_itself() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let stats = Arc::new(EcsStats::default());
+    let slow = Slow {
+        each: Duration::from_millis(50),
+        panics: &[],
+        seen: seen.clone(),
+    };
+    // The queue turns over in 200 ms, far below the limit.
+    let limits = Limits {
+        behind: Duration::from_secs(1),
+        ..limits(4, LONG)
+    };
+    let mut q = QueuedSink::spawn("test-feed", slow, |_| true, stats.clone(), limits).unwrap();
+    let stalled = || trueroot::status::EcsStatus::from_stats(&stats).stalled;
+    let dropped = || stats.dropped_queue.load(Ordering::Relaxed);
+    let event = sample_events(&FakeClock::at("2026-11-24T12:00:00Z"), 1).remove(0);
+    let mut sent = 0;
+    while !stalled() {
+        assert!(sent < 200, "held back for every one of {sent} events");
+        q.write(&event).unwrap();
+        sent += 1;
+    }
+    let written = seen.lock().unwrap().len();
+    for _ in 0..1000 {
+        q.write(&event).unwrap();
+        sent += 1;
+    }
+    let meanwhile = seen.lock().unwrap().len() - written;
+    assert!(meanwhile < 500, "held back while {meanwhile} were written");
+    let all = |sent| eventually(|| seen.lock().unwrap().len() as u64 + dropped() == sent);
+    assert!(all(sent), "each event is written or counted");
+    // The last write is noted before the queue is seen to be empty.
+    assert!(eventually(|| !stalled()), "it has caught up since");
+    let before = dropped();
+    for _ in 0..8 {
+        q.write(&event).unwrap();
+        sent += 1;
+    }
+    assert!(all(sent));
+    assert_eq!(dropped(), before, "a short burst loses nothing");
+}
+
+/// While a feed that was too slow gets no more patience, its status says so:
+/// not only until half its queue is written.
+#[test]
+fn a_feed_reads_as_stuck_until_it_may_hold_others_back_again() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let stats = Arc::new(EcsStats::default());
+    let (step, release) = std::sync::mpsc::channel();
+    let sink = Stuck {
+        seen: seen.clone(),
+        release,
+    };
+    let limits = Limits {
+        behind: Duration::ZERO,
+        ..limits(4, LONG)
+    };
+    let mut q = QueuedSink::spawn("test-feed", sink, |_| true, stats.clone(), limits).unwrap();
+    let behind = || stats.behind.load(Ordering::Relaxed);
+    let writes = |n| eventually(|| seen.lock().unwrap().len() == n);
+    let event = sample_events(&FakeClock::at("2026-11-24T12:00:00Z"), 1).remove(0);
+    q.write(&event).unwrap();
+    assert!(writes(1));
+    for _ in 0..5 {
+        q.write(&event).unwrap();
+    }
+    assert!(behind(), "the last of them found no room");
+    // One is left in the queue.
+    for _ in 0..3 {
+        step.send(()).unwrap();
+    }
+    assert!(writes(4));
+    assert!(behind(), "the wait is still used up");
+    drop(step);
+    assert!(eventually(|| !behind()));
+}
+
+/// A stop does not wait until a slow feed has written a full queue. What is
+/// left is counted.
+#[test]
+fn a_stop_behind_a_slow_sink_ends_in_time() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let stats = Arc::new(EcsStats::default());
+    let slow = Slow {
+        each: Duration::from_millis(50),
+        panics: &[],
+        seen: seen.clone(),
+    };
+    let limits = Limits {
+        stop: Duration::from_millis(500),
+        ..limits(400, LONG)
+    };
+    let mut q = QueuedSink::spawn("test-feed", slow, |_| true, stats.clone(), limits).unwrap();
+    for e in sample_events(&FakeClock::at("2026-11-24T12:00:00Z"), 400) {
+        q.write(&e).unwrap();
+    }
+    // All of it takes 20 s.
+    drop(q);
+    let dropped = stats.dropped_queue.load(Ordering::Relaxed);
+    let written = seen.lock().unwrap().len() as u64;
+    assert!(written > 0 && dropped > 0, "{written} and {dropped}");
+    // The write under way counts as lost, and can have arrived since.
+    assert!(
+        (400..=401).contains(&(written + dropped)),
+        "{written} and {dropped}"
+    );
+}
+
+/// Its file does not close.
+struct StuckClose(std::sync::mpsc::Receiver<()>);
+
+impl EventSink for StuckClose {
+    fn write(&mut self, _: &Event) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Drop for StuckClose {
+    fn drop(&mut self) {
+        let _ = self.0.recv();
+    }
+}
+
+/// A stop does not wait for good until the sink has closed its file.
+#[test]
+fn a_stop_does_not_wait_for_a_stuck_close() {
+    let stats = Arc::new(EcsStats::default());
+    let (hold, release) = std::sync::mpsc::channel();
+    let limits = Limits {
+        stop: STALL,
+        ..limits(4, LONG)
+    };
+    let sink = StuckClose(release);
+    let mut q = QueuedSink::spawn("test-feed", sink, |_| true, stats.clone(), limits).unwrap();
+    let event = sample_events(&FakeClock::at("2026-11-24T12:00:00Z"), 1).remove(0);
+    q.write(&event).unwrap();
+    let stop = std::thread::spawn(move || drop(q));
+    let stopped = eventually(|| stop.is_finished());
+    drop(hold);
+    stop.join().unwrap();
+    assert!(stopped);
+}
+
+/// On a feed that is stuck an alert finds room as long as telemetry is queued.
+/// The oldest goes: the newest is what led to the alert.
+#[test]
+fn an_alert_takes_the_place_of_queued_telemetry() {
+    let clock = FakeClock::at("2026-11-24T12:00:00Z");
+    let stats = Arc::new(EcsStats::default());
+    let (hold, release) = std::sync::mpsc::channel();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = Stuck {
+        seen: seen.clone(),
+        release,
+    };
+    let mut q =
+        QueuedSink::spawn("test-feed", sink, |_| true, stats.clone(), limits(4, STALL)).unwrap();
+    for e in sample_events(&clock, 5) {
+        q.write(&e).unwrap();
+        assert!(eventually(|| !seen.lock().unwrap().is_empty()));
+    }
+    let mut alert = sample_events(&clock, 1).remove(0);
+    alert.event.action = "policy_match".into();
+    for _ in 0..1024 + 2 {
+        q.write(&alert).unwrap();
+    }
+    let dropped = stats.dropped_queue.load(Ordering::Relaxed);
+    drop(hold);
+    drop(q);
+    let mut telemetry = pids(&seen);
+    assert_eq!(telemetry.len(), 3 + 1024 + 2, "every alert is written");
+    telemetry.truncate(3);
+    // 100 was being written, 101 to 104 were queued.
+    assert_eq!(telemetry, [100, 103, 104]);
+    assert_eq!(dropped, 2);
+}
+
+/// The queue is bounded by memory too: large events fill it sooner.
+#[test]
+fn a_feed_queue_is_bounded_by_bytes() {
+    let clock = FakeClock::at("2026-11-24T12:00:00Z");
+    let stats = Arc::new(EcsStats::default());
+    let (hold, release) = std::sync::mpsc::channel();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = Stuck {
+        seen: seen.clone(),
+        release,
+    };
+    let limits = Limits {
+        bytes: 100_000,
+        ..limits(4096, STALL)
+    };
+    let mut q = QueuedSink::spawn("test-feed", sink, |_| true, stats.clone(), limits).unwrap();
+    let mut e = sample_events(&clock, 1).remove(0);
+    e.process.as_mut().unwrap().args = vec![String::new(); 512];
+    for _ in 0..101 {
+        q.write(&e).unwrap();
+        assert!(eventually(|| !seen.lock().unwrap().is_empty()));
+    }
+    let queued = 100 - stats.dropped_queue.load(Ordering::Relaxed);
+    drop(hold);
+    drop(q);
+    // Each takes some 16 KB.
+    assert!((4..=7).contains(&queued), "{queued} queued");
+}
+
+/// A panic in a sink costs the event that caused it, which is counted. The
+/// feed and the others go on.
+#[test]
+fn a_panic_in_a_queued_sink_is_counted_and_survived() {
+    let (seen, others) = (Arc::default(), Arc::new(Mutex::new(Vec::new())));
+    let stats = Arc::new(EcsStats::default());
+    let sink = Slow {
+        each: Duration::ZERO,
+        panics: &[12],
+        seen: Arc::clone(&seen),
+    };
+    let limits = limits(4, LONG);
+    let queued = QueuedSink::spawn("test-feed", sink, |_| true, stats.clone(), limits).unwrap();
+    let clock = FakeClock::at("2026-11-24T12:00:00Z");
+    let sinks: Vec<Box<dyn EventSink + Send>> =
+        vec![Box::new(queued), Box::new(Collect(others.clone()))];
+    let p = Pipeline::start(cache(), sinks, clock, 64, None);
+    let tx = p.raw_sender();
+    for pid in 10..50 {
+        let e = raw_exec(pid, 1, u64::from(pid), 0, 0, "/bin/a", &["a"]);
+        tx.send(bytes_of(&e)).unwrap();
+    }
+    drop(tx);
+    p.shutdown();
+    assert_eq!(others.lock().unwrap().len(), 40);
+    let expect: Vec<u32> = (10..50).filter(|p| *p != 12).collect();
+    assert_eq!(pids(&seen), expect);
+    let status = trueroot::status::EcsStatus::from_stats(&stats);
+    assert_eq!((status.write_errors, status.dropped_queue), (1, 0));
+    assert!(!status.stalled);
+}
+
+/// A stop does not wait for a write that never returns. That one and what is
+/// queued behind it are counted.
+#[test]
+fn a_stop_with_a_stuck_write_counts_the_queue() {
+    let stats = Arc::new(EcsStats::default());
+    let (hold, release) = std::sync::mpsc::channel();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = Stuck {
+        seen: seen.clone(),
+        release,
+    };
+    let limits = Limits {
+        stop: STALL,
+        ..limits(16, STALL)
+    };
+    let mut q = QueuedSink::spawn("test-feed", sink, |_| true, stats.clone(), limits).unwrap();
+    let mut events = sample_events(&FakeClock::at("2026-11-24T12:00:00Z"), 8);
+    events[7].event.action = "coverage".into();
+    for e in &events {
+        q.write(e).unwrap();
+    }
+    assert!(eventually(|| !seen.lock().unwrap().is_empty()));
+    let stop = std::thread::spawn(move || drop(q));
+    let stopped = eventually(|| stop.is_finished());
+    let status = trueroot::status::EcsStatus::from_stats(&stats);
+    drop(hold);
+    stop.join().unwrap();
+    assert!(stopped, "the stop did not wait for the write");
+    assert_eq!(status.dropped_queue, 7);
+    assert_eq!(status.dropped_coverage, 1);
+}
+
+/// The status of a feed says that its write is stuck once that has lasted.
+#[test]
+fn a_write_that_does_not_return_reads_as_stalled() {
+    let stats = EcsStats::default();
+    let stalled = || trueroot::status::EcsStatus::from_stats(&stats).stalled;
+    assert!(!stalled());
+    *stats.writing_since.lock().unwrap() = Some(Instant::now());
+    assert!(!stalled(), "only just begun");
+    *stats.writing_since.lock().unwrap() = Instant::now().checked_sub(STALL_AFTER);
+    assert!(stalled());
 }

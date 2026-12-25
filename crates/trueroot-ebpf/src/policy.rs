@@ -37,9 +37,10 @@
 use aya_ebpf::helpers::generated::{bpf_probe_read_kernel, bpf_probe_read_kernel_str};
 use aya_ebpf::{bindings::task_struct, helpers::generated::bpf_get_current_task_btf};
 use trueroot_common::{
-    ANY_DIR_CHILD_DEV, ANY_DIR_DEV, DIR_WALK_DEPTH, DirClass, InodeKey, KIND_POLICY_MATCH,
-    MAX_RULES_PER_CLASS, NameKey, OpenerKey, RawPolicyMatch, RuleSet, SUFFIX_DEV, SUFFIX_MAX_LEN,
-    action, config_idx, dirs, drop_idx, effective, hook_bit, mode, suffix,
+    ANY_DIR_CHILD_DEV, ANY_DIR_DEV, CLASS_UNPLACED, DIR_WALK_DEPTH, DirClass, InodeKey,
+    KIND_POLICY_MATCH, MAX_RULES_PER_CLASS, NameKey, OpenerKey, RawPolicyMatch, RuleSet,
+    SUFFIX_DEV, SUFFIX_MAX_LEN, action, config_idx, dirs, drop_idx, effective, hook_bit, mode,
+    suffix,
 };
 
 use crate::events::{count_drop, fill_header, reserve_alert_raw, stamp_seq};
@@ -52,8 +53,9 @@ use crate::maps::{
     enforcing,
 };
 use crate::offsets::{
-    NO_INODE, OFF_DENTRY_NAME, OFF_DENTRY_PARENT, OFF_FILE_DENTRY, OFF_FILE_FLAGS, OFF_FILE_MODE,
-    OFF_MM_EXE_FILE, OFF_TASK_MM, dentry_key, file_inode_key, rd, tgid_of,
+    NO_INODE, OFF_DENTRY_FLAGS, OFF_DENTRY_NAME, OFF_DENTRY_PARENT, OFF_FILE_DENTRY,
+    OFF_FILE_FLAGS, OFF_FILE_MODE, OFF_MM_EXE_FILE, OFF_TASK_MM, dentry_key, file_inode_key, rd,
+    tgid_of,
 };
 
 const EACCES: i32 = 13;
@@ -70,6 +72,9 @@ const FMODE_EXEC_FLAG: u32 = 0x20;
 const EXEC_SHIFT: u32 = 8;
 const _: () = assert!(FMODE_EXEC_FLAG << EXEC_SHIFT == hook_bit::FILE_EXEC);
 const _: () = assert!(FMODE_WRITE == hook_bit::FILE_WRITE);
+/// `DCACHE_DISCONNECTED` in `dentry.d_flags`: the dentry was made from a file
+/// handle and is not known to be connected to the tree.
+const DCACHE_DISCONNECTED: u32 = 0x20;
 
 /// `effective` values (`RawPolicyMatch.effective`).
 const EFF_AUDIT: u32 = 0;
@@ -108,6 +113,10 @@ fn excepted(sel: u32, set: u32, exe: InodeKey) -> bool {
 /// 4. `DIR_CLASS` of up to `DIR_WALK_DEPTH` parents, nearest first; a hit
 ///    counts when its `depth` reaches down to the name. A walk that ends at
 ///    the bound below the filesystem root counts `DIR_WALK_TRUNCATED`.
+/// 5. `CLASS_UNPLACED` for a dentry that is its own parent because it was
+///    made from a file handle: none of 3 and 4 can match it. A pipe, a memfd
+///    and the root of a filesystem are their own parent too, without the
+///    flag.
 ///
 /// # Safety
 /// `dentry` must be 0 or a `struct dentry *` from the running hook.
@@ -164,6 +173,12 @@ unsafe fn class_at(sel: u32, hook: u32, object: InodeKey, dentry: u64) -> (u32, 
     while level <= DIR_WALK_DEPTH {
         let p = rd::<u64>(d, &OFF_DENTRY_PARENT).unwrap_or(0);
         if p == 0 || p == d {
+            if level == 1
+                && p != 0
+                && rd::<u32>(d, &OFF_DENTRY_FLAGS).is_some_and(|f| f & DCACHE_DISCONNECTED != 0)
+            {
+                return (CLASS_UNPLACED, dir);
+            }
             // The root of the filesystem: nothing above names this one.
             return (0, dir);
         }
@@ -324,7 +339,8 @@ fn dir_class(sel: u32, key: &InodeKey) -> Option<DirClass> {
 struct Found {
     class: u32,
     /// 1 when the class came from [`any_dir_class`]: the file is guarded for
-    /// what it is called and not for where it is. Else 0. Four bytes, so the
+    /// what it is called and not for where it is. 1 for `CLASS_UNPLACED` as
+    /// well, where the place is not known. Else 0. Four bytes, so the
     /// struct has no padding for [`launder`] to read.
     any_dir: u32,
     /// Zero for a name with no inode.
@@ -412,7 +428,7 @@ unsafe fn consider(c: &Decide, best: &mut Best, object: InodeKey, dentry: u64) {
     let (class, dir) = unsafe { class_at(c.sel, c.hook, object, dentry) };
     let mut f = Found {
         class,
-        any_dir: 0,
+        any_dir: u32::from(class == CLASS_UNPLACED),
         object,
         dir,
         dentry,
