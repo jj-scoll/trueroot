@@ -45,10 +45,23 @@ block, pass `--expect-tier T1`.
 
 The script also logs `policy error:` and the error if the daemon reports one.
 If the new version refuses a policy that the installed version takes, the
-upgrade counts as failed. If both refuse it, or it does not fit the kernel
-maps, the install goes on: repair the file, as after a reboot no policy is in
-force. A policy that is in force
+upgrade counts as failed. If both refuse it, the install goes on: repair the
+file, as after a reboot no policy is in force. A policy that is in force
 without some of its objects never fails an install.
+
+There is one exception: if the new version refuses your own policy because it
+does not fit the kernel maps, the new version stays. The script logs the error
+and exits 0. The rules from before stay in force until the next reboot, and
+after it no policy is in force; until you load a policy that fits,
+`trueroot status` exits 1. This can happen to a policy just under the size of
+a map, which v0.1.0-rc.3 still loaded. The limits, for what only root can
+change, are 4080 files, 1008 directories, 496 names of files that do not exist
+(fewer if the policy uses `suffixes`) and 1022 classes with rules. So test your
+policy before you upgrade, as root, with the binary in the unpacked directory:
+
+```sh
+./trueroot policy check /var/lib/trueroot/policy/active.toml
+```
 
 For a server, use the profile in the archive. It turns on Sigma detection,
 file integrity, the antivirus and the forward feed, and blocks nothing; its
@@ -120,7 +133,49 @@ It writes `services.trueroot.settings` to `/etc/trueroot/config.toml`.
 
 A failed upgrade is undone by itself. To go back later, install the older
 archive over the newer version. Do not uninstall first. The config, the policy
-and the event data stay. From v0.1.0-rc.3 to v0.1.0-rc.2:
+and the event data stay.
+
+#### From v0.1.0-rc.4 to v0.1.0-rc.3
+
+Check the policy before you reboot. rc.4 loads some policies that rc.3
+refuses. The rules from before then stay in force only until the reboot. After
+it no policy is in force, and rc.3's `trueroot status` still exits 0.
+
+1. Download, verify and unpack the rc.3 archive as above.
+2. While rc.4 still runs, read the `policy:` line of `trueroot status`. If it
+   says `applied with objects left out`, look for these, which rc.3 refuses:
+   - More files, directories or names than a kernel map holds. This can also
+     be the shipped policy, on a host with many homes. Make the policy smaller.
+   - A name of more than 31 bytes, of a file that does not exist. Take it out.
+   - An `untagged_paths` entry that its class does not cover, or that another
+     rule names too. Take it out.
+
+   Make the change in a copy and load that with `trueroot policy apply`, until
+   the line names none of these.
+3. If the host has a policy of its own, test it as root with the rc.3 binary
+   from the unpacked directory:
+
+   ```sh
+   ./trueroot policy check /var/lib/trueroot/policy/active.toml
+   ```
+
+   This finds the last two kinds. It says nothing about a policy that is too
+   large for the maps: only step 2 and step 5 show that.
+4. Run rc.3's `./install.sh --expect-tier T2` on a host that must block. Without
+   the option, rc.3's script also accepts T1.
+5. Run `trueroot status` before the reboot; rc.3's script does not check the
+   policy. The `policy:` line must end in `last error: none`, or in an error
+   with `applied with excluded objects`: then the policy is in force without the
+   objects it names. With any other error, load a corrected policy with
+   `trueroot policy apply` first.
+6. Reboot, and look at the `policy:` line again. Until the reboot, some or all
+   of rc.3's own BPF programs and links can be without protection
+   ([self-protection](limitations.md#self-protection)).
+
+If a failed upgrade to rc.4 put rc.3 back, do steps 5 and 6 as well. The
+script does not ask for the reboot.
+
+#### From v0.1.0-rc.3 to v0.1.0-rc.2
 
 1. Download, verify and unpack the rc.2 archive as above.
 2. If the host has a policy of its own, test it as root with the rc.2 binary

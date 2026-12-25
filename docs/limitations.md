@@ -883,6 +883,14 @@ lines (`lineage.burst`). It never denies.
     more than 4080, 1008 or 496 rows, the last less those its `suffixes`
     take. A policy within those 16 rows of the limit may have loaded in
     earlier versions and is refused now.
+  - A policy can have at most 1022 classes with rules. `RULES` has 1024 rows,
+    and two are for the built-in classes. 0.1.0-rc.3 had room for 1023.
+  - `install.sh` does not undo an upgrade when the new version refuses the
+    host's own policy for its size. It keeps the new version, logs the policy's
+    error and exits 0. The old rules stay in force until the next reboot, and
+    after it no policy is in force. `trueroot status` exits 1 until a policy
+    that fits is loaded. Test the policy with the new version's `policy check`
+    before the upgrade ([Install and use](usage.md#install-and-run-systemd)).
   - A name of more than 31 bytes that does not exist cannot be guarded. In
     a place that only root can write it refuses the policy; elsewhere it is
     reported in the same way and guarded from the first apply after the
@@ -1170,8 +1178,9 @@ have denied".
   files a class holds depends on the other classes: a file or directory
   that two classes reach is in one of them or in neither, the nearest
   directory entry of any class takes a file, an exclusion yields to another
-  class's file, and classes claim in id order. A policy that had such an overlap recorded
-  nothing for those files, and a candidate without it would watch them.
+  class's file, and classes claim in id order. A policy that had such an
+  overlap recorded nothing for those files, and a candidate without it would
+  watch them.
   The signatures cannot tell which classes overlapped, so every rule's
   signature covers every class: a candidate that adds, drops or renames a
   class, changes a path or an exclusion of one, or changes `[web] roots`
@@ -1686,8 +1695,10 @@ have denied".
     its state still says `enforce`. The same can happen after a crash while
     rc.4 attached its hooks, if that start had also replaced a map, as after
     a change of `ringbuf_bytes`: with 48 hooks one id too many (computed),
-    and one more for a map that rc.3 replaces again. Also, a map of the newer version stays
-    pinned until the reboot.
+    and one more for a map that rc.3 replaces again. Also, a map of the newer
+    version stays pinned until the reboot. Check the policy before that reboot:
+    rc.3 refuses some policies that rc.4 loads
+    ([how to go back](usage.md#go-back-to-the-previous-version)).
 
 - **The bpffs holding the pins: its own mounts only, not yet run on any
   leg.** `sb_umount`, `move_mount` and `sb_mount` refuse, with `EPERM`, a
