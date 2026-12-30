@@ -2081,6 +2081,20 @@ check binary installed_is v1
 check "did not say so" said 'interrupted'
 end
 
+# systemd goes on with the unit files it knows until it is told to read them again.
+begin the_unit_files_are_read_before_every_start
+new_root
+run v1 install.sh
+run v2 install.sh
+run mute install.sh
+check "exit $rc" rc_is 1
+check "not put back" installed_is v2
+starts=$(grep -c '^enable ' "$T/systemctl.log")
+check "$starts starts, not 4: two installs, one that failed, the one put back" [ "$starts" -eq 4 ]
+check "a start without daemon-reload right before it" \
+	[ "$(grep -B1 '^enable ' "$T/systemctl.log" | grep -cx daemon-reload)" -eq "$starts" ]
+end
+
 # A host with data, pins and a symlinked log directory.
 populate() {
 	new_root
