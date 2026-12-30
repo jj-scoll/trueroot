@@ -103,6 +103,7 @@ pub const BARE: &[(&str, &[&str])] = &[
             "response_inherit_program_rejected",
             "response_inherit_twin_below_t2",
             "root_tamper_unpin_detected",
+            "seed_follows_a_growing_tree",
             "selfprot_below_t2",
             "selfprot_tagged_denied",
             "skipped_exec_is_recorded",
@@ -418,6 +419,46 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A placeholder could hide that a hook does not attach. So whoever reads
+    /// which ones did is exempt, or a helper that calls [`bare`]. To print
+    /// them is fine.
+    #[test]
+    fn whoever_reads_the_hook_lists_is_exempt() {
+        let mut paths = vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("src/scenarios")];
+        let (mut readers, mut open) = (0, Vec::new());
+        while let Some(path) = paths.pop() {
+            if path.is_dir() {
+                let entries = std::fs::read_dir(&path).unwrap();
+                paths.extend(entries.map(|e| e.unwrap().path()));
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).unwrap();
+            for item in text.split("\n}\n").filter(|i| !i.contains("mod tests {")) {
+                let code = || {
+                    item.lines()
+                        .filter(|l| !["//", "println!"].iter().any(|p| l.trim().starts_with(p)))
+                };
+                let lists = ["hooks_attached", "hooks_failed", "hook_reasons"];
+                if !code().any(|l| lists.iter().any(|f| l.contains(f))) {
+                    continue;
+                }
+                readers += 1;
+                let name = code()
+                    .filter(|l| !l.starts_with(' '))
+                    .find_map(|l| l.split_once("fn ")?.1.split('(').next())
+                    .unwrap_or("?");
+                if !is_bare(name) && !item.contains("hold::bare(") {
+                    open.push(format!("{}: {name}", path.display()));
+                }
+            }
+        }
+        assert!(readers > 30, "found only {readers} readers");
+        assert!(
+            open.is_empty(),
+            "put these into BARE, or call hold::bare in them: {open:#?}"
+        );
     }
 
     /// `include/uapi/linux/bpf.h`.

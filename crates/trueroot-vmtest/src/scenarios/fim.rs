@@ -1336,6 +1336,7 @@ fn mount_over(fim: &Value) -> u64 {
 /// mounted before the start and named as a recursive root is keyed by its
 /// own root, so a create inside it is one change.
 fn owned_hooks_attach(ctx: &Ctx) -> Result<()> {
+    crate::hold::bare("reads which programs are attached");
     clean()?;
     let want = expected_close_observer()?;
     let a = put("etc/a", b"one\n")?;

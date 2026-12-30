@@ -1498,6 +1498,7 @@ fn response_mark_scope(ctx: &Ctx) -> Result<()> {
 }
 
 fn mark_scope(ctx: &Ctx, d: DaemonGuard, children: &mut Vec<Child>) -> Result<DaemonGuard> {
+    crate::hold::bare("reads which programs are attached");
     const EPERM: &str = "errno 1";
     const LEASE_NS: u64 = 120_000_000_000;
     let (a, sa) = probe_session(ctx, "a")?;
@@ -1631,6 +1632,7 @@ const INHERIT_ONLY: &[&str] = &["--test-reject-program", FORK_HOOK, "--test-no-f
 
 /// Whether `hook` is in the status' `hooks_attached`.
 fn attached(status: &serde_json::Value, hook: &str) -> bool {
+    crate::hold::bare("reads which programs are attached");
     status["hooks_attached"]
         .as_array()
         .is_some_and(|a| a.iter().any(|h| h == hook))
@@ -1644,6 +1646,7 @@ fn attached(status: &serde_json::Value, hook: &str) -> bool {
 /// shows the other runs test the writer. The daemon is ended before this
 /// returns, so everything read from its status is checked in here.
 fn child_lineage(ctx: &Ctx, extra: &[&str], writer: Option<&str>) -> Result<()> {
+    crate::hold::bare("reads which programs are attached");
     fresh()?;
     install_fixtures()?;
     ctx.install_test_catalogue(CATALOGUE);
@@ -1743,6 +1746,7 @@ fn response_inherit_only_without_fork_deny(ctx: &Ctx) -> Result<()> {
 /// (`docs/limitations.md`); whether that happens on a test host has not
 /// been measured, and this is where it would show.
 fn bombs_without_closure(ctx: &Ctx, extra: &[&str], writer: &str, runs: usize) -> Result<()> {
+    crate::hold::bare("reads which programs are attached");
     const ARGS: &[&str] = &["fork-bomb"];
     fresh()?;
     install_fixtures()?;
@@ -1807,6 +1811,7 @@ fn response_inherit_twin_below_t2(ctx: &Ctx) -> Result<()> {
 
 /// The reason `status.json` gives for the failed `hook` (`hook_reasons`).
 fn hook_reason(status: &serde_json::Value, hook: &str) -> Option<String> {
+    crate::hold::bare("reads which programs are attached");
     let pair = status["hook_reasons"]
         .as_array()?
         .iter()
@@ -1831,6 +1836,7 @@ fn inherit_rejected(
     twin: bool,
     then: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
+    crate::hold::bare("reads which programs are attached");
     const FORK: &str = "sched_process_fork";
     fresh()?;
     install_fixtures()?;
@@ -2008,6 +2014,7 @@ fn forks_made(text: &str) -> (u64, u64) {
 /// with `extra`: from before the forks to its lowest in the 6 s after.
 /// `writer` is the one hook on `task_alloc` that is attached, if any.
 fn failed_forks_growth_kb(ctx: &Ctx, n: u64, extra: &[&str], writer: Option<&str>) -> Result<i64> {
+    crate::hold::bare("reads which programs are attached");
     const FILE: &str = "/run/w5-fork-fail";
     fresh()?;
     install_fixtures()?;

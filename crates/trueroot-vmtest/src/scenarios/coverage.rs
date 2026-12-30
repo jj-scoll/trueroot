@@ -738,6 +738,7 @@ fn cross_hook_fallback_balanced(ctx: &Ctx) -> Result<()> {
 /// [`cross_hook_balanced`] with the daemon started with `args`; the count
 /// must be attached to `want_variant`.
 fn xc_balanced(ctx: &Ctx, args: &[&str], want_variant: &str) -> Result<()> {
+    crate::hold::bare("reads which programs are attached");
     use std::os::unix::fs::PermissionsExt;
     const THREADS: u64 = 4;
     const EACH: u64 = 300;
@@ -968,6 +969,7 @@ pub(super) fn recovers() -> Result<bool> {
 /// `status` lists the recovery program as attached exactly where it fits,
 /// and never as failed.
 fn recovery_attached(status: &serde_json::Value, want: bool) -> Result<()> {
+    crate::hold::bare("reads which programs are attached");
     let attached = status["hooks_attached"].to_string().contains(RECOVER_HOOK);
     ensure!(
         attached == want,
