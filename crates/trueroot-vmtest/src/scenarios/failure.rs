@@ -2,8 +2,9 @@
 //! task proves. An OOM-killed daemon, root removing the link pins, and a
 //! full store disk.
 
+use std::fmt;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -151,6 +152,8 @@ const OOM_UNIT: &str = "trueroot-vmtest-oom";
 /// The balloon starts 3 s after the daemon does (`BALLOON_DELAY`); the
 /// memcg OOM kill follows within a second. Headroom for slow legs.
 const OOM_WITHIN: Duration = Duration::from_secs(60);
+/// What the daemon logs before its balloon takes the first block.
+const BALLOON_BEGINS: &str = "--test-alloc-balloon: allocating";
 
 /// The transient systemd unit the daemon runs in. Dropping it stops the unit
 /// and forgets its failed state, so the next run can reuse the name.
@@ -188,12 +191,84 @@ impl Drop for Unit {
     }
 }
 
-/// The daemon runs in a transient unit with `MemoryMax=128M` (no swap) and
+/// What the kernel counts for the memory of the unit, and the state of its
+/// daemon. Taken while the daemon runs: the cgroup goes with it.
+struct Usage {
+    state: String,
+    current: String,
+    events: String,
+    stat: String,
+}
+
+impl Usage {
+    /// The lines of `memory.stat` that tell a kill that is due from reclaim
+    /// that goes on.
+    const STAT: [&str; 5] = [
+        "anon",
+        "file",
+        "workingset_refault_file",
+        "pgscan",
+        "pgsteal",
+    ];
+
+    fn read(cgroup: &Path, pid: u32) -> Result<Self> {
+        let read = |path: PathBuf| {
+            fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))
+        };
+        let process = read(format!("/proc/{pid}/stat").into())?;
+        Ok(Self {
+            state: process
+                .rsplit(')')
+                .next()
+                .and_then(|rest| rest.split_whitespace().next())
+                .context("no state in /proc/PID/stat")?
+                .to_owned(),
+            current: read(cgroup.join("memory.current"))?,
+            events: read(cgroup.join("memory.events"))?,
+            stat: read(cgroup.join("memory.stat"))?,
+        })
+    }
+
+    /// The value of `key` in the text of `memory.events` or `memory.stat`.
+    fn value(text: &str, key: &str) -> Result<u64> {
+        text.lines()
+            .find_map(|l| l.strip_prefix(key)?.strip_prefix(' '))
+            .with_context(|| format!("the kernel gives no {key}"))?
+            .parse()
+            .with_context(|| format!("parsing {key}"))
+    }
+}
+
+impl fmt::Display for Usage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "state {}; memory.current {}; memory.events {}; memory.stat",
+            self.state,
+            self.current.trim(),
+            self.events.trim().replace('\n', " ")
+        )?;
+        self.stat
+            .lines()
+            .filter(|l| l.split(' ').next().is_some_and(|k| Self::STAT.contains(&k)))
+            .try_for_each(|l| write!(f, " {l}"))
+    }
+}
+
+/// The daemon runs in a transient unit with `MemoryMax=256M` (no swap) and
 /// `--test-alloc-balloon`; the cgroup's OOM killer ends it, and every
 /// program must stay attached, as after `kill -9` (`links_survive_sigkill`).
-/// 128M, not 64M: with the W4 maps and programs the daemon's start peaks at
-/// 76 MB on fedora 7.2, where the verifier's memory is charged to the
-/// cgroup, and a 64M unit was OOM-killed while loading, before any status.
+/// The balloon must be what ends it, so the start has to stay clear of the
+/// cap: with transparent huge pages (the default on alma9 and debian13) a
+/// start can need more than 128M, and a 128M unit was at times OOM-killed
+/// while loading, before any status.
+///
+/// The test reads the program file before the start. A file's pages count
+/// towards the unit that brings them into memory, and after a fresh boot that
+/// would be this one. The kill then at times came later than `OOM_WITHIN`.
+/// Read by the test first, they are not the unit's, and the kill comes when
+/// the balloon reaches the cap. What is tested here is what a kill leaves
+/// attached, not how long one takes to come.
 fn agent_oom_same_as_crash(ctx: &Ctx) -> Result<()> {
     fresh()?;
     let _panic = PanicOnOom::confine()?;
@@ -202,13 +277,16 @@ fn agent_oom_same_as_crash(ctx: &Ctx) -> Result<()> {
     // scenario has.
     write_file(Path::new(CONFIG_PATH), "").with_context(|| format!("writing {CONFIG_PATH}"))?;
     Unit::clear(OOM_UNIT);
+    let program = fs::read(TRUEROOT_BIN)
+        .with_context(|| format!("the test could not read {TRUEROOT_BIN} before the start"))?
+        .len() as u64;
     run(
         "systemd-run",
         &[
             "--unit",
             OOM_UNIT,
             "-p",
-            "MemoryMax=128M",
+            "MemoryMax=256M",
             "-p",
             "MemorySwapMax=0",
             TRUEROOT_BIN,
@@ -228,8 +306,21 @@ fn agent_oom_same_as_crash(ctx: &Ctx) -> Result<()> {
         "{OOM_UNIT} has no main process\n{}",
         unit.journal()
     );
+    let cgroup =
+        Path::new("/sys/fs/cgroup").join(unit.property("ControlGroup")?.trim_start_matches('/'));
     ctx.wait_status(pid, READY)
         .with_context(|| unit.journal())?;
+    let ready = Instant::now();
+    let at_ready = Usage::read(&cgroup, pid).with_context(|| unit.journal())?;
+    // Taken before the journal: without the balloon's line in it, only the
+    // start can have reached the cap.
+    ensure!(
+        Usage::value(&at_ready.events, "max")? == 0 || unit.journal().contains(BALLOON_BEGINS),
+        "the start reached the cap before the balloon did, so the balloon is not what is \
+         tested here; when ready: {at_ready}\n{}",
+        unit.journal()
+    );
+    let held = Usage::value(&at_ready.stat, "file")?;
     let before = ctx.trueroot_prog_count();
     ensure!(
         alive(pid),
@@ -242,13 +333,31 @@ fn agent_oom_same_as_crash(ctx: &Ctx) -> Result<()> {
     );
 
     let deadline = Instant::now() + OOM_WITHIN;
+    let mut last = None;
     while alive(pid) {
+        last = Usage::read(&cgroup, pid).ok().or(last);
         ensure!(
             Instant::now() < deadline,
-            "daemon {pid} still alive {OOM_WITHIN:?} after start: no OOM kill"
+            "daemon {pid} still alive {OOM_WITHIN:?} after start: no OOM kill{}\n\
+             when ready: {at_ready}\nnow: {}",
+            if held > program / 2 {
+                format!(
+                    "\nThe set-up of the test did not hold: the unit had {held} bytes of file \
+                     pages when ready, and the program file has {program}. The test reads that \
+                     file before the start to keep its pages out of the unit."
+                )
+            } else {
+                String::new()
+            },
+            last.as_ref().unwrap_or(&at_ready)
         );
         sleep(Duration::from_millis(10));
     }
+    println!(
+        "gone {:.1?} after it was ready\nwhen ready: {at_ready}\nlast look: {}",
+        ready.elapsed(),
+        last.as_ref().unwrap_or(&at_ready)
+    );
     let (min, samples) = min_count_over(ctx, NO_DROP_WINDOW);
     let result = unit.property("Result")?;
     println!(
