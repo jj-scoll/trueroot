@@ -203,47 +203,72 @@ pub fn shard<'a>(scenarios: &'a [Scenario], distro: &str, s: Shard) -> Vec<&'a S
     deal(scenarios, distro, s, weight)
 }
 
-/// Scenarios that take well over [`DEFAULT_SECS`]: seconds, the most any
-/// leg took on main run 46859849481 (debian12, ubuntu2404, alma9) or, for
-/// `fim_offline_change_reported_at_start`, fedora on run 46821373933. Only
-/// the shard deal and [`queue_order`] read these; a stale value costs
-/// balance, not coverage.
+/// Scenarios that take 25 s or more: seconds, the median of six runs of all
+/// scenarios on ubuntu2404 on a CI box (78d1a5a0, 30 December 2026), or what
+/// another leg took where that is more. Only the shard deal and
+/// [`queue_order`] read these; a stale value costs balance, not coverage.
 pub const SLOW: &[(&str, u32)] = &[
-    // 360,000 execs at 1,000 a second: 363 s on fedora, run 51166063954.
+    // 360,000 execs at 1,000 a second: fedora, run 51166063954.
     ("av_exec_load_anon_bounded", 363),
-    // Two health gates of 15 s and one of 60 s that must fail. Estimate.
-    ("install_bad_upgrade_uninstall", 110),
-    // Half each of the 188 s they took as one scenario, ubuntu2404. Estimate.
+    ("net_flow_pid_reuse_not_misnamed", 122),
+    ("install_bad_upgrade_uninstall", 116),
+    ("first_policy_load_that_hangs_is_in_the_log", 103),
+    // Half each of the 190 s they took as one scenario. Estimate.
     ("install_upgrade_keeps_policy", 95),
     ("install_upgrade_keeps_tier", 95),
+    ("seed_follows_a_growing_tree", 81),
+    // fedora, run 46821373933.
     ("fim_offline_change_reported_at_start", 75),
+    ("response_failed_fork_frees_storage", 70),
+    ("fim_owned_hooks_attach", 60),
+    ("kill_lineage_fork_bomb_no_survivors", 60),
+    ("selfprot_tagged_denied", 53),
+    ("guard_exec_cost_reported", 52),
+    // The most a leg of run 46859849481 took.
     ("boot_assess_fallback", 51),
-    // Five starts, each with some 2,000 processes. Estimate.
-    ("seed_follows_a_growing_tree", 60),
-    ("fim_owned_hooks_attach", 46),
-    ("fim_kf1_hook_corpus", 36),
-    ("bench_harness_smoke", 29),
-    // Item 8 C: ten readings a second apart to arm, ten more for a
-    // verdict. Estimates.
-    ("cross_hook_balanced", 28),
-    ("cross_hook_fallback_balanced", 28),
-    ("cross_hook_starved_detected", 25),
-    ("cross_hook_trampoline_starved_detected", 25),
-    // Five rounds of 600 processes. Estimate.
-    ("exec_burst_recorded_or_counted", 25),
-    // Up to 7,200 commands under an exec loop: 38 s on al2023 for half of them.
+    ("store_failed_at_start_recovers", 48),
+    ("canary_quiet_under_ring_flood", 46),
+    ("fim_kf1_hook_corpus", 40),
+    ("kill_lineage_clone_kinds", 39),
+    // Up to 7,200 commands under an exec loop: al2023, for half of them.
     ("preempted_exec_is_recovered", 38),
-    ("policy_swap_no_gap", 27),
-    // 242 s at 20,000 execs per arm; 2,000 since, so about a tenth. Estimate.
-    ("guard_exec_cost_reported", 25),
-    ("egress_enforce_branch_is_gated", 22),
-    // Six loads, most of thousands of files, and three starts. Estimate.
+    ("canary_late_under_consumer_pause", 34),
+    ("canary_round_trips", 34),
+    ("fim_journal_bounded_while_busy", 34),
+    ("cross_hook_balanced", 32),
+    ("cross_hook_fallback_balanced", 32),
+    ("scanner_worker_crash_is_unscanned", 32),
+    ("connected_resolver_socket_stays_known", 31),
+    ("fim_busy_file_is_still_judged", 31),
+    ("policy_alert_survives_full_ring_tags_kept", 31),
+    ("cross_hook_trampoline_starved_detected", 30),
+    ("net_flow_names_program_before_exec", 30),
+    ("policy_swap_no_gap", 30),
+    ("alert_overflow_is_counted", 29),
+    ("alerts_past_the_queue_room_are_counted", 29),
+    ("bench_harness_smoke", 29),
+    ("cross_hook_starved_detected", 29),
+    ("denials_continue_during_slow_stop", 29),
+    ("egress_alert_overflow_is_counted", 29),
+    ("egress_alert_survives_full_ring", 29),
+    ("policy_alert_survives_full_queue", 29),
+    ("policy_deny_holds_in_full_ring", 29),
+    ("cred_system_by_lineage", 28),
+    ("egress_enforce_branch_is_gated", 27),
+    ("response_idle_fork_cost_reported", 27),
+    ("selfprot_untagged_recorded", 27),
+    ("av_holder_kill_reaches_every_mount", 26),
+    ("av_denied_file_opens_once_rules_are_readable", 25),
+    ("crash_loop_backs_off", 25),
+    // Five rounds of 600 processes. Estimate for the slower distros.
+    ("exec_burst_recorded_or_counted", 25),
+    ("net_tagged_connect_is_per_event", 25),
     ("policy_loads_past_map_capacity", 25),
-    ("net_tagged_connect_is_per_event", 21),
+    ("watchdog_resumes_frozen_daemon", 25),
 ];
 
 /// The weight of a scenario [`SLOW`] does not list: about the median.
-pub const DEFAULT_SECS: u32 = 8;
+pub const DEFAULT_SECS: u32 = 10;
 
 /// The shard-deal weight of the scenario called `name`.
 pub fn weight(name: &str) -> u32 {
