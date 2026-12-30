@@ -12,18 +12,19 @@
 //! untracked files (`scenarios/claims.rs` decides); a base that cannot be
 //! resolved, or any git failure, runs everything.
 //! `--shards N` gives each leg N instances `trueroot-<distro>-<tag>-s<k>`
-//! that run shard k of N of `all` at the same time (the guest's
-//! `--shard K/N`); the summary adds the shards' counts per leg.
+//! that share the scenarios of `all`: a VM that is free asks for the next one
+//! (the guest's `--shard queue`); the summary adds the shards' counts per leg.
 //! Instances stay on disk; delete them with
 //! `limactl delete -f trueroot-<distro>-<tag>`. Only instances carrying this
 //! worktree's tag are ever started, stopped or modified; untagged
 //! `trueroot-*` instances belong to older runs and are left alone.
 //! BPF is only ever loaded inside the guest, never on the host.
 
-use std::io::{BufRead, BufReader, Read};
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Output, Stdio};
+use std::process::{ChildStdin, Command, ExitStatus, Output, Stdio};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread::{self, sleep};
@@ -284,14 +285,14 @@ pub struct Plan {
     /// of units.
     pub jobs: usize,
     pub tag: String,
-    /// VMs per leg (`--shards`); each runs one shard of `all`.
+    /// VMs per leg (`--shards`), which share the scenarios of `all`.
     pub shards: usize,
     /// `--changed`: run only these scenario modules (guest `--modules`);
     /// `None` runs every module.
     pub modules: Option<Vec<&'static str>>,
 }
 
-/// One VM of a run: shard `shard` (1-based) of `leg`.
+/// One VM of a run: number `shard` (1-based) of `leg`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Unit<'a> {
     pub leg: &'a Leg,
@@ -329,7 +330,7 @@ impl Plan {
         }
     }
 
-    /// The guest command that runs `scenario` for `u`; `--shard K/N` only
+    /// The guest command that runs `scenario` for `u`; `--shard queue` only
     /// when sharded and `--modules` only under `--changed`, so a plain run
     /// sends exactly what it always has.
     pub fn guest_argv(&self, u: &Unit, scenario: &str) -> Vec<String> {
@@ -346,7 +347,7 @@ impl Plan {
         .to_vec();
         if self.shards > 1 {
             argv.push("--shard".to_owned());
-            argv.push(format!("{}/{}", u.shard, self.shards));
+            argv.push("queue".to_owned());
         }
         if let Some(modules) = &self.modules {
             argv.push("--modules".to_owned());
@@ -642,7 +643,22 @@ pub fn run(
         plan.jobs
     );
     let t0 = Instant::now();
-    let results = run_pool(&plan, |u| run_one(&plan, u, &bin_dir, scenario, keep, t0));
+    let queues: BTreeMap<&str, AtomicUsize> = plan
+        .legs
+        .iter()
+        .map(|l| (l.distro, AtomicUsize::new(0)))
+        .collect();
+    let results = run_pool(&plan, |u| {
+        run_one(
+            &plan,
+            u,
+            &queues[u.leg.distro],
+            &bin_dir,
+            scenario,
+            keep,
+            t0,
+        )
+    });
 
     let wall = t0.elapsed();
     println!(
@@ -821,6 +837,7 @@ fn summarize(results: &[LegResult], shards: usize) -> (String, bool) {
 fn run_one(
     plan: &Plan,
     u: &Unit,
+    queue: &AtomicUsize,
     bin_dir: &Path,
     scenario: &str,
     keep: bool,
@@ -833,7 +850,7 @@ fn run_one(
     sink.line(&format!("=== vmtest leg {label} ({inst})"));
     let mut code = None;
     let leg_run = catch_unwind(AssertUnwindSafe(|| {
-        run_leg(&sink, plan, u, &inst, bin_dir, scenario)
+        run_leg(&sink, plan, u, queue, &inst, bin_dir, scenario)
     }))
     .unwrap_or_else(|_| Err(anyhow::anyhow!("leg panicked")));
     match leg_run {
@@ -882,12 +899,13 @@ fn run_leg(
     sink: &Sink,
     plan: &Plan,
     u: &Unit,
+    queue: &AtomicUsize,
     inst: &str,
     bin_dir: &Path,
     scenario: &str,
 ) -> Result<i32> {
     stage(sink, u.leg, inst, bin_dir)?;
-    let status = run_logged(sink, guest(inst).args(plan.guest_argv(u, scenario)))
+    let status = run_queued(sink, guest(inst).args(plan.guest_argv(u, scenario)), queue)
         .context("running trueroot-vmtest in the guest")?;
     // A signal-killed ssh has no code; treat it as a failure.
     Ok(status.code().unwrap_or(1))
@@ -1119,22 +1137,58 @@ pub(crate) fn guest_ok(sink: &Sink, inst: &str, argv: &[&str]) -> Result<()> {
 
 /// Runs `cmd` with stdout and stderr piped line by line into `sink`.
 pub(crate) fn run_logged(sink: &Sink, cmd: &mut Command) -> Result<ExitStatus> {
+    run_piped(sink, cmd.stdin(Stdio::null()), |_| |_: &str| false)
+}
+
+/// What a guest prints when it is free (`NEXT` in `trueroot-vmtest`'s
+/// `scenarios`, which says what the answer means).
+const NEXT: &str = "vmtest: next?";
+
+/// [`run_logged`] for the guest's run: each [`NEXT`] is answered with the next
+/// number of `queue`, which the VMs of a leg share. A number goes to one VM
+/// only, and a VM that ends well was told a number past the last scenario, so
+/// when all of them end well every scenario ran, once. One that dies with a
+/// number in hand ends badly, which fails the leg.
+fn run_queued(sink: &Sink, cmd: &mut Command, queue: &AtomicUsize) -> Result<ExitStatus> {
+    run_piped(sink, cmd.stdin(Stdio::piped()), |stdin| {
+        let mut stdin = stdin.expect("stdin is piped");
+        move |line: &str| {
+            let asked = line == NEXT;
+            if asked {
+                // A guest that is gone cannot read it; its exit status says so.
+                let _ = writeln!(stdin, "{}", queue.fetch_add(1, Ordering::SeqCst));
+            }
+            asked
+        }
+    })
+}
+
+/// Runs `cmd` with stdout and stderr piped line by line into `sink`, except
+/// the lines of stdout that `answer`, made from the child's stdin, takes.
+fn run_piped<A: FnMut(&str) -> bool + Send>(
+    sink: &Sink,
+    cmd: &mut Command,
+    answer: impl FnOnce(Option<ChildStdin>) -> A,
+) -> Result<ExitStatus> {
     let mut child = cmd
-        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .context("spawning limactl (is it on PATH? use `nix develop`)")?;
     let out = child.stdout.take().expect("stdout is piped");
     let err = child.stderr.take().expect("stderr is piped");
-    fn pump(r: impl Read, sink: &Sink) {
+    let mut answer = answer(child.stdin.take());
+    fn pump(r: impl Read, sink: &Sink, mut taken: impl FnMut(&str) -> bool) {
         for l in BufReader::new(r).split(b'\n').map_while(|l| l.ok()) {
-            sink.line(&String::from_utf8_lossy(&l));
+            let line = String::from_utf8_lossy(&l);
+            if !taken(&line) {
+                sink.line(&line);
+            }
         }
     }
     thread::scope(|s| {
-        s.spawn(|| pump(out, sink));
-        s.spawn(|| pump(err, sink));
+        s.spawn(move || pump(out, sink, &mut answer));
+        s.spawn(|| pump(err, sink, |_| false));
     });
     child.wait().context("waiting for limactl")
 }
@@ -1625,6 +1679,48 @@ mod tests {
         );
     }
 
+    /// Two stand-ins for guests: each runs what it is told, ends at a number
+    /// past 6, and stops early after `$1` scenarios when that is given.
+    #[test]
+    fn the_vms_of_a_leg_share_its_queue() {
+        let guest = |stop_after: &str| {
+            let mut sh = Command::new("sh");
+            sh.args(["-c", GUEST, "sh", stop_after]);
+            sh
+        };
+        const GUEST: &str = r#"n=0
+            while :; do
+              [ "$n" != "$1" ] || exit 3
+              echo 'vmtest: next?'
+              read -r i || exit 2
+              [ "$i" -lt 6 ] || exit 0
+              echo "ok s$i"; n=$((n + 1)); sleep 0.05
+            done"#;
+        let queue = AtomicUsize::new(0);
+        let run = |stop_after: &str| {
+            let sink = Sink::new(false);
+            let status = run_queued(&sink, &mut guest(stop_after), &queue).unwrap();
+            (status.code(), sink.into_log())
+        };
+        let (a, b) = thread::scope(|s| {
+            let a = s.spawn(|| run(""));
+            let b = run("");
+            (a.join().unwrap(), b)
+        });
+        assert_eq!((a.0, b.0), (Some(0), Some(0)));
+        let mut ran: Vec<&str> = a.1.lines().chain(b.1.lines()).collect();
+        ran.sort_unstable();
+        // Every scenario once, and no request in the log.
+        assert_eq!(ran, ["ok s0", "ok s1", "ok s2", "ok s3", "ok s4", "ok s5"]);
+        assert!(a.1.contains("ok") && b.1.contains("ok"), "one did it all");
+
+        // One dies: the other goes on, and the leg has a guest that failed.
+        queue.store(0, Ordering::SeqCst);
+        assert_eq!(run("2").0, Some(3));
+        let (code, log) = run("");
+        assert_eq!((code, log.lines().count()), (Some(0), 4), "{log}");
+    }
+
     #[test]
     fn a_sharded_leg_runs_each_shard_on_its_own_instance() {
         let p = plan("debian12,alma9", "all", 1, 2, "wt1").unwrap();
@@ -1648,7 +1744,7 @@ mod tests {
                 "--distro",
                 "debian12",
                 "--shard",
-                "2/2"
+                "queue"
             ])
         );
     }
@@ -2180,7 +2276,7 @@ mod tests {
                 "--distro",
                 "debian12",
                 "--shard",
-                "2/2",
+                "queue",
                 "--modules",
                 "av,fim"
             ])

@@ -4,11 +4,11 @@
 //! or, when it does not apply to the leg, `skip <name>`. A run ends with
 //! `vmtest <distro>: N passed, M failed`, and `, K skipped` if any were.
 
-use std::io::Write;
+use std::io::{BufRead, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::Duration;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 
 use crate::ctx::Ctx;
 
@@ -206,7 +206,8 @@ pub fn shard<'a>(scenarios: &'a [Scenario], distro: &str, s: Shard) -> Vec<&'a S
 /// Scenarios that take well over [`DEFAULT_SECS`]: seconds, the most any
 /// leg took on main run 46859849481 (debian12, ubuntu2404, alma9) or, for
 /// `fim_offline_change_reported_at_start`, fedora on run 46821373933. Only
-/// the shard deal reads these; a stale value costs balance, not coverage.
+/// the shard deal and [`queue_order`] read these; a stale value costs
+/// balance, not coverage.
 pub const SLOW: &[(&str, u32)] = &[
     // 360,000 execs at 1,000 a second: 363 s on fedora, run 51166063954.
     ("av_exec_load_anon_bounded", 363),
@@ -278,6 +279,21 @@ fn deal<'a>(
         .collect()
 }
 
+/// What a guest prints when it is free, on a line of its own, to be told by
+/// the host which scenario of [`queue_order`] to run (`--shard queue`): the
+/// answer is a line with a number. `xtask/src/vmtest.rs` has the same text.
+pub const NEXT: &str = "vmtest: next?";
+
+/// The order in which the VMs of a leg take the scenarios: the heaviest
+/// first, so that a long one never starts last, and those that do not apply
+/// to `distro` at the end. Every VM of a leg runs the same binary, so a number
+/// means the same scenario in each.
+fn queue_order<'a>(scenarios: &'a [Scenario], distro: &str) -> Vec<&'a Scenario> {
+    let mut order: Vec<&Scenario> = scenarios.iter().collect();
+    order.sort_by_key(|s| (!s.applies_to(distro), std::cmp::Reverse(weight(s.name))));
+    order
+}
+
 /// Runs the scenario called `name` (or every scenario for `all`) on
 /// `ctx.distro`, writing one line per scenario and the summary to `out`.
 /// Returns the number of failures. Unknown scenario or distro names are
@@ -315,12 +331,63 @@ pub fn run_shard(
     out: &mut impl Write,
     clock: &mut dyn FnMut() -> Duration,
 ) -> Result<usize> {
+    if name != "all" && shard_of != Shard::WHOLE {
+        bail!("--shard needs scenario all, not {name:?}");
+    }
+    let scenarios = chosen(groups, name, modules, ctx)?;
+    let selected: Vec<&Scenario> = if name == "all" {
+        shard(&scenarios, &ctx.distro, shard_of)
+    } else {
+        scenarios.iter().filter(|s| s.name == name).collect()
+    };
+    if selected.is_empty() && name != "all" {
+        let known: Vec<_> = scenarios.iter().map(|s| s.name).collect();
+        bail!("unknown scenario {name:?}; expected one of {known:?} or all");
+    }
+    let mut selected = selected.into_iter();
+    run_each(&mut |_| Ok(selected.next()), ctx, out, clock)
+}
+
+/// [`run_shard`] of `all` where the host deals while the leg runs: before each
+/// scenario it asks on `out` ([`NEXT`]) and reads a number from `answers`, and
+/// one past the end of [`queue_order`] ends the run. The host gives each number
+/// once, so when every VM of a leg has ended well, every scenario ran once.
+/// Without an answer the run is an error, never a short one that passes.
+pub fn run_queue(
+    groups: &[(&str, &[Scenario])],
+    modules: Option<&[&str]>,
+    ctx: &Ctx,
+    out: &mut impl Write,
+    answers: &mut impl BufRead,
+    clock: &mut dyn FnMut() -> Duration,
+) -> Result<usize> {
+    let scenarios = chosen(groups, "all", modules, ctx)?;
+    let order = queue_order(&scenarios, &ctx.distro);
+    let mut next = |out: &mut dyn Write| {
+        writeln!(out, "{NEXT}")?;
+        out.flush()?;
+        let mut line = String::new();
+        answers.read_line(&mut line)?;
+        let i: usize = line
+            .trim_end()
+            .parse()
+            .with_context(|| format!("the host's answer is not a number: {line:?}"))?;
+        Ok(order.get(i).copied())
+    };
+    run_each(&mut next, ctx, out, clock)
+}
+
+/// The scenarios that a run of `name` picks from: those of `modules`, without
+/// [`BY_NAME_ONLY`] for `all`.
+fn chosen(
+    groups: &[(&str, &[Scenario])],
+    name: &str,
+    modules: Option<&[&str]>,
+    ctx: &Ctx,
+) -> Result<Vec<Scenario>> {
     let distro = ctx.distro.as_str();
     if !LEGS.contains(&distro) && distro != NIXOS {
         bail!("unknown distro {distro:?}; expected one of {LEGS:?} or {NIXOS:?}");
-    }
-    if name != "all" && shard_of != Shard::WHOLE {
-        bail!("--shard needs scenario all, not {name:?}");
     }
     if name != "all" && modules.is_some() {
         bail!("--modules needs scenario all, not {name:?}");
@@ -333,23 +400,24 @@ pub fn run_shard(
         let known: Vec<_> = groups.iter().map(|(g, _)| *g).collect();
         bail!("unknown module {bad:?}; expected one of {known:?}");
     }
-    let scenarios: Vec<Scenario> = groups
+    Ok(groups
         .iter()
         .filter(|(g, _)| modules.is_none_or(|m| m.contains(g)))
         .flat_map(|(_, s)| s.iter().copied())
         .filter(|s| name != "all" || !BY_NAME_ONLY.contains(&s.name))
-        .collect();
-    let selected: Vec<&Scenario> = if name == "all" {
-        shard(&scenarios, distro, shard_of)
-    } else {
-        scenarios.iter().filter(|s| s.name == name).collect()
-    };
-    if selected.is_empty() && name != "all" {
-        let known: Vec<_> = scenarios.iter().map(|s| s.name).collect();
-        bail!("unknown scenario {name:?}; expected one of {known:?} or all");
-    }
+        .collect())
+}
+
+/// Runs what `next` gives until it gives none, and writes the summary.
+fn run_each<'a>(
+    next: &mut dyn FnMut(&mut dyn Write) -> Result<Option<&'a Scenario>>,
+    ctx: &Ctx,
+    out: &mut impl Write,
+    clock: &mut dyn FnMut() -> Duration,
+) -> Result<usize> {
+    let distro = ctx.distro.as_str();
     let (mut passed, mut failed, mut skipped) = (0, 0, 0);
-    for s in selected {
+    while let Some(s) = next(out)? {
         if !s.applies_to(distro) {
             skipped += 1;
             writeln!(out, "skip {}", s.name)?;
@@ -834,6 +902,58 @@ mod tests {
             name,
             distros: &[],
             run: ok,
+        }
+    }
+
+    /// The VMs of a leg one after another, each with these answers.
+    fn run_queue_to_string(distro: &str, answers: &str) -> (Result<usize>, String) {
+        let fx = fixtures();
+        let mut out = Vec::new();
+        let r = run_queue(
+            &[("fx", &fx)],
+            None,
+            &Ctx::new(distro),
+            &mut out,
+            &mut answers.as_bytes(),
+            &mut || Duration::ZERO,
+        );
+        (r, String::from_utf8(out).unwrap())
+    }
+
+    #[test]
+    fn a_guest_runs_what_the_host_deals_it() {
+        let (r, out) = run_queue_to_string("fedora", "3\n0\n4\n");
+        assert_eq!(r.unwrap(), 1);
+        assert_eq!(
+            out,
+            "vmtest: next?\nFAIL d_panics (0 ms): panicked: daemon binary missing\n\
+             vmtest: next?\nok a_ok (0 ms)\nvmtest: next?\n\
+             vmtest fedora: 1 passed, 1 failed\n"
+        );
+        // Nothing was left for it.
+        let (r, out) = run_queue_to_string("fedora", "9\n");
+        assert_eq!(r.unwrap(), 0);
+        assert_eq!(out, "vmtest: next?\nvmtest fedora: 0 passed, 0 failed\n");
+    }
+
+    #[test]
+    fn a_guest_without_an_answer_does_not_pass() {
+        for answers in ["", "0\n", "0\n\n", "one\n", "-1\n"] {
+            let (r, _) = run_queue_to_string("fedora", answers);
+            assert!(r.is_err(), "{answers:?}");
+        }
+    }
+
+    #[test]
+    fn the_queue_holds_every_scenario_once_heaviest_first_and_skips_last() {
+        let all = all();
+        for distro in LEGS {
+            let order = queue_order(&all, distro);
+            let names: std::collections::BTreeSet<_> = order.iter().map(|s| s.name).collect();
+            assert_eq!((order.len(), names.len()), (all.len(), all.len()));
+            let applies = order.iter().filter(|s| s.applies_to(distro)).count();
+            assert!(order[..applies].iter().all(|s| s.applies_to(distro)));
+            assert!(order[..applies].is_sorted_by_key(|s| std::cmp::Reverse(weight(s.name))));
         }
     }
 
