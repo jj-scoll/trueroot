@@ -23,14 +23,16 @@ CREATE TABLE IF NOT EXISTS processes (
 ) WITHOUT ROWID;
 
 -- `kind` is `event.action` (exec, exit, policy_match, coverage).
+-- Not WITHOUT ROWID: there SQLite moves what a row has over 1,002 bytes to an
+-- overflow page of its own, and events are often longer than that.
 CREATE TABLE IF NOT EXISTS events (
-    event_id  TEXT PRIMARY KEY,
+    event_id  TEXT PRIMARY KEY NOT NULL,
     ts        INTEGER NOT NULL,
     entity_id TEXT,
     kind      TEXT NOT NULL,
     rule_id   TEXT,
     json      TEXT NOT NULL
-) WITHOUT ROWID;
+);
 
 -- A new file also gets `events_alert`, a partial index; see `open_day`.
 CREATE INDEX IF NOT EXISTS events_ts ON events (ts);
