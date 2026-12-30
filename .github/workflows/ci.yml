@@ -393,7 +393,11 @@ jobs:
       # on every leg, fast-feedback Task 8.
       # 12 on an EC2 box (32 vCPU, 61 GiB): 48 GiB of VMs, and each VM
       # averages half a core, so 48 vCPUs overcommit safely.
-      SHARDS: ${{ needs.launch.result == 'success' && '12' || '3' }}
+      # 24 for ubuntu2404, the one leg measured with it (30 Dec, a box to
+      # itself): all scenarios took 279 s with 24 VMs and 472 s with 12. The
+      # VMs held 34 GiB of memory at most, 25 GiB stayed free. On the
+      # disk a VM takes 1 GiB, 2 at most, of the box's 100.
+      SHARDS: ${{ needs.launch.result == 'success' && (matrix.distro == 'ubuntu2404' && '24' || '12') || '3' }}
     strategy:
       fail-fast: false
       matrix:
