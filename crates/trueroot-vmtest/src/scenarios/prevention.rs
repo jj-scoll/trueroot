@@ -5530,7 +5530,7 @@ fn boot_assess_fallback(ctx: &Ctx) -> Result<()> {
 // ---------------------------------------------------------------------
 // W1 Task 13: `trueroot enable-bpf-lsm`.
 
-const LSM_DROP_IN: &str = "/etc/default/grub.d/99-trueroot-lsm.cfg";
+pub(super) const LSM_DROP_IN: &str = "/etc/default/grub.d/99-trueroot-lsm.cfg";
 const LSM_MARKER: &str = "# written by trueroot enable-bpf-lsm";
 const GRUB_CFG: &str = "/boot/grub/grub.cfg";
 /// The image's list, saved by provisioning before it enabled BPF-LSM.

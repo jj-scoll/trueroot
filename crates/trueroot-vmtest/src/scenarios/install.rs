@@ -16,6 +16,7 @@ use trueroot::policy_maps::SHIPPED;
 
 use super::loader::{fresh, settle};
 use super::policy::POLICY_DIR;
+use super::prevention::LSM_DROP_IN;
 use super::{LEGS, Scenario, T2_LEGS};
 use crate::ctx::{CONFIG_PATH, Ctx, PIN_ROOT, TRUEROOT_BIN, wait_until, write_file};
 
@@ -99,9 +100,12 @@ level: low
 ";
 
 /// Keeps the harness's `trueroot` aside while the scripts own its path, and
-/// puts it back however the scenario ends.
+/// puts it back however the scenario ends. So it does with the file that the
+/// VM got BPF-LSM from, which `uninstall.sh` removes: `enable_bpf_lsm_ubuntu`
+/// may come later in the same VM.
 pub(super) struct Harness {
     pub(super) kept: PathBuf,
+    lsm_drop_in: Option<Vec<u8>>,
 }
 
 impl Harness {
@@ -111,7 +115,8 @@ impl Harness {
         let kept = Path::new(WORK).join("harness-trueroot");
         fs::copy(TRUEROOT_BIN, &kept).context("copying the harness binary")?;
         fs::remove_file(TRUEROOT_BIN)?;
-        Ok(Self { kept })
+        let lsm_drop_in = fs::read(LSM_DROP_IN).ok();
+        Ok(Self { kept, lsm_drop_in })
     }
 }
 
@@ -122,6 +127,11 @@ impl Drop for Harness {
             .output();
         if let Err(e) = fs::copy(&self.kept, TRUEROOT_BIN) {
             eprintln!("restoring {TRUEROOT_BIN}: {e}");
+        }
+        if let Some(text) = &self.lsm_drop_in
+            && let Err(e) = fs::write(LSM_DROP_IN, text)
+        {
+            eprintln!("restoring {LSM_DROP_IN}: {e}");
         }
         let _ = fs::remove_file(CONFIG_PATH);
         for dir in LEFT_BY_PROFILE.iter().chain(&[POLICY_DIR]) {
