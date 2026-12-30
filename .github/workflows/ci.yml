@@ -417,6 +417,18 @@ jobs:
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
+      # TEMPORARY, for the first runs only: what 24 VMs need of a fresh box.
+      # Columns: time, MiB of memory free, MiB of disk used, VMs, load.
+      - name: TEMPORARY memory and disk, start
+        run: |
+          cat > "$RUNNER_TEMP/watch.sh" << 'EOF'
+          while sleep 2; do
+            echo "$(date -u +%T) $(awk '/^MemAvailable/ { print int($2 / 1024) }' /proc/meminfo)" \
+              "$(df -m --output=used / | tail -n 1 | tr -d ' ') $(pgrep -c qemu-system) $(cut -d ' ' -f 1 /proc/loadavg)"
+          done
+          EOF
+          setsid nohup bash "$RUNNER_TEMP/watch.sh" > "$RUNNER_TEMP/watch.txt" 2> /dev/null < /dev/null &
+          echo $! > "$RUNNER_TEMP/watch.pid"
       - id: boot
         name: boot the VMs
         if: inputs.scenarios == ''
@@ -460,6 +472,14 @@ jobs:
           # shellcheck disable=SC2086
           nix shell --inputs-from . nixpkgs#lima nixpkgs#qemu -c \
             target/vm/xtask vmtest --distro "${{ matrix.distro }}" --scenario all --shards "$SHARDS" $CHANGED $HOLD --prebuilt target/vm
+      - name: TEMPORARY memory and disk, result
+        if: always()
+        run: |
+          kill "$(cat "$RUNNER_TEMP/watch.pid")" || true
+          nproc; free -m
+          awk 'NR == 1 { least = $2; first = $3 } { if ($2 < least) least = $2; if ($3 > most) most = $3; if ($4 > vms) { vms = $4; at = $1 } if ($5 > load) load = $5 }
+            END { print "least memory free", least, "MiB, disk", first, "to", most, "MiB,", vms, "VMs from", at ", highest load", load }' "$RUNNER_TEMP/watch.txt"
+          awk 'NR % 5 == 1' "$RUNNER_TEMP/watch.txt"
       # Targeted repeat (workflow_dispatch with `scenarios`): each repetition
       # gets its own freshly created VM (TRUEROOT_VM_TAG=rep<i>, so its own
       # Lima instance: one boot, a clean daemon and state dir) in which the
