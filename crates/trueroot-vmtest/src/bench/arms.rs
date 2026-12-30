@@ -25,7 +25,7 @@ use super::runner::{ArmDriver, Snapshot};
 use super::workloads::nixos;
 use crate::ctx::{Ctx, DaemonGuard};
 use crate::scenarios::T1_LEGS;
-use crate::scenarios::loader::{READY, fresh};
+use crate::scenarios::loader::{READY, fresh, settle};
 
 /// `(name, daemon, config, udpout)`. The one place a workstream adds an arm.
 pub const ARMS: &[(&str, bool, &str, bool)] = &[
@@ -49,9 +49,6 @@ const RESERVED: &[&str] = &["enforce"];
 /// The daemon's default `state_dir/policy/active.toml`.
 const ACTIVE_POLICY: &str = "/var/lib/trueroot/policy/active.toml";
 
-/// After the last link to a program goes, the kernel frees it after an RCU
-/// grace period, so a count can lag the unpin briefly.
-const SETTLE: Duration = Duration::from_secs(5);
 /// A heartbeat is 1 s; two of them, with headroom for a loaded guest.
 const HEARTBEATS: Duration = Duration::from_secs(15);
 const POLL: Duration = Duration::from_millis(50);
@@ -109,19 +106,12 @@ fn stat_alive(stat: &str) -> bool {
     !matches!(state, None | Some("Z" | "X"))
 }
 
-/// Polls `trueroot_prog_count()` down to zero for [`SETTLE`]; `Err` is the
-/// `off_arm_programs:<n>` reason.
+/// Waits until no trueroot program is loaded, for as long as they go
+/// ([`settle`]); `Err` is the `off_arm_programs:<n>` reason.
 pub(crate) fn wait_no_programs(ctx: &Ctx) -> Result<(), String> {
-    let deadline = Instant::now() + SETTLE;
-    loop {
-        let n = ctx.trueroot_prog_count();
-        if n == 0 {
-            return Ok(());
-        }
-        if Instant::now() >= deadline {
-            return Err(format!("off_arm_programs:{n}"));
-        }
-        sleep(POLL);
+    match settle(ctx, |n| n == 0) {
+        0 => Ok(()),
+        n => Err(format!("off_arm_programs:{n}")),
     }
 }
 

@@ -85,13 +85,15 @@ outlive its test. Only the rows for later work packages (W2, W5) may say
 ## Notes
 
 **Agent OOM.** `agent_oom_same_as_crash` runs the daemon in a transient
-systemd unit with `MemoryMax=128M` and the test-only `--test-alloc-balloon`
+systemd unit with `MemoryMax=256M` and the test-only `--test-alloc-balloon`
 flag (in the VM test build only, the `vm-tests` feature), which makes the
 daemon allocate memory until the cgroup's OOM killer ends it. A memcg OOM
 kill is a SIGKILL, so the outcome is
 the crash row's. On a host with `vm.panic_on_oom=2` (the NixOS test VM sets it)
 even a cgroup-confined OOM panics the kernel, so the scenario sets it to 1 while
-it runs and restores it afterwards.
+it runs and restores it afterwards. The scenario reads the program file before
+the start, so that the file's pages do not count towards the unit and the
+balloon is what reaches the cap.
 
 **Memory cap.** The shipped units set `MemoryMax=1G` (provisional until a
 7-day soak). Page cache counts towards it and is reclaimed first. At the cap
