@@ -11,8 +11,8 @@
 //! The rows wait for the ring reader first ([`deliver`]).
 //!
 //! The same thread sweeps the DNS maps once per window ([`DnsSweep`]):
-//! `DNS_LEARNED` rows past their expiry and `DNS_SOCK` rows not sent
-//! from for two windows.
+//! `DNS_LEARNED` rows past their expiry and the `DNS_SOCK` rows that an
+//! earlier release left.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -24,10 +24,13 @@ use std::path::Path;
 
 use aya::maps::{HashMap, Map, MapData};
 use trueroot_common::maps;
-use trueroot_common::net::{DnsKey, DnsSockVal, DnsVal, FlowKey, FlowVal, RawNetConn, op};
+use trueroot_common::net::{
+    DnsKey, DnsSockVal, DnsVal, FlowKey, FlowVal, RawNetConn, netns_id, op,
+};
 use trueroot_common::{EventHeader, KIND_NET_CONN, RAW_VERSION, SessionRef, TaskLineage};
 
 use crate::clock::{Clock, SystemClock};
+use crate::net_names::Inherited;
 
 /// How long drained rows wait for the ring reader. It is behind by its poll
 /// interval, 0.1 s, unless the host makes records faster than it reads them.
@@ -155,12 +158,12 @@ pub fn expired(v: &DnsVal, now_boot_ns: u64) -> bool {
     v.expires_ns < now_boot_ns
 }
 
-/// Whether a query socket was last sent from more than two windows ago.
-pub fn sock_stale(v: &DnsSockVal, now_boot_ns: u64, window: Duration) -> bool {
-    let limit = u64::try_from(window.as_nanos())
-        .unwrap_or(u64::MAX)
-        .saturating_mul(2);
-    now_boot_ns.saturating_sub(v.last_ns) > limit
+/// Whether a `DNS_SOCK` key is the plain socket cookie of 0.1.0-rc.4 and
+/// before. Nothing reads those rows, and they take the room of new ones. The
+/// others stay until a new one replaces them: a long-lived socket needs its
+/// row, and `DNS_SOCK_FULL` is told from `DNS_NO_QUERY` by it.
+pub fn sock_old(key: u64) -> bool {
+    key >> 63 == 0
 }
 
 /// The pinned `DNS_LEARNED` and `DNS_SOCK`, for the sweep.
@@ -183,8 +186,8 @@ impl DnsSweep {
         })
     }
 
-    /// Deletes what [`expired`] and [`sock_stale`] name.
-    fn sweep(&mut self, window: Duration) {
+    /// Deletes what [`expired`] and [`sock_old`] name.
+    fn sweep(&mut self) {
         let Some(now) = SystemClock.boot_ns() else {
             return;
         };
@@ -198,21 +201,29 @@ impl DnsSweep {
         for k in old {
             let _ = self.learned.remove(&k);
         }
-        let stale: Vec<u64> = self
-            .socks
-            .iter()
-            .filter_map(Result::ok)
-            .filter(|(_, v)| sock_stale(v, now, window))
-            .map(|(k, _)| k)
-            .collect();
-        for k in stale {
+        let keys = self.socks.keys().filter_map(Result::ok);
+        let old: Vec<u64> = keys.filter(|k| sock_old(*k)).collect();
+        for k in old {
             let _ = self.socks.remove(&k);
         }
     }
 }
 
-/// Starts the `trueroot-net` thread: one drain, and one sweep of `dns`,
-/// per `window` until `stop`. `ring_read_ns` is the ring reader's
+/// The addresses in the pinned `DNS_LEARNED`, each with the [`netns_id`] of
+/// the sockets that asked: what the daemon before this one left there. The
+/// kernel sends no record for a pair the map holds.
+pub fn learned_addrs(maps_dir: &Path) -> std::io::Result<Inherited> {
+    let learned = DnsSweep::open(maps_dir)?.learned;
+    let mut all = Inherited::new();
+    for (k, v) in learned.iter().filter_map(Result::ok) {
+        let netns = netns_id(v.q_session._pad);
+        all.entry(k.addr).or_default().insert(netns);
+    }
+    Ok(all)
+}
+
+/// Starts the `trueroot-net` thread: one sweep of `dns` at once, then a
+/// drain and a sweep per `window` until `stop`. `ring_read_ns` is the ring reader's
 /// (`RingCounters::read_ns`).
 pub fn spawn_drain(
     mut flows: HashMap<MapData, FlowKey, FlowVal>,
@@ -226,6 +237,9 @@ pub fn spawn_drain(
         .name("trueroot-net".into())
         .spawn(move || {
             while !stop.load(Ordering::Relaxed) {
+                if let Some(d) = dns.as_mut() {
+                    d.sweep();
+                }
                 let began = Instant::now();
                 while !stop.load(Ordering::Relaxed) && began.elapsed() < window {
                     sleep(Duration::from_millis(50));
@@ -235,9 +249,6 @@ pub fn spawn_drain(
                 }
                 let rows = drain(&mut flows);
                 deliver(rows, &raw, &ring_read_ns, RING_WAIT_MAX, &stop);
-                if let Some(d) = dns.as_mut() {
-                    d.sweep(window);
-                }
             }
         })
 }
@@ -246,31 +257,21 @@ pub fn spawn_drain(
 mod tests {
     use super::*;
     use crate::decode::{RawEvent, decode};
-    use trueroot_common::net::v4_mapped;
+    use trueroot_common::net::{DnsHashKey, sock_row, v4_mapped};
     use trueroot_common::tags;
 
     #[test]
     fn sweep_rules() {
-        let session = NO_SESSION;
         let learned = DnsVal {
             expires_ns: 1_000,
             q_tgid: 1,
             q_tags: 0,
-            q_session: session,
+            q_session: NO_SESSION,
         };
         assert!(!expired(&learned, 1_000));
         assert!(expired(&learned, 1_001));
-        let sock = DnsSockVal {
-            tgid: 1,
-            tags: 0,
-            session,
-            last_ns: 10_000_000_000,
-        };
-        let window = Duration::from_secs(1);
-        assert!(!sock_stale(&sock, 12_000_000_000, window));
-        assert!(sock_stale(&sock, 12_000_000_001, window));
-        // A send stamped after `now` (two clock reads) is not stale.
-        assert!(!sock_stale(&sock, 1, window));
+        let key = DnsHashKey { k0: 1, k1: 2 };
+        assert!(sock_old(4097) && !sock_old(sock_row(4097, &key)));
     }
 
     /// Delivers one row. The ring reader has read up to just before that, and

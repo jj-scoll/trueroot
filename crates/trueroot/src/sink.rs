@@ -146,7 +146,7 @@ struct OpenChunk {
 /// is accepted only if it is a regular file owned by the daemon's euid, and
 /// is `fchmod`ed to `0600`. It is opened `O_NOFOLLOW | O_NONBLOCK`, so a
 /// symlink or a FIFO planted at a chunk's name is an error, not a redirect or
-/// a hang. The directory is prepared with `secure::ensure_dir`, which refuses
+/// a hang. The directory is prepared with `secure::ensure_unlisted_dir`, which refuses
 /// a symlink or a directory owned by someone else.
 ///
 /// **Closed state.** [`EcsSink::new`] never fails. If the directory or a
@@ -297,7 +297,7 @@ impl EcsSink {
     /// Prepares the directory, opens today's chunk and sweeps; closes the
     /// sink on failure.
     fn open_dir(&mut self) {
-        if let Err(e) = crate::secure::ensure_dir(&self.dir, self.owner) {
+        if let Err(e) = crate::secure::ensure_unlisted_dir(&self.dir, self.owner) {
             self.close(format!("preparing {}: {e}", self.dir.display()));
             return;
         }

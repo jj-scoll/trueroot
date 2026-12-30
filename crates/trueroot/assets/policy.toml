@@ -1266,7 +1266,8 @@ mode = "audit"
 
 # Egress (W4): a package install may reach the registries on 443 and any
 # loopback port; every other destination is an audit egress_match. The name
-# list is tuned during K-EG-1 (docs/spikes/k-net.md).
+# list is tuned during K-EG-1 (docs/spikes/k-net.md). A connect to 0.0.0.0 or
+# :: goes to loopback: the kernel puts the address in after the check.
 [[dest_set]]
 id = "registries"
 names = ["pypi.org", "files.pythonhosted.org", "registry.npmjs.org", "crates.io", "static.crates.io",
@@ -1276,7 +1277,7 @@ ports = [443]
 
 [[dest_set]]
 id = "loopback"
-cidrs = ["127.0.0.0/8", "::1/128"]
+cidrs = ["127.0.0.0/8", "::1/128", "0.0.0.0/32", "::/128"]
 any_port = true
 
 [[egress]]

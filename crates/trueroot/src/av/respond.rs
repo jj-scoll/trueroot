@@ -1,7 +1,8 @@
 //! W2 Task 16: what happens after a scan matched (or an operator ran
 //! `trueroot quarantine add`): deny entry, then holder kill, then
-//! quarantine, in that order, or an alert only. A deny table with no room
-//! costs the entry, not the kill or the quarantine.
+//! quarantine, then a second holder kill for what started meanwhile, in that
+//! order, or an alert only. A deny table with no room costs the entry, not the
+//! kill or the quarantine.
 
 use std::fs::{File, Metadata};
 use std::io;
@@ -14,7 +15,7 @@ use trueroot_common::InodeKey;
 use trueroot_events::{EntityId, Rule};
 
 use crate::av::cache::Cookie;
-use crate::av::holders::KillOutcome;
+use crate::av::holders::{KillOutcome, Never};
 use crate::av::kernel::DenyMap;
 use crate::av::quarantine::{
     AllowList, KnownBad, QuarantineStore, RemoveError, Sidecar, remove_name,
@@ -64,7 +65,7 @@ pub struct MatchCtx<'a> {
     pub rule_ref: u32,
     pub rules_epoch: u64,
     pub chain: &'a [EntityId],
-    pub never: &'a [u32],
+    pub never: &'a Never,
     /// The running trueroot binary, when it could be resolved. A match on
     /// it is an alert only, always.
     pub own: Option<&'a OwnExe>,
@@ -118,7 +119,7 @@ pub fn respond(
     bad: &mut KnownBad,
 ) -> Outcome {
     respond_with(m, cfg, deny, q, allow, bad, &mut |key, never| {
-        crate::av::holders::kill_holders(key, never, 5)
+        crate::av::holders::kill_holders(m.scan_fd, key, never, 5)
     })
 }
 
@@ -130,7 +131,7 @@ pub fn respond_with(
     q: &QuarantineStore,
     allow: &AllowList,
     bad: &mut KnownBad,
-    kill: &mut dyn FnMut(InodeKey, &[u32]) -> KillOutcome,
+    kill: &mut dyn FnMut(InodeKey, &Never) -> KillOutcome,
 ) -> Outcome {
     // 1. An allowed hash: drop any entry for it and nothing else.
     if allow.contains(m.sha256) {
@@ -191,21 +192,20 @@ pub fn respond_with(
     //    ended above, so this is a file that has its key and failed the
     //    identity test, and it gets the rest of the normal response.
     let mut deny_error = write_entry(m, deny, m.cookie).err();
-    // 5. The holders.
+    // 5. The holders. Those that were not decided or not killed are a failure:
+    //    the file may still run.
     let killed = kill(m.key, m.never);
+    let mut undecided = killed.undecided;
     let mut out = Outcome {
         killed_pids: killed.killed,
-        holders_remaining: u32::try_from(killed.remaining.len()).unwrap_or(u32::MAX),
+        holders_remaining: count(&killed.remaining),
         ..Outcome::of(Action::Quarantined)
     };
     let failed_with =
         |mut out: Outcome, bad: &mut KnownBad, deny_error: Option<String>, err: String| {
             known_bad_add(bad, m.path, m.sha256);
             out.action = Action::QuarantineFailed;
-            out.quarantine_error = Some(match deny_error {
-                Some(d) => format!("{d}; {err}"),
-                None => err,
-            });
+            out.quarantine_error = joined([deny_error, Some(err), undecided.clone()]);
             out.failed = true;
             out
         };
@@ -243,25 +243,40 @@ pub fn respond_with(
             return failed_with(out, bad, deny_error, format!("name removal: {e}"));
         }
     }
-    // 8. Done.
+    // 8. The holders again: until the name was gone a supervisor could start
+    //    the program anew, which nothing refuses without an entry (a full
+    //    table, `trueroot quarantine add`). The entry is made to match first,
+    //    for the file's other names. What the first search left is found
+    //    again if it still holds the file, so this answer replaces that one.
+    let refreshed = refresh_entry(m, deny, &now);
+    let again = kill(m.key, m.never);
+    out.killed_pids.extend(again.killed);
+    out.holders_remaining = count(&again.remaining);
+    undecided = again.undecided;
+    // 9. Done.
     known_bad_remove(bad, m.path);
-    if out.holders_remaining > 0 {
-        out.failed = true;
-    }
-    if out.holders_remaining > 0 || !no_name_left {
-        // Another name, or a holder that would not die, still has the
-        // file (or its link count could not be read): the entry stays.
-        if let Err(r) = refresh_entry(m, deny, &now) {
+    let held = out.holders_remaining > 0 || undecided.is_some();
+    if held || !no_name_left {
+        // Another name, or a process that holds or may hold it, still has
+        // the file (or its link count could not be read): the entry stays.
+        if let Err(r) = refreshed {
             deny_error.get_or_insert(r);
         }
     } else if let Err(e) = deny.remove(m.key) {
         log::warn!("av: removing the deny entry of {}: {e}", m.path.display());
     }
-    if let Some(e) = deny_error {
-        out.failed = true;
-        out.quarantine_error = Some(e);
-    }
+    out.quarantine_error = joined([deny_error, undecided]);
+    out.failed = held || out.quarantine_error.is_some();
     out
+}
+
+fn count(pids: &[u32]) -> u32 {
+    u32::try_from(pids.len()).unwrap_or(u32::MAX)
+}
+
+fn joined<const N: usize>(errors: [Option<String>; N]) -> Option<String> {
+    let all: Vec<String> = errors.into_iter().flatten().collect();
+    (!all.is_empty()).then(|| all.join("; "))
 }
 
 /// Writes `m`'s deny entry with `cookie`, as `"deny entry: <error>"` when

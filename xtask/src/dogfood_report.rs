@@ -93,7 +93,7 @@ pub fn run(host: &str, since_days: u64, ssh_config: Option<&Path>) -> Result<()>
         .unwrap_or(-1);
     let (show, code) = get(
         "systemctl show -p NRestarts,MemoryCurrent,ActiveEnterTimestamp trueroot; \
-         echo \"MemoryPeak=$(cat /sys/fs/cgroup/system.slice/trueroot.service/memory.peak 2>/dev/null)\"",
+         echo \"MemoryPeak=$(cat /sys/fs/cgroup$(systemctl show -p ControlGroup --value trueroot)/memory.peak 2>/dev/null)\"",
     )?;
     note_failed("systemctl show", code);
     let (errors, code) = get(&format!(

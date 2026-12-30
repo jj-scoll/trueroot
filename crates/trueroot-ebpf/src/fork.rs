@@ -13,7 +13,8 @@
 //!   the child's identity, current parent and inherited lineage), so a
 //!   process that never execs still has a cache entry (RULING 10).
 //!
-//! - A new process of a parent marked in `FOREIGN_CODE` is marked too.
+//! - A new process gets its parent's `FOREIGN_CODE` row, for its own `mm`,
+//!   or none when the parent has none.
 //!
 //! A parent without lineage is left alone: the child gets none either, nor
 //! what an earlier process with its pid left in `LINEAGE_BY_TGID`.

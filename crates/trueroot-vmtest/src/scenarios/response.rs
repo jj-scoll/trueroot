@@ -1604,7 +1604,7 @@ fn response_dry_run_leaves_no_mark(ctx: &Ctx) -> Result<()> {
 }
 
 /// The lineage the kernel holds for `pid`, from its task storage.
-fn stored_lineage(pid: u32) -> Result<Option<TaskLineage>> {
+pub(super) fn stored_lineage(pid: u32) -> Result<Option<TaskLineage>> {
     use std::os::fd::AsRawFd;
     let storage = MapData::from_pin(Path::new(PIN_ROOT).join("maps").join(maps::TASK_LINEAGE))
         .map(TaskStorageMap::new)

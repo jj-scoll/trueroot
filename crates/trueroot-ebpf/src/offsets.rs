@@ -14,7 +14,8 @@
 //! (`trueroot::btf::Need::Optional`). Its global is then `u64::MAX`
 //! (`trueroot::btf::UNRESOLVED`), and the loader does not load any program of
 //! a group that requires it, so no program reads through that value. The
-//! exception is `Need::Checked`: [`login_of`] compares with it first.
+//! exception is `Need::Checked`: [`login_of`] and [`exec_count`] compare
+//! with it first.
 //!
 //! Every kernel read goes through `bpf_probe_read_kernel`: a wrong offset
 //! yields garbage or a failed read, never a verifier rejection or an oops.
@@ -45,6 +46,9 @@ offsets! {
     /// `CONFIG_AUDIT`: may be unresolved, so read by [`login_of`] only.
     OFF_TASK_LOGINUID,
     OFF_TASK_SESSIONID,
+    /// `task_struct.self_exec_id` (`u64`): may be unresolved, so read by
+    /// [`exec_count`] only.
+    OFF_TASK_SELF_EXEC_ID,
     OFF_TASK_EXIT_CODE,
     /// `signal_struct.live` (`atomic_t`; its `counter` is at offset 0).
     OFF_SIGNAL_LIVE,
@@ -106,7 +110,8 @@ offsets! {
     OFF_BPF_PROG_AUX_ID,
     /// `vfsmount.mnt_sb` (self-protection `sb_umount`, optional).
     OFF_VFSMOUNT_SB,
-    /// `super_block.s_magic` (`unsigned long`; self-protection, optional).
+    /// `super_block.s_magic` (`unsigned long`; self-protection and
+    /// `foreign.rs`, optional).
     OFF_SB_MAGIC,
     /// `proc_inode.pid` (`struct pid *`; self-protection, optional).
     OFF_PROC_INODE_PID,
@@ -141,6 +146,12 @@ offsets! {
     OFF_INODE_UID,
     /// `inode.i_mode` (`umode_t`, 16 bits; `foreign.rs`, optional).
     OFF_INODE_MODE,
+    /// `super_block.s_user_ns`: where it was mounted (`foreign.rs`,
+    /// optional).
+    OFF_SB_USER_NS,
+    /// `user_namespace.level` (`int`): 0 for the initial one (`foreign.rs`,
+    /// optional).
+    OFF_USER_NS_LEVEL,
 }
 
 /// The value of an offset global.
@@ -172,6 +183,17 @@ pub fn login_of(task: u64) -> (u32, u32) {
         rd::<u32>(task, f).unwrap_or(AUDIT_UNSET)
     };
     (field(&OFF_TASK_LOGINUID), field(&OFF_TASK_SESSIONID))
+}
+
+/// The kernel's count of the execs of `task`, from what its parent had at the
+/// fork. It counts an exec before it calls `bprm_committed_creds`. 0 if the
+/// kernel does not have the field.
+#[inline(always)]
+pub fn exec_count(task: u64) -> u64 {
+    if off(&OFF_TASK_SELF_EXEC_ID) == u64::MAX {
+        return 0;
+    }
+    rd(task, &OFF_TASK_SELF_EXEC_ID).unwrap_or(0)
 }
 
 /// `task->tgid`.

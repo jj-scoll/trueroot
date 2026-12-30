@@ -11,7 +11,8 @@ use std::sync::mpsc::TrySendError;
 use std::time::{Duration, Instant};
 
 use jiff::Timestamp;
-use trueroot::clock::Clock;
+use trueroot::canary::{Canary, Launch, Matcher, Noise, Rounds, Verdict};
+use trueroot::clock::{Clock, boottime_ns};
 use trueroot::config::Config;
 use trueroot::decode::{
     DecodeCounters, DecodeError, DecodeStats, RawEvent, decode, decode_counted,
@@ -881,7 +882,8 @@ fn policy_match_says_excepted_and_when_an_exception_was_void() {
         l.reason.as_deref(),
         Some(
             "deny by rule cred.ssh on class ssh; mode enforce; its exception is void: \
-             the process mapped code from a file that not only root can write"
+             the process mapped code from a file that not only root can write, changed its exe, \
+             or was not seen starting"
         )
     );
     assert!(l.opener.unwrap().foreign_code);
@@ -4215,4 +4217,106 @@ fn a_write_that_does_not_return_reads_as_stalled() {
     assert!(!stalled(), "only just begun");
     *stats.writing_since.lock().unwrap() = Instant::now().checked_sub(STALL_AFTER);
     assert!(stalled());
+}
+
+/// Runs the canary's child as the kernel and the ring reader show it: its
+/// records are in the pipeline's queue at once, or never when `suppressed`.
+struct Kernel {
+    tx: std::sync::mpsc::SyncSender<Vec<u8>>,
+    suppressed: bool,
+}
+
+const CANARY_PID: u32 = 4000;
+
+impl Launch for Kernel {
+    fn nonce(&mut self) -> std::io::Result<[u8; 12]> {
+        Ok([0xab; 12])
+    }
+
+    fn spawn(&mut self, nonce: &[u8; 12]) -> std::io::Result<Option<u32>> {
+        if !self.suppressed {
+            let hex: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
+            let argv = ["/proc/self/exe", "canary", &hex];
+            let e = raw_exec(CANARY_PID, 1, 1, 0, 0, "/usr/bin/trueroot", &argv);
+            let mut x: RawExit = zeroed();
+            x.hdr = header::<RawExit>(KIND_EXIT, CANARY_PID, 1, 1, 0);
+            self.tx.send(bytes_of(&e)).unwrap();
+            self.tx.send(bytes_of(&x)).unwrap();
+        }
+        Ok(Some(CANARY_PID))
+    }
+}
+
+/// The verdict on a canary issued behind a burst that a slow feed works off:
+/// for 1.4 s the pipeline cannot take the canary's records, and the deadline
+/// is 0.3 s. Nothing is lost.
+fn canary_behind_a_slow_feed(suppressed: bool) -> (Verdict, Duration) {
+    let limits = Limits {
+        behind: Duration::from_secs(4),
+        stop: Duration::ZERO,
+        ..limits(4, Duration::from_secs(1))
+    };
+    let slow = Slow {
+        each: Duration::from_millis(200),
+        panics: &[],
+        seen: Arc::default(),
+    };
+    let feed = QueuedSink::spawn("test-feed", slow, |_| true, Arc::default(), limits).unwrap();
+    let rounds = Arc::new(Mutex::new(Rounds::new(300_000_000)));
+    let matcher = Matcher::new(rounds.clone(), InodeKey { dev: 7, ino: 11 });
+    let taps = Taps {
+        canary: Some(Box::new(move |raw| {
+            matcher.consume(raw, boottime_ns().unwrap())
+        })),
+        ..Taps::default()
+    };
+    let clock = FakeClock::at("2026-12-24T12:00:00Z");
+    let p = Pipeline::start_with_taps(cache(), vec![Box::new(feed)], clock, 16, None, taps);
+    // The feed holds 5, the threads one each, the queue between them 16: 7
+    // wait in front of the canary, in a queue with room for 16.
+    for pid in 100..130 {
+        let e = raw_exec(pid, 1, 1, 0, 0, "/usr/bin/x", &["x"]);
+        p.raw_sender().send(bytes_of(&e)).unwrap();
+    }
+    let kernel = Kernel {
+        tx: p.raw_sender(),
+        suppressed,
+    };
+    let mut canary = Canary::new(rounds, kernel, u64::MAX);
+    let begun = Instant::now();
+    let verdict = loop {
+        // The daemon's tick.
+        let sampled_ns = boottime_ns().unwrap();
+        let noise = Noise {
+            losses: 0,
+            paused: false,
+            sampled_ns,
+            decoded_ns: p.decoded_ns(),
+        };
+        if let Some(v) = canary.tick(sampled_ns, noise) {
+            break v;
+        }
+        p.mark(sampled_ns);
+        assert!(begun.elapsed() < Duration::from_secs(20), "no verdict");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let after = begun.elapsed();
+    drop(canary);
+    p.shutdown();
+    (verdict, after)
+}
+
+/// The defect: a feed can hold the pipeline back for longer than the canary's
+/// deadline, with no loss to excuse the delay.
+#[test]
+fn a_canary_behind_a_slow_feed_is_late_not_missing() {
+    let (verdict, after) = canary_behind_a_slow_feed(false);
+    assert_eq!(verdict, Verdict::Late, "after {after:?}");
+}
+
+/// The slow feed is no excuse for a canary that never comes.
+#[test]
+fn a_suppressed_canary_behind_a_slow_feed_is_missing() {
+    let (verdict, after) = canary_behind_a_slow_feed(true);
+    assert_eq!(verdict, Verdict::Missing, "after {after:?}");
 }

@@ -32,6 +32,7 @@ use crate::config::Config;
 use crate::fim::FimStatus;
 use crate::identity::Identity;
 use crate::loader::policy_hook_of;
+use crate::procfs::Procfs;
 use crate::resources;
 use crate::status::{EcsStatus, PolicyStatus, SigmaStatus, Status, StoreStatus};
 use crate::store::{Store, StoreConfig, StoreHandle};
@@ -92,6 +93,11 @@ pub struct Snapshot {
     /// Files that should have had a verdict and got none, and quarantines
     /// that failed, summed (see [`snapshot_from_status`]). Only ever rises.
     pub scanner_degraded: u64,
+    /// Imported rule sets the scanner has to do without. Above 0 makes the
+    /// status `degraded`; their names are in `tier_reasons`.
+    pub rules_missing: usize,
+    /// The same for sets whose file does not hold what was imported.
+    pub rules_damaged: usize,
     /// Tampering the daemon detected on this tick.
     pub tamper: Vec<Tamper>,
     /// The latest tamper since the daemon started, repaired or not.
@@ -126,10 +132,17 @@ pub struct Snapshot {
     /// Above 0 makes the status `degraded`; the count is in
     /// `tier_reasons`.
     pub cross_hook_unarmed: u64,
+    /// `status.json` `stuck`, without the times. Any makes the status
+    /// `degraded`; `tier_reasons` names them.
+    pub stuck: Vec<String>,
     /// Item 8 C: no exec count program attached, so the check is off
     /// (the loader's [`crate::xcheck::OFF_REASON`] line, which stays in
     /// `tier_reasons`). Makes the status `degraded`.
     pub cross_hook_off: bool,
+    /// Item 8 C: execs lost too slowly for a tamper verdict (`status.json`
+    /// `cross_hook.slow_loss`). Above 0 makes the status `degraded`; the
+    /// count is in `tier_reasons`.
+    pub cross_hook_slow_loss: u64,
     /// Processes that were running at the start may lack their tags (the
     /// [`crate::seed::GAP_REASON`] line, which stays in `tier_reasons`).
     /// Makes the status `degraded`.
@@ -263,6 +276,8 @@ struct Last {
     skipped_by_size: Option<u64>,
     scanner_state: Option<String>,
     scanner_degraded: u64,
+    rules_missing: usize,
+    rules_damaged: usize,
     /// File integrity's state, lost changes and whether its baseline
     /// verifies: a change in any is reported at once.
     fim: Option<(String, u64, bool)>,
@@ -270,6 +285,8 @@ struct Last {
     /// reported at once.
     integrity_findings: Vec<String>,
     cross_hook_unarmed: u64,
+    cross_hook_slow_loss: bool,
+    stuck: Vec<String>,
 }
 
 /// Decides when a coverage event is due and what status it carries.
@@ -415,12 +432,16 @@ impl CoverageTracker {
                     || snapshot.store_degraded != l.store_degraded
                     || detection_failures != l.detection_failures
                     || snapshot.scanner_state != l.scanner_state
+                    || snapshot.rules_missing != l.rules_missing
+                    || snapshot.rules_damaged != l.rules_damaged
                     // A backlog that appears or drains; its size while
                     // non-zero waits for the interval.
                     || snapshot.scan_backlog.map(|n| n == 0) != l.scan_backlog.map(|n| n == 0)
                     || fim_state(&fim) != fim_state(&l.fim)
                     || integrity_findings != l.integrity_findings
-                    || snapshot.cross_hook_unarmed != l.cross_hook_unarmed;
+                    || snapshot.cross_hook_unarmed != l.cross_hook_unarmed
+                    || (snapshot.cross_hook_slow_loss > 0) != l.cross_hook_slow_loss
+                    || snapshot.stuck != l.stuck;
                 let elapsed = now.duration_since(l.at);
                 // A wall clock stepped backwards must not silence the report.
                 let periodic = elapsed.is_negative() || elapsed >= self.interval_signed();
@@ -452,6 +473,8 @@ impl CoverageTracker {
                 || !failed.is_empty()
                 || snapshot.store_degraded
                 || snapshot.scanner_state.as_deref() == Some("down")
+                || snapshot.rules_missing > 0
+                || snapshot.rules_damaged > 0
                 || !snapshot.tamper.is_empty()
                 || snapshot
                     .launch_guard
@@ -464,6 +487,8 @@ impl CoverageTracker {
                 || fim_bad
                 || snapshot.cross_hook_unarmed > 0
                 || snapshot.cross_hook_off
+                || snapshot.cross_hook_slow_loss > 0
+                || !snapshot.stuck.is_empty()
                 || snapshot.seed_gap
                 || snapshot.self_ids_short
                 || new_thaw
@@ -487,9 +512,13 @@ impl CoverageTracker {
             skipped_by_size: snapshot.skipped_by_size,
             scanner_state: snapshot.scanner_state,
             scanner_degraded: snapshot.scanner_degraded,
+            rules_missing: snapshot.rules_missing,
+            rules_damaged: snapshot.rules_damaged,
             fim,
             integrity_findings,
             cross_hook_unarmed: snapshot.cross_hook_unarmed,
+            cross_hook_slow_loss: snapshot.cross_hook_slow_loss > 0,
+            stuck: snapshot.stuck,
         });
         Some(Event::coverage(
             now,
@@ -536,7 +565,8 @@ impl CoverageTracker {
 /// `None` at Tx; `Degraded` below T2 or when `degraded` (a new drop or hook
 /// failure, a failed hook, a degraded store, a scanner that is down or that
 /// newly left a file unscanned, a tamper, file integrity that is
-/// [`fim_degraded`], a cross-hook exec count that is off or not armed); `Partial` while
+/// [`fim_degraded`], a cross-hook exec count that is off, not armed or shows
+/// a slow loss); `Partial` while
 /// permanent gaps exist (always, in v1); otherwise `Full`.
 pub fn derive_status(tier: &str, degraded: bool, has_gaps: bool) -> CoverageStatus {
     match tier {
@@ -590,12 +620,13 @@ pub fn fim_coverage(s: &FimStatus) -> FimCoverage {
     }
 }
 
-/// Opens the event store at `Config::store_dir()` (`Store::open` creates only
+/// Opens the event store at `Config::store_dir()` (`Store::start` creates only
 /// the leaf directory; the daemon prepares `state_dir` first). A store that
 /// cannot open is logged and reported as not open, never fatal: coverage then
-/// reads `store_degraded`.
+/// reads `store_degraded` until its writer has opened it. None only when that
+/// thread did not start.
 pub fn open_store(cfg: &Config, clock: Arc<dyn Clock>) -> (Option<Store>, StoreStatus) {
-    let opened = Store::open(
+    let started = Store::start(
         StoreConfig {
             dir: cfg.store_dir(),
             retention_days: u32::try_from(cfg.retention_days).unwrap_or(u32::MAX),
@@ -603,14 +634,11 @@ pub fn open_store(cfg: &Config, clock: Arc<dyn Clock>) -> (Option<Store>, StoreS
         },
         clock,
     );
-    match opened {
-        Ok(store) => (
-            Some(store),
-            StoreStatus {
-                open: true,
-                ..StoreStatus::default()
-            },
-        ),
+    match started {
+        Ok(store) => {
+            let status = store.handle().status();
+            (Some(store), status)
+        }
         Err(e) => {
             log::error!("event store not opened; coverage reports it degraded: {e:#}");
             (
@@ -741,8 +769,38 @@ pub fn snapshot_from_status(
             "cross-hook exec count not armed: {cross_hook_unarmed} tasks in a tracing stop"
         ));
     }
+    let slow_loss = status.cross_hook.as_ref().filter(|c| c.slow_loss > 0);
+    if let Some(c) = slow_loss {
+        let or = if c.variant == "bprm_execve" {
+            ""
+        } else {
+            ", or programs whose loading failed"
+        };
+        tier_reasons.push(format!(
+            "{} execs of the last 7 days were counted on {} and never by the exec program: \
+             something may hide execs slowly{or}",
+            c.slow_loss, c.variant
+        ));
+    }
+    for s in &status.stuck {
+        tier_reasons.push(format!("{} is stuck", s.work));
+    }
+    if let Some(s) = sc.filter(|s| !s.rules_missing.is_empty()) {
+        tier_reasons.push(format!(
+            "antivirus rule files missing: {}",
+            s.rules_missing.join(", ")
+        ));
+    }
+    if let Some(s) = sc.filter(|s| !s.rules_damaged.is_empty()) {
+        tier_reasons.push(format!(
+            "antivirus rule files damaged: {}",
+            s.rules_damaged.join(", ")
+        ));
+    }
     Snapshot {
         cross_hook_unarmed,
+        stuck: status.stuck.iter().map(|s| s.work.clone()).collect(),
+        cross_hook_slow_loss: slow_loss.map_or(0, |c| c.slow_loss),
         cross_hook_off: status
             .reasons
             .iter()
@@ -848,6 +906,8 @@ pub fn snapshot_from_status(
         scan_backlog: sc.map(|s| s.backlog),
         skipped_by_size: sc.map(|s| s.skipped_by_size),
         scanner_state: sc.map(|s| s.state.clone()),
+        rules_missing: sc.map_or(0, |s| s.rules_missing.len()),
+        rules_damaged: sc.map_or(0, |s| s.rules_damaged.len()),
         // Not `size`, `fs` or `vanished`: those are skips by design.
         scanner_degraded: sc.map_or(0, |s| {
             let u = &s.unscanned;
@@ -963,8 +1023,8 @@ fn response_coverage(status: &Status) -> Option<ResponseCoverage> {
 /// [`Tamper::ObjectInTwoClasses`] while a link took an object from a class
 /// with a deny rule in the policy in force (spec open item 11), then
 /// [`Tamper::RingGap`] when `drops.seq_gap` rose on this tick (EDR item 4),
-/// then [`Tamper::CanaryMissing`] while the canary's last verdict is a miss
-/// (item 8 D), then what the latest hook-site integrity run found
+/// then [`Tamper::CanaryMissing`] from a canary round that was missed until
+/// one is ok (item 8 D), then what the latest hook-site integrity run found
 /// (`integrity`, item 8 E), each kind once.
 pub fn tamper_of(
     mut links: Vec<Tamper>,
@@ -1032,7 +1092,7 @@ impl CoverageEmitter {
     pub fn tick(&mut self, snapshot: Snapshot) {
         if let Some(mut e) = self.tracker.tick(snapshot) {
             if let Some(c) = e.lineage.as_mut().and_then(|l| l.coverage.as_mut()) {
-                c.resources = resources::read();
+                c.resources = Procfs::own().ok().and_then(resources::read);
             }
             self.pending = Some(e);
         }

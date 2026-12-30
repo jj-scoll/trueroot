@@ -2,12 +2,14 @@
 //! the shipped units, the kernel holds the pins. The scripts' other paths
 //! are covered without a VM by `packaging/test-install.sh`.
 
+mod oom;
 pub mod upgrade;
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use trueroot::policy_maps::SHIPPED;
@@ -15,7 +17,7 @@ use trueroot::policy_maps::SHIPPED;
 use super::loader::{fresh, settle};
 use super::policy::POLICY_DIR;
 use super::{LEGS, Scenario, T2_LEGS};
-use crate::ctx::{CONFIG_PATH, Ctx, PIN_ROOT, TRUEROOT_BIN, write_file};
+use crate::ctx::{CONFIG_PATH, Ctx, PIN_ROOT, TRUEROOT_BIN, wait_until, write_file};
 
 pub const SCENARIOS: &[Scenario] = &[
     Scenario {
@@ -28,13 +30,23 @@ pub const SCENARIOS: &[Scenario] = &[
         distros: LEGS,
         run: install_upgrade_keeps_tier_and_policy,
     },
+    Scenario {
+        name: "host_oom_spares_the_daemon",
+        distros: &["fedora", "ubuntu2604", "alma9", "debian12"],
+        run: oom::host_oom_spares_the_daemon,
+    },
+    Scenario {
+        name: "host_oom_restart_reported",
+        distros: &["fedora", "ubuntu2604", "alma9", "debian12"],
+        run: oom::host_oom_restart_reported,
+    },
 ];
 
 /// `packaging/` and the Sigma packs (`build.rs`): what `pack.sh` reads, laid
 /// out as in the repository.
-const TREE: &[(&str, &str)] = include!(concat!(env!("OUT_DIR"), "/release_tree.rs"));
+pub(super) const TREE: &[(&str, &str)] = include!(concat!(env!("OUT_DIR"), "/release_tree.rs"));
 /// Read by `pack.sh` too. The licence texts do not matter here.
-const LICENCES: &[(&str, &str)] = &[
+pub(super) const LICENCES: &[(&str, &str)] = &[
     ("LICENSE-MIT", "MIT\n"),
     ("NOTICE", "notice\n"),
     ("THIRD-PARTY-LICENSES", "texts\n"),
@@ -45,15 +57,18 @@ const UNITS: &[&str] = &[
     "/etc/systemd/system/trueroot.service",
     "/etc/systemd/system/trueroot-watchdog.service",
     "/etc/systemd/system/trueroot-watchdog.timer",
+    "/etc/systemd/system/trueroot.slice",
 ];
 
-const WORK: &str = "/var/tmp/trueroot-install-test";
+const CGROUPS: &str = "/sys/fs/cgroup";
+
+pub(super) const WORK: &str = "/var/tmp/trueroot-install-test";
 
 /// `sigma_rules_dir` in the server profile.
 const SIGMA_DIR: &str = "/etc/trueroot/sigma";
 /// What a daemon with the server profile leaves behind and other scenarios
 /// expect not to find.
-const LEFT_BY_PROFILE: &[&str] = &[
+pub(super) const LEFT_BY_PROFILE: &[&str] = &[
     SIGMA_DIR,
     "/var/log/trueroot/forward",
     "/var/lib/trueroot/fim",
@@ -61,7 +76,8 @@ const LEFT_BY_PROFILE: &[&str] = &[
 ];
 
 /// A binary that runs but never becomes a healthy daemon.
-const BAD: &str = "#!/bin/sh\n[ \"$1\" = --version ] && echo 'trueroot bad' && exit 0\nexit 1\n";
+pub(super) const BAD: &str =
+    "#!/bin/sh\n[ \"$1\" = --version ] && echo 'trueroot bad' && exit 0\nexit 1\n";
 
 const USER_RULE: &str = "\
 title: A rule of the user's own
@@ -79,12 +95,12 @@ level: low
 
 /// Keeps the harness's `trueroot` aside while the scripts own its path, and
 /// puts it back however the scenario ends.
-struct Harness {
-    kept: PathBuf,
+pub(super) struct Harness {
+    pub(super) kept: PathBuf,
 }
 
 impl Harness {
-    fn set_aside() -> Result<Self> {
+    pub(super) fn set_aside() -> Result<Self> {
         let _ = fs::remove_dir_all(WORK);
         fs::create_dir_all(WORK)?;
         let kept = Path::new(WORK).join("harness-trueroot");
@@ -122,7 +138,7 @@ fn sh(script: &Path, args: &[&str]) -> Result<Output> {
 }
 
 /// Packs `bin` as release `name`, unpacks it and returns its directory.
-fn release(name: &str, bin: &Path) -> Result<PathBuf> {
+pub(super) fn release(name: &str, bin: &Path) -> Result<PathBuf> {
     let work = Path::new(WORK);
     let bin = bin.to_str().context("path is not UTF-8")?;
     let out = sh(&work.join("packaging/pack.sh"), &[bin, name, WORK])?;
@@ -142,7 +158,7 @@ fn unit_is(state: &str, unit: &str) -> Result<bool> {
 }
 
 /// The installed version runs under systemd, attached and pinned.
-fn ensure_running(ctx: &Ctx, good: &[u8]) -> Result<()> {
+pub(super) fn ensure_running(ctx: &Ctx, good: &[u8]) -> Result<()> {
     ensure!(
         fs::read(TRUEROOT_BIN)? == good,
         "another binary is installed"
@@ -161,6 +177,43 @@ fn ensure_running(ctx: &Ctx, good: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// The running service is in the slice that `unit`, its text, names, and the
+/// kernel keeps as much memory for it as `unit` says. That holds only as far
+/// as the slice is granted the same.
+fn ensure_memory_kept(unit: &str) -> Result<()> {
+    let setting = |key: &str| {
+        unit.lines()
+            .find_map(|l| l.strip_prefix(key)?.strip_prefix('='))
+    };
+    let slice = setting("Slice").unwrap_or("system.slice");
+    let min: u64 = match setting("MemoryMin") {
+        Some(m) => m.strip_suffix('M').context("not in M")?.parse::<u64>()? << 20,
+        None => 0,
+    };
+    let service = format!("{slice}/trueroot.service");
+    let group = upgrade::property("ControlGroup")?;
+    ensure!(group == format!("/{service}"), "the service is in {group}");
+    for dir in [slice, &service] {
+        let kept = fs::read_to_string(Path::new(CGROUPS).join(dir).join("memory.min"))?;
+        println!("{dir}: memory.min {}", kept.trim());
+        ensure!(kept.trim() == min.to_string(), "{dir}: want {min}");
+    }
+    Ok(())
+}
+
+/// Nothing of the installed version is left, nor its slice, which systemd
+/// keeps when it is empty.
+fn ensure_removed() -> Result<()> {
+    for unit in ["trueroot.service", "trueroot.slice"] {
+        ensure!(!unit_is("is-active", unit)?, "{unit} is still active");
+    }
+    let slice = format!("{CGROUPS}/trueroot.slice");
+    for path in UNITS.iter().chain(&[TRUEROOT_BIN, PIN_ROOT, &slice]) {
+        ensure!(!Path::new(path).exists(), "{path} is left");
+    }
+    Ok(())
+}
+
 /// Every packed rule is in place and loaded, and so is the user's.
 fn ensure_rules(ctx: &Ctx) -> Result<()> {
     let mut rules = 0;
@@ -175,9 +228,17 @@ fn ensure_rules(ctx: &Ctx) -> Result<()> {
             rules += usize::from(rule.ends_with(".yml"));
         }
     }
-    let sigma = &ctx.status_json()?["pipeline"]["sigma"];
+    // The detection thread loads them after the daemon says it is healthy.
+    let mut sigma = Default::default();
+    let loaded = wait_until("the rules", Duration::from_secs(20), || {
+        sigma = ctx
+            .status_json()
+            .map(|s| s["pipeline"]["sigma"].clone())
+            .unwrap_or_default();
+        sigma["rules_loaded"] == rules + 1 && sigma["rules_failed"] == 0
+    });
     ensure!(
-        sigma["rules_loaded"] == rules + 1 && sigma["rules_failed"] == 0,
+        loaded.is_ok(),
         "want {rules} packed rules and the user's: {sigma}"
     );
     Ok(())
@@ -226,10 +287,7 @@ fn install_bad_upgrade_uninstall(ctx: &Ctx) -> Result<()> {
 
     let out = sh(&good.join("uninstall.sh"), &[])?;
     ensure!(out.status.success(), "uninstall.sh: {}", out.status);
-    ensure!(!unit_is("is-active", "trueroot.service")?, "still running");
-    for path in UNITS.iter().chain(&[TRUEROOT_BIN, PIN_ROOT]) {
-        ensure!(!Path::new(path).exists(), "{path} is left");
-    }
+    ensure_removed()?;
     ensure!(fs::read_to_string(CONFIG_PATH)? == config_text);
     ensure!(fs::read_to_string(&user_rule)? == USER_RULE);
     let left = settle(ctx, |n| n == 0);

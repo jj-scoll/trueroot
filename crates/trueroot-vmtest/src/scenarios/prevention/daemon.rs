@@ -10,6 +10,7 @@ use std::time::Duration;
 use anyhow::bail;
 use trueroot_events::Tamper;
 
+use super::super::av;
 use super::*;
 use crate::ctx::{RUN_DIR, wait_until};
 
@@ -668,4 +669,100 @@ pub(super) fn watchdog_ignores_covered_cgroup(ctx: &Ctx) -> Result<()> {
         .context("no event about the covered cgroup")?;
     println!("event: {}", serde_json::to_string(&e)?);
     sp_end(d)
+}
+
+/// What the daemon starts is as well protected as the daemon: it believes
+/// what a scan worker or a helper answers.
+pub(super) fn selfprot_covers_a_scan_worker(ctx: &Ctx) -> Result<()> {
+    let cfg = av::av_prepare(ctx, ENFORCE)?;
+    let d = sp_begin(ctx, &cfg)?;
+    av::wait_scanning(ctx, d.pid())?;
+    guarded_as_the_daemon(ctx, d.pid(), &|| {
+        let workers = av::workers(d.pid())?;
+        Ok(workers.first().context("no scan worker")?.cast_unsigned())
+    })?;
+    sp_end(d)
+}
+
+/// The start time of `pid` when it is a child of `parent` that has not ended.
+fn child_since(pid: u32, parent: u32) -> Option<String> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let fields: Vec<&str> = stat.rsplit_once(')')?.1.split_whitespace().collect();
+    let alive = !matches!(*fields.first()?, "Z" | "X");
+    (alive && *fields.get(1)? == parent.to_string())
+        .then(|| fields.get(19).map(|s| s.to_string()))?
+}
+
+/// An agent is refused what it tries on a process that `daemon` started, with a
+/// record that names it. It is not refused the same on a process of another
+/// parent, nor is an untagged shell on that child, whose last step is SIGTERM.
+/// `child` is asked for its pid when all else is done: it may be short-lived.
+pub(super) fn guarded_as_the_daemon(
+    ctx: &Ctx,
+    daemon: u32,
+    child: &dyn Fn() -> Result<u32>,
+) -> Result<()> {
+    const CASES: [(&str, &str, &str); 4] = [
+        ("read mem", "EACCES", "ptrace_access_check"),
+        ("write_open mem", "EPERM", "proc_file_open"),
+        ("read environ", "EPERM", "proc_file_open"),
+        ("kill", "EPERM", "task_kill"),
+    ];
+    let tries = |shell: &str, pid: u32| -> Result<Vec<(u32, String)>> {
+        let one = |(what, ..): &(&str, _, _)| match what.split_once(' ') {
+            Some((op, file)) => {
+                let (from, code) = fsop_abs(shell, op, &format!("/proc/{pid}/{file}"), "")?;
+                Ok((from, errno_word(code)))
+            }
+            None => helper_in(shell, &format!("kill TERM {pid}")),
+        };
+        CASES.iter().map(one).collect()
+    };
+    let mut other = command(&["/usr/bin/sleep", "300"]).spawn()?;
+    let on_other = tries(AGENT, other.id());
+    let _ = other.kill();
+    let _ = other.wait();
+
+    let pid = child()?;
+    let since = child_since(pid, daemon);
+    let by_agent = tries(AGENT, pid)?;
+    let still = child_since(pid, daemon);
+    let by_shell = tries("/bin/sh", pid)?;
+
+    let mut failed = Vec::new();
+    let mut check = |who: &str, what: &str, got: &str, want: &str| {
+        println!("case {who}, {what}: {got}, want {want}");
+        if got != want {
+            failed.push(format!("{who}, {what}: {got}"));
+        }
+    };
+    for ((what, word, hook), (from, got)) in CASES.iter().zip(&by_agent) {
+        check("agent on the child", what, got, word);
+        if got == word {
+            let target = format!("daemon pid {pid}, ");
+            let record = match self_record(ctx, *from, Some(hook)) {
+                Ok(e)
+                    if effective(&e) == Some(Effective::Denied)
+                        && self_info(&e).is_some_and(|i| i.target.starts_with(&target)) =>
+                {
+                    "names the child".into()
+                }
+                Ok(e) => show(&e),
+                Err(e) => format!("{e:#}"),
+            };
+            check("the record of the agent", what, &record, "names the child");
+        }
+    }
+    for ((what, ..), (_, got)) in CASES.iter().zip(&on_other?) {
+        check("agent on another", what, got, "ok");
+    }
+    for ((what, ..), (_, got)) in CASES.iter().zip(&by_shell) {
+        check("shell on the child", what, got, "ok");
+    }
+    println!("the child {pid} of {daemon}: started at {since:?}, after the refusals {still:?}");
+    if since.is_none() || since != still {
+        failed.push("INVALID: the child had ended before the last refusal".into());
+    }
+    ensure!(failed.is_empty(), "cases failed: {failed:#?}");
+    Ok(())
 }

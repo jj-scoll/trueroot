@@ -89,6 +89,7 @@ pub const TABLE: &[(&str, Class)] = &[
     ("pipeline.alive", Class::Health),
     ("pipeline.sigma.alive", Class::Health),
     ("tamper", Class::Health),
+    ("stuck", Class::Health),
     // A missed canary already shows as `tamper: canary_missing`; its own
     // counters (late rounds under load, rtt) are not loss of work.
     ("canary", Class::Ignore),
@@ -106,6 +107,8 @@ pub const TABLE: &[(&str, Class)] = &[
     ("hook_reasons", Class::Ignore),
     ("catalogue.entries", Class::Ignore),
     ("catalogue.unmatchable", Class::Ignore),
+    // Programs there may lack a tag; no event is lost.
+    ("catalogue.unanswered", Class::Ignore),
     ("policy.generation", Class::Ignore),
     ("policy.last_error", Class::Ignore),
     ("policy.rejected", Class::Ignore),
@@ -124,8 +127,15 @@ pub const TABLE: &[(&str, Class)] = &[
     ("pipeline.forward.chunks_deleted", Class::Ignore),
     ("pipeline.forward.redacted", Class::Ignore),
     ("store.error", Class::Ignore),
+    ("store.set_aside", Class::Ignore),
+    ("store.corrupt_deleted", Class::Ignore),
+    // The events lost in it are in the drop counters.
+    ("store.gap", Class::Ignore),
     // Retention at work; the alerts lost to it early are `evicted_alerts`.
     ("store.days_deleted", Class::Ignore),
+    // The file is still there. What finds no room for it is in the drop
+    // counters.
+    ("store.delete_errors", Class::Ignore),
     // The guard's configuration, not a loss: the policy decides it.
     ("launch_guard", Class::Ignore),
     // Self-protection's configuration: decided at start, not a loss.
@@ -376,15 +386,18 @@ fn health(path: &str, before: &Value, after: &Value, expected_tier: &str) -> Opt
             .and_then(Value::as_str)
             .filter(|state| *state != "running")
             .map(|state| format!("scanner:{state}")),
-        // Absent in older files; a mark in either snapshot overlaps the run.
-        "response.marks" => [before, after]
+        // Absent in older files; an entry in either snapshot overlaps the run.
+        "response.marks" | "stuck" => [before, after]
             .into_iter()
             .any(|v| {
                 at(v, path)
                     .and_then(Value::as_array)
                     .is_some_and(|a| !a.is_empty())
             })
-            .then(|| "response_active".into()),
+            .then(|| match path {
+                "stuck" => "stuck".into(),
+                _ => "response_active".into(),
+            }),
         "response.isolation" => [before, after]
             .into_iter()
             .any(|v| at(v, path).is_some_and(|i| !i.is_null()))

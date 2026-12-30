@@ -4,9 +4,10 @@
 //! here; its per-class `objects` go only to the coverage event.
 
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::PoisonError;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use trueroot_events::{ObjectCoverage, Tamper, TamperRecord};
@@ -17,6 +18,7 @@ use crate::config::{AvMode, AvStrict, Config};
 use crate::detect::SigmaStats;
 use crate::kernel_fix::KernelCheck;
 use crate::policy_maps;
+use crate::side::Side;
 use crate::sink::EcsStats;
 use crate::sink_queue::STALL_AFTER;
 
@@ -76,6 +78,10 @@ pub struct Drops {
 pub struct CatalogueStatus {
     pub entries: u64,
     pub unmatchable: u64,
+    /// Directories and files that did not answer in the last refresh. What was
+    /// catalogued in them before still is; what is new there is not.
+    #[serde(default)]
+    pub unanswered: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -356,12 +362,26 @@ impl PipelineStatus {
 }
 
 /// The event store (Task 10). A daemon whose store cannot open keeps
-/// running; `open: false` with `error` is how status and coverage see that.
+/// running and trying; `open: false` with `error` is how status and coverage
+/// see that.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct StoreStatus {
     pub open: bool,
     pub error: Option<String>,
+    /// Where the last corrupt day file is kept, since the daemon started. Its
+    /// events are in no other file. Gone from here once the daemon deleted it;
+    /// `corrupt_deleted` then names its day.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub set_aside: Option<String>,
+    /// The days whose corrupt files were deleted since the daemon started, and
+    /// how many: `2026-12-01 (2 files), ...`. Events of them are missing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub corrupt_deleted: Option<String>,
+    /// The last time in which nothing was stored, once it is over, since the
+    /// daemon started: from when to when, how many events, and why.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gap: Option<String>,
     /// The size limit or ENOSPC: telemetry is not being stored. Stays set
     /// until a sweep finds room (Task 10 review M-5).
     pub degraded: bool,
@@ -374,8 +394,10 @@ pub struct StoreStatus {
     /// `retention_days` was up. Not in the coverage event either: they were
     /// stored, and on a busy host this is how the store stays in its limit.
     pub evicted_alerts: u64,
-    /// Day files deleted, for their age or to make room.
+    /// Day files deleted, for their age or to make room, and corrupt ones.
     pub days_deleted: u64,
+    /// Failed tries to delete one. It is tried again when room is needed.
+    pub delete_errors: u64,
 }
 
 /// The launch guard (W1), as `loader::guard_status` derives it.
@@ -497,6 +519,13 @@ pub struct ScannerStatus {
     pub workers: u64,
     pub rules_epoch: u64,
     pub rules: u64,
+    /// Imported rule sets that files are scanned without, because the rule
+    /// file is gone. Absent while none. `packaging/install.sh` reads it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub rules_missing: Vec<String>,
+    /// The same for sets whose file does not hold what was imported.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub rules_damaged: Vec<String>,
     pub sandbox: SandboxStatus,
     pub backlog: u64,
     pub scanned: u64,
@@ -534,6 +563,8 @@ impl ScannerStatus {
             workers: s.workers,
             rules_epoch: s.rules_epoch,
             rules: s.rules,
+            rules_missing: s.rules_missing.clone(),
+            rules_damaged: s.rules_damaged.clone(),
             sandbox: SandboxStatus {
                 landlock_abi: s.landlock_abi,
                 seccomp: s.seccomp,
@@ -645,6 +676,17 @@ pub struct Status {
     /// `integrity_interval_s` is 0 and until the first run finishes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub integrity: Option<trueroot_events::IntegrityCoverage>,
+    /// Work beside the main loop that does not come back ([`crate::side`]).
+    /// Absent in older files and while none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stuck: Vec<Stuck>,
+}
+
+/// Work that has been going on for longer than it can take.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stuck {
+    pub work: String,
+    pub seconds: u64,
 }
 
 /// `status.json` `cross_hook`: execs counted on two dispatch paths
@@ -685,13 +727,19 @@ pub struct CrossHookStatus {
     /// Until it is 0 the check raises nothing.
     #[serde(default)]
     pub arming_deferred: u64,
+    /// Execs of the last week the tracepoint program never counted, lost
+    /// too slowly for a tamper verdict. 0 while there are too few to tell
+    /// from noise; above 0 makes the coverage `degraded`.
+    #[serde(default)]
+    pub slow_loss: u64,
 }
 
 /// `status.json` `canary`: the last verdict and the counters since start.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CanaryStatus {
     /// `pending` (no verdict yet), `ok`, `late` (inconclusive: losses
-    /// moved) or `missing` (tamper).
+    /// moved; or back once a pipeline that was behind had caught up) or
+    /// `missing` (tamper).
     pub state: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_ok: Option<jiff::Timestamp>,
@@ -708,6 +756,11 @@ pub struct CanaryStatus {
     /// Records of a round that came back after it was judged.
     #[serde(default)]
     pub late_arrivals: u64,
+    /// Rounds in a row, up to the last one, that did not get both records
+    /// back. From [`crate::canary::UNPROVEN_MAX`] on, `trueroot status`
+    /// exits 1.
+    #[serde(default)]
+    pub unproven: u64,
 }
 
 /// `status.json` `response` (W5 Task 6). Daemon-internal, not frozen.
@@ -866,25 +919,36 @@ pub struct NetStatus {
 }
 
 /// Writes [`Status`] to `run_dir/status.json` atomically (temp file and
-/// rename), so a reader never sees a half-written file.
+/// rename), so a reader never sees a half-written file. A thread of its own
+/// does it: whoever calls [`Self::write`] is not held up by the directory.
 pub struct StatusFile {
-    path: PathBuf,
+    writer: Side<Vec<u8>, ()>,
 }
 
 impl StatusFile {
-    pub fn new(run_dir: &Path) -> Self {
-        Self {
-            path: run_dir.join(FILE_NAME),
-        }
+    pub fn start(run_dir: &Path) -> io::Result<Self> {
+        let path = run_dir.join(FILE_NAME);
+        let writer = Side::start("trueroot-status", move |json: Vec<u8>| {
+            if let Err(e) = crate::secure::write_atomic(&path, &json) {
+                log::warn!("writing {}: {e}", path.display());
+            }
+        })?;
+        Ok(Self { writer })
     }
 
-    pub fn path(&self) -> &Path {
-        &self.path
-    }
-
+    /// Does nothing while the write before is under way.
     pub fn write(&self, s: &Status) -> io::Result<()> {
+        if self.busy_for().is_some() {
+            return Ok(());
+        }
         let mut json = serde_json::to_vec_pretty(s)?;
         json.push(b'\n');
-        crate::secure::write_atomic(&self.path, &json)
+        self.writer.give(json);
+        Ok(())
+    }
+
+    /// How long the write under way has taken so far.
+    pub fn busy_for(&self) -> Option<Duration> {
+        self.writer.busy_for()
     }
 }

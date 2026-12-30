@@ -37,7 +37,7 @@ done
 ROOT=${TRUEROOT_INSTALL_ROOT:-}
 BIN=/usr/local/bin/trueroot
 UNIT_DIR=/etc/systemd/system
-UNITS="trueroot.service trueroot-watchdog.service trueroot-watchdog.timer"
+UNITS="trueroot.service trueroot-watchdog.service trueroot-watchdog.timer trueroot.slice"
 LSM_DROP_IN=/etc/default/grub.d/99-trueroot-lsm.cfg
 
 # The only paths this script deletes. Each is fixed here: none comes from
@@ -48,6 +48,7 @@ remove() {
 	/etc/systemd/system/trueroot.service) ;;
 	/etc/systemd/system/trueroot-watchdog.service) ;;
 	/etc/systemd/system/trueroot-watchdog.timer) ;;
+	/etc/systemd/system/trueroot.slice) ;;
 	/sys/fs/bpf/trueroot | /run/trueroot | /var/lib/trueroot-install) ;;
 	/etc/trueroot | /var/lib/trueroot | /var/log/trueroot)
 		[ "$PURGE" = 1 ] || {
@@ -75,15 +76,22 @@ remove() {
 	exit 2
 }
 
-# The timer first, so the watchdog does not start again meanwhile.
-for u in trueroot-watchdog.timer trueroot-watchdog.service trueroot.service; do
-	[ -e "$ROOT$UNIT_DIR/$u" ] || continue
-	systemctl disable --now "$u" || log "systemctl disable --now $u failed"
+# The timer first, so the watchdog does not start again meanwhile. The
+# watchdog's service has no [Install] part, so it is only stopped: systemd
+# answers a disable of it with twelve lines of advice.
+for c in "disable --now trueroot-watchdog.timer" "stop trueroot-watchdog.service" \
+	"disable --now trueroot.service"; do
+	[ -e "$ROOT$UNIT_DIR/${c##* }" ] || continue
+	# shellcheck disable=SC2086 # the words of one command
+	systemctl $c || log "systemctl $c failed"
 done
 if systemctl is-active --quiet trueroot.service; then
 	log "trueroot.service is still running; its units are disabled, but nothing was removed"
 	exit 1
 fi
+# systemd keeps an empty slice. Not before this: it would stop what is in it.
+[ ! -e "$ROOT$UNIT_DIR/trueroot.slice" ] ||
+	systemctl stop trueroot.slice || log "systemctl stop trueroot.slice failed"
 
 failed=0
 if [ "$KEEP_LSM" = 0 ] && [ -e "$ROOT$LSM_DROP_IN" ]; then

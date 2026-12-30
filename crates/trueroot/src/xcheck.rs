@@ -36,6 +36,10 @@
 //! loss is reported once and the gap coming back is not the opposite
 //! verdict.
 //!
+//! What stays under that rate and goes on is counted over a week ([`Slow`])
+//! and is no verdict: it is shown as [`Snapshot::slow_loss`] and degrades the
+//! coverage.
+//!
 //! Runs the kernel says it skipped (each program's `recursion_misses`)
 //! are explained and are no verdict, as far as they go: the trampoline
 //! program's explain a fall, the tracepoint program's a rise (on a kernel
@@ -53,12 +57,18 @@
 //!
 //! What it does not catch: a hook on both paths, a rootkit that rewrites
 //! `XCOUNT`, BPF run by the interpreter, anything in place before the
-//! first full window, and a loss slower than K an hour. See
+//! first full window, and a loss too slow for the week as well. See
 //! `docs/limitations.md`.
 
+use std::cell::Cell;
 use std::collections::VecDeque;
+use std::io;
+use std::time::{Duration, Instant};
 
 use trueroot_events::Tamper;
+
+use crate::procfs::Procfs;
+use crate::side::Side;
 
 /// How the loader's reason starts when no exec count program attached
 /// and the check is off. Coverage reads `degraded` by it
@@ -73,6 +83,14 @@ pub const EPOCH: usize = 60;
 
 /// References kept: with [`EPOCH`], the hour K is counted over.
 pub const HISTORY: usize = 60;
+
+/// Hourly references kept: the week a slow loss is counted over.
+const SLOW_HISTORY: usize = 7 * 24;
+
+/// Execs that allow for one more unexplained loss in the week. The VM logs
+/// have 7.6 million execs and no loss the kernel does not account for, so
+/// at most 0.4 in a million (95 % confidence).
+const SLOW_EXECS: u64 = 1_000_000;
 
 /// Runs the kernel skipped because the program was already running on
 /// that CPU (`bpf_prog_info.recursion_misses`), for each of the two
@@ -100,6 +118,70 @@ struct Reference {
 /// binary loader fails after it, with no tracepoint.
 pub fn threshold(variant: &str) -> u64 {
     if variant == "bprm_execve" { 3 } else { 5 }
+}
+
+/// Execs lost too slowly for K an hour: a rise of the gap over a week.
+///
+/// The gap is taken net of the runs the kernel says it skipped, so what is
+/// left is a hidden exec or, on `begin_new_exec`, a loader that failed. The
+/// second cannot be told from the first, so this is never tamper.
+#[derive(Debug, Default)]
+struct Slow {
+    /// The last [`WINDOW`] net gaps.
+    window: VecDeque<i64>,
+    /// The highest net gap of a window, and `EXEC_OK`, about once an hour,
+    /// oldest first.
+    history: VecDeque<(i64, u64)>,
+    /// References of the hour's check since the newest of these.
+    since: usize,
+    loss: u64,
+}
+
+impl Slow {
+    fn range(&self) -> (i64, i64) {
+        let min = self.window.iter().copied().min().unwrap_or(0);
+        let max = self.window.iter().copied().max().unwrap_or(0);
+        (min, max)
+    }
+
+    /// The hour's check took a reference: every [`HISTORY`]th is kept here
+    /// too, so that what keeps it from taking one (execs that may be held by
+    /// a tracer) holds for the week as well.
+    fn reference(&mut self, exec_ok: u64) {
+        if self.since == 0 {
+            if self.history.len() == SLOW_HISTORY {
+                self.history.pop_front();
+            }
+            self.history.push_back((self.range().1, exec_ok));
+        }
+        self.since = (self.since + 1) % HISTORY;
+    }
+
+    /// The loss so far was a verdict: it is not counted a second time.
+    fn reported(&mut self) {
+        let (min, _) = self.range();
+        for (high, _) in &mut self.history {
+            *high = (*high).max(min);
+        }
+    }
+
+    /// Twice K in the week, and one more for every [`SLOW_EXECS`]. What is
+    /// shown goes when less than half of that is left, not at one reading
+    /// with an exec in flight.
+    fn count(&mut self, k: i64, exec_ok: u64) {
+        let (min, _) = self.range();
+        let Some(low) = self.history.iter().map(|r| r.0).min() else {
+            return;
+        };
+        let execs = self.history.front().map_or(0, |r| r.1);
+        let need = k * 2 + signed(exec_ok.saturating_sub(execs) / SLOW_EXECS);
+        let rise = min.saturating_sub(low);
+        if rise >= need {
+            self.loss = rise.unsigned_abs();
+        } else if rise.saturating_mul(2) < need {
+            self.loss = 0;
+        }
+    }
 }
 
 fn signed(n: u64) -> i64 {
@@ -134,6 +216,9 @@ pub struct Snapshot {
     /// Tasks in a tracing stop that keep the check from taking its first
     /// reference; 0 once it has one.
     pub arming_deferred: u64,
+    /// Execs lost in the last week, too slowly for a verdict; 0 while they
+    /// are fewer than noise may be ([`Slow`]).
+    pub slow_loss: u64,
 }
 
 /// The state machine; one [`XCheck::observe`] per tick.
@@ -151,6 +236,7 @@ pub struct XCheck {
     deferred: u64,
     last: (u64, u64),
     misses: Misses,
+    slow: Slow,
 }
 
 impl XCheck {
@@ -164,6 +250,7 @@ impl XCheck {
             deferred: 0,
             last: (0, 0),
             misses: Misses::default(),
+            slow: Slow::default(),
         }
     }
 
@@ -171,14 +258,15 @@ impl XCheck {
     /// programs the kernel has skipped so far. `held` counts the
     /// tasks in a tracing stop; it is called for the first reference
     /// (again every [`EPOCH`] readings until it counts none) and then only
-    /// when the gap has fallen.
+    /// when the gap has fallen. `None` is not known yet: what depends on it
+    /// waits for the next reading.
     /// The tamper this reading completes, if any.
     pub fn observe(
         &mut self,
         exec_ok: u64,
         exec_tp: u64,
         misses: Misses,
-        held: impl FnOnce() -> u64,
+        held: impl FnOnce() -> Option<u64>,
     ) -> Option<Tamper> {
         self.last = (exec_ok, exec_tp);
         // The kernel's counts only grow: a reading that failed (0) is the
@@ -190,8 +278,14 @@ impl XCheck {
         self.misses = misses;
         if self.window.len() == WINDOW {
             self.window.pop_front();
+            self.slow.window.pop_front();
         }
         self.window.push_back(gap(exec_ok, exec_tp));
+        self.slow.window.push_back(
+            gap(exec_ok, exec_tp)
+                .saturating_sub(signed(misses.tracepoint))
+                .saturating_add(signed(misses.trampoline)),
+        );
         if self.window.len() < WINDOW {
             return None;
         }
@@ -211,13 +305,14 @@ impl XCheck {
                 self.since -= 1;
                 return None;
             }
-            self.deferred = held();
+            self.deferred = held()?;
             if self.deferred > 0 {
                 self.since = EPOCH - 1;
                 return None;
             }
             self.baseline = Some(max);
             self.history.push_back(now);
+            self.slow.reference(exec_ok);
             return None;
         };
         self.since += 1;
@@ -232,15 +327,16 @@ impl XCheck {
         let unseen = since(misses.tracepoint, |r| r.misses.tracepoint);
         let mut ask = Some(held);
         let mut count = None;
-        let mut held = || *count.get_or_insert_with(|| ask.take().map_or(0, |f| signed(f())));
+        let mut held = || *count.get_or_insert_with(|| ask.take()?().map(signed));
         let tamper = if rise.saturating_sub(unseen) >= self.k {
             for r in &mut self.history {
                 r.high = r.high.max(min);
                 r.misses.tracepoint = misses.tracepoint;
             }
+            self.slow.reported();
             Some(Tamper::HookStarved)
         } else if fall.saturating_sub(skipped) >= self.k
-            && fall.saturating_sub(skipped).saturating_sub(held()) >= self.k
+            && held().is_some_and(|n| fall.saturating_sub(skipped).saturating_sub(n) >= self.k)
         {
             for r in &mut self.history {
                 r.low = r.low.min(max);
@@ -250,18 +346,21 @@ impl XCheck {
         } else {
             None
         };
-        if self.since >= EPOCH {
+        // A window below the last reference with a task in a tracing stop may
+        // be held execs: measured from, the resume would be a rise.
+        if self.since >= EPOCH
+            && let Some(held) = (if max < newest.low { held() } else { Some(0) })
+        {
             self.since = 0;
-            // A window below the last reference with a task in a tracing
-            // stop may be held execs: measured from, the resume would be
-            // a rise.
-            if max >= newest.low || held() == 0 {
+            if held == 0 {
                 if self.history.len() == HISTORY {
                     self.history.pop_front();
                 }
                 self.history.push_back(now);
+                self.slow.reference(exec_ok);
             }
         }
+        self.slow.count(self.k, exec_ok);
         tamper
     }
 
@@ -286,6 +385,7 @@ impl XCheck {
             recursion_misses: self.misses.trampoline,
             tp_recursion_misses: self.misses.tracepoint,
             arming_deferred: self.deferred,
+            slow_loss: self.slow.loss,
         }
     }
 }
@@ -329,24 +429,42 @@ impl Skipped {
     }
 }
 
-/// Tasks stopped under ptrace, from `proc` (`/proc`): what [`XCheck`] is
-/// given as the execs a tracer may be holding.
-pub fn traced_stops(proc: &std::path::Path) -> u64 {
-    let Ok(dir) = std::fs::read_dir(proc) else {
-        return 0;
-    };
-    let traced = |e: std::fs::DirEntry| {
-        let name = e.file_name();
-        if !name.as_encoded_bytes().first()?.is_ascii_digit() {
-            return None;
+/// The tasks stopped under ptrace, which [`XCheck`] is given as the execs a
+/// tracer may be holding. Counted by a thread of its own: that reads a file of
+/// every process.
+pub struct Stops {
+    count: Side<(), u64>,
+    asked: Cell<Instant>,
+}
+
+/// How old a count may be: the gap has been where it is for a whole
+/// [`WINDOW`], and so have the tasks that hold it there.
+const FRESH: Duration = Duration::from_secs(5);
+
+impl Stops {
+    pub fn start(proc: &'static Procfs) -> io::Result<Self> {
+        Ok(Self {
+            count: Side::start("trueroot-stops", move |()| proc.traced_stops())?,
+            asked: Cell::new(Instant::now()),
+        })
+    }
+
+    /// `None` while it is being counted: to be asked again.
+    pub fn count(&self) -> Option<u64> {
+        let known = self.count.take();
+        if known.is_some() && self.asked.get().elapsed() <= FRESH {
+            return known;
         }
-        // `pid (comm) state ...`; the comm may hold anything, so the state
-        // is what follows the last `)`.
-        let stat = std::fs::read(e.path().join("stat")).ok()?;
-        let close = stat.iter().rposition(|b| *b == b')')?;
-        (stat.get(close + 2) == Some(&b't')).then_some(())
-    };
-    dir.flatten().filter_map(traced).count() as u64
+        if self.count.give(()) {
+            self.asked.set(Instant::now());
+        }
+        None
+    }
+
+    /// How long the count under way has taken so far.
+    pub fn busy_for(&self) -> Option<Duration> {
+        self.count.busy_for()
+    }
 }
 
 /// The `status.json` block for a check on `variant`.
@@ -362,6 +480,7 @@ pub fn status(variant: &str, snap: &Snapshot) -> crate::status::CrossHookStatus 
         recursion_misses: snap.recursion_misses,
         tp_recursion_misses: snap.tp_recursion_misses,
         arming_deferred: snap.arming_deferred,
+        slow_loss: snap.slow_loss,
     }
 }
 
@@ -388,6 +507,7 @@ mod tests {
                 recursion_misses: 0,
                 tp_recursion_misses: 0,
                 arming_deferred: 0,
+                slow_loss: 0,
             }
         );
     }
@@ -399,7 +519,7 @@ mod tests {
         let back: Status = serde_json::from_value(old).unwrap();
         assert_eq!(back.cross_hook, None);
         let mut x = XCheck::new(5);
-        x.observe(7, 9, Misses::default(), || 0);
+        x.observe(7, 9, Misses::default(), || Some(0));
         let s = Status {
             cross_hook: Some(status("begin_new_exec", &x.snapshot())),
             ..Status::default()
@@ -407,7 +527,7 @@ mod tests {
         let json = serde_json::to_string(&s).unwrap();
         assert!(
             json.contains(
-                r#""cross_hook":{"variant":"begin_new_exec","exec_ok":7,"exec_tp":9,"gap":-2,"window_min_gap":-2,"lost_execs":0,"recursion_misses":0,"tp_recursion_misses":0,"arming_deferred":0}"#
+                r#""cross_hook":{"variant":"begin_new_exec","exec_ok":7,"exec_tp":9,"gap":-2,"window_min_gap":-2,"lost_execs":0,"recursion_misses":0,"tp_recursion_misses":0,"arming_deferred":0,"slow_loss":0}"#
             ),
             "{json}"
         );
@@ -459,7 +579,14 @@ mod tests {
     /// Feeds `gaps` as (`100 + gap`, 100) readings; the verdict of each.
     fn feed(x: &mut XCheck, gaps: &[i64]) -> Vec<Option<Tamper>> {
         gaps.iter()
-            .map(|g| x.observe(100u64.wrapping_add_signed(*g), 100, Misses::default(), || 0))
+            .map(|g| {
+                x.observe(
+                    100u64.wrapping_add_signed(*g),
+                    100,
+                    Misses::default(),
+                    || Some(0),
+                )
+            })
             .collect()
     }
 
@@ -595,7 +722,7 @@ mod tests {
                 start.wrapping_add(i),
                 start.wrapping_add(i),
                 Misses::default(),
-                || 0,
+                || Some(0),
             ));
         }
         assert!(fired(&v).is_empty(), "{v:?}");
@@ -620,7 +747,7 @@ mod tests {
     #[test]
     fn the_snapshot_carries_the_last_reading() {
         let mut x = XCheck::new(3);
-        x.observe(1000, 998, Misses::default(), || 0);
+        x.observe(1000, 998, Misses::default(), || Some(0));
         let s = x.snapshot();
         assert_eq!((s.exec_ok, s.exec_tp, s.gap), (1000, 998, 2));
         assert_eq!(s.window_min_gap, 2);
@@ -640,7 +767,7 @@ mod tests {
                     100u64.wrapping_add_signed(gap),
                     100,
                     Misses::default(),
-                    || held,
+                    || Some(held),
                 )
             })
             .collect()
@@ -717,7 +844,7 @@ mod tests {
                 Misses::default(),
                 || {
                     asked.push(i);
-                    0
+                    Some(0)
                 },
             );
         }
@@ -741,26 +868,6 @@ mod tests {
         assert_eq!(hold(&mut x, 7, 0, 2 * WINDOW), [Tamper::HookStarved]);
     }
 
-    #[test]
-    fn traced_stops_counts_tasks_in_tracing_stop() {
-        let proc = tempfile::tempdir().unwrap();
-        let stat = |pid: &str, text: &str| {
-            std::fs::create_dir(proc.path().join(pid)).unwrap();
-            std::fs::write(proc.path().join(pid).join("stat"), text).unwrap();
-        };
-        stat("10", "10 (make) S 1 10 10 0 -1 4194304 100\n");
-        stat("11", "11 (cc1) t 10 10 10 0 -1 4194304 100\n");
-        // A comm with spaces and a parenthesis; `T` is a job-control stop.
-        stat("12", "12 (a) t (b) t 10 10 10 0 -1 0 0\n");
-        stat("13", "13 (t) T 10 10 10 0 -1 0 0\n");
-        stat("14", "14 (sh) R 10 10 10 0 -1 0 0\n");
-        std::fs::create_dir(proc.path().join("15")).unwrap();
-        std::fs::create_dir(proc.path().join("sys")).unwrap();
-        std::fs::write(proc.path().join("uptime"), "1 1\n").unwrap();
-        assert_eq!(traced_stops(proc.path()), 2);
-        assert_eq!(traced_stops(&proc.path().join("missing")), 0);
-    }
-
     /// Runs the kernel says it skipped explain a fall, and no more of it.
     #[test]
     fn skipped_trampoline_runs_are_not_a_fall() {
@@ -771,7 +878,7 @@ mod tests {
                         trampoline: misses,
                         tracepoint: 0,
                     };
-                    x.observe(100u64.wrapping_add_signed(gap), 100, misses, || 0)
+                    x.observe(100u64.wrapping_add_signed(gap), 100, misses, || Some(0))
                 })
                 .collect()
         };
@@ -831,13 +938,46 @@ mod tests {
         for i in 0..WINDOW + 2 * EPOCH {
             x.observe(100, 100, Misses::default(), || {
                 asked.push(i);
-                1
+                Some(1)
             });
         }
         assert_eq!(
             asked,
             [WINDOW - 1, WINDOW - 1 + EPOCH, WINDOW - 1 + 2 * EPOCH]
         );
+    }
+
+    /// While the count is not known there is no first reference and no
+    /// verdict on a fall; both come with it.
+    #[test]
+    fn a_count_that_is_not_known_yet_is_waited_for() {
+        let mut x = XCheck::new(3);
+        let mut at = |gap: i64, held: Option<u64>| {
+            let ok = 100u64.wrapping_add_signed(gap);
+            let fired = x.observe(ok, 100, Misses::default(), || held);
+            (fired, x.snapshot().baseline)
+        };
+        for _ in 0..2 * WINDOW {
+            assert_eq!(at(0, None), (None, None));
+        }
+        assert_eq!(at(0, Some(0)), (None, Some(0)));
+        for _ in 0..2 * EPOCH {
+            assert_eq!(at(-3, None), (None, Some(0)));
+        }
+        // Held by a tracer after all, then not.
+        assert_eq!(at(-3, Some(3)), (None, Some(0)));
+        assert_eq!(at(-3, Some(0)), (Some(Tamper::TrampolineStarved), Some(0)));
+    }
+
+    /// A rise needs no count.
+    #[test]
+    fn a_rise_is_a_verdict_without_the_count() {
+        let mut x = XCheck::new(3);
+        feed(&mut x, &[0; WINDOW]);
+        let fired: Vec<Tamper> = (0..WINDOW)
+            .filter_map(|_| x.observe(104, 100, Misses::default(), || None))
+            .collect();
+        assert_eq!(fired, [Tamper::HookStarved]);
     }
 
     /// Round 2, item 1: while the gap is below the newest reference and a
@@ -875,7 +1015,7 @@ mod tests {
                         trampoline: misses,
                         tracepoint: 0,
                     };
-                    x.observe(100u64.wrapping_add_signed(gap), 100, misses, || 0)
+                    x.observe(100u64.wrapping_add_signed(gap), 100, misses, || Some(0))
                 })
                 .collect()
         };
@@ -917,7 +1057,7 @@ mod tests {
                         trampoline: 0,
                         tracepoint,
                     };
-                    x.observe(100u64.wrapping_add_signed(gap), 100, misses, || 0)
+                    x.observe(100u64.wrapping_add_signed(gap), 100, misses, || Some(0))
                 })
                 .collect()
         };
@@ -930,5 +1070,146 @@ mod tests {
         assert!(at(&mut x, 21, 20, 3 * WINDOW).is_empty(), "fired again");
         assert_eq!(x.snapshot().tp_recursion_misses, 20);
         assert_eq!(x.snapshot().lost_execs, 21);
+    }
+
+    const HOUR: usize = 3600;
+
+    /// Feeds a host that execs `rate` times a second and loses one exec
+    /// every `every` readings, `n` readings long. The verdicts, and the
+    /// reading at which `slow_loss` was first above 0.
+    fn lose(x: &mut XCheck, rate: u64, every: usize, n: usize) -> (Vec<Tamper>, Option<usize>) {
+        let (mut fired, mut found) = (Vec::new(), None);
+        for i in 0..n {
+            let ok = i as u64 * rate;
+            let tp = ok - (i / every) as u64;
+            fired.extend(x.observe(ok, tp, Misses::default(), || Some(0)));
+            if found.is_none() && x.snapshot().slow_loss > 0 {
+                found = Some(i);
+            }
+        }
+        (fired, found)
+    }
+
+    /// Issue 2: a loss that stays under K an hour is reported in the end,
+    /// and not as tamper. One exec in 33 hours is the slowest that is (one
+    /// in 18 on `begin_new_exec`), ten readings after the sixth (tenth).
+    #[test]
+    fn a_slow_steady_loss_is_reported() {
+        for (variant, hours, nth) in [
+            ("bprm_execve", 1, 6),
+            ("bprm_execve", 33, 6),
+            ("begin_new_exec", 18, 10),
+        ] {
+            let mut x = XCheck::new(threshold(variant));
+            let n = hours * HOUR * nth + 2 * WINDOW;
+            let (fired, found) = lose(&mut x, 1, hours * HOUR, n);
+            assert!(fired.is_empty(), "{variant} {hours}: {fired:?}");
+            let want = hours * HOUR * nth + WINDOW - 1;
+            assert_eq!(found, Some(want), "{variant}: one in {hours} hours");
+            assert_eq!(x.snapshot().slow_loss, nth as u64);
+        }
+    }
+
+    /// The limit `docs/limitations.md` states: slower than that is not.
+    #[test]
+    fn a_loss_slower_than_the_week_allows_is_not_reported() {
+        for (variant, hours) in [("bprm_execve", 34), ("begin_new_exec", 19)] {
+            let mut x = XCheck::new(threshold(variant));
+            let (fired, found) = lose(&mut x, 1, hours * HOUR, 11 * hours * HOUR);
+            assert_eq!((fired.len(), found), (0, None), "{variant}: {hours}");
+        }
+    }
+
+    /// A host with many execs is allowed one more for each million.
+    #[test]
+    fn the_slow_threshold_grows_with_the_execs() {
+        // Six lost in six hours, among 2.5 million execs: 8 are needed.
+        let mut x = XCheck::new(3);
+        let rate = 2_500_000 / (6 * HOUR as u64);
+        let (_, found) = lose(&mut x, rate, HOUR, 9 * HOUR);
+        // Eight hours on, 3.3 million have run and 8 are lost: 9 are needed.
+        assert_eq!(found, None);
+        // The same losses on a quiet host are found at the sixth.
+        let mut x = XCheck::new(3);
+        assert_eq!(lose(&mut x, 1, HOUR, 9 * HOUR).1, Some(6 * HOUR + 9));
+    }
+
+    /// What was reported goes when its execs are a week old, and not at one
+    /// reading that is lower than the last.
+    #[test]
+    fn a_slow_loss_is_shown_until_it_is_a_week_old() {
+        let mut x = XCheck::new(3);
+        lose(&mut x, 1, HOUR, 6 * HOUR + WINDOW);
+        assert_eq!(x.snapshot().slow_loss, 6);
+        let at = |x: &mut XCheck, gap: i64, n: usize| hold(x, gap, 0, n);
+        at(&mut x, 5, WINDOW);
+        assert_eq!(x.snapshot().slow_loss, 6, "an exec in flight");
+        at(&mut x, 6, 7 * 24 * HOUR - 6 * HOUR);
+        assert_eq!(x.snapshot().slow_loss, 6);
+        at(&mut x, 6, 6 * HOUR);
+        assert_eq!(x.snapshot().slow_loss, 0);
+    }
+
+    /// A loss that was a verdict is not reported a second time.
+    #[test]
+    fn a_verdict_is_not_also_a_slow_loss() {
+        let mut x = XCheck::new(3);
+        feed(&mut x, &[0; WINDOW]);
+        assert_eq!(hold(&mut x, 20, 0, 2 * HOUR), [Tamper::HookStarved]);
+        assert_eq!(x.snapshot().slow_loss, 0);
+    }
+
+    /// Execs parked for days by a tracer and then released are no loss.
+    #[test]
+    fn execs_held_for_days_are_no_slow_loss() {
+        let mut x = XCheck::new(3);
+        feed(&mut x, &[0; WINDOW]);
+        hold(&mut x, -9, 9, 30 * HOUR);
+        hold(&mut x, 0, 0, 3 * HOUR);
+        assert_eq!(x.snapshot().slow_loss, 0);
+    }
+
+    /// Two weeks of a busy host (8 execs a second) with the noise the VM
+    /// logs show and more: skips the kernel counts, on both programs, readings
+    /// with execs in flight, and unexplained losses at the highest rate the
+    /// logs leave possible (none in 7.6 million execs: at most 3 in 7.6
+    /// million, with 95 % confidence).
+    #[test]
+    fn two_weeks_of_noise_are_no_slow_loss() {
+        for (variant, flight) in [("bprm_execve", 1u64), ("begin_new_exec", 0)] {
+            for seed in 1..=2u64 {
+                let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                let mut random = |below: u64| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    state % below
+                };
+                let mut x = XCheck::new(threshold(variant));
+                let (mut ok, mut tp, mut lost) = (0u64, 0u64, 0u64);
+                let mut misses = Misses::default();
+                for _ in 0..14 * 24 * HOUR {
+                    ok += 8;
+                    tp += 8;
+                    if random(3600) == 0 {
+                        misses.tracepoint += 1;
+                        tp -= 1;
+                    }
+                    if random(7200) == 0 {
+                        misses.trampoline += 1;
+                        ok -= 1;
+                    }
+                    if random(7_600_000) < 24 {
+                        lost += 1;
+                        tp -= 1;
+                    }
+                    let busy = if random(10) == 0 { random(4) } else { 0 };
+                    let (a, b) = if flight == 1 { (0, busy) } else { (busy, 0) };
+                    assert_eq!(x.observe(ok + a, tp + b, misses, || Some(0)), None);
+                    assert_eq!(x.snapshot().slow_loss, 0, "{variant} {seed}: {lost}");
+                }
+                assert!(misses.tracepoint > 250, "{}", misses.tracepoint);
+            }
+        }
     }
 }

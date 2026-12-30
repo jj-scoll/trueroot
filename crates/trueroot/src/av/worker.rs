@@ -30,9 +30,21 @@ const MAX_RULES: u32 = 1_000_000;
 #[cfg(feature = "test-hooks")]
 pub const TEST_OPEN_ID: u64 = u64::MAX;
 
+/// Gives up what the unit's `OOMScoreAdjust=` does for the daemon, and what each
+/// of its children inherits: a worker holds what strangers wrote, and a lost
+/// one is replaced. Best effort.
+///
+/// For the child to do itself, before anything else, and not between fork and
+/// exec: every user can make a lookup under `/proc/self` wait as long as they
+/// like, and until the exec the daemon waits with the child.
+pub fn share_oom_risk() {
+    let _ = std::fs::write("/proc/self/oom_score_adj", "0");
+}
+
 /// Runs the worker on `sock_fd`. Exit 0 when the daemon closes the socket,
 /// 1 after a `Fatal`.
 pub fn run(sock_fd: RawFd, uid: u32, gid: u32) -> ExitCode {
+    share_oom_risk();
     // SAFETY: F_GETFD only reads the descriptor table.
     if unsafe { libc::fcntl(sock_fd, libc::F_GETFD) } < 0 {
         eprintln!("trueroot: scan-worker is started by the daemon");
@@ -193,10 +205,21 @@ fn scan_fd(
 // ---------------------------------------------------------------------------
 // The daemon's side.
 
-/// Starts `exe scan-worker` with one end of a new socketpair as its
-/// [`SOCK_FD`] and returns the other end. The child gets an empty
-/// environment and no descriptor of the caller's but stderr.
+/// Starts `exe scan-worker`, see [`spawn_with_socket`].
 pub fn spawn(exe: &Path, uid: u32, gid: u32) -> io::Result<(Child, OwnedFd)> {
+    let mut cmd = Command::new(exe);
+    cmd.arg("scan-worker")
+        .arg("--uid")
+        .arg(uid.to_string())
+        .arg("--gid")
+        .arg(gid.to_string());
+    spawn_with_socket(cmd)
+}
+
+/// Starts `cmd` with one end of a new socketpair as its [`SOCK_FD`] and
+/// returns the other end. The child gets an empty environment and no
+/// descriptor of the caller's but stderr.
+pub(crate) fn spawn_with_socket(mut cmd: Command) -> io::Result<(Child, OwnedFd)> {
     let mut fds = [0; 2];
     // SAFETY: `fds` is a valid array of two ints.
     let r = unsafe {
@@ -213,15 +236,7 @@ pub fn spawn(exe: &Path, uid: u32, gid: u32) -> io::Result<(Child, OwnedFd)> {
     // SAFETY: both descriptors were just created and nothing else owns them.
     let (ours, theirs) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
     let raw = theirs.as_raw_fd();
-    let mut cmd = Command::new(exe);
-    cmd.arg("scan-worker")
-        .arg("--uid")
-        .arg(uid.to_string())
-        .arg("--gid")
-        .arg(gid.to_string())
-        .env_clear()
-        .stdin(Stdio::null())
-        .stdout(Stdio::null());
+    cmd.env_clear().stdin(Stdio::null()).stdout(Stdio::null());
     // SAFETY: the closure runs between fork and exec and makes only
     // async-signal-safe calls (dup2, fcntl, close_range).
     unsafe {

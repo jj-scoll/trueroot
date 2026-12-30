@@ -23,8 +23,8 @@ use aya_ebpf::{
     programs::SkBuffContext,
 };
 use trueroot_common::net::{
-    DNS_TTL_MAX_S, DNS_TTL_MIN_S, DnsHashKey, DnsKey, DnsSockVal, DnsVal, RawDnsLearn, Sip13,
-    net_stat, v4_mapped,
+    DNS_SOCK_WAYS, DNS_TTL_MAX_S, DNS_TTL_MIN_S, DnsHashKey, DnsKey, DnsSockVal, DnsVal,
+    RawDnsLearn, Sip13, in_scope, net_stat, netns_id, sock_row, v4_mapped,
 };
 use trueroot_common::{KIND_DNS_LEARN, RAW_VERSION};
 
@@ -36,6 +36,12 @@ use crate::net::count;
 /// Name elements and records one reply may cost. A record whose owner is
 /// a pointer is one step; an owner spelt out is one step per label more.
 pub const MAX_STEPS: u32 = 256;
+
+/// How old a row gets before a reply makes it new again: longer than most
+/// sockets live. Any four newer sockets of its group push a row out, and among
+/// 1000 new ones there are four of one group for one row in 20: so not longer
+/// than some hundred take to come.
+const REFRESH_NS: u64 = 100_000_000;
 
 const IPPROTO_UDP: u8 = 17;
 const DNS_PORT: u16 = 53;
@@ -61,6 +67,8 @@ struct St {
     fixed: u32,
     _pad: u32,
     hash: u64,
+    /// `DnsKey.name_hash` of this reply's rows.
+    key: u64,
     now: u64,
     sock: DnsSockVal,
 }
@@ -156,11 +164,47 @@ pub fn on_ingress(ctx: &SkBuffContext) -> i32 {
     // SAFETY: helper taking the program's own context. On ingress the
     // socket is the receiving one.
     let cookie = unsafe { bpf_get_socket_cookie(ctx.as_ptr()) };
-    // SAFETY: a live map value; copied out at once.
-    let Some(sock) = DNS_SOCK.get_ptr(&cookie).map(|p| unsafe { *p }) else {
-        count(net_stat::DNS_NO_QUERY);
+    let Some(key) = DNS_HASH_KEY.get(0) else {
         return 1;
     };
+    let first = sock_row(cookie, key);
+    // SAFETY: a live map value; copied out at once.
+    let row = |at: u64| DNS_SOCK.get_ptr(&at).map(|p| unsafe { *p });
+    let (mut at, mut taken, mut i) = (0, 0, 0);
+    while i < DNS_SOCK_WAYS {
+        if let Some(v) = row(first + i) {
+            taken += 1;
+            if v.unmarked(cookie, key).is_some() {
+                at = first + i;
+            }
+        }
+        i += 1;
+    }
+    // Read again, so that the parser is verified once and not for each `i`.
+    let Some((p, sock)) = DNS_SOCK.get_ptr_mut(&at).and_then(|p| {
+        // SAFETY: a live map value; copied out at once.
+        Some((p, unsafe { *p }.unmarked(cookie, key)?))
+    }) else {
+        // No row is ever deleted: with a place free, this socket had none.
+        // With none free it may have had none either.
+        count(if taken == DNS_SOCK_WAYS {
+            net_stat::DNS_SOCK_FULL
+        } else {
+            net_stat::DNS_NO_QUERY
+        });
+        return 1;
+    };
+    // SAFETY: a helper taking nothing.
+    let now = unsafe { bpf_ktime_get_boot_ns() };
+    // Only the connect of a connected socket runs a hook. While it gets
+    // replies its row counts as new, or the sockets after it would take it.
+    if now.saturating_sub(sock.last_ns) > REFRESH_NS {
+        // SAFETY: a map value, live or replaced just now. A row that takes the
+        // place is another element: looked up again, it would get this
+        // socket's time. The replaced element can hold a row again after one
+        // more update on that CPU. The time then spoils that row (`marked`).
+        unsafe { (*p).last_ns = sock.marked(cookie, key, now).last_ns };
+    }
     let Some(s) = DNS_SCRATCH.get_ptr_mut(0) else {
         return 1;
     };
@@ -174,7 +218,7 @@ pub fn on_ingress(ctx: &SkBuffContext) -> i32 {
         wv(&raw mut (*s).busy, 1);
         let st = (&raw mut (*s).rest).cast::<St>();
         wv(&raw mut (*st).sock, sock);
-        wv(&raw mut (*st).now, bpf_ktime_get_boot_ns());
+        wv(&raw mut (*st).now, now);
         match parse(ctx, s, st, udp + 8) {
             End::Done => {}
             End::Malformed => count(net_stat::DNS_MALFORMED),
@@ -246,7 +290,10 @@ unsafe fn parse(ctx: &SkBuffContext, s: *mut DnsScratch, st: *mut St, dns: u32) 
             return End::Malformed;
         };
         wv(&raw mut (*st).name_len, l);
-        wv(&raw mut (*st).hash, hash_name(name, key, st));
+        let hash = hash_name(name, key, st);
+        let scope = rv(&raw const (*st).sock.session._pad);
+        wv(&raw mut (*st).hash, hash);
+        wv(&raw mut (*st).key, in_scope(hash, scope));
         // Past the root byte, QTYPE and QCLASS.
         wv(&raw mut (*st).off, q + rv(&raw const (*st).name_len) + 5);
         wv(&raw mut (*st).an_left, u32::from(an));
@@ -471,6 +518,7 @@ unsafe fn record_fields(s: *mut DnsScratch, st: *const St) {
         (*r).hdr.lineage.tags = sock.tags;
         (*r).name_hash = rv(&raw const (*st).hash);
         (*r).name_len = rv(&raw const (*st).name_len) as u16;
+        (*r).netns = netns_id(sock.session._pad);
     }
 }
 
@@ -491,7 +539,7 @@ unsafe fn learn(s: *mut DnsScratch, st: *mut St, ttl: u32) {
     let (hash, now, sock, a0, a1) = unsafe {
         let addr = (&raw const (*s).rec.addr).cast::<u64>();
         (
-            rv(&raw const (*st).hash),
+            rv(&raw const (*st).key),
             rv(&raw const (*st).now),
             rv(&raw const (*st).sock),
             rv(addr),

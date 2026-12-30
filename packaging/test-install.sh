@@ -15,14 +15,29 @@ export T
 : >"$T/clock"
 
 mkdir "$T/bin"
+# NO_NAMES=1: the host's name service does not answer.
 cat >"$T/bin/id" <<'STUB'
 #!/bin/sh
+if [ "$1" = -un ]; then
+	[ -z "${NO_NAMES:-}" ] || exec held
+	echo "some body"
+	exit
+fi
 echo "${FAKE_UID:-0}"
 STUB
 # Time passes only here. SIGNAL=<name>: the first sleep, which is during the
-# health gate, sends the installer that signal.
-cat >"$T/bin/sleep" <<'STUB'
+# health gate, sends the installer that signal. A tenth of a second is the
+# wait for a command that runs beside the installer: it does not count, and
+# is over at once if that command is a chmod that hangs (HELD).
+SLEEP=$(command -v sleep)
+cat >"$T/bin/sleep" <<STUB
 #!/bin/sh
+if [ "\$1" = 0.1 ]; then
+	case \${HELD:-} in "" | /proc) exec $SLEEP 0.1 ;; esac
+	exit
+fi
+STUB
+cat >>"$T/bin/sleep" <<'STUB'
 echo x >>"$T/clock"
 if [ -n "${SIGNAL:-}" ] && [ ! -e "$T/signalled" ]; then
 	touch "$T/signalled"
@@ -81,6 +96,61 @@ for to; do :; done
 [ "\$to" != "\${CTRL_C_ON:-}" ] || kill -s INT "\$PPID" "\$\$"
 exec $(command -v rm) "\$@"
 STUB
+# HELD=<path>: chmod waits there for another program and changes nothing. With
+# /proc it is the search for open directories that waits. `held` has the pid of
+# the one that waits. FIXED=<path>: its mode cannot be changed.
+cat >"$T/bin/chmod" <<STUB
+#!/bin/sh
+for to; do :; done
+[ "\$to" != "\${HELD:-}" ] || exec held
+[ "\$to" != "\${FIXED:-}" ] || exit 1
+exec $(command -v chmod) "\$@"
+STUB
+# NAMED=<path>: to the search, what has $T/elsewhere open has that path open, as
+# a process with mounts of its own can. KILLED=<command>: that one, of those the
+# search is made of, ends by SIGKILL.
+cat >"$T/bin/find" <<STUB
+#!/bin/sh
+case "\$1" in
+/proc/*)
+	[ "\${HELD:-}" != /proc ] || exec held
+	[ "\${KILLED:-}" != find ] || kill -s KILL "\$\$"
+	if [ -n "\${NAMED:-}" ]; then
+		for a; do
+			[ "\$a" != "\$NAMED" ] || a=\$T/elsewhere
+			set -- "\$@" "\$a"
+			shift
+		done
+		$(command -v find) "\$@" | sed "s|\$T/elsewhere|\$NAMED|"
+		exit
+	fi
+	;;
+esac
+exec $(command -v find) "\$@"
+STUB
+cat >"$T/bin/held" <<STUB
+#!/bin/sh
+echo \$\$ >"\$T/held"
+exec $SLEEP 20
+STUB
+# The tests may run as root or not. OWNER=<uid>: whose the processes are.
+cat >"$T/bin/stat" <<STUB
+#!/bin/sh
+if [ "\$1 \$2" = "-L -c" ]; then
+	[ "\${KILLED:-}" != stat ] || kill -s KILL "\$\$"
+	format=\$3
+	shift 3
+	case \$format in *%U*) [ -z "\${NO_NAMES:-}" ] || exec held ;; esac
+	case \$format in *%u*) format=\${format%%%u*}\${OWNER:-1000}\${format#*%u} ;; esac
+	set -- -L -c "\$format" "\$@"
+fi
+exec $(command -v stat) "\$@"
+STUB
+cat >"$T/bin/xargs" <<STUB
+#!/bin/sh
+[ "\${KILLED:-}" != xargs ] || kill -s KILL "\$\$"
+exec $(command -v xargs) "\$@"
+STUB
 cat >"$T/bin/journalctl" <<'STUB'
 #!/bin/sh
 STUB
@@ -91,11 +161,24 @@ STUB
 # start: `rules-bad` is there when the config names a rules directory that is
 # missing, that group or others can write to, or that has a rule saying FAILS.
 # The policy it loaded is in `loaded`; `start` leaves a running one alone.
+# REFUSED="<arguments>": that call fails. `disable` of a unit without an
+# [Install] part succeeds with a long remark, as in systemd 259.
 cat >"$T/bin/systemctl" <<'STUB'
 #!/bin/sh
 echo "$*" >>"$T/systemctl.log"
+if [ "$*" = "${REFUSED:-}" ]; then
+	echo "Failed to $1: Access denied" >&2
+	exit 1
+fi
+if [ "$1" = disable ]; then
+	for unit; do :; done
+	grep -qx '\[Install\]' "$TRUEROOT_INSTALL_ROOT/etc/systemd/system/$unit" ||
+		echo "The unit files have no installation config" >&2
+fi
 case "$*" in
 "restart trueroot.service "* | "start trueroot.service "*)
+	# shellcheck disable=SC2086 # a list
+	(cd "$TRUEROOT_INSTALL_ROOT" && stat -c '%a %n' $DAEMON_DIRS 2>/dev/null) >"$T/modes"
 	[ ! -e "$T/start-limit-hit" ] || exit 1
 	if [ "${1#start}" = "$1" ] || [ ! -e "$T/active" ]; then
 		cat "$TRUEROOT_INSTALL_ROOT/var/lib/trueroot/policy/active.toml" >"$T/loaded" 2>/dev/null
@@ -161,6 +244,7 @@ case "$*" in
 	polls=$(wc -l <"$T/polls")
 	! grep -q '^# .*BLIPS' "$0" || [ "$polls" -lt 5 ] || [ "$polls" -gt 6 ] || exit 1
 	! grep -q '^# .*FADES' "$0" || [ "$polls" -lt 5 ] || exit 1
+	! grep -q -e rules_missing -e rules_damaged "${STATUS_JSON:-$T/status.json}" || exit 1
 	flag NO_FIELD || { ! refuses "$T/loaded" && ! large "$T/loaded"; } || exit 1
 	case $3:$tier in T0:T? | T1:T1 | T1:T2 | T2:T2) [ "$tier" != Tx ] ;; *) exit 1 ;; esac
 	;;
@@ -282,7 +366,7 @@ echo '# FAILS' >>"$T/badrule/sigma/linux/miner.yml"
 mv "$T/badrule/sigma/web" "$T/badrule/sigma/extra"
 reseal badrule
 
-UNITS="trueroot-watchdog.service trueroot-watchdog.timer trueroot.service"
+UNITS="trueroot-watchdog.service trueroot-watchdog.timer trueroot.service trueroot.slice"
 
 # new_root: an empty host.
 new_root() {
@@ -309,9 +393,9 @@ run() {
 }
 
 # snapshot [dir]: every path of the fake root, or of one directory in it,
-# with its contents' hash.
+# with its contents' hash. The installer's lock is not part of what it installs.
 snapshot() {
-	(cd "$R${1:-}" && find . | LC_ALL=C sort | while read -r p; do
+	(cd "$R${1:-}" && find . ! -path ./run/trueroot-install.lock | LC_ALL=C sort | while read -r p; do
 		if [ -f "$p" ]; then sha256sum "$p"; else echo "$p"; fi
 	done)
 }
@@ -364,6 +448,8 @@ user_rules_kept() {
 }
 no_leftovers() { [ -z "$(find "$R" -name '*.new' -o -name '.trueroot-install*' -o -name pending -o -name new-config.toml)" ]; }
 said() { grep -q -e "$1" "$T/err"; }
+# The policy comes first: the reboot ends what is in force from before.
+said_to_reboot() { said 'check the policy, then reboot.*policy: line.*trueroot policy apply'; }
 called() { grep -q -x -e "$1" "$T/systemctl.log"; }
 # set_aside_is <dir> <title>: a pack of the user's that made way for a
 # shipped one, where neither script deletes it.
@@ -377,6 +463,281 @@ own_pack() {
 own_pack_is() { grep -qx "title: $2" "$R/etc/trueroot/sigma/$1/own.yml"; }
 others_kept() { present /etc/systemd/system/other.service && present /usr/local/bin/other; }
 
+# The directories in which the daemon makes files at its start.
+export DAEMON_DIRS="run/trueroot run/trueroot/fim var/lib/trueroot var/lib/trueroot/policy var/lib/trueroot/av
+var/lib/trueroot/sigs var/lib/trueroot/sigs/staging var/log/trueroot var/log/trueroot/ecs
+var/log/trueroot/forward"
+# old_dirs <mode>: those, as an earlier version made them.
+old_dirs() {
+	for dir in $DAEMON_DIRS; do
+		mkdir -p "$R/$dir"
+		chmod "$1" "$R/$dir"
+	done
+}
+# modes_are <mode>: all of them had it when the service was restarted.
+modes_are() {
+	for dir in $DAEMON_DIRS; do echo "$1 $dir"; done | cmp -s - "$T/modes"
+}
+mode_is() { [ "$(stat -c %a "$R$1")" = "$2" ]; }
+# upgrade_refused <message>: what is installed stays, and stays as it runs.
+upgrade_refused() {
+	check "exit $rc" rc_is 2
+	check message said "$1"
+	check "what is installed changed" [ "$(snapshot)" = "$(cat "$T/before")" ]
+	check "the service was touched" [ -z "$(grep -v '^is-active ' "$T/systemctl.log")" ]
+}
+gone() { ! kill -0 "$1" 2>/dev/null; }
+# old_install: v1, with the directories of an earlier version.
+old_install() {
+	new_root
+	run v1 install.sh
+	old_dirs 0755
+	snapshot >"$T/before"
+	: >"$T/systemctl.log"
+}
+# held_up <path> <message>: an upgrade with HELD, and with a reader that waits for the end
+# of its output. One more works while what was held up is still there: it kept
+# neither the output nor the lock.
+held_up() {
+	export HELD="$1"
+	{
+		rc=0
+		sh "$T/v2/install.sh" 2>&1 || rc=$?
+		echo "$rc" >"$T/rc"
+	} | cat >"$T/err"
+	unset HELD
+	rc=$(cat "$T/rc")
+	upgrade_refused "$2"
+	check "somebody waited" kill -0 "$(cat "$T/held")"
+	run v2 install.sh
+	check "exit $rc afterwards" rc_is 0
+	check version installed_is v2
+	kill "$(cat "$T/held")" || :
+}
+
+new_root
+begin a_first_install_makes_no_daemon_directories
+run v1 install.sh
+check "exit $rc" rc_is 0
+check directories [ ! -s "$T/modes" ]
+end
+
+begin an_upgrade_stops_others_from_listing_the_daemons_directories
+old_dirs 0755
+run v2 install.sh
+check "exit $rc" rc_is 0
+check "modes at the restart: $(xargs <"$T/modes")" modes_are 711
+end
+
+begin an_upgrade_only_takes_rights_away
+old_dirs 0750
+run v1 install.sh
+check "exit $rc" rc_is 0
+check "modes at the restart: $(xargs <"$T/modes")" modes_are 710
+old_dirs 0700
+run v2 install.sh
+check "exit $rc" rc_is 0
+check "modes at the restart: $(xargs <"$T/modes")" modes_are 700
+end
+
+# Those of the host's config, and of the one that comes with the upgrade.
+begin an_upgrade_closes_the_directories_a_config_names
+old_install
+mkdir -p "$R/srv/state dir/sigs/staging" "$R/srv/run/fim" "$R/srv/ecs" "$R/srv/feed" "$R/srv/other"
+chmod -R 0755 "$R/srv"
+printf '%s\n' 'state_dir = "/srv/state dir" # "here"' "run_dir = '/srv/run'" \
+	'#ecs_dir = "/srv/other"' >"$R/etc/trueroot/config.toml"
+printf '%s\n' 'ecs_dir="/srv/ecs"' '  forward_dir = "/srv/feed"' >"$T/moved.toml"
+run v2 install.sh --config "$T/moved.toml"
+check "exit $rc" rc_is 0
+for d in "state dir" "state dir/sigs" "state dir/sigs/staging" run run/fim ecs feed; do
+	check "mode of $d" mode_is "/srv/$d" 711
+done
+check "closed another directory" mode_is /srv/other 755
+end
+
+# The daemon takes no link for a directory of its own. The one above the feeds
+# can be a link.
+begin an_upgrade_leaves_the_mode_of_what_a_link_points_to
+old_install
+mv "$R/var/log/trueroot" "$R/srv-logs"
+ln -s "$R/srv-logs" "$R/var/log/trueroot"
+run v2 install.sh
+check "exit $rc" rc_is 0
+check "mode of the target" mode_is /srv-logs 755
+check "mode of the feed in it" mode_is /srv-logs/ecs 711
+end
+
+for d in run/trueroot var/lib/trueroot var/lib/trueroot/policy var/lib/trueroot/av var/log/trueroot/ecs; do
+	begin "an_upgrade_stops_at_a_directory_in_use_$(echo "$d" | tr / _)"
+	old_install
+	held_up "$R/$d" "^install: /$d is in use by another program.*Restart the host"
+	end
+done
+
+begin an_upgrade_stops_at_a_directory_it_cannot_close
+old_install
+export FIXED="$R/var/lib/trueroot/av"
+run v2 install.sh
+unset FIXED
+upgrade_refused '^install: cannot change the mode of /var/lib/trueroot/av, so nothing was installed'
+end
+
+# To close a directory does not end what has it open. A link on the way to it
+# does not hide that.
+for d in run/trueroot var/log/trueroot/ecs; do
+	begin "an_upgrade_names_the_process_that_has_a_directory_open_$(echo "$d" | tr / _)"
+	old_install
+	mv "$R/var/log" "$R/logs"
+	ln -s "$R/logs" "$R/var/log"
+	snapshot >"$T/before"
+	"$SLEEP" 60 <"$R/$d" &
+	pid=$!
+	for i in 1 2; do # the second time the directory is closed already
+		run v2 install.sh
+		upgrade_refused "^install: .*so nothing was installed. End them, then run install.sh again"
+		check "pid, run $i" said "^install: process $pid of some body (uid 1000) has /$d open"
+	done
+	export OWNER=0
+	run v2 install.sh
+	unset OWNER
+	check "exit $rc with a process of root" rc_is 0
+	run v1 install.sh
+	check "exit $rc with the process still there" rc_is 2
+	kill "$pid"
+	wait "$pid" 2>/dev/null || :
+	run v1 install.sh
+	check "exit $rc afterwards" rc_is 0
+	check version installed_is v1
+	end
+done
+
+# Nobody needs a right to the directory for either of these, so they must not
+# stop an upgrade.
+begin an_upgrade_goes_on_beside_a_descriptor_that_reads_nothing
+old_install
+old_dirs 0711
+D="$R/run/trueroot" python3 -c 'import os, time
+os.dup2(os.open(os.environ["D"], os.O_PATH), 0)
+time.sleep(60)' &
+pid=$!
+for i in $(seq 50); do
+	[ "$(readlink "/proc/$pid/fd/0")" != "$R/run/trueroot" ] || break
+	"$SLEEP" 0.1
+done
+check "it is not open" [ "$(readlink "/proc/$pid/fd/0")" = "$R/run/trueroot" ]
+run v2 install.sh
+check "exit $rc" rc_is 0
+check version installed_is v2
+kill "$pid"
+end
+
+begin an_upgrade_goes_on_beside_another_directory_of_the_same_name
+old_install
+mkdir -p "$T/elsewhere"
+"$SLEEP" 60 <"$T/elsewhere" &
+pid=$!
+export NAMED="$R/run/trueroot"
+run v2 install.sh
+unset NAMED
+check "exit $rc" rc_is 0
+check version installed_is v2
+kill "$pid"
+end
+
+# The message has a name to start from, and nothing of the search stays behind.
+begin an_upgrade_ends_a_search_that_takes_too_long
+old_install
+rm -f "$T/held"
+export HELD=/proc
+run v2 install.sh
+unset HELD
+upgrade_refused '^install: /proc does not say.*so nothing was installed.*restart the host'
+[ "$(stat -c %u "$T")" = 0 ] || # the processes of root are not counted
+	check "no user" said '^install: the processes of some body (uid [0-9]*) have room for [0-9]* open files$'
+check "it did not search" [ -s "$T/held" ]
+check "the search goes on" gone "$(cat "$T/held")"
+run v2 install.sh
+check "exit $rc afterwards" rc_is 0
+check version installed_is v2
+end
+
+# With many descriptors and a slow name service, that is what takes long.
+begin an_upgrade_looks_up_only_the_names_it_logs
+old_install
+mkdir -p "$T/elsewhere"
+"$SLEEP" 60 <"$T/elsewhere" &
+pid=$!
+export NO_NAMES=1 NAMED="$R/run/trueroot"
+run v2 install.sh
+unset NAMED
+check "exit $rc beside another directory" rc_is 0
+kill "$pid"
+"$SLEEP" 60 <"$R/run/trueroot" &
+pid=$!
+run v1 install.sh
+unset NO_NAMES
+check "exit $rc with it open" rc_is 2
+check message said "^install: process $pid of ? (uid 1000) has /run/trueroot open"
+kill "$pid"
+end
+
+begin an_upgrade_that_stops_says_if_no_daemon_runs
+old_install
+"$SLEEP" 60 <"$R/run/trueroot" &
+pid=$!
+run v2 install.sh
+check "exit $rc" rc_is 2
+check "said so of one that runs" [ -z "$(grep 'no daemon' "$T/err")" ]
+rm "$T/active"
+run v2 install.sh
+upgrade_refused '^install: no daemon is running, so this host is not protected.*systemctl start trueroot.service'
+kill "$pid"
+end
+
+# As when memory runs out.
+for c in find xargs stat; do
+	begin "an_upgrade_stops_if_the_search_is_cut_short_$c"
+	old_install
+	export KILLED=$c
+	run v2 install.sh
+	unset KILLED
+	upgrade_refused '^install: /proc does not say.*so nothing was installed'
+	end
+done
+
+# Until the next start of the host, which empties /run.
+begin an_upgrade_from_open_directories_says_to_restart_the_host_once
+old_install
+"$SLEEP" 60 <"$R/run/trueroot" &
+pid=$!
+run v2 install.sh
+check "exit $rc with it open" rc_is 2
+kill "$pid"
+wait "$pid" 2>/dev/null || :
+for i in 1 2; do
+	run v2 install.sh
+	check "exit $rc, run $i" rc_is 0
+	check "message, run $i" said 'install: .*[Rr]estart the host once'
+done
+rm "$R/run/trueroot-install.lock"
+run v2 install.sh
+check "exit $rc after a restart" rc_is 0
+check "message after a restart" [ -z "$(grep -i 'restart the host' "$T/err")" ]
+end
+
+# Whoever can open the lock can take it.
+begin only_root_can_open_the_lock
+new_root
+run v1 install.sh
+check "exit $rc" rc_is 0
+check "mode of a new one" mode_is /run/trueroot-install.lock 600
+chmod 0644 "$R/run/trueroot-install.lock"
+run v2 install.sh
+check "exit $rc" rc_is 0
+check "mode of an old one" mode_is /run/trueroot-install.lock 600
+end
+
 # Both scripts name the units one by one; a new unit file must reach them.
 begin scripts_name_every_packaged_unit
 : >"$T/err"
@@ -384,6 +745,11 @@ shipped=$(find "$HERE/systemd" -type f -exec basename {} \; | LC_ALL=C sort | xa
 for s in install.sh uninstall.sh; do
 	named=$(sed -n 's/^UNITS="\(.*\)"$/\1/p' "$HERE/$s" | xargs -n1 | LC_ALL=C sort | xargs)
 	check "$s names '$named', packaging/systemd has '$shipped'" [ "$named" = "$shipped" ]
+done
+# Those who copy them by hand need all of them too: systemd makes up a slice
+# that has no file, and then none of the daemon's memory is kept.
+for f in README.md docs/usage.md deploy/dogfood/setup.sh; do
+	for u in $shipped; do check "$f: $u" grep -q "$u" "$HERE/../$f"; done
 done
 end
 
@@ -394,6 +760,18 @@ for u in "$HERE"/systemd/*.service; do
 	grep -q '^ExecStart=/usr/local/bin/trueroot ' "$u" || continue
 	check "${u##*/}" grep -qx 'UnsetEnvironment=MALLOC_CONF' "$u"
 done
+end
+
+# Not -1000: at MemoryMax= the kernel must still find something to kill.
+# MemoryMin= holds only as far as the cgroup above grants it, so the slice has
+# to name the same amount.
+begin units_spare_the_daemon_when_memory_runs_out
+u=$HERE/systemd/trueroot.service
+check "${u##*/}" grep -qx 'OOMScoreAdjust=-999' "$u"
+check slice grep -qx 'Slice=trueroot.slice' "$u"
+min=$(sed -n 's/^MemoryMin=//p' "$u")
+check "MemoryMin=$min" [ -n "$min" ]
+check trueroot.slice grep -qx "MemoryMin=$min" "$HERE/systemd/trueroot.slice"
 end
 
 # The daemon reads the packs where the profile says.
@@ -480,10 +858,12 @@ end
 
 begin failed_upgrade_rolls_back
 echo '# older unit' >"$R/etc/systemd/system/trueroot.service"
+rm -f "$R/etc/systemd/system/trueroot.slice" # 0.1.0-rc.4 has none
 run bad install.sh
 check "exit $rc" rc_is 1
 check binary installed_is v2
 check unit grep -qx '# older unit' "$R/etc/systemd/system/trueroot.service"
+check slice absent /etc/systemd/system/trueroot.slice
 check config present /etc/trueroot/config.toml
 check "not running" [ -e "$T/active" ]
 check leftovers no_leftovers
@@ -538,6 +918,7 @@ run bad install.sh --expect-tier T2
 check "exit $rc" rc_is 3
 check binary installed_is v2
 check "no hint about the user's rules" said 'trueroot sigma check /etc/trueroot/sigma'
+check "no word of the reboot" said_to_reboot
 end
 
 begin ctrl_c_after_the_verdict_changes_nothing
@@ -968,6 +1349,7 @@ check binary installed_is v1
 check packs packs_are v1
 check "not restarted" [ "$(grep -c '^restart' "$T/systemctl.log")" -eq 2 ]
 check "did not say so" said 'units could not all be put back'
+check "no word of the reboot" said_to_reboot
 check "no pending mark" present /var/lib/trueroot-install/pending
 run bad.unit install.sh
 check "second run: exit $rc" rc_is 1
@@ -1166,6 +1548,29 @@ interrupted hangup_does_not_stop_a_rollback HUP bad
 check "exit $rc" rc_is 1
 check binary installed_is v1
 check "not in the system log" grep -q 'previous version is back' "$T/syslog"
+check "the reboot is not in the system log" grep -q 'check the policy, then reboot' "$T/syslog"
+end
+
+new_root
+run v1 install.sh
+begin a_rollback_says_to_check_the_policy_and_reboot
+run bad install.sh
+check "exit $rc" rc_is 1
+check "no word of the reboot" said_to_reboot
+check "not after the verdict" [ "$(tail -n 1 "$T/err" | grep -c reboot)" -eq 1 ]
+end
+
+begin only_a_rollback_says_to_reboot
+run v1 install.sh
+check "same version: exit $rc" rc_is 0
+check "same version" [ "$(grep -ci reboot "$T/err")" -eq 0 ]
+run v2 install.sh
+check "upgrade: exit $rc" rc_is 0
+check "upgrade" [ "$(grep -ci reboot "$T/err")" -eq 0 ]
+new_root
+run bad install.sh
+check "first install: exit $rc" rc_is 1
+check "first install" [ "$(grep -ci reboot "$T/err")" -eq 0 ]
 end
 
 new_root
@@ -1357,6 +1762,25 @@ json_gate_rejects json_gate_dead_pipeline 's/"alive": true/"alive": false/'
 json_gate_rejects json_gate_closed_feed 's/"open": true/"open": false/'
 json_gate_rejects json_gate_full_disk 's/"last_write_full": false/"last_write_full": true/'
 json_gate_rejects json_gate_stopped_scanner 's/"scanner": null,/"scanner": {\n      "state": "failed"\n    },/'
+
+# A rule file that somebody deleted or damaged is no reason to undo an upgrade.
+for lost in missing damaged; do
+	begin "${lost}_rule_files_do_not_undo_an_upgrade"
+	new_root
+	run v1 install.sh
+	sed 's/"scanner": null,/"scanner": {\n      "rules_'$lost'": [\n        "gone"\n      ],\n      "state": "running"\n    },/' "$T/status.json" >"$T/gone.json"
+	export STATUS_JSON="$T/gone.json"
+	run v2 install.sh
+	check "exit $rc" rc_is 0
+	check binary installed_is v2
+	check "did not say so" said 'without some imported rules'
+	sed 's/"state": "running"/"state": "down"/' "$T/gone.json" >"$T/sick.json"
+	export STATUS_JSON="$T/sick.json"
+	run blocks install.sh
+	unset STATUS_JSON
+	check "accepted a scanner that is down: exit $rc" [ "$rc" != 0 ]
+	end
+done
 
 # An upgrade must not take away what the host had: the tier that blocks, and a
 # policy that compiles.
@@ -1638,12 +2062,37 @@ check others others_kept
 check "others' pins" present /sys/fs/bpf/other
 stop=$(grep -n 'disable --now trueroot.service' "$T/systemctl.log" | cut -d: -f1)
 check "service not stopped" [ -n "$stop" ]
+# systemd keeps an empty slice until somebody stops it.
+slice=$(grep -n 'stop trueroot.slice' "$T/systemctl.log" | cut -d: -f1)
+check "service stopped in line '$stop', its slice in '$slice'" [ "${slice:-0}" -gt "${stop:-0}" ]
 end
 
 begin uninstall_twice
 run v1 uninstall.sh
 check "exit $rc" rc_is 0
 end
+
+populate
+begin uninstall_disables_only_what_was_enabled
+run v1 uninstall.sh
+check "exit $rc" rc_is 0
+check "disabled a unit without [Install]" [ "$(grep -c 'no installation config' "$T/err")" -eq 0 ]
+check "timer not disabled" called 'disable --now trueroot-watchdog.timer'
+check "watchdog not stopped after its timer" \
+	[ "$(grep -A1 'trueroot-watchdog.timer' "$T/systemctl.log" | tail -n 1)" = "stop trueroot-watchdog.service" ]
+check program program_gone
+end
+
+for call in "disable --now trueroot-watchdog.timer" "stop trueroot-watchdog.service"; do
+	populate
+	begin "uninstall_shows_a_failed_${call%% *}"
+	export REFUSED="$call"
+	run v1 uninstall.sh
+	unset REFUSED
+	check "systemd's own message" said "^Failed to ${call%% *}: Access denied"
+	check "no line of its own" said "^uninstall: systemctl $call failed"
+	end
+done
 
 populate
 begin purge_removes_config_and_data
@@ -1666,6 +2115,7 @@ check "exit $rc" rc_is 1
 check binary present /usr/local/bin/trueroot
 check pins present /sys/fs/bpf/trueroot/links/file_open
 check config present /etc/trueroot/config.toml
+check "it stopped the slice" [ -z "$(grep 'trueroot.slice' "$T/systemctl.log")" ]
 end
 
 populate

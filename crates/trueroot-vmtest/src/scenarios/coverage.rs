@@ -16,13 +16,17 @@ use aya::maps::{Array, Map, MapData, PerCpuArray, PerCpuValues};
 use trueroot_common::{maps, xcount};
 use trueroot_events::{Coverage, CoverageStatus, Event, Tag, Tamper};
 
-use super::Scenario;
 use super::lineage::{
-    AGENT, CATALOGUE, entity, exec_by_pid, in_chain, install_fixtures, run, show, tags,
+    AGENT, CATALOGUE, LT_NPM, command, entity, exec_by_pid, in_chain, install_fixtures, run, show,
+    tags,
 };
 use super::loader::{READY, fresh, start_ready};
 use super::policy::in_pause;
+use super::prevention::{FullPreemption, VMTEST};
+use super::{Scenario, T2_LEGS};
 use crate::ctx::{Ctx, DaemonGuard, PIN_ROOT, STALLED, with_window};
+
+mod unrecorded;
 
 pub const SCENARIOS: &[Scenario] = &[
     Scenario {
@@ -94,6 +98,22 @@ pub const SCENARIOS: &[Scenario] = &[
         name: "exec_burst_recorded_or_counted",
         distros: &[],
         run: exec_burst_recorded_or_counted,
+    },
+    Scenario {
+        name: "preempted_exec_is_recovered",
+        distros: &[],
+        run: preempted_exec_is_recovered,
+    },
+    Scenario {
+        name: "exec_check_is_no_exec",
+        // The legs with Linux 6.14 or later.
+        distros: &["fedora", "ubuntu2604"],
+        run: unrecorded::exec_check_is_no_exec,
+    },
+    Scenario {
+        name: "exec_tags_program_rejected_is_reported",
+        distros: T2_LEGS,
+        run: unrecorded::exec_tags_program_rejected_is_reported,
     },
     Scenario {
         name: "integrity_clean",
@@ -934,13 +954,15 @@ fn cross_hook_trampoline_starved_detected(ctx: &Ctx) -> Result<()> {
 const RECOVER_HOOK: &str = "bprm_execve_recover";
 
 /// Whether this kernel has the `bprm_execve` prototype the recovery program
-/// reads; elsewhere a skipped exec is only counted.
-fn recovers() -> bool {
-    let params = trueroot::btf::kernel_btf()
-        .and_then(|btf| btf.func_proto("bprm_execve"))
-        .map(|proto| proto.params.len());
-    println!("bprm_execve parameters in kernel BTF: {params:?}");
-    matches!(params, Ok(1))
+/// reads; elsewhere a skipped exec is only counted. Every kernel of the legs
+/// has the function, so BTF that cannot be read is an error, not a no.
+pub(super) fn recovers() -> Result<bool> {
+    let proto = trueroot::btf::kernel_btf()?.func_proto("bprm_execve")?;
+    println!(
+        "bprm_execve parameters in kernel BTF: {}",
+        proto.params.len()
+    );
+    Ok(proto.params.len() == 1)
 }
 
 /// `status` lists the recovery program as attached exactly where it fits,
@@ -963,7 +985,7 @@ fn skipped_exec_is_recorded(ctx: &Ctx) -> Result<()> {
     fresh()?;
     install_fixtures()?;
     ctx.install_test_catalogue(CATALOGUE);
-    if !recovers() {
+    if !recovers()? {
         // Nothing to record it with. The normal daemon says so by not
         // listing the hook.
         let (d, status) = start_ready(ctx, "", &[])?;
@@ -1064,7 +1086,7 @@ fn exec_burst_recorded_or_counted(ctx: &Ctx) -> Result<()> {
 
     fresh()?;
     let (d, status) = start_ready(ctx, "", &[])?;
-    let fits = recovers();
+    let fits = recovers()?;
     recovery_attached(&status, fits)?;
     let recovered_before = xcount_map()?.get(&xcount::EXEC_RECOVERED, 0)?;
     let mut skipped = 0;
@@ -1141,6 +1163,509 @@ fn exec_burst_recorded_or_counted(ctx: &Ctx) -> Result<()> {
     }
     let recovered = xcount_map()?.get(&xcount::EXEC_RECOVERED, 0)? - recovered_before;
     println!("{}", recovery_shown(fits, skipped, recovered)?);
+    drop(d);
+    fresh()
+}
+
+/// One command of [`preempted_exec_is_recovered`]: the tags its exec event
+/// must have, and the program it runs as a child with that one's tags.
+struct Shape {
+    /// A file the process tries to exec before `argv`, in vain.
+    in_vain: Option<&'static str>,
+    argv: &'static [&'static str],
+    tags: &'static [Tag],
+    child: Option<(&'static str, &'static [Tag])>,
+}
+
+/// Commands of a parent that has AGENT.
+const FROM_AGENT: &[Shape] = &[
+    Shape {
+        in_vain: None,
+        argv: &["/bin/true", "one", "two words"],
+        tags: &[Tag::Agent],
+        child: None,
+    },
+    Shape {
+        in_vain: None,
+        argv: &[LT_NPM, "-c", "/opt/lt/pkg-child; exit 0"],
+        tags: &[Tag::Agent],
+        child: Some(("pkg-child", &[Tag::Agent, Tag::PkgInstall])),
+    },
+];
+
+/// Commands of a parent without tags.
+const FROM_UNTAGGED: &[Shape] = &[
+    Shape {
+        in_vain: None,
+        argv: &["/bin/true"],
+        tags: &[],
+        child: None,
+    },
+    Shape {
+        in_vain: None,
+        argv: &[AGENT, "-c", "/opt/lt/pkg-child; exit 0"],
+        tags: &[Tag::Agent],
+        child: Some(("pkg-child", &[Tag::Agent])),
+    },
+    Shape {
+        in_vain: None,
+        argv: &["/opt/lt/agent.sh", "an-argument"],
+        tags: &[Tag::Agent],
+        child: None,
+    },
+];
+
+/// A thread that is not the leader execs: its skipped exec stays a counted
+/// loss (`docs/limitations.md`).
+const BY_A_THREAD: &[Shape] = &[Shape {
+    in_vain: None,
+    argv: &[VMTEST, "helper", "thread-exec", "/bin/true"],
+    tags: &[],
+    child: None,
+}];
+
+/// `#!` scripts, whose tags hang on the file an exec starts with. The parent
+/// has no tags.
+const SCRIPTS: &[Shape] = &[
+    Shape {
+        in_vain: None,
+        argv: &["/opt/lt/agent-child.sh", "an-argument"],
+        tags: &[Tag::Agent],
+        child: Some(("pkg-child", &[Tag::Agent])),
+    },
+    Shape {
+        in_vain: None,
+        argv: &["/opt/lt/plain.sh", "an-argument"],
+        tags: &[],
+        child: Some(("pkg-child", &[])),
+    },
+    // The failed exec started with a file of the catalogue.
+    Shape {
+        in_vain: Some(IN_VAIN),
+        argv: &["/opt/lt/plain.sh"],
+        tags: &[],
+        child: Some(("pkg-child", &[])),
+    },
+];
+
+/// A file no binary handler takes, with an AGENT entry in the catalogue.
+const IN_VAIN: &str = "/opt/lt/agent-text";
+
+/// Runs of one program the kernel skipped, from the program's `fdinfo`.
+struct Skips(std::os::fd::OwnedFd);
+
+impl Skips {
+    /// Of the one program loaded among `programs`.
+    fn of(programs: &[&str]) -> Result<Self> {
+        use std::os::fd::AsFd;
+        let mut fds = Vec::new();
+        for info in aya::programs::loaded_programs().filter_map(Result::ok) {
+            if programs.iter().any(|p| info.name() == p.as_bytes()) {
+                let fd = info
+                    .fd()
+                    .with_context(|| format!("opening program {programs:?}"))?;
+                fds.push(fd.as_fd().try_clone_to_owned()?);
+            }
+        }
+        ensure!(fds.len() == 1, "{} programs {programs:?}", fds.len());
+        Ok(Self(fds.remove(0)))
+    }
+
+    fn read(&self) -> Result<u64> {
+        use std::os::fd::AsRawFd;
+        let text = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", self.0.as_raw_fd()))?;
+        text.lines()
+            .find_map(|l| l.strip_prefix("recursion_misses:")?.trim().parse().ok())
+            .with_context(|| format!("no recursion_misses in {text:?}"))
+    }
+}
+
+/// What the kernel skipped and what the recovery program recorded.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Counts {
+    /// Skipped runs of the exec program.
+    exec: u64,
+    /// Execs the recovery program recorded.
+    recovered: u64,
+    /// Skipped runs of the first program that notes which file an exec
+    /// starts with.
+    start: u64,
+    /// Skipped runs of the second one. An exec with neither note cannot be
+    /// recovered, and one of a `#!` script is taken for one of its
+    /// interpreter.
+    start2: u64,
+    /// Skipped runs of the recovery program.
+    recovery: u64,
+}
+
+impl Counts {
+    fn since(self, before: Self) -> Self {
+        Self {
+            exec: self.exec - before.exec,
+            recovered: self.recovered - before.recovered,
+            start: self.start - before.start,
+            start2: self.start2 - before.start2,
+            recovery: self.recovery - before.recovery,
+        }
+    }
+}
+
+struct Counters {
+    exec: Skips,
+    start: Skips,
+    start2: Skips,
+    recovery: Option<Skips>,
+    recovered: Array<MapData, u64>,
+}
+
+impl Counters {
+    fn open(recovers: bool) -> Result<Self> {
+        Ok(Self {
+            exec: Skips::of(&["trueroot_exec"])?,
+            start: Skips::of(&["trueroot_bprm"])?,
+            start2: Skips::of(&["trueroot_xtgt", "trueroot_xtgtf"])?,
+            recovery: recovers
+                .then(|| Skips::of(&["trueroot_xrec"]))
+                .transpose()?,
+            recovered: xcount_map()?,
+        })
+    }
+
+    fn read(&self) -> Result<Counts> {
+        Ok(Counts {
+            exec: self.exec.read()?,
+            recovered: self.recovered.get(&xcount::EXEC_RECOVERED, 0)?,
+            start: self.start.read()?,
+            start2: self.start2.read()?,
+            recovery: self.recovery.as_ref().map_or(Ok(0), Skips::read)?,
+        })
+    }
+}
+
+/// After this many commands without a skip the kernel is taken to skip none.
+/// Where it does, 2 to 6 in 100 are skipped. The loop under the commands
+/// writes thousands of events a second, which the test holds in memory.
+const NO_SKIPS: usize = 400;
+
+/// One command that `helper exec-preempt` ran, and what was counted
+/// meanwhile.
+struct Ran {
+    shape: usize,
+    pid: u32,
+    counts: Counts,
+}
+
+/// Which program the commands are to be skipped for.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Target {
+    Exec,
+    /// The first one that notes an exec's start.
+    Start,
+}
+
+impl Target {
+    fn hit(self, c: &Counts) -> bool {
+        match self {
+            Self::Exec => c.exec > 0,
+            Self::Start => c.start > 0,
+        }
+    }
+}
+
+/// Has `helper exec-preempt` run `shapes` in turn, until the kernel has
+/// skipped the `target` program for each of them `want` times or `most`
+/// commands have run, or [`NO_SKIPS`] without any skip: the helper's pid,
+/// which is the parent of all, and what it ran. The helper is a child of
+/// this process, or an agent that execs it.
+fn preempting_execs(
+    counters: &Counters,
+    from_agent: bool,
+    target: Target,
+    shapes: &[Shape],
+    want: usize,
+    most: usize,
+) -> Result<(u32, Vec<Ran>)> {
+    use std::io::{BufRead, BufReader, Write};
+    let exec = format!("exec {VMTEST} helper exec-preempt");
+    let mut helper = if from_agent {
+        command(&[AGENT, "-c", &exec])
+    } else {
+        let mut argv = vec![VMTEST, "helper", "exec-preempt"];
+        if target == Target::Start {
+            argv.push(IN_VAIN);
+        }
+        command(&argv)
+    }
+    .stdin(Stdio::piped())
+    .stdout(Stdio::piped())
+    .spawn()?;
+    let mut to = helper.stdin.take().context("helper stdin")?;
+    let mut from = BufReader::new(helper.stdout.take().context("helper stdout")?);
+    let mut ran: Vec<Ran> = Vec::new();
+    let mut hits = vec![0; shapes.len()];
+    let start = Instant::now();
+    let mut before = counters.read()?;
+    while hits.iter().any(|h| *h < want)
+        && ran.len() < most
+        && (ran.len() < NO_SKIPS || hits.iter().any(|h| *h > 0))
+    {
+        for (shape, s) in shapes.iter().enumerate() {
+            writeln!(to, "{}\t{}", s.in_vain.unwrap_or("-"), s.argv.join("\t"))?;
+            let mut line = String::new();
+            from.read_line(&mut line)?;
+            let said: Vec<i32> = line
+                .split_whitespace()
+                .filter_map(|n| n.parse().ok())
+                .collect();
+            let [pid, errno, code] = said[..] else {
+                anyhow::bail!("exec-preempt said {line:?} to {:?}", s.argv);
+            };
+            ensure!(errno == 0, "no real-time task: errno {errno}");
+            ensure!(code == 0, "{:?} exited with {code}", s.argv);
+            let now = counters.read()?;
+            let counts = now.since(before);
+            before = now;
+            hits[shape] += usize::from(target.hit(&counts));
+            ran.push(Ran {
+                shape,
+                pid: pid.cast_unsigned(),
+                counts,
+            });
+        }
+    }
+    let pid = helper.id();
+    drop(to);
+    ensure!(helper.wait()?.success(), "exec-preempt failed");
+    println!(
+        "{} commands in {:.1} s; the {target:?} program skipped, per command: {hits:?}",
+        ran.len(),
+        start.elapsed().as_secs_f32()
+    );
+    Ok((pid, ran))
+}
+
+/// The event as text without what differs between two runs of the same
+/// command: its time and id, and the ids and pids of the `own` processes.
+fn same_in_every_run(e: &Event, own: &[&Event]) -> Result<String> {
+    let mut v = serde_json::to_value(e)?;
+    v["@timestamp"] = "TIME".into();
+    v["event"]["id"] = "ID".into();
+    let mut text = v.to_string();
+    for (n, o) in own.iter().enumerate() {
+        let p = o.process.as_ref().context("exec event without process")?;
+        text = text
+            .replace(p.entity_id.as_str(), &format!("OWN{n}"))
+            .replace(
+                &format!("\"pid\":{},", p.pid),
+                &format!("\"pid\":\"OWN{n}\","),
+            )
+            .replace(
+                &format!("\"pid\":{}}}", p.pid),
+                &format!("\"pid\":\"OWN{n}\"}}"),
+            );
+    }
+    Ok(text)
+}
+
+/// Every exec event, by the process's pid and by its parent's.
+struct Execs {
+    by_pid: std::collections::HashMap<u32, Vec<Event>>,
+    by_parent: std::collections::HashMap<u32, Vec<Event>>,
+}
+
+impl Execs {
+    fn read(ctx: &Ctx) -> Self {
+        let mut all = Self {
+            by_pid: Default::default(),
+            by_parent: Default::default(),
+        };
+        for e in ctx.events_matching(|e| e.event.action == "exec") {
+            let Some(p) = &e.process else { continue };
+            if let Some(parent) = &p.parent {
+                all.by_parent.entry(parent.pid).or_default().push(e.clone());
+            }
+            all.by_pid.entry(p.pid).or_default().push(e);
+        }
+        all
+    }
+}
+
+/// What the exec events of `pid` and of its child are, each without what
+/// differs from run to run; an error when they are not what `shape` says.
+fn judge(execs: &Execs, shape: &Shape, parent: &str, pid: u32) -> Result<Vec<String>> {
+    let own = execs.by_pid.get(&pid).map_or(&[][..], Vec::as_slice);
+    let [e] = own else {
+        anyhow::bail!("{} exec events", own.len());
+    };
+    ensure!(
+        tags(e) == shape.tags,
+        "tags, want {:?}: {}",
+        shape.tags,
+        show(e)
+    );
+    let from = e.process.as_ref().and_then(|p| p.parent.as_ref());
+    ensure!(
+        from.is_some_and(|p| p.entity_id.as_str() == parent),
+        "parent, want {parent}: {}",
+        show(e)
+    );
+    let mut texts = vec![same_in_every_run(e, &[e])?];
+    if let Some((name, want)) = shape.child {
+        let children = execs.by_parent.get(&pid).map_or(&[][..], Vec::as_slice);
+        let [c] = children else {
+            anyhow::bail!("{} execs of children", children.len());
+        };
+        let exe = c.process.as_ref().map(|p| p.executable.as_str());
+        ensure!(
+            tags(c) == want && exe.is_some_and(|e| e.ends_with(name)),
+            "child, want {name} {want:?}: {}",
+            show(c)
+        );
+        texts.push(same_in_every_run(c, &[e, c])?);
+    }
+    Ok(texts)
+}
+
+/// Judges the exec events of `ran`: the tags of its [`Shape`], `helper` as
+/// the parent, and everything else the same whether the kernel skipped a
+/// program or not. What is wrong. A command for which it skipped the recovery
+/// program, or both that note the start, is only shown: a skipped exec cannot
+/// be recovered then, and without its start a script lacks its tags.
+fn judge_all(ctx: &Ctx, helper: u32, shapes: &[Shape], ran: &[Ran]) -> Result<Vec<String>> {
+    // Events are written in order, so with this one the others are there.
+    exec_by_pid(ctx, run(&["/bin/true"])?, "true").context("the exec after the commands")?;
+    let execs = Execs::read(ctx);
+    let parent = execs.by_pid.get(&helper).and_then(|v| v.last());
+    let parent = entity(parent.context("no exec event of the helper")?)?;
+    let mut faults = Vec::new();
+    for (n, shape) in shapes.iter().enumerate() {
+        let of_shape = |r: &&Ran| r.shape == n;
+        let judged = |r: &Ran| judge(&execs, shape, parent.as_str(), r.pid);
+        let normal = ran
+            .iter()
+            .filter(of_shape)
+            .find(|r| r.counts == Counts::default())
+            .context("every command had a skipped run")?;
+        let normal = judged(normal).with_context(|| format!("{:?}", shape.argv))?;
+        let (mut good, mut recovered, mut started, mut shown) = (0, 0, 0, Vec::new());
+        for r in ran.iter().filter(of_shape) {
+            let wrong = match judged(r) {
+                Ok(t) if t == normal => None,
+                Ok(t) => Some(format!("{t:?}, other runs {normal:?}")),
+                Err(e) => Some(format!("{e:#}")),
+            };
+            if r.counts.recovery > 0 || (r.counts.start > 0 && r.counts.start2 > 0) {
+                shown.push((r.counts, wrong));
+            } else if let Some(w) = wrong {
+                faults.push(format!(
+                    "{:?} pid {} {:?}: {w}",
+                    shape.argv, r.pid, r.counts
+                ));
+            } else {
+                good += 1;
+                recovered += u32::from(r.counts.recovered > 0);
+                started += u32::from(r.counts.start > 0);
+            }
+        }
+        println!(
+            "{:?} after {:?}: {good} right, {recovered} of them recovered, {started} with a skipped start; not judged {}, of those right {}",
+            shape.argv,
+            shape.in_vain,
+            shown.len(),
+            shown.iter().filter(|(_, wrong)| wrong.is_none()).count()
+        );
+        for (counts, wrong) in shown.iter().filter(|(_, w)| w.is_some()).take(3) {
+            println!(
+                "  not judged, {counts:?}: {}",
+                wrong.as_deref().unwrap_or_default()
+            );
+        }
+    }
+    Ok(faults)
+}
+
+/// The loop under the commands execs thousands of times a second, and a line
+/// the sink refuses would read as an exec without an event.
+const NO_RATE_LIMIT: &str = "ecs_rate_bytes_per_s = 268435456\necs_burst_bytes = 1073741824\n";
+
+/// The kernel itself skips the exec program: a real-time process preempts
+/// another inside it on the same CPU, and execs. Such an exec is recorded
+/// like any other. A kernel that runs tracepoint programs with preemption
+/// off skips none, so the last line says whether recovery was tested
+/// ([`recovery_shown`]).
+///
+/// Then the same with the first program that notes an exec's start: a `#!`
+/// script keeps its tags, its child has them, and no other script gets any.
+/// A trampoline program can be preempted on every kernel with full
+/// preemption, so that is set for this part.
+fn preempted_exec_is_recovered(ctx: &Ctx) -> Result<()> {
+    /// Skipped runs wanted of each command, and the most commands per group
+    /// to get them.
+    const WANT: usize = 5;
+    const MOST: usize = 1200;
+    const MOST_STARTS: usize = 3600;
+
+    fresh()?;
+    install_fixtures()?;
+    ctx.install_test_catalogue(CATALOGUE);
+    let (d, status) = start_ready(ctx, NO_RATE_LIMIT, &[])?;
+    let fits = recovers()?;
+    recovery_attached(&status, fits)?;
+    println!(
+        "kernel {}; preemption mode {:?}",
+        std::fs::read_to_string("/proc/sys/kernel/osrelease")?.trim(),
+        std::fs::read_to_string("/sys/kernel/debug/sched/preempt")
+            .as_deref()
+            .map(str::trim)
+    );
+    let counters = Counters::open(fits)?;
+    let lost = || -> Result<u64> { Ok(field(&ctx.status_json()?["drops"], "exec_skipped")) };
+    let (before, lost_before) = (counters.read()?, lost()?);
+
+    let mut faults = Vec::new();
+    for (from_agent, shapes) in [(true, FROM_AGENT), (false, FROM_UNTAGGED)] {
+        let (helper, ran) =
+            preempting_execs(&counters, from_agent, Target::Exec, shapes, WANT, MOST)?;
+        faults.extend(judge_all(ctx, helper, shapes, &ran)?);
+    }
+    let judged = counters.read()?.since(before);
+    preempting_execs(&counters, false, Target::Exec, BY_A_THREAD, WANT, MOST)?;
+
+    let preemption = FullPreemption::set();
+    println!("for the start: preemption {:?}", FullPreemption::mode());
+    let (helper, ran) =
+        preempting_execs(&counters, false, Target::Start, SCRIPTS, WANT, MOST_STARTS)?;
+    drop(preemption);
+    faults.extend(judge_all(ctx, helper, SCRIPTS, &ran)?);
+    let starts = ran.iter().filter(|r| r.counts.start > 0).count();
+
+    // Every skipped exec is recorded or counted.
+    let all = counters.read()?.since(before);
+    let want = all.exec.saturating_sub(all.recovered);
+    let deadline = Instant::now() + WITHIN;
+    while lost()? - lost_before != want && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    let counted = lost()? - lost_before;
+    println!("{all:?}; drops.exec_skipped rose by {counted}");
+    for f in faults.iter().take(12) {
+        println!("  {f}");
+    }
+    ensure!(
+        faults.is_empty(),
+        "{} commands not recorded right",
+        faults.len()
+    );
+    ensure!(
+        counted == want,
+        "drops.exec_skipped rose by {counted}, want {want}"
+    );
+    println!("{}", recovery_shown(fits, judged.exec, judged.recovered)?);
+    if starts == 0 {
+        println!("NOT TESTED: a script's start (the kernel skipped no run of the program)");
+    } else {
+        println!("a script's start tested: skipped for {starts} commands");
+    }
     drop(d);
     fresh()
 }
@@ -1348,7 +1873,30 @@ fn integrity_filtered_views_tamper(ctx: &Ctx) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{recovery_shown, xc_level};
+    use super::{Event, recovery_shown, same_in_every_run, xc_level};
+
+    #[test]
+    fn two_runs_of_a_command_read_the_same() {
+        let exec = |pid: u32, tag: &str| -> Event {
+            serde_json::from_value(serde_json::json!({
+                "@timestamp": format!("2026-12-25T06:29:{}Z", pid % 60),
+                "ecs": {"version": "9.5.0"},
+                "event": {"id": format!("01a2ad1d-c91e-74fb-8ff4-77d1{pid:08}"), "kind": "event",
+                    "category": ["process"], "type": ["start"], "action": "exec"},
+                "host": {"name": "h", "id": "i"},
+                "agent": {"type": "trueroot", "version": "0"},
+                "process": {"entity_id": format!("dcf7fb9b-{pid}-{pid}00"), "pid": pid,
+                    "executable": "/bin/true", "args": ["/bin/true"],
+                    "parent": {"entity_id": "dcf7fb9b-7-700", "pid": 7}},
+                "lineage": {"schema_version": 2, "tags": [tag],
+                    "chain": ["dcf7fb9b-7-700", format!("dcf7fb9b-{pid}-{pid}00")]}
+            }))
+            .unwrap()
+        };
+        let text = |e: &Event| same_in_every_run(e, &[e]).unwrap();
+        assert_eq!(text(&exec(41, "AGENT")), text(&exec(1234, "AGENT")));
+        assert_ne!(text(&exec(41, "AGENT")), text(&exec(41, "PKG_INSTALL")));
+    }
 
     /// A burst in which nothing was recovered must not read as proof that
     /// recovery works, and one in which skips stayed unrecovered fails.

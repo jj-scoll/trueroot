@@ -297,11 +297,11 @@ pub enum Warning {
         path: PathBuf,
     },
     /// A directory entry of `class` that a link others than root can replace
-    /// leads to. It does not hold its files against other classes.
+    /// leads to. A class with a path of its own to it comes first.
     #[error(
         "object_class {class:?}: {path:?}{} is a symlink, or behind one, that not only root can \
-         replace, so other classes come before this one for what is in it; list the directory \
-         it leads to as well",
+         replace, so a class that has the directory without a symlink comes before this one; \
+         list the directory it leads to as well",
         others(*.count)
     )]
     LinkedDirectory {

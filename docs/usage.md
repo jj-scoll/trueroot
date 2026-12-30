@@ -98,14 +98,32 @@ version may be in place without having passed the check. The result is also in
 `/etc/trueroot` (config and rules) and its event data; `--purge` deletes
 those too. The aarch64 archive is untested.
 
+A policy's `except_openers` do not count for a process that loaded a library
+or other code from a file that not only root can write. What a change of
+version does to that:
+
+- **Up from 0.1.0-rc.3 or 0.1.0-rc.4**: once, after this upgrade, a program
+  that was already running has no exception until it is started again, whatever
+  it loaded. In enforce mode it is denied what the exception allowed; in audit
+  mode there are more alerts. End your agent sessions, and `ssh-agent`,
+  `gpg-agent` and the like, and start them again. What a running shell starts
+  after the upgrade is not affected. The daemon's log has the number of
+  programs in a WARN line that begins with `no opener exception counts for`.
+- **Back to one of them**, by hand or because the script put it back: these
+  versions keep that knowledge in another form and start without it. An
+  exception that did not count for a running process counts again. Start such
+  programs again here too.
+
 By hand, from a source build: the units in `packaging/systemd/` expect the
 binary at `/usr/local/bin/trueroot`. The daemon unit must sit at exactly
 `/etc/systemd/system/trueroot.service`, because self-protection expects it
-there.
+there. Do not leave out `trueroot.slice`: without it the daemon runs, but the
+kernel keeps no memory for it when the host runs out.
 
 ```sh
 sudo install -m 0755 target/x86_64-unknown-linux-musl/release/trueroot /usr/local/bin/trueroot
 sudo install -m 0644 packaging/systemd/trueroot.service \
+  packaging/systemd/trueroot.slice \
   packaging/systemd/trueroot-watchdog.service \
   packaging/systemd/trueroot-watchdog.timer /etc/systemd/system/
 sudo systemctl daemon-reload
@@ -134,6 +152,63 @@ It writes `services.trueroot.settings` to `/etc/trueroot/config.toml`.
 A failed upgrade is undone by itself. To go back later, install the older
 archive over the newer version. Do not uninstall first. The config, the policy
 and the event data stay.
+
+From v0.1.0-rc.5 this is supported to v0.1.0-rc.4 only.
+
+#### From v0.1.0-rc.5 to v0.1.0-rc.4
+
+1. Download, verify and unpack the rc.4 archive as above.
+2. If the host has imported antivirus rules, look at `sudo trueroot status`.
+   Put the rule sets it names right before you go on
+   ([rule files](#antivirus-rule-files)). With `RULE FILES MISSING` rc.4's
+   scanner does not start, and rc.4's `install.sh` refuses the host and puts
+   rc.5 back. rc.4 does not see `RULE FILES DAMAGED`: it scans with whatever the
+   file holds.
+3. If the host has a policy of its own, test it as root with the rc.4 binary
+   from the unpacked directory:
+
+   ```sh
+   ./trueroot policy check /var/lib/trueroot/policy/active.toml
+   ```
+
+4. Run rc.4's `./install.sh --expect-tier T2` on a host that must block.
+5. Run `trueroot status`. The `policy:` line must end in `last error: none`, or
+   in an error with `applied with`: then the policy is in force without what it
+   names.
+6. End and start again the programs in `except_openers` that run for long, such
+   as `ssh-agent`: rc.4 does not know which of them loaded a file that not only
+   root can write ([Install and run](#install-and-run-systemd)).
+
+`/etc/systemd/system/trueroot.slice` stays, also when you uninstall rc.4 later:
+rc.4 does not know the file. It does nothing there, because rc.4's service is
+not in that slice. To remove it, run `systemctl stop trueroot.slice`, delete
+the file, and run `systemctl daemon-reload`.
+
+No reboot is needed. Processes keep their tags. If a failed upgrade put rc.4
+back, do steps 5 and 6. The script then also asks for a reboot; that is for a
+host where it put rc.3 back.
+
+#### From v0.1.0-rc.5 to v0.1.0-rc.3
+
+Do not install rc.3 over rc.5. Its `install.sh` does that without a warning and
+reports it as healthy. But with the `server` profile on Fedora, Ubuntu and
+Debian 13 a tagged process can then reach one of rc.3's own BPF links, and after
+the next restart of the daemon all its programs and links, until the host
+reboots. `trueroot status` still says `enforce`
+([self-protection](limitations.md#self-protection)). Use one of these ways:
+
+- Go back to rc.4 first, as above, and from there to rc.3, as below, with the
+  reboot.
+- Or run rc.5's `./uninstall.sh --keep-lsm`, and then rc.3's `./install.sh`.
+  Config, policy and event data stay. Without `--keep-lsm` the script also
+  removes the boot parameter that `trueroot enable-bpf-lsm` added, and after the
+  next reboot the host can no longer block. In between nothing is recorded or
+  blocked, and no running process keeps its tags: end your agent sessions first
+  and start them again afterwards. Test the policy before, as in the next
+  section.
+
+If a failed upgrade from rc.3 put rc.3 back, check the policy and reboot, as the
+script says.
 
 #### From v0.1.0-rc.4 to v0.1.0-rc.3
 
@@ -173,7 +248,7 @@ it no policy is in force, and rc.3's `trueroot status` still exits 0.
    ([self-protection](limitations.md#self-protection)).
 
 If a failed upgrade to rc.4 put rc.3 back, do steps 5 and 6 as well. The
-script does not ask for the reboot.
+script of rc.4 does not ask for the reboot.
 
 #### From v0.1.0-rc.3 to v0.1.0-rc.2
 
@@ -238,13 +313,47 @@ options and exit codes.
 `sudo trueroot status` exits 0 when the daemon is healthy at T2 and 3 when it
 is not running. It exits 1 below T2, with a stale heartbeat, or when a part
 that is turned on is not working: the event pipeline, a feed, the Sigma rules
-or the antivirus scanner. It also exits 1 when the policy asked for last was
-rejected, so that it is not in force; a policy in force without some of its
-objects is only a warning. A stock Ubuntu 24.04 host starts at T1, so `status`
-exits 1 there until you [turn on BPF-LSM](requirements.md). It exits 70 when
-the status file cannot be read and 77 when you lack permission to read it.
-It still exits 0 when self-protection is only
-[`partial`](limitations.md#self-protection).
+or the antivirus scanner, which also counts as not working while the file of an
+imported rule set is [missing or damaged](#antivirus-rule-files), or when ten
+rounds of the exec canary in a row did not come back. It exits 1 while a
+directory that the tag catalogue is looked up in [does not
+answer](limitations.md#agent-identity). It also exits 1 when the
+policy asked for last was rejected, so that it is not in force; a policy in
+force without some of its objects is only a warning. A stock Ubuntu 24.04 host
+starts at T1, so `status` exits 1 there until you [turn on
+BPF-LSM](requirements.md). It exits 70 when the status file cannot be read and
+77 when you lack permission to read it. It still exits 0 when self-protection
+is only [`partial`](limitations.md#self-protection).
+
+### Antivirus rule files
+
+`trueroot sigs add` copies a rule file into `/var/lib/trueroot/sigs` and
+records its sha256. Change a rule set by importing it again, not by editing
+the copy. `trueroot status` and `trueroot sigs list` name a set whose file is
+gone (`MISSING`) or does not hold what was imported (`DAMAGED`). Files are
+scanned without it until one of these commands, as root, puts it right:
+
+| Situation | Command |
+|---|---|
+| You have the original | `trueroot sigs add --licence <SPDX id> <file>` |
+| You edited the copy and want to keep that | `trueroot sigs add --licence <SPDX id> /var/lib/trueroot/sigs/<name>.yar` |
+| You do not need the set | `trueroot sigs remove <name>` |
+
+After `trueroot sigs remove`, a file that the set had flagged and that is
+still there (the quarantine failed, or it has another hard link) stays denied
+until a scan finds it clean. In a watched directory (`av_watch_dirs`) that
+happens by itself. A library elsewhere is not scanned again, and programs that
+load it keep failing. Run `sudo touch <library>`: the denial is tied to the
+file's change time and ends with it.
+
+Read the file before you use the second command of the table: it accepts what is
+there.
+
+If `manifest.json` in that directory is gone or unreadable, trueroot goes by its
+copy, `/var/lib/trueroot/sigs.json`. Without the copy every rule file counts as
+damaged, because nothing tells what it should hold. With no rule file either,
+an unreadable manifest is itself named as the missing set: import what the host
+should have, then run `trueroot sigs remove manifest.json`.
 
 ### Response commands
 
@@ -362,7 +471,7 @@ containers.
 |---|---|---|
 | ECS JSON lines | `/var/log/trueroot/ecs/events-YYYY-MM-DD.N.jsonl` | 3 days, 512 MiB cap, 64 MiB chunks |
 | SQLite event store | `/var/lib/trueroot/store/events-YYYY-MM-DD.db` | 30 days or 2 GiB, whichever comes first; the limit covers today's file too ([what is lost at the limit](limitations.md#event-store)) |
-| Daemon status | `/run/trueroot/status.json` | rewritten every heartbeat |
+| Daemon status | `/run/trueroot/status.json` | rewritten every heartbeat; `trueroot status` says `NOT CURRENT` when it is older than 10 s |
 
 Each line in the ECS feed is one event. Process events carry `lineage.tags`,
 and policy matches carry `rule.id`:

@@ -18,10 +18,10 @@
 //! that is not mounted, a missing capability.
 
 use std::collections::BTreeMap;
-use std::fs::{self, DirBuilder, File};
+use std::fs::{self, File};
 use std::io;
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use trueroot_common::InodeKey;
@@ -113,20 +113,15 @@ pub struct Handles {
 
 impl Handles {
     /// `dir` is made if missing, for `owner` only; the directory above it
-    /// as the daemon makes its state directories ([`secure::ensure_dir`]).
+    /// as the daemon makes its state directories
+    /// ([`secure::ensure_unlisted_dir`]).
     /// Both must be real directories that `owner` owns and no one else can
     /// write: a handle planted here would decide which entries are dropped.
     pub fn open(dir: &Path, owner: u32) -> io::Result<Self> {
         if let Some(parent) = dir.parent() {
-            secure::ensure_dir(parent, owner)?;
+            secure::ensure_unlisted_dir(parent, owner)?;
         }
-        DirBuilder::new().mode(0o700).create(dir).or_else(|e| {
-            if e.kind() == io::ErrorKind::AlreadyExists {
-                Ok(())
-            } else {
-                Err(e)
-            }
-        })?;
+        secure::create_dir(dir, 0o700)?;
         secure::check_owned(dir, secure::Kind::Dir, owner)?;
         Ok(Self {
             dir: dir.to_path_buf(),
@@ -333,6 +328,21 @@ mod tests {
     use super::*;
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
+
+    /// The daemon opens it before its first beat: what is there already must
+    /// not make it wait for whoever lists the directory above.
+    #[test]
+    fn handles_that_are_there_are_opened_without_a_change() {
+        let d = tempfile::tempdir().unwrap();
+        let (av, dir) = (d.path().join("av"), d.path().join("av/deny-handles"));
+        // SAFETY: geteuid has no failure mode.
+        let me = unsafe { libc::geteuid() };
+        Handles::open(&dir, me).unwrap();
+        let mode = |p: &Path| fs::metadata(p).unwrap().mode() & 0o7777;
+        assert_eq!((mode(&av), mode(&dir)), (0o711, 0o700));
+        let again = crate::secure::tests::unchanged(|| Handles::open(&dir, me).map(drop));
+        assert!(again.is_ok(), "{again:?}");
+    }
 
     #[test]
     fn mount_points_are_picked_by_device_and_unescaped() {

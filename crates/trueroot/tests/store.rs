@@ -1097,7 +1097,7 @@ fn alerts_of_a_day_that_cannot_be_deleted_are_not_counted() {
     // Deleting a directory as if it were a file fails, as root too.
     let shm = f.dir.path().join("store/events-2026-11-23.db-shm");
     std::fs::create_dir(&shm).unwrap();
-    assert!(f.store.retention_sweep().is_err());
+    assert_eq!(f.store.retention_sweep().unwrap().len(), 2);
     assert_eq!(
         day_files(&f.dir.path().join("store")),
         ["events-2026-11-23.db", "events-2026-11-25.db"]

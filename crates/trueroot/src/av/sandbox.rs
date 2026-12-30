@@ -47,6 +47,64 @@ fn other(e: impl std::fmt::Display) -> io::Error {
     io::Error::other(e.to_string())
 }
 
+/// Takes every capability but those in `keep` out of the bounding set.
+fn drop_bounding(keep: &[libc::c_int]) -> io::Result<()> {
+    for cap in (0..64).filter(|cap| !keep.contains(cap)) {
+        // SAFETY: a plain syscall on this process.
+        if unsafe { libc::prctl(libc::PR_CAPBSET_DROP, cap, 0, 0, 0) } != 0 {
+            let e = io::Error::last_os_error();
+            // Past the last capability this kernel has.
+            if e.raw_os_error() == Some(libc::EINVAL) {
+                break;
+            }
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
+/// `_LINUX_CAPABILITY_VERSION_3`, this thread.
+const CAP_HEADER: [u32; 2] = [0x2008_0522, 0];
+
+/// `caps`: effective, permitted, inheritable, and the high halves of these.
+fn set_caps(caps: &[u32; 6]) -> io::Result<()> {
+    // SAFETY: the header and the six words are what version 3 takes.
+    let r = unsafe { libc::syscall(libc::SYS_capset, CAP_HEADER.as_ptr(), caps.as_ptr()) };
+    check(r as libc::c_int)
+}
+
+/// No new privileges, no core dumps and few open files.
+fn limits() -> io::Result<()> {
+    // SAFETY (both calls): plain syscalls; `lim` is a live rlimit.
+    check(unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) })?;
+    for (what, max) in [(libc::RLIMIT_CORE, 0), (libc::RLIMIT_NOFILE, NOFILE)] {
+        let lim = libc::rlimit {
+            rlim_cur: max,
+            rlim_max: max,
+        };
+        check(unsafe { libc::setrlimit(what, &lim) })?;
+    }
+    Ok(())
+}
+
+/// What confines a helper ([`crate::helper`]): of the capabilities it was
+/// started with it keeps those in `keep`, and gets no other. It stays root when
+/// started as root, so that no other user can end it.
+pub fn keep_only(keep: &[libc::c_int]) -> io::Result<()> {
+    // SAFETY: no arguments, no side effects.
+    if unsafe { libc::geteuid() } == 0 {
+        drop_bounding(keep)?;
+        let mut caps = [0u32; 6];
+        // SAFETY: the header and six writable words are what version 3 takes.
+        let r = unsafe { libc::syscall(libc::SYS_capget, CAP_HEADER.as_ptr(), caps.as_mut_ptr()) };
+        check(r as libc::c_int)?;
+        let mask = keep.iter().fold(0u64, |m, cap| m | 1 << cap);
+        let permitted = [caps[1] & mask as u32, caps[4] & (mask >> 32) as u32];
+        set_caps(&[permitted[0], permitted[0], 0, permitted[1], permitted[1], 0])?;
+    }
+    limits()
+}
+
 /// Drops to `uid`/`gid` with no groups, no capability and an empty bounding
 /// set (when started as root; otherwise those steps are skipped), then sets
 /// no-new-privs, forbids core dumps, caps open files and denies every
@@ -59,16 +117,7 @@ pub fn stage1(uid: u32, gid: u32) -> io::Result<Stage1> {
             return Err(other("the scan worker does not run as root"));
         }
         check(unsafe { libc::setgroups(0, std::ptr::null()) })?;
-        for cap in 0..64 {
-            if unsafe { libc::prctl(libc::PR_CAPBSET_DROP, cap, 0, 0, 0) } != 0 {
-                let e = io::Error::last_os_error();
-                // Past the last capability this kernel has.
-                if e.raw_os_error() == Some(libc::EINVAL) {
-                    break;
-                }
-                return Err(e);
-            }
-        }
+        drop_bounding(&[])?;
         check(unsafe { libc::setresgid(gid, gid, gid) })?;
         check(unsafe { libc::setresuid(uid, uid, uid) })?;
         check(unsafe {
@@ -81,23 +130,12 @@ pub fn stage1(uid: u32, gid: u32) -> io::Result<Stage1> {
             )
         })?;
         // The uid change already cleared these; say it outright.
-        let header = [0x2008_0522u32, 0]; // _LINUX_CAPABILITY_VERSION_3, this thread
-        let data = [0u32; 6];
-        if unsafe { libc::syscall(libc::SYS_capset, header.as_ptr(), data.as_ptr()) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
+        set_caps(&[0; 6])?;
         if unsafe { libc::geteuid() } != uid || unsafe { libc::setuid(0) } == 0 {
             return Err(other("the scan worker could not give up root"));
         }
     }
-    check(unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) })?;
-    for (what, max) in [(libc::RLIMIT_CORE, 0), (libc::RLIMIT_NOFILE, NOFILE)] {
-        let lim = libc::rlimit {
-            rlim_cur: max,
-            rlim_max: max,
-        };
-        check(unsafe { libc::setrlimit(what, &lim) })?;
-    }
+    limits()?;
     Ok(Stage1 {
         landlock_abi: landlock()?,
         // SAFETY: no arguments, no side effects.

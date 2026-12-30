@@ -15,6 +15,7 @@ pub const SWITCHES: &[&str] = &[
     "test-reject-program",
     "test-pause-consumer-ms",
     "test-pause-decoder-ms",
+    "test-hang-main-loop-after-s",
     "test-blind-exec",
     "test-no-fork-program",
     "test-no-exec-program",

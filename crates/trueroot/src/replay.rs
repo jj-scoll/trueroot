@@ -688,32 +688,20 @@ impl Tally {
 // ---------------------------------------------------------------------------
 // Evidence
 
-/// One signature per file rule of `p`, as `(rule id, signature)` in rule id
-/// order.
-///
-/// A signature is a digest of what decides whether an operation leaves a
-/// `policy_match` record under the rule:
-/// - which files its class holds: the id, paths, `names` and exclusions of every
-///   class of the policy, with `@web/` expanded by `[web] roots` and read
-///   as policy version 1 or 2. Every class counts because a file or
-///   directory two classes reach is in one of them or in neither, the
-///   nearest directory entry of any class takes a file, and an exclusion
-///   yields to another class;
-/// - its class's hooks and suffixes;
-/// - its tags or decoy paths, `suffix_only` and its `except_openers`.
-///
-/// The rule's id, action and mode are not in it: an allow match is recorded
-/// too, and audit records what enforce denies. Two policies whose rules
-/// have the same signature record the same operations for it, as far as the
-/// policy text decides (the files a glob matches may differ, and so may the
-/// daemon's own files, which no class can take).
-pub fn watch_signatures(p: &Policy) -> Vec<(String, String)> {
-    fn sorted<T: std::fmt::Debug>(v: &[T]) -> Vec<String> {
-        let mut v: Vec<String> = v.iter().map(|x| format!("{x:?}")).collect();
-        v.sort();
-        v.dedup();
-        v
-    }
+fn sorted<T: std::fmt::Debug>(v: &[T]) -> Vec<String> {
+    let mut v: Vec<String> = v.iter().map(|x| format!("{x:?}")).collect();
+    v.sort();
+    v.dedup();
+    v
+}
+
+fn hex8(text: &str) -> String {
+    let digest = Sha256::digest(text.as_bytes());
+    digest[..8].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The id, paths, exclusions and names of every class.
+fn class_texts(p: &Policy) -> Vec<String> {
     // The patterns the compiler resolves for a `paths` or `exclude` list.
     let web = |v: &[String]| -> Vec<String> {
         let v: Vec<String> = v
@@ -735,6 +723,40 @@ pub fn watch_signatures(p: &Policy) -> Vec<(String, String)> {
         })
         .collect();
     classes.sort();
+    classes
+}
+
+/// A digest of what decides which files are in which class, as far as the
+/// policy text does: the part of [`watch_signatures`] all rules share.
+pub fn class_digest(p: &Policy) -> String {
+    hex8(&format!(
+        "v2 {}\nclasses {:?}\n",
+        p.version >= 2,
+        class_texts(p)
+    ))
+}
+
+/// One signature per file rule of `p`, as `(rule id, signature)` in rule id
+/// order.
+///
+/// A signature is a digest of what decides whether an operation leaves a
+/// `policy_match` record under the rule:
+/// - which files its class holds: the id, paths, `names` and exclusions of every
+///   class of the policy, with `@web/` expanded by `[web] roots` and read
+///   as policy version 1 or 2. Every class counts because a file or
+///   directory two classes reach is in one of them or in neither, the
+///   nearest directory entry of any class takes a file, and an exclusion
+///   yields to another class;
+/// - its class's hooks and suffixes;
+/// - its tags or decoy paths, `suffix_only` and its `except_openers`.
+///
+/// The rule's id, action and mode are not in it: an allow match is recorded
+/// too, and audit records what enforce denies. Two policies whose rules
+/// have the same signature record the same operations for it, as far as the
+/// policy text decides (the files a glob matches may differ, and so may the
+/// daemon's own files, which no class can take).
+pub fn watch_signatures(p: &Policy) -> Vec<(String, String)> {
+    let classes = class_texts(p);
     let mut out: Vec<(String, String)> = p
         .rule
         .iter()
@@ -753,9 +775,7 @@ pub fn watch_signatures(p: &Policy) -> Vec<(String, String)> {
                 r.suffix_only,
                 sorted(&r.except_openers),
             );
-            let digest = Sha256::digest(text.as_bytes());
-            let hex: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
-            Some((r.id.clone(), hex))
+            Some((r.id.clone(), hex8(&text)))
         })
         .collect();
     out.sort();

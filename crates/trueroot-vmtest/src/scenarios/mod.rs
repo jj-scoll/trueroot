@@ -2,7 +2,7 @@
 //!
 //! Each scenario prints `ok <name> (<ms> ms)`, `FAIL <name> (<ms> ms): <why>`
 //! or, when it does not apply to the leg, `skip <name>`. A run ends with
-//! `vmtest <distro>: N passed, M failed`.
+//! `vmtest <distro>: N passed, M failed`, and `, K skipped` if any were.
 
 use std::io::Write;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -112,6 +112,7 @@ pub fn by_module() -> Vec<(&'static str, &'static [Scenario])> {
         ("net_egress", net_egress::SCENARIOS),
         ("prevention", prevention::SCENARIOS),
         ("gaps", prevention::gaps::SCENARIOS),
+        ("opener", prevention::opener::SCENARIOS),
         ("response", response::SCENARIOS),
         ("web", web::SCENARIOS),
         ("install", install::SCENARIOS),
@@ -124,18 +125,30 @@ pub fn by_module() -> Vec<(&'static str, &'static [Scenario])> {
     ]
 }
 
-/// Scenarios an `all` run leaves out because they need an input the run
-/// does not stage; run them by name. `upgrade_over_prev_pins` and
-/// `selfprot_own_ids_over_rollback` need an earlier daemon build
-/// (`TRUEROOT_VMTEST_PREV_BIN`, see `xtask vmtest`), the
-/// `install_upgrade_*` ones two release archives (`install::upgrade`).
+/// Scenarios an `all` run leaves out; run them by name.
+/// Most need an input the run does not stage. `upgrade_over_prev_pins`,
+/// `selfprot_own_ids_over_rollback`, `opener_across_an_upgrade` and
+/// `opener_exec_cost_reported` need an
+/// earlier daemon build (`TRUEROOT_VMTEST_PREV_BIN`, see `xtask vmtest`), the
+/// `install_upgrade_*` ones and `install_back_to_release` two release archives
+/// (`install::upgrade`). `host_oom_spares_the_daemon` and
+/// `host_oom_restart_reported` make the host back all of a guest's memory,
+/// which beside other VMs can be more than it has.
 pub const BY_NAME_ONLY: &[&str] = &[
     "upgrade_over_prev_pins",
     "selfprot_own_ids_over_rollback",
+    "opener_across_an_upgrade",
+    "opener_exec_cost_reported",
     "install_upgrade_from_release",
     "install_upgrade_short_stall",
     "install_upgrade_lasting_fault",
     "install_upgrade_crash",
+    "install_back_to_release",
+    "release_check_roundtrip",
+    "release_check_cut_off",
+    "release_check_fresh_purge",
+    "host_oom_spares_the_daemon",
+    "host_oom_restart_reported",
 ];
 
 /// Every registered scenario, in run order.
@@ -216,6 +229,8 @@ pub const SLOW: &[(&str, u32)] = &[
     ("cross_hook_trampoline_starved_detected", 25),
     // Five rounds of 600 processes. Estimate.
     ("exec_burst_recorded_or_counted", 25),
+    // Up to 7,200 commands under an exec loop: 38 s on al2023 for half of them.
+    ("preempted_exec_is_recovered", 38),
     ("policy_swap_no_gap", 27),
     // 242 s at 20,000 execs per arm; 2,000 since, so about a tenth. Estimate.
     ("guard_exec_cost_reported", 25),
@@ -332,9 +347,10 @@ pub fn run_shard(
         let known: Vec<_> = scenarios.iter().map(|s| s.name).collect();
         bail!("unknown scenario {name:?}; expected one of {known:?} or all");
     }
-    let (mut passed, mut failed) = (0, 0);
+    let (mut passed, mut failed, mut skipped) = (0, 0, 0);
     for s in selected {
         if !s.applies_to(distro) {
+            skipped += 1;
             writeln!(out, "skip {}", s.name)?;
             continue;
         }
@@ -358,7 +374,11 @@ pub fn run_shard(
             }
         }
     }
-    writeln!(out, "vmtest {distro}: {passed} passed, {failed} failed")?;
+    write!(out, "vmtest {distro}: {passed} passed, {failed} failed")?;
+    if skipped > 0 {
+        write!(out, ", {skipped} skipped")?;
+    }
+    writeln!(out)?;
     out.flush()?;
     Ok(failed)
 }
@@ -475,6 +495,54 @@ mod tests {
         }
     }
 
+    /// The scenarios that run on some of the Lima legs with BPF-LSM but not
+    /// on all of them, each with its reason.
+    const NOT_ON_EVERY_T2_LEG: &[(&str, &str)] = &[
+        ("clock_step_keeps_alerts", "one leg shows it"),
+        ("atomic_red_team_linux", "one leg shows it"),
+        (
+            "av_exec_load_anon_bounded",
+            "minutes long; two legs show it",
+        ),
+        ("fim_default_watches_update_motd", "paths of some systems"),
+        ("w1_open_cost_reported", "a cost, printed and not judged"),
+        (
+            "child_of_a_skipped_fork_keeps_its_rules",
+            "needs Linux 7.0 or later",
+        ),
+        ("exec_check_is_no_exec", "needs Linux 6.14 or later"),
+        (
+            "opener_that_asks_whether_a_file_would_run",
+            "needs Linux 6.14 or later",
+        ),
+        ("persist_repo_files_except_git", "needs git in the image"),
+        ("opener_that_maps_its_data", "needs git in the image"),
+        ("enable_bpf_lsm_ubuntu", "the one leg that is set up by it"),
+        ("host_oom_spares_the_daemon", "fills the whole guest"),
+        ("host_oom_restart_reported", "fills the whole guest"),
+    ];
+
+    /// A leg that is added later is missing from every hand-written list of
+    /// legs, and a scenario it skips exits 0.
+    #[test]
+    fn t2_scenarios_run_on_every_t2_lima_leg_or_say_why_not() {
+        let lima: Vec<_> = T2_LEGS.iter().filter(|l| **l != NIXOS).collect();
+        let partial: Vec<_> = all()
+            .iter()
+            .filter(|s| {
+                let on = lima.iter().filter(|l| s.applies_to(l)).count();
+                0 < on && on < lima.len()
+            })
+            .map(|s| s.name)
+            .collect();
+        let excused = |n: &str| NOT_ON_EVERY_T2_LEG.iter().any(|(name, _)| *name == n);
+        let silent: Vec<_> = partial.iter().filter(|n| !excused(n)).collect();
+        assert!(silent.is_empty(), "skipped on some legs: {silent:?}");
+        for (name, _) in NOT_ON_EVERY_T2_LEG {
+            assert!(partial.contains(name), "{name} needs no reason");
+        }
+    }
+
     #[test]
     fn nixos_is_a_distro_but_not_a_lima_leg() {
         assert!(!LEGS.contains(&NIXOS));
@@ -519,7 +587,7 @@ mod tests {
         assert_eq!(r.unwrap(), 0);
         assert_eq!(
             out,
-            "skip b_t2\nvmtest ubuntu2404-nolsm: 0 passed, 0 failed\n"
+            "skip b_t2\nvmtest ubuntu2404-nolsm: 0 passed, 0 failed, 1 skipped\n"
         );
     }
 
@@ -742,7 +810,7 @@ mod tests {
         assert_eq!(
             out,
             "ok a_ok (0 ms)\nskip b_t2\nFAIL d_panics (0 ms): panicked: daemon binary missing\n\
-             vmtest ubuntu2404-nolsm: 1 passed, 1 failed\n"
+             vmtest ubuntu2404-nolsm: 1 passed, 1 failed, 1 skipped\n"
         );
         let (_, out) = run_shard_to_string("all", "ubuntu2404-nolsm", Shard { k: 2, n: 2 });
         assert_eq!(

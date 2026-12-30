@@ -49,7 +49,7 @@ fn ecs(status: &serde_json::Value) -> &serde_json::Value {
 
 /// Polls `status.json` until `pred` holds; errors after `timeout` with the
 /// last `pipeline.ecs` and `store` seen.
-fn wait_status_where(
+pub(super) fn wait_status_where(
     ctx: &Ctx,
     timeout: Duration,
     what: &str,
@@ -76,7 +76,7 @@ fn wait_status_where(
 }
 
 /// The daemon `pid` is alive and still beating.
-fn beating(ctx: &Ctx, pid: u32) -> Result<()> {
+pub(super) fn beating(ctx: &Ctx, pid: u32) -> Result<()> {
     let beat = ctx.status_json()?["heartbeat_ns"].as_u64().unwrap_or(0);
     sleep(2 * heartbeat::INTERVAL);
     let later = ctx.status_json()?;
@@ -93,7 +93,7 @@ fn beating(ctx: &Ctx, pid: u32) -> Result<()> {
 }
 
 /// `trueroot status`: (exit code, stdout).
-fn status_cli(ctx: &Ctx) -> (i32, String) {
+pub(super) fn status_cli(ctx: &Ctx) -> (i32, String) {
     let out = ctx.trueroot_cli(&["status", "--config", CONFIG_PATH]);
     (
         out.status.code().unwrap_or(-1),
@@ -320,19 +320,19 @@ fn ecs_disk_full_evicts_past_cap(ctx: &Ctx) -> Result<()> {
 // ---------------------------------------------------------------------------
 // ecs_dir_unwritable_store_continues
 
-/// `ECS_DIR` owned by uid 65534: `secure::ensure_dir` refuses it, so the
-/// sink starts closed. Dropping (or [`Owner::restore`]) gives it back to
+/// A directory owned by uid 65534: `secure::ensure_dir` refuses it, so the
+/// sink (or the store) starts closed. Dropping (or [`Owner::restore`]) gives it back to
 /// root, even when the scenario fails.
-struct Owner(&'static str);
+pub(super) struct Owner(&'static str);
 
 impl Owner {
-    fn refuse(dir: &'static str) -> Result<Self> {
+    pub(super) fn refuse(dir: &'static str) -> Result<Self> {
         fs::create_dir_all(dir).with_context(|| format!("creating {dir}"))?;
         chown(dir, Some(65534), None).with_context(|| format!("chown 65534 {dir}"))?;
         Ok(Self(dir))
     }
 
-    fn restore(&self) -> Result<()> {
+    pub(super) fn restore(&self) -> Result<()> {
         chown(self.0, Some(0), None).with_context(|| format!("chown 0 {}", self.0))
     }
 }

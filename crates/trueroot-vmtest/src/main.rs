@@ -57,10 +57,26 @@
 //!   task limit; appends its progress to `file` (`bomb.rs`).
 //! - `helper fork-chain <dir> <stay|leave> <step_us> <max>`: a chain of
 //!   processes that each fork the next (`fork_chain.rs`).
+//! - `helper fork-try <addr:port> <key> <library>`: what a child that never
+//!   execs may do (`fork_try.rs`).
+//! - `helper exec-preempt [<file>]`: execs the commands on stdin so that they
+//!   preempt another exec on the same CPU, which `helper exec-loop` or
+//!   `helper start-loop <file>` keeps up (`exec_preempt.rs`).
+//! - `helper exec-check <file> <n>` and `<argument> helper own-check`: ask
+//!   whether the kernel would run a file (`exec_check.rs`).
 //! - `helper suffix-race <dir> <rounds>`: two processes on one CPU whose
 //!   names go through a rule's suffix scan (`suffix_race.rs`).
 //! - `helper gap <op> <path> [<arg>]`: the actions of the `gaps` scenarios
 //!   (`gap_op.rs`).
+//! - `helper exe-swap <path> <exe>`: changes its `/proc/self/exe` to `exe`,
+//!   then reads `path`; `exe-swap-fork` has a child read it,
+//!   `exe-swap-wait` waits for a file `go` first, and `exe-swap-check` asks
+//!   the kernel whether it would run a file (`exe_swap.rs`).
+//! - `helper map-memory <path>`: maps memory that is a file to the kernel,
+//!   then reads `path` (`exe_swap.rs`).
+//! - `helper when-tracked <ready> -- <cmd...>` and `helper map-tracked <path>
+//!   <library> <ready> <go>`: run another program, or map a library, as soon as
+//!   the sensor tracks the process (`exe_swap.rs`).
 
 use std::ffi::CString;
 use std::fs::File;
@@ -78,8 +94,12 @@ use trueroot_vmtest::scenarios::{self, NIXOS};
 use trueroot_vmtest::soak;
 
 mod bomb;
+mod exe_swap;
+mod exec_check;
+mod exec_preempt;
 mod fim_op;
 mod fork_chain;
+mod fork_try;
 mod gap_op;
 mod suffix_race;
 
@@ -120,11 +140,20 @@ const USAGE: &str = "usage: trueroot-vmtest run <scenario|all> --distro <leg> [-
                      trueroot-vmtest helper threads <n> <seconds>\n       \
                      trueroot-vmtest helper spawn-many <n> <seconds>\n       \
                      trueroot-vmtest helper zombie -- <cmd> [args...]\n       \
+                     trueroot-vmtest helper <exe-swap|exe-swap-fork|exe-swap-check> <path> <exe>\n       \
+                     trueroot-vmtest helper exe-swap-wait <path> <exe> <go>\n       \
+                     trueroot-vmtest helper map-memory <path>\n       \
+                     trueroot-vmtest helper when-tracked <ready> -- <cmd> [args...]\n       \
+                     trueroot-vmtest helper map-tracked <path> <library> <ready> <go> [<when>]\n       \
                      trueroot-vmtest helper fork-bomb\n       \
                      trueroot-vmtest helper clone-loop <vfork|clone3|thread>\n       \
                      trueroot-vmtest helper fork-probe <file>\n       \
                      trueroot-vmtest helper fork-fail <n> <file>\n       \
                      trueroot-vmtest helper fork-chain <dir> <stay|leave> <step_us> <max>\n       \
+                     trueroot-vmtest helper fork-try <addr:port> <key> <library>\n       \
+                     trueroot-vmtest helper exec-preempt [<file>]\n       \
+                     trueroot-vmtest helper exec-loop\n       \
+                     trueroot-vmtest helper start-loop <file>\n       \
                      trueroot-vmtest helper suffix-race <dir> <rounds>\n       \
                      trueroot-vmtest helper gap <op> <path> [<arg>]";
 
@@ -253,6 +282,32 @@ fn main() -> ExitCode {
         {
             zombie(cmd, rest)
         }
+        [helper, kind, path, exe] if helper == "helper" && kind == "exe-swap" => {
+            exe_swap::swap(path, exe, false)
+        }
+        [helper, kind, path, exe] if helper == "helper" && kind == "exe-swap-fork" => {
+            exe_swap::swap(path, exe, true)
+        }
+        [helper, kind, path, exe] if helper == "helper" && kind == "exe-swap-check" => {
+            exe_swap::swap_and_check(path, exe)
+        }
+        [helper, kind, path, exe, go] if helper == "helper" && kind == "exe-swap-wait" => {
+            exe_swap::swap_and_wait(path, exe, go)
+        }
+        [helper, kind, path] if helper == "helper" && kind == "map-memory" => {
+            exe_swap::memory(path)
+        }
+        [helper, kind, ready, dashes, cmd, rest @ ..]
+            if helper == "helper" && kind == "when-tracked" && dashes == "--" =>
+        {
+            exe_swap::exec_when_tracked(ready, cmd, rest)
+        }
+        [helper, kind, path, library, ready, go, rest @ ..]
+            if helper == "helper" && kind == "map-tracked" =>
+        {
+            let when = rest.first().map(String::as_str);
+            exe_swap::map_when_tracked(path, library, ready, go, when)
+        }
         [helper, kind] if helper == "helper" && kind == "fork-bomb" => bomb::cli("fork"),
         [helper, kind, how] if helper == "helper" && kind == "clone-loop" => bomb::cli(how),
         [helper, kind, file] if helper == "helper" && kind == "fork-probe" => bomb::probe(file),
@@ -260,6 +315,21 @@ fn main() -> ExitCode {
             fork_chain::cli(dir, mode, step, max)
         }
         [helper, kind, n, file] if helper == "helper" && kind == "fork-fail" => bomb::fail(n, file),
+        [helper, kind] if helper == "helper" && kind == "exec-preempt" => exec_preempt::cli(None),
+        [helper, kind, file] if helper == "helper" && kind == "exec-preempt" => {
+            exec_preempt::cli(Some(file))
+        }
+        [helper, kind, file] if helper == "helper" && kind == "start-loop" => {
+            exec_preempt::start_loop(file)
+        }
+        [helper, kind] if helper == "helper" && kind == "exec-loop" => exec_preempt::exec_loop(),
+        [helper, kind, file, n] if helper == "helper" && kind == "exec-check" => {
+            exec_check::cli(file, n)
+        }
+        [_, helper, kind] if helper == "helper" && kind == "own-check" => exec_check::own_check(),
+        [helper, kind, addr, key, library] if helper == "helper" && kind == "fork-try" => {
+            fork_try::cli(addr, key, library)
+        }
         [helper, kind, dir, rounds] if helper == "helper" && kind == "suffix-race" => {
             suffix_race::cli(dir, rounds)
         }

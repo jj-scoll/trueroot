@@ -127,6 +127,14 @@ impl CatalogueMaps for BpfCatalogueMaps {
         removed(self.web_units.remove(key))
     }
 
+    fn inode(&self, key: &InodeKey) -> io::Result<Option<CatalogueEntry>> {
+        match self.inode.get(key, 0) {
+            Ok(row) => Ok(Some(row)),
+            Err(MapError::KeyNotFound) => Ok(None),
+            Err(e) => Err(map_err(maps::CATALOGUE_INODE)(e)),
+        }
+    }
+
     fn keys(&self) -> io::Result<CatalogueKeys> {
         Ok(CatalogueKeys {
             inode: keys_of(&self.inode, maps::CATALOGUE_INODE)?,

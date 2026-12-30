@@ -64,8 +64,10 @@ pub fn resolvers_from(cfg: &Config, resolv_conf: &Path) -> io::Result<Vec<IpAddr
         }
         return Ok(list);
     }
-    match std::fs::read_to_string(resolv_conf) {
-        Ok(text) => Ok(parse_resolv_conf(&text)),
+    // Bytes: one that is not UTF-8, in a comment say, is no reason to lose
+    // the servers.
+    match std::fs::read(resolv_conf) {
+        Ok(text) => Ok(parse_resolv_conf(&String::from_utf8_lossy(&text))),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
         Err(e) => Err(e),
     }
@@ -239,6 +241,12 @@ mod tests {
         assert_eq!(
             resolvers_from(&cfg, &dir).unwrap(),
             vec!["10.0.0.1".parse::<IpAddr>().unwrap()]
+        );
+        std::fs::write(&dir, b"# caf\xe9\nnameserver 10.0.0.2\n").unwrap();
+        assert_eq!(
+            resolvers_from(&cfg, &dir).unwrap(),
+            vec!["10.0.0.2".parse::<IpAddr>().unwrap()],
+            "a byte that is not UTF-8"
         );
         cfg.dns_resolvers = vec!["127.0.0.77".into(), "bogus".into()];
         assert_eq!(

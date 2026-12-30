@@ -18,11 +18,11 @@
 //! it is due.
 //!
 //! **Daemon hook (Task 9).** The daemon owns a [`Refresher`] and a
-//! [`CatalogueMaps`] backed by the pinned aya maps. It calls
-//! [`Refresher::refresh`] once after the core group attaches, again on
-//! SIGHUP, and whenever [`Refresher::due`] says so (every
-//! [`REFRESH_INTERVAL`], and on every tick after a failed apply). The map
-//! writer is not in this module because it needs a loaded object.
+//! [`CatalogueMaps`] backed by the pinned aya maps. It asks a
+//! [`gather::Gatherer`] for the files and calls [`Refresher::refresh_round`]
+//! once after the core group attaches, again on SIGHUP, and every
+//! [`REFRESH_INTERVAL`]. The map writer is not in this module because it
+//! needs a loaded object.
 //!
 //! **Encodings inside `CATALOGUE_ARGV`** (no extra maps, no layout change):
 //! - class `interp::{NODE, PYTHON, NPX, PNPM}`: an argv token, see
@@ -36,16 +36,19 @@ use std::collections::btree_map::Entry as MapEntry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
-use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
-use trueroot_common::fsid::{self, Mounts};
+use trueroot_common::fsid;
 use trueroot_common::{
     ArgKey, CatalogueEntry, FlagKey, InodeKey, UNIT_MAX, WEB_UNITS_MAX, WebUnitKey, interp, tags,
 };
+
+use self::gather::{Answer, Found, Gatherer, Part, Round};
+
+pub mod gather;
 
 /// Where the daemon reads the catalogue; [`CatalogueFile::load`] falls back
 /// to the shipped one when it is missing.
@@ -240,6 +243,13 @@ pub struct EntrySpec {
     pub units: Vec<String>,
 }
 
+impl EntrySpec {
+    /// It carries a [`TRUST_TAGS`] tag.
+    fn trusts(&self) -> bool {
+        (Tag::bits(&self.tags) | Tag::bits(&self.child_tags)) & TRUST_TAGS != 0
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct InterpreterSpec {
@@ -322,9 +332,7 @@ impl CatalogueFile {
             if !e.child_tags_when.is_empty() && e.child_tags.is_empty() {
                 return bad(format!("{}: child_tags_when without child_tags", e.id));
             }
-            if (Tag::bits(&e.tags) | Tag::bits(&e.child_tags)) & TRUST_TAGS != 0
-                && !(e.argv.is_empty() && e.basename.is_empty())
-            {
+            if e.trusts() && !(e.argv.is_empty() && e.basename.is_empty()) {
                 // Argv tokens and file names are chosen by whoever runs the
                 // command, so they cannot carry a policy-relaxing tag.
                 return bad(format!(
@@ -458,6 +466,21 @@ impl ResolvedCatalogue {
             .map_or(0, |e| e.child_tags);
         entry.child_tags | gated
     }
+
+    /// The tags an exec of `exe` can get by its arguments, and those it can
+    /// then hand to its children. Only the ones that take rights away.
+    pub fn by_any_argument(&self, exe: &CatalogueEntry) -> (u32, u32) {
+        let rows = |class| {
+            let of_class = move |(k, _): &(&ArgKey, _)| k.interp_class == class;
+            self.argv.iter().filter(of_class).map(|(_, e)| e)
+        };
+        let runs: Vec<&CatalogueEntry> = rows(exe.interp_class).chain([exe]).collect();
+        let gates = rows(interp::GATE).filter(|gate| runs.iter().any(|e| e.id == gate.id));
+        let own = runs.iter().fold(0, |a, e| a | e.self_tags);
+        let children = runs.iter().copied().chain(gates);
+        let children = children.fold(0, |a, e| a | e.child_tags);
+        (own & tags::SELF_GUARDED, children & tags::SELF_GUARDED)
+    }
 }
 
 fn entry_name(entries: &[(String, CatalogueEntry)], id: u32) -> Option<&str> {
@@ -509,6 +532,8 @@ pub trait CatalogueMaps {
     fn remove_flag(&mut self, key: &FlagKey) -> io::Result<()>;
     fn put_web_unit(&mut self, key: &WebUnitKey, value: &CatalogueEntry) -> io::Result<()>;
     fn remove_web_unit(&mut self, key: &WebUnitKey) -> io::Result<()>;
+    /// The `CATALOGUE_INODE` row of `key`.
+    fn inode(&self, key: &InodeKey) -> io::Result<Option<CatalogueEntry>>;
     /// Every key currently in the maps, for a full resync.
     fn keys(&self) -> io::Result<CatalogueKeys>;
 }
@@ -639,134 +664,6 @@ pub fn gate_token<'a>(argv: &[&'a [u8]]) -> Option<&'a [u8]> {
 // ---------------------------------------------------------------------------
 // Resolution
 
-/// Filesystem time spent per user's home in one [`resolve`].
-#[derive(Default)]
-struct HomeTime(BTreeMap<PathBuf, Duration>);
-
-impl HomeTime {
-    /// Runs `f`, which reads files in `home`, or returns `None` when that
-    /// home has used up [`HOME_TIME_MAX`]. Passing it is reported once.
-    /// Paths outside homes (`None`) are root's and have no limit.
-    fn run<T>(
-        &mut self,
-        home: Option<&Path>,
-        rejected: &mut Vec<String>,
-        f: impl FnOnce() -> T,
-    ) -> Option<T> {
-        let Some(home) = home else { return Some(f()) };
-        let before = self.0.get(home).copied().unwrap_or_default();
-        if before > HOME_TIME_MAX {
-            return None;
-        }
-        let started = Instant::now();
-        let out = f();
-        let spent = before + started.elapsed();
-        if spent > HOME_TIME_MAX {
-            rejected.push(format!(
-                "{}: searching this home took over {} s; the rest is not searched",
-                home.display(),
-                HOME_TIME_MAX.as_secs()
-            ));
-        }
-        self.0.insert(home.to_owned(), spent);
-        Some(out)
-    }
-}
-
-/// Expands a search path or script pattern. A `*` component matches every
-/// subdirectory (following symlinks) whose name does not start with `.`;
-/// a directory that cannot be listed contributes nothing.
-///
-/// A `*` right after a `home` component (`/home/*/.local/bin`) matches a
-/// user's home, and each result carries that home: [`resolve`] drops a file
-/// found there that resolves outside it unless the target is root-controlled.
-/// A later `*` gives at most [`GLOB_MAX`] directories per home, and all of
-/// them together read at most [`GLOB_SCAN_MAX`] entries per home; a cut is
-/// added to `rejected`.
-fn expand(
-    pattern: &str,
-    time: &mut HomeTime,
-    rejected: &mut Vec<String>,
-) -> Vec<(PathBuf, Option<PathBuf>)> {
-    let mut out = vec![(PathBuf::from("/"), None)];
-    let mut prev = "";
-    // Entries read per home; one past the limit once the cut is reported.
-    let mut scanned: BTreeMap<Option<PathBuf>, usize> = BTreeMap::new();
-    for comp in pattern.split('/').filter(|c| !c.is_empty()) {
-        if comp != "*" {
-            out.iter_mut().for_each(|(p, _)| p.push(comp));
-            prev = comp;
-            continue;
-        }
-        let mut next = Vec::new();
-        // One directory per user, created by root: not capped.
-        let users = matches!(prev, "home" | "per-user");
-        let mut given: BTreeMap<&Option<PathBuf>, usize> = BTreeMap::new();
-        for (base, home) in &out {
-            let scanned = scanned.entry(home.clone()).or_default();
-            if *scanned > GLOB_SCAN_MAX {
-                continue;
-            }
-            let rd = match time.run(home.as_deref(), rejected, || fs::read_dir(base)) {
-                None => continue,
-                Some(Ok(rd)) => rd,
-                Some(Err(e)) => {
-                    log::debug!("catalogue: skipping {base:?}: {e}");
-                    continue;
-                }
-            };
-            // The limit applies before the stat in `is_dir` and the sort.
-            let left = if users {
-                usize::MAX
-            } else {
-                GLOB_SCAN_MAX - *scanned
-            };
-            let mut read: Vec<_> = rd.take(left.saturating_add(1)).collect();
-            if !users {
-                *scanned += read.len();
-            }
-            if read.len() > left {
-                read.truncate(left);
-                rejected.push(format!(
-                    "{pattern}: more than {GLOB_SCAN_MAX} entries at {}; the rest are not searched",
-                    base.display()
-                ));
-            }
-            let mut names: Vec<_> = read
-                .into_iter()
-                .filter_map(Result::ok)
-                .filter(|d| !d.file_name().as_bytes().starts_with(b"."))
-                .map(|d| d.path())
-                .filter(|p| time.run(home.as_deref(), rejected, || p.is_dir()) == Some(true))
-                .collect();
-            names.sort();
-            if !users {
-                let n = given.entry(home).or_default();
-                let before = *n;
-                *n += names.len();
-                names.truncate(GLOB_MAX.saturating_sub(before));
-                if before <= GLOB_MAX && *n > GLOB_MAX {
-                    rejected.push(format!(
-                        "{pattern}: more than {GLOB_MAX} directories at {}; the rest are not searched",
-                        base.display()
-                    ));
-                }
-            }
-            next.extend(names.into_iter().map(|p| {
-                let home = if prev == "home" {
-                    Some(p.clone())
-                } else {
-                    home.clone()
-                };
-                (p, home)
-            }));
-        }
-        out = next;
-        prev = comp;
-    }
-    out
-}
-
 /// True when no unprivileged user can change what `path` names: `path`
 /// and each ancestor are root-owned, checked without following the final
 /// component of each (so a symlink must itself be root-owned); a directory
@@ -797,112 +694,47 @@ pub fn in_root_home(path: &Path) -> bool {
     path.starts_with("/root")
 }
 
-/// One file lookup: a name in a search path (or a `scripts` path) and the
-/// file it resolves to.
-struct Lookup {
-    owner: String,
-    path: PathBuf,
-    canon: PathBuf,
+/// What the files of one entry, or of one `[[interpreter]]`, are catalogued as.
+struct Row<'a> {
+    owner: &'a str,
     entry: CatalogueEntry,
     /// The entry carries a [`TRUST_TAGS`] tag.
     trust: bool,
-    /// `path` and `canon` are both [`trusted_path`]: no unprivileged user
-    /// chose this file.
-    rooted: bool,
-    /// The user's home the file was found through.
-    home: Option<PathBuf>,
     /// The entry's `units`: the file gets `WEB_UNITS` rows instead of a
     /// `CATALOGUE_INODE` row.
-    units: Vec<String>,
+    units: &'a [String],
 }
 
-struct Resolver<'a> {
-    mounts: &'a Mounts,
+#[derive(Default)]
+struct Merge {
     out: ResolvedCatalogue,
     /// Rows a rooted lookup created. An unrooted lookup never changes them.
     rooted: BTreeSet<InodeKey>,
     /// Rows made per home, against [`HOME_ROWS_MAX`].
     home_rows: BTreeMap<PathBuf, usize>,
-    time: HomeTime,
     /// Messages per home, against [`HOME_REJECTS_MAX`].
     home_rejects: BTreeMap<PathBuf, usize>,
     /// [`INODE_ROWS_MAX`] was reached and reported.
     full: bool,
 }
 
-impl Resolver<'_> {
-    /// Canonicalises `path` (following symlinks). `None` when it does not
-    /// resolve, or when it was found in `home` but resolves outside it to a
-    /// file that is not root-controlled (recorded in `rejected`): a user's
-    /// own binaries may be tagged, another user's may not.
-    fn lookup(
-        &mut self,
-        owner: &str,
-        path: PathBuf,
-        home: Option<&Path>,
-        entry: CatalogueEntry,
-        trust: bool,
-    ) -> Option<Lookup> {
-        let (time, rejected) = (&mut self.time, &mut self.out.rejected);
-        let found = time.run(home, rejected, || {
-            // Most names are absent from most directories. One lstat finds
-            // that out; canonicalize would read every parent first.
-            fs::symlink_metadata(&path)?;
-            let canon = fs::canonicalize(&path)?;
-            let canon_trusted = trusted_path(&canon);
-            let rooted = canon_trusted && trusted_path(&path);
-            Ok::<_, io::Error>((canon, canon_trusted, rooted))
-        })?;
-        let (canon, canon_trusted, rooted) = match found {
-            Ok(f) => f,
-            Err(e) => {
-                if e.kind() != io::ErrorKind::NotFound {
-                    log::debug!("catalogue: {path:?}: {e}");
-                }
-                return None;
-            }
-        };
-        if let Some(home) = home
-            && !canon_trusted
-            && !fs::canonicalize(home).is_ok_and(|h| canon.starts_with(h))
-        {
-            let msg = format!(
-                "{owner}: {} -> {} resolves outside {} to a file that is not \
-                 root-controlled; skipped",
-                path.display(),
-                canon.display(),
-                home.display()
-            );
-            self.reject(Some(home), msg);
-            return None;
-        }
-        Some(Lookup {
-            owner: owner.to_owned(),
-            path,
-            canon,
-            entry,
-            trust,
-            rooted,
-            home: home.map(Path::to_owned),
-            units: Vec::new(),
-        })
-    }
-
-    /// Catalogues `l`'s file, merging with a row already there. Rooted
+impl Merge {
+    /// Catalogues the file `l` found, merging with a row already there. Rooted
     /// lookups must all be added before any unrooted one.
-    fn add_file(&mut self, l: &Lookup) {
-        let (owner, lookup, canon, entry) = (&l.owner, &l.path, &l.canon, l.entry);
-        if l.trust && !l.rooted {
+    fn add_file(&mut self, row: &Row, l: &Found) {
+        let (owner, lookup, canon, entry) = (row.owner, &l.path.0, &l.canon.0, row.entry);
+        let home = l.home.as_ref().map(|h| h.0.as_path());
+        if row.trust && !l.rooted {
             let msg = format!(
                 "{owner}: {} -> {} is on a path a non-root user controls; \
                  PKG_MANAGER is only granted to root-controlled files",
                 lookup.display(),
                 canon.display()
             );
-            self.reject(l.home.as_deref(), msg);
+            self.reject(home, msg);
             return;
         }
-        if !l.units.is_empty() && !l.rooted {
+        if !row.units.is_empty() && !l.rooted {
             // A runtime's own exec is not WEB_SPAWN, so a user's link to a
             // shell would hide that shell inside the unit.
             let msg = format!(
@@ -911,20 +743,20 @@ impl Resolver<'_> {
                 lookup.display(),
                 canon.display()
             );
-            self.reject(l.home.as_deref(), msg);
+            self.reject(home, msg);
             return;
         }
-        if l.trust && (in_root_home(lookup) || in_root_home(canon)) {
+        if row.trust && (in_root_home(lookup) || in_root_home(canon)) {
             let msg = format!(
                 "{owner}: {} -> {} is in root's home; PKG_MANAGER is only granted \
                  to system files",
                 lookup.display(),
                 canon.display()
             );
-            self.reject(l.home.as_deref(), msg);
+            self.reject(home, msg);
             return;
         }
-        if l.trust && canon.file_name() != lookup.file_name() {
+        if row.trust && canon.file_name() != lookup.file_name() {
             // A multicall binary (`nix-daemon -> nix`) shares one inode
             // with every sibling command, so the trust would reach them all.
             let msg = format!(
@@ -933,51 +765,42 @@ impl Resolver<'_> {
                 lookup.display(),
                 canon.display()
             );
-            self.reject(l.home.as_deref(), msg);
+            self.reject(home, msg);
             return;
         }
-        if l.trust {
+        if row.trust {
             // On btrfs/bcachefs a user can mint a file whose (s_dev, ino)
             // equals this one's, so the key cannot carry a grant.
-            match fsid::fs_magic(canon) {
-                Ok(m) if fsid::inode_key_is_unique(m) => {}
-                Ok(m) => {
+            match l.magic {
+                Some(m) if fsid::inode_key_is_unique(m) => {}
+                Some(m) => {
                     let msg = format!(
                         "{owner}: {} is on a filesystem (f_type {m:#x}, btrfs or bcachefs) \
                          whose inode numbers repeat across subvolumes under one device; \
                          PKG_MANAGER needs a unique (device, inode) key",
                         canon.display()
                     );
-                    self.reject(l.home.as_deref(), msg);
+                    self.reject(home, msg);
                     return;
                 }
-                Err(e) => {
-                    log::warn!("catalogue: statfs {canon:?}: {e}");
+                None => {
+                    log::warn!("catalogue: {}", l.problem.as_deref().unwrap_or("no f_type"));
                     return;
                 }
             }
         }
-        let key = match fsid::statx(canon, libc::AT_SYMLINK_NOFOLLOW) {
-            Ok(stx) if u32::from(stx.stx_mode) & libc::S_IFMT == libc::S_IFREG => {
-                match self.mounts.key(&stx) {
-                    Ok(key) => key,
-                    Err(e) => {
-                        log::warn!("catalogue: {canon:?}: {e}");
-                        return;
-                    }
-                }
+        let Some((dev, ino)) = l.key else {
+            if let Some(problem) = &l.problem {
+                log::warn!("catalogue: {problem}");
             }
-            Ok(_) => return,
-            Err(e) => {
-                log::debug!("catalogue: {canon:?}: {e}");
-                return;
-            }
+            return;
         };
-        if !l.units.is_empty() {
-            self.add_units(l, key);
+        let key = InodeKey { dev, ino };
+        if !row.units.is_empty() {
+            self.add_units(row, canon, key);
             return;
         }
-        if !self.out.inode.contains_key(&key) && !self.has_room(l) {
+        if !self.out.inode.contains_key(&key) && !self.has_room(home) {
             return;
         }
         match self.out.inode.entry(key) {
@@ -1022,7 +845,7 @@ impl Resolver<'_> {
                         cur_path.display()
                     )
                 };
-                self.reject(l.home.as_deref(), msg);
+                self.reject(home, msg);
             }
         }
     }
@@ -1040,9 +863,9 @@ impl Resolver<'_> {
         self.out.rejected.push(msg);
     }
 
-    /// Counts one more `CATALOGUE_INODE` row for `l`, or reports (once per
-    /// home, once in all) that there is no room for it.
-    fn has_room(&mut self, l: &Lookup) -> bool {
+    /// Counts one more `CATALOGUE_INODE` row found through `home`, or reports
+    /// (once per home, once in all) that there is no room for it.
+    fn has_room(&mut self, home: Option<&Path>) -> bool {
         if self.out.inode.len() >= INODE_ROWS_MAX {
             if !self.full {
                 self.full = true;
@@ -1052,8 +875,8 @@ impl Resolver<'_> {
             }
             return false;
         }
-        let Some(home) = &l.home else { return true };
-        let n = self.home_rows.entry(home.clone()).or_default();
+        let Some(home) = home else { return true };
+        let n = self.home_rows.entry(home.to_owned()).or_default();
         *n += 1;
         if *n == HOME_ROWS_MAX + 1 {
             self.out.rejected.push(format!(
@@ -1064,10 +887,10 @@ impl Resolver<'_> {
         *n <= HOME_ROWS_MAX
     }
 
-    /// One `WEB_UNITS` row per unit of `l`'s entry for the file `key`.
+    /// One `WEB_UNITS` row per unit of `row` for the file `canon`, `key`.
     /// Rows past [`WEB_UNITS_MAX`] are reported once and left out.
-    fn add_units(&mut self, l: &Lookup, key: InodeKey) {
-        for u in &l.units {
+    fn add_units(&mut self, row: &Row, canon: &Path, key: InodeKey) {
+        for u in row.units {
             // Validated: every unit fits the key.
             let Some(k) = WebUnitKey::new(key, u) else {
                 continue;
@@ -1075,7 +898,7 @@ impl Resolver<'_> {
             if !self.out.web_units.contains_key(&k) && self.out.web_units.len() >= WEB_UNITS_MAX {
                 let msg = format!(
                     "{}: WEB_UNITS holds {WEB_UNITS_MAX} (exe, unit) rows; the rest are left out",
-                    l.owner
+                    row.owner
                 );
                 if !self.out.rejected.contains(&msg) {
                     self.out.rejected.push(msg);
@@ -1084,14 +907,14 @@ impl Resolver<'_> {
             }
             match self.out.web_units.entry(k) {
                 MapEntry::Vacant(v) => {
-                    v.insert(l.entry);
+                    v.insert(row.entry);
                 }
-                MapEntry::Occupied(o) if o.get().id != l.entry.id => {
+                MapEntry::Occupied(o) if o.get().id != row.entry.id => {
                     let cur = entry_name(&self.out.entries, o.get().id).unwrap_or("?");
                     self.out.rejected.push(format!(
                         "{}: {} in unit {u:?} is already {cur}'s; keeping {cur}",
-                        l.owner,
-                        l.canon.display()
+                        row.owner,
+                        canon.display()
                     ));
                 }
                 MapEntry::Occupied(_) => {}
@@ -1129,35 +952,32 @@ impl Resolver<'_> {
 /// Fails only when the mount table cannot be read: without it no file can
 /// be keyed, and an empty catalogue applied as a diff would remove every
 /// inode row from the kernel.
+///
+/// It looks at everything in this process, where any user can hold it up; the
+/// daemon asks a [`gather::Gatherer`].
 pub fn resolve(file: &CatalogueFile) -> io::Result<ResolvedCatalogue> {
-    let mounts = Mounts::read()?;
-    let mut seen = BTreeSet::new();
-    let mut cut = Vec::new();
-    let mut time = HomeTime::default();
-    let mut dirs: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
-    for pattern in &file.search_paths {
-        for (d, home) in expand(pattern, &mut time, &mut cut) {
-            if time.run(home.as_deref(), &mut cut, || d.is_dir()) == Some(true)
-                && seen.insert(d.clone())
-            {
-                dirs.push((d, home));
-            }
-        }
-    }
-    let mut r = Resolver {
-        mounts: &mounts,
-        out: ResolvedCatalogue {
-            rejected: cut,
-            ..ResolvedCatalogue::default()
-        },
-        rooted: BTreeSet::new(),
-        home_rows: BTreeMap::new(),
-        time,
-        home_rejects: BTreeMap::new(),
-        full: false,
-    };
-    let mut lookups = Vec::new();
+    Ok(merge(file, &gather::all(file)?).0)
+}
 
+/// The catalogue of `file` with the files that `answers` found, and the
+/// root-controlled ones among them that it has from a user's link alone.
+fn merge<'a>(
+    file: &CatalogueFile,
+    answers: impl IntoIterator<Item = &'a Answer>,
+) -> (ResolvedCatalogue, BTreeSet<InodeKey>) {
+    let mut r = Merge::default();
+    let mut found: Vec<&Found> = Vec::new();
+    for a in answers {
+        r.out.rejected.extend(a.cut.iter().cloned());
+        found.extend(&a.found);
+    }
+    // The order of the file decides who gets a file that two name.
+    found.sort_by_key(|f| (f.entry, f.name, f.dir, &f.path));
+    // Two search paths can give one directory; the first one counts.
+    let mut seen = BTreeSet::new();
+    found.retain(|f| seen.insert((f.entry, f.name, &f.path)));
+
+    let mut rows = Vec::new();
     for (idx, e) in file.entries.iter().enumerate() {
         let id = u32::try_from(idx + 1).expect("fewer than 2^32 entries");
         let child = Tag::bits(&e.child_tags);
@@ -1172,24 +992,29 @@ pub fn resolve(file: &CatalogueFile) -> io::Result<ResolvedCatalogue> {
             interp_class: interp::NONE,
         };
         r.out.entries.push((e.id.clone(), base));
+        rows.push(Row {
+            owner: &e.id,
+            entry: base,
+            trust: e.trusts(),
+            units: &e.units,
+        });
+    }
+    for i in &file.interpreters {
+        rows.push(Row {
+            owner: "interpreter",
+            entry: CatalogueEntry {
+                id: 0,
+                self_tags: 0,
+                child_tags: 0,
+                interp_class: i.class.class(),
+            },
+            trust: false,
+            units: &[],
+        });
     }
 
-    for (e, &(_, base)) in file.entries.iter().zip(&r.out.entries.clone()) {
-        let trust = (base.self_tags | Tag::bits(&e.child_tags)) & TRUST_TAGS != 0;
-        let from = lookups.len();
-        for name in &e.exe {
-            for (d, home) in &dirs {
-                lookups.extend(r.lookup(&e.id, d.join(name), home.as_deref(), base, trust));
-            }
-        }
-        for pattern in &e.scripts {
-            for (p, home) in expand(pattern, &mut r.time, &mut r.out.rejected) {
-                lookups.extend(r.lookup(&e.id, p, home.as_deref(), base, trust));
-            }
-        }
-        for l in &mut lookups[from..] {
-            l.units.clone_from(&e.units);
-        }
+    for (e, row) in file.entries.iter().zip(&rows) {
+        let base = row.entry;
         for a in &e.argv {
             let key = arg_key(a.interp.class(), &a.value);
             r.add_argv(&e.id, key, base, format!("argv value {:?}", a.value));
@@ -1218,33 +1043,38 @@ pub fn resolve(file: &CatalogueFile) -> io::Result<ResolvedCatalogue> {
         }
     }
 
-    for i in &file.interpreters {
-        let row = CatalogueEntry {
-            id: 0,
-            self_tags: 0,
-            child_tags: 0,
-            interp_class: i.class.class(),
-        };
-        for name in &i.exe {
-            for (d, home) in &dirs {
-                let path = d.join(name);
-                lookups.extend(r.lookup("interpreter", path, home.as_deref(), row, false));
-            }
-        }
-    }
-
     // Two phases: every root-controlled lookup first, so a user's symlink
     // (resolved earlier only because of file order) cannot claim a file
     // first and push the root-controlled entry out.
-    let (rooted, user): (Vec<_>, Vec<_>) = lookups.into_iter().partition(|l| l.rooted);
-    for l in rooted.iter().chain(&user) {
-        r.add_file(l);
+    let (rooted, user): (Vec<&Found>, Vec<_>) = found.into_iter().partition(|f| f.rooted);
+    let links = user.iter().filter(|f| f.system).filter_map(|f| f.key);
+    let mut links: BTreeSet<_> = links.map(|(dev, ino)| InodeKey { dev, ino }).collect();
+    for f in rooted.into_iter().chain(user) {
+        let Some(row) = rows.get(f.entry) else {
+            continue;
+        };
+        if f.outside {
+            // A user's own binaries may be tagged, another user's may not.
+            let home = f.home.as_ref().map(|h| h.0.as_path());
+            let msg = format!(
+                "{}: {} -> {} resolves outside {} to a file that is not \
+                 root-controlled; skipped",
+                row.owner,
+                f.path.0.display(),
+                f.canon.0.display(),
+                home.unwrap_or(Path::new("the home")).display()
+            );
+            r.reject(home, msg);
+        } else {
+            r.add_file(row, f);
+        }
     }
     // Users choose these file names, and the messages go to the log.
     for m in &mut r.out.rejected {
         *m = m.replace(char::is_control, "?");
     }
-    Ok(r.out)
+    links.retain(|k| r.out.inode.contains_key(k) && !r.rooted.contains(k));
+    (r.out, links)
 }
 
 // ---------------------------------------------------------------------------
@@ -1356,11 +1186,38 @@ pub fn apply_diff(maps: &mut dyn CatalogueMaps, d: &CatalogueDiff) -> io::Result
 /// The first refresh, and the first after a failed apply, is a full resync
 /// against the keys read back from the maps, so rows left by a previous
 /// daemon (the maps are pinned) or by a half-applied diff are removed.
+///
+/// **Parts that did not answer.** A user can keep a directory from being
+/// searched ([`gather`]), and no row may be removed because of that. A part
+/// that answered before keeps what it had. If it never did, or the catalogue
+/// file has changed since, nobody knows which rows are its own: then
+/// everything that no answer explains stays until every part has answered
+/// ([`Self::refresh_round`]).
 #[derive(Debug, Default)]
 pub struct Refresher {
     current: ResolvedCatalogue,
     resync: bool,
     last: Option<Instant>,
+    /// What `current` was made from.
+    file: Option<CatalogueFile>,
+    answers: BTreeMap<Part, Answer>,
+    /// Rows in the kernel that no answer explains (only `inode` and
+    /// `web_units`: the others come from the file alone).
+    unexplained: CatalogueKeys,
+    gatherer: Gatherer,
+    missing: Vec<String>,
+}
+
+/// Which rows that the new catalogue lacks are removed from the kernel.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Removes {
+    /// All: every part has answered.
+    All,
+    /// Those of the current catalogue: it has what the parts without an
+    /// answer gave before.
+    Explained,
+    /// Only what carries trust.
+    Nothing,
 }
 
 impl Refresher {
@@ -1405,20 +1262,85 @@ impl Refresher {
         maps: &mut dyn CatalogueMaps,
         now: Instant,
     ) -> io::Result<&ResolvedCatalogue> {
-        let new = new?;
-        self.last = Some(now);
-        let d = if self.resync {
-            match maps.keys() {
-                Ok(existing) => full_diff(&existing, &new),
-                Err(e) => {
-                    self.resync = true;
-                    return Err(e);
-                }
+        self.commit(new?, &BTreeSet::new(), Removes::All, maps, now)
+    }
+
+    /// Asks a [`Gatherer`] for the catalogue file at `path` and all that it
+    /// names, and applies the answers. It takes no longer than a round, whoever
+    /// holds up what is asked, and `beat` is called meanwhile;
+    /// [`Self::missing`] then says what did not answer.
+    pub fn refresh_from(
+        &mut self,
+        path: &Path,
+        maps: &mut dyn CatalogueMaps,
+        now: Instant,
+        beat: &dyn Fn(),
+    ) -> io::Result<&ResolvedCatalogue> {
+        let round = self.gatherer.round(path, beat);
+        let missing = round.missing();
+        if missing != self.missing {
+            if missing.is_empty() {
+                log::info!("catalogue: everything answers again");
             }
-        } else {
-            diff(&self.current, &new)
+            for m in missing.iter().filter(|m| !self.missing.contains(m)) {
+                log::warn!("catalogue: no answer from {m}");
+            }
+            self.missing = missing;
+        }
+        self.refresh_round(round, maps, now)
+    }
+
+    /// What the last [`Self::refresh_from`] did not get an answer for.
+    pub fn missing(&self) -> &[String] {
+        &self.missing
+    }
+
+    /// [`Self::refresh`] with what a [`Gatherer`] was told. Fails when
+    /// the catalogue file was not read; `maps` are untouched then.
+    pub fn refresh_round(
+        &mut self,
+        mut round: Round,
+        maps: &mut dyn CatalogueMaps,
+        now: Instant,
+    ) -> io::Result<&ResolvedCatalogue> {
+        let file = match round.file.take() {
+            Some(Ok((file, found))) => {
+                if !found && self.file.is_none() {
+                    log::info!("no catalogue file; using the shipped catalogue");
+                }
+                file
+            }
+            Some(Err(e)) => return Err(io::Error::other(e)),
+            None => return Err(io::Error::new(io::ErrorKind::TimedOut, "not read in time")),
         };
-        if let Err(e) = apply_diff(maps, &d) {
+        let same = self.file.as_ref() == Some(&file);
+        let removes = match (round.complete(), same && !self.resync) {
+            (true, _) => Removes::All,
+            (false, true) => Removes::Explained,
+            (false, false) => Removes::Nothing,
+        };
+        self.answers.retain(|part, _| same && round.may_have(part));
+        self.answers.extend(round.answers);
+        let (new, mut links) = merge(&file, self.answers.values());
+        if gather::searched(&file, &self.answers) {
+            links.clear();
+        }
+        self.file = Some(file);
+        self.commit(new, &links, removes, maps, now)
+    }
+
+    /// `links`: the rows of `new` that a search path without an answer may have
+    /// a better claim to.
+    fn commit(
+        &mut self,
+        mut new: ResolvedCatalogue,
+        links: &BTreeSet<InodeKey>,
+        removes: Removes,
+        maps: &mut dyn CatalogueMaps,
+        now: Instant,
+    ) -> io::Result<&ResolvedCatalogue> {
+        self.last = Some(now);
+        if let Err(e) = self.apply(&mut new, links, removes, maps) {
             self.resync = true;
             return Err(e);
         }
@@ -1430,5 +1352,59 @@ impl Refresher {
         self.resync = false;
         self.current = new;
         Ok(&self.current)
+    }
+
+    fn apply(
+        &mut self,
+        new: &mut ResolvedCatalogue,
+        links: &BTreeSet<InodeKey>,
+        removes: Removes,
+        maps: &mut dyn CatalogueMaps,
+    ) -> io::Result<()> {
+        for k in links {
+            // A row that is not from this catalogue can be that path's. The link
+            // does not even confirm it: it would go when the user removes the link.
+            let other = removes == Removes::Nothing || self.unexplained.inode.contains(k);
+            if other && maps.inode(k)?.is_some() {
+                new.inode.remove(k);
+            }
+        }
+        let mut d = if self.resync {
+            // They are among the keys that are read back.
+            self.unexplained = CatalogueKeys::default();
+            full_diff(&maps.keys()?, new)
+        } else {
+            diff(&self.current, new)
+        };
+        if removes == Removes::Nothing {
+            for k in std::mem::take(&mut d.remove.inode) {
+                // Trust must not outlive what it was given to: the inode
+                // number of a removed file is used again.
+                let row = maps.inode(&k)?;
+                if row.is_some_and(|r| (r.self_tags | r.child_tags) & TRUST_TAGS != 0) {
+                    d.remove.inode.insert(k);
+                } else {
+                    self.unexplained.inode.insert(k);
+                }
+            }
+            let units = std::mem::take(&mut d.remove.web_units);
+            self.unexplained.web_units.extend(units);
+        }
+        let mut old = stale(&self.unexplained, new);
+        if removes == Removes::All {
+            d.remove.inode.append(&mut old.inode);
+            d.remove.web_units.append(&mut old.web_units);
+        }
+        // `apply_diff` adds before it removes, and a full map would fail this
+        // refresh and every later one.
+        let rows = old.inode.len() + self.current.inode.len() + d.add.inode.len();
+        if rows > 2 * INODE_ROWS_MAX || old.web_units.len() + new.web_units.len() > WEB_UNITS_MAX {
+            log::warn!("catalogue: no room for the rows of an earlier daemon; removed");
+            let remove = std::mem::take(&mut old);
+            let add = CatalogueChanges::default();
+            apply_diff(maps, &CatalogueDiff { add, remove })?;
+        }
+        self.unexplained = old;
+        apply_diff(maps, &d)
     }
 }

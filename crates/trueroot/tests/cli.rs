@@ -11,8 +11,9 @@ use std::{
 
 use jiff::Timestamp;
 use trueroot::{
+    canary::UNPROVEN_MAX,
     clock::{FakeClock, boottime_ns},
-    status::{EcsStatus, ScannerStatus, SigmaStatus, Status},
+    status::{CanaryStatus, EcsStatus, ScannerStatus, SigmaStatus, Status, Stuck},
     store::{Store, StoreConfig},
 };
 use trueroot_events::{
@@ -324,6 +325,162 @@ fn explain_matches_golden() {
     assert_eq!(stdout(&out), include_str!("fixtures/explain.golden.txt"));
 }
 
+/// `explain` of an alert at 12:00:03 with the ancestor 100, which is in the
+/// store or not, and with coverage reports at these times: store full or not.
+fn explain_with_reports(ancestor: bool, reports: &[(&str, bool)]) -> String {
+    explain_in(&Env::new(), ancestor, reports)
+}
+
+fn explain_in(env: &Env, ancestor: bool, reports: &[(&str, bool)]) -> String {
+    let store = Store::open(
+        StoreConfig {
+            dir: env.store_dir(),
+            retention_days: 30,
+            max_bytes: u64::MAX,
+        },
+        Arc::new(FakeClock::new(ts("2026-11-24T12:00:00Z"))),
+    )
+    .unwrap();
+    let h = store.handle();
+    let agent = || proc(300, "/usr/local/bin/lt-agent", &["lt-agent"], Some(100));
+    let started = ts("2026-11-24T12:00:02Z");
+    h.submit(Event::process_exec(
+        started,
+        EventId::new_at(started),
+        agent(),
+        None,
+        Lineage::new(vec![Tag::Agent]),
+    ));
+    if ancestor {
+        let at = ts("2026-11-24T12:00:01Z");
+        let parent = proc(100, "/usr/bin/claude", &["claude"], None);
+        let lin = Lineage::new(vec![Tag::Agent]);
+        h.submit(Event::process_exec(
+            at,
+            EventId::new_at(at),
+            parent,
+            None,
+            lin,
+        ));
+    }
+    let mut lin = Lineage::new(vec![Tag::Agent]);
+    lin.chain = vec![entity(100), entity(300)];
+    h.submit(Event::policy_match(
+        ts("2026-11-24T12:00:03Z"),
+        POLICY_MATCH_ID.parse().unwrap(),
+        agent(),
+        None,
+        File {
+            path: "/home/u/.ssh/id_ed25519".into(),
+            ..File::default()
+        },
+        Rule {
+            id: "audit.canary".into(),
+            name: "canary".into(),
+            ruleset: None,
+            license: None,
+            author: None,
+        },
+        Effective::Audit,
+        lin,
+    ));
+    for (at, store_degraded) in reports {
+        let at = ts(&format!("2026-11-24T{at}Z"));
+        h.submit(Event::coverage(
+            at,
+            EventId::new_at(at),
+            Coverage {
+                store_degraded: *store_degraded,
+                ..Coverage::default()
+            },
+        ));
+    }
+    store.flush();
+    let out = env.trueroot(&["explain", POLICY_MATCH_ID]);
+    assert_eq!(code(&out), 0, "stderr: {}", stderr(&out));
+    let s = stdout(&out);
+    assert_eq!(!ancestor, s.contains("(process not in store)"), "{s}");
+    s
+}
+
+/// Day files that are no database: `explain` answers from the others, and
+/// says which day it could not read when it did not find a process.
+#[test]
+fn explain_answers_beside_a_day_file_that_is_no_database() {
+    const NOTE: &str = "could not be read";
+    for ancestor in [false, true] {
+        let env = Env::new();
+        fs::create_dir_all(env.store_dir()).unwrap();
+        // The later one is asked before the day that has them.
+        for day in ["2026-11-20", "2026-11-25"] {
+            let file = env.store_dir().join(format!("events-{day}.db"));
+            fs::write(file, vec![0x5a; 8192]).unwrap();
+        }
+        let s = explain_in(&env, ancestor, &[]);
+        let notes: Vec<&str> = s.lines().filter(|l| l.contains(NOTE)).collect();
+        if ancestor {
+            assert!(notes.is_empty(), "nothing is missing: {s}");
+        } else {
+            assert_eq!(notes.len(), 2, "one line for each day: {s}");
+            assert!(notes[0].contains("2026-11-20"), "{s}");
+            assert!(notes[1].contains("2026-11-25"), "{s}");
+        }
+        // Whether such an event was ever there is not known.
+        let out = env.trueroot(&["explain", UNKNOWN_ID]);
+        assert_eq!(code(&out), 70, "{}", stderr(&out));
+    }
+}
+
+const FULL_NOTE: &str = "the store was full";
+
+/// A full store keeps the alert and refuses the rows of processes.
+#[test]
+fn explain_says_that_the_store_was_full_when_an_ancestor_is_missing() {
+    let s = explain_with_reports(false, &[("12:00:33", true)]);
+    let line = s
+        .lines()
+        .find(|l| l.contains(FULL_NOTE))
+        .unwrap_or_else(|| panic!("{s}"));
+    assert!(line.contains("2026-11-24T12:00:33Z"), "{line}");
+    let s = explain_with_reports(false, &[("12:00:33", false)]);
+    assert!(!s.contains(FULL_NOTE), "{s}");
+}
+
+/// The report before the alert counts as well: the store can have room again
+/// by the next one, the daemon can start anew, or no report can follow.
+#[test]
+fn explain_says_that_the_store_was_full_just_before_the_alert() {
+    let reports: [&[(&str, bool)]; 3] = [
+        &[("11:58:50", false), ("11:59:50", true), ("12:00:23", false)],
+        &[("11:59:50", true), ("12:00:05", false), ("12:00:06", true)],
+        &[("11:59:50", true)],
+    ];
+    for reports in reports {
+        let s = explain_with_reports(false, reports);
+        let line = s.lines().find(|l| l.contains(FULL_NOTE));
+        let line = line.unwrap_or_else(|| panic!("{reports:?}: {s}"));
+        assert!(line.contains("2026-11-24T11:59:50Z"), "{line}");
+    }
+}
+
+/// Only the reports next to the alert say something about it, and only a
+/// missing ancestor needs a reason.
+#[test]
+fn explain_does_not_blame_a_store_that_was_full_at_another_time() {
+    let reports: [&[(&str, bool)]; 4] = [
+        &[("12:00:33", false), ("12:01:33", true)],
+        &[("11:58:50", true), ("11:59:50", false), ("12:00:33", false)],
+        &[("12:10:00", true)],
+        &[("11:50:00", true)],
+    ];
+    for reports in reports {
+        let s = explain_with_reports(false, reports);
+        assert!(!s.contains(FULL_NOTE), "{reports:?}: {s}");
+    }
+    let s = explain_with_reports(true, &[("11:59:50", true), ("12:00:33", true)]);
+    assert!(!s.contains(FULL_NOTE), "{s}");
+}
+
 #[test]
 fn explain_malformed_id_exit_2() {
     let env = Env::new();
@@ -547,7 +704,13 @@ fn install_sh_reads_the_tier_and_the_policy_error() {
 /// Whether `call` succeeds, among the health gate's functions of
 /// `packaging/install.sh`, with this binary and `env`'s config.
 fn install_sh_gate(env: &Env, tier: &str, call: &str) -> bool {
-    let gate = install_sh_functions(&["policy_rejected", "status_json_healthy", "healthy"]);
+    let gate = install_sh_functions(&[
+        "policy_rejected",
+        "rules_lost",
+        "catalogue_waits",
+        "status_json_healthy",
+        "healthy",
+    ]);
     // `install.sh` has no config to name: a wrapper adds this one.
     let bin = env.dir.path().join("trueroot");
     let wrapper = format!(
@@ -590,6 +753,81 @@ fn install_sh_health_gate_leaves_the_policy_out() {
     }
 }
 
+/// Missing or damaged rule files fail `status`, but not the health gate: they
+/// are no fault of the version, and undoing an upgrade does not bring them
+/// back. What else is wrong still fails the gate.
+#[test]
+fn install_sh_health_gate_leaves_lost_rule_files_out() {
+    let env = Env::new();
+    let lost = |missing: &[&str], damaged: &[&str]| ScannerStatus {
+        rules_missing: missing.iter().map(|&n| n.into()).collect(),
+        rules_damaged: damaged.iter().map(|&n| n.into()).collect(),
+        ..ScannerStatus::default()
+    };
+    for sc in [
+        lost(&["gone"], &[]),
+        lost(&[], &["cut"]),
+        lost(&["gone"], &["cut"]),
+    ] {
+        for (tier, state, unproven, want) in [
+            ("T1", "running", 0, true),
+            ("T2", "running", 0, false),
+            ("T1", "down", 0, false),
+            ("T1", "running", UNPROVEN_MAX, false),
+        ] {
+            env.write_status_with(STATUS_T1, std::process::id(), 2_000_000_000, |st| {
+                st.scanner = Some(ScannerStatus {
+                    state: state.into(),
+                    ..sc.clone()
+                });
+                st.canary = Some(CanaryStatus {
+                    unproven,
+                    ..CanaryStatus::default()
+                });
+            });
+            assert_eq!(code(&env.trueroot(&["status", "--expect-tier", tier])), 1);
+            assert_eq!(
+                install_sh_gate(&env, tier, "healthy"),
+                want,
+                "{tier}, {sc:?}, scanner {state}, {unproven} canary rounds unproven"
+            );
+        }
+    }
+}
+
+fn some_stuck() -> Stuck {
+    Stuck {
+        work: "the event store".into(),
+        seconds: 40,
+    }
+}
+
+/// A user decides whether their directories answer, so that must not undo an
+/// upgrade. What else is wrong still fails the gate.
+#[test]
+fn install_sh_health_gate_leaves_directories_without_an_answer_out() {
+    let env = Env::new();
+    for (tier, alive, stuck, age_s, want) in [
+        ("T1", true, false, 2, true),
+        ("T2", true, false, 2, false),
+        ("T1", false, false, 2, false),
+        ("T1", true, true, 2, false),
+        ("T1", true, false, 15, false),
+    ] {
+        env.write_status_with(STATUS_T1, std::process::id(), age_s * 1_000_000_000, |st| {
+            st.catalogue.unanswered = vec!["/home/u".into()];
+            st.pipeline.alive = alive;
+            st.stuck = stuck.then(some_stuck).into_iter().collect();
+        });
+        assert_eq!(code(&env.trueroot(&["status", "--expect-tier", tier])), 1);
+        assert_eq!(
+            install_sh_gate(&env, tier, "healthy"),
+            want,
+            "{tier}, alive {alive}, stuck {stuck}, {age_s} s old"
+        );
+    }
+}
+
 /// The health gate of `packaging/install.sh`, run against this binary: both
 /// the way that uses `--expect-tier`, and the way for older binaries that
 /// reads `status --json`, agree with `status --expect-tier`.
@@ -613,6 +851,8 @@ fn install_sh_health_gate_agrees_with_status() {
     let cases: &[(&str, u64, Edit)] = &[
         ("healthy", 2, |_| {}),
         ("stale", 45, |_| {}),
+        ("not current", 15, |_| {}),
+        ("stuck work", 2, |st| st.stuck.push(some_stuck())),
         ("no heartbeat", 2, |st| st.heartbeat_ns = 0),
         ("dead pipeline", 2, |st| st.pipeline.alive = false),
         ("rules loaded", 2, |st| {
@@ -641,6 +881,18 @@ fn install_sh_health_gate_agrees_with_status() {
                 ..ScannerStatus::default()
             });
         }),
+        ("late canary", 2, |st| {
+            st.canary = Some(CanaryStatus {
+                unproven: UNPROVEN_MAX - 1,
+                ..CanaryStatus::default()
+            });
+        }),
+        ("unproven canary", 2, |st| {
+            st.canary = Some(CanaryStatus {
+                unproven: UNPROVEN_MAX,
+                ..CanaryStatus::default()
+            });
+        }),
     ];
     let mut healthy = Vec::new();
     for (what, age_s, edit) in cases {
@@ -658,7 +910,9 @@ fn install_sh_health_gate_agrees_with_status() {
             "healthy T0",
             "healthy T1",
             "rules loaded T0",
-            "rules loaded T1"
+            "rules loaded T1",
+            "late canary T0",
+            "late canary T1"
         ]
     );
     assert!(!agree("no daemon", &Env::new(), "T0"));
@@ -945,6 +1199,70 @@ fn status_exits_1_when_a_feed_is_stuck() {
     assert!(s.contains("forward: STUCK"), "{s}");
 }
 
+/// The daemon lives and its last heartbeat is within the timeout, but the file
+/// no longer says how it is.
+#[test]
+fn status_exits_1_when_its_file_is_old_or_work_is_stuck() {
+    let env = Env::new();
+    let t2 = STATUS_T1.replace("\"T1\"", "\"T2\"");
+    let status = |age_s: u64, stuck: &[&str]| {
+        env.write_status_with(&t2, std::process::id(), age_s * 1_000_000_000, |st| {
+            st.stuck = stuck
+                .iter()
+                .map(|work| Stuck {
+                    work: (*work).to_owned(),
+                    seconds: 12,
+                })
+                .collect();
+        });
+        let text = env.trueroot(&["status"]);
+        let json: serde_json::Value =
+            serde_json::from_str(&stdout(&env.trueroot(&["status", "--json"]))).unwrap();
+        (code(&text), stdout(&text), json["current"].clone())
+    };
+    let (c, s, current) = status(2, &[]);
+    assert_eq!((c, current), (0, true.into()), "{s}");
+    let (c, s, current) = status(20, &[]);
+    assert_eq!((c, current), (1, false.into()), "{s}");
+    assert!(s.starts_with("NOT CURRENT: "), "{s}");
+    let (c, s, current) = status(2, &["confirming the boot"]);
+    assert_eq!((c, current), (1, true.into()), "{s}");
+    assert!(s.contains("STUCK: confirming the boot, for 12s\n"), "{s}");
+}
+
+/// Losses can explain each round, so there is no tamper; that no round has
+/// come back for so long still has to show.
+#[test]
+fn status_exits_1_when_the_canary_proves_nothing_for_long() {
+    let canary = |unproven| {
+        status_code_with(|st| {
+            st.canary = Some(CanaryStatus {
+                state: "late".into(),
+                unproven,
+                ..CanaryStatus::default()
+            });
+        })
+    };
+    let (c, s) = canary(9);
+    assert_eq!(c, 0, "{s}");
+    assert!(
+        s.contains("\ncanary: late, 9 rounds in a row not proven\n"),
+        "{s}"
+    );
+    let (c, s) = canary(10);
+    assert_eq!(c, 1, "{s}");
+    assert!(
+        s.contains(
+            "\ncanary: late, NOT PROVEN for 10 rounds in a row: exec telemetry may be blind\n"
+        ),
+        "{s}"
+    );
+    let (c, s) = canary(0);
+    assert_eq!(c, 0, "{s}");
+    assert!(s.contains("\ncanary: late\n"), "{s}");
+    assert!(!status_code_with(|_| ()).1.contains("canary:"));
+}
+
 #[test]
 fn status_exits_1_when_forward_closed() {
     let (c, s) = status_code_with(|st| {
@@ -1140,6 +1458,52 @@ fn status_exits_1_when_scanner_not_running() {
     }
     let (_, s) = status_code_with(|st| st.scanner = Some(scanner("down")));
     assert!(s.contains("scanner: DOWN, "), "{s}");
+}
+
+/// A scanner that runs without some of the imported rules says which, and is
+/// not healthy.
+#[test]
+fn status_names_missing_rule_files_and_exits_1() {
+    let (c, s) = status_code_with(|st| {
+        let mut sc = scanner("running");
+        sc.rules_missing = vec!["set-a".into(), "x\x1b[31m".into()];
+        st.scanner = Some(sc);
+    });
+    assert_eq!(c, 1, "{s}");
+    assert!(s.contains("scanner: running, "), "{s}");
+    assert!(
+        s.contains("RULE FILES MISSING: set-a, x\\u{1b}[31m; files are scanned without them"),
+        "{s}"
+    );
+    assert_no_raw_controls("status", &s);
+}
+
+#[test]
+fn status_names_directories_without_an_answer_and_exits_1() {
+    let (c, s) = status_code_with(|st| {
+        st.catalogue.unanswered = vec!["/home/u".into(), "/home/x\x1b[31m".into()];
+    });
+    assert_eq!(c, 1, "{s}");
+    let line = "catalogue: NOT COMPLETE: no answer from /home/u, /home/x\\u{1b}[31m; \
+                new programs there are not known\n";
+    assert!(s.contains(line), "{s}");
+    assert_no_raw_controls("status", &s);
+}
+
+#[test]
+fn status_names_damaged_rule_files_and_exits_1() {
+    let (c, s) = status_code_with(|st| {
+        let mut sc = scanner("running");
+        sc.rules_damaged = vec!["set-a".into(), "x\x1b[31m".into()];
+        st.scanner = Some(sc);
+    });
+    assert_eq!(c, 1, "{s}");
+    assert!(
+        s.contains("RULE FILES DAMAGED: set-a, x\\u{1b}[31m; files are scanned without them"),
+        "{s}"
+    );
+    assert!(!s.contains("MISSING"), "{s}");
+    assert_no_raw_controls("status", &s);
 }
 
 #[test]
@@ -1671,6 +2035,27 @@ fn sigs_list_prints_name_licence_epoch() {
     );
     assert!(lines[2].ends_with(&format!("from {rule}")), "{text}");
 
+    // What `list` says of a rule file that is not as imported.
+    let stored = dir.path().join("state/sigs/marker.yar");
+    let imported = fs::read(&stored).unwrap();
+    fs::write(&stored, "").unwrap();
+    assert!(stdout(&sigs(&["list"])).ends_with(&format!("from {rule}  DAMAGED\n")));
+    fs::remove_file(&stored).unwrap();
+    assert!(stdout(&sigs(&["list"])).ends_with(&format!("from {rule}  MISSING\n")));
+    fs::write(&stored, imported).unwrap();
+    assert_eq!(stdout(&sigs(&["list"])), text);
+    let manifest = dir.path().join("state/sigs/manifest.json");
+    let aside = dir.path().join("aside.json");
+    fs::rename(&manifest, &aside).unwrap();
+    let out = sigs(&["list"]);
+    assert_eq!((code(&out), stdout(&out)), (0, text));
+    assert!(
+        stderr(&out).contains("manifest.json: No such file or directory"),
+        "{}",
+        stderr(&out)
+    );
+    fs::rename(&aside, &manifest).unwrap();
+
     // A file that does not compile: exit 2 with the compiler's message.
     let broken = dir.path().join("broken.yar");
     fs::write(&broken, "rule broken { condition: no_such_thing }").unwrap();
@@ -1694,6 +2079,83 @@ fn sigs_list_prints_name_licence_epoch() {
     assert_eq!(
         stdout(&sigs(&["list"])),
         "rules epoch 2\ntrueroot  MIT  (built in)\n"
+    );
+}
+
+/// A power cut can leave an older version's manifest empty. Each `sigs` command
+/// still works on that store, and says what is wrong.
+#[test]
+fn sigs_commands_work_without_a_readable_manifest() {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let config = dir.path().join("config.toml");
+    let state = dir.path().join("state");
+    fs::write(&config, format!("state_dir = {state:?}\n")).unwrap();
+    let rule = dir.path().join("set.yar");
+    fs::write(&rule, "rule set { condition: false }").unwrap();
+    for args in [
+        &["list"][..],
+        &["remove", "set"],
+        &["add", "--licence", "MIT", rule.to_str().unwrap()],
+    ] {
+        fs::create_dir_all(state.join("sigs")).unwrap();
+        fs::copy(&rule, state.join("sigs/set.yar")).unwrap();
+        fs::write(state.join("sigs/manifest.json"), "").unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_trueroot"))
+            .arg("sigs")
+            .args(args)
+            .arg("--config")
+            .arg(&config)
+            .output()
+            .unwrap();
+        assert_eq!(code(&out), 0, "{args:?}: {}", stderr(&out));
+        assert!(
+            stderr(&out).contains("sigs/manifest.json: not a manifest: "),
+            "{args:?}: {}",
+            stderr(&out)
+        );
+        assert_eq!(
+            args[0] == "list",
+            stdout(&out).ends_with("  from unknown  DAMAGED\n"),
+            "{}",
+            stdout(&out)
+        );
+        fs::remove_dir_all(&state).unwrap();
+    }
+}
+
+/// Each of several `sigs add` at once says "added": every set is there then.
+#[test]
+fn sigs_commands_at_once_keep_every_set() {
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let config = dir.path().join("config.toml");
+    let state = dir.path().join("state");
+    fs::create_dir(&state).unwrap();
+    fs::write(&config, format!("state_dir = {state:?}\n")).unwrap();
+    let names: Vec<String> = (0..8).map(|n| format!("set{n}")).collect();
+    let running: Vec<_> = names
+        .iter()
+        .map(|name| {
+            let rule = dir.path().join(format!("{name}.yar"));
+            fs::write(&rule, format!("rule {name} {{ condition: false }}")).unwrap();
+            Command::new(env!("CARGO_BIN_EXE_trueroot"))
+                .args(["sigs", "add", "--licence", "MIT", "--config"])
+                .args([&config, &rule])
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    for child in running {
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(code(&out), 0, "{}", stderr(&out));
+    }
+    let store = trueroot::av::rules::RuleStore::load(&state.join("sigs")).unwrap();
+    let mut kept: Vec<&str> = store.list().iter().map(|s| s.name.as_str()).collect();
+    kept.sort_unstable();
+    assert_eq!(
+        (store.epoch(), kept),
+        (8, names.iter().map(String::as_str).collect())
     );
 }
 
@@ -2054,6 +2516,32 @@ fn restore_rescans_in_a_worker_not_in_process() {
     assert!(q.spooled().is_empty(), "no event for a refused restore");
 }
 
+/// The rule set that flagged the file may be the one that is gone or damaged,
+/// so a clean answer from the rest does not let it go.
+#[test]
+fn restore_refuses_while_rule_files_are_lost() {
+    let q = Q::new();
+    q.add_marker_rule();
+    let id = q.item("marked", &format!("x {QMARKER} y"));
+    let sigs = q.dir.path().join("state/sigs");
+    let rule = fs::read_dir(&sigs)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.extension().is_some_and(|x| x == "yar"))
+        .unwrap();
+    fs::write(&rule, "").unwrap();
+    let out = q.run(&["restore", &id]);
+    assert_eq!(code(&out), 1, "{}", stderr(&out));
+    let text = stderr(&out);
+    assert!(text.contains("rule files damaged: "), "{text}");
+    fs::remove_file(&rule).unwrap();
+    let out = q.run(&["restore", &id]);
+    assert_eq!(code(&out), 1, "{}", stderr(&out));
+    let text = stderr(&out);
+    assert!(text.contains("rule files missing: "), "{text}");
+    assert!(!q.dir.path().join("files/marked").exists(), "restored");
+}
+
 #[test]
 fn restore_spools_av_restore_with_uid() {
     let q = Q::new();
@@ -2111,12 +2599,27 @@ fn purge_all_spools_one_event_per_item() {
     assert_eq!(ids, want);
 }
 
+/// `quarantine add` did all it can: an ordinary user cannot look into the
+/// processes of others, and the command fails for that alone.
+fn added(out: &Output) -> bool {
+    let err = stderr(out);
+    // Pid 1 is another user's, and there all the time.
+    if my_uid() != "0" && fs::read("/proc/1/maps").is_err() {
+        assert_eq!(code(out), 70, "a process was not read: {err}");
+    }
+    code(out) == 0
+        || (my_uid() != "0"
+            && code(out) == 70
+            && err.contains("not killed: ")
+            && err.contains("that could not be read"))
+}
+
 #[test]
 fn add_spools_av_quarantine() {
     let q = Q::new();
     let p = q.file("suspicious", "operator says so");
     let out = q.run(&["add", p.to_str().unwrap()]);
-    assert_eq!(code(&out), 0, "{}", stderr(&out));
+    assert!(added(&out), "{}", stderr(&out));
     assert!(!p.exists(), "the name is removed");
     let ev = q.spooled();
     assert_eq!(ev.len(), 1);
@@ -2157,7 +2660,8 @@ fn cli_never_opens_the_store() {
         vec!["purge", "--all"],
     ] {
         let out = q.run(&args);
-        assert_eq!(code(&out), 0, "{args:?}: {}", stderr(&out));
+        let ok = code(&out) == 0 || args[0] == "add" && added(&out);
+        assert!(ok, "{args:?}: {}", stderr(&out));
     }
     let store = q.dir.path().join("state/store");
     assert!(

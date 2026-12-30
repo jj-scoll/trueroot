@@ -416,8 +416,9 @@ jobs:
             tag="rep$i"
             rep_ok=true
             for name in "${names[@]}"; do
-              # A scenario that does not apply to this leg prints `skip <name>`
-              # and exits 0: that is not a pass. Only an `ok <name> (` line is.
+              # A scenario that does not apply to this leg prints `skip <name>`,
+              # and xtask fails as nothing ran. Here it is no failure: the other
+              # legs run it. Only an `ok <name> (` line is a pass.
               # Output goes to a file, then cat: not through a pipe, since with
               # --keep processes outliving xtask (the VM's Lima/ssh helpers) can
               # hold a pipe open and a reader like tee never sees EOF.
@@ -425,12 +426,12 @@ jobs:
               TRUEROOT_VM_TAG="$tag" nix shell --inputs-from . nixpkgs#lima nixpkgs#qemu -c \
                   target/vm/xtask vmtest --distro "$DISTRO" --scenario "$name" --keep --prebuilt target/vm > "$out" 2>&1 || rc=$?
               cat "$out"
-              if [ "$rc" -eq 0 ]; then
+              if grep -qE "^skip ${name}[[:space:]]*$" "$out"; then
+                echo "repeat $i/$REPEAT $name: skipped (not on this leg)"
+              elif [ "$rc" -eq 0 ]; then
                 if grep -q "^ok $name (" "$out"; then
                   echo "repeat $i/$REPEAT $name: ok"
                   ran=$((ran + 1))
-                elif grep -qE "^skip ${name}[[:space:]]*$" "$out"; then
-                  echo "repeat $i/$REPEAT $name: skipped (not on this leg)"
                 else
                   echo "repeat $i/$REPEAT $name: FAIL (exit 0 but no 'ok $name' line)"
                   rep_ok=false

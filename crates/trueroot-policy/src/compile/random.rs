@@ -90,6 +90,10 @@ impl Owners {
         let link = LinkInfo {
             dirs: link_dirs,
             own: uids.iter().all(|&uid| uid == self.uid(&at)),
+            by: uids
+                .first()
+                .copied()
+                .filter(|&by| uids == vec![by; uids.len()]),
             to_roots,
         };
         Found {
@@ -225,6 +229,20 @@ impl Tree {
             }
         }
         at
+    }
+
+    /// Some files of the users are root's, in directories that stay theirs.
+    fn give_to_root(&mut self, r: &mut Random) {
+        let files = self.paths.iter().filter(|(p, is_dir)| {
+            !is_dir && !p.is_symlink() && [V, W].contains(&self.owners.uid(p))
+        });
+        for (file, _) in files.cloned().collect::<Vec<_>>() {
+            if r.one_in(3) {
+                let _ = write!(self.log, "\n0 owns {}", file.display());
+                let ino = fs::symlink_metadata(&file).unwrap().ino();
+                self.owners.uids.insert(ino, 0);
+            }
+        }
     }
 
     /// A user's own links to files and directories of theirs further down.
@@ -559,6 +577,8 @@ struct Slow<'a> {
     r: &'a FsResolver,
     bounds: Bounds,
     firm: Rows<InodeKey>,
+    /// The directories that a class holds by a link of their owner.
+    linked: Rows<InodeKey>,
     excluded: BTreeSet<(InodeKey, u32)>,
 }
 
@@ -575,10 +595,23 @@ impl Slow<'_> {
         if inside {
             dirs.insert(0, found.key);
         }
-        let stays = match holder(&dirs, &self.firm) {
+        // A link of someone who owns neither the file nor the directory takes
+        // nothing out of what the directory's owner linked.
+        let by = |c: &Claim<InodeKey>| c.found.link.as_ref().and_then(|link| link.by);
+        let others = |claims: &[Claim<InodeKey>]| {
+            let mut own = claims.iter().filter(|c| c.grade == best(claims));
+            !link.own && own.all(|c| link.by.is_none() || by(c) != link.by)
+        };
+        let nearest = (1..=4).zip(&dirs).find_map(|(level, key)| {
+            let linked = self.linked.get(key).filter(|claims| others(claims));
+            let claims = self.firm.get(key).or(linked)?;
+            (depth(claims) >= level).then(|| (claims[0].cid, linked.is_some()))
+        });
+        let stays = match nearest {
             None => true,
             Some((kept, _)) if kept == cid => true,
             Some((kept, _)) if self.excluded.contains(&(found.key, kept)) => true,
+            Some((_, true)) => false,
             Some((kept, _)) => {
                 let hooks = classes(self.policy)[kept as usize - 1].hook_set();
                 let beside = holder(&link.dirs, &self.firm).is_some_and(|h| h.0 == kept);
@@ -586,7 +619,8 @@ impl Slow<'_> {
                 !link.to_roots && !hooks.contains(&Hook::FileOpen) && (beside || own)
             }
         };
-        (found.route, stays, link.own && !link.to_roots)
+        let roots = link.to_roots && link.by == Some(0);
+        (found.route, stays, link.own && !roots)
     }
 
     /// What `glob` matches, as claims with the key of the object.
@@ -778,12 +812,19 @@ fn slow(policy: &Policy, r: &FsResolver, bounds: Bounds) -> Option<Model> {
         r,
         bounds,
         firm: Rows::new(),
+        linked: Rows::new(),
         excluded: BTreeSet::new(),
     };
     let mut firm = settle(&slow.dirs());
     firm.retain(|_, claims| best(claims).0 != Route::Link);
     slow.firm = firm;
-    let dir_claims = slow.dirs();
+    let mut dir_claims = slow.dirs();
+    let mut linked = settle(&dir_claims);
+    linked.retain(|_, claims| matches!(best(claims), (Route::Link, _, true)));
+    slow.linked = linked;
+    for c in &mut dir_claims {
+        c.grade = slow.grade(c.cid, &c.found, true);
+    }
     let mut dirs = settle(&dir_claims);
     // Which files are excluded is not modelled: it is what the resolver says.
     let mut out_of = Vec::new();
@@ -1025,8 +1066,8 @@ impl Case {
     }
 
     /// Whether the file has a hard link that no directory of the class guards,
-    /// or only one that a symlink leads to, which holds nothing against other
-    /// classes: a link to that name is judged by it.
+    /// or only one that a symlink of someone else leads to, which holds nothing
+    /// against other classes: a link to that name is judged by it.
     fn named_elsewhere(&self, on: &Object, cid: u32, was: &Now) -> bool {
         let Object::File(key, _) = on else {
             return false;
@@ -1037,7 +1078,10 @@ impl Case {
         names.any(|p| {
             let dirs: Vec<_> = p.ancestors().skip(1).take(4).map(key_of).collect();
             let holder = was.whole.walk(&dirs);
-            !holder.is_some_and(|(of, by)| of == cid && best(&was.slow.dirs[&by]).0 != Route::Link)
+            !holder.is_some_and(|(of, by)| {
+                let had = best(&was.slow.dirs[&by]);
+                of == cid && (had.0 != Route::Link || had.2)
+            })
         })
     }
 
@@ -1046,7 +1090,8 @@ impl Case {
     /// to a directory between it and `by`, and concern only what the class had
     /// by a link itself, or a directory with no guard on reads where that link
     /// is beside what it leads to. A link to the same thing as the class's own
-    /// has to be as good.
+    /// has to be as good. What the class had by a link of the owner is never
+    /// excepted.
     fn permitted(&self, on: &Object, cid: u32, by: Option<InodeKey>, was: &Now, is: &Now) -> bool {
         let had = match (by, on) {
             (Some(by), _) => best(&was.slow.dirs[&by]),
@@ -1073,6 +1118,10 @@ impl Case {
                 claims.map(|c| &c.found).collect()
             }
         };
+        // What the owner's own link gives, no link of someone else takes.
+        if had.0 == Route::Link && had.2 {
+            return false;
+        }
         let Some(by) = by else {
             return had.0 == Route::Link && !to_it.is_empty();
         };
@@ -1239,6 +1288,9 @@ fn each_case(cases: u64, check: impl Fn(&Case, &Now, &Now, &mut Counts)) -> Coun
         let mut second = Vec::new();
         if seed % 8 == 6 {
             second = tree.second_names(&mut r);
+        }
+        if seed % 8 == 3 {
+            tree.give_to_root(&mut r);
         }
         let src = random_policy(&mut r, tree.top(), nested, seed % 8 == 6);
         let Ok(policy) = crate::parse(&src) else {
@@ -1497,6 +1549,45 @@ fn a_link_of_others_does_not_undo_the_owners() {
     assert_eq!(guards(&tree), own);
 }
 
+/// The owner's link is the better one also to a place that only root can
+/// change, but not where the owner, and so the maker of the link, is root:
+/// then it is as good as a link of someone else, and neither class gets the
+/// file.
+#[test]
+fn roots_own_link_to_a_place_of_roots_is_no_better_than_others() {
+    for (uid, want) in [(V, Some("owners")), (0, None)] {
+        let mut tree = Tree::new();
+        let at = |path: &str| tree.top().join(path);
+        let (dir, link, web) = (at("srv/r"), at("home/v/.npmrc"), at("srv/z/.env"));
+        let file = dir.join("token");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&file, "").unwrap();
+        tree.add(file.clone(), false, uid);
+        let class = |id: &str, path: &Path| {
+            format!(
+                "[[object_class]]\nid = \"{id}\"\nhook = \"file_open\"\npaths = [\"{}\"]\n",
+                path.display()
+            )
+        };
+        let src = format!(
+            "version = 2\n{}{}",
+            class("owners", &link),
+            class("others", &web)
+        );
+        let policy = crate::parse(&src).unwrap();
+        tree.link(link, &file, uid);
+        let holder = |tree: &Tree| {
+            let c = compile_to(&policy, &tree.resolver(), &SelfPaths::default(), WHOLE).unwrap();
+            let key = fsid::inode_key_for(&file).unwrap();
+            let row = c.obj_class.iter().find(|r| r.0 == key);
+            row.and_then(|r| c.class_name(r.1).map(String::from))
+        };
+        assert_eq!(holder(&tree).as_deref(), Some("owners"), "uid {uid}");
+        tree.link(web, &file, OTHER);
+        assert_eq!(holder(&tree).as_deref(), want, "uid {uid}");
+    }
+}
+
 /// Nor where the class of the file's directory excludes the file.
 #[test]
 fn a_link_of_others_does_not_undo_the_owners_to_an_excluded_file() {
@@ -1530,4 +1621,120 @@ fn a_link_of_others_does_not_undo_the_owners_to_an_excluded_file() {
     assert_eq!(row(&tree), Some(2));
     tree.link(tree.top().join("srv/a/f"), &file, OTHER);
     assert_eq!(row(&tree), Some(2));
+}
+
+/// Nor when it is itself in a directory of the same class. A second link of the
+/// directory's owner still counts, also for a file of root's in there.
+#[test]
+fn only_the_directorys_owner_links_a_file_out_of_a_linked_directory() {
+    for (by, uid, want) in [(OTHER, V, 1), (V, 0, 2)] {
+        let mut tree = Tree::new();
+        let (web, dir) = (tree.top().join("srv/z"), tree.top().join("home/v/site"));
+        let file = dir.join("env");
+        fs::create_dir(&dir).unwrap();
+        tree.add(dir.clone(), true, V);
+        fs::write(&file, "").unwrap();
+        tree.add(file.clone(), false, uid);
+        tree.link(tree.top().join("srv/v/site"), &dir, V);
+        let class = |id: &str, hooks: &str, paths: [&str; 2]| {
+            let paths = paths.map(|p| format!("\"{}/srv/{p}\"", tree.top().display()));
+            format!(
+                "[[object_class]]\nid = \"{id}\"\nhooks = [{hooks}]\npaths = [{}]\n",
+                paths.join(", ")
+            )
+        };
+        let src = [
+            class("a", "\"write\", \"namespace\"", ["z/**", "v/site/**"]),
+            class("b", "\"file_open\"", ["z/.env", "z/.env.local"]),
+        ];
+        let policy = crate::parse(&format!("version = 2\n{}", src.concat())).unwrap();
+        let guard = |tree: &Tree| {
+            let c = compile_to(&policy, &tree.resolver(), &SelfPaths::default(), WHOLE).unwrap();
+            let up = file.ancestors().take(5);
+            let up: Vec<_> = up.map(|p| fsid::inode_key_for(p).unwrap()).collect();
+            let on = Object::File(up[0], up[1..].to_vec());
+            Compiled::of_policy(&c).guard(&on).map(|(cid, _)| cid)
+        };
+        assert_eq!(guard(&tree), Some(1));
+        tree.link(web.join(".env"), &file, by);
+        assert_eq!(guard(&tree), Some(want), "a link by {by}, a file of {uid}");
+    }
+}
+
+/// Nor does it take a file, a directory or a name that does not exist out of a
+/// directory that the owner's link leads to: with the shipped policy and a
+/// `~/.ssh` that is a link, also to a place in a directory of root's. What the
+/// owner's own link gives another class stays there. Of a file of root's in the
+/// directory neither link is the owner's, so there a link straight to it is
+/// left out: it is as good as the other.
+#[test]
+fn a_link_of_others_takes_nothing_out_of_the_owners_linked_directory() {
+    let shipped = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../trueroot/assets/policy.toml"
+    );
+    let shipped = fs::read_to_string(shipped).unwrap();
+    for (place, by) in [("home/v/dotfiles", V), ("srv/r", V), ("srv/r", 0)] {
+        let mut tree = Tree::new();
+        let at = |path: &str| tree.top().join(path);
+        let (home, web, dir) = (at("home/v"), at("srv/z"), at(place).join("ssh"));
+        let sub = dir.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        if place.starts_with("home") {
+            tree.add(home.join("dotfiles"), true, V);
+        }
+        tree.add(dir.clone(), true, V);
+        tree.add(sub.clone(), true, V);
+        let (secret, logins) = (dir.join("id_ed25519"), dir.join("authorized_keys"));
+        for (file, uid) in [(&secret, V), (&logins, by)] {
+            fs::write(file, "").unwrap();
+            tree.add(file.clone(), false, uid);
+        }
+        tree.link(home.join(".ssh"), &dir, V);
+        // By absolute paths: `~/` entries follow no link out of the home.
+        let ssh = home.join(".ssh");
+        let src = shipped
+            .replace("/var/www/html", web.to_str().unwrap())
+            .replace("\"~/.ssh/\"", &format!("\"{}/**\"", ssh.display()))
+            .replace(
+                "~/.ssh/authorized_keys",
+                ssh.join("authorized_keys").to_str().unwrap(),
+            );
+        let policy = crate::parse(&src).unwrap();
+        let guards = |tree: &Tree| {
+            let c = compile_to(&policy, &tree.resolver(), &SelfPaths::default(), WHOLE).unwrap();
+            let rows = Compiled::of_policy(&c);
+            let key = |p: &Path| fsid::inode_key_for(p).unwrap();
+            let up = |p: &Path| p.ancestors().skip(1).take(4).map(key).collect::<Vec<_>>();
+            let files = [&secret, &logins].map(|f: &PathBuf| Object::File(key(f), up(f)));
+            let absent = Object::New("database.php".into(), up(&dir.join("x")));
+            let guards = files.iter().chain([&absent]).map(|on| {
+                let guard = rows.guard(on);
+                guard.and_then(|(cid, _)| c.class_name(cid).map(String::from))
+            });
+            (
+                guards.collect::<Vec<_>>(),
+                rows.dirs.contains_key(&key(&sub)),
+            )
+        };
+        let own = guards(&tree);
+        let class = |id: &str| Some(id.to_string());
+        assert_eq!(own.0[0], class("cred.ssh"), "{place}");
+        assert_eq!(own.0[2], class("cred.ssh"), "{place}");
+        assert!(
+            own.0[1].is_some() && own.0[1] != own.0[0],
+            "{place}: {own:?}"
+        );
+        for (name, to) in [
+            (".env", &secret),
+            ("wp-config.php", &logins),
+            ("uploads", &sub),
+            ("config", &dir),
+        ] {
+            if by == V || to != &logins {
+                tree.link(web.join(name), to, OTHER);
+            }
+            assert_eq!(guards(&tree), own, "{place} {by} {name}");
+        }
+    }
 }

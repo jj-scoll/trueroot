@@ -1,13 +1,15 @@
 //! `trueroot enable-bpf-lsm` (W1 Task 13): adds `bpf` to the LSM list on
 //! the kernel command line. Dry run by default. Writes only the Ubuntu GRUB
 //! drop-in (owner ruling, third round, item 3); every other bootloader, and
-//! an `lsm=` something else already sets, is refused with the parameter to
-//! add by hand.
+//! an `lsm=` that something else sets or may set, is refused with the
+//! parameter to add by hand.
 
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+
+use trueroot_common::fsid;
 
 use crate::probe::{self, ProbeEnv, ProbeResult};
 use crate::secure;
@@ -78,26 +80,127 @@ pub fn detect(root: &Path) -> Bootloader {
     }
 }
 
-/// The first GRUB settings file, other than ours, whose kernel command
-/// line sets `lsm=`.
-fn other_lsm_setter(root: &Path) -> Option<PathBuf> {
-    let mut files = vec![root.join(GRUB)];
-    if let Ok(rd) = fs::read_dir(root.join(GRUB_D)) {
-        let mut d: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|e| e.path())).collect();
-        d.sort();
-        files.extend(d.into_iter().filter(|p| *p != under(root, DROP_IN)));
+/// The files in `dir` under `root` that the shell pattern `*<ext>` matches,
+/// sorted; none when there is no such directory.
+fn listed(root: &Path, dir: &str, ext: &str) -> io::Result<Vec<PathBuf>> {
+    let dir = root.join(dir);
+    let mut out = Vec::new();
+    match fs::read_dir(&dir) {
+        Ok(rd) => {
+            for e in rd {
+                out.push(e?.path());
+            }
+        }
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) => {}
+        Err(e) => return Err(io::Error::new(e.kind(), format!("{}: {e}", dir.display()))),
     }
-    files.into_iter().find(|f| {
-        fs::read_to_string(f).is_ok_and(|text| {
-            text.lines().any(|l| {
-                let l = l.trim_start();
-                (l.starts_with("GRUB_CMDLINE_LINUX=")
-                    || l.starts_with("GRUB_CMDLINE_LINUX_DEFAULT="))
-                    && l.split(|c: char| c.is_whitespace() || c == '"')
-                        .any(|w| w.starts_with("lsm="))
-            })
+    out.retain(|p| {
+        let name = p.file_name().unwrap_or_default().to_string_lossy();
+        name.ends_with(ext) && !name.starts_with('.')
+    });
+    out.sort();
+    Ok(out)
+}
+
+/// The value of every `lsm=` in `text`, whatever is around it: quotes, an
+/// assignment to any variable, other parameters. Lines that are a comment do
+/// not count.
+fn lsm_values(text: &str) -> Vec<&str> {
+    let in_name = |c: char| c.is_ascii_alphanumeric() || "_.-".contains(c);
+    text.lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .flat_map(|l| {
+            l.match_indices("lsm=")
+                .filter(move |(at, _)| !l[..*at].ends_with(in_name))
+                .map(move |(at, w)| {
+                    let v = &l[at + w.len()..];
+                    let end = v.find(|c| !in_name(c) && c != ',').unwrap_or(v.len());
+                    &v[..end]
+                })
         })
-    })
+        .collect()
+}
+
+/// Whether a shell file reads another one, which can set anything.
+/// `os-release` does not: Ubuntu's own settings read it for the menu's title.
+fn sources_a_file(text: &str) -> bool {
+    text.lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .any(|l| {
+            let mut words = l
+                .split(|c: char| c.is_whitespace() || ";&|(){}`".contains(c))
+                .filter(|w| !w.is_empty());
+            while let Some(w) = words.next() {
+                if (w == "." || w == "source") && words.next() != Some("/etc/os-release") {
+                    return true;
+                }
+            }
+            false
+        })
+}
+
+/// Why the drop-in must not be written: something else sets `lsm=`, or may.
+/// Of several `lsm=` the kernel takes the last, so a second one could switch
+/// off what the first one names.
+fn other_lsm(root: &Path, parameter: &str) -> io::Result<Option<String>> {
+    let shown = |f: &Path| {
+        let abs = Path::new("/").join(f.strip_prefix(root).unwrap_or(f));
+        abs.display().to_string()
+    };
+    // What `update-grub` reads, as shell.
+    let mut grub = vec![root.join(GRUB)];
+    grub.extend(listed(root, GRUB_D, ".cfg")?);
+    grub.retain(|p| *p != under(root, DROP_IN));
+    // Command lines that GRUB's settings do not make.
+    let mut entries = vec![root.join("etc/kernel/cmdline")];
+    for d in ["boot", "boot/efi", "efi"] {
+        entries.extend(listed(root, &format!("{d}/loader/entries"), ".conf")?);
+    }
+    let files = grub.iter().map(|f| (f, true));
+    let mut with_bpf = None;
+    for (f, shell) in files.chain(entries.iter().map(|f| (f, false))) {
+        let name = shown(f);
+        let text = match fsid::read_lossy(f) {
+            Ok(t) => t,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Ok(Some(format!(
+                    "{name} cannot be read ({e}) and may set lsm=; add {parameter} by hand"
+                )));
+            }
+        };
+        for v in lsm_values(&text) {
+            if !v.split(',').any(|l| l == "bpf") {
+                return Ok(Some(format!(
+                    "{name} already sets lsm=; edit it to {parameter} by hand \
+                     (trueroot does not rewrite another file's lsm=)"
+                )));
+            }
+            with_bpf = with_bpf.or_else(|| Some(name.clone()));
+        }
+        if shell && sources_a_file(&text) {
+            return Ok(Some(format!(
+                "{name} reads another file, which may set lsm=; add {parameter} by hand"
+            )));
+        }
+    }
+    if let Some(f) = with_bpf {
+        return Ok(Some(format!(
+            "{f} already sets lsm= with bpf in it, which is not active yet: \
+             update the boot loader's configuration if that was not done, then reboot"
+        )));
+    }
+    let running = fsid::read_lossy(root.join("proc/cmdline")).unwrap_or_default();
+    Ok((!lsm_values(&running).is_empty()).then(|| {
+        format!(
+            "the running kernel was started with an lsm= (see /proc/cmdline) that GRUB's settings \
+             do not show; find where it is set and make it {parameter} by hand"
+        )
+    }))
 }
 
 /// What the command would do on this host. Writes nothing.
@@ -139,16 +242,13 @@ pub fn plan(root: &Path, facts: &ProbeResult) -> Outcome {
             parameter,
         },
         Bootloader::UbuntuGrub => {
-            if let Some(f) = other_lsm_setter(root) {
-                let shown = Path::new("/").join(f.strip_prefix(root).unwrap_or(&f));
-                return Outcome::Refuse {
-                    hint: format!(
-                        "{} already sets lsm=; edit it to {parameter} by hand \
-                         (trueroot does not rewrite another file's lsm=)",
-                        shown.display()
-                    ),
-                    parameter,
-                };
+            let hint = other_lsm(root, &parameter).unwrap_or_else(|e| {
+                Some(format!(
+                    "{e}; an lsm= may be set there, so nothing is proposed"
+                ))
+            });
+            if let Some(hint) = hint {
+                return Outcome::Refuse { parameter, hint };
             }
             let content = format!(
                 "{MARKER}\nGRUB_CMDLINE_LINUX_DEFAULT=\"$GRUB_CMDLINE_LINUX_DEFAULT lsm={},bpf\"\n",

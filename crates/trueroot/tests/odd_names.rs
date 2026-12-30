@@ -18,7 +18,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use trueroot::av::deny_gc::Probe;
-use trueroot::av::holders::{holders, still_holds};
+use trueroot::av::holders::{Never, Target, holders, still_holds};
 use trueroot::av::opener::{HangFs, MountView};
 use trueroot::entity::{stat_start_ticks, verified_cwd};
 use trueroot::response::kill::{self, Stop};
@@ -259,13 +259,18 @@ fn finds_holder_that_also_maps(other: &[u8]) -> (bool, bool) {
         fs::write(p, [0x90u8; 4096]).unwrap();
     }
     let key = Mounts::read().unwrap().inode_key_for(&bad).unwrap();
+    let file = File::open(&bad).unwrap();
+    let target = Target::new(std::os::fd::AsFd::as_fd(&file), key).unwrap();
     let _bad = Mapped::new(&bad, libc::PROT_READ | libc::PROT_EXEC);
     let _other = Mapped::new(&other, libc::PROT_READ);
     let me = std::process::id();
     let proc_root = Path::new("/proc");
     (
-        holders(proc_root, key, &[]).contains(&me),
-        still_holds(proc_root, me, key),
+        holders(proc_root, &target, &Never::default())
+            .unwrap()
+            .holders
+            .contains(&me),
+        still_holds(proc_root, me, &target),
     )
 }
 

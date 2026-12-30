@@ -27,18 +27,36 @@ RestartMaxDelaySec=15
 # slow, and some distributions kill after 45 s. Not a guarantee: the event
 # store's queue has no time limit.
 TimeoutStopSec=90
+# Only the daemon is told to stop, and only its end is waited for. Its scan
+# workers and helpers end with it, when their socket closes. One that waits for
+# a file system or a process that does not answer ends for nobody, and must not
+# keep the next daemon from starting: past heartbeat_timeout_s the host fails
+# open. The daemon itself still waits for such a scan worker (av_enabled),
+# until TimeoutStopSec, and for its own scan of a directory (av_enabled) as
+# long as the file system keeps that waiting.
+KillMode=process
 # Provisional until a 7-day soak. It counts page cache too, which the kernel
 # reclaims before it kills anything; about 200 MB of the daemon's own memory
 # and 360 MB of cache were seen after 2.5 days, and scan workers and the file
 # integrity baseline add spikes. No MemoryHigh: it slows the daemon down, and
 # a late heartbeat stops enforcement. At the cap the kernel's OOM killer ends
-# the largest process: a scan worker is replaced; the daemon is restarted, as
-# after a crash (docs/failure-table.md).
+# a scan worker, which is replaced, and only without one the daemon, which is
+# restarted, as after a crash (docs/failure-table.md).
 MemoryMax=1G
 OOMPolicy=continue
-# Twice the default share when the CPU is contended, so that a busy host does
-# not make the heartbeat late. Provisional, like the memory cap.
-CPUWeight=200
+# When the host runs out of memory, the kernel ends the largest process first.
+# That can be the daemon, and then each new one before its first heartbeat, so
+# that after heartbeat_timeout_s nothing is enforced. With -999 it goes last.
+# Not -1000: at MemoryMax= there would be nothing left to end, and the daemon
+# would hang. Scan workers set themselves back to 0.
+OOMScoreAdjust=-999
+# Spared alone does not help: the kernel then takes the pages of the daemon's
+# program, which it can read again, as fast as they are read, and the heartbeat
+# is late all the same. It leaves this much alone. Nothing is set aside before
+# the daemon uses it (70 to 90 MB after a start). trueroot.slice has to grant
+# the same: without its file, this has no effect.
+MemoryMin=256M
+Slice=trueroot.slice
 
 [Install]
 WantedBy=multi-user.target

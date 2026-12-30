@@ -1,18 +1,20 @@
 //! The running system behind [`World`]: procfs, and the lineage and fork
 //! maps.
 
-use std::collections::BTreeSet;
-use std::io::{self, BufRead, BufReader};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
+use std::io;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::time::{Duration, Instant};
 
 use aya::maps::MapError;
-use trueroot_common::fsid::Mounts;
+use trueroot_common::fsid::{Mounts, ReadLimit};
 use trueroot_common::{SessionRef, TaskLineage};
 
+use super::args::{ArgReader, Args};
+use super::start::{ALL_TABLES, NoStart, StartMaps, Starts, exe_key, give_starts, store_start};
 use super::tree::{Fork, Id, Listing, Put, Read, World};
 use super::{MirrorFix, ProcInfo, SeedMaps, mirror_fixes, pidfd_open, unified_cgroup};
-use crate::catalogue;
 use crate::procfs::Procfs;
 use crate::task_storage::{BPF_ANY, BPF_NOEXIST};
 
@@ -62,7 +64,7 @@ fn no_process(e: &io::Error) -> bool {
 }
 
 /// `None` when there is no such process.
-fn stat(proc: &Procfs, pid: u32) -> io::Result<Option<Stat>> {
+pub(super) fn stat(proc: &Procfs, pid: u32) -> io::Result<Option<Stat>> {
     match proc.read(pid, "stat") {
         Ok(text) => match parse_stat(pid, &text) {
             None => Err(io::Error::new(io::ErrorKind::InvalidData, "not its stat")),
@@ -74,7 +76,7 @@ fn stat(proc: &Procfs, pid: u32) -> io::Result<Option<Stat>> {
 }
 
 /// The process `id` is, if it still runs.
-fn live(proc: &Procfs, id: Id) -> io::Result<Option<Stat>> {
+pub(super) fn live(proc: &Procfs, id: Id) -> io::Result<Option<Stat>> {
     Ok(stat(proc, id.tgid)?.filter(|s| s.start_ticks == id.start_ticks && !s.dead))
 }
 
@@ -104,55 +106,29 @@ pub(super) fn list(proc: &Procfs, beat: &dyn Fn()) -> io::Result<Listing> {
     Ok(out)
 }
 
-/// How many arguments the matches look at (`catalogue::argv_token`).
-const ARGS: usize = 5;
-/// As much of a command line as is read for them: more than the kernel's walk
-/// gets to (`argv.rs`, 48 steps of 4 KiB).
-const CMDLINE_MAX: usize = 256 << 10;
-
-/// The first [`ARGS`] arguments in the `/proc/<pid>/cmdline` text `r`. One that
-/// is longer than any key stays so, but is not kept whole.
-fn head_args(r: impl io::Read) -> io::Result<Vec<Vec<u8>>> {
-    let mut r = BufReader::new(r.take(CMDLINE_MAX as u64));
-    let mut argv = Vec::new();
-    while argv.len() < ARGS {
-        let mut arg = Vec::new();
-        if r.read_until(0, &mut arg)? == 0 {
-            break;
-        }
-        if arg.last() == Some(&0) {
-            arg.pop();
-        } else if r.get_ref().limit() == 0 {
-            // Cut off here: it could pass for another argument.
-            break;
-        }
-        arg.truncate(catalogue::ARG_MAX + 1);
-        arg.shrink_to_fit();
-        argv.push(arg);
-    }
-    Ok(argv)
-}
-
 /// How often a process is read before it counts as one that execs all the
 /// time.
 const READS: u32 = 5;
 
-/// What `id` is and runs. Without its `exe_path` when that could not be told,
+/// What `id` is and runs. `unread` when that could not be told,
 /// or something else a match needs: it is read again later, and counted if
 /// that finds nothing either.
-fn read(proc: &Procfs, mounts: &Mounts, id: Id) -> Read {
-    let mut read = read_once(proc, mounts, id);
+fn read(proc: &Procfs, mounts: &Mounts, id: Id, args: &mut GetArgs) -> Read {
+    let mut read = read_once(proc, mounts, id, args);
     for _ in 1..READS {
         if !matches!(read, (_, true)) {
             break;
         }
-        read = read_once(proc, mounts, id);
+        read = read_once(proc, mounts, id, args);
     }
     read.0
 }
 
+/// The arguments of a process, given its open `cmdline`.
+type GetArgs<'a> = dyn FnMut(Id, &File) -> Args + 'a;
+
 /// Also whether it exec'd meanwhile: then what was read is of two programs.
-fn read_once(proc: &Procfs, mounts: &Mounts, id: Id) -> (Read, bool) {
+fn read_once(proc: &Procfs, mounts: &Mounts, id: Id, args: &mut GetArgs) -> (Read, bool) {
     let pid = id.tgid;
     let read_ns = crate::clock::boottime_ns().unwrap_or(0);
     // It may still run, and is counted then.
@@ -160,6 +136,7 @@ fn read_once(proc: &Procfs, mounts: &Mounts, id: Id) -> (Read, bool) {
         let info = ProcInfo {
             tgid: pid,
             start_ticks: id.start_ticks,
+            unread: true,
             ..ProcInfo::default()
         };
         (Read::Proc(info), false)
@@ -178,10 +155,13 @@ fn read_once(proc: &Procfs, mounts: &Mounts, id: Id) -> (Read, bool) {
     let path = first.strip_suffix(b" (deleted)").unwrap_or(&first).to_vec();
     let name = path.rsplit(|&b| b == b'/').next().unwrap_or_default();
     let exe = proc.exe_key(pid, &file("exe"), mounts).ok();
-    let argv = proc.open(pid, &file("cmdline")).and_then(head_args);
+    // Opening it does not wait for anybody.
+    let argv = proc
+        .open(pid, &file("cmdline"))
+        .map_or(Args::Unreadable, |cmdline| args(id, &cmdline));
     let cgroup = proc.read(pid, &file("cgroup"));
     // Without either a match can be missed.
-    let whole = argv.is_ok() && cgroup.is_ok();
+    let whole = matches!(argv, Args::Read(_)) && cgroup.is_ok();
     let cgroup = cgroup.as_deref().ok().and_then(unified_cgroup);
     // A process that was killed meanwhile may have had no `cmdline` any more.
     let last = proc.exe_path(pid, &file("exe"));
@@ -199,15 +179,21 @@ fn read_once(proc: &Procfs, mounts: &Mounts, id: Id) -> (Read, bool) {
         start_ticks: id.start_ticks,
         exe,
         exe_name: name.to_vec(),
-        argv: argv.unwrap_or_default(),
+        args_withheld: argv == Args::Withheld,
+        argv: match argv {
+            Args::Read(argv) => argv,
+            Args::Withheld | Args::Unreadable => Vec::new(),
+        },
         cgroup: cgroup.unwrap_or_default().to_vec(),
-        exe_path: if same && whole { path } else { Vec::new() },
+        exe_path: if same { path } else { Vec::new() },
+        unread: !(same && whole),
         read_ns,
         image_ns,
     };
     if execd {
         // Of two programs: together they can match what neither is.
         (info.exe, info.exe_name, info.argv) = (None, Vec::new(), Vec::new());
+        info.args_withheld = false;
     }
     (Read::Proc(info), execd)
 }
@@ -226,7 +212,7 @@ fn until_level(l: &TaskLineage, mut write: impl FnMut(&TaskLineage) -> Option<Ta
 
 pub(super) struct Kernel<'a, 'b> {
     maps: &'a mut SeedMaps<'b>,
-    proc: Procfs,
+    proc: &'static Procfs,
     /// Beats the daemon's heartbeat.
     beat: &'a dyn Fn(),
     mounts: Mounts,
@@ -235,12 +221,15 @@ pub(super) struct Kernel<'a, 'b> {
     /// Rows `LINEAGE_BY_TGID` did not take, or that may be old.
     pub unmirrored: u64,
     fork_errors: bool,
+    /// What may still be read of mount tables.
+    tables: ReadLimit,
+    args: ArgReader<'a>,
 }
 
 impl<'a, 'b> Kernel<'a, 'b> {
     pub fn new(
         maps: &'a mut SeedMaps<'b>,
-        proc: Procfs,
+        proc: &'static Procfs,
         npt: u64,
         beat: &'a dyn Fn(),
     ) -> io::Result<Self> {
@@ -248,11 +237,13 @@ impl<'a, 'b> Kernel<'a, 'b> {
             maps,
             proc,
             beat,
-            mounts: Mounts::read()?,
+            mounts: proc.mounts()?,
             npt,
             began: Instant::now(),
             unmirrored: 0,
             fork_errors: false,
+            tables: ALL_TABLES,
+            args: ArgReader::new(proc, beat),
         })
     }
 
@@ -261,8 +252,13 @@ impl<'a, 'b> Kernel<'a, 'b> {
         self.fork_errors
     }
 
+    /// See [`give_starts`].
+    pub fn starts(&mut self, first: BTreeSet<Id>) -> BTreeMap<NoStart, u64> {
+        give_starts(self, first)
+    }
+
     fn gone(&self, id: Id) -> bool {
-        matches!(live(&self.proc, id), Ok(None))
+        matches!(live(self.proc, id), Ok(None))
     }
 
     /// `None` when it is gone.
@@ -270,7 +266,7 @@ impl<'a, 'b> Kernel<'a, 'b> {
         let pidfd = pidfd_open(id.tgid);
         // The pidfd names whatever has this pid now: make sure it is still
         // the process that was read. If it is, an error is not its end.
-        let live = live(&self.proc, id).transpose()?;
+        let live = live(self.proc, id).transpose()?;
         Some(live.and(pidfd))
     }
 
@@ -289,7 +285,7 @@ impl<'a, 'b> Kernel<'a, 'b> {
         }
         // It may have come before the row: nothing would remove it, and the
         // next process with this pid would take its tags from it.
-        let own = stat(&self.proc, id.tgid).ok().flatten();
+        let own = stat(self.proc, id.tgid).ok().flatten();
         let own = own.filter(|s| s.start_ticks != id.start_ticks);
         let fix = mirror_fixes(&[(id.tgid, *l)], |tgid| {
             own?;
@@ -353,13 +349,33 @@ impl<'a, 'b> Kernel<'a, 'b> {
     }
 }
 
+impl Starts for Kernel<'_, '_> {
+    fn list(&mut self) -> io::Result<Vec<Id>> {
+        let listing = list(self.proc, self.beat)?;
+        Ok(listing.procs.into_iter().map(|(id, _)| id).collect())
+    }
+
+    fn forks(&mut self) -> Vec<Fork> {
+        World::forks(self)
+    }
+
+    fn give(&mut self, id: Id, new: bool) -> Result<bool, NoStart> {
+        (self.beat)();
+        let had = self.maps.start(id.tgid).is_some();
+        let exe = || exe_key(self.proc, id.tgid, &self.mounts, &mut self.tables);
+        store_start(self.maps, self.proc, id, new, exe)?;
+        Ok(!had && self.maps.start(id.tgid).is_some())
+    }
+}
+
 impl World for Kernel<'_, '_> {
     fn list(&mut self) -> io::Result<Listing> {
-        list(&self.proc, self.beat)
+        list(self.proc, self.beat)
     }
 
     fn read(&mut self, id: Id) -> Read {
-        read(&self.proc, &self.mounts, id)
+        let args = &mut |id, cmdline: &File| self.args.read(id, cmdline);
+        read(self.proc, &self.mounts, id, args)
     }
 
     fn forks(&mut self) -> Vec<Fork> {
@@ -464,7 +480,16 @@ impl World for Kernel<'_, '_> {
 mod tests {
     use std::io::Read as _;
 
+    use super::super::args::{ARGS, CMDLINE_MAX, head_args};
     use super::*;
+    use crate::catalogue;
+
+    /// With arguments that anybody can read.
+    fn read(proc: &Procfs, mounts: &Mounts, id: Id) -> Read {
+        super::read(proc, mounts, id, &mut |_, cmdline| {
+            head_args(cmdline).map_or(Args::Unreadable, Args::Read)
+        })
+    }
 
     /// Field 3 on; flags, threads and the start time where stat has them.
     fn line(pid: u32, name: &str, state: &str, flags: u32, threads: u32) -> Vec<u8> {
@@ -587,6 +612,7 @@ mod tests {
         kill.join().unwrap();
         assert_eq!(p.argv, Vec::<Vec<u8>>::new());
         assert_eq!(String::from_utf8_lossy(&p.exe_path), "");
+        assert!(p.unread);
     }
 
     /// The entity cache takes an exec from before `read_ns` for one that the
@@ -866,17 +892,48 @@ mod tests {
                 tgid: 5,
                 start_ticks: 4242,
             };
-            let exe = || {
+            let unread = || {
                 let proc = Procfs::under(root.path()).unwrap();
                 match read(&proc, &Mounts::read().unwrap(), id) {
-                    Read::Proc(p) => String::from_utf8(p.exe_path).unwrap(),
+                    Read::Proc(p) => (p.unread, String::from_utf8(p.exe_path).unwrap()),
                     _ => panic!("not read"),
                 }
             };
-            assert_eq!(exe(), "/bin/node");
+            assert_eq!(unread(), (false, "/bin/node".into()));
             std::fs::remove_file(dir.join(lacks)).unwrap();
-            assert_eq!(exe(), "", "without {lacks}");
+            // Its program is known all the same.
+            assert_eq!(unread(), (true, "/bin/node".into()), "without {lacks}");
         }
+    }
+
+    /// What it runs is known, so the tags that depend on the arguments are
+    /// too ([`compute`](super::super::compute)); it is counted all the same.
+    #[test]
+    fn a_process_whose_arguments_are_withheld_is_counted_with_what_it_runs() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("5");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("stat"), line(5, "node", "S", 0, 1)).unwrap();
+        std::fs::write(dir.join("cgroup"), "0::/a\n").unwrap();
+        std::fs::write(dir.join("cmdline"), "node\0").unwrap();
+        std::os::unix::fs::symlink("/bin/node", dir.join("exe")).unwrap();
+        let id = Id {
+            tgid: 5,
+            start_ticks: 4242,
+        };
+        let proc = Procfs::under(root.path()).unwrap();
+        let mounts = Mounts::read().unwrap();
+        let args = &mut |_: Id, _: &File| Args::Withheld;
+        let Read::Proc(p) = super::read(&proc, &mounts, id, args) else {
+            panic!("not read");
+        };
+        assert!(p.args_withheld && p.unread);
+        assert_eq!((p.exe_name, p.argv), (b"node".to_vec(), vec![]));
+        assert_eq!(p.exe_path, b"/bin/node");
+        let Read::Proc(p) = read(&proc, &mounts, id) else {
+            panic!("not read");
+        };
+        assert!(!p.args_withheld && !p.unread);
     }
 
     /// The kernel walks up to 48 pages of the arguments. What it finds there

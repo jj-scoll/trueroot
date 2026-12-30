@@ -16,8 +16,9 @@
 //! Semantics, in one place:
 //! - **Matching:** a rule matches when the process carries *any* of its tags
 //!   and its `mm->exe_file` is not in the rule's `except_openers`. The
-//!   kernel honours no exception for a process that mapped executable code
-//!   from a file that not only root can write.
+//!   kernel honours no exception for a process that loaded code from a file
+//!   that not only root can write, that changed its exe, or that it did not
+//!   see starting.
 //! - **Precedence:** any matching deny beats every allow. Among denies,
 //!   enforce beats audit; within the same mode, the lowest rule index (rule id
 //!   order) is reported. See [`evaluate`].

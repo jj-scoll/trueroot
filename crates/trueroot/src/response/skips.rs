@@ -9,6 +9,8 @@ use std::os::fd::{AsFd, AsRawFd};
 
 use aya::programs::ProgramFd;
 
+use crate::procfs::Procfs;
+
 /// The fork program, as the kernel holds it.
 const FORK_PROGRAM: &str = "trueroot_fork";
 
@@ -38,7 +40,9 @@ impl ForkSkips {
     /// The skips since the program was loaded, host-wide.
     pub fn read(&self) -> Option<u64> {
         let fd = self.0.as_fd().as_raw_fd();
-        parse(&std::fs::read_to_string(format!("/proc/self/fdinfo/{fd}")).ok()?)
+        let own = Procfs::own().ok()?;
+        let fdinfo = own.read(std::process::id(), &format!("fdinfo/{fd}")).ok()?;
+        parse(std::str::from_utf8(&fdinfo).ok()?)
     }
 }
 

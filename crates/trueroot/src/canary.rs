@@ -8,11 +8,15 @@
 //! (`CLOCK_BOOTTIME` nanoseconds) as an argument, so tests drive it with a
 //! fake clock; the thread that spawns and the decoder-side matcher feed it.
 
+use std::process::{Child, Stdio};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use trueroot_common::InodeKey;
 
 use crate::decode::RawEvent;
+use crate::procfs::Procfs;
+use crate::side::Side;
 
 /// A 96-bit round nonce.
 pub type Nonce = [u8; 12];
@@ -33,9 +37,25 @@ pub enum ExecMatch {
 }
 
 /// How long past its deadline the round may be judged. A later poll means
-/// the canary thread itself overslept (a paused VM, a suspended host), so the
-/// round is issued again instead of judged.
+/// the canary thread itself overslept (a paused VM, a suspended host): the
+/// child may not have run yet, nor a loss have been counted, so the round gets
+/// its deadline once more, from that poll. If that one is overslept too, the
+/// poll that finds it so is the deadline. While the round is held, this is also
+/// the most that the time between two polls takes from [`HOLD_MAX_NS`]. A round
+/// whose records never come is judged after a bounded number of polls, however
+/// far apart they are.
 pub const OVERSLEEP_NS: u64 = 2_000_000_000;
+
+/// How long past its deadline a round waits for the records from before it:
+/// two slow feeds, one behind the other, each hold the pipeline for up to
+/// [`BEHIND_AFTER`](crate::sink_queue::BEHIND_AFTER). A pipeline that takes
+/// longer is no excuse.
+pub const HOLD_MAX_NS: u64 = 20_000_000_000;
+
+/// After this many rounds in a row without both records (five minutes by
+/// default) `trueroot status` exits 1, whatever explains each of them.
+/// `packaging/install.sh` has the same number.
+pub const UNPROVEN_MAX: u64 = 10;
 
 /// What can explain a missing record without tamper, sampled when a round
 /// is issued and when it is judged.
@@ -54,6 +74,11 @@ pub struct Noise {
     /// sample from its deadline or later: a loss in the last second must
     /// count.
     pub sampled_ns: u64,
+    /// The decoder has taken every exec and exit record from before this time
+    /// ([`Pipeline::decoded_ns`](crate::pipeline::Pipeline::decoded_ns)).
+    /// Until it has reached a round's deadline, the round's records may be
+    /// waiting behind a slow feed, which no counter shows.
+    pub decoded_ns: u64,
 }
 
 /// The outcome of one round.
@@ -62,16 +87,15 @@ pub enum Verdict {
     /// The exec record came back in time, after `rtt_ms`, and so did the
     /// exit.
     Ok { rtt_ms: u64 },
-    /// Not back in time, but losses moved or the consumer was paused:
-    /// inconclusive, no tamper.
+    /// Not back in time, but losses moved, the consumer was paused or the child
+    /// had not ended (inconclusive), or back once the pipeline had caught up: no
+    /// tamper.
     Late,
     /// Not back in time and nothing moved: tamper.
     Missing,
     /// The exec came back, the exit did not (one round; two in a row is
     /// [`Verdict::Missing`]).
     ExitMissing,
-    /// Judged more than [`OVERSLEEP_NS`] past the deadline: discarded.
-    Reissue,
 }
 
 /// The status view (`status.json` `canary`).
@@ -88,18 +112,38 @@ pub struct Snapshot {
     pub spawn_errors: u64,
     /// Records of an earlier round that arrived after it was judged.
     pub late_arrivals: u64,
+    /// Rounds in a row, up to the last one, that did not get both records.
+    pub unproven: u64,
 }
 
 struct Round {
     nonce: Nonce,
-    /// The spawned child; `None` until the spawn returns.
+    /// The spawned child; `None` until the spawn returns. Until then the round
+    /// is not judged: a spawn that is held up says nothing of the sensor.
     pid: Option<u32>,
     /// The process whose exec matched, before `pid` is known.
     exec_pid: Option<u32>,
     issued_ns: u64,
+    /// When the daemon learned `pid`; the deadline counts from here.
+    spawned_ns: u64,
     noise: Noise,
     exec_ns: Option<u64>,
     exit_seen: bool,
+    /// The child was still there at the last look: no exit is missing yet.
+    running: bool,
+    /// The deadline that a poll which came too late gave the round.
+    second_due_ns: Option<u64>,
+    held: Option<Hold>,
+}
+
+/// A round past its deadline that waits for the decoder.
+#[derive(Clone, Copy)]
+struct Hold {
+    /// The decoder has to reach this time.
+    due_ns: u64,
+    /// What is left of [`HOLD_MAX_NS`] after the poll at `polled_ns`.
+    left_ns: u64,
+    polled_ns: u64,
 }
 
 /// The round state machine: at most one round in flight.
@@ -109,6 +153,9 @@ pub struct Rounds {
     /// The last judged round, to recognise its late records.
     previous: Option<Round>,
     exit_missing_run: u32,
+    /// Raised by [`Verdict::Missing`], taken back by [`Verdict::Ok`] only: a
+    /// late round shows nothing.
+    tamper: bool,
     snap: Snapshot,
 }
 
@@ -119,6 +166,7 @@ impl Rounds {
             pending: None,
             previous: None,
             exit_missing_run: 0,
+            tamper: false,
             snap: Snapshot {
                 state: "pending",
                 ..Snapshot::default()
@@ -130,7 +178,7 @@ impl Rounds {
     /// still in flight is dropped unjudged.
     pub fn issue(&mut self, nonce: Nonce, pid: u32, now_ns: u64, noise: Noise) {
         self.begin(nonce, now_ns, noise);
-        self.spawned(pid);
+        self.spawned(pid, now_ns);
     }
 
     /// Registers a round before its child is spawned, so an exec record
@@ -141,23 +189,35 @@ impl Rounds {
             pid: None,
             exec_pid: None,
             issued_ns: now_ns,
+            spawned_ns: now_ns,
             noise,
             exec_ns: None,
             exit_seen: false,
+            running: false,
+            second_due_ns: None,
+            held: None,
         });
     }
 
-    /// The round's child is `pid`. Records matched from another process
-    /// before the spawn returned are unbound.
-    pub fn spawned(&mut self, pid: u32) {
+    /// The round's child is `pid`, as the daemon learns at `now_ns`. Records
+    /// matched from another process before that are unbound.
+    pub fn spawned(&mut self, pid: u32, now_ns: u64) {
         let Some(r) = self.pending.as_mut().filter(|r| r.pid.is_none()) else {
             return;
         };
         r.pid = Some(pid);
+        r.spawned_ns = now_ns;
         if r.exec_pid.is_some_and(|p| p != pid) {
             r.exec_pid = None;
             r.exec_ns = None;
             r.exit_seen = false;
+        }
+    }
+
+    /// Whether the round's child has not ended yet.
+    pub fn child_running(&mut self, running: bool) {
+        if let Some(r) = self.pending.as_mut() {
+            r.running = running;
         }
     }
 
@@ -206,25 +266,58 @@ impl Rounds {
 
     /// Judges the round in flight: at once when both records are back,
     /// else once its deadline has passed and `noise` was sampled at or after
-    /// it (or the poll overslept). `None` before that or with no round in
-    /// flight. A loss or pause in the window makes a miss `Late`.
+    /// it. `None` before that, with no round in flight, and while its child is
+    /// not spawned. A loss or pause in
+    /// the window makes a miss `Late`. Without one, a miss waits until the
+    /// decoder has taken every record from before the deadline, for at most
+    /// [`HOLD_MAX_NS`]; a loss after the deadline does not excuse it.
+    /// [`OVERSLEEP_NS`] has what a late poll changes.
     pub fn poll(&mut self, now_ns: u64, noise: Noise) -> Option<Verdict> {
-        let r = self.pending.as_ref()?;
+        let r = self.pending.as_mut().filter(|r| r.pid.is_some())?;
         let complete = r.exec_ns.is_some() && r.exit_seen;
-        let due = r.issued_ns.saturating_add(self.deadline_ns);
-        let overslept = now_ns > due.saturating_add(OVERSLEEP_NS);
-        if !complete && (now_ns < due || (noise.sampled_ns < due && !overslept)) {
+        let hold = match r.held {
+            Some(h) => {
+                let gap = now_ns.saturating_sub(h.polled_ns).min(OVERSLEEP_NS);
+                Hold {
+                    left_ns: h.left_ns.saturating_sub(gap),
+                    polled_ns: now_ns,
+                    ..h
+                }
+            }
+            None => {
+                let deadline = r
+                    .second_due_ns
+                    .unwrap_or(r.spawned_ns.saturating_add(self.deadline_ns));
+                let overslept = now_ns > deadline.saturating_add(OVERSLEEP_NS);
+                if overslept && !complete && r.second_due_ns.is_none() {
+                    r.second_due_ns = Some(now_ns.saturating_add(self.deadline_ns));
+                    return None;
+                }
+                let due_ns = if overslept { now_ns } else { deadline };
+                Hold {
+                    due_ns,
+                    left_ns: HOLD_MAX_NS - now_ns.saturating_sub(due_ns),
+                    polled_ns: now_ns,
+                }
+            }
+        };
+        if !complete && (now_ns < hold.due_ns || noise.sampled_ns < hold.due_ns) {
+            return None;
+        }
+        let moved =
+            r.held.is_none() && (noise.losses != r.noise.losses || noise.paused || r.noise.paused);
+        if !complete && !moved && noise.decoded_ns < hold.due_ns && hold.left_ns > 0 {
+            r.held = Some(hold);
             return None;
         }
         let r = self.pending.take()?;
-        let moved = noise.losses != r.noise.losses || noise.paused || r.noise.paused;
-        let verdict = if complete {
+        let verdict = if complete && r.held.is_some() {
+            Verdict::Late
+        } else if complete {
             Verdict::Ok {
                 rtt_ms: r.exec_ns.unwrap_or(r.issued_ns).saturating_sub(r.issued_ns) / 1_000_000,
             }
-        } else if overslept {
-            Verdict::Reissue
-        } else if moved {
+        } else if moved || (r.exec_ns.is_some() && r.running) {
             Verdict::Late
         } else if r.exec_ns.is_some() {
             self.exit_missing_run += 1;
@@ -237,9 +330,11 @@ impl Rounds {
         } else {
             Verdict::Missing
         };
+        self.snap.unproven = if complete { 0 } else { self.snap.unproven + 1 };
         match verdict {
             Verdict::Ok { rtt_ms } => {
                 self.exit_missing_run = 0;
+                self.tamper = false;
                 self.snap.state = "ok";
                 self.snap.last_ok_ns = r.exec_ns;
                 self.snap.rtt_ms = Some(rtt_ms);
@@ -251,18 +346,19 @@ impl Rounds {
             }
             Verdict::Missing => {
                 self.exit_missing_run = 0;
+                self.tamper = true;
                 self.snap.missed += 1;
                 self.snap.state = "missing";
             }
-            Verdict::ExitMissing | Verdict::Reissue => {}
+            Verdict::ExitMissing => {}
         }
         self.previous = Some(r);
         Some(verdict)
     }
 
-    /// Whether the last verdict leaves the canary in tamper.
+    /// A round was missing, and none has been `ok` since.
     pub fn tamper(&self) -> bool {
-        self.snap.state == "missing"
+        self.tamper
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -293,7 +389,9 @@ impl Matcher {
                 let Some(nonce) = nonce_of(&e.args, e.argc) else {
                     return false;
                 };
-                match rounds().on_exec(nonce, e.hdr.tgid, now_ns) {
+                // The main loop takes this lock: nothing is logged under it.
+                let found = rounds().on_exec(nonce, e.hdr.tgid, now_ns);
+                match found {
                     ExecMatch::Current => true,
                     ExecMatch::Late { delay_ms } => {
                         log::warn!(
@@ -331,68 +429,113 @@ pub fn nonce_of(args: &[u8], argc: u32) -> Option<Nonce> {
     Some(n)
 }
 
-/// How a round's child is launched; the daemon's is [`ProcLaunch`].
+/// How a round's child is launched; the daemon's is [`ProcLaunch`]. The main
+/// loop calls all of it, so none of it may wait.
 pub trait Launch {
     /// A fresh unguessable nonce.
     fn nonce(&mut self) -> std::io::Result<Nonce>;
-    /// Starts `<exe> canary <hex>`; returns its pid.
-    fn spawn(&mut self, nonce: &Nonce) -> std::io::Result<u32>;
-    /// Reaps an exited child; called every tick.
-    fn reap(&mut self) {}
+    /// Starts `<exe> canary <hex>`. `None`: [`Self::spawned`] has its pid later.
+    fn spawn(&mut self, nonce: &Nonce) -> std::io::Result<Option<u32>>;
+    /// The pid that `spawn` did not have yet, or why there is none; once.
+    fn spawned(&mut self) -> Option<std::io::Result<u32>> {
+        None
+    }
+    /// Reaps an exited child; called every tick. Whether one is still running.
+    fn reap(&mut self) -> bool {
+        false
+    }
+    /// How long the spawn or the child under way has taken so far.
+    fn busy_for(&self) -> Option<Duration> {
+        None
+    }
 }
 
-/// Launches `/proc/self/exe canary <hex>` with null stdio, the nonce from
-/// `/dev/urandom`.
-#[derive(Default)]
+/// Launches the daemon's own program as `canary <hex>` with null stdio, from a
+/// thread of its own: a spawn waits until the child runs the program.
 pub struct ProcLaunch {
-    child: Option<std::process::Child>,
+    spawner: Side<Nonce, std::io::Result<Child>>,
+    child: Option<(Child, Instant)>,
+}
+
+impl ProcLaunch {
+    pub fn new(proc: &'static Procfs) -> std::io::Result<Self> {
+        let spawner = Side::start("trueroot-canary", |nonce: Nonce| {
+            proc.command()
+                .arg(CMD)
+                .arg(hex(&nonce))
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+        })?;
+        Ok(Self {
+            spawner,
+            child: None,
+        })
+    }
 }
 
 impl Launch for ProcLaunch {
     fn nonce(&mut self) -> std::io::Result<Nonce> {
-        use std::io::Read;
-        let mut n = [0; 12];
-        std::fs::File::open("/dev/urandom")?.read_exact(&mut n)?;
-        Ok(n)
-    }
-
-    fn spawn(&mut self, nonce: &Nonce) -> std::io::Result<u32> {
-        use std::process::{Command, Stdio};
-        self.reap();
-        if let Some(mut old) = self.child.take() {
-            log::warn!(
-                "canary: the last round's child {} is still running; killing it",
-                old.id()
-            );
-            let _ = old.kill();
-            let _ = old.wait();
+        let mut n: Nonce = [0; 12];
+        // SAFETY: `n` is writable for its length.
+        let got = unsafe { libc::getrandom(n.as_mut_ptr().cast(), n.len(), 0) };
+        if usize::try_from(got) == Ok(n.len()) {
+            Ok(n)
+        } else {
+            Err(std::io::Error::last_os_error())
         }
-        let child = Command::new("/proc/self/exe")
-            .arg(CMD)
-            .arg(hex(nonce))
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?;
-        let pid = child.id();
-        self.child = Some(child);
-        Ok(pid)
     }
 
-    fn reap(&mut self) {
-        if let Some(c) = &mut self.child
+    /// A child of the round before that has not ended is killed, and there is
+    /// no new one until it has: it may be in a call that does not return.
+    fn spawn(&mut self, nonce: &Nonce) -> std::io::Result<Option<u32>> {
+        if self.reap()
+            && let Some((old, _)) = &mut self.child
+        {
+            let _ = old.kill();
+            return Err(std::io::Error::other(format!(
+                "the last round's child {} is still running; killing it",
+                old.id()
+            )));
+        }
+        if self.spawner.give(*nonce) {
+            Ok(None)
+        } else {
+            Err(std::io::Error::other("the last spawn has not returned"))
+        }
+    }
+
+    fn spawned(&mut self) -> Option<std::io::Result<u32>> {
+        let child = self.spawner.take()?;
+        Some(child.map(|c| {
+            let pid = c.id();
+            self.child = Some((c, Instant::now()));
+            pid
+        }))
+    }
+
+    fn reap(&mut self) -> bool {
+        if let Some((c, _)) = &mut self.child
             && !matches!(c.try_wait(), Ok(None))
         {
             self.child = None;
         }
+        self.child.is_some()
+    }
+
+    fn busy_for(&self) -> Option<Duration> {
+        let running = self.child.as_ref().map(|(_, since)| since.elapsed());
+        self.spawner.busy_for().max(running)
     }
 }
 
+/// The child is not waited for.
 impl Drop for ProcLaunch {
     fn drop(&mut self) {
-        if let Some(mut c) = self.child.take() {
+        if let Some((mut c, _)) = self.child.take() {
             let _ = c.kill();
-            let _ = c.wait();
+            let _ = c.try_wait();
         }
     }
 }
@@ -423,8 +566,15 @@ impl<L: Launch> Canary<L> {
     /// Judges the round in flight on `noise` and issues the next one when
     /// it is due. Returns the verdict, if one was reached.
     pub fn tick(&mut self, now_ns: u64, noise: Noise) -> Option<Verdict> {
-        self.launch.reap();
-        let verdict = self.lock().poll(now_ns, noise);
+        if let Some(r) = self.launch.spawned() {
+            self.started(r, now_ns);
+        }
+        let running = self.launch.reap();
+        let verdict = {
+            let mut rounds = self.lock();
+            rounds.child_running(running);
+            rounds.poll(now_ns, noise)
+        };
         match verdict {
             Some(Verdict::Missing) => log::warn!(
                 "canary: a round's exec never came back and no loss explains it: exec \
@@ -433,14 +583,19 @@ impl<L: Launch> Canary<L> {
             Some(Verdict::ExitMissing) => {
                 log::warn!("canary: a round's exec came back but its exit did not")
             }
-            Some(Verdict::Reissue) => {
-                log::warn!("canary: the daemon overslept a round's deadline; reissuing");
-                self.next_ns = now_ns;
-            }
             Some(Verdict::Late) => {
-                log::info!("canary: a round missed its deadline while records were lost")
+                log::info!(
+                    "canary: a round missed its deadline while records were lost, the \
+                     pipeline was behind or its child had not ended"
+                )
             }
             Some(Verdict::Ok { .. }) | None => {}
+        }
+        if verdict.is_some() && self.lock().snap.unproven == UNPROVEN_MAX {
+            log::warn!(
+                "canary: {UNPROVEN_MAX} rounds in a row did not get both records back: exec \
+                 telemetry may be blind behind the losses"
+            );
         }
         if now_ns >= self.next_ns && !self.lock().in_flight() {
             self.next_ns = now_ns.saturating_add(self.interval_ns);
@@ -460,13 +615,24 @@ impl<L: Launch> Canary<L> {
         };
         // Registered first: the exec record can beat the spawn's return.
         self.lock().begin(nonce, now_ns, noise);
-        match self.launch.spawn(&nonce) {
-            Ok(pid) => self.lock().spawned(pid),
+        if let Some(r) = self.launch.spawn(&nonce).transpose() {
+            self.started(r, now_ns);
+        }
+    }
+
+    fn started(&self, pid: std::io::Result<u32>, now_ns: u64) {
+        match pid {
+            Ok(pid) => self.lock().spawned(pid, now_ns),
             Err(e) => {
                 log::warn!("canary: spawn failed: {e}");
                 self.lock().spawn_failed();
             }
         }
+    }
+
+    /// How long the spawn or the child under way has taken so far.
+    pub fn busy_for(&self) -> Option<Duration> {
+        self.launch.busy_for()
     }
 
     pub fn rounds(&self) -> &Arc<Mutex<Rounds>> {
@@ -485,6 +651,7 @@ pub fn status(snap: &Snapshot, clock: &dyn crate::clock::Clock) -> crate::status
         exit_missing: snap.exit_missing,
         spawn_errors: snap.spawn_errors,
         late_arrivals: snap.late_arrivals,
+        unproven: snap.unproven,
     }
 }
 
@@ -506,12 +673,14 @@ mod tests {
         losses: 7,
         paused: false,
         sampled_ns: 0,
+        decoded_ns: 0,
     };
 
     /// [`QUIET`] sampled at `at`.
     fn quiet(at: u64) -> Noise {
         Noise {
             sampled_ns: at,
+            decoded_ns: at,
             ..QUIET
         }
     }
@@ -521,6 +690,7 @@ mod tests {
         Noise {
             losses: QUIET.losses + 1,
             sampled_ns: at,
+            decoded_ns: at,
             ..QUIET
         }
     }
@@ -679,6 +849,7 @@ mod tests {
                 70 * S + DEADLINE,
                 Noise {
                     sampled_ns: 70 * S + DEADLINE,
+                    decoded_ns: 70 * S + DEADLINE,
                     ..m
                 }
             ),
@@ -705,6 +876,167 @@ mod tests {
             ),
             Some(Verdict::Late)
         );
+    }
+
+    /// The counters were read at `at`, the decoder is still at `decoded`.
+    fn behind(at: u64, decoded: u64) -> Noise {
+        Noise {
+            decoded_ns: decoded,
+            ..quiet(at)
+        }
+    }
+
+    /// A round issued at 10 s, polled every second for as long as the decoder
+    /// has not reached the deadline.
+    fn held(r: &mut Rounds, until: u64) {
+        r.issue(N1, 100, 10 * S, QUIET);
+        for at in (10 * S + DEADLINE..until).step_by(S as usize) {
+            assert_eq!(r.poll(at, behind(at, 10 * S)), None, "at {at}");
+            assert_eq!(r.snapshot().state, "pending");
+        }
+    }
+
+    #[test]
+    fn a_round_behind_a_slow_pipeline_is_late_once_it_is_back() {
+        let mut r = rounds();
+        held(&mut r, 25 * S);
+        r.on_exec(N1, 100, 24 * S + MS);
+        r.on_exit(100);
+        assert_eq!(r.poll(25 * S, behind(25 * S, 10 * S)), Some(Verdict::Late));
+        assert!(!r.tamper());
+    }
+
+    #[test]
+    fn a_round_that_is_not_in_the_backlog_is_missing() {
+        let mut r = rounds();
+        held(&mut r, 25 * S);
+        // The deadline was at 15 s. A loss since then explains nothing.
+        let caught_up = Noise {
+            decoded_ns: 15 * S,
+            ..moved(25 * S)
+        };
+        assert_eq!(r.poll(25 * S, caught_up), Some(Verdict::Missing));
+        assert!(r.tamper());
+    }
+
+    #[test]
+    fn a_pipeline_that_never_catches_up_does_not_hide_a_miss() {
+        let mut r = rounds();
+        let end = 10 * S + DEADLINE + HOLD_MAX_NS;
+        held(&mut r, end);
+        assert_eq!(r.poll(end, behind(end, 10 * S)), Some(Verdict::Missing));
+    }
+
+    /// Polls a round whose records never come, `gap` apart, with the decoder
+    /// at the poll before, or `behind` for ever. The verdict, the number of
+    /// polls and the time it took.
+    fn suppressed(mut gap: impl FnMut() -> u64, behind: bool) -> (Verdict, u32, u64) {
+        let mut r = rounds();
+        r.issue(N1, 100, 10 * S, QUIET);
+        let mut at = 10 * S;
+        for polls in 1.. {
+            let decoded_ns = if behind { 0 } else { at };
+            at += gap();
+            let noise = Noise {
+                decoded_ns,
+                ..quiet(at)
+            };
+            if let Some(v) = r.poll(at, noise) {
+                return (v, polls, at - 10 * S);
+            }
+        }
+        unreachable!()
+    }
+
+    /// Gaps from 1 s to `longest`, always the same ones.
+    fn gaps(longest: u64) -> impl FnMut() -> u64 {
+        let mut x = 0x9e37_79b9_7f4a_7c15_u64;
+        move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            S + x % (longest - S + 1)
+        }
+    }
+
+    /// The defect: a poll that came more than 2 s after the one before it
+    /// dropped the round unjudged, each time. The numbers are those in
+    /// `docs/limitations.md`.
+    #[test]
+    fn a_daemon_that_oversleeps_does_not_hide_a_miss() {
+        for behind in [false, true] {
+            for gap in [2_100 * MS, 2_400 * MS, 2_500 * MS, 10 * S, 3_600 * S] {
+                let (verdict, polls, _) = suppressed(|| gap, behind);
+                assert_eq!(verdict, Verdict::Missing, "gap {gap}, behind {behind}");
+                assert!(polls <= 16, "gap {gap}, behind {behind}: {polls} polls");
+            }
+            for (longest, most) in [(2 * S, 27 * S), (2_500 * MS, 42_500 * MS)] {
+                let mut gap = gaps(longest);
+                for _ in 0..10_000 {
+                    let (verdict, _, took) = suppressed(&mut gap, behind);
+                    assert_eq!(verdict, Verdict::Missing, "to {longest}, behind {behind}");
+                    assert!(took <= most, "to {longest}, behind {behind}: {took} ns");
+                }
+            }
+        }
+    }
+
+    /// The other side: a decoder up to 20 s behind, on a daemon with the same
+    /// gaps, and all records there.
+    #[test]
+    fn a_healthy_canary_on_a_slow_daemon_is_not_missing() {
+        let mut gap = gaps(2_500 * MS);
+        for n in 0..10_000 {
+            let lag = n * 2 * MS;
+            let mut r = rounds();
+            r.issue(N1, 100, 10 * S, QUIET);
+            let (mut at, mut mark) = (10 * S, 0);
+            let verdict = loop {
+                at += gap();
+                if at >= 10 * S + lag {
+                    r.on_exec(N1, 100, 10 * S + lag);
+                    r.on_exit(100);
+                }
+                let decoded_ns = mark.min(at.saturating_sub(lag));
+                let noise = Noise {
+                    decoded_ns,
+                    ..quiet(at)
+                };
+                if let Some(v) = r.poll(at, noise) {
+                    break v;
+                }
+                mark = at;
+            };
+            assert!(
+                matches!(verdict, Verdict::Ok { .. } | Verdict::Late),
+                "{verdict:?}, {lag} ns behind"
+            );
+        }
+    }
+
+    /// The host was suspended for an hour, before the deadline or while the
+    /// round waited for the decoder. The records are read after the resume.
+    #[test]
+    fn a_suspended_host_does_not_use_up_the_time_of_a_round() {
+        for polls in [1, 4, 5, 8, 19] {
+            let mut r = rounds();
+            r.issue(N1, 100, 10 * S, QUIET);
+            let asleep = (10 + polls) * S;
+            for at in (11 * S..=asleep).step_by(S as usize) {
+                assert_eq!(r.poll(at, behind(at, 10 * S)), None);
+            }
+            let awake = asleep + 3_600 * S;
+            let first = r.poll(awake, behind(awake, 10 * S));
+            assert_eq!(first, None, "asleep after {polls} s");
+            r.on_exec(N1, 100, awake + MS);
+            r.on_exit(100);
+            let then = awake + S;
+            let verdict = r.poll(then, behind(then, 10 * S));
+            assert!(
+                matches!(verdict, Some(Verdict::Ok { .. } | Verdict::Late)),
+                "asleep after {polls} s: {verdict:?}"
+            );
+        }
     }
 
     #[test]
@@ -751,7 +1083,7 @@ mod tests {
         r.begin(N1, 10 * S, QUIET);
         assert_eq!(r.on_exec(N1, 100, 10 * S + MS), ExecMatch::Current);
         assert!(r.on_exit(100));
-        r.spawned(100);
+        r.spawned(100, 10 * S + 2 * MS);
         assert_eq!(
             r.poll(10 * S + 2 * MS, quiet(10 * S + 2 * MS)),
             Some(Verdict::Ok { rtt_ms: 1 })
@@ -763,13 +1095,48 @@ mod tests {
         let mut r = rounds();
         r.begin(N1, 10 * S, QUIET);
         assert_eq!(r.on_exec(N1, 555, 10 * S + MS), ExecMatch::Current);
-        r.spawned(100);
+        r.spawned(100, 10 * S);
         assert!(!r.on_exit(555));
         assert!(!r.on_exit(100), "no exec of pid 100 was seen");
         assert_eq!(
             r.poll(10 * S + DEADLINE, quiet(10 * S + DEADLINE)),
             Some(Verdict::Missing)
         );
+    }
+
+    /// Nothing can be missing of a child that does not run yet, however long
+    /// that takes. The deadline begins when it does.
+    #[test]
+    fn a_spawn_that_is_held_up_is_no_verdict_on_the_sensor() {
+        let mut r = rounds();
+        r.begin(N1, 10 * S, QUIET);
+        for at in 11..100 {
+            assert_eq!(r.poll(at * S, quiet(at * S)), None, "{at} s");
+        }
+        assert!(r.in_flight() && !r.tamper());
+        r.spawned(100, 100 * S);
+        let due = 100 * S + DEADLINE;
+        assert_eq!(r.poll(due - MS, quiet(due - MS)), None);
+        assert_eq!(r.poll(due, quiet(due)), Some(Verdict::Missing));
+    }
+
+    /// Its exit cannot be missing while it runs; its exec can.
+    #[test]
+    fn a_child_that_has_not_ended_is_late() {
+        for (exec_seen, want) in [(true, Verdict::Late), (false, Verdict::Missing)] {
+            let mut r = rounds();
+            r.issue(N1, 100, 10 * S, QUIET);
+            if exec_seen {
+                r.on_exec(N1, 100, 10 * S + MS);
+            }
+            r.child_running(true);
+            let due = 10 * S + DEADLINE;
+            assert_eq!(
+                r.poll(due, quiet(due)),
+                Some(want),
+                "exec seen: {exec_seen}"
+            );
+        }
     }
 
     #[test]
@@ -827,33 +1194,91 @@ mod tests {
         assert_eq!(r.snapshot().missed, 1);
     }
 
-    #[test]
-    fn judged_after_an_oversleep_is_reissued_not_fired() {
-        let mut r = rounds();
-        r.issue(N1, 100, 10 * S, QUIET);
-        assert_eq!(
-            r.poll(
-                10 * S + DEADLINE + OVERSLEEP_NS + 1,
-                quiet(10 * S + DEADLINE + OVERSLEEP_NS + 1)
-            ),
-            Some(Verdict::Reissue)
-        );
-        assert!(!r.tamper());
-        assert_eq!(r.snapshot().missed, 0);
-        assert_eq!(r.poll(100 * S, quiet(100 * S)), None);
+    /// A round every 30 s from `first` on, for each of `kinds`: `l`, a loss
+    /// and no record; `s`, no record; `e`, no exit; `o`, both records; `b`,
+    /// both, behind a slow feed.
+    fn run(r: &mut Rounds, first: u64, kinds: &str) {
+        for (n, kind) in (first..).zip(kinds.chars()) {
+            let (start, pid) = (n * 30 * S, 100 + n as u32);
+            r.issue([n as u8; 12], pid, start, QUIET);
+            let end = start + DEADLINE;
+            if kind == 'b' {
+                assert_eq!(r.poll(end, behind(end, start)), None);
+            }
+            if matches!(kind, 'e' | 'o' | 'b') {
+                r.on_exec([n as u8; 12], pid, start + MS);
+            }
+            if matches!(kind, 'o' | 'b') {
+                r.on_exit(pid);
+            }
+            let noise = if kind == 'l' { moved(end) } else { quiet(end) };
+            assert!(r.poll(end, noise).is_some());
+        }
     }
 
+    /// The defect: one loss in the round after it took a raised alarm back.
     #[test]
-    fn a_reissue_keeps_the_previous_state() {
+    fn a_late_round_leaves_a_raised_alarm_up() {
+        for late in ["l", "llllllllllll", "b"] {
+            let mut r = rounds();
+            run(&mut r, 1, "s");
+            run(&mut r, 2, late);
+            assert_eq!(r.snapshot().state, "late");
+            assert!(r.tamper(), "{late}");
+            run(&mut r, 20, "o");
+            assert!(!r.tamper(), "{late}");
+        }
+    }
+
+    /// One loss a round, or one every other round where only the exits are
+    /// gone, raises no alarm for ever: the length of the run shows it.
+    #[test]
+    fn rounds_in_a_row_that_prove_nothing_are_counted() {
+        for (kinds, want) in [
+            ("llllllllllll", 12),
+            ("elelelelelel", 12),
+            ("ollo", 0),
+            ("lllb", 0),
+            ("ols", 2),
+        ] {
+            let mut r = rounds();
+            run(&mut r, 1, kinds);
+            assert_eq!(r.snapshot().unproven, want, "{kinds}");
+            assert_eq!(r.tamper(), kinds.contains('s'), "{kinds}");
+        }
+    }
+
+    /// After a suspend the child of the round still has to run, and gets the
+    /// whole deadline for it: two rounds without an exit in time were tamper.
+    #[test]
+    fn a_child_that_is_slow_after_a_suspend_is_not_missing() {
+        let mut r = rounds();
+        for (n, pid) in [(1, 100), (2, 101)] {
+            let start = n * 7_200 * S;
+            r.issue([n as u8; 12], pid, start, QUIET);
+            r.on_exec([n as u8; 12], pid, start + MS);
+            let awake = start + 3_600 * S;
+            let mut verdict = None;
+            for at in (awake..awake + 5 * S).step_by(S as usize) {
+                if at == awake + 3 * S {
+                    r.on_exit(pid);
+                }
+                verdict = verdict.or(r.poll(at, behind(at, at - S)));
+            }
+            assert!(matches!(verdict, Some(Verdict::Ok { .. })), "{verdict:?}");
+        }
+        assert_eq!(r.snapshot().exit_missing, 0);
+    }
+
+    /// The daemon stalled, and its first look came before the loss of the
+    /// round's record was counted.
+    #[test]
+    fn a_loss_counted_just_after_a_stall_makes_the_round_late() {
         let mut r = rounds();
         r.issue(N1, 100, 10 * S, QUIET);
-        r.poll(10 * S + DEADLINE, quiet(10 * S + DEADLINE));
-        r.issue(N2, 101, 40 * S, QUIET);
-        r.poll(
-            40 * S + DEADLINE + OVERSLEEP_NS + 1,
-            quiet(40 * S + DEADLINE + OVERSLEEP_NS + 1),
-        );
-        assert!(r.tamper());
+        assert_eq!(r.poll(60 * S, behind(60 * S, 10 * S)), None);
+        let verdict = (61..70).find_map(|at| r.poll(at * S, moved(at * S)));
+        assert_eq!(verdict, Some(Verdict::Late));
     }
 
     #[test]
@@ -890,16 +1315,55 @@ mod tests {
                 self.next_nonce += 1;
                 Ok([self.next_nonce; 12])
             }
-            fn spawn(&mut self, nonce: &Nonce) -> std::io::Result<u32> {
+            fn spawn(&mut self, nonce: &Nonce) -> std::io::Result<Option<u32>> {
                 if self.fail_spawn {
                     return Err(std::io::ErrorKind::PermissionDenied.into());
                 }
                 self.spawned.push(*nonce);
-                Ok(1000 + self.spawned.len() as u32)
+                Ok(Some(1000 + self.spawned.len() as u32))
+            }
+        }
+
+        /// A spawn that has not returned yet.
+        #[derive(Default)]
+        struct Held {
+            asked: u32,
+            returned: Option<std::io::Result<u32>>,
+        }
+
+        impl Launch for &mut Held {
+            fn nonce(&mut self) -> std::io::Result<Nonce> {
+                Ok(N1)
+            }
+            fn spawn(&mut self, _: &Nonce) -> std::io::Result<Option<u32>> {
+                self.asked += 1;
+                Ok(None)
+            }
+            fn spawned(&mut self) -> Option<std::io::Result<u32>> {
+                self.returned.take()
             }
         }
 
         const EVERY: u64 = 30 * S;
+
+        /// It is neither judged nor started a second time, and once it has
+        /// returned the round goes on.
+        #[test]
+        fn a_spawn_that_hangs_gets_no_second_one() {
+            let mut h = Held::default();
+            let mut c = Canary::new(Arc::new(Mutex::new(rounds())), &mut h, EVERY);
+            for at in 10..200 {
+                assert_eq!(c.tick(at * S, quiet(at * S)), None, "{at} s");
+            }
+            assert!(!c.rounds().lock().unwrap().tamper());
+            assert_eq!(c.launch.asked, 1);
+            c.launch.returned = Some(Ok(1001));
+            assert_eq!(c.tick(200 * S, quiet(200 * S)), None);
+            c.rounds().lock().unwrap().on_exec(N1, 1001, 200 * S + MS);
+            c.rounds().lock().unwrap().on_exit(1001);
+            let v = c.tick(201 * S, quiet(201 * S));
+            assert!(matches!(v, Some(Verdict::Ok { .. })), "{v:?}");
+        }
 
         fn canary(f: &mut Fake) -> Canary<&mut Fake> {
             Canary::new(Arc::new(Mutex::new(rounds())), f, EVERY)
@@ -940,13 +1404,19 @@ mod tests {
         }
 
         #[test]
-        fn an_overslept_round_is_reissued_at_once() {
+        fn an_overslept_round_goes_on() {
             let mut f = Fake::default();
             let mut c = canary(&mut f);
             c.tick(10 * S, quiet(10 * S));
-            assert_eq!(c.tick(60 * S, quiet(60 * S)), Some(Verdict::Reissue));
+            // The daemon's tick: the decoder is at the mark of the one before.
+            assert_eq!(c.tick(60 * S, behind(60 * S, 10 * S)), None);
+            for at in 61..65 {
+                assert_eq!(c.tick(at * S, behind(at * S, (at - 1) * S)), None);
+            }
+            let verdict = c.tick(65 * S, behind(65 * S, 65 * S));
+            assert_eq!(verdict, Some(Verdict::Missing));
             drop(c);
-            assert_eq!(f.spawned.len(), 2, "reissued on the same tick");
+            assert_eq!(f.spawned.len(), 2, "the next one on the same tick");
         }
 
         #[test]
@@ -1103,7 +1573,7 @@ mod tests {
                 10 * S + MS
             ));
             assert!(m.consume(&exit(100), 10 * S + 2 * MS));
-            r.lock().unwrap().spawned(100);
+            r.lock().unwrap().spawned(100, 10 * S + 2 * MS);
             assert_eq!(
                 r.lock()
                     .unwrap()

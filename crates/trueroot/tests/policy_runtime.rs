@@ -714,3 +714,41 @@ fn a_start_that_takes_long_keeps_the_heartbeat() {
     let st = rt.status().lock().unwrap().clone();
     assert_eq!(st.generation, 1, "{:?}", st.last_error);
 }
+
+/// Issue 1: every apply writes down the files it keyed, for `trueroot plan`,
+/// and those that had changed since the one before. A rejected policy does
+/// not.
+#[test]
+fn an_apply_writes_down_what_it_watches() {
+    use std::os::unix::fs::PermissionsExt;
+    use trueroot::watched::{FILE, Watched};
+    let t = tempfile::tempdir().unwrap();
+    let secret = t.path().join("secret");
+    fs::write(&secret, "s").unwrap();
+    let src = format!(
+        "version = 2\n[[object_class]]\nid = \"s\"\nhook = \"file_open\"\npaths = [{secret:?}]\n"
+    );
+    write(t.path(), ACTIVE, &src);
+    let (mut rt, _) = runtime(t.path());
+    rt.start();
+    let dir = policy_dir(t.path());
+    let first = Watched::read(&dir).expect("written by the apply");
+    assert!(first.changed.is_empty());
+    let mode = fs::metadata(dir.join(FILE)).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+
+    fs::write(t.path().join("new"), "n").unwrap();
+    fs::rename(t.path().join("new"), &secret).unwrap();
+    write(t.path(), "pending.toml", "nonsense");
+    rt.reload_pending();
+    assert_eq!(Watched::read(&dir).unwrap(), first, "a rejected policy");
+
+    write(t.path(), "pending.toml", &src);
+    rt.reload_pending();
+    let second = Watched::read(&dir).unwrap();
+    assert_eq!(second.known_since, first.applied_at);
+    let changed: Vec<_> = second.changed.iter().map(|c| c.path.as_str()).collect();
+    assert_eq!(changed, [secret.to_str().unwrap()]);
+    assert_eq!(second.changed[0].from, first.applied_at);
+    assert_eq!(second.changed[0].to, second.applied_at);
+}

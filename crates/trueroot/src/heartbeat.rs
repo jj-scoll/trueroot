@@ -17,15 +17,45 @@ use crate::clock::boottime_ns;
 /// and [`Beating`] during a stop.
 pub const INTERVAL: Duration = Duration::from_secs(1);
 
+/// When work that takes too long is reported: first `after` its start, then
+/// `every` so often.
+#[derive(Clone, Copy, Debug)]
+pub struct Overdue {
+    pub after: Duration,
+    pub every: Duration,
+}
+
+/// For the first policy load, whose time has no bound: it grows with the files
+/// on the host.
+pub const LOAD_OVERDUE: Overdue = Overdue {
+    after: Duration::from_secs(90),
+    every: Duration::from_secs(60),
+};
+
 /// Runs `work` with `beat` called every `interval` until it returns: for work
 /// before the main loop that can take longer than the kernel waits for a beat.
-pub fn beating<T>(interval: Duration, beat: impl Fn() + Send, work: impl FnOnce() -> T) -> T {
+/// `report` gets the time since the start whenever `overdue` says so. The
+/// beats go on: what is in force from before stays so.
+pub fn beating<T>(
+    interval: Duration,
+    beat: impl Fn() + Send,
+    overdue: Overdue,
+    report: impl Fn(Duration) + Send,
+    work: impl FnOnce() -> T,
+) -> T {
     thread::scope(|s| {
         // Dropped when `work` returns or panics, which ends the thread.
         let (_working, done) = channel::<()>();
         s.spawn(move || {
+            let begun = Instant::now();
+            let mut next = overdue.after;
             while done.recv_timeout(interval) == Err(RecvTimeoutError::Timeout) {
                 beat();
+                let since = begun.elapsed();
+                if since >= next {
+                    report(since);
+                    next = since + overdue.every;
+                }
             }
         });
         work()
@@ -170,7 +200,15 @@ mod tests {
             beats.fetch_add(1, Ordering::Relaxed);
         };
         let start = Instant::now();
-        let seen = beating(Duration::from_millis(1), beat, || {
+        let reports = AtomicU32::new(0);
+        let overdue = Overdue {
+            after: LONG,
+            every: LONG,
+        };
+        let report = |_| {
+            reports.fetch_add(1, Ordering::Relaxed);
+        };
+        let seen = beating(Duration::from_millis(1), beat, overdue, report, || {
             while count() < 3 && start.elapsed() < Duration::from_secs(10) {
                 thread::sleep(Duration::from_millis(1));
             }
@@ -180,5 +218,39 @@ mod tests {
         let after = count();
         thread::sleep(Duration::from_millis(20));
         assert_eq!(count(), after, "still beating");
+        assert_eq!(reports.into_inner(), 0, "reported before it was overdue");
+    }
+
+    /// Work that hangs, such as a first policy load, is reported again and
+    /// again, and the beats go on meanwhile.
+    #[test]
+    fn work_that_hangs_is_reported_and_goes_on_beating() {
+        let overdue = Overdue {
+            after: 20 * EVERY,
+            every: 4 * EVERY,
+        };
+        let beats = AtomicU32::new(0);
+        let beat = || {
+            beats.fetch_add(1, Ordering::Relaxed);
+        };
+        let reports = Mutex::new(Vec::new());
+        let report = |since| {
+            let beats = beats.load(Ordering::Relaxed);
+            reports.lock().unwrap().push((since, beats));
+        };
+        let start = Instant::now();
+        let hung = || {
+            while reports.lock().unwrap().len() < 3 && start.elapsed() < Duration::from_secs(10) {
+                thread::sleep(EVERY);
+            }
+        };
+        beating(EVERY, beat, overdue, report, hung);
+        let reports = reports.into_inner().unwrap();
+        assert!(reports.len() >= 3, "{reports:?}");
+        assert!(reports[0].0 >= overdue.after, "{reports:?}");
+        for two in reports.windows(2) {
+            assert!(two[1].0 >= two[0].0 + overdue.every, "{reports:?}");
+            assert!(two[1].1 > two[0].1, "no beats between: {reports:?}");
+        }
     }
 }

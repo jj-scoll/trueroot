@@ -1044,7 +1044,7 @@ impl Worker {
         if let Some(id) = alert {
             let dir = self.cfg.run_dir.join("fim");
             // SAFETY: geteuid(2) cannot fail.
-            let r = secure::ensure_dir(&dir, unsafe { libc::geteuid() })
+            let r = secure::ensure_unlisted_dir(&dir, unsafe { libc::geteuid() })
                 .and_then(|()| fs::write(dir.join(ALERT), format!("{id}\n")));
             if let Err(e) = r {
                 log::error!("fim: touching {}: {e}", dir.join(ALERT).display());

@@ -11,18 +11,21 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, ensure};
 use aya::sys::{Stats, enable_stats};
-use trueroot_common::maps;
+use trueroot_common::net::{EGRESS_RULES_MAX, EgressRule};
+use trueroot_common::{maps, mode, tags as tag};
 use trueroot_events::{ArgvSource, Effective, Event, ObjectState};
 
-use super::coverage::{coverage, is_coverage};
+use super::coverage::{coverage, is_coverage, recovers};
 use super::lineage::{
     AGENT, EV, LT_NPM, command, copy_exe, entity, exec_by_pid, in_chain, install_fixtures, show,
     tags,
 };
-use super::loader::{READY, fresh, start_ready};
+use super::loader::{READY, fresh, settle, start_ready};
+use super::net_egress::{Acceptor, acceptor, set, write_egress};
 use super::policy::{
     LT_PMSH, apply, begin_with, effective, file_path, is_policy, remove_dir, rule_id, sh_in, write,
 };
+use super::response::stored_lineage;
 use super::seed::{recording, remove_cgroup, slot, until_recording};
 use super::{LEGS, Scenario, T1_LEGS, T2_LEGS};
 use crate::bench::arms::alive;
@@ -30,7 +33,9 @@ use crate::bench::workloads::net_storm::{ns_per_run, read_stats_of};
 use crate::ctx::{Ctx, DaemonGuard};
 
 mod daemon;
+mod fakes;
 pub mod gaps;
+pub mod opener;
 pub(super) use daemon::Cover;
 
 /// Where the by-id guard is tested over restarts: every T2 leg but NixOS, as
@@ -80,6 +85,11 @@ pub const SCENARIOS: &[Scenario] = &[
         name: "foreign_code_voids_an_exception",
         distros: &[],
         run: foreign_code_voids_an_exception,
+    },
+    Scenario {
+        name: "child_of_a_skipped_fork_keeps_its_rules",
+        distros: &["fedora", "ubuntu2604"],
+        run: child_of_a_skipped_fork_keeps_its_rules,
     },
     Scenario {
         name: "g3_new_key_covered",
@@ -306,6 +316,11 @@ pub const SCENARIOS: &[Scenario] = &[
         name: "kernel_sent_signal_refused",
         distros: T2_LEGS,
         run: daemon::kernel_sent_signal_refused,
+    },
+    Scenario {
+        name: "selfprot_covers_a_scan_worker",
+        distros: T2_LEGS,
+        run: daemon::selfprot_covers_a_scan_worker,
     },
     Scenario {
         name: "daemon_cgroup_guarded",
@@ -641,7 +656,7 @@ fn w1_open_cost_reported(ctx: &Ctx) -> Result<()> {
 /// The tree the G3/G4 classes name. Not under the policy scenarios' work
 /// directory: `begin` removes that one.
 const W: &str = "/var/tmp/trueroot-w1";
-const VMTEST: &str = "/usr/local/bin/trueroot-vmtest";
+pub(super) const VMTEST: &str = "/usr/local/bin/trueroot-vmtest";
 /// A copy of `head` on the fixture tmpfs: an enforce rule refuses an
 /// `except_openers` executable on btrfs (Fedora's root). Named `head`:
 /// nixpkgs coreutils is one multicall binary that dispatches on argv[0]
@@ -737,8 +752,8 @@ fn w1_begin(ctx: &Ctx, mode: &str, args: &[&str]) -> Result<DaemonGuard> {
     )
 }
 
-/// [`w1_begin`] with the config and the whole policy given.
-fn w1_begin_with(ctx: &Ctx, cfg: &str, policy: &str, args: &[&str]) -> Result<DaemonGuard> {
+/// What is in [`W`] before the daemon starts, and the excepted opener.
+fn w1_files() -> Result<()> {
     remove_dir(W)?;
     for dir in ["cred", "open", "guard", "out", "home", "aud"] {
         fs::create_dir_all(w(dir)).with_context(|| format!("creating {dir}"))?;
@@ -747,7 +762,12 @@ fn w1_begin_with(ctx: &Ctx, cfg: &str, policy: &str, args: &[&str]) -> Result<Da
     write(&w("out/fe22"), "x\n")?;
     write(&w("home/.bashrc"), "# rc\n")?;
     install_fixtures()?;
-    copy_exe("/usr/bin/head", LT_HEAD, 0o755)?;
+    copy_exe("/usr/bin/head", LT_HEAD, 0o755)
+}
+
+/// [`w1_begin`] with the config and the whole policy given.
+fn w1_begin_with(ctx: &Ctx, cfg: &str, policy: &str, args: &[&str]) -> Result<DaemonGuard> {
+    w1_files()?;
     let d = begin_with(ctx, cfg, Some(policy), args)?;
     for file in [
         "guard/f1",
@@ -1160,6 +1180,20 @@ fn w1_events(ctx: &Ctx) -> Vec<Event> {
 /// excepts beside [`LT_HEAD`]: a program that forks and execs.
 const LT_SH: &str = "/run/lt-pm/opener/sh";
 
+/// The guest's `libm`, by where [`LT_HEAD`] has its `libc` from.
+fn libm() -> Result<std::path::PathBuf> {
+    let maps = std::process::Command::new(LT_HEAD)
+        .args(["-n", "500", "/proc/self/maps"])
+        .output()?;
+    let maps = String::from_utf8_lossy(&maps.stdout).into_owned();
+    let libc = maps
+        .lines()
+        .filter_map(|l| Some(std::path::Path::new(l.get(l.find('/')?..)?)))
+        .find(|p| p.file_name().is_some_and(|n| n == "libc.so.6"))
+        .with_context(|| format!("no libc.so.6 in\n{maps}"))?;
+    Ok(libc.with_file_name("libm.so.6"))
+}
+
 /// `except_openers` trusts a program, not what somebody loads into it. An
 /// open by an excepted program is let through and is on record as excepted;
 /// once the process mapped code from a file that not only root can write,
@@ -1177,16 +1211,7 @@ fn foreign_code_voids_an_exception(ctx: &Ctx) -> Result<()> {
     copy_exe("/bin/sh", LT_SH, 0o755)?;
     let d = w1_begin_with(ctx, "enforce_enabled = true\n", &policy, &[])?;
 
-    let maps = std::process::Command::new(LT_HEAD)
-        .args(["-n", "500", "/proc/self/maps"])
-        .output()?;
-    let maps = String::from_utf8_lossy(&maps.stdout).into_owned();
-    let libm = maps
-        .lines()
-        .filter_map(|l| Some(std::path::Path::new(l.get(l.find('/')?..)?)))
-        .find(|p| p.file_name().is_some_and(|n| n == "libc.so.6"))
-        .with_context(|| format!("no libc.so.6 in\n{maps}"))?
-        .with_file_name("libm.so.6");
+    let libm = libm()?;
     let library = |name: &str, uid: u32, mode: u32| -> Result<String> {
         let to = w(name);
         fs::copy(&libm, &to).with_context(|| format!("copying {}", libm.display()))?;
@@ -1262,6 +1287,118 @@ fn foreign_code_voids_an_exception(ctx: &Ctx) -> Result<()> {
     }
     w1_end(d)?;
     ensure!(failed.is_empty(), "did not hold: {failed:?}");
+    Ok(())
+}
+
+/// A copy of this program that [`fork_try_begin`] excepts, for `helper
+/// fork-try`.
+const LT_FORK_TRY: &str = "/run/lt-pm/opener/fork-try";
+
+/// What one `helper fork-try` under an agent came to: errnos, 0 for what was
+/// let through.
+#[derive(Debug, PartialEq, Eq)]
+struct ForkTry {
+    /// The child, which never execs, has the AGENT tag in its task storage.
+    tagged: bool,
+    connect: i32,
+    open: i32,
+    parent_open: i32,
+}
+
+/// A daemon that refuses agents every connect, and the read of `cred/key` to
+/// all but [`LT_FORK_TRY`]; the port something listens on; and a library that
+/// a user can write.
+fn fork_try_begin(ctx: &Ctx, args: &[&str]) -> Result<(DaemonGuard, Acceptor, String)> {
+    use std::os::unix::fs::chown;
+    install_fixtures()?;
+    copy_exe(VMTEST, LT_FORK_TRY, 0o755)?;
+    let policy = W1_POLICY.replace("MODE", "enforce").replace(
+        "except_openers = [\"/run/lt-pm/opener/head\"]",
+        &format!("except_openers = [\"{LT_FORK_TRY}\"]"),
+    );
+    let d = w1_begin_with(ctx, "enforce_enabled = true\n", &policy, args)?;
+    let a = acceptor()?;
+    // Nothing the scenario connects to is in the one set of the rule.
+    let deny = EgressRule {
+        tag_mask: tag::AGENT,
+        mode: mode::ENFORCE,
+        rule_idx: EGRESS_RULES_MAX as u32 - 1,
+        set_mask: 1,
+    };
+    write_egress(&[deny], &[set(&[], &["127.0.0.99"], None)?])?;
+    let library = w("users.so");
+    copy_exe("/bin/true", &library, 0o755)?;
+    chown(&library, Some(1000), Some(1000))?;
+    Ok((d, a, library))
+}
+
+/// Runs `helper fork-try` under an agent, with `cmd` changed by `with`.
+fn fork_try(
+    port: u16,
+    library: &str,
+    with: impl FnOnce(&mut std::process::Command),
+) -> Result<ForkTry> {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    let script = format!(
+        "exec {LT_FORK_TRY} helper fork-try 127.0.0.1:{port} {} {library}",
+        w("cred/key")
+    );
+    let mut cmd = command(&[AGENT, "-c", &script]);
+    with(&mut cmd);
+    let mut parent = cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
+    let mut line = String::new();
+    BufReader::new(parent.stdout.take().context("stdout")?).read_line(&mut line)?;
+    let said: Vec<i32> = line
+        .split_whitespace()
+        .filter_map(|n| n.parse().ok())
+        .collect();
+    let [child, connect, open, parent_open] = said[..] else {
+        anyhow::bail!("fork-try said {line:?}");
+    };
+    let stored = stored_lineage(child.cast_unsigned())?;
+    drop(parent.stdin.take());
+    parent.wait()?;
+    Ok(ForkTry {
+        tagged: stored.is_some_and(|l| l.tags & tag::AGENT != 0),
+        connect,
+        open,
+        parent_open,
+    })
+}
+
+/// The fork program is not attached (`--test-no-fork-program`), standing in
+/// for a kernel that skips it, as those that run tracepoint programs
+/// preemptibly can. The child of an agent, which never execs, is refused the
+/// connect that an agent is refused.
+///
+/// Nor may it do the read that its parent is refused for running foreign code,
+/// although its program is excepted: without the fork program it has no record
+/// of its start, and no exception counts for a process without one.
+fn child_of_a_skipped_fork_keeps_its_rules(ctx: &Ctx) -> Result<()> {
+    let mut failed = Vec::new();
+    for args in [&[][..], &["--test-no-fork-program"][..]] {
+        let (d, a, library) = fork_try_begin(ctx, args)?;
+        // Below T2 a file rule reports and refuses nothing.
+        let file = if ctx.status_json()?["tier"] == "T2" {
+            EACCES
+        } else {
+            0
+        };
+        let want = ForkTry {
+            tagged: true,
+            connect: libc::EPERM,
+            open: file,
+            parent_open: file,
+        };
+        let got = fork_try(a.port, &library, |_| {})?;
+        println!("{args:?}: {got:?}");
+        if got != want {
+            failed.push(format!("{args:?}: {got:?}, want {want:?}"));
+        }
+        w1_end(d)?;
+    }
+    ensure!(failed.is_empty(), "{failed:#?}");
     Ok(())
 }
 
@@ -3584,7 +3721,7 @@ pub(super) fn helper_in(shell: &str, args: &str) -> Result<(u32, String)> {
 }
 
 /// `helper fsop` from `shell` on absolute paths: (shell pid, errno).
-fn fsop_abs(shell: &str, op: &str, a: &str, b: &str) -> Result<(u32, i32)> {
+pub(super) fn fsop_abs(shell: &str, op: &str, a: &str, b: &str) -> Result<(u32, i32)> {
     let (pid, code, _) = sh_in(
         shell,
         &format!("{VMTEST} helper fsop {op} {a} {b}; exit $?"),
@@ -4208,7 +4345,7 @@ fn own_ids_in_reach(ctx: &Ctx, at: &str) -> Result<Vec<String>> {
 }
 
 /// The keys of the pinned `SELF_IDS`.
-fn self_id_rows() -> Result<std::collections::BTreeSet<trueroot_common::SelfId>> {
+pub(super) fn self_id_rows() -> Result<std::collections::BTreeSet<trueroot_common::SelfId>> {
     use aya::maps::{HashMap, Map, MapData};
     use trueroot_common::SelfId;
     let pin = super::loader::maps_dir().join(trueroot_common::maps::SELF_IDS);
@@ -4217,11 +4354,35 @@ fn self_id_rows() -> Result<std::collections::BTreeSet<trueroot_common::SelfId>>
     Ok(map.keys().collect::<std::result::Result<_, _>>()?)
 }
 
+/// The most rows `SELF_IDS` was seen to have while `body` ran. It looks all
+/// the time, but a peak between two looks is not seen.
+fn most_self_id_rows<T>(body: impl FnOnce() -> Result<T>) -> Result<(T, usize)> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let done = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        let look = s.spawn(|| {
+            let mut most = 0;
+            while !done.load(Ordering::Relaxed) {
+                most = most.max(self_id_rows().map_or(0, |r| r.len()));
+            }
+            most
+        });
+        let got = body();
+        done.store(true, Ordering::Relaxed);
+        let most = look.join().expect("the thread that looks");
+        Ok((got?, most))
+    })
+}
+
 /// The same after a rollback: this build with the server profile, then the
-/// earlier release twice. 0.1.0-rc.3 inserts its rows before it deletes this
-/// build's, so both must fit in `SELF_IDS` at once
-/// (`a_rollback_to_rc3_fits_in_self_ids_for_every_profile_and_distro` counts
-/// them on the host).
+/// earlier release twice, whose rows must fit in `SELF_IDS` beside the ones
+/// this build left (`rc4_and_this_version_fit_in_self_ids_in_turn` counts them
+/// on the host). 0.1.0-rc.4 is the oldest version this holds for.
+///
+/// Then the upgrade back, without a reboot. The earlier release has a
+/// `RECOVER_WORK` of another size, or does not know the map and did not guard
+/// it, so what is in it by then is not this build's: it must make a new one,
+/// and keep that at a restart.
 fn selfprot_own_ids_over_rollback(ctx: &Ctx) -> Result<()> {
     use super::server_profile::{clean, install_packs};
     let (prev, earlier, this) = super::loader::earlier_release(ctx)?;
@@ -4236,14 +4397,12 @@ fn selfprot_own_ids_over_rollback(ctx: &Ctx) -> Result<()> {
         d.sigterm_and_wait(std::time::Duration::from_secs(20))?;
         // The starts would count as boots that never confirmed.
         super::loader::remove_file_if_present(boot_assess)?;
-        let before = self_id_rows()?;
-        d = start_ready(&prev, &cfg, &[])?.0;
-        let after = self_id_rows()?;
+        let before = self_id_rows()?.len();
+        let (started, most) = most_self_id_rows(|| start_ready(&prev, &cfg, &[]))?;
+        d = started.0;
         println!(
-            "rollback start {start}: {} rows before, {} after, {} at once",
-            before.len(),
-            after.len(),
-            before.union(&after).count()
+            "rollback start {start}: {before} rows before, {} after, at most {most} seen",
+            self_id_rows()?.len()
         );
         failed.extend(own_ids_in_reach(&prev, &format!("rollback start {start}"))?);
     }
@@ -4251,6 +4410,50 @@ fn selfprot_own_ids_over_rollback(ctx: &Ctx) -> Result<()> {
         failed.is_empty(),
         "a tagged process reached the daemon's own objects by id: {failed:?}"
     );
+
+    let pin = super::loader::maps_dir().join(maps::RECOVER_WORK);
+    let id = pinned_map_id(&pin)?;
+    let row = trueroot_common::SelfId {
+        kind: trueroot_common::self_kind::MAP,
+        id,
+    };
+    let guarded = self_id_rows()?.contains(&row);
+    println!("{earlier} guards RECOVER_WORK: {guarded}");
+    d.sigterm_and_wait(std::time::Duration::from_secs(20))?;
+    let marked = || -> Result<bool> {
+        let cpus = recover_work()?.get(&0, 0)?;
+        Ok(cpus.iter().any(|w| w.windows(16).any(|b| b == [MARK; 16])))
+    };
+    // One it guards has that release's size, which `recover_work` refuses.
+    if !guarded {
+        let mut work = recover_work()?;
+        let cpus = work.get(&0, 0)?.len();
+        work.set(0, vec![[MARK; WORK_BYTES]; cpus].try_into()?, 0)?;
+        ensure!(marked()?, "RECOVER_WORK does not hold what was written");
+    }
+
+    super::loader::remove_file_if_present(boot_assess)?;
+    let before = self_id_rows()?.len();
+    let (started, most) = most_self_id_rows(|| start_ready(ctx, &cfg, &[]))?;
+    d = started.0;
+    println!(
+        "upgrade back: {before} rows before, {} after, at most {most} seen",
+        self_id_rows()?.len()
+    );
+    let failed = own_ids_in_reach(ctx, "upgrade back")?;
+    ensure!(failed.is_empty(), "after the upgrade back: {failed:?}");
+    let (new, still) = (pinned_map_id(&pin)?, marked()?);
+    println!("upgrade back: RECOVER_WORK {id} -> {new}; what was written is in it: {still}");
+    ensure!(
+        new != id && !still,
+        "this build took the RECOVER_WORK that {earlier} left"
+    );
+    d.sigterm_and_wait(std::time::Duration::from_secs(20))?;
+    super::loader::remove_file_if_present(boot_assess)?;
+    d = start_ready(ctx, &cfg, &[])?.0;
+    let kept = pinned_map_id(&pin)?;
+    println!("restart: RECOVER_WORK {new} -> {kept}");
+    ensure!(kept == new, "a restart replaced a guarded RECOVER_WORK");
     sp_end(d)?;
     clean()
 }
@@ -4272,12 +4475,73 @@ fn held_ids(pid: u32, key: &str) -> Result<Vec<u32>> {
     Ok(out.into_iter().collect())
 }
 
+/// One of a starting daemon's new BPF objects.
+struct NewObject {
+    /// `link`, `prog` or `map`.
+    what: &'static str,
+    id: u32,
+    /// The program's name, for a link too; the map's.
+    name: String,
+    /// Whether a tagged process got an fd of it by id.
+    got: bool,
+}
+
+/// The program that marks foreign code. It is attached before seeding, as the
+/// core group is, but guarded by id only once every hook is attached, as the
+/// programs of the later groups are (`attach_core` in the loader, and
+/// `docs/limitations.md`). Its link is guarded at once.
+const MARKS_PROGRAM: &str = "trueroot_fcode";
+
+/// Those of `new` that a tagged process got and must not get while the daemon
+/// seeds: all but the program [`MARKS_PROGRAM`], of which there must be one.
+fn open_while_seeding(new: &[NewObject]) -> Result<Vec<String>> {
+    let marks = |o: &&NewObject| o.what == "prog" && o.name == MARKS_PROGRAM;
+    let n = new.iter().filter(marks).count();
+    ensure!(
+        n == 1,
+        "the daemon holds {n} programs {MARKS_PROGRAM}, not one"
+    );
+    Ok(new
+        .iter()
+        .filter(|o| o.got && !marks(o))
+        .map(|o| format!("{} {}", o.what, o.name))
+        .collect())
+}
+
+/// The links and programs daemon `pid` holds, with the names of the programs.
+fn new_objects(pid: u32) -> Result<Vec<NewObject>> {
+    let names: std::collections::BTreeMap<u32, String> = aya::programs::loaded_programs()
+        .filter_map(Result::ok)
+        .map(|p| (p.id(), String::from_utf8_lossy(p.name()).into_owned()))
+        .collect();
+    let programs: std::collections::BTreeMap<u32, u32> = aya::programs::loaded_links()
+        .filter_map(Result::ok)
+        .map(|l| (l.id(), l.program_id()))
+        .collect();
+    let object = |what, id, program: Option<&u32>| NewObject {
+        what,
+        id,
+        name: program
+            .and_then(|p| names.get(p))
+            .map_or_else(|| format!("without a name, id {id}"), String::clone),
+        got: false,
+    };
+    let links = held_ids(pid, "link_id:")?;
+    let progs = held_ids(pid, "prog_id:")?;
+    Ok(links
+        .iter()
+        .map(|id| object("link", *id, programs.get(id)))
+        .chain(progs.iter().map(|id| object("prog", *id, Some(id))))
+        .collect())
+}
+
 /// A restarted daemon's new objects are out of a tagged lineage's reach by id
 /// from the moment they exist, not only once all hooks are attached: the
 /// programs of the daemon before it go on refusing, and need the ids. While
-/// it seeds, slowed down, those are the links and programs of the core group
-/// and a map that did not fit any more (another ring size makes a new
-/// `EVENTS`); after that, the links as they come.
+/// it seeds, slowed down, those are the links of the hooks attached so far, the
+/// programs of the core group and a map that did not fit any more (another ring
+/// size makes a new `EVENTS`), but not [`MARKS_PROGRAM`]; after that, the links
+/// as they come.
 fn selfprot_new_objects_while_seeding(ctx: &Ctx) -> Result<()> {
     const CFG: &str = "enforce_enabled = true\n";
     let events = std::path::Path::new(crate::ctx::PIN_ROOT)
@@ -4299,22 +4563,29 @@ fn selfprot_new_objects_while_seeding(ctx: &Ctx) -> Result<()> {
         slow.limit()?;
         let new_events = events()?;
         ensure!(new_events != old_events, "EVENTS was not replaced");
-        let new = [
-            ("link", held_ids(d.pid(), "link_id:")?),
-            ("prog", held_ids(d.pid(), "prog_id:")?),
-            ("map", vec![new_events]),
-        ];
+        let mut new = new_objects(d.pid())?;
+        new.push(NewObject {
+            what: "map",
+            id: new_events,
+            name: maps::EVENTS.to_string(),
+            got: false,
+        });
         let mut lines = Vec::new();
-        let mut open = Vec::new();
-        for (what, ids) in &new {
+        for what in ["link", "prog", "map"] {
+            let of = new.iter_mut().filter(|o| o.what == what);
+            let mut of: Vec<&mut NewObject> = of.collect();
+            let ids: Vec<u32> = of.iter().map(|o| o.id).collect();
             ensure!(!ids.is_empty(), "the daemon holds no {what}");
-            let (_, all) = got_by_id("/bin/sh", what, ids)?;
-            ensure!(all == *ids, "untagged: {what} {all:?} of {ids:?}");
-            let (_, got) = got_by_id(AGENT, what, ids)?;
-            lines.push(format!("{} of {} new {what}s", got.len(), ids.len()));
-            if !got.is_empty() {
-                open.push(format!("seeding: {what}"));
+            let (_, all) = got_by_id("/bin/sh", what, &ids)?;
+            ensure!(all == ids, "untagged: {what} {all:?} of {ids:?}");
+            let (_, got) = got_by_id(AGENT, what, &ids)?;
+            for o in &mut of {
+                o.got = got.contains(&o.id);
             }
+            let names = of.iter().filter(|o| o.got).map(|o| o.name.as_str());
+            let names: Vec<&str> = names.collect();
+            let (n, all) = (names.len(), ids.len());
+            lines.push(format!("{n} of {all} new {what}s {names:?}"));
         }
         // The guard works and the shell is tagged: the old ids are refused.
         let (_, got) = got_by_id(AGENT, "link", &old_links)?;
@@ -4323,13 +4594,20 @@ fn selfprot_new_objects_while_seeding(ctx: &Ctx) -> Result<()> {
         println!("{others} more processes, seeding {seeding}: tagged got {lines:?}");
         slow.free()?;
         if seeding {
-            failed.extend(open);
+            let open = open_while_seeding(&new)?;
+            failed.extend(open.iter().map(|o| format!("seeding: {o}")));
             let began = Instant::now();
             let (mut looks, mut most) = (0, 0);
+            let mut names = std::collections::BTreeSet::new();
             loop {
                 let ids = held_ids(d.pid(), "link_id:")?;
                 let (_, got) = got_by_id(AGENT, "link", &ids)?;
                 (looks, most) = (looks + 1, most.max(got.len()));
+                if !got.is_empty() {
+                    let held = new_objects(d.pid())?.into_iter();
+                    let open = held.filter(|o| o.what == "link" && got.contains(&o.id));
+                    names.extend(open.map(|o| o.name));
+                }
                 let up = ctx.status_json().is_ok_and(|s| s["pid"] == d.pid());
                 if up {
                     break;
@@ -4340,8 +4618,8 @@ fn selfprot_new_objects_while_seeding(ctx: &Ctx) -> Result<()> {
                 );
             }
             println!(
-                "until the daemon was up, {:?}: tagged got at most {most} new links, \
-                 {looks} looks",
+                "until the daemon was up, {:?}: tagged got at most {most} new links \
+                 {names:?}, {looks} looks",
                 began.elapsed()
             );
             if most > 0 {
@@ -4357,7 +4635,7 @@ fn selfprot_new_objects_while_seeding(ctx: &Ctx) -> Result<()> {
     sp_status(ctx, "enforce")?;
     for what in ["prog", "link"] {
         let (_, open, n) = opened_by_id(AGENT, what)?;
-        ensure!(open.is_empty(), "once up: {} of {n} {what}s", open.len());
+        ensure!(open.is_empty(), "once up, of {n} {what}s: {open:?}");
     }
     sp_end(d)?;
     slow.remove()?;
@@ -4367,6 +4645,18 @@ fn selfprot_new_objects_while_seeding(ctx: &Ctx) -> Result<()> {
         "a tagged process got the daemon's new objects by id: {failed:?}"
     );
     Ok(())
+}
+
+/// What [`selfprot_own_ids_over_rollback`] fills `RECOVER_WORK` with.
+const MARK: u8 = 0xa5;
+/// The value size of `RECOVER_WORK`; aya refuses another one.
+pub(super) const WORK_BYTES: usize = 6160;
+
+/// The pinned `RECOVER_WORK`.
+fn recover_work() -> Result<aya::maps::PerCpuArray<aya::maps::MapData, [u8; WORK_BYTES]>> {
+    use aya::maps::{Map, MapData};
+    let pin = super::loader::maps_dir().join(maps::RECOVER_WORK);
+    Ok(Map::PerCpuArray(MapData::from_pin(pin)?).try_into()?)
 }
 
 /// G-18..G-22 by use: a tagged lineage is refused every route to the daemon
@@ -5001,18 +5291,18 @@ suffix_only = true
 
 /// The kernel's preemption mode, set to `full` where it can be chosen at
 /// run time and put back on drop.
-struct FullPreemption(Option<String>);
+pub(super) struct FullPreemption(Option<String>);
 
 impl FullPreemption {
     const FILE: &str = "/sys/kernel/debug/sched/preempt";
 
     /// The mode in parentheses: `none voluntary (full)`.
-    fn mode() -> Option<String> {
+    pub(super) fn mode() -> Option<String> {
         let all = fs::read_to_string(Self::FILE).ok()?;
         Some(all.split_once('(')?.1.split_once(')')?.0.to_string())
     }
 
-    fn set() -> Self {
+    pub(super) fn set() -> Self {
         let before = Self::mode();
         if before.is_some()
             && let Err(e) = fs::write(Self::FILE, "full")
@@ -5582,7 +5872,74 @@ fn restart_enforces_while_it_seeds_slowly(ctx: &Ctx) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::super::{NIXOS, T2_LEGS};
-    use super::{DEFAULT_CLASSES, OWN_IDS_LEGS, SHIPPED_POLICY, cpu_flag};
+    use super::{
+        DEFAULT_CLASSES, MARKS_PROGRAM, NewObject, OWN_IDS_LEGS, SHIPPED_POLICY, cpu_flag,
+        open_while_seeding,
+    };
+
+    /// What [`open_while_seeding`] says of these objects; `got` are those a
+    /// tagged process got.
+    fn open(held: &[(&'static str, &str)], got: &[(&str, &str)]) -> Result<Vec<String>, String> {
+        let new: Vec<NewObject> = (1..)
+            .zip(held)
+            .map(|(id, &(what, name))| NewObject {
+                what,
+                id,
+                name: name.to_string(),
+                got: got.contains(&(what, name)),
+            })
+            .collect();
+        open_while_seeding(&new).map_err(|e| e.to_string())
+    }
+
+    /// A daemon while it seeds: the marking program's hook and one core hook.
+    const SEEDING: [(&str, &str); 5] = [
+        ("link", MARKS_PROGRAM),
+        ("link", "trueroot_exec"),
+        ("prog", MARKS_PROGRAM),
+        ("prog", "trueroot_exec"),
+        ("map", "EVENTS"),
+    ];
+
+    /// The marking program may be open, and need not be.
+    #[test]
+    fn the_marking_program_may_be_open_while_seeding() {
+        assert_eq!(open(&SEEDING, &[("prog", MARKS_PROGRAM)]), Ok(vec![]));
+        assert_eq!(open(&SEEDING, &[]), Ok(vec![]));
+    }
+
+    /// Everything else is named, the link of the marking program too, and also
+    /// beside the marking program.
+    #[test]
+    fn no_other_object_may_be_open_while_seeding() {
+        for other in SEEDING {
+            if other == ("prog", MARKS_PROGRAM) {
+                continue;
+            }
+            let want = Ok(vec![format!("{} {}", other.0, other.1)]);
+            assert_eq!(open(&SEEDING, &[other]), want);
+            assert_eq!(open(&SEEDING, &[("prog", MARKS_PROGRAM), other]), want);
+        }
+        // A name that only begins like it.
+        let mut held = SEEDING.to_vec();
+        held.push(("prog", "trueroot_fcodef"));
+        let want = Ok(vec!["prog trueroot_fcodef".to_string()]);
+        assert_eq!(open(&held, &[("prog", "trueroot_fcodef")]), want);
+    }
+
+    /// With none of the name, or two, nothing says which program is meant.
+    #[test]
+    fn there_is_one_marking_program_while_seeding() {
+        let without: Vec<_> = SEEDING.into_iter().filter(|o| *o != SEEDING[2]).collect();
+        let mut twice = SEEDING.to_vec();
+        twice.push(SEEDING[2]);
+        for (held, n) in [(without, 0), (twice, 2)] {
+            for got in [vec![], vec![("prog", MARKS_PROGRAM)]] {
+                let e = open(&held, &got).unwrap_err();
+                assert!(e.contains(&format!("{n} programs {MARKS_PROGRAM}")), "{e}");
+            }
+        }
+    }
 
     /// A new T2 leg gets the restart and rollback scenarios too.
     #[test]

@@ -411,13 +411,7 @@ impl Ctx {
     }
 
     fn spawn_daemon(&self, cfg: &str, extra: &[&str], stderr: Stdio) -> DaemonGuard {
-        write_file(&self.config_path, &without_fim(cfg))
-            .unwrap_or_else(|e| panic!("writing {}: {e}", self.config_path.display()));
-        let old = ecs_files(&self.ecs_dir)
-            .unwrap_or_else(|e| panic!("listing {}: {e}", self.ecs_dir.display()));
-        for f in old {
-            fs::remove_file(&f).unwrap_or_else(|e| panic!("removing {}: {e}", f.display()));
-        }
+        self.prepare_daemon(cfg);
         let child = Command::new(&self.bin)
             .args(&self.daemon_args)
             .args(extra)
@@ -440,6 +434,18 @@ impl Ctx {
         DaemonGuard {
             pid,
             child: Some(child),
+        }
+    }
+
+    /// What [`Ctx::start_daemon`] does before the spawn, for a daemon that
+    /// something else starts.
+    pub fn prepare_daemon(&self, cfg: &str) {
+        write_file(&self.config_path, &without_fim(cfg))
+            .unwrap_or_else(|e| panic!("writing {}: {e}", self.config_path.display()));
+        let old = ecs_files(&self.ecs_dir)
+            .unwrap_or_else(|e| panic!("listing {}: {e}", self.ecs_dir.display()));
+        for f in old {
+            fs::remove_file(&f).unwrap_or_else(|e| panic!("removing {}: {e}", f.display()));
         }
     }
 

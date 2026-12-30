@@ -139,13 +139,13 @@ pub fn lsm_has_bpf(lsm: &str) -> bool {
 }
 
 /// The `N passed, M failed` counts from the guest's
-/// `vmtest <distro>: N passed, M failed` summary line.
+/// `vmtest <distro>: N passed, M failed[, K skipped]` summary line.
 pub fn parse_counts(output: &str) -> Option<(u32, u32)> {
     output.lines().rev().find_map(|l| {
         let rest = l.strip_prefix("vmtest ")?;
         let (_, counts) = rest.split_once(": ")?;
         let (p, f) = counts.split_once(" passed, ")?;
-        let f = f.strip_suffix(" failed")?;
+        let (f, _) = f.split_once(" failed")?;
         Some((p.parse().ok()?, f.parse().ok()?))
     })
 }
@@ -241,13 +241,15 @@ const LSM_ORIG: &str = "/var/lib/trueroot-test/lsm.orig";
 const GUEST_STAGING: &str = "/tmp/trueroot-stage";
 /// The `trueroot` of an earlier release (x86_64 musl, as `cargo zigbuild`
 /// makes it), installed in the guest as [`GUEST_PREV_BIN`] for the
-/// by-name-only scenarios `upgrade_over_prev_pins` and
-/// `selfprot_own_ids_over_rollback`.
+/// by-name-only scenarios `upgrade_over_prev_pins`,
+/// `selfprot_own_ids_over_rollback`, `opener_across_an_upgrade` and
+/// `opener_exec_cost_reported`.
 const PREV_BIN_ENV: &str = "TRUEROOT_VMTEST_PREV_BIN";
 const GUEST_PREV_BIN: &str = "/usr/local/bin/trueroot-prev";
 /// Two release archives (`trueroot-<version>-<target>.tar.gz`), an earlier one
-/// and the one under test, for the by-name-only scenarios `install_upgrade_*`:
-/// installed in the guest as `prev.tar.gz` and `new.tar.gz`.
+/// and the one under test, for the by-name-only scenarios `install_upgrade_*`
+/// and `install_back_to_release`: installed in the guest as `prev.tar.gz` and
+/// `new.tar.gz`.
 const ARCHIVE_ENVS: &[(&str, &str)] = &[
     ("TRUEROOT_VMTEST_PREV_ARCHIVE", "prev.tar.gz"),
     ("TRUEROOT_VMTEST_NEW_ARCHIVE", "new.tar.gz"),
@@ -587,8 +589,8 @@ impl Binaries {
 }
 
 /// Runs `scenario` on the planned legs, up to `plan.jobs` at a time. Returns
-/// true when any leg failed; legs keep running after a failure so the report
-/// is complete.
+/// true when any leg failed or a scenario asked for by name ran on none; legs
+/// keep running after a failure so the report is complete.
 /// `changed` is the `--changed` base ref: run only the modules its diff can
 /// affect (see [`changed_plan`]); nothing to run is a pass without a VM.
 pub fn run(
@@ -665,7 +667,7 @@ pub fn run(
         println!("=== vmtest: only {} of {units} VMs reported", results.len());
         return Ok(true);
     }
-    Ok(failed)
+    Ok(failed || nothing_ran(scenario, &results))
 }
 
 /// Runs `f` once per unit on `plan.jobs` worker threads and returns the
@@ -746,6 +748,20 @@ fn counts_text(counts: Option<(u32, u32)>) -> String {
     })
 }
 
+/// A leg on which every scenario was skipped has not passed anything.
+fn verdict(ok: bool, counts: Option<(u32, u32)>) -> &'static str {
+    match (ok, counts) {
+        (false, _) => "FAIL",
+        (true, Some((0, 0))) => "SKIP",
+        (true, _) => "PASS",
+    }
+}
+
+/// The scenario asked for by name does not apply to any leg of the run.
+fn nothing_ran(scenario: &str, results: &[LegResult]) -> bool {
+    scenario != "all" && results.iter().all(|r| verdict(r.ok, r.counts) == "SKIP")
+}
+
 /// The per-VM table, per-leg totals when sharded, and the verdict line,
 /// plus whether anything failed.
 fn summarize(results: &[LegResult], shards: usize) -> (String, bool) {
@@ -758,7 +774,7 @@ fn summarize(results: &[LegResult], shards: usize) -> (String, bool) {
         };
         out.push_str(&format!(
             "  {label:<17} {}  {}  start {} (+{:.0}s)  end {} (+{:.0}s)  [{}]\n",
-            if r.ok { "PASS" } else { "FAIL" },
+            verdict(r.ok, r.counts),
             counts_text(r.counts),
             r.start_clock,
             r.start.as_secs_f64(),
@@ -773,20 +789,31 @@ fn summarize(results: &[LegResult], shards: usize) -> (String, bool) {
             out.push_str(&format!(
                 "  {:<17} {}  {}  ({shards} shards)\n",
                 t.distro,
-                if t.ok { "PASS" } else { "FAIL" },
+                verdict(t.ok, t.counts),
                 counts_text(t.counts),
             ));
         }
     }
-    let failed: Vec<&str> = totals.iter().filter(|t| !t.ok).map(|t| t.distro).collect();
-    if failed.is_empty() {
-        out.push_str(&format!(
-            "=== vmtest: all {} {} passed",
-            totals.len(),
-            if totals.len() == 1 { "leg" } else { "legs" }
-        ));
-    } else {
+    let with = |v: &str| -> Vec<&str> {
+        totals
+            .iter()
+            .filter(|t| verdict(t.ok, t.counts) == v)
+            .map(|t| t.distro)
+            .collect()
+    };
+    let (failed, idle) = (with("FAIL"), with("SKIP"));
+    let legs = if totals.len() == 1 { "leg" } else { "legs" };
+    if !failed.is_empty() {
         out.push_str(&format!("=== vmtest: failed legs: {}", failed.join(", ")));
+    } else if idle.is_empty() {
+        out.push_str(&format!("=== vmtest: all {} {legs} passed", totals.len()));
+    } else {
+        out.push_str(&format!(
+            "=== vmtest: {} of {} {legs} passed, nothing ran on: {}",
+            totals.len() - idle.len(),
+            totals.len(),
+            idle.join(", ")
+        ));
     }
     (out, !failed.is_empty())
 }
@@ -1767,7 +1794,7 @@ mod tests {
             Some((2, 1))
         );
         assert_eq!(
-            parse_counts("vmtest ubuntu2404-nolsm: 0 passed, 0 failed"),
+            parse_counts("skip a\nvmtest ubuntu2404-nolsm: 0 passed, 0 failed, 1 skipped\n"),
             Some((0, 0))
         );
         assert_eq!(parse_counts("ok a\n"), None);
@@ -1955,6 +1982,44 @@ mod tests {
         let (text, failed) = summarize(&[fake("fedora", true, Some((2, 0)))], 1);
         assert!(!failed);
         assert!(text.ends_with("all 1 leg passed"), "{text}");
+    }
+
+    #[test]
+    fn a_leg_that_ran_nothing_is_no_pass() {
+        let rs = [
+            fake("fedora", true, Some((1, 0))),
+            fake("al2023", true, Some((0, 0))),
+            fake("debian13", true, Some((0, 0))),
+        ];
+        let (text, failed) = summarize(&rs, 1);
+        assert!(!failed);
+        for (line, want) in text.lines().zip(["PASS", "SKIP", "SKIP"]) {
+            assert!(line.contains(want), "{text}");
+        }
+        assert!(
+            text.ends_with("=== vmtest: 1 of 3 legs passed, nothing ran on: al2023, debian13"),
+            "{text}"
+        );
+        // One shard without work does not make its leg one.
+        let rs = [
+            fake_shard("fedora", 1, true, Some((1, 0))),
+            fake_shard("fedora", 2, true, Some((0, 0))),
+        ];
+        let (text, _) = summarize(&rs, 2);
+        assert!(text.ends_with("all 1 leg passed"), "{text}");
+    }
+
+    #[test]
+    fn a_scenario_that_no_leg_ran_is_an_error() {
+        let idle = |d| fake(d, true, Some((0, 0)));
+        let ran = || fake("fedora", true, Some((1, 0)));
+        assert!(nothing_ran("smoke", &[idle("al2023")]));
+        assert!(nothing_ran("smoke", &[idle("al2023"), idle("debian13")]));
+        // On all legs, some are expected to skip it.
+        assert!(!nothing_ran("smoke", &[ran(), idle("al2023")]));
+        // `--changed` can leave a leg of an `all` run without work.
+        assert!(!nothing_ran("all", &[idle("al2023")]));
+        assert!(!nothing_ran("smoke", &[fake("fedora", true, None)]));
     }
 
     #[test]

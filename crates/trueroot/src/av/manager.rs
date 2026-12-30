@@ -11,7 +11,7 @@
 //! Only a `clean` answer for bytes that provably did not change is recorded
 //! as clean. Everything else is counted under a [`SkipReason`].
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, File};
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
@@ -31,6 +31,7 @@ use trueroot_events::{Event, EventId, Rule};
 
 use super::cache::{Cookie, Due, SkipReason, Verdict, VerdictCache, racy_clean};
 use super::dedup::{Dedup, DedupKey, Seen};
+use super::holders::{self, Never};
 use super::kernel::{DenyMap, NoDenyMap};
 use super::opener::{self, MountView, Opened};
 use super::proto::{self, FromWorker, ToWorker, WireResult};
@@ -38,9 +39,9 @@ use super::quarantine::{AllowList, KnownBad, QuarantineStore};
 use super::queue::{Job, Priority, ScanQueue, Trigger};
 use super::report::PurgeTrigger;
 use super::respond::{self, Action, FileMeta, MatchCtx, Outcome, OwnExe};
-use super::rules::{RuleStore, Source, excluded_roots, path_is_excluded};
+use super::rules::{RuleStore, Source, excluded_roots, open_rules, path_is_excluded};
 use super::worker::{self, Hello};
-use super::{holders, outbox, report, sweep};
+use super::{outbox, report, sweep};
 use crate::clock::{Clock, RetentionClock, day_of};
 use crate::config::{AvLimits, Config};
 
@@ -55,6 +56,9 @@ const BACKOFF_MAX: Duration = Duration::from_secs(5);
 /// most [`REQUEUE_MAX`] times.
 const REQUEUE_DELAY: Duration = Duration::from_millis(200);
 const REQUEUE_MAX: u8 = 3;
+/// The longest wait for a file whose answer only waits for the rule store to
+/// be readable, in [`HOUSEKEEPING`]s: each try is a whole scan.
+const STORE_WAIT_MAX: u32 = 64;
 /// The longest any thread sleeps without looking at the shared state.
 const TICK: Duration = Duration::from_millis(100);
 /// How often summaries are emitted and the rule store is looked at.
@@ -99,6 +103,18 @@ pub enum LinkResult {
 pub trait WorkerLink {
     /// What the worker said once it was confined, with its rule table.
     fn info(&self) -> &Hello;
+    /// The imported rule sets it has to do without: their files are gone.
+    fn missing(&self) -> &[String] {
+        &[]
+    }
+    /// The same for sets whose file does not hold what was imported.
+    fn damaged(&self) -> &[String] {
+        &[]
+    }
+    /// Its clean answer speaks for every imported rule set.
+    fn complete(&self) -> bool {
+        self.missing().is_empty() && self.damaged().is_empty()
+    }
     /// Scans the open file `fd`; returns within `deadline` and a grace.
     fn scan(&mut self, fd: BorrowedFd, size: u64, deadline: Duration) -> LinkResult;
     /// Ends the worker. Called once, after which the link is dropped.
@@ -114,6 +130,8 @@ pub struct SocketLink {
     sock: OwnedFd,
     hello: Hello,
     child: Option<Child>,
+    missing: Vec<String>,
+    damaged: Vec<String>,
     next_id: u64,
     /// See [`TEST_CRASH_MARKER`].
     test_crash_marker: bool,
@@ -126,6 +144,8 @@ impl SocketLink {
             sock,
             hello,
             child,
+            missing: Vec::new(),
+            damaged: Vec::new(),
             next_id: 1,
             test_crash_marker: false,
         }
@@ -135,6 +155,14 @@ impl SocketLink {
 impl WorkerLink for SocketLink {
     fn info(&self) -> &Hello {
         &self.hello
+    }
+
+    fn missing(&self) -> &[String] {
+        &self.missing
+    }
+
+    fn damaged(&self) -> &[String] {
+        &self.damaged
     }
 
     fn pid(&self) -> Option<u32> {
@@ -213,7 +241,9 @@ impl Drop for SocketLink {
 }
 
 /// Starts `exe scan-worker`, gives it the rule files of the store in
-/// `sigs_dir` and waits for it to compile them. `test_crash_marker` is the
+/// `sigs_dir` and waits for it to compile them. A rule file that is gone
+/// or damaged does not stop it ([`WorkerLink::missing`],
+/// [`WorkerLink::damaged`]). `test_crash_marker` is the
 /// daemon's VM-test flag (see [`TEST_CRASH_MARKER`]); false everywhere else.
 pub fn spawn_worker(
     exe: &Path,
@@ -222,7 +252,7 @@ pub fn spawn_worker(
     sigs_dir: &Path,
     test_crash_marker: bool,
 ) -> io::Result<Box<dyn WorkerLink + Send>> {
-    let rules = RuleStore::load(sigs_dir)?.open_all()?;
+    let rules = open_rules(sigs_dir)?;
     let (child, sock) = worker::spawn(exe, uid, gid)?;
     // The link owns the child from here, so an error below ends it.
     let mut link = SocketLink::new(
@@ -236,7 +266,9 @@ pub fn spawn_worker(
         Some(child),
     );
     proto::set_recv_timeout(link.sock.as_fd(), HELLO_TIMEOUT)?;
-    link.hello = worker::hello(link.sock.as_fd(), &rules)?;
+    link.hello = worker::hello(link.sock.as_fd(), &rules.files)?;
+    link.missing = rules.missing;
+    link.damaged = rules.damaged;
     link.test_crash_marker = test_crash_marker;
     Ok(Box::new(link))
 }
@@ -292,6 +324,10 @@ pub struct ScannerSnapshot {
     pub rules_epoch: u64,
     /// Rules the newest worker compiled.
     pub rules: u64,
+    /// Imported rule sets that files are scanned without, sorted.
+    pub rules_missing: Vec<String>,
+    /// The same for sets whose file does not hold what was imported.
+    pub rules_damaged: Vec<String>,
     pub landlock_abi: Option<i32>,
     pub seccomp: bool,
     pub uid: u32,
@@ -329,16 +365,31 @@ struct Prepared {
     crashed: bool,
 }
 
+/// What a worker answers with.
+struct Scanner<'a> {
+    info: &'a Hello,
+    epoch: u64,
+    generation: u64,
+    /// It has every imported rule set.
+    complete: bool,
+}
+
 struct Inner {
     stop: bool,
     state: ScannerState,
     /// Workers alive.
     up: usize,
     no_worker_since: Instant,
-    /// Rises when the rules change; a worker of an older one restarts.
+    /// Rises when the rules change; a worker of an older one restarts. The
+    /// verdict cache goes by it, not by `epoch`: a store that was put back or
+    /// written anew can have other rules under a number seen before.
     generation: u64,
     epoch: u64,
     sources: Vec<Source>,
+    /// Rule sets a worker of this generation had to do without. Kept until
+    /// the rules change: the verdicts since then lack them, too.
+    rules_missing: BTreeSet<String>,
+    rules_damaged: BTreeSet<String>,
     /// What the newest worker said about itself.
     info: Option<Hello>,
     queue: ScanQueue,
@@ -453,17 +504,17 @@ impl Shared {
             .0
     }
 
+    fn events(&self) -> MutexGuard<'_, Option<SyncSender<Event>>> {
+        self.events.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Sends finished events. Never called with `inner` locked: the channel
     /// is bounded and its reader may be slow.
     fn send(&self, events: Vec<Event>) {
         if events.is_empty() {
             return;
         }
-        let tx = self
-            .events
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let tx = self.events().clone();
         if let Some(tx) = tx {
             for e in events {
                 let _ = tx.send(e);
@@ -552,13 +603,13 @@ impl Shared {
 
     /// Ends the wait for a scanned file with "no verdict", cached so that
     /// the same bytes under the same rules are not tried again.
-    fn fail(&self, p: Prepared, reason: SkipReason, epoch: u64) {
+    fn fail(&self, p: Prepared, reason: SkipReason, generation: u64) {
         self.counters.count(reason);
         let mut out = Vec::new();
         let mut g = self.lock();
         g.requeues.remove(&p.job.key);
         g.cache
-            .record(p.job.key, p.cookie, epoch, Verdict::Failed(reason));
+            .record(p.job.key, p.cookie, generation, Verdict::Failed(reason));
         self.report_skip(&mut g, &p.job, reason, Some(p.cookie), &mut out);
         drop(g);
         // As in `finish`: busy until the event is out.
@@ -568,14 +619,13 @@ impl Shared {
     }
 
     /// Records a worker's answer about `p`.
-    fn finish(
-        &self,
-        p: Prepared,
-        result: LinkResult,
-        started: SystemTime,
-        info: &Hello,
-        epoch: u64,
-    ) {
+    fn finish(&self, p: Prepared, result: LinkResult, started: SystemTime, by: &Scanner) {
+        let &Scanner {
+            info,
+            epoch,
+            generation,
+            complete,
+        } = by;
         let key = p.job.key;
         let mut out = Vec::new();
         match result {
@@ -584,24 +634,46 @@ impl Shared {
                 // only if those are provably the bytes still there.
                 let trusted =
                     opener::unchanged(p.fd.as_fd(), &p.cookie) && !racy_clean(&p.cookie, started);
-                if trusted {
-                    self.clear_if_flagged(&p.job);
-                }
+                // Fewer rules than imported cannot clear what the missing
+                // ones may have flagged. The worker that answered decides:
+                // the rules may have changed since it started.
+                let outdated = trusted && complete && !self.clear_if_flagged(&p.job, generation);
                 let mut g = self.lock();
-                if trusted {
+                if trusted && !outdated {
                     g.busy -= 1;
                     g.requeues.remove(&key);
-                    g.cache.record(key, p.cookie, epoch, Verdict::Clean);
+                    g.cache.record(key, p.cookie, generation, Verdict::Clean);
                     self.counters.scanned.fetch_add(1, Ordering::Relaxed);
                 } else {
                     let tries = g.requeues.entry(key).or_insert(0);
-                    *tries += 1;
-                    if *tries > REQUEUE_MAX {
+                    *tries = tries.saturating_add(1);
+                    let over = tries.checked_sub(REQUEUE_MAX).unwrap_or(0);
+                    if over > 0 && !outdated {
                         drop(g);
-                        return self.fail(p, SkipReason::IoError, epoch);
+                        return self.fail(p, SkipReason::IoError, generation);
                     }
+                    let delay = if outdated {
+                        // By then the daemon has the new rules, too. If not, the
+                        // store cannot be read. A failure kept in the cache
+                        // would leave the file denied when it can be again.
+                        if over == 1 {
+                            self.counters.count(SkipReason::IoError);
+                            self.report_skip(
+                                &mut g,
+                                &p.job,
+                                SkipReason::IoError,
+                                Some(p.cookie),
+                                &mut out,
+                            );
+                        }
+                        HOUSEKEEPING * 2u32.saturating_pow(over.into()).min(STORE_WAIT_MAX)
+                    } else {
+                        REQUEUE_DELAY
+                    };
                     g.busy -= 1;
-                    g.delayed.push((Instant::now() + REQUEUE_DELAY, p.job));
+                    // One wait for each file, however often it is asked for.
+                    g.delayed.retain(|(_, job)| job.key != key);
+                    g.delayed.push((Instant::now() + delay, p.job));
                 }
             }
             LinkResult::Match(indices) => {
@@ -619,7 +691,7 @@ impl Shared {
                     })
                     .collect();
                 g.cache
-                    .record(key, p.cookie, epoch, Verdict::Match(indices));
+                    .record(key, p.cookie, generation, Verdict::Match(indices));
                 drop(g);
                 // The job stays busy until its events are out, so an idle
                 // scanner has reported everything.
@@ -663,13 +735,13 @@ impl Shared {
                 self.send(std::mem::take(&mut out));
                 self.lock().busy -= 1;
             }
-            LinkResult::Timeout => return self.fail(p, SkipReason::Timeout, epoch),
-            LinkResult::TooLarge => return self.fail(p, SkipReason::Size, epoch),
-            LinkResult::IoError => return self.fail(p, SkipReason::IoError, epoch),
+            LinkResult::Timeout => return self.fail(p, SkipReason::Timeout, generation),
+            LinkResult::TooLarge => return self.fail(p, SkipReason::Size, generation),
+            LinkResult::IoError => return self.fail(p, SkipReason::IoError, generation),
             // The caller deals with a worker that is gone; if one gets
             // here, it is still not a verdict.
-            LinkResult::Hung => return self.fail(p, SkipReason::Timeout, epoch),
-            LinkResult::Crash => return self.fail(p, SkipReason::WorkerCrash, epoch),
+            LinkResult::Hung => return self.fail(p, SkipReason::Timeout, generation),
+            LinkResult::Crash => return self.fail(p, SkipReason::WorkerCrash, generation),
         }
         self.cv.notify_all();
         self.send(out);
@@ -726,7 +798,7 @@ impl Shared {
             rules_epoch: epoch,
             chain: &chain,
             // Read when holders are about to be killed, not on every match.
-            never: &[],
+            never: &Never::default(),
             own: own.as_ref(),
             operator: false,
         };
@@ -740,11 +812,8 @@ impl Shared {
             allow,
             bad,
             &mut |key, _| {
-                // The daemon, its workers and a running CLI: never killed.
-                let never = fsid::inode_key_for(Path::new("/proc/self/exe"))
-                    .map(|own| holders::never_list(own, &[]))
-                    .unwrap_or_default();
-                holders::kill_holders(key, &never, 5)
+                // This process is the daemon.
+                holders::kill_holders(p.fd.as_fd(), key, &Never::here(None), 5)
             },
         );
         self.deny_entries.store(deny.len(), Ordering::Relaxed);
@@ -755,28 +824,51 @@ impl Shared {
         Some(o)
     }
 
-    /// A clean verdict for `job`: a deny entry or known-bad listing it had
-    /// is stale (the rule was removed, or the content is clean now).
-    fn clear_if_flagged(&self, job: &Job) {
+    /// A clean verdict for `job` from a worker of `generation`: a deny entry
+    /// or known-bad listing it had is stale (the rule was removed, or the
+    /// content is clean now). False when there is one and the rules have
+    /// changed since that worker started: it stays, and the file is due again.
+    ///
+    /// `resp` is held from the check to the removal, and a match writes its
+    /// entry under it. So an entry that newer rules made is either there with
+    /// the check failing, or written after the removal. `inner` is locked
+    /// inside `resp` here, and nowhere the other way round.
+    fn clear_if_flagged(&self, job: &Job, generation: u64) -> bool {
         let mut g = self.resp();
         let Resp { deny, bad, .. } = &mut *g;
-        if deny.contains(job.key) || bad.all().iter().any(|i| i.path == job.path) {
-            respond::clear(job.key, &job.path, deny.as_mut(), bad);
-            self.deny_entries.store(deny.len(), Ordering::Relaxed);
+        if !deny.contains(job.key) && !bad.all().iter().any(|i| i.path == job.path) {
+            return true;
         }
+        if !self.rules_are_of(generation) {
+            return false;
+        }
+        respond::clear(job.key, &job.path, deny.as_mut(), bad);
+        self.deny_entries.store(deny.len(), Ordering::Relaxed);
+        true
     }
 
-    /// Hands every spooled CLI event to the pipeline without blocking.
+    /// Whether the rules are still those of `generation`, in the store too: a
+    /// change there is noticed only every [`HOUSEKEEPING`].
+    fn rules_are_of(&self, generation: u64) -> bool {
+        let store = RuleStore::load(&self.sigs_dir);
+        let g = self.lock();
+        g.generation == generation
+            && store.is_ok_and(|s| s.epoch() == g.epoch && s.list() == g.sources)
+    }
+
+    /// Hands every spooled CLI event to the pipeline without blocking. It
+    /// keeps no sender of its own: reading the spool can take for ever.
     fn drain_outbox(&self) {
-        let tx = self
-            .events
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        let Some(tx) = tx else { return };
+        if self.events().is_none() {
+            return;
+        }
+        let mut send = |e| {
+            let tx = self.events();
+            tx.as_ref().is_some_and(|tx| tx.try_send(e).is_ok())
+        };
         // SAFETY: geteuid has no failure mode.
         let owner = unsafe { libc::geteuid() };
-        let d = outbox::drain(&self.outbox_dir, owner, &mut |e| tx.try_send(e).is_ok());
+        let d = outbox::drain(&self.outbox_dir, owner, &mut send);
         self.outbox_pending.store(d.pending, Ordering::Relaxed);
         self.outbox_refused.fetch_add(d.refused, Ordering::Relaxed);
     }
@@ -963,6 +1055,12 @@ fn worker_thread(sh: &Shared) {
             }
         };
         let info = link.info().clone();
+        let by = Scanner {
+            info: &info,
+            epoch,
+            generation,
+            complete: link.complete(),
+        };
         {
             let mut g = sh.lock();
             g.up += 1;
@@ -971,6 +1069,35 @@ fn worker_thread(sh: &Shared) {
             }
             g.state = ScannerState::Running;
             g.info = Some(info.clone());
+            // A worker of an older generation is replaced at once.
+            if g.generation == generation {
+                let known = g.rules_missing.len();
+                g.rules_missing.extend(link.missing().iter().cloned());
+                if g.rules_missing.len() > known {
+                    let names: Vec<&str> = g.rules_missing.iter().map(String::as_str).collect();
+                    log::error!(
+                        "scanner: RULE FILES MISSING from {}: {}; files are scanned without \
+                         them. Import each again (trueroot sigs add) or remove it (trueroot \
+                         sigs remove)",
+                        sh.sigs_dir.display(),
+                        names.join(", ")
+                    );
+                }
+                let known = g.rules_damaged.len();
+                g.rules_damaged.extend(link.damaged().iter().cloned());
+                if g.rules_damaged.len() > known {
+                    let names: Vec<&str> = g.rules_damaged.iter().map(String::as_str).collect();
+                    log::error!(
+                        "scanner: RULE FILES DAMAGED in {0}: {1}; they do not hold what was \
+                         imported, and files are scanned without them. Import each again: \
+                         trueroot sigs add --licence <SPDX id> <file>, where <file> can be \
+                         {0}/<name>.yar to accept what it holds now. Or remove it: trueroot \
+                         sigs remove <name>",
+                        sh.sigs_dir.display(),
+                        names.join(", ")
+                    );
+                }
+            }
         }
         sh.cv.notify_all();
         let failed = loop {
@@ -986,15 +1113,15 @@ fn worker_thread(sh: &Shared) {
                     break true;
                 }
                 LinkResult::Crash => {
-                    sh.fail(p, SkipReason::WorkerCrash, epoch);
+                    sh.fail(p, SkipReason::WorkerCrash, generation);
                     break true;
                 }
                 LinkResult::Hung => {
-                    sh.fail(p, SkipReason::Timeout, epoch);
+                    sh.fail(p, SkipReason::Timeout, generation);
                     break true;
                 }
                 result => {
-                    sh.finish(p, result, started, &info, epoch);
+                    sh.finish(p, result, started, &by);
                     backoff = None;
                 }
             }
@@ -1032,7 +1159,10 @@ enum Step {
 fn opener_thread(sh: &Shared) {
     let mut view = MountView::read().unwrap_or_default();
     let mut view_read = Instant::now();
-    let mut manifest = manifest_id(&sh.sigs_dir);
+    // None seen yet: the store was read before this thread ran, and a `sigs`
+    // command may have changed it since.
+    let mut manifest = None;
+    let mut unread = false;
     let mut housekept = Instant::now();
     loop {
         let mut out = Vec::new();
@@ -1117,10 +1247,20 @@ fn opener_thread(sh: &Shared) {
                     g.busy += 1;
                 }
                 drop(g);
-                let id = manifest_id(&sh.sigs_dir);
+                let id = Some(manifest_id(&sh.sigs_dir));
                 if id != manifest {
-                    manifest = id;
-                    rules_changed(sh);
+                    // Until it could be read, it is looked at every time.
+                    match rules_changed(sh) {
+                        Ok(()) => (manifest, unread) = (id, false),
+                        Err(e) if !unread => {
+                            unread = true;
+                            log::warn!(
+                                "scanner: reading the rule store: {e}; keeping the rules \
+                                 in use until it can be read"
+                            );
+                        }
+                        Err(_) => {}
+                    }
                 }
             }
             Step::Open(job, execs) => {
@@ -1144,12 +1284,13 @@ fn opener_thread(sh: &Shared) {
                 let mut g = sh.lock();
                 match opened {
                     Opened::Skip(reason) => {
+                        g.requeues.remove(&job.key);
                         sh.counters.count(reason);
                         sh.report_skip(&mut g, &job, reason, None, &mut out);
                     }
                     Opened::File { fd, cookie, .. } => {
-                        let epoch = g.epoch;
-                        if g.cache.due(job.key, cookie, epoch) == Due::No {
+                        let generation = g.generation;
+                        if g.cache.due(job.key, cookie, generation) == Due::No {
                             g.requeues.remove(&job.key);
                             sh.report_hits(&mut g, &job, execs, cookie, &mut out);
                         } else if cookie.size > sh.limits.max_scan_bytes {
@@ -1157,7 +1298,7 @@ fn opener_thread(sh: &Shared) {
                             g.cache.record(
                                 job.key,
                                 cookie,
-                                epoch,
+                                generation,
                                 Verdict::Failed(SkipReason::Size),
                             );
                             sh.report_skip(&mut g, &job, SkipReason::Size, Some(cookie), &mut out);
@@ -1188,27 +1329,25 @@ fn opener_thread(sh: &Shared) {
     }
 }
 
-/// The manifest was rewritten: under a new epoch every worker starts again
-/// with the new rules and every watched file is due.
-fn rules_changed(sh: &Shared) {
-    let store = match RuleStore::load(&sh.sigs_dir) {
-        Ok(store) => store,
-        Err(e) => {
-            log::warn!("scanner: reading the rule store: {e}; keeping the rules in use");
-            return;
-        }
-    };
+/// The manifest was rewritten: if it says anything new, every worker starts
+/// again with the new rules and every watched file is due. The epoch alone
+/// does not tell: two writers can have given the same one.
+fn rules_changed(sh: &Shared) -> io::Result<()> {
+    let store = RuleStore::load(&sh.sigs_dir)?;
     let mut g = sh.lock();
-    if store.epoch() == g.epoch {
-        return;
+    if store.epoch() == g.epoch && store.list() == g.sources {
+        return Ok(());
     }
     log::info!("scanner: rules epoch {} -> {}", g.epoch, store.epoch());
     g.epoch = store.epoch();
     g.sources = store.list().to_vec();
+    g.rules_missing.clear();
+    g.rules_damaged.clear();
     g.generation += 1;
     g.sweep_wanted = true;
     drop(g);
     sh.cv.notify_all();
+    Ok(())
 }
 
 /// The sweeper: every file under the watch directories, at start, after a
@@ -1278,7 +1417,7 @@ fn sweep_file(sh: &Shared, view: &MountView, path: &Path, md: &fs::Metadata) {
         return;
     };
     let g = sh.lock();
-    let due = g.cache.due(key, Cookie::of(md), g.epoch);
+    let due = g.cache.due(key, Cookie::of(md), g.generation);
     drop(g);
     if due != Due::No {
         sh.submit(Job {
@@ -1361,6 +1500,8 @@ impl Manager {
                 generation: 0,
                 epoch: store.epoch(),
                 sources: store.list().to_vec(),
+                rules_missing: BTreeSet::new(),
+                rules_damaged: BTreeSet::new(),
                 info: None,
                 queue: ScanQueue::new(limits.queue_max),
                 ready: VecDeque::new(),
@@ -1448,9 +1589,8 @@ impl Manager {
         self.shared.drain_outbox();
     }
 
-    pub fn snapshot(&self) -> ScannerSnapshot {
-        let (quarantine_items, quarantine_bytes) =
-            self.shared.store.as_ref().map_or((0, 0), |q| q.usage());
+    /// [`Self::snapshot`] without a look at the quarantine, which can be large.
+    pub fn state(&self) -> ScannerSnapshot {
         let g = self.shared.lock();
         let c = &self.shared.counters;
         let info = g.info.as_ref();
@@ -1459,6 +1599,8 @@ impl Manager {
             workers: g.up as u64,
             rules_epoch: g.epoch,
             rules: info.map_or(0, |i| i.rules.len() as u64),
+            rules_missing: g.rules_missing.iter().cloned().collect(),
+            rules_damaged: g.rules_damaged.iter().cloned().collect(),
             landlock_abi: info.and_then(|i| i.landlock_abi),
             seccomp: info.is_some_and(|i| i.seccomp),
             uid: info.map_or(0, |i| i.uid),
@@ -1469,12 +1611,30 @@ impl Manager {
             unscanned_by_reason: std::array::from_fn(|i| c.unscanned[i].load(Ordering::Relaxed)),
             kernel_record_drops: c.kernel_record_drops.load(Ordering::Relaxed),
             deny_entries: self.shared.deny_entries.load(Ordering::Relaxed),
-            quarantine_items,
-            quarantine_bytes,
+            quarantine_items: 0,
+            quarantine_bytes: 0,
             quarantine_failed: self.shared.quarantine_failed.load(Ordering::Relaxed),
             outbox_pending: self.shared.outbox_pending.load(Ordering::Relaxed),
             outbox_refused: self.shared.outbox_refused.load(Ordering::Relaxed),
         }
+    }
+
+    pub fn snapshot(&self) -> ScannerSnapshot {
+        let (quarantine_items, quarantine_bytes) =
+            self.shared.store.as_ref().map_or((0, 0), |q| q.usage());
+        ScannerSnapshot {
+            quarantine_items,
+            quarantine_bytes,
+            ..self.state()
+        }
+    }
+
+    /// Tells every thread to stop and lets go of the event channel now, for a
+    /// manager that another thread does not give back.
+    pub fn give_up(&self) {
+        self.shared.lock().stop = true;
+        self.shared.cv.notify_all();
+        *self.shared.events() = None;
     }
 
     /// Stops every thread and worker and lets go of the event channel. A
@@ -1487,6 +1647,6 @@ impl Manager {
                 log::error!("a scanner thread panicked");
             }
         }
-        *self.shared.events.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.shared.events() = None;
     }
 }

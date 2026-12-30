@@ -29,6 +29,7 @@ use aya_ebpf::macros::{fentry, lsm};
 use aya_ebpf::programs::{FEntryContext, LsmContext};
 use trueroot_common::hook_bit;
 
+use crate::exec::{note_early, note_round};
 use crate::offsets::{
     NO_INODE, OFF_BPRM_FILE, OFF_FILE_DENTRY, OFF_IATTR_GID, OFF_IATTR_MODE, OFF_IATTR_UID,
     OFF_IATTR_VALID, dentry_key, file_inode_key, rd,
@@ -236,12 +237,35 @@ fn exec_target(bprm: u64) -> HookArgs {
     }
 }
 
-hook_pair! {
-    /// `bprm_check_security(bprm)`: the `exec_target` hook bit. Beside the
-    /// launch guard on the same hook, as a program of its own (the guard's
-    /// verifier budget is its own).
-    trueroot_xtgt, trueroot_xtgtf, "bprm_check_security", "security_bprm_check", ret 1,
-    |c| exec_target(c.arg(0))
+/// `bprm_check_security(bprm)`: the `exec_target` hook bit. Beside the
+/// launch guard on the same hook, as a program of its own (the guard's
+/// verifier budget is its own). It also notes the round, for an exec the
+/// kernel skips `trueroot_bprm` for (`exec.rs`, "Two writers"), and once
+/// more for `trueroot_xcred`. A [`hook_pair`] but for that last note, which
+/// the twin has no use for.
+#[lsm(hook = "bprm_check_security")]
+pub fn trueroot_xtgt(ctx: LsmContext) -> i32 {
+    let prev: i32 = ctx.arg(1);
+    if prev != 0 {
+        return prev;
+    }
+    let bprm: u64 = ctx.arg(0);
+    note_round(bprm);
+    note_early(bprm);
+    let a = exec_target(bprm);
+    // SAFETY: an LSM hook runs in the task doing the operation.
+    unsafe { policy_hook(&a, true) }
+}
+
+/// The fentry twin of the program above: reports, never denies.
+#[fentry(function = "security_bprm_check")]
+pub fn trueroot_xtgtf(ctx: FEntryContext) -> i32 {
+    let bprm: u64 = ctx.arg(0);
+    note_round(bprm);
+    let a = exec_target(bprm);
+    // SAFETY: `security_bprm_check` runs in the task doing the operation.
+    unsafe { policy_hook(&a, false) };
+    0
 }
 
 /// Two [`hook_pair`]s for a hook whose dentry is its first parameter on some

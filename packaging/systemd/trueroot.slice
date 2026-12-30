@@ -1,0 +1,14 @@
+# The daemon's own slice. The kernel keeps memory for a service only as far as
+# every slice above it is granted as much, and what system.slice is granted
+# goes to all its services. trueroot-watchdog.service stays outside: it thaws
+# this slice when somebody freezes it.
+[Unit]
+Description=trueroot daemon
+
+[Slice]
+# As in trueroot.service, which says why.
+MemoryMin=256M
+# Twice the share of system.slice or user.slice when the CPU is contended, so
+# that a busy host does not make the heartbeat late. Provisional, like the
+# memory cap.
+CPUWeight=200

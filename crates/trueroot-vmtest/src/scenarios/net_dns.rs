@@ -5,9 +5,13 @@
 //! a separate process, so the reply crosses the root cgroup's ingress
 //! hook on its way to the client's socket.
 
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::collections::HashSet;
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::os::fd::AsRawFd;
 use std::path::Path;
-use std::time::Duration;
+use std::sync::Barrier;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use aya::maps::{Array, HashMap, Map, MapData};
@@ -15,7 +19,8 @@ use trueroot::clock::{Clock, SystemClock};
 use trueroot_common::SessionRef;
 use trueroot_common::maps;
 use trueroot_common::net::{
-    DNS_LEARNED_MAX, DnsHashKey, DnsKey, DnsVal, dns_name_hash, dotted_to_wire, net_stat as stat,
+    DNS_LEARNED_MAX, DNS_SOCK_MAX, DnsHashKey, DnsKey, DnsSockVal, DnsVal, dns_name_hash,
+    dotted_to_wire, net_stat as stat, sock_row,
 };
 
 use super::lineage::EV;
@@ -27,6 +32,7 @@ use super::net::{
 use super::net_flows::{FAST, begin, client, wait_flows};
 use super::{LEGS, Scenario};
 use crate::ctx::{Ctx, PIN_ROOT};
+use crate::netclient::dns_query;
 
 pub const SCENARIOS: &[Scenario] = &[
     s(
@@ -35,6 +41,22 @@ pub const SCENARIOS: &[Scenario] = &[
     ),
     s("dns_untrusted_source_ignored", dns_untrusted_source_ignored),
     s("dns_map_full_counted", dns_map_full_counted),
+    s(
+        "dns_sock_flood_keeps_learning",
+        dns_sock_flood_keeps_learning,
+    ),
+    s(
+        "dns_queries_on_every_cpu_learned",
+        dns_queries_on_every_cpu_learned,
+    ),
+    s(
+        "dns_sockets_of_two_cpus_get_two_rows",
+        dns_sockets_of_two_cpus_get_two_rows,
+    ),
+    s(
+        "connected_resolver_socket_stays_known",
+        connected_resolver_socket_stays_known,
+    ),
     s("dns_reject_falls_back", dns_reject_falls_back),
 ];
 
@@ -399,6 +421,320 @@ fn dns_map_full_counted(ctx: &Ctx) -> Result<()> {
     fresh()
 }
 
+/// Runs `f(cpu)` at the same time on every CPU, each on a thread pinned there.
+fn on_every_cpu(f: impl Fn(usize) -> Result<()> + Sync) -> Result<()> {
+    let cpus = std::thread::available_parallelism()?.get();
+    let gate = Barrier::new(cpus);
+    let run = |cpu| {
+        // SAFETY: valid when all-zero; `cpu` is below the set's size.
+        let pinned = unsafe {
+            let mut set: libc::cpu_set_t = std::mem::zeroed();
+            libc::CPU_SET(cpu, &mut set);
+            libc::sched_setaffinity(0, size_of::<libc::cpu_set_t>(), &raw const set)
+        };
+        gate.wait();
+        ensure!(pinned == 0, "no thread on CPU {cpu}");
+        f(cpu)
+    };
+    let run = &run;
+    std::thread::scope(|sc| {
+        let threads: Vec<_> = (0..cpus).map(|c| sc.spawn(move || run(c))).collect();
+        threads
+            .into_iter()
+            .try_for_each(|t| t.join().expect("a client thread panicked"))
+    })
+}
+
+/// The kernel's number of the socket (`bpf_get_socket_cookie`). Each CPU
+/// hands them out from a block of 4096 of its own.
+fn cookie(s: &UdpSocket) -> Result<u64> {
+    let (mut c, mut len) = (0u64, size_of::<u64>() as libc::socklen_t);
+    // SAFETY: eight writable bytes and their length.
+    let r = unsafe {
+        libc::getsockopt(
+            s.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_COOKIE,
+            (&raw mut c).cast(),
+            &raw mut len,
+        )
+    };
+    ensure!(r == 0, "SO_COOKIE: {}", std::io::Error::last_os_error());
+    Ok(c)
+}
+
+/// Opens sockets on every CPU until each is `at` in its block of cookies.
+fn level_cookies(at: u64) -> Result<()> {
+    on_every_cpu(|_| {
+        while cookie(&UdpSocket::bind("127.0.0.1:0")?)? % 4096 != at {}
+        Ok(())
+    })
+}
+
+/// A resolver on `addr` that answers each query `delay` after it came, many
+/// at once.
+fn slow_resolver(addr: &str, delay: Duration) -> Result<ResponderGuard> {
+    let sock = UdpSocket::bind(addr).with_context(|| format!("binding slow resolver {addr}"))?;
+    sock.set_read_timeout(Some(Duration::from_millis(100)))?;
+    Ok(ResponderGuard::run(move |stop| {
+        let sock = &sock;
+        // Waits for the thread that sends, which ends when `tx` is gone.
+        std::thread::scope(|sc| {
+            let (tx, rx) = std::sync::mpsc::channel::<(Instant, SocketAddr, Vec<u8>)>();
+            sc.spawn(move || {
+                for (due, to, r) in rx {
+                    std::thread::sleep(due.saturating_duration_since(Instant::now()));
+                    let _ = sock.send_to(&r, to);
+                }
+            });
+            let mut buf = [0u8; 4096];
+            while !stop.load(Ordering::Relaxed) {
+                if let Ok((n, from)) = sock.recv_from(&mut buf) {
+                    let r = dns_reply(&buf[..n], 0, &[Ipv4Addr::new(10, 9, 9, 9)], &[], 300);
+                    let _ = tx.send((Instant::now() + delay, from, r));
+                }
+            }
+        });
+    }))
+}
+
+/// A socket connected to the resolver, as glibc makes one.
+fn asker() -> Result<UdpSocket> {
+    let s = UdpSocket::bind("127.0.0.1:0")?;
+    s.set_read_timeout(Some(Duration::from_secs(10)))?;
+    s.connect(RESPONDER)?;
+    Ok(s)
+}
+
+/// How many of `names` have an address in `DNS_LEARNED`.
+fn count_learned(names: impl IntoIterator<Item = String>) -> Result<usize> {
+    let rows: HashSet<u64> = learned_map()?
+        .keys()
+        .filter_map(Result::ok)
+        .map(|k| k.name_hash)
+        .collect();
+    let mut n = 0;
+    for name in names {
+        n += usize::from(rows.contains(&name_hash(&name)?));
+    }
+    Ok(n)
+}
+
+/// Clients on every CPU, none of them many: each reply is learned, and none
+/// is counted as lost. First with every CPU at the same place in its block of
+/// socket cookies, near which a machine starts, then as the scheduler has it.
+fn dns_queries_on_every_cpu_learned(ctx: &Ctx) -> Result<()> {
+    const EACH: usize = 40;
+    let d = begin(ctx, "dns_resolvers = [\"127.0.0.77\"]\n", &[])?;
+    let _r = slow_resolver(RESPONDER, Duration::from_millis(20))?;
+    let ask = |name: &str| -> Result<()> {
+        let s = asker()?;
+        s.send(&dns_query(7, name))?;
+        s.recv(&mut [0u8; 512]).context("no reply")?;
+        Ok(())
+    };
+    let cpus = std::thread::available_parallelism()?.get();
+
+    let full = net_stat(stat::DNS_SOCK_FULL)?;
+    level_cookies(100)?;
+    on_every_cpu(|c| (0..EACH).try_for_each(|i| ask(&format!("q{i}.level{c}.test"))))?;
+    let level = count_learned(
+        (0..cpus).flat_map(|c| (0..EACH).map(move |i| format!("q{i}.level{c}.test"))),
+    )?;
+    let level_full = net_stat(stat::DNS_SOCK_FULL)? - full;
+
+    let (threads, rounds) = (16, 150);
+    let client = |t: usize| {
+        (0..rounds).try_for_each(|i| {
+            std::thread::sleep(Duration::from_millis((t * 7 + i * 13) as u64 % 40));
+            ask(&format!("q{i}.free{t}.test"))
+        })
+    };
+    let client = &client;
+    std::thread::scope(|sc| {
+        let all: Vec<_> = (0..threads).map(|t| sc.spawn(move || client(t))).collect();
+        all.into_iter()
+            .try_for_each(|t| t.join().expect("a client thread panicked"))
+    })?;
+    let free = count_learned(
+        (0..threads).flat_map(|t| (0..rounds).map(move |i| format!("q{i}.free{t}.test"))),
+    )?;
+    let free_full = net_stat(stat::DNS_SOCK_FULL)? - full - level_full;
+
+    let asked = (cpus * EACH, threads * rounds);
+    println!(
+        "{cpus} CPUs level: {level} of {} learned, dns_sock_full +{level_full}",
+        asked.0
+    );
+    println!(
+        "{threads} clients: {free} of {} learned, dns_sock_full +{free_full}",
+        asked.1
+    );
+    ensure!(
+        (level, free) == asked && level_full + free_full == 0,
+        "replies not learned, or counted as lost: see the lines above"
+    );
+    drop(d);
+    fresh()
+}
+
+/// Two CPUs connect a socket each at the same moment, and both sockets belong
+/// to one group of places that is still empty. Neither may write over the other.
+fn dns_sockets_of_two_cpus_get_two_rows(ctx: &Ctx) -> Result<()> {
+    let d = begin(ctx, "dns_resolvers = [\"127.0.0.77\"]\n", &[])?;
+    let lim = libc::rlimit {
+        rlim_cur: 8192,
+        rlim_max: 8192,
+    };
+    // SAFETY: a live rlimit.
+    let raised = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const lim) };
+    ensure!(raised == 0, "RLIMIT_NOFILE");
+    let key: Array<MapData, DnsHashKey> = Array::try_from(Map::Array(pinned(maps::DNS_HASH_KEY)?))?;
+    let key = key.get(&0, 0)?;
+    let mut groups = std::collections::HashMap::<u64, Vec<(u64, UdpSocket)>>::new();
+    for _ in 0..4000 {
+        let s = UdpSocket::bind("127.0.0.1:0")?;
+        let c = cookie(&s)?;
+        groups.entry(sock_row(c, &key)).or_default().push((c, s));
+    }
+    let pairs: Vec<_> = groups.into_values().filter(|g| g.len() >= 2).collect();
+    ensure!(pairs.len() > 700, "only {} pairs", pairs.len());
+    let at = AtomicUsize::new(0);
+    on_every_cpu(|cpu| {
+        if cpu > 1 {
+            return Ok(());
+        }
+        for (i, pair) in pairs.iter().enumerate() {
+            at.fetch_add(1, Ordering::SeqCst);
+            while at.load(Ordering::SeqCst) < 2 * (i + 1) {
+                std::hint::spin_loop();
+            }
+            pair[cpu].1.connect(RESPONDER)?;
+        }
+        Ok(())
+    })?;
+    let rows: HashMap<MapData, u64, DnsSockVal> =
+        HashMap::try_from(Map::HashMap(pinned(maps::DNS_SOCK)?))?;
+    let rows: Vec<DnsSockVal> = rows.iter().filter_map(Result::ok).map(|r| r.1).collect();
+    let known = |c: u64| rows.iter().any(|v| v.unmarked(c, &key).is_some());
+    let asked = pairs.iter().flat_map(|p| &p[..2]);
+    let lost = asked.filter(|(c, _)| !known(*c)).count();
+    println!("{} pairs, {lost} sockets without a row", pairs.len());
+    ensure!(
+        lost == 0,
+        "{lost} of {} rows were written over",
+        2 * pairs.len()
+    );
+    drop(d);
+    fresh()
+}
+
+/// Only the connect of a connected socket runs a hook, so its row must
+/// outlast the wait between two queries and the sockets that ask in between:
+/// 100 each time, which push it out by chance once in 100,000 times, and in all
+/// three times as many as `DNS_SOCK` has rows. A row that is lost all the same
+/// is counted at each reply.
+fn connected_resolver_socket_stays_known(ctx: &Ctx) -> Result<()> {
+    let cfg = format!("{FAST}dns_resolvers = [\"127.0.0.77\"]\n");
+    let d = begin(ctx, &cfg, &[])?;
+    let _r = slow_resolver(RESPONDER, Duration::ZERO)?;
+    let ask = |s: &UdpSocket, name: &str| -> Result<bool> {
+        s.send(&dns_query(7, name))?;
+        s.recv(&mut [0u8; 512]).context("no reply")?;
+        Ok(learned(name)?.len() == 1)
+    };
+    let s = asker()?;
+    ensure!(
+        ask(&s, "first.kept.test")?,
+        "the first query taught nothing"
+    );
+    // Many flow windows.
+    std::thread::sleep(Duration::from_secs(10));
+    ensure!(ask(&s, "idle.kept.test")?, "forgotten after 10 s");
+    for i in 0..100 {
+        for _ in 0..100 {
+            UdpSocket::bind("127.0.0.1:0")?.connect(RESPONDER)?;
+        }
+        ensure!(
+            ask(&s, &format!("q{i}.kept.test"))?,
+            "forgotten after {} other sockets; counters: {}",
+            (i + 1) * 100,
+            dns_stats()
+        );
+        std::thread::sleep(Duration::from_millis(120));
+    }
+
+    let before = net_stat(stat::DNS_SOCK_FULL)?;
+    for _ in 0..4 * DNS_SOCK_MAX {
+        UdpSocket::bind("127.0.0.1:0")?.connect(RESPONDER)?;
+    }
+    for name in ["lost1.kept.test", "lost2.kept.test"] {
+        ensure!(!ask(&s, name)?, "the flood replaced no row");
+    }
+    let rose = net_stat(stat::DNS_SOCK_FULL)? - before;
+    ensure!(rose == 2, "2 lost replies, dns_sock_full counts {rose}");
+    drop(d);
+    fresh()
+}
+
+/// Every CPU sends queries from many more sockets than `DNS_SOCK` has rows,
+/// each closed at once, while sixteen other queries wait for their replies.
+/// `dns_sock_full` counts the replies that were lost, and those only. The next
+/// answer is learned.
+fn dns_sock_flood_keeps_learning(ctx: &Ctx) -> Result<()> {
+    // The default window: with a short one the sweep would empty the map.
+    let d = begin(ctx, "dns_resolvers = [\"127.0.0.77\", \"::1\"]\n", &[])?;
+    let _r = slow_resolver(RESPONDER, Duration::from_secs(3))?;
+    // Takes the flood and says nothing.
+    let _silent = UdpSocket::bind("[::1]:53")?;
+    let before = net_stat(stat::DNS_SOCK_FULL)?;
+    let names: Vec<String> = (0..16).map(|i| format!("wait{i}.flood.test")).collect();
+    let mut waiting = Vec::new();
+    for name in &names {
+        let s = asker()?;
+        s.send(&dns_query(7, name))?;
+        waiting.push(s);
+    }
+    let each = 4 * DNS_SOCK_MAX as usize / std::thread::available_parallelism()?;
+    let query = dns_query(1, "flood.example.test");
+    let began = Instant::now();
+    on_every_cpu(|_| {
+        for _ in 0..each {
+            UdpSocket::bind("[::1]:0")?.send_to(&query, "[::1]:53")?;
+        }
+        Ok(())
+    })?;
+    let took = began.elapsed();
+    ensure!(took < Duration::from_secs(2), "the flood took {took:?}");
+    for s in &waiting {
+        s.recv(&mut [0u8; 512]).context("no reply")?;
+    }
+    let lost = names.len() - count_learned(names)?;
+    let rose = net_stat(stat::DNS_SOCK_FULL)? - before;
+    println!("flood of {took:?}: {lost} of 16 replies not learned, dns_sock_full +{rose}");
+
+    let s = asker()?;
+    s.send(&dns_query(7, "after.flood.test"))?;
+    s.recv(&mut [0u8; 512]).context("no reply")?;
+    ensure!(
+        learned("after.flood.test")?.len() == 1,
+        "the query after the flood taught nothing; counters: {}",
+        dns_stats()
+    );
+    ensure!(lost > 0, "the flood replaced no row: it tests nothing");
+    ensure!(
+        rose == lost as u64,
+        "{lost} replies were lost and dns_sock_full counts {rose}"
+    );
+    ctx.wait_event(
+        |e| network_of(e).is_some_and(|n| n.drops.dns_sock_full > 0),
+        EV,
+    )
+    .context("no coverage event with network.drops.dns_sock_full")?;
+    drop(d);
+    fresh()
+}
+
 /// A coverage event whose network block says DNS learning is off, with
 /// status `want`.
 fn learning_off_is_reported(ctx: &Ctx, want: &str) -> Result<()> {
@@ -481,4 +817,27 @@ fn dns_reject_falls_back(ctx: &Ctx) -> Result<()> {
     );
     drop(d);
     fresh()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Whatever scenario comes next in the process binds the same address.
+    #[test]
+    fn a_dropped_slow_resolver_frees_its_address() {
+        // An address no other test uses, so that none takes the port.
+        let free = UdpSocket::bind("127.7.7.7:0").unwrap();
+        let addr = free.local_addr().unwrap().to_string();
+        drop(free);
+        let r = slow_resolver(&addr, Duration::from_millis(20)).unwrap();
+        let s = UdpSocket::bind("127.0.0.1:0").unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        s.send_to(&dns_query(7, "a.test"), &addr).unwrap();
+        s.recv(&mut [0u8; 512]).expect("no reply");
+        // One more, whose answer is still due when the guard goes.
+        s.send_to(&dns_query(7, "b.test"), &addr).unwrap();
+        drop(r);
+        UdpSocket::bind(&addr).expect("the address is still taken");
+    }
 }

@@ -3834,7 +3834,8 @@ fn uppercase_name_checks_clean() {
 
 use trueroot_common::SessionRef;
 use trueroot_common::net::{
-    DnsHashKey, DnsKey, DnsVal, SET_PORTS_ANY, dns_name_hash, grade, reason, v4_mapped, verdict,
+    DnsHashKey, DnsKey, DnsVal, SET_PORTS_ANY, dns_name_hash, grade, in_scope, reason, v4_mapped,
+    verdict,
 };
 use trueroot_policy::{
     CompiledEgress, EgressDecision, EgressQuery, compile_egress, evaluate_egress,
@@ -4007,6 +4008,12 @@ tags = ["AGENT"]
 allow = ["L"]
 "#;
 
+const NO_SESSION: SessionRef = SessionRef {
+    root_tgid: 0,
+    _pad: 0,
+    root_start_ns: 0,
+};
+
 #[test]
 fn evaluate_egress_cases() {
     let e = egress_ok(EVAL_POLICY, &KEY);
@@ -4031,6 +4038,7 @@ fn evaluate_egress_cases() {
         tags,
         tgid: 100,
         sessions: [s(1), zero],
+        scope: 0,
         daddr,
         dport,
         now_ns: 1_000,
@@ -4174,6 +4182,51 @@ fn evaluate_egress_cases() {
     }
 }
 
+/// A network namespace reads its own rows, then the host's. The host reads
+/// its own only.
+#[test]
+fn a_learned_row_counts_in_its_namespace() {
+    let e = egress_ok(EVAL_POLICY, &KEY);
+    let hash = dns_name_hash(&KEY, b"\x01a\x04test");
+    let reason_in = |scope: u32, rows: &[(u32, u64)]| {
+        let q = EgressQuery {
+            tags: tags::PKG_INSTALL,
+            tgid: 100,
+            sessions: [NO_SESSION; 2],
+            scope,
+            daddr: v4_mapped([192, 0, 2, 10]),
+            dport: 443,
+            now_ns: 1_000,
+            dns_live: true,
+            resolvers: &[],
+        };
+        let learned = |k: &DnsKey| {
+            let of = |s: u32| k.name_hash == in_scope(hash, s);
+            let row = rows.iter().find(|(s, _)| of(*s))?;
+            Some(DnsVal {
+                expires_ns: row.1,
+                q_tgid: 1,
+                q_tags: 0,
+                q_session: NO_SESSION,
+            })
+        };
+        let d = evaluate_egress(&e, &q, &learned);
+        if d.verdict == verdict::ALLOWED {
+            assert_eq!(d.name_hash, hash, "the plain hash");
+        }
+        (d.verdict == verdict::WOULD_DENY).then_some(d.reason)
+    };
+    let (live, old) = (2_000, 500);
+    assert_eq!(reason_in(0, &[(0, live)]), None);
+    assert_eq!(reason_in(0, &[(5, live)]), Some(reason::NEVER_LEARNED));
+    assert_eq!(reason_in(5, &[(5, live)]), None);
+    assert_eq!(reason_in(5, &[(6, live)]), Some(reason::NEVER_LEARNED));
+    assert_eq!(reason_in(5, &[(0, live)]), None);
+    assert_eq!(reason_in(5, &[(5, old), (0, live)]), None);
+    assert_eq!(reason_in(5, &[(5, old), (0, old)]), Some(reason::EXPIRED));
+    assert_eq!(reason_in(5, &[(5, old)]), Some(reason::EXPIRED));
+}
+
 // W4 Task 13b: the shipped `PKG_INSTALL` egress audit rule compiles.
 #[test]
 fn shipped_egress_compiles() {
@@ -4188,6 +4241,28 @@ fn shipped_egress_compiles() {
     assert_eq!(e.rules[1].set_mask, 0b11);
     assert_eq!(e.sets.len(), 2);
     assert_eq!(e.sets[lo].n_ports, SET_PORTS_ANY);
+    // A connect to 0.0.0.0 or :: goes to loopback, and the hook sees it
+    // before the kernel puts that address in.
+    let q = |daddr| EgressQuery {
+        tags: tags::PKG_INSTALL,
+        tgid: 100,
+        sessions: [NO_SESSION; 2],
+        scope: 0,
+        daddr,
+        dport: 8080,
+        now_ns: 1_000,
+        dns_live: true,
+        resolvers: &[],
+    };
+    for (daddr, want) in [
+        (v4_mapped([127, 0, 0, 1]), verdict::ALLOWED),
+        (v4_mapped([0, 0, 0, 0]), verdict::ALLOWED),
+        ([0; 16], verdict::ALLOWED),
+        (v4_mapped([0, 0, 0, 1]), verdict::WOULD_DENY),
+    ] {
+        let d = evaluate_egress(&e, &q(daddr), &|_| None);
+        assert_eq!(d.verdict, want, "{daddr:?}");
+    }
 }
 
 // ---------------------------------------------------------------- [web]
@@ -6726,8 +6801,10 @@ struct LinksOfOthers(FsResolver, PathBuf);
 impl LinksOfOthers {
     fn not_own(&self, found: &Found) -> Found {
         let mut found = found.clone();
-        if let Some(link) = &mut found.link {
-            link.own &= !found.path.starts_with(&self.1);
+        if let Some(link) = &mut found.link
+            && found.path.starts_with(&self.1)
+        {
+            (link.own, link.by) = (false, None);
         }
         found
     }

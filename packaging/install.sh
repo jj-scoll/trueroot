@@ -30,6 +30,9 @@
 # without some of its objects, and for a policy file of the host that does not
 # fit the kernel maps.
 #
+# Once the previous version is back, the log says to check the policy and then
+# to reboot. This script does not reboot the host.
+#
 # Ctrl-C or SIGTERM once files are being replaced also puts the previous
 # version back. A dropped SSH session does not stop the run: it goes on to
 # its verdict, which is in the system log too (`journalctl -t
@@ -42,9 +45,12 @@
 #   0   trueroot is healthy
 #   1   it is not, or the run was interrupted, and what this run changed
 #       was put back
-#   2   refused before changing anything (not root, no systemd, NixOS, a
+#   2   refused before installing anything (not root, no systemd, NixOS, a
 #       bad checksum, a binary this host cannot run, no such config file,
-#       no space for the backup, another install.sh running)
+#       no space for the backup, another install.sh running, a directory of
+#       the daemon that is in use by another program or whose mode cannot be
+#       changed, no answer from /proc about who uses them). Other users may
+#       already have lost the right to list those directories.
 #   3   what was there before could not all be put back, or is not healthy
 #       either
 #   129, 130, 143   interrupted before changing anything
@@ -60,7 +66,7 @@ log() {
 	logger -t trueroot-install -- "$*" 2>/dev/null || :
 }
 refuse() {
-	log "$*; nothing was changed"
+	log "$*; nothing was installed"
 	exit 2
 }
 usage() {
@@ -88,7 +94,7 @@ ROOT=${TRUEROOT_INSTALL_ROOT:-}
 # Self-protection and the units expect exactly these paths.
 BIN=$ROOT/usr/local/bin/trueroot
 UNIT_DIR=$ROOT/etc/systemd/system
-UNITS="trueroot.service trueroot-watchdog.service trueroot-watchdog.timer"
+UNITS="trueroot.slice trueroot.service trueroot-watchdog.service trueroot-watchdog.timer"
 ETC_CONFIG=$ROOT/etc/trueroot/config.toml
 SIGMA_DIR=$ROOT/etc/trueroot/sigma
 # In each pack this script installs: the pack's name, and the digest of its
@@ -151,8 +157,12 @@ check_dir profiles 1
 check_dir sigma 2 # sigma/<pack>/<file>: the top level is for the user's rules
 (cd "$HERE" && sha256sum --check --strict --quiet SHA256SUMS >&2) || refuse "checksum mismatch"
 
-exec 9>"$ROOT/run/trueroot-install.lock"
-flock -n 9 || refuse "another install.sh is running"
+# Whoever can open the lock can keep it. It has text in it once the host should
+# be restarted, which empties /run.
+LOCK=$ROOT/run/trueroot-install.lock
+(umask 077 && : >>"$LOCK" && chmod 0600 "$LOCK") || refuse "cannot write /run/trueroot-install.lock"
+exec 9>>"$LOCK"
+flock -n 9 || refuse "another install.sh is running, or another program has locked /run/trueroot-install.lock"
 
 clean_up() {
 	rm -rf "${NEW_BIN:?}" "${UNIT_DIR:?}/$SCRATCH" "${NEW_PACK:?}" "${OLD_PACK:?}" \
@@ -169,6 +179,142 @@ version=$("$NEW_BIN" --version) || refuse "this host cannot run the binary (wron
 
 mkdir -p "$STATE"
 chmod 0700 "$STATE"
+
+# Runs a command for 10 s at most: its exit code, or 124. One that takes
+# longer stays behind, without the lock and without the caller's output. In
+# parentheses: around a function dash only sets them aside.
+limited() { # <output file> <command>...
+	out=$1
+	shift
+	("$@") </dev/null >"$out" 2>/dev/null 9>&- &
+	n=100
+	while kill -0 "$!" 2>/dev/null; do
+		[ "$n" -gt 0 ] || return 124
+		n=$((n - 1))
+		sleep 0.1
+	done
+	wait "$!"
+}
+in_config() { # <key> <config file>...
+	key=$1
+	shift
+	sed -n "s/^[[:space:]]*${key}[[:space:]]*=[[:space:]]*[\"']\([^\"']*\).*/\1/p" "$@" 2>/dev/null || :
+}
+# <key>'s default, and what the host's config and a new one say.
+places() { # <key> <default>
+	echo "$2"
+	in_config "$1" "$ETC_CONFIG" ${CONFIG:+"$CONFIG"}
+}
+# The directories in which the daemon makes files at its start.
+daemon_dirs() {
+	places run_dir /run/trueroot | while read -r d; do
+		printf '%s\n' "$d" "$d/fim"
+	done
+	places state_dir /var/lib/trueroot | while read -r d; do
+		printf '%s\n' "$d" "$d/policy" "$d/av" "$d/sigs" "$d/sigs/staging"
+	done
+	echo /var/log/trueroot
+	places ecs_dir /var/log/trueroot/ecs
+	places forward_dir /var/log/trueroot/forward
+}
+listable() { case $(stat -c %A "$1") in ????r* | ???????r*) ;; *) return 1 ;; esac; }
+# What processes have open under one of these names and can read: for each, a
+# line on the process (its directory in /proc has its owner) and one on what is
+# open. One on / ends the list if the search was not cut short; find's 1 and
+# xargs' 123 are for processes that ended meanwhile. What only has the name,
+# or cannot be read, is not a reason to stop: any user can have that. The user
+# is a number: to look up a name can take longer than all the rest. Both ends
+# of the pipe have a limit of their own, below that of `limited`, so that
+# nothing stays behind.
+# shellcheck disable=SC2329 # limited calls it
+open_dirs() { # -o -lname <directory>...
+	{
+		timeout 9 find /proc/[0-9]*/fd -maxdepth 1 -perm /400 \( -false "$@" \) -printf '%h/..\0%p\0' ||
+			[ $? = 1 ] && find / -maxdepth 0 -print0
+	} | timeout 9 xargs -0 stat -L -c '%d:%i %u %n' || [ $? = 123 ]
+}
+# The three users, root aside, whose processes have room for the most open
+# files: "<files> <uid>".
+# shellcheck disable=SC2329 # limited calls it
+most_open() {
+	grep -s -E '^(Uid|FDSize):' /proc/[0-9]*/status |
+		awk '/Uid:/ { uid = $3 } /FDSize:/ && uid { n[uid] += $2 }
+			END { for (uid in n) printf "%.0f %s\n", n[uid], uid }' |
+		sort -rn | head -n 3
+}
+user() { echo "$(timeout 2 id -un "$1" 2>/dev/null || echo "?") (uid $1)"; }
+# Only root may list these directories, which an earlier version left open to
+# everybody. The daemon does the same at each start. Here it is done while the
+# installed version still runs, and if it cannot be done, that one stays.
+close_directories() {
+	give_up() { # <why> <what to do>
+		log "$1, so nothing was installed. $2, then run install.sh again"
+		[ ! -e "$UNIT_DIR/trueroot.service" ] || systemctl is-active --quiet trueroot.service ||
+			log "no daemon is running, so this host is not protected. To start the installed version: systemctl start trueroot.service"
+		exit 2
+	}
+	busy=""
+	ids="|"
+	set --
+	while read -r d; do
+		[ -d "$ROOT$d" ] && [ ! -L "$ROOT$d" ] || continue
+		set -- "$@" -o -lname "$(cd "$ROOT$d" && pwd -P)"
+		ids="$ids$(stat -c %d:%i "$ROOT$d") $d|"
+		listable "$ROOT$d" || continue
+		echo "$d" >&9 || :
+		code=0
+		limited /dev/null chmod go-r "$ROOT$d" || code=$?
+		if [ "$code" = 124 ]; then
+			busy=$d
+			break
+		fi
+		! listable "$ROOT$d" ||
+			give_up "cannot change the mode of $d" "See what 'chmod go-r $d' says"
+	done <<-DIRS
+		$(daemon_dirs)
+	DIRS
+	[ $# -gt 0 ] || return 0
+
+	code=0
+	limited "$STATE/open.new" open_dirs "$@" || code=$?
+	whole=""
+	found=0
+	said=""
+	pid=-
+	while read -r id uid path; do
+		case $path in
+		/) whole=1 ;;
+		*/..)
+			pid=${path#/proc/}
+			pid=${pid%/fd/..}
+			owner=$uid
+			[ "$uid" != 0 ] || pid=-
+			;;
+		"/proc/$pid/fd/"*)
+			d=${ids#*"|$id "}
+			[ "$d" != "$ids" ] || continue
+			d=${d%%|*}
+			[ "$pid $d" != "$said" ] || continue
+			said="$pid $d"
+			log "process $pid of $(user "$owner") has $d open"
+			found=$((found + 1))
+			[ "$found" -lt 20 ] || break
+			;;
+		esac
+	done <"$STATE/open.new"
+	[ "$found" = 0 ] ||
+		give_up "programs of other users have directories of the daemon open" "End them"
+	[ -z "$busy" ] || give_up "$busy is in use by another program" "Restart the host"
+	[ "$code" != 0 ] || [ -z "$whole" ] || return 0
+	limited "$STATE/most.new" most_open || :
+	while read -r n uid; do
+		log "the processes of $(user "$uid") have room for $n open files"
+	done <"$STATE/most.new"
+	give_up "/proc does not say who has the daemon's directories open" \
+		"End the processes of a user with room for very many files, or restart the host"
+}
+close_directories
+
 # The names, types and contents in a pack, without the mark.
 digest() { # <pack directory>
 	(cd "$1" && {
@@ -323,6 +469,15 @@ policy_error() {
 policy_rejected() {
 	sed -n 's/^      "rejected": \([a-z]*\),\{0,1\}$/\1/p'
 }
+# Whether the scanner has to do without imported rules whose file is gone or
+# does not hold what was imported.
+rules_lost() {
+	grep -e '^      "rules_missing": \[$' -e '^      "rules_damaged": \[$' >/dev/null
+}
+# Whether the catalogue has to do without a directory that does not answer.
+catalogue_waits() {
+	grep '^      "unanswered": \[$' >/dev/null
+}
 
 # The tier in the record that the daemon's last start left. It counts only if
 # that start was of the installed binary (the record is newer than it), since
@@ -343,7 +498,7 @@ ask_host() {
 	had=none
 	took=none
 	[ -e "$BIN" ] || return 0
-	state=$(sed -n "s/^[[:space:]]*state_dir[[:space:]]*=[[:space:]]*[\"']\([^\"']*\).*/\1/p" "$ETC_CONFIG" 2>/dev/null | head -n 1)
+	state=$(in_config state_dir "$ETC_CONFIG" | head -n 1)
 	state=$ROOT${state:-/var/lib/trueroot}
 	now=$(timeout 10 "$BIN" status --json 2>/dev/null || :)
 	had=$(printf '%s\n' "$now" | status_tier)
@@ -476,16 +631,22 @@ status_json_healthy() {
 			ok = ok && v[p "sigma.alive"] != "false" && v[p "sigma.rules_failed"] + 0 == 0
 			ok = ok && (err == "" || err == "null")
 			ok = ok && (scanner == "" || scanner == "running")
+			ok = ok && v["status.canary.unproven"] + 0 < 10
+			ok = ok && v["current"] != "false" && v["status.stuck"] == ""
 			exit !ok
 		}'
 }
 
-# `status` also fails for a policy that is not in force. That is for
-# policy_kept to judge, so the rest is then read from the JSON.
+# `status` also fails for a policy that is not in force, which is for
+# policy_kept to judge, for rule files that somebody deleted or damaged, which
+# no version brings back, and for a directory that does not answer, which is up
+# to its user. The rest is then read from the JSON.
 healthy() {
 	if timeout 10 "$BIN" status --help 2>/dev/null | grep -q -e --expect-tier; then
 		timeout 10 "$BIN" status --expect-tier "$TIER" >/dev/null 2>&1 && return 0
-		[ "$(timeout 10 "$BIN" status --json 2>/dev/null | policy_rejected)" = true ] || return 1
+		[ "$(timeout 10 "$BIN" status --json 2>/dev/null | policy_rejected)" = true ] ||
+			timeout 10 "$BIN" status --json 2>/dev/null | rules_lost ||
+			timeout 10 "$BIN" status --json 2>/dev/null | catalogue_waits || return 1
 	fi
 	status_json_healthy
 }
@@ -606,6 +767,13 @@ put_previous() {
 	done
 }
 
+# The ids of the newer version can take the room of the previous one's in its
+# self-protection until a reboot, which also empties the maps that hold the
+# policy.
+say_reboot() {
+	log "now check the policy, then reboot. With an error other than 'applied with ...' in the policy: line of 'trueroot status', this version refuses the policy, and none is in force after the reboot: first load one that it takes with: trueroot policy apply. Until the reboot some of its own BPF programs and links can be without protection"
+}
+
 # 4. Replace, start and check.
 why=""
 log "installing $version; it must be healthy at $TIER or better"
@@ -618,7 +786,11 @@ if [ "$ok" = 1 ]; then
 	trap '' INT TERM # a verdict is a verdict
 	rm -f "${PENDING:?}" "${NEW_CONFIG:?}"
 	say_replaced
+	! timeout 10 "$BIN" status --json 2>/dev/null | rules_lost ||
+		log "the antivirus runs without some imported rules, because their files are gone or damaged; see: trueroot status"
 	log "$version is healthy"
+	[ ! -s "$LOCK" ] ||
+		log "until now other users could list directories of the daemon: restart the host once, so that nobody has one open any more"
 	exit 0
 fi
 if [ -n "$stop" ]; then
@@ -668,11 +840,14 @@ if activate restart && wait_healthy; then
 	say_policy || log "its status could not be read, so whether it has a policy error is not known"
 	if [ "$packs$units" != 11 ]; then
 		log "the previous version is back and healthy: $("$BIN" --version), but not all its units and Sigma packs are; copies are in $PREV. Make space and run install.sh again"
+		say_reboot
 		exit 3
 	fi
 	rm -f "${PENDING:?}" "${NEW_CONFIG:?}"
 	log "the previous version is back and healthy: $("$BIN" --version)"
+	say_reboot
 	exit 1
 fi
 log "the previous version is not healthy at $TIER either; see: journalctl -u trueroot, and for rules that do not load: trueroot sigma check /etc/trueroot/sigma"
+say_reboot
 exit 3

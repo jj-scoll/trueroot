@@ -550,7 +550,9 @@ pub struct Opener {
     pub device: String,
     pub inode: String,
     /// The rule excepts this program, but the exception was void: the
-    /// process had mapped code from a file that not only root can write.
+    /// process had mapped code from a file that not only root can write, was
+    /// started as another program and changed its exe to this one, or is one
+    /// the sensor does not know the start of.
     /// Additive: absent when false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub foreign_code: bool,

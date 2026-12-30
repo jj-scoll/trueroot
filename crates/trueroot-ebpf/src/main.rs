@@ -121,14 +121,14 @@ mod programs {
     /// (`bpf_get_func_ret` needs 5.17, so the slot is fixed per program).
     #[fexit(function = "bprm_execve")]
     pub fn trueroot_xok(ctx: FExitContext) -> i32 {
-        if ctx.arg::<i32>(1) == 0 {
+        if crate::exec::ran_a_program(&ctx) {
             crate::events::count_x(xcount::EXEC_OK);
         }
         0
     }
 
     /// [`trueroot_xok`] for `bprm_execve` with four parameters (older
-    /// kernels): the return value is slot 4.
+    /// kernels): the return value is slot 4, and 0 is always an exec.
     #[fexit(function = "bprm_execve")]
     pub fn trueroot_xok4(ctx: FExitContext) -> i32 {
         if ctx.arg::<i32>(4) == 0 {
@@ -153,11 +153,21 @@ mod programs {
     /// program is skipped while it is already running on the CPU.
     #[fexit(function = "bprm_execve")]
     pub fn trueroot_xrec(ctx: FExitContext) -> i32 {
-        if ctx.arg::<i32>(1) == 0 {
+        if crate::exec::ran_a_program(&ctx) {
             // SAFETY: this is the fexit of a `bprm_execve` with one
-            // parameter that returned 0.
+            // parameter that ran a program.
             unsafe { crate::exec::on_recover(&ctx) };
         }
+        0
+    }
+
+    /// The lineage of an exec, before the new program's first instruction,
+    /// for the execs that the kernel skips both programs above for.
+    /// Optional; T2 only. It needs the rounds that `trueroot_xtgt` notes.
+    #[lsm(hook = "bprm_committed_creds")]
+    pub fn trueroot_xcred(ctx: LsmContext) -> i32 {
+        // SAFETY: this is the hook, and its only argument.
+        unsafe { crate::exec::on_committed(ctx.arg(0)) };
         0
     }
 
@@ -173,8 +183,8 @@ mod programs {
     /// `core` group: one round per binary handler (`#!` scripts).
     #[fentry(function = "security_bprm_check")]
     pub fn trueroot_bprm(ctx: FEntryContext) -> i32 {
-        // SAFETY: this is the security_bprm_check fentry.
-        unsafe { crate::exec::on_bprm(&ctx) };
+        crate::foreign::before_exec();
+        crate::exec::note_round(ctx.arg(0));
         0
     }
 
@@ -239,7 +249,7 @@ mod programs {
         let prev: i32 = ctx.arg(4);
         if prev == 0 {
             // SAFETY: argument 0 of mmap_file is the `struct file *` or null.
-            unsafe { crate::foreign::on_map(ctx.arg(0), ctx.arg(2)) };
+            unsafe { crate::foreign::on_map(ctx.arg(0), ctx.arg(2), ctx.arg(3)) };
         }
         prev
     }
@@ -249,7 +259,7 @@ mod programs {
     #[fentry(function = "security_mmap_file")]
     pub fn trueroot_fcodef(ctx: FEntryContext) -> i32 {
         // SAFETY: argument 0 is the `struct file *` or null.
-        unsafe { crate::foreign::on_map(ctx.arg(0), ctx.arg(1)) };
+        unsafe { crate::foreign::on_map(ctx.arg(0), ctx.arg(1), ctx.arg(2)) };
         0
     }
 

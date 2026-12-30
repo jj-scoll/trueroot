@@ -22,7 +22,7 @@ use aya::maps::{MapError, MapInfo, MapType};
 use aya_obj::generated::bpf_map_type;
 use trueroot::config::Config;
 use trueroot::ebpf_obj::EBPF_OBJ;
-use trueroot_common::{config_idx, maps};
+use trueroot_common::{SelfId, config_idx, maps, self_kind};
 use trueroot_events::{Effective, Event, Tag, Tamper};
 
 use super::coverage::{coverage, is_coverage};
@@ -966,6 +966,29 @@ fn map_changes(pins: &BTreeMap<String, Pin>, wanted: &BTreeMap<String, MapDef>) 
     c
 }
 
+/// The work maps among `pins` that the last daemon has no `SELF_IDS` row for:
+/// this build makes them anew, since anyone could write to them.
+fn unguarded_work_maps(pins: &BTreeMap<String, Pin>) -> Result<Vec<String>> {
+    let rows = super::prevention::self_id_rows()?;
+    let guarded = |id| {
+        rows.contains(&SelfId {
+            kind: self_kind::MAP,
+            id,
+        })
+    };
+    let work = [
+        maps::ARGV_WORK,
+        maps::RECOVER_WORK,
+        maps::EXEC_EARLY,
+        maps::EXEC_WORK,
+    ];
+    Ok(work
+        .into_iter()
+        .filter(|name| pins.get(*name).is_some_and(|pin| !guarded(pin.id)))
+        .map(str::to_owned)
+        .collect())
+}
+
 /// The maps a daemon's log reports as reset, sorted.
 fn logged_resets(log: &str) -> Vec<String> {
     let mut names: Vec<String> = log
@@ -980,7 +1003,7 @@ fn logged_resets(log: &str) -> Vec<String> {
 /// Where `cargo xtask vmtest` installs `TRUEROOT_VMTEST_PREV_BIN`: the
 /// `trueroot` of an earlier release, the build an upgrade replaces
 /// (`deploy/dogfood/setup.sh` keeps it as `trueroot.prev`).
-const PREV_BIN: &str = "/usr/local/bin/trueroot-prev";
+pub(super) const PREV_BIN: &str = "/usr/local/bin/trueroot-prev";
 
 /// The ring reader's `SEQ` check interval (`ring_seq::CHECK_EVERY`).
 const SEQ_CHECK_EVERY: Duration = Duration::from_secs(2);
@@ -1013,7 +1036,7 @@ fn start_at_usual_tier(ctx: &Ctx, what: &str, log: &Path) -> Result<DaemonGuard>
 }
 
 /// `CONFIG[idx]`, as pinned.
-fn pinned_config(idx: u32) -> Result<u64> {
+pub(super) fn pinned_config(idx: u32) -> Result<u64> {
     pinned_u64_array(maps::CONFIG)?
         .get(&idx, 0)
         .with_context(|| format!("reading CONFIG[{idx}]"))
@@ -1058,6 +1081,10 @@ fn start_over_pins(
 ) -> Result<DaemonGuard> {
     let before = pinned_maps()?;
     let want = map_changes(&before, wanted);
+    let mut anew = want.replaced.clone();
+    anew.extend(unguarded_work_maps(&before)?);
+    anew.sort();
+    anew.dedup();
     let d = start_with_config_kept(ctx, what, log, generation)?;
     let after = pinned_maps()?;
     let replaced: Vec<String> = before
@@ -1072,8 +1099,8 @@ fn start_over_pins(
         want.created
     );
     ensure!(
-        replaced == want.replaced,
-        "{what} replaced the maps {replaced:?}; {:?} have another definition",
+        replaced == anew,
+        "{what} replaced the maps {replaced:?}, not {anew:?}; {:?} have another definition",
         want.replaced
     );
     ensure!(
@@ -1360,6 +1387,9 @@ pub(super) fn earlier_release(ctx: &Ctx) -> Result<(Ctx, String, String)> {
 ///
 /// Through all four starts:
 /// - exactly the maps with another definition are reset, and reported;
+///   besides them only a work map that the last daemon did not guard is made
+///   anew ([`unguarded_work_maps`]): `RECOVER_WORK` after 0.1.0-rc.3, from
+///   which only the upgrade is promised;
 /// - a process tagged under the first daemon stays tagged, and the policy
 ///   keeps the protected file from it ([`policy_holds`]);
 /// - `CONFIG` is kept: the policy generation goes on from build to build, and
@@ -1598,6 +1628,12 @@ mod tests {
         let ours = build_maps().unwrap();
         assert_eq!(ours.len(), maps::ALL.len());
         assert_eq!(map_changes(&own_pins(), &ours), MapChanges::default());
+    }
+
+    #[test]
+    fn the_rollback_scenario_knows_the_size_of_a_work_map() {
+        let size = build_maps().unwrap()[maps::RECOVER_WORK].value;
+        assert_eq!(size as usize, super::super::prevention::WORK_BYTES);
     }
 
     /// Each property the loader compares makes a map one to reset, and a map

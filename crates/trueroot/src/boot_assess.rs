@@ -56,7 +56,7 @@ fn read(path: &Path) -> Result<Option<BootState>, String> {
 
 fn write(path: &Path, s: &BootState) -> io::Result<()> {
     let body = serde_json::to_vec_pretty(s).map_err(io::Error::other)?;
-    secure::write_atomic(path, &body)
+    secure::write_private(path, &body)
 }
 
 /// Decides this start and records it. `Armed` is persisted before it is

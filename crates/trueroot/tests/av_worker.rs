@@ -220,3 +220,17 @@ fn rules_that_do_not_compile_are_fatal_without_their_text() {
     assert!(!e.contains("nonsense_identifier"), "{e}");
     assert_eq!(child.wait().unwrap().code(), Some(1));
 }
+
+/// The unit protects the daemon from the OOM killer, and a child inherits
+/// that. A worker is the one to end first.
+#[test]
+fn the_worker_does_not_inherit_the_daemons_oom_score() {
+    let own = "/proc/self/oom_score_adj";
+    let before = std::fs::read_to_string(own).unwrap();
+    // An ordinary user may not go below 0; any other value shows it too.
+    std::fs::write(own, "100").unwrap();
+    let w = start();
+    let theirs = std::fs::read_to_string(format!("/proc/{}/oom_score_adj", w.child.id()));
+    std::fs::write(own, before.trim()).unwrap();
+    assert_eq!(theirs.unwrap().trim(), "0");
+}

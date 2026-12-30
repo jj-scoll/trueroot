@@ -165,7 +165,7 @@ installing=1
 push "$BIN" /usr/local/bin/trueroot 0755
 r "$SUDO mkdir -p /etc/trueroot"
 push "$HERE/config.toml" /etc/trueroot/config.toml 0644
-for u in trueroot.service trueroot-watchdog.service trueroot-watchdog.timer; do
+for u in trueroot.slice trueroot.service trueroot-watchdog.service trueroot-watchdog.timer; do
 	push "$UNITS/$u" "/etc/systemd/system/$u" 0644
 done
 
