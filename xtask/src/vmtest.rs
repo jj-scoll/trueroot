@@ -1058,8 +1058,9 @@ fn ensure_bpf_lsm(sink: &Sink, inst: &str) -> Result<()> {
     }
     let start = Instant::now();
     loop {
-        sleep(Duration::from_secs(10));
-        // Errors are expected while the guest reboots; keep polling.
+        sleep(Duration::from_secs(1));
+        // Until it is down the guest answers with the old list, which has no
+        // bpf. Errors are expected while it reboots; keep polling.
         if let Ok(lsm) = read_lsm(inst)
             && lsm_has_bpf(&lsm)
         {
@@ -1067,6 +1068,12 @@ fn ensure_bpf_lsm(sink: &Sink, inst: &str) -> Result<()> {
                 "{inst}: BPF-LSM active after reboot: {}",
                 lsm.trim()
             ));
+            // sshd is up before the boot is over. Fails for `degraded`, which
+            // is the image's own business.
+            run_logged(
+                sink,
+                guest(inst).args(["systemctl", "is-system-running", "--wait"]),
+            )?;
             return Ok(());
         }
         if start.elapsed() > REBOOT_TIMEOUT {
