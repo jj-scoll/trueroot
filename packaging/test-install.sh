@@ -5,6 +5,34 @@
 # usage: sh packaging/test-install.sh
 set -eu
 
+# The tests are in blocks, `if in_part N`, that do not need each other. Each
+# block runs in a process of its own (`--part N`), which first makes everything
+# that is outside of the blocks. A quarter as many run at once as there are
+# threads: all of them on CI's boxes, one after another on a small machine.
+PARTS=8
+if [ "${1:-}" != --part ]; then
+	LOGS=$(mktemp -d)
+	trap 'rm -rf "${LOGS:?}"' EXIT
+	at_once=$(($(nproc) / 4))
+	[ "$at_once" -ge 1 ] || at_once=1
+	# shellcheck disable=SC2016 # expanded by the inner shell
+	seq "$PARTS" | xargs -P "$at_once" -I '{}' sh -c \
+		'sh "$1" --part {} >"$2/{}" 2>&1 && echo ok >"$2/{}.ok"' sh "$0" "$LOGS" || :
+	rc=0
+	for p in $(seq "$PARTS"); do
+		cat "$LOGS/$p"
+		[ -e "$LOGS/$p.ok" ] || { echo "part $p of $PARTS failed" && rc=1; }
+	done
+	echo "$(cat "$LOGS"/? | grep -c '^PASS ') tests passed"
+	exit "$rc"
+fi
+PART=$2
+# A block that no process runs would be a test that nobody misses.
+in_part() {
+	[ "$1" -le "$PARTS" ] || { echo "block $1, but PARTS=$PARTS" && exit 1; }
+	[ "$1" -eq "$PART" ]
+}
+
 HERE=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 SIGMA_SRC=$HERE/../crates/trueroot/assets/sigma
 umask 022
@@ -365,6 +393,11 @@ cp -r "$T/v2" "$T/badrule"
 echo '# FAILS' >>"$T/badrule/sigma/linux/miner.yml"
 mv "$T/badrule/sigma/web" "$T/badrule/sigma/extra"
 reseal badrule
+# `fewer` with another edited rule.
+cp -r "$T/fewer" "$T/edited"
+echo '# edited' >>"$T/edited/sigma/linux/log_wipe.yml"
+reseal edited
+echo 'retention_days = 1' >"$T/given.toml"
 
 UNITS="trueroot-watchdog.service trueroot-watchdog.timer trueroot.service trueroot.slice"
 
@@ -515,6 +548,7 @@ held_up() {
 	kill "$(cat "$T/held")" || :
 }
 
+if in_part 1; then
 new_root
 begin a_first_install_makes_no_daemon_directories
 run v1 install.sh
@@ -645,6 +679,8 @@ check version installed_is v2
 kill "$pid"
 end
 
+fi
+if in_part 2; then
 # The message has a name to start from, and nothing of the search stays behind.
 begin an_upgrade_ends_a_search_that_takes_too_long
 old_install
@@ -738,6 +774,8 @@ check "exit $rc" rc_is 0
 check "mode of an old one" mode_is /run/trueroot-install.lock 600
 end
 
+fi
+if in_part 3; then
 # Both scripts name the units one by one; a new unit file must reach them.
 begin scripts_name_every_packaged_unit
 : >"$T/err"
@@ -846,7 +884,6 @@ end
 
 begin upgrade_keeps_the_previous_binary_and_the_config
 echo 'retention_days = 7' >"$R/etc/trueroot/config.toml"
-echo 'retention_days = 1' >"$T/given.toml"
 run v2 install.sh --config "$T/given.toml"
 check "exit $rc" rc_is 0
 check binary installed_is v2
@@ -978,9 +1015,6 @@ check leftovers no_leftovers
 end
 
 begin a_changed_rule_alone_is_an_upgrade
-cp -r "$T/fewer" "$T/edited"
-echo '# edited' >>"$T/edited/sigma/linux/log_wipe.yml"
-reseal edited
 : >"$T/systemctl.log"
 run edited install.sh
 check "exit $rc" rc_is 0
@@ -999,6 +1033,7 @@ new_root
 run v1 install.sh --config "$T/v1/profiles/server.toml"
 add_user_rules
 snapshot /etc >"$T/before"
+fi
 # rolled_back: /etc is as it was, and v1 runs.
 rolled_back() {
 	check "exit $rc" rc_is 1
@@ -1010,6 +1045,7 @@ rolled_back() {
 	check leftovers no_leftovers
 	end
 }
+if in_part 3; then
 begin a_rule_that_does_not_load_rolls_the_packs_back
 run badrule install.sh
 rolled_back
@@ -1192,6 +1228,8 @@ check packs packs_are v1
 check "not set aside" set_aside_is linux mine
 end
 
+fi
+if in_part 4; then
 new_root
 begin an_edited_shipped_pack_is_replaced_with_a_message
 run v1 install.sh
@@ -1212,6 +1250,7 @@ check "dropped: exit $rc" rc_is 0
 check "dropped: did not say so" said 'edited shipped pack /etc/trueroot/sigma/web$'
 end
 
+fi
 # v2 with one more pack, `extra`, and another `linux`; bad with the same.
 cp -r "$T/edited/sigma/linux" "$T/linux.edited"
 for a in v2 bad; do
@@ -1244,6 +1283,7 @@ beside_extra() {
 	own_pack extra mine
 }
 
+if in_part 4; then
 beside_extra
 begin a_rollback_needs_no_space_for_the_users_pack
 snapshot /etc >"$T/before"
@@ -1383,6 +1423,8 @@ check "the user's pack" own_pack_is extra edited
 check leftovers no_leftovers
 end
 
+fi
+if in_part 5; then
 # The backup is older than the pack: an upgrade ended in exit 3 before.
 new_root
 begin a_pack_newer_than_the_backup_comes_back
@@ -1551,6 +1593,8 @@ check "not in the system log" grep -q 'previous version is back' "$T/syslog"
 check "the reboot is not in the system log" grep -q 'check the policy, then reboot' "$T/syslog"
 end
 
+fi
+if in_part 6; then
 new_root
 run v1 install.sh
 begin a_rollback_says_to_check_the_policy_and_reboot
@@ -1730,6 +1774,8 @@ run v2 install.sh --expect-tier T9
 check "exit $rc" rc_is 64
 end
 
+fi
+if in_part 7; then
 # The gate for a binary whose `status` has no --expect-tier.
 new_root
 begin json_gate_accepts_a_healthy_daemon
@@ -1817,6 +1863,8 @@ check "exit $rc" rc_is 0
 check binary installed_is v2
 end
 
+fi
+if in_part 8; then
 # A killed run of an older script left no record of the host. The version from
 # before is still installed, so its daemon can say.
 begin rerun_after_an_older_script_asks_the_daemon
@@ -2152,5 +2200,6 @@ ROOT="$R" PURGE=0 sh -c '. "$1"; remove /etc/trueroot' sh "$T/remove.sh" >"$T/er
 check "/etc/trueroot without --purge" rc_is 1
 check config present /etc/trueroot/config.toml
 end
+fi
 
 [ "$fails" -eq 0 ]
