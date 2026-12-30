@@ -1113,6 +1113,7 @@ pub(crate) fn limactl() -> Command {
 /// `mirror` URL (`TRUEROOT_IMAGE_MIRROR`, set in CI only), each image with a
 /// digest gets an entry before it at `<mirror>/<algo>/<hex>`: Lima checks
 /// the same digest on it and falls back to the upstream entry on any error.
+/// CI's `boot-vms.sh` makes the VMs of a leg ahead of time in the same way.
 fn create_args(inst: &str, yaml: &Path, mirror: Option<&str>) -> Vec<String> {
     let mut args = vec![
         "create".into(),
@@ -1120,12 +1121,12 @@ fn create_args(inst: &str, yaml: &Path, mirror: Option<&str>) -> Vec<String> {
         format!("--name={inst}"),
     ];
     if let Some(m) = mirror {
-        let base = serde_json::to_string(&format!("{}/", m.trim_end_matches('/')))
-            .expect("a string serializes");
         args.push("--set".into());
-        args.push(format!(
-            r#".images |= ([.[] | select(.digest) | {{"location": {base} + (.digest | sub(":"; "/")), "arch": .arch, "digest": .digest}}] + .)"#
-        ));
+        args.push(
+            include_str!("../../vm/lima/mirror.yq")
+                .trim_end()
+                .replace("@MIRROR@", m.trim_end_matches('/')),
+        );
     }
     args.push(yaml.display().to_string());
     args

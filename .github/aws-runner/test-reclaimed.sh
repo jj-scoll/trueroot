@@ -72,6 +72,27 @@ expect "a real failure beside a reclaim is not rerun" '{}'
 expect "jobs skipped after a lost build get boxes too" \
   '{"build":"tr-7-1-build-abc","vm-alma9":"tr-7-1-vm-alma9-abc"}'
 
+# The vm legs do not wait for build to end, so one that was lost fails them
+# too, on boxes that are fine.
+{ job check success tr-7-1-check-abc; job build failure tr-7-1-build-abc
+  job "vm (alma9)" failure tr-7-1-vm-alma9-abc; job ci-ok failure ubuntu-latest; } > "$tmp/jobs.l"
+{ box $DONE check; box $SPOT build; box $DONE vm-alma9; } > "$tmp/boxes.l"
+expect "a vm leg without a build is rerun with it" \
+  '{"build":"tr-7-1-build-abc","vm-alma9":"tr-7-1-vm-alma9-abc"}'
+
+{ box $DONE check; box $DONE build; box $DONE vm-alma9; } > "$tmp/boxes.l"
+expect "a vm leg after a build that failed is not rerun" '{}'
+
+{ job check failure tr-7-1-check-abc; job build failure tr-7-1-build-abc
+  job "vm (alma9)" failure tr-7-1-vm-alma9-abc; job ci-ok failure ubuntu-latest; } > "$tmp/jobs.l"
+{ box $DONE check; box $SPOT build; box $DONE vm-alma9; } > "$tmp/boxes.l"
+expect "a real failure beside a lost build is not rerun" '{}'
+
+{ job build success tr-7-1-build-abc; job "vm (alma9)" failure tr-7-1-vm-alma9-abc
+  job "vm (debian12)" failure tr-7-1-vm-debian12-abc; job ci-ok failure ubuntu-latest; } > "$tmp/jobs.l"
+{ box $DONE build; box $SPOT vm-alma9; box $DONE vm-debian12; } > "$tmp/boxes.l"
+expect "a real vm failure beside a lost vm leg is not rerun" '{}'
+
 { job launch failure ubuntu-latest; job check skipped ubuntu-latest
   job ci-ok failure ubuntu-latest; } > "$tmp/jobs.l"
 : > "$tmp/boxes.l"

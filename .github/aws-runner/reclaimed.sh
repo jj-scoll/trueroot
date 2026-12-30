@@ -27,12 +27,16 @@ boxes=$(aws ec2 describe-instances \
   --output json)
 
 # Every box whose job did not succeed is needed again: the reclaimed ones,
-# and those of jobs skipped because a job they need was lost.
+# those of jobs skipped because a job they need was lost, and those of the vm
+# legs when build was lost: they wait for its binaries (wait-build.sh) and
+# fail without them, which says nothing about the tests.
 labels=$(jq -nc --slurpfile jobs <(printf '%s\n' "$jobs") --argjson boxes "$boxes" '
   [$boxes[] | select(.[0] == "Server.SpotInstanceTermination") | .[2]] as $lost
   | [$jobs[] | select(.conclusion != "success" and .conclusion != "skipped") | .label] as $failed
   | [$jobs[] | select(.conclusion == "success") | .label] as $passed
-  | if ($failed | length) > 0 and ($failed - $lost | length) == 0
+  | (if any($jobs[]; .name == "build" and (.label | IN(($failed - ($failed - $lost))[])))
+     then [$boxes[] | select(.[1] | startswith("vm-")) | .[2]] else [] end) as $waited
+  | if ($failed | length) > 0 and ($failed - $lost - $waited | length) == 0
     then [$boxes[] | select(.[2] | IN($passed[]) | not) | {(.[1]): .[2]}] | add
     else {} end')
 
