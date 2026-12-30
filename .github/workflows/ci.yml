@@ -154,6 +154,10 @@ jobs:
       # file:line in panics and backtraces.
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
       CARGO_PROFILE_TEST_DEBUG: line-tables-only
+      # The checks run side by side, and the ones that build have a target
+      # folder each. GitHub's own runner has 4 threads and 14 GB of disk: there
+      # they take turns and share one folder.
+      TURN: ${{ needs.launch.result != 'success' && 'flock /tmp/turn' || '' }}
     steps:
       - name: free runner disk
         run: |
@@ -161,6 +165,32 @@ jobs:
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
           df -h /
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      # These need only the checkout, so they run while Nix is set up. A
+      # background step that fails, fails the job at `wait-all`.
+      - name: install and uninstall scripts
+        background: true
+        run: $TURN sh packaging/test-install.sh
+      - name: dogfood post-boot check
+        background: true
+        run: sh deploy/dogfood/test-postboot.sh
+      - name: dogfood setup
+        background: true
+        run: sh deploy/dogfood/test-setup.sh
+      - name: runner launch retries a failed listing
+        background: true
+        run: bash .github/aws-runner/test-launch.sh
+      - name: only jobs lost to a spot reclaim are re-run
+        background: true
+        run: bash .github/aws-runner/test-reclaimed.sh
+      - name: ci-ok gate verdicts
+        background: true
+        run: bash .github/scripts/test-ci-gate.sh
+      - name: release gate verdicts
+        background: true
+        run: bash .github/scripts/test-release-gate.sh
+      - name: cargo-test.sh verdicts
+        background: true
+        run: bash .github/scripts/test-cargo-test.sh
       - uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
         with:
           source-tag: v3.24.5
@@ -171,37 +201,43 @@ jobs:
           primary-key: nix-devshell-${{ runner.os }}-${{ steps.nixver.outputs.v }}-${{ hashFiles('flake.nix', 'flake.lock') }}
           restore-prefixes-first-match: nix-devshell-${{ runner.os }}-${{ steps.nixver.outputs.v }}-
           save: ${{ github.ref == 'refs/heads/main' }}
-      - name: fmt
-        run: nix develop -c cargo fmt --check
-      - name: clippy
-        run: nix develop -c cargo clippy --workspace -- -D warnings
-      - name: shellcheck
-        run: nix develop -c shellcheck deploy/dogfood/*.sh deploy/wazuh/*.sh packaging/*.sh .github/aws-runner/*.sh .github/scripts/*.sh
-      - name: dogfood post-boot check
-        run: sh deploy/dogfood/test-postboot.sh
-      - name: dogfood setup
-        run: sh deploy/dogfood/test-setup.sh
-      - name: install and uninstall scripts
-        run: sh packaging/test-install.sh
-      - name: runner launch retries a failed listing
-        run: bash .github/aws-runner/test-launch.sh
-      - name: only jobs lost to a spot reclaim are re-run
-        run: bash .github/aws-runner/test-reclaimed.sh
-      - name: ci-ok gate verdicts
-        run: bash .github/scripts/test-ci-gate.sh
-      - name: release gate verdicts
-        run: bash .github/scripts/test-release-gate.sh
+      # At most 10 background steps run at once; the longest come first.
       - name: test
-        run: nix develop -c cargo test --workspace
+        background: true
+        run: $TURN nix develop -c bash .github/scripts/cargo-test.sh --workspace
+      - name: clippy
+        background: true
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target${{ needs.launch.result == 'success' && '/clippy' || '' }}
+        run: $TURN nix develop -c cargo clippy --workspace -- -D warnings
+      # The three share a target folder: one builds xtask, the others wait.
       - name: failure table
-        run: nix develop -c cargo xtask failure-table-check
+        background: true
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target${{ needs.launch.result == 'success' && '/xtask' || '' }}
+        run: $TURN nix develop -c cargo xtask failure-table-check
       - name: sigma boundary
-        run: nix develop -c cargo xtask sigma-boundary-check
-      - name: licenses
-        run: nix develop -c cargo deny check licenses sources
+        background: true
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target${{ needs.launch.result == 'success' && '/xtask' || '' }}
+        run: $TURN nix develop -c cargo xtask sigma-boundary-check
       # The release archive carries this file; a release needs this job green.
       - name: third-party licence texts are up to date
-        run: nix develop -c cargo xtask licences-check
+        background: true
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target${{ needs.launch.result == 'success' && '/xtask' || '' }}
+        run: $TURN nix develop -c cargo xtask licences-check
+      - name: fmt
+        background: true
+        run: nix develop -c cargo fmt --check
+      - name: shellcheck
+        background: true
+        run: nix develop -c shellcheck deploy/dogfood/*.sh deploy/wazuh/*.sh packaging/*.sh .github/aws-runner/*.sh .github/scripts/*.sh
+      - name: licenses
+        background: true
+        run: nix develop -c cargo deny check licenses sources
+      - name: every check above passed
+        wait-all:
       # A new RustSec advisory can appear without any change here, so it fails
       # the nightly only. Elsewhere the step shows its error and the job goes on.
       - name: advisories
