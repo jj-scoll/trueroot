@@ -419,7 +419,13 @@ jobs:
         background: true
         env:
           DISTRO: ${{ matrix.distro }}
-        run: nix shell --inputs-from . nixpkgs#lima nixpkgs#qemu -c bash .github/scripts/boot-vms.sh "$DISTRO" "$SHARDS"
+        # To a file: nix's crash handler lives as long as the VMs, and would
+        # keep the output of the step open.
+        run: |
+          rc=0
+          nix shell --inputs-from . nixpkgs#lima nixpkgs#qemu -c bash .github/scripts/boot-vms.sh "$DISTRO" "$SHARDS" > "$RUNNER_TEMP/boot-vms.log" 2>&1 || rc=$?
+          cat "$RUNNER_TEMP/boot-vms.log"
+          exit "$rc"
       - name: wait for the binaries
         env:
           REPO: ${{ github.repository }}

@@ -19,7 +19,7 @@ ok() { # WHAT, then the command that must hold
 # limactl: notes its arguments. `start` answers once $TOGETHER are starting.
 cat > "$T/bin/limactl" <<'EOF2'
 #!/usr/bin/env bash
-printf '%s|' "$@" >> "$T/calls"; echo >> "$T/calls"
+line=$(printf '%s|' "$@"); echo "$line" >> "$T/calls" # one write: they run side by side
 [ "$1" != create ] || [ "$*" = "${*/$NO_CREATE/}" ] || exit 1
 [ "$1" != start ] || [ "$*" = "${*/$NO_START/}" ] || exit 1
 [ "$1" = start ] || exit 0
@@ -67,6 +67,29 @@ NO_START=ci-s2 boot "" alma9 3
 ok "a VM that does not start is left to xtask" [ "$?$(calls '^delete\|-f\|trueroot-alma9-ci-s2\|')$(calls '^delete')" = 011 ]
 NO_CREATE=ci-s2 boot "" alma9 3
 ok "so is one that cannot be made" [ "$?$(calls '^start.*ci-s2')$(calls '^start')" = 002 ]
+
+# The step of ci.yml, with a nix that leaves a helper behind, as the real one
+# does (its crash handler lives as long as the VMs) with the step's output open.
+cat > "$T/bin/nix" <<'EOF2'
+#!/usr/bin/env bash
+"$REAL_SLEEP" 6 &
+while [ "$1" != -c ]; do shift; done
+exec "${@:2}"
+EOF2
+chmod +x "$T/bin/nix"
+awk '/^      - / { on = 0 } /^      - id: boot$/ { on = 1 }
+  on && sub(/^        run: */, "") { run = 1; if ($0 != "|") print; next } on && run { sub(/^ */, ""); print }' \
+  "$here/../workflows/ci.yml" > "$T/step"
+ok "ci.yml has the step" grep -q 'boot-vms\.sh' "$T/step"
+step() {
+  : > "$T/calls"
+  (cd "$here/../.." && PATH="$T/bin:$PATH" TRUEROOT_VM_TAG=ci DISTRO=alma9 SHARDS=2 RUNNER_TEMP=$T \
+    NO_CREATE=none NO_START=ci-s2 TOGETHER=1 bash -e "$T/step") 2>&1 | cat > "$T/log"
+}
+t0=$SECONDS
+step
+ok "the step ends although nix leaves a helper behind" [ $((SECONDS - t0)) -lt 5 ]
+ok "and shows what the script said" grep -q 'ci-s2 did not start' "$T/log"
 
 wait_build() {
   rm -f "$T"/{artifacts,jobs}.n "$T/slept"
