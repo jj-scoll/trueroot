@@ -1530,29 +1530,49 @@ mod tests {
 
     /// Which legs ci.yml runs per event. Every leg is a paid machine per run
     /// (owner rulings): a PR runs one, a push three, and the nightly and
-    /// dispatches run every leg. `launch` starts its boxes from this list.
+    /// dispatches run every leg. `changed.sh` says which; a leg it leaves
+    /// out never runs in CI, and nothing else would tell.
     #[test]
     fn ci_runs_every_leg_nightly_and_few_on_prs_and_pushes() {
+        let legs = |event: &str| -> Vec<String> {
+            // A pull request that changes code, whatever this checkout holds.
+            let out = Command::new("bash")
+                .args([
+                    "-c",
+                    "git() { echo src/a.rs; }; . .github/scripts/changed.sh",
+                ])
+                .current_dir(workspace_root())
+                .env("EVENT", event)
+                .env("GITHUB_OUTPUT", "/dev/null")
+                .output()
+                .unwrap();
+            let text = String::from_utf8(out.stdout).unwrap();
+            let list = text.lines().find_map(|l| l.strip_prefix("distros="));
+            let list = list.unwrap_or_else(|| panic!("{event}: {text}{:?}", out.stderr));
+            serde_json::from_str(list).unwrap()
+        };
+        assert_eq!(legs("pull_request"), ["ubuntu2404"]);
+        assert_eq!(legs("push"), ["ubuntu2404", "debian12", "alma9"]);
+        for event in ["schedule", "workflow_dispatch"] {
+            assert_eq!(legs(event), LEGS, "{event}: a leg is missing in changed.sh");
+        }
+
         let ci =
             std::fs::read_to_string(workspace_root().join(".github/workflows/ci.yml")).unwrap();
-        let line = ci
-            .lines()
-            .find(|l| l.trim_start().starts_with("distros: ${{"))
-            .expect("ci.yml's changes job has a distros output");
-        // `<pr test> && '[..]' || <push test> && '[..]' || '[..]'`
-        let lists: Vec<Vec<String>> = line
-            .split('\'')
-            .filter(|s| s.starts_with('['))
-            .map(|s| serde_json::from_str(s).unwrap())
-            .collect();
-        assert_eq!(lists.len(), 3, "{line}");
-        assert_eq!(lists[0], ["ubuntu2404"], "pull_request");
-        assert_eq!(lists[1], ["ubuntu2404", "debian12", "alma9"], "push");
-        assert_eq!(lists[2], LEGS, "nightly and dispatch");
-        assert!(
-            ci.contains("DISTROS: ${{ join(fromJSON(needs.changes.outputs.distros), ' ') }}"),
-            "launch must size its boxes from the same list"
-        );
+        // `changes` and `launch` ask the same script, so there is a box for
+        // each leg of the matrix.
+        for (n, line) in [
+            (2, "run: bash .github/scripts/changed.sh"),
+            (1, "distros: ${{ steps.diff.outputs.distros }}"),
+            (
+                1,
+                "DISTROS: ${{ join(fromJSON(steps.diff.outputs.distros), ' ') }}",
+            ),
+            (1, "distro: ${{ fromJSON(needs.changes.outputs.distros) }}"),
+        ] {
+            let found = ci.lines().filter(|l| l.trim() == line).count();
+            assert_eq!(found, n, "ci.yml: {line}");
+        }
     }
 
     #[test]

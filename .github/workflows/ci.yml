@@ -52,31 +52,17 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       code: ${{ steps.diff.outputs.code }}
-      # The vm legs for this event (a JSON list): vm's matrix and launch's
-      # boxes both come from here.
-      distros: ${{ github.event_name == 'pull_request' && '["ubuntu2404"]' || github.event_name == 'push' && '["ubuntu2404","debian12","alma9"]' || '["fedora","debian12","ubuntu2404","ubuntu2404-nolsm","alma9","ubuntu2604","al2023","debian13"]' }}
+      # The vm legs for this event (a JSON list).
+      distros: ${{ steps.diff.outputs.distros }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        if: github.event_name == 'pull_request'
         with:
           fetch-depth: 2
+          sparse-checkout: .github/scripts
       - id: diff
-        run: |
-          if [ "${{ github.event_name }}" != pull_request ]; then
-            echo code=true >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          # HEAD is the PR's merge commit; its first parent is the base.
-          files=$(git diff --name-only HEAD^1 HEAD)
-          code=false
-          while IFS= read -r f; do
-            case "$f" in
-              docs/*|*.md) ;;
-              *) code=true ;;
-            esac
-          done <<< "$files"
-          echo "$files"
-          echo "code=$code" | tee -a "$GITHUB_OUTPUT"
+        env:
+          EVENT: ${{ github.event_name }}
+        run: bash .github/scripts/changed.sh
 
   # Every job but changes, launch and cleanup runs on its own ephemeral EC2
   # box (c8i.8xlarge, nested KVM), not on GitHub's metered runners: on
@@ -85,14 +71,15 @@ jobs:
   # run in this event, from the same conditions those jobs use; each box runs
   # one single-use (JIT) runner whose label ends in a random nonce, then
   # powers itself off. A job runs on ubuntu-latest only when launch was
-  # skipped (changes failed, a PR from a fork, or another repository); a
-  # failed launch skips the jobs rather than leaving them queued for a box,
+  # skipped (a PR from a fork, or another repository); a failed launch skips
+  # the jobs rather than leaving them queued for a box,
   # and ci-ok then fails. A fork's PR gets no secrets or OIDC token, so its
   # code never reaches these boxes: it is tested on GitHub's runners instead.
   # The role's OIDC trust admits any ref of this repository. See
   # .github/aws-runner/.
+  #
+  # launch does not wait for `changes`; it asks the same script itself.
   launch:
-    needs: changes
     if: >-
       github.repository == 'jj-scoll/trueroot' &&
       (github.event_name != 'pull_request' ||
@@ -107,7 +94,14 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          sparse-checkout: .github/aws-runner
+          fetch-depth: 2
+          sparse-checkout: |
+            .github/aws-runner
+            .github/scripts
+      - id: diff
+        env:
+          EVENT: ${{ github.event_name }}
+        run: bash .github/scripts/changed.sh
       - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
         with:
           role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/trueroot-ci-runner
@@ -116,9 +110,9 @@ jobs:
       - id: launch
         name: launch the boxes
         env:
-          CODE: ${{ needs.changes.outputs.code }}
+          CODE: ${{ steps.diff.outputs.code }}
           NIGHTLY: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
-          DISTROS: ${{ join(fromJSON(needs.changes.outputs.distros), ' ') }}
+          DISTROS: ${{ join(fromJSON(steps.diff.outputs.distros), ' ') }}
           # dist's matrix (keep the two in step).
           DIST_TARGETS: x86_64-unknown-linux-musl aarch64-unknown-linux-musl
           RUN_ID: ${{ github.run_id }}
@@ -189,6 +183,9 @@ jobs:
       - name: release gate verdicts
         background: true
         run: bash .github/scripts/test-release-gate.sh
+      - name: which boxes and legs a run gets
+        background: true
+        run: bash .github/scripts/test-changed.sh
       - name: cargo-test.sh verdicts
         background: true
         run: bash .github/scripts/test-cargo-test.sh
