@@ -1152,7 +1152,7 @@ fn stale_mirror_row_not_inherited(ctx: &Ctx) -> Result<()> {
     let res = (|| -> Result<DaemonGuard> {
         a.sigterm_and_wait(Duration::from_secs(10))?;
         // The gap: no program attached.
-        let links = Path::new(crate::ctx::PIN_ROOT).join("links");
+        let links = super::loader::links_dir();
         if links.exists() {
             fs::remove_dir_all(&links).context("removing the link pins")?;
         }

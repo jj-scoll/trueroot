@@ -1056,6 +1056,24 @@ pub fn trampoline_sites(attached: &[String]) -> Vec<String> {
     sites
 }
 
+/// Every kernel function that a hook of this build puts a BPF trampoline on,
+/// on some kernel or at some tier, each once. For the VM tests, which hold
+/// these functions between two daemons (`hold.rs` of `trueroot-vmtest`).
+pub fn every_trampoline_site() -> Vec<String> {
+    let mut sites: Vec<String> = XOK_FUNCS.map(str::to_owned).into();
+    for hook in all_hooks() {
+        let site = match hook.attach {
+            Attach::Lsm(hook) => format!("bpf_lsm_{hook}"),
+            Attach::FEntry(func) | Attach::FExit(func) => func.to_owned(),
+            Attach::BtfTracePoint(_) | Attach::CgroupSockAddr | Attach::CgroupSkb => continue,
+        };
+        if !sites.contains(&site) {
+            sites.push(site);
+        }
+    }
+    sites
+}
+
 /// The kernel hooks of the self-protection groups (W1 Task 11), in
 /// [`trueroot_common::self_hook::NAMES`] order.
 pub const SELFPROT_HOOKS: &[&str] = &trueroot_common::self_hook::NAMES;
@@ -3494,6 +3512,25 @@ mod tests {
     fn cgroups_that_cannot_be_read_leave_what_is_there() {
         let own = || Err(io::Error::from_raw_os_error(libc::EMFILE));
         level_cgroups(own, |ids| panic!("{ids:?} written")).unwrap();
+    }
+
+    #[test]
+    fn every_trampoline_site_has_those_of_all_hooks_and_the_exec_count() {
+        let every = every_trampoline_site();
+        let names: Vec<String> = all_hooks().map(|h| h.name.to_owned()).collect();
+        for site in trampoline_sites(&names) {
+            assert!(every.contains(&site), "{site}");
+        }
+        for site in XOK_FUNCS {
+            assert!(every.iter().any(|s| s == site), "{site}");
+        }
+        for tracepoint in ["sched_process_exec", "connect4"] {
+            assert!(!every.iter().any(|s| s == tracepoint), "{tracepoint}");
+        }
+        let mut once = every.clone();
+        once.sort();
+        once.dedup();
+        assert_eq!(once.len(), every.len());
     }
 
     /// Item 8 E: the functions the kernel lists in `enabled_functions` for

@@ -440,12 +440,16 @@ jobs:
         if: inputs.scenarios == ''
         env:
           CHANGED: ${{ github.event_name == 'pull_request' && '--changed origin/main' || '' }}
+          # On a PR alone, daemons start on kernel functions that something
+          # already holds. main and the nightly start them as a user does.
+          HOLD: ${{ github.event_name == 'pull_request' && '--hold' || '' }}
         run: |
           chmod +x target/vm/xtask
-          # $CHANGED is deliberately unquoted: it must split into two words.
+          # Both deliberately unquoted: $CHANGED must split into two words,
+          # and $HOLD into none where it is empty.
           # shellcheck disable=SC2086
           nix shell --inputs-from . nixpkgs#lima nixpkgs#qemu -c \
-            target/vm/xtask vmtest --distro "${{ matrix.distro }}" --scenario all --shards "$SHARDS" $CHANGED --prebuilt target/vm
+            target/vm/xtask vmtest --distro "${{ matrix.distro }}" --scenario all --shards "$SHARDS" $CHANGED $HOLD --prebuilt target/vm
       # Targeted repeat (workflow_dispatch with `scenarios`): each repetition
       # gets its own freshly created VM (TRUEROOT_VM_TAG=rep<i>, so its own
       # Lima instance: one boot, a clean daemon and state dir) in which the

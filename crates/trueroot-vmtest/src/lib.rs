@@ -5,6 +5,7 @@
 
 pub mod bench;
 pub mod ctx;
+pub mod hold;
 pub mod netclient;
 pub mod scenarios;
 pub mod soak;

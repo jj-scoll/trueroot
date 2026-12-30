@@ -452,8 +452,7 @@ fn response_enumeration_matches_proc(ctx: &Ctx) -> Result<()> {
     fresh()?;
     install_fixtures()?;
     ctx.install_test_catalogue(CATALOGUE);
-    let d = ctx.start_daemon_logged("", &[], log);
-    ctx.wait_status(d.pid(), READY)?;
+    let (d, _) = ctx.start_daemon_logged_ready("", log, READY)?;
     let result = enumeration_matches_proc(ctx, log);
     let _ = command(&["pkill", "-KILL", "-f", "trueroot-vmtest helper "]).status();
     let r = end(d);

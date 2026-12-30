@@ -1076,6 +1076,7 @@ fn probe_nixos() -> Result<()> {
 }
 
 fn probe_host_facts(ctx: &Ctx) -> Result<()> {
+    crate::hold::bare("looks up what programs can attach to");
     let release = fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
     println!("uname -r: {}", release.trim());
     match ctx.distro.as_str() {
@@ -1134,6 +1135,7 @@ const OBSERVERS: [(&str, &str); 5] = [
 /// The functions of `syms` that `/proc/kallsyms` lists and the ftrace list
 /// does not leave out (unreadable counts as listed).
 fn attachable<'a>(syms: impl IntoIterator<Item = &'a str>) -> Result<Vec<&'a str>> {
+    crate::hold::bare("looks up what programs can attach to");
     let kallsyms = fs::read_to_string("/proc/kallsyms").context("reading /proc/kallsyms")?;
     let ftrace = fs::read_to_string("/sys/kernel/tracing/available_filter_functions").ok();
     Ok(syms

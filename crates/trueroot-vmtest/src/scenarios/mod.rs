@@ -11,6 +11,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 
 use crate::ctx::Ctx;
+use crate::hold;
 
 pub mod atomic;
 pub mod av;
@@ -311,13 +312,24 @@ pub const NEXT: &str = "vmtest: next?";
 
 /// The order in which the VMs of a leg take the scenarios: the heaviest
 /// first, so that a long one never starts last, and those that do not apply
-/// to `distro` at the end. Every VM of a leg runs the same binary, so a number
-/// means the same scenario in each.
-fn queue_order<'a>(scenarios: &'a [Scenario], distro: &str) -> Vec<&'a Scenario> {
+/// to `distro` at the end. With `held`, those that run without placeholders
+/// ([`hold::BARE`]) before all others: the numbers a VM gets only rise, so it
+/// puts its placeholders on once and has them on until its run ends. Every VM
+/// of a leg runs the same binary, so a number means the same scenario in each.
+fn queue_order<'a>(scenarios: &'a [Scenario], distro: &str, held: bool) -> Vec<&'a Scenario> {
     let mut order: Vec<&Scenario> = scenarios.iter().collect();
-    order.sort_by_key(|s| (!s.applies_to(distro), std::cmp::Reverse(weight(s.name))));
+    order.sort_by_key(|s| {
+        (
+            !s.applies_to(distro),
+            held && !hold::is_bare(s.name),
+            std::cmp::Reverse(weight(s.name)),
+        )
+    });
     order
 }
+
+/// Puts the placeholders on ([`hold::hold`]).
+pub type Hold<'a> = &'a mut dyn FnMut(&mut dyn Write) -> Result<hold::Held>;
 
 /// Runs the scenario called `name` (or every scenario for `all`) on
 /// `ctx.distro`, writing one line per scenario and the summary to `out`.
@@ -378,16 +390,20 @@ pub fn run_shard(
 /// one past the end of [`queue_order`] ends the run. The host gives each number
 /// once, so when every VM of a leg has ended well, every scenario ran once.
 /// Without an answer the run is an error, never a short one that passes.
+/// `hold` is called once, before the first scenario that is not in
+/// [`hold::BARE`]; that it fails is an error too.
 pub fn run_queue(
     groups: &[(&str, &[Scenario])],
     modules: Option<&[&str]>,
+    mut hold: Option<Hold>,
     ctx: &Ctx,
     out: &mut impl Write,
     answers: &mut impl BufRead,
     clock: &mut dyn FnMut() -> Duration,
 ) -> Result<usize> {
     let scenarios = chosen(groups, "all", modules, ctx)?;
-    let order = queue_order(&scenarios, &ctx.distro);
+    let order = queue_order(&scenarios, &ctx.distro, hold.is_some());
+    let mut held = None;
     let mut next = |out: &mut dyn Write| {
         writeln!(out, "{NEXT}")?;
         out.flush()?;
@@ -397,9 +413,17 @@ pub fn run_queue(
             .trim_end()
             .parse()
             .with_context(|| format!("the host's answer is not a number: {line:?}"))?;
-        Ok(order.get(i).copied())
+        let next = order.get(i).copied();
+        if next.is_some_and(|s| s.applies_to(&ctx.distro) && !hold::is_bare(s.name))
+            && let Some(hold) = hold.take()
+        {
+            held = Some(hold(out)?);
+        }
+        Ok(next)
     };
-    run_each(&mut next, ctx, out, clock)
+    let failed = run_each(&mut next, ctx, out, clock);
+    drop(held);
+    failed
 }
 
 /// The scenarios that a run of `name` picks from: those of `modules`, without
@@ -937,6 +961,7 @@ mod tests {
         let r = run_queue(
             &[("fx", &fx)],
             None,
+            None,
             &Ctx::new(distro),
             &mut out,
             &mut answers.as_bytes(),
@@ -973,13 +998,82 @@ mod tests {
     fn the_queue_holds_every_scenario_once_heaviest_first_and_skips_last() {
         let all = all();
         for distro in LEGS {
-            let order = queue_order(&all, distro);
+            let order = queue_order(&all, distro, false);
             let names: std::collections::BTreeSet<_> = order.iter().map(|s| s.name).collect();
             assert_eq!((order.len(), names.len()), (all.len(), all.len()));
             let applies = order.iter().filter(|s| s.applies_to(distro)).count();
             assert!(order[..applies].iter().all(|s| s.applies_to(distro)));
             assert!(order[..applies].is_sorted_by_key(|s| std::cmp::Reverse(weight(s.name))));
         }
+    }
+
+    #[test]
+    fn with_placeholders_the_bare_scenarios_come_first() {
+        let all = all();
+        for distro in LEGS {
+            let order = queue_order(&all, distro, true);
+            assert_eq!(order.len(), all.len());
+            let applies = order.iter().filter(|s| s.applies_to(distro)).count();
+            assert!(order[..applies].iter().all(|s| s.applies_to(distro)));
+            let bare = order.iter().take_while(|s| hold::is_bare(s.name)).count();
+            assert!(bare > 0);
+            for part in [&order[..bare], &order[bare..applies]] {
+                assert!(part.is_sorted_by_key(|s| std::cmp::Reverse(weight(s.name))));
+            }
+            let late = order[bare..applies].iter().find(|s| hold::is_bare(s.name));
+            assert!(late.is_none(), "{:?}", late.map(|s| s.name));
+        }
+    }
+
+    #[test]
+    fn a_guest_puts_its_placeholders_on_once_before_the_first_scenario_for_them() {
+        let bare = named(hold::BARE[0].1[0]);
+        let t2 = Scenario {
+            distros: T2_LEGS,
+            ..named("t2")
+        };
+        let fx = [named("a"), t2, bare, named("b")];
+        let run = |distro: &str, answers: &str, holds: bool| {
+            let (mut out, mut held) = (Vec::new(), 0);
+            let mut hold = |out: &mut dyn Write| {
+                held += 1;
+                writeln!(out, "held")?;
+                if holds {
+                    Ok(hold::Held::none())
+                } else {
+                    bail!("no function could be held")
+                }
+            };
+            let r = run_queue(
+                &[("fx", &fx)],
+                None,
+                Some(&mut hold),
+                &Ctx::new(distro),
+                &mut out,
+                &mut answers.as_bytes(),
+                &mut || Duration::ZERO,
+            );
+            let out = String::from_utf8(out).unwrap();
+            let lines = out
+                .lines()
+                .filter(|l| *l != NEXT && !l.starts_with("vmtest "));
+            let lines: Vec<String> = lines.map(|l| l.replace(" (0 ms)", "")).collect();
+            (r, lines.join(","), held)
+        };
+        let first = format!("ok {}", bare.name);
+        let (r, out, held) = run("fedora", "0\n1\n2\n3\n4\n", true);
+        assert_eq!((r.unwrap(), held), (0, 1));
+        assert_eq!(out, format!("{first},held,ok a,ok t2,ok b"));
+        // Another guest took the rest, or the rest does not run here.
+        let (r, out, held) = run("fedora", "0\n4\n", true);
+        assert_eq!((r.unwrap(), out, held), (0, first.clone(), 0));
+        let (r, out, held) = run("ubuntu2404-nolsm", "0\n3\n4\n", true);
+        assert_eq!((r.unwrap(), held), (0, 0));
+        assert_eq!(out, format!("{first},skip t2"));
+        // It does not go on without them.
+        let (r, out, _) = run("fedora", "0\n1\n2\n", false);
+        assert!(r.is_err());
+        assert_eq!(out, format!("{first},held"));
     }
 
     /// Two modules of three scenarios each.

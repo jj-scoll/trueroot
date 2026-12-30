@@ -1,8 +1,9 @@
 //! `trueroot-vmtest run <scenario|all> --distro <leg> [--shard K/N]
 //! [--modules a,b]`: runs inside a VM as root; `--shard K/N` runs shard K of
-//! N of `all` (`scenarios::shard`), and `--shard queue` what the host deals it
-//! as it goes (`scenarios::run_queue`); `--modules` limits `all` to those
-//! scenario modules (`scenarios::by_module`) before the shards are dealt.
+//! N of `all` (`scenarios::shard`), and `--shard queue` what the host deals
+//! it as it goes (`scenarios::run_queue`; `queue-held`: beside the
+//! placeholders of `hold`); `--modules` limits `all` to those scenario
+//! modules (`scenarios::by_module`) before the shards are dealt.
 //!
 //! `trueroot-vmtest list`: prints every scenario name, one per line (what
 //! `cargo xtask failure-table-check` checks `docs/failure-table.md` against).
@@ -91,6 +92,7 @@ use std::time::Duration;
 use trueroot_events::Tag;
 use trueroot_vmtest::bench::{self, summary};
 use trueroot_vmtest::ctx::Ctx;
+use trueroot_vmtest::hold;
 use trueroot_vmtest::scenarios::{self, NIXOS};
 use trueroot_vmtest::soak;
 
@@ -1057,8 +1059,9 @@ fn parse_run_flags(rest: &[String]) -> Option<(String, Option<Vec<String>>)> {
     Some((shard.unwrap_or_else(|| "1/1".to_owned()), modules))
 }
 
-/// `--shard queue`.
+/// `--shard queue`, and the same with placeholders ([`hold`]).
 const QUEUE: &str = "queue";
+const QUEUE_HELD: &str = "queue-held";
 
 /// The host's answers: stdin, read through a descriptor that no child
 /// inherits. Descriptor 0 becomes a pipe at its end, which is what the
@@ -1085,8 +1088,12 @@ fn run_scenarios(
     let modules: Option<Vec<&str>> = modules.map(|m| m.iter().map(String::as_str).collect());
     let (groups, modules) = (scenarios::by_module(), modules.as_deref());
     let (out, clock) = (&mut std::io::stdout(), &mut || t0.elapsed());
-    let failed = if shard == QUEUE && scenario == "all" {
-        answers().and_then(|mut a| scenarios::run_queue(&groups, modules, &ctx, out, &mut a, clock))
+    let failed = if [QUEUE, QUEUE_HELD].contains(&shard) && scenario == "all" {
+        let mut hold = |out: &mut dyn std::io::Write| hold::hold(out);
+        let hold: Option<scenarios::Hold> = (shard == QUEUE_HELD).then_some(&mut hold);
+        answers().and_then(|mut a| {
+            scenarios::run_queue(&groups, modules, hold, &ctx, out, &mut a, clock)
+        })
     } else {
         shard
             .parse()

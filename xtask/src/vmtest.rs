@@ -290,6 +290,9 @@ pub struct Plan {
     /// `--changed`: run only these scenario modules (guest `--modules`);
     /// `None` runs every module.
     pub modules: Option<Vec<&'static str>>,
+    /// `--hold`: the guests put placeholders on the daemon's kernel functions
+    /// (`crates/trueroot-vmtest/src/hold.rs`).
+    pub hold: bool,
 }
 
 /// One VM of a run: number `shard` (1-based) of `leg`.
@@ -347,7 +350,7 @@ impl Plan {
         .to_vec();
         if self.shards > 1 {
             argv.push("--shard".to_owned());
-            argv.push("queue".to_owned());
+            argv.push(if self.hold { "queue-held" } else { "queue" }.to_owned());
         }
         if let Some(modules) = &self.modules {
             argv.push("--modules".to_owned());
@@ -399,6 +402,7 @@ pub fn plan(distro: &str, scenario: &str, jobs: usize, shards: usize, tag: &str)
         tag: tag.to_owned(),
         shards,
         modules: None,
+        hold: false,
     })
 }
 
@@ -594,6 +598,7 @@ impl Binaries {
 /// keep running after a failure so the report is complete.
 /// `changed` is the `--changed` base ref: run only the modules its diff can
 /// affect (see [`changed_plan`]); nothing to run is a pass without a VM.
+#[expect(clippy::too_many_arguments, reason = "one per flag")]
 pub fn run(
     distro: &str,
     scenario: &str,
@@ -602,10 +607,15 @@ pub fn run(
     keep: bool,
     binaries: &Binaries,
     changed: Option<&str>,
+    hold: bool,
 ) -> Result<bool> {
     let root = std::fs::canonicalize(workspace_root()).context("canonicalizing the repo root")?;
     let tag = resolve_tag(env_tag()?.as_deref(), &root)?;
     let mut plan = plan(distro, scenario, jobs, shards, &tag)?;
+    if hold && shards == 1 {
+        bail!("--hold needs --shards 2 or more");
+    }
+    plan.hold = hold;
     if let Some(base) = changed {
         if scenario != "all" {
             bail!("--changed needs --scenario all, not {scenario:?}");
@@ -1569,10 +1579,17 @@ mod tests {
                 "DISTROS: ${{ join(fromJSON(steps.diff.outputs.distros), ' ') }}",
             ),
             (1, "distro: ${{ fromJSON(needs.changes.outputs.distros) }}"),
+            // main and the nightly start the daemon on a kernel as a user
+            // has it, without the placeholders of `--hold`.
+            (
+                1,
+                "HOLD: ${{ github.event_name == 'pull_request' && '--hold' || '' }}",
+            ),
         ] {
             let found = ci.lines().filter(|l| l.trim() == line).count();
             assert_eq!(found, n, "ci.yml: {line}");
         }
+        assert_eq!(ci.matches("--hold").count(), 1);
     }
 
     #[test]
@@ -2287,6 +2304,14 @@ mod tests {
         let git = FakeGit::new(Some("abc"), "", "");
         assert!(git.plan("--all").is_err());
         assert!(git.calls.borrow().is_empty());
+    }
+
+    #[test]
+    fn guest_argv_asks_for_the_placeholders() {
+        let mut p = plan("debian12", "all", 1, 2, "wt1").unwrap();
+        p.hold = true;
+        let argv = p.guest_argv(&p.units()[1], "all");
+        assert_eq!(argv[6..], ["--shard", "queue-held"]);
     }
 
     #[test]

@@ -17,7 +17,7 @@ use trueroot_common::TaskLineage;
 use trueroot_common::foreign::{StartRow, start_flag};
 use trueroot_events::EntityId;
 
-use super::super::loader::{earlier_release, print_log};
+use super::super::loader::{earlier_release, links_dir, print_log};
 use super::fakes::{Owned, Segments, fork_library, overlay};
 use super::*;
 
@@ -462,7 +462,7 @@ fn restart_with(
     meanwhile: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     d.sigterm_and_wait(Duration::from_secs(10))?;
-    let pins = std::path::Path::new(crate::ctx::PIN_ROOT).join("links");
+    let pins = links_dir();
     if links == Links::Removed && pins.exists() {
         fs::remove_dir_all(&pins).context("removing the link pins")?;
     }
@@ -715,7 +715,7 @@ fn opener_after_a_start_that_ended_early(ctx: &Ctx) -> Result<()> {
         waiting.push(("early", true, Waiting { child, script, go }));
         exec_by_pid(ctx, pid, "lt-agent")?;
 
-        let links = std::path::Path::new(crate::ctx::PIN_ROOT).join("links");
+        let links = links_dir();
         d.sigterm_and_wait(Duration::from_secs(10))?;
         fs::remove_dir_all(&links).context("removing the link pins")?;
         fs::remove_file(map_pin("FOREIGN_CODE")).context("removing the map")?;

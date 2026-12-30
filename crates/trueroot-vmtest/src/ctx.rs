@@ -23,6 +23,8 @@ use anyhow::{Context, Result, bail, ensure};
 use trueroot::ecs_chunks::{ChunkKey, parse_chunk_name};
 use trueroot_events::{Event, Tag};
 
+use crate::hold;
+
 use crate::bench::classify::{Class, TABLE, at};
 
 /// The agent binary; `cargo xtask vmtest` installs it here.
@@ -377,8 +379,9 @@ impl Ctx {
 
     /// Prints `daemon-ready <ms> ms` the first time it is called for `pid`:
     /// ms since the daemon's spawn, or since `call_start` if this run did not
-    /// spawn it. Call on the success path of a status wait.
-    pub fn note_ready(&self, pid: u32, call_start: Instant) {
+    /// spawn it. Call on the success path of a status wait. Whether this was
+    /// the first time.
+    pub fn note_ready(&self, pid: u32, call_start: Instant) -> bool {
         let ms = self
             .ready
             .lock()
@@ -387,12 +390,15 @@ impl Ctx {
         if let Some(ms) = ms {
             println!("daemon-ready {ms} ms");
         }
+        ms.is_some()
     }
 
     /// Writes `cfg` to [`CONFIG_PATH`], removes earlier `events-*.jsonl` so
     /// [`Ctx::wait_event`] only sees this run's events, and spawns
     /// `trueroot daemon --config <CONFIG_PATH>` with inherited stdout/stderr.
-    /// Returns once the process is spawned; it does not wait for readiness.
+    /// Returns once the process is spawned; it does not wait for readiness,
+    /// so only a scenario that runs without placeholders may use it
+    /// ([`hold`]). [`Ctx::start_daemon_ready`] waits.
     pub fn start_daemon(&self, cfg: &str) -> DaemonGuard {
         self.start_daemon_with(cfg, &[])
     }
@@ -400,18 +406,47 @@ impl Ctx {
     /// [`Ctx::start_daemon`] with `extra` appended to the daemon argv, e.g.
     /// `["--test-reject-program", "file_open"]`.
     pub fn start_daemon_with(&self, cfg: &str, extra: &[&str]) -> DaemonGuard {
+        hold::bare(NO_WAIT);
         self.spawn_daemon(cfg, extra, Stdio::inherit())
     }
 
     /// [`Ctx::start_daemon_with`] with the daemon's stderr (its log) written
     /// to `log` instead of inherited, so a scenario can assert on log lines.
     pub fn start_daemon_logged(&self, cfg: &str, extra: &[&str], log: &Path) -> DaemonGuard {
+        hold::bare(NO_WAIT);
         let f = fs::File::create(log).unwrap_or_else(|e| panic!("creating {}: {e}", log.display()));
         self.spawn_daemon(cfg, extra, Stdio::from(f))
     }
 
+    /// [`Ctx::start_daemon_with`] and [`Ctx::wait_status`], with nothing in
+    /// between.
+    pub fn start_daemon_ready(
+        &self,
+        cfg: &str,
+        extra: &[&str],
+        timeout: Duration,
+    ) -> Result<(DaemonGuard, serde_json::Value)> {
+        let d = self.spawn_daemon(cfg, extra, Stdio::inherit());
+        let status = self.wait_status(d.pid(), timeout)?;
+        Ok((d, status))
+    }
+
+    /// [`Ctx::start_daemon_ready`] with the daemon's log in `log`.
+    pub fn start_daemon_logged_ready(
+        &self,
+        cfg: &str,
+        log: &Path,
+        timeout: Duration,
+    ) -> Result<(DaemonGuard, serde_json::Value)> {
+        let f = fs::File::create(log).with_context(|| format!("creating {}", log.display()))?;
+        let d = self.spawn_daemon(cfg, &[], Stdio::from(f));
+        let status = self.wait_status(d.pid(), timeout)?;
+        Ok((d, status))
+    }
+
     fn spawn_daemon(&self, cfg: &str, extra: &[&str], stderr: Stdio) -> DaemonGuard {
-        self.prepare_daemon(cfg);
+        hold::bare_start(extra, &Path::new(PIN_ROOT).join("links"));
+        self.write_config(cfg);
         let child = Command::new(&self.bin)
             .args(&self.daemon_args)
             .args(extra)
@@ -440,6 +475,11 @@ impl Ctx {
     /// What [`Ctx::start_daemon`] does before the spawn, for a daemon that
     /// something else starts.
     pub fn prepare_daemon(&self, cfg: &str) {
+        hold::bare("leaves the start of the daemon to something else");
+        self.write_config(cfg);
+    }
+
+    fn write_config(&self, cfg: &str) {
         write_file(&self.config_path, &without_fim(cfg))
             .unwrap_or_else(|e| panic!("writing {}: {e}", self.config_path.display()));
         let old = ecs_files(&self.ecs_dir)
@@ -509,6 +549,7 @@ impl Ctx {
 
     /// Runs `trueroot <args>` to completion and captures its output.
     pub fn trueroot_cli(&self, args: &[&str]) -> Output {
+        bare_command(args);
         Command::new(&self.bin)
             .args(args)
             .stdin(Stdio::null())
@@ -519,6 +560,7 @@ impl Ctx {
     /// As [`Ctx::trueroot_cli`], but gives the command `limit` to end.
     /// `None` when it did not; it has then been killed.
     pub fn trueroot_cli_within(&self, args: &[&str], limit: Duration) -> Option<Output> {
+        bare_command(args);
         let child = Command::new(&self.bin)
             .args(args)
             .stdin(Stdio::null())
@@ -599,7 +641,9 @@ impl Ctx {
         loop {
             let last = match self.status_json() {
                 Ok(v) if v["pid"] == pid && v["heartbeat_ns"].as_u64().is_some_and(|n| n > 0) => {
-                    self.note_ready(pid, call_start);
+                    if self.note_ready(pid, call_start) {
+                        println!("{}", hooks_line(&v));
+                    }
                     return Ok(v);
                 }
                 Ok(v) => v.to_string(),
@@ -617,6 +661,7 @@ impl Ctx {
     /// that vanish while being listed are skipped; any other error panics,
     /// so a permissions problem never reads as "0 programs loaded".
     pub fn trueroot_prog_count(&self) -> usize {
+        hold::bare("counts the loaded programs");
         let names = aya::programs::loaded_programs().filter_map(|r| match r {
             Ok(info) => Some(info.name().to_vec()),
             Err(aya::programs::ProgramError::SyscallError(e))
@@ -627,6 +672,34 @@ impl Ctx {
             Err(e) => panic!("listing loaded BPF programs: {e}"),
         });
         count_trueroot(names)
+    }
+}
+
+/// What the daemon runs with, on one line, to compare two runs by: the tier,
+/// how many hooks are attached and a hash of their names in order, those that
+/// failed, and how many reasons the tier has.
+fn hooks_line(status: &serde_json::Value) -> String {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let attached = status["hooks_attached"].to_string();
+    let mut hash = DefaultHasher::new();
+    attached.hash(&mut hash);
+    let count = |key: &str| status[key].as_array().map_or(0, Vec::len);
+    format!(
+        "daemon-hooks tier {}, {} attached ({:016x}), failed {}, {} reasons",
+        status["tier"],
+        count("hooks_attached"),
+        hash.finish(),
+        status["hooks_failed"],
+        count("reasons"),
+    )
+}
+
+const NO_WAIT: &str = "starts a daemon without waiting for it";
+
+/// The watchdog removes the pins of a dead daemon ([`hold::bare`]).
+fn bare_command(args: &[&str]) {
+    if args.first() == Some(&"watchdog") {
+        hold::bare("runs the watchdog");
     }
 }
 

@@ -575,8 +575,7 @@ fn canary_quiet_under_ring_flood(ctx: &Ctx) -> Result<()> {
     fresh()?;
     let cfg = format!("ringbuf_bytes = 16384\n{CANARY_CFG}");
     let log = std::path::Path::new("/tmp/trueroot-vmtest-flood.log");
-    let d = ctx.start_daemon_logged(&cfg, &[], log);
-    ctx.wait_status(d.pid(), READY)?;
+    let (d, _) = ctx.start_daemon_logged_ready(&cfg, log, READY)?;
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let flooders: Vec<_> = (0..FLOODERS)
         .map(|_| {
@@ -682,6 +681,7 @@ const XC_WORK: &str = "/var/tmp/trueroot-xc";
 /// `status.json` `cross_hook` once it has a baseline: before that the
 /// check gives no verdict, and a change would be taken as the start state.
 fn xc_armed(ctx: &Ctx) -> Result<serde_json::Value> {
+    crate::hold::bare("compares a trampoline's count with a tracepoint's");
     let deadline = Instant::now() + XC_WITHIN;
     loop {
         let s = ctx.status_json()?;
@@ -1675,6 +1675,7 @@ const INTEGRITY_CFG: &str = "integrity_interval_s = 2\ncoverage_interval_s = 360
 
 /// `status.json` `integrity.checks`, once the first run has finished.
 fn integrity_checks(ctx: &Ctx) -> Result<Vec<serde_json::Value>> {
+    crate::hold::bare("reads what the daemon says of its trampolines");
     crate::ctx::wait_until("status.json integrity", WITHIN, || {
         ctx.status_json().is_ok_and(|s| s["integrity"].is_object())
     })?;
