@@ -673,6 +673,8 @@ fn canary_missing_when_exec_blinded(ctx: &Ctx) -> Result<()> {
 /// one-second readings) or for a verdict (ten more, for the window to hold
 /// nothing from before the change).
 const XC_WITHIN: Duration = Duration::from_secs(30);
+/// The status follows the event within a pass or two, of 1 s each.
+const STATUS_WITHIN: Duration = Duration::from_secs(5);
 /// How far the staged scenarios move one count.
 const XC_BURST: u64 = 20;
 /// Where [`cross_hook_balanced`] keeps its script and its non-binary.
@@ -909,7 +911,17 @@ fn xc_starved(
         want.as_str(),
         c.status.as_str()
     );
-    let s = ctx.status_json()?;
+    // The pass that sends the event writes the status after it. Until then the
+    // file is of a pass before the verdict, which has the gap and no tamper.
+    let mut s = serde_json::Value::Null;
+    let waited = crate::ctx::wait_until("last_tamper in status.json", STATUS_WITHIN, || {
+        s = ctx.status_json().unwrap_or_default();
+        s["last_tamper"]["kinds"]
+            .to_string()
+            .contains(want.as_str())
+    });
+    let last = &s["last_tamper"]["kinds"];
+    waited.with_context(|| format!("last_tamper.kinds {last}"))?;
     let x = &s["cross_hook"];
     println!(
         "coverage event {} reports tamper {}; cross_hook {x}",
@@ -921,8 +933,6 @@ fn xc_starved(
         "lost_execs {}, want {lost:?}",
         x["lost_execs"]
     );
-    let last = s["last_tamper"]["kinds"].to_string();
-    ensure!(last.contains(want.as_str()), "last_tamper.kinds {last}");
 
     drop(d);
     fresh()

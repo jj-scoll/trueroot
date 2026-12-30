@@ -247,7 +247,7 @@ fn reasons(status: &serde_json::Value) -> Vec<String> {
 
 /// Polls the trueroot program count until `pred` holds, or it has not fallen
 /// for [`SETTLE`].
-pub(super) fn settle(ctx: &Ctx, pred: impl Fn(usize) -> bool) -> usize {
+pub(crate) fn settle(ctx: &Ctx, pred: impl Fn(usize) -> bool) -> usize {
     settle_on(|| ctx.trueroot_prog_count(), SETTLE, pred)
 }
 

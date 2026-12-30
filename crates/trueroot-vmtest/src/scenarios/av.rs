@@ -10,7 +10,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
+use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::thread::{self, JoinHandle, sleep};
@@ -1351,7 +1351,7 @@ impl Holders {
             h.children.push(c);
         }
         // Through a shell: SELinux lets systemd itself run no file from here.
-        let status = command(&[
+        let ran = command(&[
             "systemd-run",
             "--quiet",
             "--unit",
@@ -1362,8 +1362,14 @@ impl Holders {
             "-c",
             &format!("exec {exe_str} 600"),
         ])
-        .status()?;
-        ensure!(status.success(), "systemd-run: {status}");
+        .stderr(Stdio::piped())
+        .output()?;
+        ensure!(
+            ran.status.success(),
+            "systemd-run: {}: {}",
+            ran.status,
+            String::from_utf8_lossy(&ran.stderr).trim()
+        );
         let shown = Command::new("systemctl")
             .args(["show", "-p", "MainPID", "--value", HOLDER_UNIT])
             .output()?;

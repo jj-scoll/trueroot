@@ -32,8 +32,8 @@ use super::net_dns::{
 };
 use super::net_flows::{begin, client, field, is, pid_of, tagged};
 use super::policy::{
-    RING_PAUSE, RING_PAUSE_ARGS, SMALL_RING, exec_was_refused, fill_ring, in_pause, remove_dir,
-    write,
+    RING_PAUSE, RING_PAUSE_ARGS, SMALL_RING, exec_was_refused, fill_ring, in_pause,
+    load_socket_diag, remove_dir, write,
 };
 use super::{LEGS, Scenario};
 use crate::ctx::{CONFIG_PATH, Ctx};
@@ -449,6 +449,7 @@ fn egress_alert_survives_full_ring(ctx: &Ctx) -> Result<()> {
 /// process's tag and still goes through in audit mode. Only its record is
 /// lost, and counted in `would_deny_lost` and nowhere else.
 fn egress_alert_overflow_is_counted(ctx: &Ctx) -> Result<()> {
+    load_socket_diag();
     let d = begin(ctx, &format!("{CFG}{SMALL_RING}"), RING_PAUSE_ARGS)?;
     let ready = Instant::now();
     let a = acceptor()?;
