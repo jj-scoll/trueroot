@@ -2074,7 +2074,8 @@ end
 
 begin ctrl_c_while_the_status_is_read_rolls_back
 rc=0
-sh -c 'echo $$ >"$T/installer"; exec sh "$1"' sh "$T/ctrlc/install.sh" >"$T/err" 2>&1 || rc=$?
+# shellcheck disable=SC2016 # expanded by the inner shell
+env --default-signal=INT sh -c 'echo $$ >"$T/installer"; exec sh "$1"' sh "$T/ctrlc/install.sh" >"$T/err" 2>&1 || rc=$?
 check "exit $rc" rc_is 1
 check binary installed_is v1
 check "did not say so" said 'interrupted'
