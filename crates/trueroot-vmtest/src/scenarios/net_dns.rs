@@ -821,23 +821,37 @@ fn dns_reject_falls_back(ctx: &Ctx) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
-    /// Whatever scenario comes next in the process binds the same address.
+    /// Whatever scenario comes next in the process binds the same address. The
+    /// test looks at the files of this process and does not bind: that fails
+    /// as well while a child that another test starts has a copy of them, from
+    /// its fork to its exec.
     #[test]
     fn a_dropped_slow_resolver_frees_its_address() {
-        // An address no other test uses, so that none takes the port.
-        let free = UdpSocket::bind("127.7.7.7:0").unwrap();
-        let addr = free.local_addr().unwrap().to_string();
-        drop(free);
-        let r = slow_resolver(&addr, Duration::from_millis(20)).unwrap();
+        // An address no other test uses: its only socket is the resolver's.
+        let r = slow_resolver("127.7.7.7:0", Duration::from_millis(20)).unwrap();
+        let sockets = fs::read_to_string("/proc/net/udp").unwrap();
+        let socket = sockets.lines().find(|l| l.contains(" 0707077F:")).unwrap();
+        let fields: Vec<&str> = socket.split_whitespace().collect();
+        let port = fields[1].split_once(':').unwrap().1;
+        let addr = ("127.7.7.7", u16::from_str_radix(port, 16).unwrap());
+        let ours = format!("socket:[{}]", fields[9]);
+        let open = || {
+            let files = fs::read_dir("/proc/self/fd").unwrap().flatten();
+            let mut files = files.filter_map(|f| fs::read_link(f.path()).ok());
+            files.any(|f| f == Path::new(&ours))
+        };
+        assert!(open(), "{ours} is not the resolver's");
         let s = UdpSocket::bind("127.0.0.1:0").unwrap();
         s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-        s.send_to(&dns_query(7, "a.test"), &addr).unwrap();
+        s.send_to(&dns_query(7, "a.test"), addr).unwrap();
         s.recv(&mut [0u8; 512]).expect("no reply");
         // One more, whose answer is still due when the guard goes.
-        s.send_to(&dns_query(7, "b.test"), &addr).unwrap();
+        s.send_to(&dns_query(7, "b.test"), addr).unwrap();
         drop(r);
-        UdpSocket::bind(&addr).expect("the address is still taken");
+        assert!(!open(), "the address is still taken");
     }
 }
