@@ -42,14 +42,14 @@ here=$(cd "$(dirname "$0")" && pwd)
 template=$(<"$here/user-data.sh")
 template=${template//@LIFETIME_MIN@/$LIFETIME_MIN}
 nonce=$(od -An -N6 -tx1 /dev/urandom | tr -d ' \n')
-userdata="$RUNNER_TEMP/user-data.sh"
-errfile="$RUNNER_TEMP/run-instances.err"
-trap 'rm -f "$userdata" "$errfile"' EXIT
+work=$(mktemp -d "$RUNNER_TEMP/launch.XXXXXX")
+trap 'rm -rf "$work"' EXIT
 
 # launch KEY NAME: each market of MARKETS in turn, in each subnet. Fails
 # only when every attempt fails.
 launch() {
   local key=$1 name=$2 market subnet id err
+  local userdata=$work/$1.user-data errfile=$work/$1.err
   local tags="ResourceType=instance,Tags=[{Key=project,Value=trueroot-ci},{Key=managed-by,Value=manual},{Key=Name,Value=$name},{Key=gh-run-id,Value=$RUN_ID},{Key=gh-run-attempt,Value=$RUN_ATTEMPT},{Key=gh-job,Value=$key}]"
   for market in $MARKETS; do
     for subnet in "${SUBNETS[@]}"; do
@@ -72,9 +72,9 @@ launch() {
   return 1
 }
 
-labels='{}'
-names=()
-for key in $KEYS; do
+# box KEY: a runner and the box for it. Leaves its name and label in $work.
+box() {
+  local key=$1 name label resp jit rlabels
   # At most 62 characters for the longest key (dist-aarch64-unknown-linux-musl).
   name="tr-$RUN_ID-$RUN_ATTEMPT-$key-$nonce"
   label=$(jq -r --arg k "$key" --arg n "$name" '.[$k] // $n' <<< "$LABELS")
@@ -97,11 +97,31 @@ for key in $KEYS; do
     echo "::error::$key: unexpected JIT config format"
     exit 1
   fi
-  (umask 077 && printf '%s\n' "${template//@JIT_CONFIG@/"$jit"}" > "$userdata")
+  (umask 077 && printf '%s\n' "${template//@JIT_CONFIG@/"$jit"}" > "$work/$key.user-data")
   launch "$key" "$name"
-  rm -f "$userdata"
-  labels=$(jq -c --arg k "$key" --arg v "$label" '. + {($k): $v}' <<< "$labels")
-  names+=("$name")
+  rm -f "$work/$key.user-data"
+  printf '%s\n' "$label" > "$work/$key.label"
+  printf '%s\n' "$name" > "$work/$key.name"
+}
+
+# Side by side: one after another, five boxes took 12 s to ask for.
+pids=()
+for key in $KEYS; do
+  box "$key" &
+  pids+=("$!")
+done
+failed=
+for pid in "${pids[@]}"; do
+  wait "$pid" || failed=1
+done
+# The cleanup job deletes the boxes of a launch that failed.
+[ -z "$failed" ] || exit 1
+
+labels='{}'
+names=()
+for key in $KEYS; do
+  labels=$(jq -c --arg k "$key" --arg v "$(<"$work/$key.label")" '. + {($k): $v}' <<< "$labels")
+  names+=("$(<"$work/$key.name")")
 done
 
 if [ "${#names[@]}" -eq 0 ]; then
@@ -133,7 +153,7 @@ while :; do
     echo "::error::runners not online after ${ONLINE_TIMEOUT_S}s: ${missing[*]}"
     exit 1
   fi
-  sleep 10
+  sleep 3
 done
 
 echo "labels=$labels" >> "$GITHUB_OUTPUT"
