@@ -160,10 +160,6 @@ jobs:
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
           df -h /
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      # TEMPORARY: must turn this job and ci-ok red.
-      - name: TEMPORARY step that fails on purpose
-        background: true
-        run: exit 1
       # These need only the checkout, so they run while Nix is set up. A
       # background step that fails, fails the job at `wait-all`.
       - name: install and uninstall scripts
