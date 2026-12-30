@@ -212,8 +212,9 @@ pub const SLOW: &[(&str, u32)] = &[
     ("av_exec_load_anon_bounded", 363),
     // Two health gates of 15 s and one of 60 s that must fail. Estimate.
     ("install_bad_upgrade_uninstall", 110),
-    // Six gates of 15 s and one of 60 s that must fail. Estimate.
-    ("install_upgrade_keeps_tier_and_policy", 165),
+    // Half each of the 188 s they took as one scenario, ubuntu2404. Estimate.
+    ("install_upgrade_keeps_policy", 95),
+    ("install_upgrade_keeps_tier", 95),
     ("fim_offline_change_reported_at_start", 75),
     ("boot_assess_fallback", 51),
     // Five starts, each with some 2,000 processes. Estimate.
