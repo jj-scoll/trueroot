@@ -151,9 +151,25 @@ testPkgs.testers.runNixOSTest {
         "L+ /usr/bin/mkdir - - - - ${pkgs.coreutils}/bin/mkdir"
         "L+ /usr/bin/sleep - - - - ${pkgs.coreutils}/bin/sleep"
         "L+ /usr/bin/setsid - - - - ${pkgs.util-linux}/bin/setsid"
+        # The av_*holder* and opener_* scenarios mount an overlay or have a
+        # process with its own mounts.
+        "L+ /usr/bin/mount - - - - ${pkgs.util-linux}/bin/mount"
+        "L+ /usr/bin/umount - - - - ${pkgs.util-linux}/bin/umount"
+        "L+ /usr/bin/unshare - - - - ${pkgs.util-linux}/bin/unshare"
         # unsafe_launch_without_tty_tagged starts its unattended agent in a
         # transient unit: this shell holds /dev/hvc0 as its terminal.
         "L+ /usr/bin/systemd-run - - - - ${pkgs.systemd}/bin/systemd-run"
+        # Scenarios ignore a failed cleanup, so one without its tool goes
+        # unseen. The av_*holder* and web_unit_* ones stop and reset such a
+        # unit between runs; the response ones end what they left behind.
+        "L+ /usr/bin/systemctl - - - - ${pkgs.systemd}/bin/systemctl"
+        "L+ /usr/bin/pkill - - - - ${pkgs.procps}/bin/pkill"
+        # kill_lineage_spares_other_session notes a stray signal with `touch`;
+        # a failed request lists its files with `ls`.
+        "L+ /usr/bin/touch - - - - ${pkgs.coreutils}/bin/touch"
+        "L+ /usr/bin/ls - - - - ${pkgs.coreutils}/bin/ls"
+        # opener_with_a_library_on_an_overlay reads an owner as a user sees it.
+        "L+ /usr/bin/stat - - - - ${pkgs.coreutils}/bin/stat"
         "L+ /usr/bin/python3 - - - - ${pkgs.python3}/bin/python3"
         "L+ /usr/bin/sudo - - - - /run/wrappers/bin/sudo"
         # web_marker_batch's batch runs `find -perm -4000` from the scenario PATH.

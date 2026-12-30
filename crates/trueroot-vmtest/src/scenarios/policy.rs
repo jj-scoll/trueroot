@@ -18,9 +18,10 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
+use aya::maps::{Map, MapData, PerCpuArray};
 use jiff::Timestamp;
 use trueroot::{clock, config::Config, store::StoreReader};
-use trueroot_common::{InodeKey, fsid, tags};
+use trueroot_common::{InodeKey, drop_idx, fsid, maps, tags};
 use trueroot_events::{Effective, Event, Mode, ObjectState, Tag};
 use trueroot_policy::Decision;
 
@@ -34,7 +35,7 @@ use super::loader::{
 };
 use super::prevention::LT_HEAD;
 use super::{Scenario, T2_LEGS};
-use crate::ctx::{CONFIG_PATH, Ctx, DaemonGuard, in_time, with_window};
+use crate::ctx::{CONFIG_PATH, Ctx, DaemonGuard, PIN_ROOT, in_time, with_window};
 
 pub const SCENARIOS: &[Scenario] = &[
     s("trivial_audit_rule_fires", &[], trivial_audit_rule_fires),
@@ -1647,6 +1648,7 @@ fn policy_alert_survives_full_ring_tags_kept(ctx: &Ctx) -> Result<()> {
 /// A full ring loses neither a denial nor its record, and past the room of
 /// both rings a denial still holds: only its record is lost, and counted.
 fn policy_deny_holds_in_full_ring(ctx: &Ctx) -> Result<()> {
+    load_socket_diag();
     let d = begin_with(
         ctx,
         &format!("{SMALL_RING}enforce_enabled = true\n"),
@@ -1665,7 +1667,9 @@ fn policy_deny_holds_in_full_ring(ctx: &Ctx) -> Result<()> {
     // open a refused file twice. The list is made here: NixOS has no `yes` in
     // the scenario PATH.
     let list = [CANARY; OPENS_PAST_ROOM].join(" ");
+    let before = alerts_refused()?;
     let (_, code, err) = sh_in(AGENT, &format!("cat {list} >/dev/null; exit $?"))?;
+    let lost = alerts_refused()? - before;
     let denied = err.matches("Permission denied").count();
     ensure!(
         denied == OPENS_PAST_ROOM,
@@ -1685,7 +1689,7 @@ fn policy_deny_holds_in_full_ring(ctx: &Ctx) -> Result<()> {
     );
     exec_was_refused(ctx, pid)?;
     let opens = 1 + OPENS_PAST_ROOM;
-    let (reported, lost) = reported_and_lost(ctx, opens, ready + RING_PAUSE + EV)?;
+    let (reported, _) = reported_and_counted(ctx, opens, lost, ready + RING_PAUSE + EV)?;
     ensure!(
         lost > 0 && reported + lost as usize == opens,
         "want some denials past the room of both rings, and every one reported or counted: \
@@ -1694,15 +1698,63 @@ fn policy_deny_holds_in_full_ring(ctx: &Ctx) -> Result<()> {
     end(d)
 }
 
-/// How many opens of the canary were reported and how many counted as lost
-/// by both rings, once they add up to `opens` or at `deadline`.
-fn reported_and_lost(ctx: &Ctx, opens: usize, deadline: Instant) -> Result<(usize, u64)> {
+/// Loads what the kernel would load by itself, each with an alert, when a
+/// program first asks it for the open sockets. Lima's guest agent does that
+/// once, some seconds after a boot, maybe in the middle of a full ring. Where
+/// they are built in, nothing asks for them later either.
+pub(super) fn load_socket_diag() {
+    let mods = ["inet_diag", "tcp_diag", "udp_diag"];
+    match Command::new("modprobe").arg("-a").args(mods).output() {
+        Ok(o) if o.status.success() => {}
+        Ok(o) => println!(
+            "modprobe: {}: {}",
+            o.status,
+            String::from_utf8_lossy(&o.stderr).trim()
+        ),
+        Err(e) => println!("modprobe: {e}"),
+    }
+}
+
+/// How many alerts both rings have refused: the kernel's own count, which
+/// `status.json` follows a heartbeat later. It is of every kind of alert, and
+/// any program that loads a module or a kernel program raises one. So a
+/// scenario takes the difference over its own opens: only another alert
+/// between the two readings can still spoil it.
+fn alerts_refused() -> Result<u64> {
+    let pin = Path::new(PIN_ROOT).join("maps").join(maps::DROPS);
+    let data = MapData::from_pin(&pin).with_context(|| format!("opening {}", pin.display()))?;
+    let drops: PerCpuArray<MapData, u64> =
+        PerCpuArray::try_from(Map::PerCpuArray(data)).context("DROPS as PerCpuArray<u64>")?;
+    let n = drops
+        .get(&drop_idx::POLICY_MATCH, 0)
+        .context("reading DROPS")?;
+    Ok(n.iter().sum())
+}
+
+/// How many opens of the canary were reported, once they and the `lost` ones
+/// add up to `opens` or at `deadline`, and how many alerts of every kind
+/// `status.json` counts as lost: as many as the kernel.
+fn reported_and_counted(
+    ctx: &Ctx,
+    opens: usize,
+    lost: u64,
+    deadline: Instant,
+) -> Result<(usize, u64)> {
     loop {
-        let lost = dropped(&ctx.status_json()?, "policy_match");
+        let counted = dropped(&ctx.status_json()?, "policy_match");
+        let refused = alerts_refused()?;
         let reported = ctx.events_matching(on_canary).len();
-        if reported + lost as usize >= opens || Instant::now() >= deadline {
-            println!("{opens} opens: {reported} reported, {lost} refused by both rings");
-            return Ok((reported, lost));
+        let done = reported + lost as usize >= opens && counted == refused;
+        if done || Instant::now() >= deadline {
+            println!(
+                "{opens} opens: {reported} reported, {lost} refused by both rings; \
+                 {refused} alerts refused in all"
+            );
+            ensure!(
+                counted == refused,
+                "status.json counts {counted} lost alerts, the kernel {refused}"
+            );
+            return Ok((reported, counted));
         }
         sleep(Duration::from_millis(500));
     }
@@ -1711,12 +1763,16 @@ fn reported_and_lost(ctx: &Ctx, opens: usize, deadline: Instant) -> Result<(usiz
 /// Alerts past the room of both rings are lost, and each one is counted as a
 /// lost alert: every open is either delivered or counted.
 fn alert_overflow_is_counted(ctx: &Ctx) -> Result<()> {
+    load_socket_diag();
     let d = begin_with(ctx, SMALL_RING, None, RING_PAUSE_ARGS)?;
     let ready = Instant::now();
     fill_ring(ctx)?;
+    let before = alerts_refused()?;
     open_in_pause(ready, RING_PAUSE, &opens_past_room())?;
+    let lost = alerts_refused()? - before;
 
-    let (reported, lost) = reported_and_lost(ctx, OPENS_PAST_ROOM, ready + RING_PAUSE + EV)?;
+    let deadline = ready + RING_PAUSE + EV;
+    let (reported, counted) = reported_and_counted(ctx, OPENS_PAST_ROOM, lost, deadline)?;
     let s = ctx.status_json()?;
     ensure!(
         reported >= DELIVERED_AT_LEAST && lost > 0 && reported + lost as usize == OPENS_PAST_ROOM,
@@ -1736,13 +1792,13 @@ fn alert_overflow_is_counted(ctx: &Ctx) -> Result<()> {
         |e| {
             super::coverage::is_coverage(e)
                 && super::coverage::coverage(e).is_some_and(|c| {
-                    c.kernel_drops.policy_match == lost
+                    c.kernel_drops.policy_match == counted
                         && c.status == trueroot_events::CoverageStatus::Degraded
                 })
         },
         EV,
     )
-    .with_context(|| format!("no degraded coverage event that counts {lost} lost alerts"))?;
+    .with_context(|| format!("no degraded coverage event that counts {counted} lost alerts"))?;
     end(d)
 }
 
