@@ -31,11 +31,12 @@ concurrency:
   cancel-in-progress: true
 
 # Nix store caches (cache-nix-action on actions/cache): `nix-devshell-*` holds
-# the dev shell, saved by `check`, restored by check, dist and build;
-# `nix-nixos-*` holds what `nix flake check` needs. Both are saved on main only
-# and restored everywhere (PRs can read main's caches). The vm legs take lima
-# and qemu straight from cache.nixos.org. Both keys carry the installed Nix
-# version, so a Nix change starts a cold cache.
+# the dev shell, saved by `check`, restored by check and dist; `nix-build-*`
+# the smaller `build` shell, saved and restored by build; `nix-nixos-*` what
+# `nix flake check` needs. All are saved on main only and restored everywhere
+# (PRs can read main's caches). The vm legs take lima and qemu straight from
+# cache.nixos.org. Every key carries the installed Nix version, so a Nix change
+# starts a cold cache.
 #
 # The installer is pinned to v3.24.5: from v3.25.0 the store database has a
 # 10th ValidPaths column (provenance) that cache-nix-action v7.0.2's merge.sql
@@ -305,18 +306,20 @@ jobs:
         run: echo "v=$(nix --version | tr -cs 'A-Za-z0-9.' '-')" >> "$GITHUB_OUTPUT"
       - uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7.0.2
         with:
-          primary-key: nix-devshell-${{ runner.os }}-${{ steps.nixver.outputs.v }}-${{ hashFiles('flake.nix', 'flake.lock') }}
-          restore-prefixes-first-match: nix-devshell-${{ runner.os }}-${{ steps.nixver.outputs.v }}-
-          save: false
+          # The `build` shell: half the size of the default one, which `check`
+          # keeps. Its own key, for a restore unpacks all that was saved.
+          primary-key: nix-build-${{ runner.os }}-${{ steps.nixver.outputs.v }}-${{ hashFiles('flake.nix', 'flake.lock') }}
+          restore-prefixes-first-match: nix-build-${{ runner.os }}-${{ steps.nixver.outputs.v }}-
+          save: ${{ github.ref == 'refs/heads/main' }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          cmd-format: nix develop -c {0}
+          cmd-format: nix develop .#build -c {0}
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: build
         run: |
-          nix develop -c cargo zigbuild --release --target x86_64-unknown-linux-musl --package trueroot --package trueroot-vmtest --features trueroot/vm-tests
+          nix develop .#build -c cargo zigbuild --release --target x86_64-unknown-linux-musl --package trueroot --package trueroot-vmtest --features trueroot/vm-tests
           # Its own invocation, so xtask's dependency features cannot change the binaries above.
-          nix develop -c cargo zigbuild --release --target x86_64-unknown-linux-musl --package xtask
+          nix develop .#build -c cargo zigbuild --release --target x86_64-unknown-linux-musl --package xtask
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: vm-binaries

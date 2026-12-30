@@ -110,6 +110,24 @@
               export TRUEROOT_NIGHTLY="${nightlyDate}"
             '';
           };
+
+          # What CI's `build` job needs to compile the binaries for the VMs, and
+          # no more: every VM leg waits while it is unpacked. The same compiler,
+          # linker and eBPF toolchain as the default shell's.
+          build = pkgs.mkShell {
+            packages = [
+              (pkgs.rust-bin.stable.latest.minimal.override {
+                targets = [ "x86_64-unknown-linux-musl" ];
+              })
+              rustupShim
+              pkgs.bpf-linker
+              pkgs.cargo-zigbuild
+              pkgs.zig
+            ];
+            shellHook = ''
+              export TRUEROOT_NIGHTLY="${nightlyDate}"
+            '';
+          };
         });
     };
 }
