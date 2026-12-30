@@ -654,6 +654,31 @@ fn self_paths_guard_the_tracefs_probe_files() {
     }
 }
 
+/// The unit and the slice that keeps its memory: the slice alone can starve or
+/// stop the daemon. Each where it is installed, `/etc` before the packages'.
+#[test]
+fn self_paths_guard_the_unit_and_its_slice() {
+    let found = |installed: &[&str]| {
+        trueroot::policy_maps::unit_files(|p| {
+            installed.iter().any(|i| p == std::path::Path::new(i))
+        })
+    };
+    let etc = [
+        "/etc/systemd/system/trueroot.service",
+        "/etc/systemd/system/trueroot.slice",
+    ];
+    assert_eq!(found(&etc), etc.map(PathBuf::from));
+    let mixed = [
+        "/usr/lib/systemd/system/trueroot.service",
+        "/lib/systemd/system/trueroot.service",
+        "/usr/lib/systemd/system/trueroot.slice",
+        "/etc/systemd/system/trueroot.slice",
+    ];
+    assert_eq!(found(&mixed), [mixed[0], mixed[3]].map(PathBuf::from));
+    // As with the packages of 0.1.0-rc.4 and before.
+    assert_eq!(found(&etc[..1]), [PathBuf::from(etc[0])]);
+}
+
 /// The run directory holds what the watchdog goes by (the pid file, the
 /// lock, its own history), and the feeds hold what was already reported.
 #[test]

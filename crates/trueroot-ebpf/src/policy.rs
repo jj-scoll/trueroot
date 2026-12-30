@@ -20,7 +20,8 @@
 //!   `bprm_check_security`'s `bprm->file` (`hooks.rs`);
 //! - an entry matches when `tag_mask & tags != 0` and the opener
 //!   (`current->mm->exe_file`'s inode) is not in its opener set, or is in
-//!   it but runs foreign code (`foreign.rs`): that voids every exception;
+//!   it but runs foreign code, or is not known to have been started as that
+//!   program (`foreign.rs`): that voids every exception;
 //! - the decision is the first matching enforce-mode deny, else the first
 //!   matching deny, else the first matching allow, else the first deny that
 //!   only its opener set kept from matching (enforce mode first), which is
@@ -45,7 +46,7 @@ use trueroot_common::{
 
 use crate::events::{count_drop, fill_header, reserve_alert_raw, stamp_seq};
 use crate::fim::fim_observe;
-use crate::foreign::is_marked;
+use crate::foreign::voids_exceptions;
 use crate::lineage::{EMPTY, lineage_get};
 use crate::maps::{
     ANY_DIR_A, ANY_DIR_B, DIR_CLASS_A, DIR_CLASS_B, NAMED_A, NAMED_B, OBJ_CLASS_A, OBJ_CLASS_B,
@@ -402,7 +403,8 @@ struct Decide {
     sel: u32,
     hook: u32,
     on: u32,
-    /// `effective::EXCEPTION_VOID` when the process runs foreign code.
+    /// `effective::EXCEPTION_VOID` when no exception counts for the process
+    /// (`foreign.rs`).
     void: u32,
     tags: u32,
     opener: InodeKey,
@@ -782,7 +784,7 @@ pub unsafe fn policy_hook(a: &HookArgs, lsm: bool) -> i32 {
         // (debian12's file_open passed 1M insns): as an unknown scalar
         // they share one walk. So is the mark, for the same reason.
         let mut known = [a.hook | a.open_bits, 0];
-        if is_marked(tgid_of(task as u64), mm) {
+        if voids_exceptions(tgid_of(task as u64), mm, &opener) {
             known[1] = effective::EXCEPTION_VOID;
         }
         // SAFETY: `known` is on this stack.

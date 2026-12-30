@@ -196,8 +196,9 @@ impl History {
         }
     }
 
+    /// In place: a busy run directory does not hold up the pass.
     fn save(&self, path: &Path) -> io::Result<()> {
-        secure::write_atomic(path, &serde_json::to_vec(self).map_err(io::Error::other)?)
+        secure::write_json_in_place(path, &serde_json::to_vec(self).map_err(io::Error::other)?)
     }
 
     /// Records the suspended time; true when it grew since the last pass.
@@ -266,6 +267,16 @@ impl History {
     }
 }
 
+/// Makes the file that the passes write to, so that none of them has to create
+/// one in the run directory.
+pub fn make_history(cfg: &Config) -> io::Result<()> {
+    let path = History::path(cfg);
+    if path.exists() {
+        return Ok(());
+    }
+    History::default().save(&path)
+}
+
 /// `then` is at most `window` before `now`. A time in the future is not.
 fn within(then: Option<u64>, now: u64, window: Duration) -> bool {
     then.and_then(|t| now.checked_sub(t))
@@ -285,14 +296,7 @@ fn within(then: Option<u64>, now: u64, window: Duration) -> bool {
 /// On unpin it removes every link directory and logs at ERR
 /// `trueroot watchdog: daemon dead for {N}s; links unpinned; host UNPROTECTED (fail open)`.
 pub fn run_once(cfg: &Config) -> io::Result<WatchdogAction> {
-    if PROC.get().is_none() {
-        match Procfs::detached() {
-            Ok(proc) => drop(PROC.set(proc)),
-            Err(e) => {
-                log::warn!("trueroot watchdog: no procfs of its own ({e}); reading /proc");
-            }
-        }
-    }
+    use_own_procfs();
     let pins = PinLayout::default();
     let links = pins.link_dirs().iter().any(|d| d.exists());
     let pid_path = cfg.pid_path();
@@ -305,7 +309,14 @@ pub fn run_once(cfg: &Config) -> io::Result<WatchdogAction> {
         return no_links();
     }
 
-    secure::ensure_dir(&cfg.run_dir, secure::ROOT_UID)?;
+    // One that is there keeps its read bits: to take them off can wait for
+    // whoever is listing it. The daemon does that at its start.
+    let prepare = if cfg.run_dir.exists() {
+        secure::ensure_dir
+    } else {
+        secure::ensure_unlisted_dir
+    };
+    prepare(&cfg.run_dir, secure::ROOT_UID)?;
     let lock = secure::open_lock(&cfg.lock_path(), secure::ROOT_UID)?;
     match lock.try_lock() {
         Ok(()) => {
@@ -457,55 +468,62 @@ fn check_live(cfg: &Config, pins: &PinLayout, links: bool) -> io::Result<Watchdo
     if !also.is_empty() && action == WatchdogAction::Nothing {
         event_due = history.event_due(now);
     }
-    if history != before
-        && let Err(e) = history.save(&path)
-    {
-        log::warn!("trueroot watchdog: writing {}: {e}", path.display());
-        // A restart that is not on record would be repeated on every pass.
-        if action == WatchdogAction::Restart {
-            action = if held {
-                WatchdogAction::Resume
-            } else {
-                WatchdogAction::Alert
-            };
-        }
+    if action != WatchdogAction::Nothing {
+        also.insert(0, report(look.daemon, action, look.silent));
     }
-    if action == WatchdogAction::Nothing && also.is_empty() {
+    let mut what = also.join("; ");
+    // Said before anything is written: a write can fail or take for ever.
+    if what.is_empty() {
         log::info!(
             "trueroot watchdog: daemon {:?}, {}, timeout {}s: {action:?}",
             look.daemon,
             last_beat(look.silent),
             timeout.as_secs()
         );
+    } else {
+        log::error!("trueroot watchdog: {what}");
+    }
+    let act = |signal| {
+        // A restarted daemon would start in the same frozen slice.
+        if let Err(e) = cgroup::thaw(&daemon.cgroups()) {
+            log::error!("trueroot watchdog: thawing the daemon's cgroup failed: {e}");
+        }
+        if let Err(e) = daemon.signal(signal) {
+            log::error!("trueroot watchdog: signal {signal} to the daemon failed: {e}");
+        }
+    };
+    if action == WatchdogAction::Resume {
+        act(libc::SIGCONT);
+    }
+    if history != before
+        && let Err(e) = history.save(&path)
+    {
+        log::warn!("trueroot watchdog: writing {}: {e}", path.display());
+        // A restart that is not on record would be repeated on every pass.
+        if action == WatchdogAction::Restart {
+            let instead;
+            (action, instead) = if held {
+                act(libc::SIGCONT);
+                (WatchdogAction::Resume, "resuming it")
+            } else {
+                (WatchdogAction::Alert, "leaving it to recover")
+            };
+            let instead = format!("no restart, since it cannot be put on record; {instead}");
+            log::error!("trueroot watchdog: {instead}");
+            what = format!("{what}; {instead}");
+        }
+    }
+    if what.is_empty() {
         return Ok(action);
     }
-
-    let mut what = Vec::new();
     if action == WatchdogAction::Nothing {
         action = WatchdogAction::Alert;
-    } else {
-        what.push(report(look.daemon, action, look.silent));
     }
-    what.append(&mut also);
-    let what = what.join("; ");
-    log::error!("trueroot watchdog: {what}");
-    let signal = match action {
-        WatchdogAction::Resume => Some(libc::SIGCONT),
+    if action == WatchdogAction::Restart {
         // Not SIGTERM: a stopped or hung daemon does not handle it.
-        WatchdogAction::Restart => Some(libc::SIGKILL),
-        _ => None,
-    };
-    // A restarted daemon would start in the same frozen slice.
-    if signal.is_some()
-        && let Err(e) = cgroup::thaw(&daemon.cgroups())
-    {
-        log::error!("trueroot watchdog: thawing the daemon's cgroup failed: {e}");
+        act(libc::SIGKILL);
     }
-    if let Some(sig) = signal
-        && let Err(e) = daemon.signal(sig)
-    {
-        log::error!("trueroot watchdog: signal {sig} to the daemon failed: {e}");
-    }
+    // Last: whoever may list the feed directory can hold this up.
     if event_due {
         let mut tamper = match look.daemon {
             d if d.is_held() || d == DaemonState::Traced => vec![Tamper::DaemonFrozen],
@@ -526,18 +544,23 @@ fn check_unknown(cfg: &Config) -> WatchdogAction {
     let mut history = History::load(&path);
     let report = history.unknown();
     let event_due = report && boottime_ns().is_ok_and(|now| history.event_due(now));
+    let what = if report {
+        let passes = history.unknown_passes;
+        format!("{what} for {passes} passes; it cannot be watched")
+    } else {
+        format!("{what}: starting or just exited")
+    };
+    if report {
+        log::error!("trueroot watchdog: {what}");
+    } else {
+        log::info!("trueroot watchdog: {what}");
+    }
     if let Err(e) = history.save(&path) {
         log::warn!("trueroot watchdog: writing {}: {e}", path.display());
     }
     if !report {
-        log::info!("trueroot watchdog: {what}: starting or just exited");
         return WatchdogAction::Nothing;
     }
-    let what = format!(
-        "{what} for {} passes; it cannot be watched",
-        history.unknown_passes
-    );
-    log::error!("trueroot watchdog: {what}");
     if event_due {
         publish(cfg, what, Vec::new());
     }
@@ -652,9 +675,16 @@ pub fn pid_record(pid: u32) -> io::Result<String> {
     Ok(format!("{pid} {start}\n"))
 }
 
-/// The procfs a watchdog pass reads, which a mount over `/proc/<pid>` does
-/// not cover. Unset, as in every other command, `/proc` is read.
-static PROC: OnceLock<Procfs> = OnceLock::new();
+/// The procfs that a watchdog pass and the daemon read, which no other user can
+/// cover or hold up. Unset, as in every other command, `/proc` is read.
+static PROC: OnceLock<&Procfs> = OnceLock::new();
+
+pub fn use_own_procfs() {
+    match Procfs::own() {
+        Ok(proc) => drop(PROC.set(proc)),
+        Err(e) => log::warn!("opening /proc: {e}"),
+    }
+}
 
 fn proc_read(pid: u32, name: &str) -> io::Result<Vec<u8>> {
     match PROC.get() {
@@ -1172,6 +1202,23 @@ mod tests {
         assert!(!h.slept(500 * S + 1000), "clock read noise");
         assert!(h.slept(560 * S));
         assert!(!h.slept(560 * S));
+    }
+
+    #[test]
+    fn a_history_that_is_there_is_not_made_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config {
+            run_dir: dir.path().into(),
+            ..Config::default()
+        };
+        let path = History::path(&cfg);
+        make_history(&cfg).unwrap();
+        assert_eq!(History::load(&path), History::default());
+        let mut h = History::default();
+        h.thaws.push(7);
+        h.save(&path).unwrap();
+        make_history(&cfg).unwrap();
+        assert_eq!(History::load(&path), h);
     }
 
     #[test]

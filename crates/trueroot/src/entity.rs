@@ -43,7 +43,7 @@ use trueroot_events::{Destination, EgressMatch, NetConnect, NetFlow, Network};
 use crate::catalogue::ResolvedCatalogue;
 use crate::clock::Clock;
 use crate::decode::RawEvent;
-use crate::net_names::{NameTable, NetUserStats, wire_to_dotted};
+use crate::net_names::{NameTable, NetUserStats, View, wire_to_dotted};
 use crate::policy_maps::PolicyNames;
 use crate::seed::{SeedProc, SeedRecord};
 use crate::token_bucket::TokenBucket;
@@ -453,7 +453,7 @@ impl EntityCache {
             return;
         };
         if let Some(name) = wire_to_dotted(wire) {
-            self.net_names.learn(r.addr, &name);
+            self.net_names.learn(r.addr, &name, r.netns);
             self.net_stats
                 .name_table_evicted
                 .store(self.net_names.evicted(), Ordering::Relaxed);
@@ -521,7 +521,13 @@ impl EntityCache {
             origins.retain(|o| h.lineage.tags & o.tag.bit() != 0);
         }
         let lineage = self.lineage(h, chain, origins, false);
-        let names = self.net_names.names(&n.daddr);
+        // A flow row does not say which network namespace it is from.
+        let view = if is_flow {
+            View::Any
+        } else {
+            View::Netns(net::netns_id(n.connects))
+        };
+        let names = self.net_names.names(&n.daddr, view);
         let v4 = n.family == 4;
         let ip = if v4 {
             std::net::Ipv4Addr::new(n.daddr[12], n.daddr[13], n.daddr[14], n.daddr[15]).to_string()
@@ -531,7 +537,7 @@ impl EntityCache {
         let dest = Destination {
             ip,
             port: n.dport,
-            domain: names.first().cloned(),
+            domain: names.first().map(|n| (*n).to_owned()),
         };
         let network = Network {
             transport: match n.proto {
@@ -565,9 +571,12 @@ impl EntityCache {
                 net::reason::PORT => "port",
                 net::reason::EXPIRED => "expired",
                 net::reason::DNS_UNAVAILABLE => "dns_unavailable",
-                _ if !names.is_empty() => "never_learned,shared_address",
-                // Only a table that has lost nothing can say no name was
-                // ever learned for the address.
+                _ if self.net_names.named(&n.daddr, view) => "never_learned,shared_address",
+                // Learned in a third namespace only, maybe for an allowed
+                // name: a DNS container asked for the one that connects.
+                _ if n.connects != 0 && self.net_names.named(&n.daddr, View::Any) => {
+                    "never_learned"
+                }
                 _ if self.net_names.evicted() == 0 => "literal_ip",
                 _ => "never_learned",
             };
@@ -1520,7 +1529,7 @@ impl EntityCache {
                 let class = lineage.object_class.as_deref().unwrap_or_default();
                 let void = if foreign_code {
                     "; its exception is void: the process mapped code from a file that not only \
-                     root can write"
+                     root can write, changed its exe, or was not seen starting"
                 } else {
                     ""
                 };

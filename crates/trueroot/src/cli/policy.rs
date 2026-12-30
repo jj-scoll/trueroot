@@ -166,7 +166,7 @@ pub fn apply(cfg: &Config, file: &Path) -> u8 {
     };
     let dir = policy_maps::policy_dir(&cfg.state_dir);
     let pending = dir.join(PENDING);
-    if let Err(e) = secure::ensure_dir(&dir, secure::ROOT_UID)
+    if let Err(e) = secure::ensure_unlisted_dir(&dir, secure::ROOT_UID)
         .and_then(|()| secure::write_atomic(&pending, src.as_bytes()))
     {
         eprintln!("trueroot: {}", write_error(&pending, &e));

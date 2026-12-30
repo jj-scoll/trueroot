@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 use trueroot::av::cache::Cookie;
-use trueroot::av::holders::KillOutcome;
+use trueroot::av::holders::{KillOutcome, Never};
 use trueroot::av::kernel::{DenyMap, VecDenyMap};
 use trueroot::av::quarantine::{AllowList, KnownBad, QuarantineStore};
 use trueroot::av::respond::{
@@ -97,7 +97,23 @@ fn run_fd(
     log: &RefCell<Vec<String>>,
     kill: KillOutcome,
 ) -> Outcome {
+    run_kills(e, f, operator, log, vec![kill])
+}
+
+/// [`run_fd`] with one outcome for each holder kill in turn. A further one
+/// finds what the last one left, and kills nothing.
+fn run_kills(
+    e: &mut Env,
+    f: &File,
+    operator: bool,
+    log: &RefCell<Vec<String>>,
+    kills: Vec<KillOutcome>,
+) -> Outcome {
     let rules = rules();
+    let never = Never {
+        claimed: Some(999),
+        ..Never::default()
+    };
     let m = MatchCtx {
         scan_fd: f.as_fd(),
         key: e.key,
@@ -109,12 +125,14 @@ fn run_fd(
         rule_ref: rule_ref("test.marker"),
         rules_epoch: 4,
         chain: &[],
-        never: &[999],
+        never: &never,
         own: e.own.as_ref(),
         operator,
     };
     let store = &e.store;
     let file = e.file.clone();
+    let mut kills = kills.into_iter();
+    let mut last = none();
     respond_with(
         &m,
         &e.cfg,
@@ -122,15 +140,19 @@ fn run_fd(
         &e.store,
         &e.allow,
         &mut e.bad,
-        &mut |key, never| {
-            assert_eq!(never, &[999]);
+        &mut |key, given| {
+            assert_eq!(given, &never);
             let q = store.list().unwrap().len();
             log.borrow_mut().push(format!(
                 "kill {} stored={q} name={}",
                 key == e.key,
                 file.exists()
             ));
-            kill.clone()
+            last = kills.next().unwrap_or(KillOutcome {
+                killed: vec![],
+                ..last.clone()
+            });
+            last.clone()
         },
     )
 }
@@ -225,7 +247,7 @@ fn a_file_that_only_shares_the_own_key_is_denied_and_quarantined() {
     assert_eq!(e.store.list().unwrap().len(), 1);
     // The fake kill ignores the never-list: this shows the step ran, not
     // who a real kill would spare.
-    assert_eq!(log.borrow().len(), 1, "the kill step ran");
+    assert_eq!(log.borrow().len(), 2, "the kill steps ran");
 }
 
 /// The kernel table refuses an entry for the daemon's own executable, and
@@ -282,7 +304,7 @@ fn a_refused_own_key_without_the_identity_gets_the_normal_response() {
             o.quarantine_error.as_deref(),
             Some("deny entry: the daemon's own executable is never denied")
         );
-        assert_eq!(log.borrow().len(), 1, "the kill step ran");
+        assert_eq!(log.borrow().len(), 2, "the kill steps ran");
         assert!(!e.file.exists(), "the name is removed");
         assert_eq!(e.store.list().unwrap().len(), 1);
         assert!(!e.deny.contains(e.key), "no entry for the refused key");
@@ -365,11 +387,19 @@ fn order_is_deny_then_kill_then_quarantine() {
         KillOutcome {
             killed: vec![41, 42],
             remaining: vec![],
+            undecided: None,
         },
     );
-    // At kill time: the entry exists (checked below through the fake's
-    // contents), nothing is stored yet and the name is still there.
-    assert_eq!(*log.borrow(), ["kill true stored=0 name=true"]);
+    // At the first kill: the entry exists (checked below through the fake's
+    // contents), nothing is stored yet and the name is still there. The
+    // second one is for what started since.
+    assert_eq!(
+        *log.borrow(),
+        [
+            "kill true stored=0 name=true",
+            "kill true stored=1 name=false"
+        ]
+    );
     assert_eq!(o.action, Action::Quarantined);
     assert_eq!(o.killed_pids, vec![41, 42]);
     assert!(!o.failed);
@@ -384,6 +414,66 @@ fn order_is_deny_then_kill_then_quarantine() {
     // Single link: the entry went away with the inode.
     assert!(e.deny.is_empty());
     assert!(e.bad.all().is_empty());
+}
+
+/// A supervisor starts the program again after the kill, before its name is
+/// gone: it is looked for once more, under the same rules.
+#[test]
+fn a_holder_that_started_before_the_name_was_gone_is_killed() {
+    let mut e = env();
+    let f = File::open(&e.file).unwrap();
+    let log = RefCell::new(vec![]);
+    let kill = |pid| KillOutcome {
+        killed: vec![pid],
+        ..none()
+    };
+    let o = run_kills(&mut e, &f, false, &log, vec![kill(41), kill(42)]);
+    assert_eq!(o.killed_pids, [41, 42]);
+    assert_eq!((o.action, o.failed), (Action::Quarantined, false), "{o:?}");
+    assert!(e.deny.is_empty(), "nothing is left that has the file");
+}
+
+/// One that the second search finds and does not kill is a failure, like one
+/// of the first search.
+#[test]
+fn a_holder_left_by_the_second_search_counts_failed_and_keeps_the_entry() {
+    let left = KillOutcome {
+        remaining: vec![4242],
+        ..none()
+    };
+    let maybe = KillOutcome {
+        undecided: Some("4242 (why)".into()),
+        ..none()
+    };
+    for (second, remaining, error) in [(left, 1, None), (maybe, 0, Some("4242 (why)"))] {
+        let mut e = env();
+        let f = File::open(&e.file).unwrap();
+        tick();
+        let log = RefCell::new(vec![]);
+        let o = run_kills(&mut e, &f, false, &log, vec![none(), second]);
+        assert_eq!((o.action, o.failed), (Action::Quarantined, true), "{o:?}");
+        assert_eq!(o.holders_remaining, remaining);
+        assert_eq!(o.quarantine_error.as_deref(), error);
+        let now = Cookie::of(&f.metadata().unwrap());
+        assert_eq!(entry_cookie(&e), now, "it matches the file as it is");
+    }
+}
+
+/// What the first search left has ended by the second: nothing holds the file.
+#[test]
+fn a_holder_that_ended_by_the_second_search_is_no_failure() {
+    let mut e = env();
+    let f = File::open(&e.file).unwrap();
+    let log = RefCell::new(vec![]);
+    let left = KillOutcome {
+        remaining: vec![4242],
+        undecided: Some("4243 (why)".into()),
+        ..none()
+    };
+    let o = run_kills(&mut e, &f, false, &log, vec![left, none()]);
+    assert_eq!((o.failed, o.holders_remaining), (false, 0), "{o:?}");
+    assert_eq!(o.quarantine_error, None);
+    assert!(e.deny.is_empty());
 }
 
 /// A deny map that says whether the entry existed when the kill ran.
@@ -403,7 +493,7 @@ fn entry_exists_when_holders_are_killed() {
         rule_ref: 9,
         rules_epoch: 1,
         chain: &[],
-        never: &[],
+        never: &Never::default(),
         own: None,
         operator: false,
     };
@@ -435,7 +525,7 @@ fn entry_exists_when_holders_are_killed() {
         &e.allow,
         &mut e.bad,
         &mut |key, _| {
-            seen = Some(deny.borrow().entries.clone());
+            seen.get_or_insert_with(|| deny.borrow().entries.clone());
             assert_eq!(key, e.key);
             KillOutcome::default()
         },
@@ -463,7 +553,7 @@ fn deny_insert_failure_still_kills_and_quarantines_and_counts_failed() {
             .is_some_and(|s| s.starts_with("deny entry: ")),
         "{o:?}"
     );
-    assert_eq!(log.borrow().len(), 1, "the holders were killed");
+    assert_eq!(log.borrow().len(), 2, "the holders were killed");
     assert!(!e.file.exists(), "the name was removed");
     let items = e.store.list().unwrap();
     assert_eq!(items.len(), 1);
@@ -566,6 +656,7 @@ fn surviving_holder_counts_failed_and_keeps_the_entry() {
         KillOutcome {
             killed: vec![],
             remaining: vec![4242],
+            undecided: None,
         },
     );
     assert_eq!(o.action, Action::Quarantined);
@@ -573,6 +664,27 @@ fn surviving_holder_counts_failed_and_keeps_the_entry() {
     assert!(o.failed);
     assert!(e.deny.contains(e.key));
     assert_eq!(e.store.list().unwrap()[0].holders_remaining, 1);
+}
+
+/// A process that may hold the file: the file is taken away all the same,
+/// the entry stays, and the outcome is a failure that says so.
+#[test]
+fn undecided_holder_counts_failed_and_keeps_the_entry() {
+    let mut e = env();
+    let log = RefCell::new(vec![]);
+    let o = run(
+        &mut e,
+        false,
+        &log,
+        KillOutcome {
+            undecided: Some("4242 (why)".into()),
+            ..none()
+        },
+    );
+    assert_eq!((o.action, o.failed), (Action::Quarantined, true));
+    assert_eq!(o.quarantine_error.as_deref(), Some("4242 (why)"));
+    assert!(e.deny.contains(e.key));
+    assert!(!e.file.exists());
 }
 
 #[test]
@@ -654,6 +766,7 @@ fn surviving_holder_entry_cookie_is_refreshed() {
         KillOutcome {
             killed: vec![],
             remaining: vec![4242],
+            undecided: None,
         },
     );
     assert_eq!((o.action, o.failed), (Action::Quarantined, true));

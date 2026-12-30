@@ -29,7 +29,9 @@ use super::lineage::{
     AGENT, CATALOGUE, EV, LT_NPM, command, copy_exe, entity, exec_by_pid, in_chain,
     install_fixtures, show, spawn_gated, tags as lineage_tags,
 };
-use super::loader::{HEARTBEAT_TIMEOUT_S, fresh, heartbeat_cfg, start_ready};
+use super::loader::{
+    HEARTBEAT_TIMEOUT_S, READY, fresh, heartbeat_cfg, pinned_u64_array, start_ready,
+};
 use super::prevention::LT_HEAD;
 use super::{Scenario, T2_LEGS};
 use crate::ctx::{CONFIG_PATH, Ctx, DaemonGuard, in_time, with_window};
@@ -46,6 +48,11 @@ pub const SCENARIOS: &[Scenario] = &[
         "policy_loads_past_map_capacity",
         T2_LEGS,
         policy_loads_past_map_capacity,
+    ),
+    s(
+        "first_policy_load_that_hangs_is_in_the_log",
+        &[],
+        first_policy_load_that_hangs_is_in_the_log,
     ),
     s(
         "links_of_others_change_no_class",
@@ -83,6 +90,11 @@ pub const SCENARIOS: &[Scenario] = &[
         "plan_predicts_enforced_denials",
         T2_LEGS,
         plan_predicts_enforced_denials,
+    ),
+    s(
+        "plan_names_a_file_renamed_into_a_class",
+        T2_LEGS,
+        plan_names_a_file_renamed_into_a_class,
     ),
     s(
         "policy_alert_survives_full_ring_tags_kept",
@@ -624,6 +636,70 @@ fn room_guarded(ctx: &Ctx, when: &str, g: u64, cut: &[&str]) -> Result<()> {
     Ok(())
 }
 
+/// A first policy load that hangs, here on a policy file that is a pipe
+/// nobody has written to yet: the log says so after 90 s, and the kernel gets
+/// its beats for longer than it waits for one. The daemon is ready once the
+/// load ends.
+fn first_policy_load_that_hangs_is_in_the_log(ctx: &Ctx) -> Result<()> {
+    let result = policy_load_that_hangs(ctx);
+    // Also after a failure: a pipe that stays hangs every later daemon, and
+    // the directory outlives the VM's boot.
+    remove_dir(POLICY_DIR)?;
+    result
+}
+
+fn policy_load_that_hangs(ctx: &Ctx) -> Result<()> {
+    const SAYS: &str = "the first policy load has not ended after ";
+    let log = Path::new("/tmp/trueroot-vmtest-load-hangs.log");
+    fresh()?;
+    remove_dir(POLICY_DIR)?;
+    fs::create_dir_all(POLICY_DIR)?;
+    let active = format!("{POLICY_DIR}/active.toml");
+    let c = std::ffi::CString::new(active.as_str())?;
+    // SAFETY: `c` is NUL-terminated and outlives the call.
+    ensure!(
+        unsafe { libc::mkfifo(c.as_ptr(), 0o600) } == 0,
+        "mkfifo {active}"
+    );
+
+    let begun = Instant::now();
+    let d = ctx.start_daemon_logged(&heartbeat_cfg(), &[], log);
+    let said = || fs::read_to_string(log).is_ok_and(|text| text.contains(SAYS));
+    while !said() && begun.elapsed() < Duration::from_secs(150) {
+        sleep(Duration::from_millis(200));
+    }
+    let took = begun.elapsed();
+    let text = fs::read_to_string(log)?;
+    println!("after {took:?}: {text}");
+    ensure!(said(), "nothing about the load in the log");
+    ensure!(took >= Duration::from_secs(90), "said after {took:?}");
+    let ready = ctx.status_json().is_ok_and(|s| s["pid"] == d.pid());
+    ensure!(!ready, "ready without a policy");
+    let beat = || {
+        pinned_u64_array("HEARTBEAT")?
+            .get(&0, 0)
+            .context("HEARTBEAT")
+    };
+    let first = beat()?;
+    sleep(Duration::from_secs(HEARTBEAT_TIMEOUT_S + 1));
+    let later = beat()?;
+    let age = clock::boottime_ns()?.saturating_sub(later);
+    println!("HEARTBEAT {first} -> {later}, {age} ns old");
+    ensure!(
+        later > first && age < HEARTBEAT_TIMEOUT_S * 1_000_000_000,
+        "no beats while the load hangs"
+    );
+
+    fs::write(&active, format!("{CANARY_CLASS}{POLICY_X}"))?;
+    let status = ctx.wait_status(d.pid(), READY)?;
+    ensure!(
+        status["policy"]["generation"] == 1 && status["policy"]["last_error"].is_null(),
+        "{}",
+        status["policy"]
+    );
+    end(d)
+}
+
 /// Homes of two users and a directory of root's, all on the `/run` tmpfs, as
 /// a hard link needs one filesystem (and see [`LT_PMSH`]).
 const LINKS: &str = "/run/trueroot-links";
@@ -653,6 +729,7 @@ paths = [
     "/run/trueroot-links/held/key",
     "/run/trueroot-links/owner/named",
     "/run/trueroot-links/*/private/",
+    "/run/trueroot-links/owner/keys/",
     "/run/trueroot-links/*/.env",
     "~/notes/*",
 ]
@@ -702,6 +779,8 @@ const LINKS_FILES: &[(&str, bool)] = &[
     ("site/shared/.env", true),
     // In no directory of a class, by a link of the owner's.
     ("owner/linked", true),
+    // In a directory that the class has by a link of the owner's.
+    ("owner/dotfiles/keys/id", true),
     // Excluded, and in no class.
     ("owner/private/list.pub", false),
     ("owner/plain", false),
@@ -711,6 +790,7 @@ const LINKS_FILES: &[(&str, bool)] = &[
 const LINKS_OWN: &[(&str, &str)] = &[
     ("site/.env", "site/shared/.env"),
     ("owner/notes/linked", "owner/linked"),
+    ("owner/keys", "owner/dotfiles/keys"),
 ];
 
 /// The owner's second name for a file, below [`LINKS`], and the first.
@@ -729,6 +809,8 @@ const LINKS_SYMBOLIC: &[(&str, &str)] = &[
 const LINKS_DIRECTORY: (&str, &str) = ("other/mounts/spare", "owner/spare");
 /// For another class, to a file that the owner's link leads to as well.
 const LINKS_SECOND: (&str, &str) = ("other/drop/linked", "owner/linked");
+/// The same, into the directory that the owner's link leads to.
+const LINKS_INTO: (&str, &str) = ("other/drop/id", "owner/dotfiles/keys/id");
 const LINKS_HARD: (&str, &str) = ("other/drop/key", "held/key");
 
 /// `fs.protected_hardlinks`, off until this is dropped.
@@ -779,7 +861,16 @@ fn links_loads(ctx: &Ctx, owner: (u32, u32), other: (u32, u32)) -> Result<()> {
         ("attic".to_owned(), other),
     ];
     for (home, ids) in [("owner", owner), ("other", other)] {
-        let below = ["", "/private", "/drop", "/notes", "/mounts", "/spare"];
+        let below = [
+            "",
+            "/private",
+            "/drop",
+            "/notes",
+            "/mounts",
+            "/spare",
+            "/dotfiles",
+            "/dotfiles/keys",
+        ];
         dirs.extend(below.map(|dir| (format!("{home}{dir}"), ids)));
     }
     for (dir, (uid, gid)) in &dirs {
@@ -806,7 +897,7 @@ fn links_loads(ctx: &Ctx, owner: (u32, u32), other: (u32, u32)) -> Result<()> {
     let symbolic = || {
         LINKS_SYMBOLIC
             .iter()
-            .chain([&LINKS_DIRECTORY, &LINKS_SECOND])
+            .chain([&LINKS_DIRECTORY, &LINKS_SECOND, &LINKS_INTO])
     };
     for (link, to) in symbolic() {
         script += &format!("; ln -s {} {}", at(to), at(link));
@@ -878,12 +969,12 @@ fn links_guarded(ctx: &Ctx, when: &str, g: u64, linked: bool) -> Result<()> {
     let policy = ctx.status_json()?["policy"].take();
     let error = policy["last_error"].as_str().unwrap_or_default();
     println!("{when}: policy {policy}");
-    let kept = "object_class \"links-drop\": 4 path(s) that not only root can change lead to \
+    let kept = "object_class \"links-drop\": 5 path(s) that not only root can change lead to \
                 what object_class \"links-private\" guards";
     let reported = if linked {
         error.contains(kept)
     } else {
-        error.is_empty()
+        !error.contains("what object_class")
     };
     if policy["generation"].as_u64() != Some(g) || !reported {
         wrong.push(format!("policy status: {policy}"));
@@ -2004,10 +2095,16 @@ fn alerts_past_room_are_counted(ctx: &Ctx, pause: Duration) -> Result<()> {
 // ---------------------------------------------------------------------------
 // Task 14 Steps 4-5
 
+/// `Config::store_dir` with the default `state_dir`.
+const STORE_DIR: &str = "/var/lib/trueroot/store";
+
 /// `trueroot explain <id>` of the canary audit event names the rule, the
 /// object class and the `lt-agent` that opened it. The store is written by
 /// the daemon, so the read is retried briefly.
 fn explain_end_to_end(ctx: &Ctx) -> Result<()> {
+    // An earlier scenario can leave it at its size limit, and then it takes no
+    // rows of processes.
+    remove_dir(STORE_DIR)?;
     let d = begin(ctx, "", None)?;
     let e = agent_opens_canary(ctx)?;
     let id = e.event.id.to_string();
@@ -2036,7 +2133,8 @@ fn explain_end_to_end(ctx: &Ctx) -> Result<()> {
 /// `trueroot plan` end to end: an audited open is recorded with its
 /// opener, `plan` with an enforcing candidate lists it under the candidate's
 /// rule without touching the policy directory, and applying that candidate
-/// then denies the same open.
+/// then denies the same open. The canary is replaced in between: `plan`
+/// names it as not watched until the apply (issue 1).
 fn plan_predicts_enforced_denials(ctx: &Ctx) -> Result<()> {
     let d = begin(ctx, "enforce_enabled = true\n", None)?;
     let e = agent_opens_canary(ctx)?;
@@ -2155,13 +2253,178 @@ fn plan_predicts_enforced_denials(ctx: &Ctx) -> Result<()> {
         );
     }
 
-    // What `plan` predicted happens once the candidate is in force.
+    // Another file at the canary's path: the kernel watches the old one.
+    let entry = |v: &serde_json::Value| {
+        v["unwatched"]
+            .as_array()
+            .and_then(|files| files.iter().find(|f| f["path"] == CANARY))
+            .cloned()
+    };
+    let plan = || -> Result<(Option<i32>, serde_json::Value)> {
+        let out = ctx.trueroot_cli(&args);
+        let v = serde_json::from_slice(&out.stdout).context("the plan's JSON")?;
+        Ok((out.status.code(), v))
+    };
+    ensure!(
+        entry(&report).is_none(),
+        "the canary is watched: {}",
+        report["unwatched"]
+    );
+    let new = format!("{CANARY}.new");
+    fs::write(&new, "new\n").with_context(|| format!("writing {new}"))?;
+    fs::rename(&new, CANARY).with_context(|| format!("replacing {CANARY}"))?;
+    let (code, v) = plan()?;
+    println!("replaced: {:#} {:#}", v["unwatched"], v["incomplete"]);
+    ensure!(
+        code == Some(1) && entry(&v).is_some_and(|f| f["to"].is_null()),
+        "plan exited {code:?} and does not name the replaced canary: {}",
+        v["unwatched"]
+    );
+
+    // What `plan` predicted happens once the candidate is in force, to the
+    // new file too.
     apply(ctx, &candidate)?;
+    let (code, v) = plan()?;
+    ensure!(
+        code == Some(1) && entry(&v).is_some_and(|f| f["to"].is_string()),
+        "plan exited {code:?}; the canary was not watched until the apply: {}",
+        v["unwatched"]
+    );
     let (_, code, err) = sh_in(AGENT, CAT_CANARY)?;
     ensure!(
         code != 0 && err.contains("Permission denied"),
         "the candidate is enforced, want EACCES; cat exited {code}: {err}"
     );
+    end(d)
+}
+
+/// A file that an exclusion left out keeps that in the kernel when it is
+/// renamed to a guarded name, until the next apply: `plan` names it, with
+/// exit code 1. One that was guarded stays so under its new name, and is not
+/// named. The next apply guards the file and loses its name, as it searches
+/// no directory: `plan` then says that it does not know what was watched
+/// before, and exits 1 until that time has left its window.
+fn plan_names_a_file_renamed_into_a_class(ctx: &Ctx) -> Result<()> {
+    // Reports every second, so that a few seconds are complete evidence.
+    let cfg = "enforce_enabled = true\ncoverage_interval_s = 1\n";
+    let d = begin(ctx, cfg, None)?;
+    let keys = format!("{WORK}/keys");
+    let file = |name: &str| format!("{keys}/{name}");
+    for name in ["id_a", "note.pub"] {
+        write(&file(name), "x\n")?;
+    }
+    let policy = format!("{WORK}/keys.toml");
+    write(
+        &policy,
+        &format!(
+            r#"version = 2
+
+[[object_class]]
+id = "keys"
+hook = "file_open"
+paths = ["{keys}/"]
+exclude = ["*.pub"]
+
+[[rule]]
+id = "enforce.keys"
+object_class = "keys"
+tags = ["AGENT"]
+action = "deny"
+mode = "enforce"
+"#
+        ),
+    )?;
+    apply(ctx, &policy)?;
+    let denied = |name: &str| -> Result<bool> {
+        let (_, code, err) = sh_in(AGENT, &format!("cat {} >/dev/null; exit $?", file(name)))?;
+        let denied = err.contains("Permission denied");
+        ensure!((code != 0) == denied, "cat of {name} exited {code}: {err}");
+        Ok(denied)
+    };
+    ensure!(denied("id_a")?, "id_a is not guarded");
+    ensure!(!denied("note.pub")?, "note.pub is excluded");
+
+    let args = [
+        "plan",
+        "--since",
+        "5s",
+        "--policy",
+        policy.as_str(),
+        "--json",
+        "--config",
+        CONFIG_PATH,
+    ];
+    let plan = || -> Result<(Option<i32>, serde_json::Value)> {
+        let out = ctx.trueroot_cli(&args);
+        let v = serde_json::from_slice(&out.stdout).context("the plan's JSON")?;
+        Ok((out.status.code(), v))
+    };
+    let named = |v: &serde_json::Value| -> Vec<String> {
+        let files = v["unwatched"].as_array().into_iter().flatten();
+        files
+            .filter_map(|f| f["path"].as_str().map(String::from))
+            .collect()
+    };
+    let wait_complete = |when: &str| -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let (code, v) = plan()?;
+            if code == Some(0) {
+                ensure!(named(&v).is_empty(), "exit 0 with {}", v["unwatched"]);
+                return Ok(());
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "plan exits {code:?} {when}: {:#}",
+                v["incomplete"]
+            );
+            sleep(Duration::from_millis(500));
+        }
+    };
+    // Complete before the rename, so that its exit code is about the rename.
+    wait_complete("before the rename")?;
+
+    for (from, to) in [("id_a", "id_b"), ("note.pub", "id_c")] {
+        fs::rename(file(from), file(to)).with_context(|| format!("renaming {from}"))?;
+    }
+    let (code, v) = plan()?;
+    println!(
+        "renamed: exit {code:?} {:#} {:#}",
+        v["unwatched"], v["incomplete"]
+    );
+    ensure!(
+        code == Some(1) && named(&v) == [file("id_c")] && v["unwatched"][0]["to"].is_null(),
+        "plan exited {code:?}, want 1 and {} alone: {:#}",
+        file("id_c"),
+        v["unwatched"]
+    );
+    // What it says is so.
+    ensure!(denied("id_b")?, "id_b is not guarded after its rename");
+    ensure!(
+        !denied("id_c")?,
+        "id_c is guarded: plan names it for nothing"
+    );
+
+    apply(ctx, &policy)?;
+    let (code, v) = plan()?;
+    println!(
+        "applied: exit {code:?} {:#} {:#}",
+        v["unwatched"], v["incomplete"]
+    );
+    ensure!(denied("id_c")?, "id_c is not guarded after the apply");
+    let list = format!("{POLICY_DIR}/watched-files.json");
+    let list = fs::read(&list).with_context(|| format!("reading {list}"))?;
+    let list: serde_json::Value = serde_json::from_slice(&list).context("the daemon's list")?;
+    let at = list["applied_at"].as_str().context("no applied_at")?;
+    let unknown = format!("which files were watched is not known before {at}");
+    let mut whys = v["incomplete"].as_array().into_iter().flatten();
+    ensure!(
+        code == Some(1) && named(&v).is_empty() && whys.any(|w| w == unknown.as_str()),
+        "plan exited {code:?}, want 1, no file and {unknown:?}: {:#} {:#}",
+        v["unwatched"],
+        v["incomplete"]
+    );
+    wait_complete("long after the apply")?;
     end(d)
 }
 
@@ -2230,14 +2493,21 @@ mod tests {
     use super::*;
 
     /// What `links_of_others_change_no_class` expects, without the kernel, a
-    /// second user, and three of the links: the hard link needs a directory of
-    /// root's, and for the links to a directory and to `owner/linked` it
-    /// matters whose they are.
+    /// second user, and four of the links: the hard link needs a directory of
+    /// root's, and for the links to a directory, to `owner/linked` and into
+    /// `owner/keys` it matters whose they are.
     #[test]
     fn links_policy_holds_the_same_files_with_and_without_links() {
         let t = tempfile::tempdir().unwrap();
         let at = |file: &str| t.path().join(file);
-        for dir in ["private", "drop", "notes", "mounts", "spare"] {
+        for dir in [
+            "private",
+            "drop",
+            "notes",
+            "mounts",
+            "spare",
+            "dotfiles/keys",
+        ] {
             for home in ["owner", "other"] {
                 fs::create_dir_all(at(home).join(dir)).unwrap();
             }

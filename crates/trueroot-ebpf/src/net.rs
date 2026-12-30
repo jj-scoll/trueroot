@@ -1,24 +1,40 @@
 //! W4 (network): the cgroup programs' shared code.
 //!
-//! The net programs read lineage from `LINEAGE_BY_TGID` only, read no BTF
-//! offset global and call no `bpf_probe_read_kernel`, so they load at every
-//! tier. All their counters are in `NET_STATS`.
+//! The net programs read lineage from `LINEAGE_BY_TGID`, and from task
+//! storage where the kernel lets them ([`NET_TASK_STORAGE`]). They read no
+//! BTF offset global and call no `bpf_probe_read_kernel`, so they load at
+//! every tier. All their counters are in `NET_STATS`.
 
 use aya_ebpf::{
     EbpfContext,
+    bindings::BPF_NOEXIST,
     helpers::{
         bpf_get_current_pid_tgid, bpf_get_current_uid_gid,
-        generated::{bpf_get_socket_cookie, bpf_ktime_get_boot_ns, bpf_skb_load_bytes},
+        generated::{
+            bpf_get_current_task_btf, bpf_get_netns_cookie, bpf_get_socket_cookie,
+            bpf_ktime_get_boot_ns, bpf_skb_load_bytes, bpf_task_storage_get,
+        },
     },
     programs::{SkBuffContext, SockAddrContext},
 };
 use trueroot_common::net::{
-    DnsSockVal, FlowKey, FlowVal, RawNetConn, net_stat, op as net_op, v4_mapped, verdict,
+    DNS_SOCK_WAYS, DnsSockVal, FlowKey, FlowVal, RawNetConn, addr_family, net_stat, netns_scope,
+    op as net_op, sock_place, specified, v4_mapped, verdict,
 };
-use trueroot_common::{KIND_NET_CONN, SessionRef};
+use trueroot_common::{KIND_NET_CONN, SessionRef, TaskLineage};
 
 use crate::events::{RingId, fill_header_net, reserve_alert_raw, stamp_seq};
-use crate::maps::{DNS_RESOLVERS, DNS_SOCK, EVENTS, LINEAGE_BY_TGID, NET_FLOWS, NET_STATS};
+use crate::maps::{
+    DNS_HASH_KEY, DNS_RESOLVERS, DNS_SOCK, EVENTS, LINEAGE_BY_TGID, NET_FLOWS, NET_STATS,
+    TASK_LINEAGE,
+};
+use crate::offsets::off;
+
+/// 1 where a cgroup `sock_addr` program may read task storage, which the
+/// loader asks the kernel (7.0 can, 6.12 cannot). At 0 the verifier drops the
+/// calls, which it would refuse.
+#[unsafe(no_mangle)]
+pub static NET_TASK_STORAGE: u64 = 0;
 
 const IPPROTO_UDP: u8 = 17;
 const DNS_PORT: u16 = 53;
@@ -26,6 +42,16 @@ const NO_SESSION: SessionRef = SessionRef {
     root_tgid: 0,
     _pad: 0,
     root_start_ns: 0,
+};
+/// A process without a record: no tags, no session.
+const NO_LINEAGE: TaskLineage = TaskLineage {
+    tags: 0,
+    orphan_of: 0,
+    child_tags: 0,
+    parent_tgid_at_fork: 0,
+    agent_session: NO_SESSION,
+    pkg_session: NO_SESSION,
+    web_session: NO_SESSION,
 };
 
 /// Adds one to the calling CPU's `NET_STATS[idx]`.
@@ -35,6 +61,46 @@ pub fn count(idx: u32) {
         // SAFETY: a per-CPU slot of a live map value.
         unsafe { *p += 1 };
     }
+}
+
+/// The lineage of the calling process `tgid`.
+///
+/// Its row is written by the fork program, which the kernel can skip on
+/// kernels that run it preemptibly. The child's task storage is written
+/// before that by another program (`inherit.rs`), so it is read as well where
+/// that is possible. A tag that either has counts: a thread's storage lacks
+/// what its leader's gained since.
+///
+/// [`NO_LINEAGE`] without a record, not an `Option`: the fields of a `None`
+/// are undefined, the compiler may still save them to the stack, and the
+/// verifier then refuses the program (`!read_ok`).
+#[inline(always)]
+fn lineage_of(tgid: u32) -> TaskLineage {
+    let row = match LINEAGE_BY_TGID.get_ptr(&tgid) {
+        // SAFETY: a live map value; copied out at once.
+        Some(p) => unsafe { *p },
+        None => NO_LINEAGE,
+    };
+    if off(&NET_TASK_STORAGE) == 0 {
+        return row;
+    }
+    // SAFETY: a `bpf_get_current_task_btf` pointer; flags 0 only looks up.
+    let stored = unsafe {
+        bpf_task_storage_get(
+            TASK_LINEAGE.as_ptr(),
+            bpf_get_current_task_btf(),
+            core::ptr::null_mut(),
+            0,
+        )
+    }
+    .cast::<TaskLineage>();
+    if stored.is_null() {
+        return row;
+    }
+    // SAFETY: a non-null storage value, valid for this program run.
+    let mut l = unsafe { *stored };
+    l.tags |= row.tags;
+    l
 }
 
 /// The destination of a `connect4`/`sendmsg4` call, v4-mapped.
@@ -61,28 +127,48 @@ fn dest6(ctx: &SockAddrContext) -> ([u8; 16], u8) {
         daddr[i * 4 + 3] = w[3];
         i += 1;
     }
-    let mut mapped = daddr[10] == 0xff && daddr[11] == 0xff;
-    let mut j = 0;
-    while j < 10 {
-        mapped &= daddr[j] == 0;
-        j += 1;
-    }
-    (daddr, if mapped { 4 } else { 6 })
+    (daddr, addr_family(&daddr))
 }
 
-/// `0.0.0.0` (v4-mapped) or `::`. Bytes 0..12 of a family-4 address are
-/// the fixed v4-mapped prefix, so only its last four are checked.
+/// The [`netns_scope`] of the calling socket.
 #[inline(always)]
-fn unspecified(daddr: &[u8; 16], family: u8) -> bool {
-    let mut zero = (daddr[12] | daddr[13] | daddr[14] | daddr[15]) == 0;
-    if family == 6 {
-        let mut i = 0;
-        while i < 12 {
-            zero &= daddr[i] == 0;
-            i += 1;
-        }
+fn scope_of(ctx: &SockAddrContext) -> u32 {
+    // SAFETY: a helper taking the program's own context, or none: then it
+    // answers for the initial namespace.
+    unsafe {
+        netns_scope(
+            bpf_get_netns_cookie(ctx.as_ptr()),
+            bpf_get_netns_cookie(core::ptr::null_mut()),
+        )
     }
-    zero
+}
+
+/// Writes the row of the socket with `cookie` where [`sock_place`] says,
+/// maybe over the oldest of its group. A query is answered within milliseconds,
+/// so that one has most likely had its reply. When it has not, the reply counts
+/// as `DNS_SOCK_FULL` ([`crate::dns::on_ingress`]).
+#[inline(always)]
+fn put_sock(cookie: u64, who: DnsSockVal) {
+    let Some(key) = DNS_HASH_KEY.get(0) else {
+        return;
+    };
+    let who = who.marked(cookie, key, who.last_ns);
+    let (mut to, free) = sock_place(cookie, key, |at| {
+        // SAFETY: a live map value; copied out at once.
+        DNS_SOCK.get_ptr(&at).map(|p| unsafe { *p })
+    });
+    // Another CPU can take the same free place at this moment. Its row stays.
+    let mut i = 0;
+    while free && i < DNS_SOCK_WAYS {
+        if DNS_SOCK.insert(&to, &who, BPF_NOEXIST.into()).is_ok() {
+            return;
+        }
+        to = to / DNS_SOCK_WAYS * DNS_SOCK_WAYS + (to + 1) % DNS_SOCK_WAYS;
+        i += 1;
+    }
+    if DNS_SOCK.insert(&to, &who, 0).is_err() {
+        count(net_stat::DNS_SOCK_FULL);
+    }
 }
 
 /// `connect4/6` (`op::CONNECT`) and `sendmsg4/6` (`op::SENDMSG`); `family`
@@ -117,19 +203,19 @@ pub fn on_sock_addr(ctx: &SockAddrContext, family: u8, op: u8) -> i32 {
     // A send on a connected UDP socket that carries a control message
     // runs this hook with no address: all zero, port 0 (#47). Its connect
     // was counted and evaluated already, so it is no flow and no verdict.
-    if op == net_op::SENDMSG && dport == 0 && unspecified(&daddr, family) {
+    // One branch for port and address: 6.1 verifies the rest once for each.
+    if op == net_op::SENDMSG && u64::from(dport) | specified(&daddr) == 0 {
         count(net_stat::UDP_SEND_UNSPEC);
         return 1;
     }
 
-    // SAFETY: a live map value; copied out at once.
-    let lineage = LINEAGE_BY_TGID.get_ptr(&tgid).map(|p| unsafe { *p });
-    let tags = lineage.map_or(0, |l| l.tags);
+    let l = lineage_of(tgid);
+    let tags = l.tags;
 
     // A UDP connect sends nothing; to the unspecified address it is
     // glibc's RFC 6724 source probe (#36), not a flow. A tagged process
     // still gets its policy verdict and event below.
-    if op == net_op::CONNECT && proto == IPPROTO_UDP && unspecified(&daddr, family) {
+    if op == net_op::CONNECT && proto == IPPROTO_UDP && specified(&daddr) == 0 {
         count(net_stat::UDP_CONNECT_UNSPEC);
     } else {
         let key = FlowKey {
@@ -170,26 +256,26 @@ pub fn on_sock_addr(ctx: &SockAddrContext, family: u8, op: u8) -> i32 {
     if dport == DNS_PORT && DNS_RESOLVERS.get_ptr(&daddr).is_some() {
         // SAFETY: helper taking the program's own context.
         let cookie = unsafe { bpf_get_socket_cookie(ctx.as_ptr()) };
-        let session = match lineage {
-            Some(l) if l.pkg_session.root_tgid != 0 => l.pkg_session,
-            Some(l) => l.agent_session,
-            None => NO_SESSION,
+        let mut session = if l.pkg_session.root_tgid != 0 {
+            l.pkg_session
+        } else {
+            l.agent_session
         };
+        session._pad = scope_of(ctx);
         let who = DnsSockVal {
             tgid,
             tags,
             session,
             last_ns: now,
         };
-        if DNS_SOCK.insert(&cookie, &who, 0).is_err() {
-            count(net_stat::DNS_SOCK_FULL);
-        }
+        put_sock(cookie, who);
     }
 
-    let Some(l) = lineage.filter(|l| l.tags != 0) else {
+    if tags == 0 {
         return 1;
-    };
-    let v = crate::egress::evaluate(l.tags, tgid, &l, &daddr, dport, now);
+    }
+    let scope = scope_of(ctx);
+    let v = crate::egress::evaluate(tags, tgid, &l, scope, &daddr, dport, now);
     let ret = if v.deny { 0 } else { 1 };
     // Not `events::reserve` or `reserve_alert`: those count a full ring into
     // `DROPS`, and the net programs count into `NET_STATS` only.
@@ -238,6 +324,7 @@ pub fn on_sock_addr(ctx: &SockAddrContext, family: u8, op: u8) -> i32 {
         (*r).policy_gen = v.policy_gen;
         (*r).name_hash = v.name_hash;
         (*r).count = 1;
+        (*r).connects = scope;
     }
     e.submit(0);
     ret

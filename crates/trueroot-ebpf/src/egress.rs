@@ -1,8 +1,9 @@
 //! W4 (network): the egress decision of `connect4/6` and `sendmsg4/6`.
 
 use trueroot_common::net::{
-    DnsKey, EFF_NO_DNS, EGRESS_RULES_MAX, EGRESS_SETS_MAX, EgressRule, EgressSet, SET_CIDRS_MAX,
-    SET_NAMES_MAX, SET_PORTS_ANY, SET_PORTS_MAX, grade, net_stat, reason, verdict,
+    DnsKey, DnsVal, EFF_NO_DNS, EGRESS_RULES_MAX, EGRESS_SETS_MAX, EgressRule, EgressSet,
+    SET_CIDRS_MAX, SET_NAMES_MAX, SET_PORTS_ANY, SET_PORTS_MAX, grade, in_scope, net_stat, reason,
+    verdict,
 };
 use trueroot_common::{SessionRef, TaskLineage, config_idx, mode};
 
@@ -38,6 +39,27 @@ fn same_session(a: &SessionRef, b: &SessionRef) -> bool {
     a.root_tgid == b.root_tgid && a.root_start_ns == b.root_start_ns
 }
 
+/// The `DNS_LEARNED` row of `key`, or one of all `z` (which is 0, see
+/// [`evaluate`]). Not an `Option`: with one, the verifier followed "found" and
+/// "not found" apart from each other to the next name.
+#[inline(always)]
+fn learned(key: &DnsKey, z: u32) -> DnsVal {
+    match DNS_LEARNED.get_ptr(key) {
+        // SAFETY: a live map value; copied out at once.
+        Some(p) => unsafe { *p },
+        None => DnsVal {
+            expires_ns: u64::from(z),
+            q_tgid: z,
+            q_tags: z,
+            q_session: SessionRef {
+                root_tgid: z,
+                _pad: z,
+                root_start_ns: u64::from(z),
+            },
+        },
+    }
+}
+
 /// The two halves of a 16-byte address as words, for masking.
 #[inline(always)]
 fn words(a: &[u8; 16]) -> (u64, u64) {
@@ -49,7 +71,8 @@ fn words(a: &[u8; 16]) -> (u64, u64) {
 }
 
 /// The egress decision for a call by a process holding `tags` to
-/// `daddr` (v4-mapped for IPv4) port `dport`.
+/// `daddr` (v4-mapped for IPv4) port `dport`, from a socket in network
+/// namespace `scope` (`netns_scope`).
 ///
 /// The decision order, as built:
 ///
@@ -71,7 +94,10 @@ fn words(a: &[u8; 16]) -> (u64, u64) {
 ///    - A name with a `DNS_LEARNED` row for `daddr`: when the row has not
 ///      expired, `ALLOWED` if the port matches (with the row's grade and
 ///      the name's hash), else `PORT` is remembered; when it has expired,
-///      `EXPIRED` is remembered.
+///      `EXPIRED` is remembered. The row is the one of the socket's own
+///      network namespace. When that has none in force, the host's counts:
+///      a container's names may be looked up for it from there. The host
+///      never takes a row of another namespace.
 ///
 ///    The first `ALLOWED` ends the walk. The grade is `OWN_SOCKET` when
 ///    the query came from this process (`q_tgid`), or from its package
@@ -97,6 +123,7 @@ pub fn evaluate(
     tags: u32,
     tgid: u32,
     l: &TaskLineage,
+    scope: u32,
     daddr: &[u8; 16],
     dport: u16,
     now: u64,
@@ -157,6 +184,7 @@ pub fn evaluate(
     // 7.2 (docs/spikes/verifier-counts.md has the same lesson for exec).
     let z = (now >> 63) as u32;
     let (d0, d1) = words(daddr);
+    let salt = in_scope(0, scope);
     let mut port_seen = z;
     let mut expired_seen = z;
     let mut s = 0u32;
@@ -209,17 +237,23 @@ pub fn evaluate(
             if n as u32 >= set.n_names {
                 break;
             }
-            let key = DnsKey {
-                name_hash: set.names[n],
+            let name_hash = set.names[n];
+            n += 1;
+            let mut key = DnsKey {
+                name_hash: name_hash ^ salt,
                 addr: *daddr,
             };
-            n += 1;
-            // SAFETY: a live map value; copied out at once.
-            let Some(row) = DNS_LEARNED.get_ptr(&key).map(|p| unsafe { *p }) else {
-                continue;
-            };
+            let mut row = learned(&key, z);
+            key.name_hash = name_hash;
+            let host = learned(&key, z);
+            let seen = row.expires_ns | host.expires_ns;
             if row.expires_ns < now {
-                expired_seen = 1 ^ z;
+                row = host;
+            }
+            if row.expires_ns < now {
+                if seen != 0 {
+                    expired_seen = 1 ^ z;
+                }
                 continue;
             }
             if port_ok == 0 {
@@ -238,7 +272,7 @@ pub fn evaluate(
             } else {
                 grade::HOST_WIDE
             };
-            v.name_hash = key.name_hash;
+            v.name_hash = name_hash;
             return v;
         }
     }

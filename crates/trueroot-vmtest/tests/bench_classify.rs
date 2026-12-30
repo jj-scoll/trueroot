@@ -138,6 +138,7 @@ fn status_structs_are_destructured_exhaustively() {
         canary: _,
         cross_hook: _,
         integrity: _,
+        stuck: _,
     } = Status::default();
     let ResponseStatus {
         enabled: _,
@@ -196,6 +197,8 @@ fn status_structs_are_destructured_exhaustively() {
         workers: _,
         rules_epoch: _,
         rules: _,
+        rules_missing: _,
+        rules_damaged: _,
         sandbox: _,
         backlog: _,
         scanned: _,
@@ -327,6 +330,7 @@ fn status_structs_are_destructured_exhaustively() {
     let CatalogueStatus {
         entries: _,
         unmatchable: _,
+        unanswered: _,
     } = CatalogueStatus::default();
     let PolicyStatus {
         generation: _,
@@ -395,12 +399,16 @@ fn status_structs_are_destructured_exhaustively() {
     let StoreStatus {
         open: _,
         error: _,
+        set_aside: _,
+        corrupt_deleted: _,
+        gap: _,
         degraded: _,
         dropped_telemetry: _,
         dropped_alerts: _,
         dropped_coverage: _,
         evicted_alerts: _,
         days_deleted: _,
+        delete_errors: _,
     } = StoreStatus::default();
 }
 
@@ -526,6 +534,17 @@ fn invalid_from_pid_tier_pipeline_tamper() {
     after["last_tamper"] = json!({"at": "t", "tamper": {"kind": "link_unpinned"}});
     assert_eq!(delta(&before, &after, "T2").invalid, ["tamper"]);
     assert!(!delta(&after, &after, "T2").is_invalid(), "an old tamper");
+}
+
+/// Work that hangs in either snapshot overlaps the run.
+#[test]
+fn stuck_work_is_invalid() {
+    let idle = healthy();
+    let mut hung = idle.clone();
+    hung["stuck"] = json!([{"work": "status.json", "seconds": 12}]);
+    for (before, after) in [(&idle, &hung), (&hung, &idle), (&hung, &hung)] {
+        assert_eq!(delta(before, after, "T2").invalid, ["stuck"]);
+    }
 }
 
 /// W6: a dead detection thread makes a run invalid; detection that is off

@@ -44,15 +44,21 @@ pub const CLAIMS: &[(&str, &[&str])] = &[
     ),
     (
         "coverage",
-        &["crates/trueroot-vmtest/src/scenarios/coverage.rs"],
+        &[
+            "crates/trueroot-vmtest/src/scenarios/coverage.rs",
+            "crates/trueroot-vmtest/src/scenarios/coverage/",
+            "crates/trueroot-vmtest/src/exec_check.rs",
+            "crates/trueroot-vmtest/src/exec_preempt.rs",
+        ],
     ),
-    // `trueroot plan` runs only in `plan_predicts_enforced_denials`.
+    // `trueroot plan` runs only in the two `plan_` scenarios.
     (
         "policy",
         &[
             "crates/trueroot-vmtest/src/scenarios/policy.rs",
             "crates/trueroot/src/cli/plan.rs",
             "crates/trueroot/src/replay.rs",
+            "crates/trueroot/src/watched.rs",
         ],
     ),
     // `ecs.rs` and `clock.rs` import helpers from `failure.rs`, so they claim it too.
@@ -147,6 +153,10 @@ pub const CLAIMS: &[(&str, &[&str])] = &[
             "crates/trueroot-vmtest/src/scenarios/prevention/",
             "crates/trueroot-vmtest/src/scenarios/seed.rs",
             "crates/trueroot-vmtest/src/suffix_race.rs",
+            // `child_of_a_skipped_fork_keeps_its_rules` uses these three.
+            "crates/trueroot-vmtest/src/fork_try.rs",
+            "crates/trueroot-vmtest/src/scenarios/net_egress.rs",
+            "crates/trueroot-vmtest/src/scenarios/response.rs",
             // `alive`, which `response.rs` uses too.
             "crates/trueroot-vmtest/src/bench/arms.rs",
             // `selfprot_own_ids_after_restarts` runs its profile and packs.
@@ -161,6 +171,16 @@ pub const CLAIMS: &[(&str, &[&str])] = &[
             "crates/trueroot-vmtest/src/scenarios/prevention/gaps.rs",
             "crates/trueroot-vmtest/src/scenarios/prevention.rs",
             "crates/trueroot-vmtest/src/gap_op.rs",
+        ],
+    ),
+    // `opener.rs` uses the tree, policy and helpers of `prevention.rs`.
+    (
+        "opener",
+        &[
+            "crates/trueroot-vmtest/src/scenarios/prevention/opener.rs",
+            "crates/trueroot-vmtest/src/scenarios/prevention/fakes.rs",
+            "crates/trueroot-vmtest/src/scenarios/prevention.rs",
+            "crates/trueroot-vmtest/src/exe_swap.rs",
         ],
     ),
     // The web scenarios start the `webd` fixture and install the web pack.
@@ -257,6 +277,7 @@ pub const RUN_ALL: &[&str] = &[
     "crates/trueroot/src/btf.rs",
     "crates/trueroot/src/canary.rs",
     "crates/trueroot/src/catalogue.rs",
+    "crates/trueroot/src/catalogue/gather.rs",
     "crates/trueroot/src/cgroup.rs",
     "crates/trueroot/src/clock.rs",
     "crates/trueroot/src/coverage.rs",
@@ -266,6 +287,7 @@ pub const RUN_ALL: &[&str] = &[
     "crates/trueroot/src/entity.rs",
     "crates/trueroot/src/forward.rs",
     "crates/trueroot/src/heartbeat.rs",
+    "crates/trueroot/src/helper.rs",
     "crates/trueroot/src/identity.rs",
     "crates/trueroot/src/integrity.rs",
     "crates/trueroot/src/kallsyms.rs",
@@ -291,6 +313,7 @@ pub const RUN_ALL: &[&str] = &[
     "crates/trueroot/src/self_ids.rs",
     "crates/trueroot/src/sink.rs",
     "crates/trueroot/src/sink_queue.rs",
+    "crates/trueroot/src/side.rs",
     "crates/trueroot/src/status.rs",
     "crates/trueroot/src/store.rs",
     "crates/trueroot/src/task_storage.rs",

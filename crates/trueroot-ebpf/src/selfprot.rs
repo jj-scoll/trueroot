@@ -10,8 +10,9 @@
 //!
 //! Each hook decides only a guarded lineage ([`self_guarded`]: one of the
 //! self class's rule tags, `tags::SELF_GUARDED`; not `PKG_MANAGER`, which
-//! upgrades trueroot itself, and not yet the web tags) acting on the daemon: its tgid (`CONFIG[DAEMON_TGID]`)
-//! or an id in `SELF_IDS`. It denies with `-EPERM` (`-ENOENT` for a get of
+//! upgrades trueroot itself, and not yet the web tags) acting on the daemon:
+//! its tgid (`CONFIG[DAEMON_TGID]`), a process it started ([`ours`]) or an id
+//! in `SELF_IDS`. It denies with `-EPERM` (`-ENOENT` for a get of
 //! one of the daemon's own BPF objects) while `enforcing()` and
 //! enforcement is on, and reports otherwise; a stale heartbeat falls open.
 //!
@@ -48,7 +49,7 @@ use crate::offsets::{
     OFF_FILE_INODE, OFF_FILE_MODE, OFF_INODE_INO, OFF_INODE_SB, OFF_KN_ID, OFF_KN_PARENT,
     OFF_PATH_DENTRY, OFF_PID_TASKS, OFF_PROC_INODE_PID, OFF_PROC_INODE_VFS, OFF_SB_DEV,
     OFF_SB_MAGIC, OFF_TASK_CGROUPS, OFF_TASK_CRED, OFF_TASK_PID_LINKS, OFF_VFSMOUNT_SB, dentry_key,
-    off, rd, tgid_of,
+    off, parent_tgid_of, rd, tgid_of,
 };
 use crate::policy::launder;
 
@@ -121,6 +122,23 @@ const PTRACE_MODE_NOAUDIT: u32 = 0x04;
 #[inline(always)]
 fn daemon() -> u32 {
     config(config_idx::DAEMON_TGID) as u32
+}
+
+/// The tgid of `task` when that is a thread of the daemon or of a process
+/// the daemon started, a scan worker or a helper: it believes what they
+/// answer. 0 for any other, and when no daemon is armed. It goes by the
+/// `real_parent`, which a tracer does not change and which is there before the
+/// process can be found; one that outlives its daemon is `init`'s, and nothing
+/// reads its answers any more.
+#[inline(always)]
+fn ours(task: u64) -> u32 {
+    let d = daemon();
+    let tgid = tgid_of(task);
+    if d != 0 && (tgid == d || parent_tgid_of(task) == d) {
+        tgid
+    } else {
+        0
+    }
 }
 
 #[inline(always)]
@@ -391,24 +409,28 @@ unsafe fn hidden(hook: u32, target: u32, arg: u32) -> i32 {
     }
 }
 
-/// `task_kill`: any signal but 0 to a thread of the daemon. From an
-/// unguarded lineage, one that stops the daemon ([`self_signal_stops`]) is
-/// recorded; the daemon's own are not.
+/// `task_kill`: any signal but 0 to a thread of the daemon or of a process it
+/// started. From an unguarded lineage, one that stops the daemon itself
+/// ([`self_signal_stops`]) is recorded. The daemon's own are neither refused nor
+/// recorded, whatever it was started from: it ends its helpers itself.
 ///
 /// # Safety
 /// `p` must be the hook's `struct task_struct *`; LSM program only.
 #[inline(always)]
 pub unsafe fn on_kill(p: u64, sig: i32) -> i32 {
+    let target = ours(p);
+    if target == 0 || sig == 0 {
+        return 0;
+    }
     let d = daemon();
-    if d == 0 || sig == 0 || tgid_of(p) != d {
+    // SAFETY: no arguments.
+    if (unsafe { bpf_get_current_pid_tgid() } >> 32) as u32 == d {
         return 0;
     }
     let sig = sig as u32;
-    // SAFETY: no arguments.
-    let from = (unsafe { bpf_get_current_pid_tgid() } >> 32) as u32;
-    let watched = from != d && self_signal_stops(sig);
+    let watched = target == d && self_signal_stops(sig);
     // SAFETY: per the function contract.
-    unsafe { decide(self_hook::TASK_KILL, d, sig, 0, Rec::Each, watched) }
+    unsafe { decide(self_hook::TASK_KILL, target, sig, 0, Rec::Each, watched) }
 }
 
 /// `file_send_sigiotask`: a signal to a thread of the daemon because a file
@@ -449,15 +471,16 @@ pub unsafe fn on_sigio(p: u64, sig: i32) -> i32 {
     }
 }
 
-/// `ptrace_access_check`: any mode against the daemon (ptrace, and the
-/// `/proc/<pid>/mem`, `environ` and `maps` opens that check it).
+/// `ptrace_access_check`: any mode against the daemon or a process it started
+/// (ptrace, and the `/proc/<pid>/mem`, `environ` and `maps` opens that check
+/// it).
 ///
 /// # Safety
 /// `child` must be the hook's `struct task_struct *`; LSM program only.
 #[inline(always)]
 pub unsafe fn on_ptrace(child: u64, mode: u32) -> i32 {
-    let d = daemon();
-    if d == 0 || tgid_of(child) != d {
+    let target = ours(child);
+    if target == 0 {
         return 0;
     }
     let rec = if mode & PTRACE_MODE_NOAUDIT != 0 {
@@ -466,7 +489,7 @@ pub unsafe fn on_ptrace(child: u64, mode: u32) -> i32 {
         Rec::Each
     };
     // SAFETY: per the function contract.
-    unsafe { verdict(self_hook::PTRACE, d, mode, 0, rec) }
+    unsafe { verdict(self_hook::PTRACE, target, mode, 0, rec) }
 }
 
 /// `bpf`: a read-write `BPF_OBJ_GET` of any pin, `BPF_LINK_GET_FD_BY_ID`
@@ -714,8 +737,8 @@ fn name_key(file: u64) -> [u64; 2] {
 }
 
 /// `file_open`: an open of a `/proc/<pid>/` or `/proc/<pid>/task/<tid>/`
-/// file of a thread of the daemon, when the file is one of
-/// [`self_proc::NAMES`] or is opened for writing. Target: the daemon's
+/// file of a thread of the daemon or of a process it started, when the file
+/// is one of [`self_proc::NAMES`] or is opened for writing. Target: its
 /// tgid; arg: the name index, with [`self_proc::WRITE`]. The procfs inode
 /// leads to its task: `proc_inode.pid`, then `pid.tasks[PIDTYPE_PID]`.
 ///
@@ -727,8 +750,7 @@ fn name_key(file: u64) -> [u64; 2] {
 /// `file` must be the hook's `struct file *`; LSM program only.
 #[inline(always)]
 pub unsafe fn on_proc_file_open(file: u64) -> i32 {
-    let d = daemon();
-    if d == 0 {
+    if daemon() == 0 {
         return 0;
     }
     let inode = rd::<u64>(file, &OFF_FILE_INODE).unwrap_or(0);
@@ -745,7 +767,8 @@ pub unsafe fn on_proc_file_open(file: u64) -> i32 {
         return 0;
     }
     let task = first.wrapping_sub(off(&OFF_TASK_PID_LINKS));
-    if tgid_of(task) != d {
+    let target = ours(task);
+    if target == 0 {
         return 0;
     }
     let write = rd::<u32>(file, &OFF_FILE_MODE).unwrap_or(0) & FMODE_WRITE != 0;
@@ -759,7 +782,7 @@ pub unsafe fn on_proc_file_open(file: u64) -> i32 {
     // SAFETY: a value of this program's stack.
     unsafe { launder(&raw mut arg) };
     // SAFETY: per the function contract.
-    unsafe { verdict(self_hook::PROC_FILE_OPEN, d, arg, 0, Rec::Each) }
+    unsafe { verdict(self_hook::PROC_FILE_OPEN, target, arg, 0, Rec::Each) }
 }
 
 /// `DAEMON_CGROUP[level]`, 0 when unset.

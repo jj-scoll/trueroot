@@ -22,7 +22,11 @@ Exit codes:
       (with --expect-tier: at that tier or better)
   1   daemon alive but below T2 (with --expect-tier: below that tier, or before
       its first heartbeat), or its heartbeat is older than heartbeat_timeout_s,
-      or the policy asked for last is not in force
+      or the policy asked for last is not in force, or the canary has not
+      come back for 10 rounds in a row, or a part that is turned on is not
+      working (an imported antivirus rule set whose file is gone counts), or
+      work of the daemon is stuck, or a directory that the catalogue looks in
+      does not answer
   3   daemon not running (no status file, or its pid is dead)
   70  other error (unreadable or corrupt status file)
   77  permission denied reading the status file";
@@ -72,9 +76,19 @@ Exit codes:
       - every stored record was read and placed in the policy;
       - every except_openers entry names a file today, and wherever one
         could change an answer, the recorded opener is the file its
-        executable's path names today.
-      Not checked, so exit 0 does not cover them: the files the paths
-      matched then, what an except_openers name resolved to then, the
+        executable's path names today;
+      - every file of a deny rule's class was watched for the whole
+        window: none was replaced, made or renamed into the class after
+        an apply of the policy that did not find it, by the list the daemon
+        writes at each apply, all of them fit the kernel map, and every
+        directory that a wildcard searches could be read.
+      Not checked, so exit 0 does not cover them: a file that came and
+      went between two applies or got its old inode number back or was
+      made between a boot and the daemon's start, one that did not fit
+      the kernel map and is gone, one on a file system mounted below a
+      directory of a class, one outside that a link in such a directory
+      leads to,
+      what an except_openers name resolved to then, the
       daemon's own files, the second hook or second name (link, rename)
       of an operation, of which a record holds one, a catalogue change
       in the window (it changes who is tagged, so earlier opens left no
@@ -84,7 +98,7 @@ Exit codes:
   1   replayed, but one of those does not hold (the output says which);
       also the result of any change to any class or to [web] roots a
       class uses, and on a store written before coverage reports carried
-      these signatures
+      these signatures or the daemon wrote that list
   2   the candidate policy is invalid, or --since is not a duration
   4   no data: the store does not exist
   70  other error (corrupt store)
@@ -117,6 +131,11 @@ enum Cmd {
         #[cfg(feature = "vm-tests")]
         #[arg(long, hide = true, default_value_t = 0)]
         test_pause_decoder_ms: u64,
+        /// VM tests only: the main loop stops for good this long after it
+        /// began, and nothing else does.
+        #[cfg(feature = "vm-tests")]
+        #[arg(long, hide = true, default_value_t = 0)]
+        test_hang_main_loop_after_s: u64,
         /// VM tests only: exec and exit records are swallowed in the decoder,
         /// no loss counted, standing in for kernel-side blinding (item 8 D).
         #[cfg(feature = "vm-tests")]
@@ -308,6 +327,12 @@ enum Cmd {
         uid: u32,
         #[arg(long, default_value_t = 65534)]
         gid: u32,
+    },
+    /// Does what may never return; the daemon starts it.
+    #[command(hide = true)]
+    Helper {
+        #[arg(long)]
+        task: trueroot::helper::Task,
     },
     /// List, import or remove antivirus rule files.
     Sigs {
@@ -829,6 +854,7 @@ fn main() -> ExitCode {
         Cmd::EnableBpfLsm { apply, revert } => {
             return ExitCode::from(cli::enable_lsm::run(apply, revert));
         }
+        Cmd::Helper { task } => return trueroot::helper::run(task),
         Cmd::ScanWorker {
             self_test,
             uid,
@@ -980,6 +1006,7 @@ fn main() -> ExitCode {
             test_reject_program,
             test_pause_consumer_ms,
             test_pause_decoder_ms,
+            test_hang_main_loop_after_s,
             test_blind_exec,
             test_no_fork_program,
             test_no_exec_program,
@@ -1000,6 +1027,7 @@ fn main() -> ExitCode {
                 reject_program: test_reject_program,
                 pause_consumer_ms: test_pause_consumer_ms,
                 pause_decoder_ms: test_pause_decoder_ms,
+                hang_main_loop_after_s: test_hang_main_loop_after_s,
                 blind_exec: test_blind_exec,
                 no_fork_program: test_no_fork_program,
                 no_exec_program: test_no_exec_program,

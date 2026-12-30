@@ -180,6 +180,30 @@ The report prints `K-STORE-1: N of 14 complete days` and gives a verdict only at
 
 Not measured: the fentry twin `trueroot_xtgtf` (alma9, ubuntu2404-nolsm); hook dispatch outside the program body (bpf_stats counts the body only, plus two clock reads of its own per run); policies with more than the one shipped `exec_target` class (`exec.web-loader`); concurrent execs.
 
+## Per-exec cost of `bprm_committed_creds`
+
+`trueroot_xcred` gives a process the tags of its new program before that runs its first instruction, and `trueroot_xtgt` notes the file and script for it. Together they add 1.6 to 3.3 µs to an exec of `/bin/true` (13 to 25 % of trueroot's BPF time) and 2.9 to 4.6 µs to the start of an agent (10 to 15 %). trueroot's share of the wall time of an exec goes from about 5 % to about 6 %. The wall time itself shows no clear change (its noise is larger than the effect).
+
+2026-12-30, local VM runs, seven systems at T2, the same code with and without the change. In each guest: the daemon with the shipped policy, then three rounds of 10,000 sequential execs of `/bin/true` and 10,000 starts of an agent, with the kernel's own program run time read before and after.
+
+The host was building other things meanwhile: raw times of one system differ by up to 2.7 times between rounds. So each round is measured against the trueroot programs that the change does not touch, which ran in the same round. That ratio stays within 6 % of its median in 26 of 28 cases, and within 13 % in all. The table gives it back as time at the speed of the quietest round.
+
+| System | `/bin/true`, ns/exec | | Agent start, ns/exec | |
+|---|---|---|---|---|
+| fedora 7.2 | 13,156 -> 15,611 | +19 % | 40,509 -> 44,623 | +10 % |
+| ubuntu2604 7.0 | 12,456 -> 14,752 | +18 % | 19,846 -> 22,756 | +15 % |
+| alma9 5.14 | 12,478 -> 15,559 | +25 % | 43,473 -> 48,063 | +11 % |
+| debian12 6.1 | 14,890 -> 18,222 | +22 % | 23,428 -> 26,899 | +15 % |
+| debian13 6.12 | 16,625 -> 19,126 | +15 % | 28,493 -> 32,205 | +13 % |
+| ubuntu2404 6.8 | 18,731 -> 21,428 | +14 % | 27,883 -> 30,970 | +11 % |
+| al2023 6.1 | 11,740 -> 13,312 | +13 % | 35,207 -> 38,767 | +10 % |
+
+Of the added time, `trueroot_xcred` takes 1.2 to 2.1 µs for `/bin/true` and 2.5 to 4.2 µs for an agent, `trueroot_xtgt` 1.0 to 1.9 µs. `trueroot_exec`, which runs after them, gets up to 1.9 µs faster for an agent.
+
+Not measured: T1 and T0, where neither part runs; the time to free the memory per task, which is outside the programs; concurrent execs. A slowdown that the change caused in the untouched programs would not show in the table. The wall time speaks against a large one.
+
+Memory: each thread that has made an exec costs one kernel object of 256 bytes (the state is 176 bytes) and one of 192, by calculation; the table where tags are worked out is 1,024 rows of 2,112 bytes, 2.2 MB, whatever runs. The kernel charges both to the cgroup of the daemon.
+
 ## Still open
 
 - A passing `bench.yml` run on `main` (the first, on 2026-12-07, failed in the fedora and alma9 jobs). Its rows replace the local ones here and its artefacts are linked from this page.

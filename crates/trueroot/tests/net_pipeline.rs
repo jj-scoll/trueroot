@@ -697,6 +697,103 @@ fn allowed_tagged_connect_is_a_connect_event_with_domain() {
     assert_eq!(e.network.as_ref().unwrap().ty, "ipv6");
 }
 
+/// The pinned `DNS_LEARNED` outlives the daemon, and the kernel sends no
+/// record for a pair it holds: the new daemon knows the address, not the name.
+#[test]
+fn an_address_learned_before_a_restart_is_no_literal_ip() {
+    let mut c = EntityCache::new(BOOT.into(), 64);
+    let inherited = [(v4_mapped([127, 0, 0, 30]), [0].into())].into();
+    c.set_net(NameTable::inheriting(16, inherited), Arc::default());
+    exec(&mut c);
+    let mut n = conn(4242, [127, 0, 0, 30], 443);
+    n.verdict = verdict::WOULD_DENY;
+    n.reason = reason::NEVER_LEARNED;
+    let e = c.observe(RawEvent::NetConn(n), &clock()).unwrap();
+    assert_eq!(reason_of(&e), "never_learned,shared_address");
+    assert_eq!(e.destination.as_ref().unwrap().domain, None);
+    n.daddr = v4_mapped([127, 0, 0, 31]);
+    let e = c.observe(RawEvent::NetConn(n), &clock()).unwrap();
+    assert_eq!(reason_of(&e), "literal_ip");
+}
+
+/// Whoever owns a network namespace can have any name learned for an address
+/// there. The host's events do not carry it.
+#[test]
+fn a_name_from_another_namespace_is_not_the_hosts() {
+    let (mut c, _) = cache(16);
+    exec(&mut c);
+    let mut d: RawDnsLearn = zeroed();
+    d.addr = v4_mapped([127, 0, 0, 40]);
+    d.name[..5].copy_from_slice(b"\x04name");
+    d.name_len = 5;
+    d.netns = 1;
+    c.dns_learn(&d);
+    let mut n = conn(4242, [127, 0, 0, 40], 443);
+    n.verdict = verdict::WOULD_DENY;
+    n.reason = reason::NEVER_LEARNED;
+    let e = c.observe(RawEvent::NetConn(n), &clock()).unwrap();
+    assert_eq!(reason_of(&e), "literal_ip");
+    assert_eq!(e.destination.as_ref().unwrap().domain, None);
+    n.connects = 1;
+    let e = c.observe(RawEvent::NetConn(n), &clock()).unwrap();
+    assert_eq!(reason_of(&e), "never_learned,shared_address");
+    let domain = e.destination.as_ref().unwrap().domain.as_deref();
+    assert_eq!(domain, Some("name"));
+    // A third namespace: the kernel denies it an allowed name that was
+    // learned elsewhere, so the event must not say "another name's address".
+    n.connects = 2;
+    let e = c.observe(RawEvent::NetConn(n), &clock()).unwrap();
+    assert_eq!(reason_of(&e), "never_learned");
+    assert_eq!(e.destination.as_ref().unwrap().domain, None);
+}
+
+/// The same name and address in many containers: the kernel sends each pair
+/// once, so none may lose its name to the others.
+#[test]
+fn many_namespaces_keep_their_name_for_one_address() {
+    let (mut c, _) = cache(16);
+    exec(&mut c);
+    for netns in 1..=5 {
+        let mut d: RawDnsLearn = zeroed();
+        d.addr = v4_mapped([127, 0, 0, 40]);
+        d.name[..4].copy_from_slice(b"\x03api");
+        d.name_len = 4;
+        d.netns = netns;
+        c.dns_learn(&d);
+    }
+    for netns in 1..=5 {
+        let mut n = conn(4242, [127, 0, 0, 40], 443);
+        n.verdict = verdict::ALLOWED;
+        n.connects = netns;
+        let e = c.observe(RawEvent::NetConn(n), &clock()).unwrap();
+        let domain = e.destination.unwrap().domain;
+        assert_eq!(domain.as_deref(), Some("api"), "namespace {netns}");
+        n.verdict = verdict::WOULD_DENY;
+        n.reason = reason::NEVER_LEARNED;
+        let e = c.observe(RawEvent::NetConn(n), &clock()).unwrap();
+        assert_eq!(reason_of(&e), "never_learned,shared_address");
+    }
+}
+
+/// A flow row does not say which namespace it is from. A name that another
+/// one learned does not take the place of the host's.
+#[test]
+fn a_flow_row_carries_the_hosts_name_first() {
+    let (mut c, _) = cache(16);
+    exec(&mut c);
+    learn(&mut c, [127, 0, 0, 40], b"\x04host");
+    let mut d: RawDnsLearn = zeroed();
+    d.addr = v4_mapped([127, 0, 0, 40]);
+    d.name[..7].copy_from_slice(b"\x06forged");
+    d.name_len = 7;
+    d.netns = 1;
+    c.dns_learn(&d);
+    let mut n = conn(4242, [127, 0, 0, 40], 443);
+    n.op = op::FLOW_ROW;
+    let e = c.observe(RawEvent::NetConn(n), &clock()).unwrap();
+    assert_eq!(e.destination.unwrap().domain.as_deref(), Some("host"));
+}
+
 /// The kernel sends the name without a root byte: `name_len` ends at the
 /// last label.
 #[test]

@@ -12,13 +12,15 @@
 //! links (see [`unpin_stale_links`]). Anyone else removing a pin is tamper,
 //! caught and repaired every heartbeat (see [`check_link_pins`]).
 
-use std::fs;
+use std::cell::Cell;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::thread::{self, JoinHandle, sleep};
 use std::time::{Duration, Instant};
+use std::{fs, io};
 
 use anyhow::{Context, Result, bail};
 use log::Level;
@@ -31,7 +33,7 @@ use crate::av::queue::exec_jobs;
 use crate::av::rules::RuleStore;
 use crate::boot_assess::{self, Arm};
 use crate::canary::{self, Canary, ProcLaunch};
-use crate::catalogue::{self, CatalogueFile, CatalogueMaps, Refresher, ResolvedCatalogue};
+use crate::catalogue::{self, CatalogueMaps, Refresher, ResolvedCatalogue};
 use crate::clock::{Clock, SystemClock};
 use crate::config::Config;
 use crate::coverage::{self, CoverageEmitter, CoverageTracker};
@@ -48,14 +50,16 @@ use crate::loader::{self, LoadError, Loaded, PinLayout, TestSwitches};
 use crate::pipeline::{CanaryTap, EventSink, ExecTap, Pipeline, Taps};
 use crate::policy_maps::{self, AyaBackend, MapBackend, PolicyNames, PolicyRuntime};
 use crate::probe::{self, ProbeEnv, ProbeResult, Tier, TierDecision};
+use crate::procfs::Procfs;
 use crate::response::skips::ForkSkips;
 use crate::secure;
 use crate::seed::{self, SeedGaps, SeedProc, SeedRecord, SeedStats};
+use crate::side::{self, Side, Watch};
 use crate::sink::{EcsSink, EcsStats};
 use crate::sink_queue::{BEHIND_AFTER, Limits, QueuedSink, STALL_AFTER, STOP_AFTER};
 use crate::status::{
     CatalogueStatus, EcsStatus, EnforcementStatus, PipelineStatus, ResponseStatus, ScannerStatus,
-    SigmaStatus, Status, StatusFile, StoreStatus,
+    SigmaStatus, Status, StatusFile,
 };
 use crate::store::{Store, StoreHandle};
 use crate::task_storage::TaskStorageMap;
@@ -63,7 +67,7 @@ use crate::watchdog;
 use crate::xcheck::{self, XCheck};
 // W4 (network).
 use crate::net_flows;
-use crate::net_names::{NameTable, NetUserStats};
+use crate::net_names::{Inherited, NameTable, NetUserStats};
 use crate::net_resolvers::{self, ResolverPublisher};
 use crate::net_stats::{self, EgressView, NetCounters};
 use crate::status::{NetStatus, NetUser};
@@ -131,15 +135,22 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
         log::warn!("{} not found; using default config", config_path.display());
     }
     cfg.check()?;
-    for dir in [&cfg.run_dir, &cfg.state_dir] {
-        secure::ensure_dir(dir, secure::ROOT_UID)
-            .with_context(|| format!("preparing {}", dir.display()))?;
+    for dir in [
+        &cfg.run_dir,
+        &cfg.state_dir,
+        &policy_maps::policy_dir(&cfg.state_dir),
+    ] {
+        prepare_unlisted(dir)?;
     }
     let _lock = acquire_lock(&cfg.lock_path())?;
     let pid = std::process::id();
+    watchdog::use_own_procfs();
     let record = watchdog::pid_record(pid).context("reading own /proc/self/stat")?;
     secure::write_atomic(&cfg.pid_path(), record.as_bytes())
         .with_context(|| format!("writing {}", cfg.pid_path().display()))?;
+    if let Err(e) = watchdog::make_history(&cfg) {
+        log::warn!("making the watchdog's file: {e}");
+    }
     for sig in [libc::SIGTERM, libc::SIGINT] {
         // SAFETY: the handler only stores to an atomic, which is
         // async-signal-safe.
@@ -227,6 +238,28 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
     let cat_status = Arc::new(CatalogueCounters::default());
     let mut seeded = Seeded::new();
     let mut self_ids_short = None;
+    let starts = || loader::pinned_map_id(&pins, trueroot_common::maps::FOREIGN_CODE);
+    let kept_path = cfg.state_dir.join(seed::KEPT_FILE);
+    let kept = entity::read_boot_id().and_then(|boot| seed::kept_map(&kept_path, &boot));
+    if let Err(e) = &kept {
+        log::warn!(
+            "{}: {e}; what earlier starts recorded for opener exceptions is not used",
+            kept_path.display()
+        );
+    }
+    // Whether every row in the map is one that counts.
+    let sound = Cell::new(true);
+    // For each try of the load: the second finds the map of the first.
+    let on_maps = || {
+        sound.set(true);
+        if seed::is_kept(&kept, &starts()) {
+            return;
+        }
+        if let Err(e) = seed::forget_starts(&pins.maps()) {
+            sound.set(false);
+            log::error!("FOREIGN_CODE: not emptied, so an opener exception can count wrongly: {e}");
+        }
+    };
     let mut loaded = if decision.tier == Tier::Tx {
         if refused {
             // Remove all pinned state when the kernel is refused.
@@ -243,10 +276,24 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
             let beat = || drop(heartbeat.beat());
             seeded = Seeded::run(&pins, &cat_status, &skips, &beat);
         };
-        match load_or_reprobe(&mut decision, &load_cfg, &pins, t, &mut on_core) {
+        match load_or_reprobe(&mut decision, &load_cfg, &pins, t, &on_maps, &mut on_core) {
             Ok(mut l) => {
                 loader::adopt_or_replace(&pins, &mut l)
                     .with_context(|| format!("pinning links under {}", pins.links().display()))?;
+                let keep = || {
+                    if !sound.get() {
+                        return Ok(());
+                    }
+                    let id = starts()?.ok_or(io::ErrorKind::NotFound)?;
+                    seed::keep_map(&kept_path, &entity::read_boot_id()?, id)
+                };
+                if let Err(e) = keep() {
+                    log::warn!(
+                        "{}: {e}; at the next start no opener exception counts for the \
+                         processes that run by then",
+                        kept_path.display()
+                    );
+                }
                 let ids = loader::write_self_ids(&mut l, &pins);
                 log::info!("self-protection: {} object ids in SELF_IDS", ids.written);
                 for what in &ids.missing {
@@ -299,7 +346,7 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
         kernel_release: facts.kernel_release.clone(),
         tier: status.tier.clone(),
     };
-    if let Err(e) = secure::write_atomic(&last_path, &serde_json::to_vec_pretty(&record)?) {
+    if let Err(e) = secure::write_private(&last_path, &serde_json::to_vec_pretty(&record)?) {
         log::warn!("writing {}: {e}", last_path.display());
     }
 
@@ -418,6 +465,14 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
         }
     }
 
+    let mut inherited = Inherited::new();
+    if loaded.is_some() && cfg.net_enabled {
+        inherited = net_flows::learned_addrs(&pins.maps())
+            .inspect_err(|e| log::warn!("addresses learned earlier: {e}"))
+            .unwrap_or_default();
+    }
+    let net_names = NameTable::inheriting(entity::NET_NAMES_CAP, inherited);
+
     let policy_names = PolicyNames::default();
     let (policy, policy_unavailable) = match loaded
         .as_mut()
@@ -482,6 +537,7 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
         Duration::from_millis(t.sigma_delay_ms),
         fim_chan.as_ref().map(|(h, _)| h.clone()),
         taps,
+        net_names,
         net_user.clone(),
     ) {
         Ok(s) => (Some(s.pipeline), Some(s.ecs), s.forward, s.detector),
@@ -566,19 +622,23 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
         _ => None,
     };
     let paused_until = Instant::now() + Duration::from_millis(t.pause_consumer_ms);
+    let proc = Procfs::own().context("opening /proc")?;
+    let launch = ProcLaunch::new(proc).context("starting the canary's thread")?;
     let mut canary = canary_rounds.filter(|_| ring.is_some()).map(|rounds| {
         Canary::new(
             rounds,
-            ProcLaunch::default(),
+            launch,
             cfg.canary_interval_s.saturating_mul(1_000_000_000),
         )
     });
     // W4: the flow drain feeds the same raw channel as the ring reader.
     let net_stop = Arc::new(AtomicBool::new(false));
     let net_thread = match (loaded.as_mut().filter(|_| cfg.net_enabled), &pipeline) {
-        (Some(l), Some(p)) => start_net_drain(&cfg, l, &pins, p, ring_read_ns, net_stop.clone())
-            .inspect_err(|e| log::error!("flow drain not started; no net_flow events: {e:#}"))
-            .ok(),
+        (Some(l), Some(p)) => {
+            start_net_drain(&cfg, l, &pins, p, ring_read_ns.clone(), net_stop.clone())
+                .inspect_err(|e| log::error!("flow drain not started; no net_flow events: {e:#}"))
+                .ok()
+        }
         _ => None,
     };
     let refresh_thread = (cat_maps.is_some() || policy.is_some() || resolver_publisher.is_some())
@@ -619,7 +679,41 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
         store_handle.clone(),
     )
     .with_identity(identity);
-    let status_file = StatusFile::new(&cfg.run_dir);
+    // What the loop needs done and must not wait for (`side`).
+    let status_file = StatusFile::start(&cfg.run_dir).context("starting the status thread")?;
+    let confirm = Side::start("trueroot-boot", move |()| {
+        match boot_assess::confirm(&boot_path) {
+            Ok(()) => log::info!("boot assessment: this boot confirmed with enforcement armed"),
+            Err(e) => log::error!(
+                "boot assessment: confirming in {}: {e}",
+                boot_path.display()
+            ),
+        }
+        boot_assess::load(&boot_path)
+    })
+    .context("starting the boot assessment's thread")?;
+    let stops = cross_hook
+        .is_some()
+        .then(|| xcheck::Stops::start(proc))
+        .transpose()
+        .context("starting the cross-hook check's thread")?;
+    let scanner = scanner.map(Arc::new);
+    status.scanner = cfg.av_enabled.then(|| match &scanner {
+        // The quarantine is not counted yet: the thread below does that.
+        Some(m) => ScannerStatus::from_snapshot(&m.state(), &cfg),
+        None => ScannerStatus::down(&cfg),
+    });
+    let scanner_look = scanner
+        .clone()
+        .map(|m| {
+            Side::start("trueroot-avstat", move |()| {
+                m.drain_outbox();
+                m.snapshot()
+            })
+        })
+        .transpose()
+        .context("starting the thread that reads the scanner's state")?;
+    let mut watch = Watch::default();
     #[cfg(feature = "vm-tests")]
     if t.alloc_balloon {
         spawn_balloon();
@@ -631,8 +725,17 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
     let good_after = Duration::from_secs(cfg.boot_assess_good_after_s);
     let mut healthy_since = Instant::now();
     let mut confirmed = !armed;
+    #[cfg(feature = "vm-tests")]
+    let began = Instant::now();
     while !STOP.load(Ordering::Relaxed) {
         let tick = Instant::now();
+        #[cfg(feature = "vm-tests")]
+        if t.hang_main_loop_after_s > 0 && began.elapsed().as_secs() >= t.hang_main_loop_after_s {
+            log::warn!("test: the main loop hangs from now on");
+            loop {
+                thread::park();
+            }
+        }
         let mut link_tamper = Vec::new();
         if let Some(l) = &loaded {
             match l.heartbeat.beat() {
@@ -644,16 +747,10 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
             }
             if !confirmed && healthy_since.elapsed() >= good_after {
                 confirmed = true;
-                match boot_assess::confirm(&boot_path) {
-                    Ok(()) => {
-                        log::info!("boot assessment: this boot confirmed with enforcement armed")
-                    }
-                    Err(e) => log::error!(
-                        "boot assessment: confirming in {}: {e}",
-                        boot_path.display()
-                    ),
-                }
-                status.boot_assess = boot_assess::load(&boot_path);
+                confirm.give(());
+            }
+            if let Some(state) = confirm.take() {
+                status.boot_assess = state;
             }
             link_tamper = check_link_pins(&pins, l, &mut missing_pins);
         }
@@ -726,8 +823,12 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
                         + d.zero_start,
                     paused: Instant::now() < paused_until || catching_up.load(Ordering::Relaxed),
                     sampled_ns,
+                    decoded_ns: pipeline.as_ref().map_or(0, Pipeline::decoded_ns),
                 };
                 c.tick(sampled_ns, noise);
+                if let Some(p) = &pipeline {
+                    p.mark(ring_read_ns.load(Ordering::Acquire));
+                }
                 let r = c.rounds().lock().unwrap_or_else(PoisonError::into_inner);
                 status.canary = Some(canary::status(&r.snapshot(), clock.as_ref()));
                 r.tamper()
@@ -762,7 +863,7 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
                         tracepoint: read(&program.1),
                     };
                     let verdict = check.observe(exec_ok, exec_tp, misses, || {
-                        xcheck::traced_stops(Path::new("/proc"))
+                        stops.as_ref().and_then(xcheck::Stops::count)
                     });
                     let block = xcheck::status(variant, &check.snapshot());
                     let was = status.cross_hook.as_ref().map_or(0, |b| b.arming_deferred);
@@ -773,6 +874,14 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
                         );
                     } else if block.arming_deferred == 0 && was > 0 {
                         log::info!("cross-hook exec count armed: no task in a tracing stop");
+                    }
+                    let was = status.cross_hook.as_ref().map_or(0, |b| b.slow_loss);
+                    if block.slow_loss > 0 && was == 0 {
+                        log::warn!(
+                            "cross-hook exec count: {} execs lost in the last 7 days, too \
+                             slowly for a tamper verdict",
+                            block.slow_loss
+                        );
                     }
                     if let Some(t) = verdict {
                         log::error!(
@@ -811,25 +920,14 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
             selftest: loaded.as_ref().and_then(|l| l.guard_selftest),
         });
         if let Some(h) = &store_handle {
-            status.store = StoreStatus {
-                open: true,
-                error: None,
-                degraded: h.store_degraded(),
-                dropped_telemetry: h.dropped_telemetry(),
-                dropped_alerts: h.dropped_alerts(),
-                dropped_coverage: h.dropped_coverage(),
-                evicted_alerts: h.evicted_alerts(),
-                days_deleted: h.days_deleted(),
-            };
+            status.store = h.status();
         }
-        if cfg.av_enabled {
-            status.scanner = Some(match &scanner {
-                Some(m) => {
-                    m.drain_outbox();
-                    ScannerStatus::from_snapshot(&m.snapshot(), &cfg)
-                }
-                None => ScannerStatus::down(&cfg),
-            });
+        // As of the tick before: it reads the quarantine, however large.
+        if let Some(look) = &scanner_look {
+            if let Some(seen) = look.take() {
+                status.scanner = Some(ScannerStatus::from_snapshot(&seen, &cfg));
+            }
+            look.give(());
         }
         let resolvers = net_resolvers
             .lock()
@@ -874,6 +972,22 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
+        status.stuck = watch.check(&[
+            ("writing status.json", status_file.busy_for()),
+            ("confirming the boot", confirm.busy_for()),
+            (
+                "running the canary",
+                canary.as_ref().and_then(Canary::busy_for),
+            ),
+            (
+                "counting the tasks in a tracing stop",
+                stops.as_ref().and_then(xcheck::Stops::busy_for),
+            ),
+            (
+                "reading the scanner's state",
+                scanner_look.as_ref().and_then(Side::busy_for),
+            ),
+        ]);
         coverage.tick(coverage::snapshot_from_status(
             &status,
             (seeded, seed_fixups),
@@ -884,7 +998,7 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
             STOP.store(true, Ordering::Relaxed);
         }
         if let Err(e) = status_file.write(&status) {
-            log::warn!("writing {}: {e}", status_file.path().display());
+            log::warn!("status.json: {e}");
         }
         while !STOP.load(Ordering::Relaxed) && tick.elapsed() < heartbeat::INTERVAL {
             sleep(Duration::from_millis(50));
@@ -930,8 +1044,21 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
         f.shutdown();
     }
     // The scanner and the emitter hold a pipeline sender, like the reader.
-    if let Some(m) = scanner {
-        m.shutdown();
+    drop(scanner_look);
+    if let Some(mut m) = scanner {
+        // The thread that reads its state has it until it is done.
+        let give_up = Instant::now() + side::STUCK.after;
+        loop {
+            match Arc::try_unwrap(m) {
+                Ok(m) => break m.shutdown(),
+                Err(shared) if Instant::now() >= give_up => {
+                    shared.give_up();
+                    break log::error!("reading the scanner's state is stuck; not waiting for it");
+                }
+                Err(shared) => m = shared,
+            }
+            sleep(Duration::from_millis(50));
+        }
     }
     drop(coverage);
     // The detection thread holds a pipeline sender too: `detect::shutdown`
@@ -955,6 +1082,26 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
         bail!("event pipeline disconnected from the ring-buffer reader");
     }
     Ok(())
+}
+
+/// The default feeds are in here. What a feed elsewhere is in is not the
+/// daemon's to change.
+const LOG_DIR: &str = "/var/log/trueroot";
+
+/// Prepares a directory that the daemon changes before its first beat, so that
+/// only root lists it from now on.
+fn prepare_unlisted(dir: &Path) -> Result<()> {
+    let listed = fs::symlink_metadata(dir).is_ok_and(|md| md.mode() & 0o044 != 0);
+    // First: the change waits for whoever is listing it now.
+    if listed {
+        log::warn!(
+            "{}: until now every user could list it, as releases before 0.1.0-rc.5 left it; \
+             restart the host once, so that nobody has it open any more",
+            dir.display()
+        );
+    }
+    secure::ensure_unlisted_dir(dir, secure::ROOT_UID)
+        .with_context(|| format!("preparing {}", dir.display()))
 }
 
 /// Takes `NET_FLOWS` and starts the thread that drains it, and sweeps the
@@ -997,9 +1144,10 @@ fn load_or_reprobe(
     cfg: &Config,
     pins: &PinLayout,
     t: &TestSwitches,
+    on_maps: &dyn Fn(),
     on_core: &mut dyn FnMut(&aya::Ebpf, &Heartbeat),
 ) -> Result<Loaded, LoadError> {
-    let first = loader::load_and_attach_with(decision.tier, cfg, pins, t, on_core);
+    let first = loader::load_and_attach_with(decision.tier, cfg, pins, t, on_maps, on_core);
     let Err(e) = &first else { return first };
     if decision.tier == Tier::T0 {
         return first;
@@ -1019,7 +1167,7 @@ fn load_or_reprobe(
     ));
     decision.reasons.extend(again.reasons);
     decision.tier = again.tier;
-    loader::load_and_attach_with(decision.tier, cfg, pins, t, on_core)
+    loader::load_and_attach_with(decision.tier, cfg, pins, t, on_maps, on_core)
 }
 
 /// `status.catalogue`, written by the refresh thread.
@@ -1029,6 +1177,8 @@ struct CatalogueCounters {
     unmatchable: AtomicU64,
     /// The unmatchable entries' messages, for coverage events.
     unmatchable_list: Mutex<Vec<String>>,
+    /// [`CatalogueStatus::unanswered`].
+    unanswered: Mutex<Vec<String>>,
 }
 
 impl CatalogueCounters {
@@ -1054,32 +1204,26 @@ impl CatalogueCounters {
         CatalogueStatus {
             entries: self.entries.load(Ordering::Relaxed),
             unmatchable: self.unmatchable.load(Ordering::Relaxed),
+            unanswered: self
+                .unanswered
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone(),
         }
     }
 }
 
 /// One refresh from [`catalogue::DEFAULT_PATH`] (the shipped catalogue
 /// when it is absent). A failure is logged and returned; the kernel keeps
-/// what it had.
+/// what it had, also for what did not answer.
 fn refresh_catalogue(
     r: &mut Refresher,
     maps: &mut dyn CatalogueMaps,
     counters: &CatalogueCounters,
+    beat: &dyn Fn(),
 ) -> Result<(), String> {
     let path = Path::new(catalogue::DEFAULT_PATH);
-    let file = match CatalogueFile::load(path) {
-        Ok((f, found)) => {
-            if !found {
-                log::info!("{} not found; using the shipped catalogue", path.display());
-            }
-            f
-        }
-        Err(e) => {
-            log::error!("catalogue not refreshed: {e}");
-            return Err(e.to_string());
-        }
-    };
-    match r.refresh(&file, maps, Instant::now()) {
+    let applied = match r.refresh_from(path, maps, Instant::now(), beat) {
         Ok(c) => {
             counters.set(c);
             log::info!("catalogue applied: {} entries", c.entries.len());
@@ -1089,7 +1233,12 @@ fn refresh_catalogue(
             log::error!("catalogue not applied: {e}");
             Err(e.to_string())
         }
-    }
+    };
+    *counters
+        .unanswered
+        .lock()
+        .unwrap_or_else(|p| p.into_inner()) = r.missing().to_vec();
+    applied
 }
 
 /// What the refresh thread re-reads the resolver list with, and where
@@ -1129,7 +1278,7 @@ fn spawn_refresher(
                 }
                 if let Some(m) = maps.as_mut() {
                     // Logged; the next one is a full one.
-                    let _ = refresh_catalogue(&mut r, m, &counters);
+                    let _ = refresh_catalogue(&mut r, m, &counters, &|| {});
                 }
                 next = Instant::now() + catalogue::REFRESH_INTERVAL;
             }
@@ -1176,9 +1325,15 @@ fn start_policy(
         log::warn!("creating the canary under {}: {e}", cfg.state_dir.display());
     }
     // The policy guards these by inode, and their sinks open after it.
-    for dir in std::iter::once(&cfg.ecs_dir).chain(&cfg.forward_dir) {
-        if let Err(e) = secure::ensure_dir(dir, secure::ROOT_UID) {
-            log::warn!("preparing {}: {e}", dir.display());
+    let feeds: Vec<&Path> = std::iter::once(&cfg.ecs_dir)
+        .chain(&cfg.forward_dir)
+        .map(PathBuf::as_path)
+        .collect();
+    let log_dir = Path::new(LOG_DIR);
+    let ours = feeds.iter().any(|d| d.starts_with(log_dir));
+    for dir in ours.then_some(log_dir).into_iter().chain(feeds) {
+        if let Err(e) = prepare_unlisted(dir) {
+            log::warn!("{e:#}");
         }
     }
     let backend = AyaBackend::take(&mut l.ebpf)
@@ -1237,7 +1392,7 @@ impl Seeded {
         let mut s = Self::new();
         let applied = match BpfCatalogueMaps::open(&pins.maps()) {
             Ok(mut m) => {
-                let applied = refresh_catalogue(&mut s.refresher, &mut m, cat_status);
+                let applied = refresh_catalogue(&mut s.refresher, &mut m, cat_status, beat);
                 s.cat_maps = Some(m);
                 applied
             }
@@ -1246,7 +1401,14 @@ impl Seeded {
                 Err(e.to_string())
             }
         };
-        s.seed = seed_running(&pins.maps(), s.refresher.current(), applied, skips, beat);
+        let resolved = s.refresher.current();
+        s.seed = seed_running(&pins.maps(), resolved, applied, skips, beat);
+        let missing = s.refresher.missing().join(", ");
+        if !missing.is_empty() {
+            // What runs from there now stays untagged, also when it answers later.
+            let gap = format!("programs not looked for in: {missing}");
+            s.seed.gaps.failed.get_or_insert(gap);
+        }
         s
     }
 }
@@ -1298,6 +1460,9 @@ fn seed_running(
     if let Some(gap) = s.gaps.reason() {
         log::warn!("{gap}");
     }
+    if let Some(void) = s.void_line() {
+        log::warn!("{void}");
+    }
     s
 }
 
@@ -1328,6 +1493,7 @@ fn start_pipeline(
     sigma_delay: Duration,
     fim: Option<fim::FimHandle>,
     taps: Taps,
+    net_names: NameTable,
     net_user: Arc<NetUserStats>,
 ) -> Result<Started> {
     let boot_id = entity::read_boot_id().context("reading boot_id")?;
@@ -1349,7 +1515,7 @@ fn start_pipeline(
         .inspect_err(|e| log::warn!("own executable: {e}; the watchdog is not recognised"))
         .ok();
     cache.set_own_exe(own_exe);
-    cache.set_net(NameTable::new(entity::NET_NAMES_CAP), net_user);
+    cache.set_net(net_names, net_user);
     let skipped = cache.add_seeded_procs(seeded_procs, seed::ns_per_tick());
     if skipped > 0 {
         log::warn!("{skipped} running processes not cached (entity cache seeding limit)");
@@ -1440,12 +1606,17 @@ fn start_scanner(
     test_crash_marker: bool,
     deny: Option<BpfDenyMap>,
 ) -> Result<Manager> {
-    for dir in [cfg.sigs_dir(), cfg.quarantine_dir(), cfg.av_dir()] {
-        secure::ensure_dir(&dir, secure::ROOT_UID)
-            .with_context(|| format!("preparing {}", dir.display()))?;
+    for dir in [cfg.sigs_dir(), cfg.av_dir()] {
+        prepare_unlisted(&dir)?;
     }
+    let quarantine = cfg.quarantine_dir();
+    secure::ensure_private_dir(&quarantine, secure::ROOT_UID)
+        .with_context(|| format!("preparing {}", quarantine.display()))?;
     let sigs = cfg.sigs_dir();
-    let store = RuleStore::open(&sigs).with_context(|| format!("opening {}", sigs.display()))?;
+    if let Err(e) = RuleStore::mend(&sigs) {
+        log::warn!("scanner: keeping a copy of the rule store's manifest: {e}");
+    }
+    let store = RuleStore::load(&sigs).with_context(|| format!("opening {}", sigs.display()))?;
     let (uid, gid) = (cfg.av_worker_uid, cfg.av_worker_gid);
     let deny: Box<dyn DenyMap + Send> = match deny {
         Some(d) => Box::new(d),
@@ -1757,6 +1928,9 @@ mod tests {
         fn remove_web_unit(&mut self, _: &WebUnitKey) -> io::Result<()> {
             refused()
         }
+        fn inode(&self, _: &InodeKey) -> io::Result<Option<CatalogueEntry>> {
+            refused()
+        }
         fn keys(&self) -> io::Result<CatalogueKeys> {
             refused()
         }
@@ -1765,7 +1939,7 @@ mod tests {
     #[test]
     fn seeding_without_the_catalogue_is_a_gap() {
         let counters = CatalogueCounters::default();
-        let applied = refresh_catalogue(&mut Refresher::new(), &mut Refusing, &counters);
+        let applied = refresh_catalogue(&mut Refresher::new(), &mut Refusing, &counters, &|| {});
         assert!(applied.is_err(), "nothing was applied");
 
         let dir = tempfile::tempdir().unwrap();

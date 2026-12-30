@@ -533,6 +533,25 @@ one unknown state. "Before" is the right-hand value of the table above;
 ubuntu2404 was not measured. The largest program is still debian12's
 `file_open`, at 47.4 % of the limit.
 
+The exception is now void as well for a process whose exe is not the program
+it was started as, and for one without a row. The policy programs compare it
+in the same map lookup, ahead of the `launder`; exec and fork write the row,
+and the `mmap_file` program reads four more fields. Local VM runs on
+2026-12-25 with that (one daemon start each):
+
+| hook | fedora 7.2 | alma9 5.14 | debian12 6.1 | ubuntu2604 7.0 |
+|---|---:|---:|---:|---:|
+| `file_open` | 145,493 | 118,436 | 472,315 | 145,743 |
+| `inode_rename` | 83,689 | 47,831 | 352,175 | 85,766 |
+| `inode_link` | 83,379 | 47,528 | 376,205 | 85,456 |
+| `exec_target` | 47,693 | 26,910 | 257,854 | 48,369 |
+| `inode_unlink` | 49,727 | 28,986 | 207,042 | 50,116 |
+| `inode_setattr` | 50,123 | 29,382 | 169,816 | 50,512 |
+| `inode_create` | 56,464 | 38,426 | 132,543 | 56,968 |
+| `sched_process_exec` | 160,415 | 200,858 | 159,003 | 202,043 |
+| `sched_process_fork` | 20,472 | 9,815 | 10,555 | 11,109 |
+| `mmap_file` | 740 | 633 | 673 | 740 |
+
 ## The daemon's cgroup and file signals
 
 Three programs are new. The two that guard opens by file name,
@@ -552,3 +571,72 @@ value without this change; "after" is from local VM runs on
 
 `bpf`, `task_kill`, `move_mount` and the largest program of each kernel are
 unchanged.
+
+## Learned names per network namespace
+
+The egress walk looks each name up twice, once for the caller's network
+namespace and once for the host's. debian12 (6.1) set the shape of the code;
+the other kernels stayed below half of the limit. Local VM runs on 2026-12-25, one
+daemon start each:
+
+| hook | fedora 7.2 | alma9 5.14 | debian12 6.1 | ubuntu2604 7.0 |
+|---|---:|---:|---:|---:|
+| `cgroup_connect4` | 126,926 -> 155,709 | 79,949 -> 114,124 | 240,773 -> 318,581 | 125,111 -> 153,719 |
+| `cgroup_connect6` | 129,228 -> 156,036 | 82,064 -> 114,290 | 436,767 -> 469,845 | 127,493 -> 152,891 |
+| `cgroup_sendmsg4` | 127,280 -> 155,700 | 80,218 -> 114,186 | 240,602 -> 294,915 | 127,198 -> 208,108 |
+| `cgroup_sendmsg6` | 126,870 -> 155,724 | 80,491 -> 114,191 | 459,372 -> 294,920 | 124,325 -> 153,734 |
+| `cgroup_skb_ingress` | 199,025 -> 217,242 | 201,855 -> 223,423 | 287,791 -> 307,470 | 215,311 -> 223,604 |
+
+What the builds on the way there showed:
+
+- The namespace as "host, other or unknown" from three branches went over the
+  limit on debian12. `netns_scope` computes it without one.
+- With each looked-up row as an `Option`, "found" and "not found" stayed apart
+  for the rest of the walk. `learned` returns a row in both cases.
+- 6.1 seems to walk all of `evaluate` once for each way into it. IPv4-mapped or not,
+  and port 0 or not, made `cgroup_connect6` cost 2 times and `cgroup_sendmsg6`
+  3 times the IPv4 programs: 946,416 of 1,000,000. `addr_family` and
+  `specified` compute both without a branch.
+- `launder` is no help here. With the address and port copied through it,
+  alma9 took 217,000 instead of 114,000, and debian12 refused both IPv6
+  programs.
+
+## Four places per socket in `DNS_SOCK`
+
+`connect` and `sendmsg` look at the four places of a socket before they write
+its row, and the reply program looks for the row in them. It then reads the row
+again by a key from memory, so that its parser is verified once and not for each
+place. The place is then SipHash-1-3 of the whole cookie, no longer a product
+of its upper bits, and a row goes into a free place only if no other CPU was
+faster. The mark of a row depends on the host's key too. This is the third
+number, from 2026-12-30. It is up to 2,000 instructions above the second, but
+24,000 for `cgroup_sendmsg6` on 6.1 and 55,000 for the two `connect` hooks on
+7.0. Small changes move single counts far: with another formula for the mark
+`cgroup_connect6` needed 449,681 on 6.1.
+Local VM runs, one daemon start each:
+
+| hook | fedora 7.2 | alma9 5.14 | debian12 6.1 | ubuntu2604 7.0 |
+|---|---:|---:|---:|---:|
+| `cgroup_connect4` | 155,709 -> 156,015 -> 157,879 | 114,124 -> 114,446 -> 115,803 | 318,581 -> 318,932 -> 320,181 | 153,719 -> 154,246 -> 208,902 |
+| `cgroup_connect6` | 156,036 -> 156,089 -> 157,907 | 114,290 -> 114,561 -> 115,827 | 469,845 -> 319,259 -> 320,205 | 152,891 -> 154,297 -> 208,930 |
+| `cgroup_sendmsg4` | 155,700 -> 156,249 -> 157,919 | 114,186 -> 114,701 -> 115,771 | 294,915 -> 297,049 -> 296,878 | 208,108 -> 208,930 -> 208,797 |
+| `cgroup_sendmsg6` | 155,724 -> 156,799 -> 157,355 | 114,191 -> 114,645 -> 115,835 | 294,920 -> 296,257 -> 320,246 | 153,734 -> 157,214 -> 155,365 |
+| `cgroup_skb_ingress` | 217,242 -> 178,531 -> 178,754 | 223,423 -> 179,051 -> 179,315 | 307,470 -> 237,239 -> 236,907 | 223,604 -> 201,367 -> 201,590 |
+
+## The lineage before the first instruction (`bprm_committed_creds`)
+
+`trueroot_xcred` is new: the rule matching of `sched_process_exec`, run once
+more from a BPF-LSM program. `trueroot_xtgt` notes one more value for it.
+Local VM runs on 2026-12-30 (one daemon start each):
+
+| hook | fedora 7.2 | ubuntu2604 7.0 | alma9 5.14 | debian12 6.1 |
+|---|---:|---:|---:|---:|
+| `bprm_committed_creds` | 135,154 | 199,644 | 198,765 | 131,881 |
+| `sched_process_exec` | 160,513 -> 161,510 | 202,347 -> 203,076 | 200,974 -> 201,961 | 159,032 -> 143,099 |
+| its recovery | 160,594 -> 161,636 | 202,463 -> 203,428 | not loaded | not loaded |
+| `exec_target` | 47,991 -> 48,298 | 48,669 -> 48,979 | 27,208 -> 27,515 | 258,188 -> 258,633 |
+
+debian13 has the counts of alma9, and its recovery 201,087 -> 202,105; al2023
+has the counts of debian12. On ubuntu2404 (6.8) the new program takes 199,603
+and the recovery 157,435 -> 214,350. The largest program of each kernel is
+unchanged: `file_open` on debian12 and al2023, the launch guard elsewhere.

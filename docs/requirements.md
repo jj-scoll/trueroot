@@ -24,7 +24,11 @@ sudo trueroot enable-bpf-lsm           # dry run: prints what it would change
 sudo trueroot enable-bpf-lsm --apply   # writes /etc/default/grub.d/99-trueroot-lsm.cfg, runs update-grub
 ```
 
-On other bootloaders it refuses and prints the parameter to add by hand.
+On other bootloaders it refuses and prints the parameter to add by hand. It
+also refuses when an `lsm=` is set somewhere else already (GRUB's settings, a
+boot entry, the running kernel's command line), or when it cannot tell: the
+kernel uses only the last `lsm=`, so a second one could switch off a module
+that the first one names.
 
 At T2 on an upstream kernel before 6.1.54 `trueroot status` adds a reason:
 those kernels can skip an LSM program that is preempted, so a deny can silently

@@ -11,13 +11,15 @@
 
 use core::{ffi::c_void, ptr};
 
-use crate::argv::ArgvWork;
+use crate::argv::{ArgvWork, CpuWork};
+use crate::exec::EarlyExec;
 use crate::guard::GuardWork;
 use aya_ebpf::{
     bindings::{BPF_F_NO_PREALLOC, bpf_map_type},
     btf_maps::{Array, HashMap, LruHashMap, PerCpuArray, RingBuf},
     macros::btf_map,
 };
+use trueroot_common::foreign::StartRow;
 use trueroot_common::net::{
     DNS_LEARNED_MAX, DNS_RESOLVERS_MAX, DNS_SOCK_MAX, DnsHashKey, DnsKey, DnsSockVal, DnsVal,
     EGRESS_RULES_MAX, EGRESS_SETS_MAX, EgressRule, EgressSet, FlowKey, FlowVal, NET_FLOWS_MAX,
@@ -32,24 +34,24 @@ use trueroot_common::{
     av_config_idx, av_drop_idx, config_idx, drop_idx, iso_stat, seed_ctl, xcount,
 };
 
-/// Lineage per task (BPF task storage). aya-ebpf 0.3 has no `TaskStorage`
+/// BPF task storage. aya-ebpf 0.3 has no `TaskStorage`
 /// map type and its `btf_map_def!` is private, so this mirrors that macro's
 /// flat layout by hand (spike 0.3, `docs/spikes/taskstorage.md`). The
 /// userspace loader needs `EbpfLoader::allow_unsupported_maps()` for it.
 #[repr(C)]
-pub struct TaskStorageDef {
+pub struct TaskStorageDef<V: 'static> {
     r#type: *const [i32; bpf_map_type::BPF_MAP_TYPE_TASK_STORAGE as usize],
     key: *const i32,
-    value: *const TaskLineage,
+    value: *const V,
     max_entries: *const [i32; 0],
     map_flags: *const [i32; BPF_F_NO_PREALLOC as usize],
 }
 
 // SAFETY: the fields are BTF placeholders that are never dereferenced; the
 // loader rewrites references to the symbol into the map fd.
-unsafe impl Sync for TaskStorageDef {}
+unsafe impl<V> Sync for TaskStorageDef<V> {}
 
-impl TaskStorageDef {
+impl<V> TaskStorageDef<V> {
     const fn new() -> Self {
         Self {
             r#type: ptr::null(),
@@ -67,8 +69,9 @@ impl TaskStorageDef {
     }
 }
 
+/// Lineage per task.
 #[btf_map]
-pub static TASK_LINEAGE: TaskStorageDef = TaskStorageDef::new();
+pub static TASK_LINEAGE: TaskStorageDef<TaskLineage> = TaskStorageDef::new();
 
 /// tgid -> lineage mirror for programs without task storage (plan: 65 536,
 /// never LRU).
@@ -84,16 +87,34 @@ pub static SEED_FORKS: HashMap<SessionRef, [SessionRef; 2], SEED_FORKS_MAX> = Ha
 #[btf_map]
 pub static SEED_CTL: Array<u64, { seed_ctl::LEN as usize }> = Array::new();
 
-/// tgid -> the `mm` in which the process mapped code from a file that not
-/// only root can write (`foreign.rs`). As many as `LINEAGE_BY_TGID`: only
-/// processes with lineage are marked.
+/// tgid -> the program the process was started as, and whether it loaded a
+/// file that not only root can write (`foreign.rs`). As many as
+/// `LINEAGE_BY_TGID`: only processes with lineage have a row.
 #[btf_map]
-pub static FOREIGN_CODE: HashMap<u32, u64, 65536> = HashMap::new();
+pub static FOREIGN_CODE: HashMap<u32, StartRow, 65536> = HashMap::new();
 
 /// pid -> bprm rounds between `security_bprm_check` and exec (plan: LRU,
 /// 16 384).
 #[btf_map]
 pub static EXEC_SCRATCH: LruHashMap<u32, ExecScratch, 16384> = LruHashMap::new();
+
+/// The exec a task is in, for `exec::on_committed`. Per task, not per CPU:
+/// an LSM program can be preempted, and another run of it on the same CPU
+/// would write over a per-CPU value. Made at the task's first exec and kept
+/// until it ends: `exec::before_early` says why it is not freed earlier.
+#[btf_map]
+pub static EXEC_EARLY: TaskStorageDef<EarlyExec> = TaskStorageDef::new();
+
+/// pid -> where `exec::on_committed` works out the tags; a row is there only
+/// while it runs for that task. Not LRU: a row in use must not go to another
+/// task. The kernel allocates all rows when the map is made, so the work
+/// needs no memory then, and a row that is removed is free at once.
+#[btf_map]
+pub static EXEC_WORK: HashMap<u32, ArgvWork, EXEC_WORK_MAX> = HashMap::new();
+
+/// Tasks that can be in `exec::on_committed` at the same time: one on each
+/// CPU, and on a preemptible kernel those that were preempted in it.
+const EXEC_WORK_MAX: usize = 1024;
 
 /// Catalogue by executable inode. Capacity chosen here (4096).
 #[btf_map]
@@ -252,15 +273,24 @@ pub static SELF_IDS: HashMap<SelfId, u8, { SELF_IDS_ROWS as usize }> = HashMap::
 #[btf_map]
 pub static SELF_SEEN: LruHashMap<SelfSeenKey, SelfSeen, 4096> = LruHashMap::new();
 
-/// The exec program's argv walk state (`argv::ArgvWork`, 1.5 KiB: over
-/// the BPF stack limit).
+/// The exec program's argv walk state (`argv::ArgvWork`: over the BPF
+/// stack limit).
 #[btf_map]
-pub static ARGV_WORK: PerCpuArray<ArgvWork, 1> = PerCpuArray::new();
+pub static ARGV_WORK: PerCpuArray<CpuWork, 1> = PerCpuArray::new();
 
 /// [`ARGV_WORK`] for the recovery program (`exec::on_recover`): it can run
 /// on a CPU where the exec program was preempted with its walk half done.
 #[btf_map]
-pub static RECOVER_WORK: PerCpuArray<ArgvWork, 1> = PerCpuArray::new();
+pub static RECOVER_WORK: PerCpuArray<RecoverWork, 1> = PerCpuArray::new();
+
+/// The value of [`RECOVER_WORK`]. 0.1.0-rc.4 pins the map without `_other_size`.
+/// It may have taken it, guarded again, from a rollback to 0.1.0-rc.3, which
+/// left it open to writes. With another size the loader replaces that pin.
+#[repr(C)]
+pub struct RecoverWork {
+    pub w: CpuWork,
+    _other_size: u64,
+}
 
 /// W3. Watched objects by inode (plan D5: 16 384).
 #[btf_map]
@@ -336,7 +366,8 @@ pub static NET_FLOWS: HashMap<FlowKey, FlowVal, { NET_FLOWS_MAX as usize }> = Ha
 #[btf_map]
 pub static DNS_LEARNED: HashMap<DnsKey, DnsVal, { DNS_LEARNED_MAX as usize }> = HashMap::new();
 
-/// Socket cookie -> who sent a query to a resolver from that socket.
+/// `sock_row` of a socket, or one of the keys after it -> who sent a query to
+/// a resolver from it.
 #[btf_map]
 pub static DNS_SOCK: HashMap<u64, DnsSockVal, { DNS_SOCK_MAX as usize }> = HashMap::new();
 

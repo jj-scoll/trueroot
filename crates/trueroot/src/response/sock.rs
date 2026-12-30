@@ -27,7 +27,7 @@ const MAX_REQUEST: usize = 4096;
 /// How long the daemon waits for a connected client to send its request.
 pub(super) const READ_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long the client waits for the next reply line. A kill runs up to
-/// `kill_deadline_s`; nothing the daemon does takes this long.
+/// `kill_deadline_s`; only what keeps the daemon waiting takes this long.
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(900);
 
 /// A command on the wire.

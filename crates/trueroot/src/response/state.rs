@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use trueroot_common::SessionRef;
 
 use super::{Marks, MemberRec};
-use crate::secure::write_atomic;
+use crate::secure::{create_dir, write_atomic};
 
 /// One live action.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,14 +60,11 @@ impl Actions {
     }
 
     /// Writes the records to `path` atomically, creating its directory
-    /// (mode 0700) if needed.
+    /// (mode 0700) if needed. A kill waits for this, so the directory above is
+    /// not changed when nothing is missing.
     pub fn save(&self, path: &Path) -> io::Result<()> {
         if let Some(dir) = path.parent() {
-            use std::os::unix::fs::DirBuilderExt;
-            fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(dir)?;
+            create_dir(dir, 0o700)?;
         }
         let json = serde_json::to_vec_pretty(self).map_err(io::Error::other)?;
         write_atomic(path, &json)

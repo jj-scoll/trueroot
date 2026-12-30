@@ -5,12 +5,15 @@
 //! before it signals.
 
 use std::fs;
+use std::os::fd::AsFd;
 use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
-use trueroot::av::holders::{holders, kill_candidates, never_list_in, parse_maps, still_holds};
+use trueroot::av::holders::{
+    FileId, Mapping, Never, Target, holders, kill_candidates, parse_maps, still_holds,
+};
 use trueroot_common::InodeKey;
 use trueroot_common::fsid::{Mounts, encode_kernel_dev};
 
@@ -23,6 +26,15 @@ fn tmp() -> tempfile::TempDir {
 
 fn key_of(p: &Path) -> InodeKey {
     Mounts::read().unwrap().inode_key_for(p).unwrap()
+}
+
+fn target(p: &Path) -> Target {
+    let f = fs::File::open(p).unwrap();
+    Target::new(f.as_fd(), key_of(p)).unwrap()
+}
+
+fn soon() -> Instant {
+    Instant::now() + Duration::from_secs(5)
 }
 
 fn file(dir: &Path, name: &str) -> PathBuf {
@@ -40,6 +52,13 @@ fn fake_pid(root: &Path, pid: u32, exe: Option<&Path>, maps: &str) {
         symlink(e, d.join("exe")).unwrap();
     }
     fs::write(d.join("maps"), maps).unwrap();
+}
+
+/// The link of [`map_line`]'s mapping, to `file`.
+fn map_file(root: &Path, pid: u32, file: &Path) {
+    let d = root.join(pid.to_string()).join("map_files");
+    fs::create_dir(&d).unwrap();
+    symlink(file, d.join("7f0000000000-7f0000001000")).unwrap();
 }
 
 /// A maps line mapping `key`'s file, executable or not.
@@ -63,11 +82,21 @@ fn maps_line_parsing() {
 ";
     assert_eq!(
         parse_maps(text),
-        vec![
-            (encode_kernel_dev(0xfd, 1), 1311, false),
-            (encode_kernel_dev(0xfd, 1), 1311, true),
-            (encode_kernel_dev(0x08, 0x12), 99, true),
+        [
+            (0x55d0_c0a0_0000, 0x2000, false, 0, (0xfd, 1), 1311),
+            (0x55d0_c0a0_2000, 0x5000, true, 0x2000, (0xfd, 1), 1311),
+            (0x7f1e_2d00_0000, 0x10_0000, true, 0, (0x08, 0x12), 99),
         ]
+        .map(|(start, len, exec, offset, (maj, min), ino)| Mapping {
+            start,
+            end: start + len,
+            exec,
+            offset,
+            key: InodeKey {
+                dev: encode_kernel_dev(maj, min),
+                ino,
+            },
+        })
     );
     assert!(parse_maps("garbage\n\n").is_empty());
 }
@@ -81,27 +110,106 @@ fn holder_by_exe_and_by_exec_mapping() {
     let root = t.path().join("proc");
     fake_pid(&root, 100, Some(&bad), "");
     fake_pid(&root, 101, Some(&other), &map_line(key, true));
+    map_file(&root, 101, &bad);
     fake_pid(&root, 102, Some(&other), &map_line(key, false));
     fake_pid(&root, 103, Some(&other), "");
     fs::create_dir_all(root.join("self")).unwrap();
-    let mut got = holders(&root, key, &[]);
-    got.sort_unstable();
-    assert_eq!(got, vec![100, 101], "a non-exec mapping does not hold");
-    assert!(still_holds(&root, 101, key));
-    assert!(!still_holds(&root, 102, key));
-    assert!(!still_holds(&root, 999, key), "absent pid");
+    let t = target(&bad);
+    let mut got = holders(&root, &t, &Never::default()).unwrap();
+    got.holders.sort_unstable();
+    assert_eq!(
+        got.holders,
+        vec![100, 101],
+        "a non-exec mapping does not hold"
+    );
+    assert_eq!(got.undecided(), None);
+    assert!(still_holds(&root, 101, &t));
+    assert!(!still_holds(&root, 102, &t));
+    assert!(!still_holds(&root, 999, &t), "absent pid");
 }
 
+/// Pid 1 is found and named, and never signalled.
 #[test]
-fn pid_1_and_never_list_are_skipped() {
+fn pid_1_is_never_killed() {
     let t = tmp();
     let bad = file(t.path(), "bad");
+    let root = t.path().join("proc");
+    fake_pid(&root, 1, Some(&bad), "");
+    let found = holders(&root, &target(&bad), &Never::default()).unwrap();
+    assert_eq!(found.holders, Vec::<u32>::new());
+    let text = "process(es) that hold the file, not killed: 1 (it is the init process)";
+    assert_eq!(found.undecided().as_deref(), Some(text));
+    assert!(kill_candidates(&root, &[1], &target(&bad), soon()).is_empty());
+}
+
+/// A process that has `file` open, and runs `exe`.
+fn fake_reader(root: &Path, pid: u32, exe: &Path, file: &Path) {
+    fake_pid(root, pid, Some(exe), "");
+    let fds = root.join(pid.to_string()).join("fd");
+    fs::create_dir(&fds).unwrap();
+    symlink(file, fds.join("3")).unwrap();
+}
+
+/// Those that are never killed are named when they hold the file, except this
+/// command and the daemon itself. A worker has a file open to scan it.
+#[test]
+fn a_holder_that_is_never_killed_is_named() {
+    let t = tmp();
+    let ours = file(t.path(), "trueroot");
+    let other = file(t.path(), "another program");
+    let bad = file(t.path(), "a script");
     let key = key_of(&bad);
     let root = t.path().join("proc");
-    for pid in [1, 200, 201] {
-        fake_pid(&root, pid, Some(&bad), "");
+    let holder = |pid, exe| {
+        fake_pid(&root, pid, Some(exe), &map_line(key, true));
+        map_file(&root, pid, &bad);
+    };
+    for pid in [10, 11, 12] {
+        holder(pid, &ours);
     }
-    assert_eq!(holders(&root, key, &[200]), vec![201]);
+    fake_reader(&root, 13, &ours, &bad);
+    fake_pid(&root, 14, None, "");
+    holder(20, &other);
+    let find = |daemon| Never::find(&root, FileId::of(&ours), 10, daemon);
+
+    let mut never = find(Some(11));
+    never.own.sort_unstable();
+    never.skip.sort_unstable();
+    let want = Never {
+        skip: vec![10, 11],
+        own: vec![12, 13],
+        claimed: None,
+    };
+    assert_eq!(never, want);
+    let found = holders(&root, &target(&bad), &never).unwrap();
+    assert_eq!(found.holders, vec![20]);
+    let text = "process(es) that hold the file, not killed: 12 (it runs trueroot)";
+    assert_eq!(found.undecided().as_deref(), Some(text));
+
+    // The pid in `status.json` belongs to another program.
+    let never = find(Some(20));
+    assert_eq!((&never.skip, never.claimed), (&vec![10], Some(20)));
+    let found = holders(&root, &target(&bad), &never).unwrap();
+    assert!(found.holders.is_empty());
+    let mut spared: Vec<u32> = found.spared.iter().map(|(pid, _)| *pid).collect();
+    spared.sort_unstable();
+    assert_eq!(spared, vec![11, 12, 20]);
+
+    // The same process, when it only has the file open.
+    fs::remove_dir_all(root.join("20")).unwrap();
+    fake_reader(&root, 20, &other, &bad);
+    let found = holders(&root, &target(&bad), &never).unwrap();
+    assert_eq!(found.maybe, vec![(20, "has the file open")]);
+    assert_eq!(find(Some(10)).claimed, None);
+    assert_eq!(find(None).skip, vec![10]);
+}
+
+/// No answer is not the answer "none".
+#[test]
+fn a_proc_that_cannot_be_listed_is_an_error() {
+    let t = tmp();
+    let bad = file(t.path(), "bad");
+    assert!(holders(&t.path().join("none"), &target(&bad), &Never::default()).is_err());
 }
 
 #[test]
@@ -113,22 +221,8 @@ fn kernel_thread_without_exe_is_skipped() {
     // A maps line naming the file, but no `exe`: not a process to kill.
     fake_pid(&root, 2, None, &map_line(key, true));
     fake_pid(&root, 300, None, &map_line(key, true));
-    assert!(holders(&root, key, &[]).is_empty());
-}
-
-#[test]
-fn never_list_holds_every_process_running_our_binary() {
-    let t = tmp();
-    let ours = file(t.path(), "trueroot");
-    let other = file(t.path(), "other");
-    let root = t.path().join("proc");
-    fake_pid(&root, 10, Some(&ours), "");
-    fake_pid(&root, 11, Some(&ours), "");
-    fake_pid(&root, 12, Some(&other), "");
-    fake_pid(&root, 13, None, "");
-    let mut got = never_list_in(&root, key_of(&ours), &[77]);
-    got.sort_unstable();
-    assert_eq!(got, vec![10, 11, 77]);
+    let found = holders(&root, &target(&bad), &Never::default()).unwrap();
+    assert_eq!((found.holders.len(), found.undecided()), (0, None));
 }
 
 /// `sleep` from `PATH`, copied to `dir/sleep` so its inode is the test's
@@ -200,7 +294,6 @@ impl Drop for Reap {
 fn kill_spares_a_candidate_that_no_longer_holds() {
     let t = tmp();
     let sleep = sleep_copy(t.path());
-    let key = key_of(&sleep);
     let mut child = Reap(spawn_sleep(&sleep));
     wait_exec(&child.0, &sleep);
     // In this fake /proc the child's exe is another file: the re-check
@@ -208,7 +301,7 @@ fn kill_spares_a_candidate_that_no_longer_holds() {
     let other = file(t.path(), "other");
     let root = t.path().join("proc");
     fake_pid(&root, child.0.id(), Some(&other), "");
-    assert!(kill_candidates(&root, &[child.0.id()], key).is_empty());
+    assert!(kill_candidates(&root, &[child.0.id()], &target(&sleep), soon()).is_empty());
     std::thread::sleep(Duration::from_millis(100));
     assert!(
         child.0.try_wait().unwrap().is_none(),
@@ -220,11 +313,11 @@ fn kill_spares_a_candidate_that_no_longer_holds() {
 fn kill_takes_a_candidate_that_still_holds() {
     let t = tmp();
     let sleep = sleep_copy(t.path());
-    let key = key_of(&sleep);
     let mut holder = Reap(spawn_sleep(&sleep));
     let mut unrelated = Reap(Command::new("sleep").arg("30").spawn().unwrap());
     wait_exec(&holder.0, &sleep);
-    let killed = kill_candidates(Path::new("/proc"), &[holder.0.id(), unrelated.0.id()], key);
+    let both = [holder.0.id(), unrelated.0.id()];
+    let killed = kill_candidates(Path::new("/proc"), &both, &target(&sleep), soon());
     assert_eq!(killed, vec![holder.0.id()]);
     assert_eq!(exit_signal(&mut holder.0), Some(libc::SIGKILL));
     assert!(

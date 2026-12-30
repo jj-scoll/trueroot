@@ -3,23 +3,30 @@
 //! Nothing here is malware. The one rule matches a marker string written by
 //! these tests, and every file the scenarios make lives under [`DIR`].
 
+use std::ffi::CString;
 use std::fs;
 use std::io::{self, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::thread::sleep;
+use std::process::{Child, Command};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::thread::{self, JoinHandle, sleep};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use trueroot::av::manager::TEST_CRASH_MARKER;
-use trueroot_events::{CoverageStatus, Effective, Event};
+use trueroot::av::rules::{RuleStore, sha256_hex};
+use trueroot_events::{Coverage, CoverageStatus, Effective, Event};
 
 use super::coverage::{coverage, is_coverage};
+use super::failure::ShippedUnit;
 use super::lineage::{EV, command, copy_exe, show, write_exe};
 use super::loader::{READY, fresh};
 use super::{Scenario, T2_LEGS};
-use crate::ctx::{CONFIG_PATH, Ctx, DaemonGuard, in_time, with_window};
+use crate::ctx::{CONFIG_PATH, Ctx, DaemonGuard, STATUS_PATH, in_time, with_window};
 
 pub const SCENARIOS: &[Scenario] = &[
     Scenario {
@@ -83,9 +90,34 @@ pub const SCENARIOS: &[Scenario] = &[
         run: av_deny_dead_entry_collected_at_start,
     },
     Scenario {
+        name: "av_rule_change_unreadable_at_first_is_seen",
+        distros: T2_LEGS,
+        run: av_rule_change_unreadable_at_first_is_seen,
+    },
+    Scenario {
+        name: "av_denied_file_opens_once_rules_are_readable",
+        distros: T2_LEGS,
+        run: av_denied_file_opens_once_rules_are_readable,
+    },
+    Scenario {
         name: "av_off_hook_not_attached",
         distros: T2_LEGS,
         run: av_off_hook_not_attached,
+    },
+    Scenario {
+        name: "av_holder_kill_reaches_every_mount",
+        distros: &[],
+        run: av_holder_kill_reaches_every_mount,
+    },
+    Scenario {
+        name: "av_holder_on_an_overlay_needs_proof",
+        distros: &[],
+        run: av_holder_on_an_overlay_needs_proof,
+    },
+    Scenario {
+        name: "av_overlay_holders_under_the_shipped_unit",
+        distros: &[],
+        run: av_overlay_holders_under_the_shipped_unit,
     },
 ];
 
@@ -106,6 +138,17 @@ fn remove_tree(path: &Path) -> Result<()> {
     }
 }
 
+/// Removes the rule store and the copy of its manifest, which would name the
+/// rule sets as missing.
+pub(super) fn remove_sigs() -> Result<()> {
+    let sigs = Path::new(STATE_DIR).join("sigs");
+    remove_tree(&sigs)?;
+    match fs::remove_file(RuleStore::copy_path(&sigs)) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e).context("removing the copy"),
+        _ => Ok(()),
+    }
+}
+
 /// Clean slate, the marker rule imported, and a daemon whose scanner is
 /// running. `extra_cfg` is appended to the config, `extra_args` to the
 /// daemon's argv.
@@ -118,13 +161,14 @@ pub(super) fn av_begin(ctx: &Ctx, extra_cfg: &str, extra_args: &[&str]) -> Resul
 /// config. A scenario that needs files in place for the start sweep makes
 /// them between this and [`av_start`]. `extra_cfg` may name its own
 /// `av_watch_dirs`; otherwise only `DIR/watch` is watched.
-fn av_prepare(ctx: &Ctx, extra_cfg: &str) -> Result<String> {
+pub(super) fn av_prepare(ctx: &Ctx, extra_cfg: &str) -> Result<String> {
     fresh()?;
     remove_tree(Path::new(DIR))?;
     // The quarantine store too: an item an earlier scenario stored for the
     // same path and content is found again and used instead of a new copy,
     // whatever this scenario's `quarantine_max_bytes` says.
-    for sub in ["sigs", "av", "quarantine"] {
+    remove_sigs()?;
+    for sub in ["av", "quarantine"] {
         remove_tree(&Path::new(STATE_DIR).join(sub))?;
     }
     fs::create_dir_all(Path::new(DIR).join("watch")).with_context(|| format!("creating {DIR}"))?;
@@ -153,12 +197,18 @@ fn av_prepare(ctx: &Ctx, extra_cfg: &str) -> Result<String> {
 
 fn av_start(ctx: &Ctx, cfg: &str, extra_args: &[&str]) -> Result<DaemonGuard> {
     let d = ctx.start_daemon_with(cfg, extra_args);
-    ctx.wait_status(d.pid(), READY)?;
+    wait_scanning(ctx, d.pid())?;
+    Ok(d)
+}
+
+/// Until the daemon `pid` is ready and its scanner runs.
+pub(super) fn wait_scanning(ctx: &Ctx, pid: u32) -> Result<()> {
+    ctx.wait_status(pid, READY)?;
     let deadline = Instant::now() + READY;
     loop {
         let status = ctx.status_json()?;
         if status["scanner"]["state"] == "running" {
-            return Ok(d);
+            return Ok(());
         }
         if Instant::now() >= deadline {
             bail!(
@@ -258,7 +308,7 @@ fn wait_scanner(
 }
 
 /// The daemon's scan workers: its children running `scan-worker`.
-fn workers(daemon: u32) -> Result<Vec<i32>> {
+pub(super) fn workers(daemon: u32) -> Result<Vec<i32>> {
     let mut pids = Vec::new();
     for entry in fs::read_dir("/proc").context("reading /proc")? {
         let name = entry?.file_name();
@@ -364,30 +414,21 @@ fn scanner_worker_crash_is_unscanned(ctx: &Ctx) -> Result<()> {
     // The crashes can be over within one heartbeat; the next one must come.
     let later = beat_after(ctx, beat)?;
 
-    let down = scanner_down_without_rules(ctx, &d, later);
+    let down = scanner_without_rule_files(ctx, &d, later);
     drop(d);
-    // The manifest still names the deleted files: with this store no later
-    // daemon in the same VM could start a worker.
-    remove_tree(&Path::new(STATE_DIR).join("sigs"))?;
+    // The store is broken now: with it no later daemon in the same VM could
+    // start a worker.
+    remove_sigs()?;
     down?;
     fresh()
 }
 
-/// The last part of [`scanner_worker_crash_is_unscanned`]. Deletes the rule
-/// files; the caller clears the rest of the store. `beat` is the last
-/// heartbeat seen.
-fn scanner_down_without_rules(ctx: &Ctx, d: &DaemonGuard, beat: u64) -> Result<()> {
-    // No worker can start any more: the rule files are gone and the workers
-    // are dead. A scan is what notices a dead worker, so ask for some.
-    for entry in fs::read_dir(Path::new(STATE_DIR).join("sigs"))? {
-        let path = entry?.path();
-        if path.extension().is_some_and(|x| x == "yar") {
-            fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
-        }
-    }
+/// Kills the workers and runs new programs: a scan is what notices a dead
+/// worker. `tag` keeps the programs of two calls apart.
+fn replace_workers(d: &DaemonGuard, tag: &str) -> Result<()> {
     signal(&workers(d.pid())?, libc::SIGKILL);
-    let before = degraded_events(ctx);
-    for name in ["plain1", "plain2", "plain3"] {
+    for n in 1..=3 {
+        let name = format!("{tag}{n}");
         let path = format!("{DIR}/{name}/true");
         copy_exe("/bin/true", &path, 0o755)?;
         fs::OpenOptions::new()
@@ -396,6 +437,88 @@ fn scanner_down_without_rules(ctx: &Ctx, d: &DaemonGuard, beat: u64) -> Result<(
             .and_then(|mut f| f.write_all(name.as_bytes()))?;
         run_exe(Path::new(&path))?;
     }
+    Ok(())
+}
+
+/// The last part of [`scanner_worker_crash_is_unscanned`]. A rule file that
+/// is gone, or does not hold what was imported, leaves a scanner that runs and
+/// says so; one that does not compile leaves none. The caller clears the store. `beat` is the last heartbeat
+/// seen.
+fn scanner_without_rule_files(ctx: &Ctx, d: &DaemonGuard, beat: u64) -> Result<()> {
+    let rule = Path::new(STATE_DIR).join("sigs/marker.yar");
+    fs::remove_file(&rule).with_context(|| format!("removing {}", rule.display()))?;
+    replace_workers(d, "gone")?;
+    wait_scanner(ctx, "a scanner that names the missing rule file", |s| {
+        s["rules_missing"] == serde_json::json!(["marker"])
+    })?;
+    // Longer than av_strict_grace_s: it does not go down after all.
+    sleep(Duration::from_secs(7));
+    let scanner = ctx.status_json()?["scanner"].take();
+    ensure!(
+        scanner["state"] == "running" && scanner["workers"].as_u64() >= Some(1),
+        "without one rule file: {scanner}"
+    );
+    let out = ctx.trueroot_cli(&["status"]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    ensure!(
+        out.status.code() == Some(1) && text.contains("RULE FILES MISSING: marker"),
+        "status with a rule file missing: {} {text}",
+        out.status
+    );
+    let named = |c: &Coverage| {
+        c.status == CoverageStatus::Degraded
+            && c.tier_reasons
+                .iter()
+                .any(|r| r == "antivirus rule files missing: marker")
+    };
+    ctx.wait_event(|e| is_coverage(e) && coverage(e).is_some_and(named), EV)
+        .context("no degraded coverage event that names the missing rule file")?;
+
+    // The same for a file that holds something else. `remove` and `add` are how
+    // an operator gets out of either.
+    let marker = Path::new(DIR).join("marker.yar");
+    let marker = marker.to_str().context("a path that is not UTF-8")?;
+    let sigs = |args: &[&str]| -> Result<()> {
+        let mut all = vec!["sigs"];
+        all.extend(args);
+        let out = ctx.trueroot_cli(&all);
+        ensure!(
+            out.status.success(),
+            "sigs {args:?}: {} {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Ok(())
+    };
+    let whole = |s: &serde_json::Value| {
+        s["state"] == "running" && s["rules_missing"].is_null() && s["rules_damaged"].is_null()
+    };
+    sigs(&["add", marker, "--licence", "MIT"])?;
+    replace_workers(d, "again")?;
+    wait_scanner(ctx, "a whole scanner after sigs add", whole)?;
+    fs::write(&rule, "").with_context(|| format!("emptying {}", rule.display()))?;
+    replace_workers(d, "cut")?;
+    wait_scanner(ctx, "a scanner that names the damaged rule file", |s| {
+        s["rules_damaged"] == serde_json::json!(["marker"]) && s["state"] == "running"
+    })?;
+    let out = ctx.trueroot_cli(&["status"]);
+    let text = String::from_utf8_lossy(&out.stdout);
+    ensure!(
+        out.status.code() == Some(1) && text.contains("RULE FILES DAMAGED: marker"),
+        "status with a rule file damaged: {} {text}",
+        out.status
+    );
+
+    // No worker can start any more: the rules are as the manifest says and do
+    // not compile, as for rules that only another version understands.
+    let manifest = RuleStore::manifest_path(&Path::new(STATE_DIR).join("sigs"));
+    let mut m: serde_json::Value = serde_json::from_slice(&fs::read(&manifest)?)?;
+    m["sources"][0]["sha256"] = sha256_hex(b"not a rule").into();
+    fs::write(&rule, "not a rule").with_context(|| format!("writing {}", rule.display()))?;
+    fs::write(&manifest, m.to_string())
+        .with_context(|| format!("writing {}", manifest.display()))?;
+    let before = degraded_events(ctx);
+    replace_workers(d, "plain")?;
     wait_scanner(ctx, "scanner down", |s| s["state"] == "down")?;
     let out = ctx.trueroot_cli(&["status"]);
     ensure!(
@@ -439,6 +562,232 @@ fn av_oversize_is_skipped_not_clean(ctx: &Ctx) -> Result<()> {
     );
     let matched = ctx.events_matching(|e| is_av(e, "av_match", &exe));
     ensure!(matched.is_empty(), "matched without a scan: {matched:?}");
+    drop(d);
+    fresh()
+}
+
+/// Answers every open of one file while it lives (fanotify), root's too, whom
+/// no mode keeps out. The file itself does not change.
+struct Gate {
+    answer: Arc<AtomicU32>,
+    asked: Arc<AtomicU64>,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+/// Besides `FAN_ALLOW` and `FAN_DENY`: whoever opens the file waits.
+const HOLD: u32 = 0;
+
+impl Gate {
+    fn on(path: &Path, answer: u32) -> Result<Self> {
+        let flags = libc::FAN_CLASS_CONTENT | libc::FAN_CLOEXEC | libc::FAN_NONBLOCK;
+        // SAFETY: plain syscall.
+        let fd = unsafe { libc::fanotify_init(flags, libc::O_RDONLY as libc::c_uint) };
+        ensure!(fd >= 0, "fanotify_init: {}", io::Error::last_os_error());
+        // SAFETY: just made, and nobody else's.
+        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        let c = CString::new(path.as_os_str().as_bytes())?;
+        // SAFETY: an open fanotify descriptor and a NUL-terminated path.
+        let rc = unsafe {
+            libc::fanotify_mark(
+                fd.as_raw_fd(),
+                libc::FAN_MARK_ADD,
+                libc::FAN_OPEN_PERM,
+                libc::AT_FDCWD,
+                c.as_ptr(),
+            )
+        };
+        ensure!(
+            rc == 0,
+            "fanotify_mark {}: {}",
+            path.display(),
+            io::Error::last_os_error()
+        );
+        let answer = Arc::new(AtomicU32::new(answer));
+        let (asked, stop) = (
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let shared = (answer.clone(), asked.clone(), stop.clone());
+        let thread = thread::spawn(move || gate_thread(&fd, &shared.0, &shared.1, &shared.2));
+        Ok(Self {
+            answer,
+            asked,
+            stop,
+            thread: Some(thread),
+        })
+    }
+
+    fn set(&self, answer: u32) {
+        self.answer.store(answer, Ordering::SeqCst);
+    }
+
+    /// Waits until somebody has opened the file, or tried to.
+    fn wait_asked(&self, what: &str) -> Result<()> {
+        let deadline = Instant::now() + SOON;
+        while self.asked.load(Ordering::SeqCst) == 0 {
+            ensure!(Instant::now() < deadline, "{what} not within {SOON:?}");
+            sleep(Duration::from_millis(10));
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Gate {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// Closes `fd` at its end, which lets every open through.
+fn gate_thread(fd: &OwnedFd, answer: &AtomicU32, asked: &AtomicU64, stop: &AtomicBool) {
+    const PAUSE: Duration = Duration::from_millis(10);
+    while !stop.load(Ordering::SeqCst) {
+        // SAFETY: all zeroes is a valid value of this plain struct.
+        let mut ev: libc::fanotify_event_metadata = unsafe { std::mem::zeroed() };
+        let size = size_of_val(&ev);
+        // SAFETY: `ev` is writable for `size` bytes, room for one event.
+        let n = unsafe { libc::read(fd.as_raw_fd(), (&raw mut ev).cast(), size) };
+        if usize::try_from(n) != Ok(size) || ev.fd < 0 {
+            sleep(PAUSE);
+            continue;
+        }
+        // SAFETY: the kernel opened it for this event.
+        let opened = unsafe { OwnedFd::from_raw_fd(ev.fd) };
+        asked.fetch_add(1, Ordering::SeqCst);
+        let response = loop {
+            match answer.load(Ordering::SeqCst) {
+                HOLD if stop.load(Ordering::SeqCst) => break libc::FAN_ALLOW,
+                HOLD => sleep(PAUSE),
+                answer => break answer,
+            }
+        };
+        let r = libc::fanotify_response {
+            fd: opened.as_raw_fd(),
+            response,
+        };
+        // SAFETY: `r` is a whole response.
+        unsafe { libc::write(fd.as_raw_fd(), (&raw const r).cast(), size_of_val(&r)) };
+    }
+}
+
+fn manifest() -> PathBuf {
+    RuleStore::manifest_path(&Path::new(STATE_DIR).join("sigs"))
+}
+
+/// Whether the kernel refuses an executable mapping of `path`.
+fn refused(path: &Path) -> Result<bool> {
+    match map_file(path, libc::PROT_READ | libc::PROT_EXEC) {
+        Ok(()) => Ok(false),
+        Err(e) if e.raw_os_error() == Some(libc::EACCES) => Ok(true),
+        Err(e) => Err(e).with_context(|| format!("mapping {}", path.display())),
+    }
+}
+
+/// A daemon that denies a file of the watch directory, which stays there as
+/// the quarantine has no room, and the rules epoch it goes by.
+fn denied_by_the_marker_rule(ctx: &Ctx) -> Result<(DaemonGuard, PathBuf, u64)> {
+    let cfg = av_prepare(ctx, ENFORCE_NO_ROOM)?;
+    let bait = bait()?;
+    let d = av_start(ctx, &cfg, &[])?;
+    let s = wait_scanner(ctx, "a deny entry", |s| s["deny_entries"] == 1)?;
+    ensure!(refused(&bait)?, "a denied file can be mapped");
+    Ok((d, bait, s["rules_epoch"].as_u64().context("rules_epoch")?))
+}
+
+fn remove_the_marker_rule(ctx: &Ctx) -> Result<()> {
+    let out = ctx.trueroot_cli(&["sigs", "remove", "marker"]);
+    ensure!(
+        out.status.success(),
+        "sigs remove: {} {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(())
+}
+
+/// The file is let go without anybody asking for it.
+fn let_go(ctx: &Ctx, bait: &Path) -> Result<()> {
+    let since = Instant::now();
+    let s = wait_scanner(ctx, "no deny entry", |s| s["deny_entries"] == 0)?;
+    println!("let go after {:?}: {s}", since.elapsed());
+    ensure!(!refused(bait)?, "still refused without a deny entry");
+    Ok(())
+}
+
+/// The rules change, and the daemon may not read the manifest when it looks.
+/// It keeps the old ones, and takes the new ones once it may.
+fn av_rule_change_unreadable_at_first_is_seen(ctx: &Ctx) -> Result<()> {
+    let (d, bait, old) = denied_by_the_marker_rule(ctx)?;
+    // Stopped, so that it cannot look between the change and the gate.
+    let pid = [i32::try_from(d.pid())?];
+    signal(&pid, libc::SIGSTOP);
+    let gate = remove_the_marker_rule(ctx).and_then(|()| Gate::on(&manifest(), libc::FAN_DENY));
+    signal(&pid, libc::SIGCONT);
+    let gate = gate?;
+    gate.wait_asked("a look at the new manifest")?;
+    sleep(Duration::from_secs(4));
+    let s = ctx.status_json()?["scanner"].take();
+    println!("unreadable: {s}");
+    ensure!(
+        s["rules_epoch"] == old && s["state"] == "running",
+        "want the old rules in use: {s}"
+    );
+    ensure!(refused(&bait)?, "let go by rules nobody could read");
+
+    gate.set(libc::FAN_ALLOW);
+    wait_scanner(ctx, "the new rules", |s| {
+        s["rules_epoch"].as_u64() > Some(old)
+    })?;
+    let_go(ctx, &bait)?;
+    drop(d);
+    fresh()
+}
+
+/// The new rules are in use, but the store cannot be read when a scan finds
+/// the denied file clean: it stays denied, as nothing shows that the rules are
+/// still those. It is let go once the store can be read.
+fn av_denied_file_opens_once_rules_are_readable(ctx: &Ctx) -> Result<()> {
+    let (d, bait, old) = denied_by_the_marker_rule(ctx)?;
+    // The marker rule and those that the binary brings along.
+    let rules = ctx.status_json()?["scanner"]["rules"]
+        .as_u64()
+        .context("rules")?;
+    // Holds the scan that the change of the rules asks for.
+    let scan = Gate::on(&bait, HOLD)?;
+    remove_the_marker_rule(ctx)?;
+    scan.wait_asked("a scan after the change")?;
+    wait_scanner(ctx, "workers with the new rules", |s| {
+        s["rules_epoch"].as_u64() > Some(old)
+            && s["rules"].as_u64() == rules.checked_sub(1)
+            && s["workers"] == 2
+    })?;
+    let store = Gate::on(&manifest(), libc::FAN_DENY)?;
+    drop(scan);
+    let skip = ctx
+        .wait_event(|e| is_av(e, "av_skip", &bait), SOON)
+        .context("av_skip for the file whose rules cannot be read")?;
+    ensure!(
+        skip_reason(&skip) == Some("io_error"),
+        "skip reason: {}",
+        show(&skip)
+    );
+    sleep(Duration::from_secs(3));
+    let s = ctx.status_json()?["scanner"].take();
+    println!("unreadable: {s}");
+    ensure!(
+        s["unscanned"]["io_error"] == 1 && s["deny_entries"] == 1,
+        "want one skip and the entry kept: {s}"
+    );
+    ensure!(refused(&bait)?, "let go without a look at the rules");
+
+    store.set(libc::FAN_ALLOW);
+    let_go(ctx, &bait)?;
+    let skips = ctx.events_matching(|e| is_av(e, "av_skip", &bait));
+    ensure!(skips.len() == 1, "{} av_skip events", skips.len());
     drop(d);
     fresh()
 }
@@ -972,4 +1321,682 @@ fn av_deny_dead_entry_collected_at_start(ctx: &Ctx) -> Result<()> {
     );
     drop(d);
     fresh()
+}
+
+const HOLDER_UNIT: &str = "trueroot-vmtest-holder";
+
+/// Processes that run one file, each found by the kernel's identity of it
+/// alone: the path means nothing in their mount namespaces.
+struct Holders {
+    children: Vec<Child>,
+    /// What each is, and its pid. The overlay one is last.
+    pids: Vec<(&'static str, u32)>,
+}
+
+impl Holders {
+    /// `exe` run as it is, in a mount namespace of its own, by a service with
+    /// `PrivateTmp=`, and with `layer` also as a container runs it: through an
+    /// overlay mounted in a mount and pid namespace.
+    fn start(exe: &Path, layer: bool) -> Result<Self> {
+        let exe_str = exe.to_str().context("path")?;
+        let mut h = Self {
+            children: Vec::new(),
+            pids: Vec::new(),
+        };
+        for (what, argv) in [
+            ("plain", &[exe_str, "600"][..]),
+            ("unshare -m", &["unshare", "-m", exe_str, "600"]),
+        ] {
+            let c = command(argv).spawn().with_context(|| what.to_owned())?;
+            h.pids.push((what, c.id()));
+            h.children.push(c);
+        }
+        // Through a shell: SELinux lets systemd itself run no file from here.
+        let status = command(&[
+            "systemd-run",
+            "--quiet",
+            "--unit",
+            HOLDER_UNIT,
+            "-p",
+            "PrivateTmp=yes",
+            "/bin/sh",
+            "-c",
+            &format!("exec {exe_str} 600"),
+        ])
+        .status()?;
+        ensure!(status.success(), "systemd-run: {status}");
+        let shown = Command::new("systemctl")
+            .args(["show", "-p", "MainPID", "--value", HOLDER_UNIT])
+            .output()?;
+        let pid = String::from_utf8_lossy(&shown.stdout).trim().parse()?;
+        h.pids.push(("PrivateTmp=", pid));
+        if layer {
+            let lower = exe.parent().context("path")?;
+            let dir = Path::new(DIR).join("layer");
+            for d in ["upper", "work", "merged"] {
+                fs::create_dir_all(dir.join(d))?;
+            }
+            let script = format!(
+                "mount -t overlay overlay -o lowerdir={},upperdir={d}/upper,workdir={d}/work \
+                 {d}/merged && exec {d}/merged/sleep 600",
+                lower.display(),
+                d = dir.display()
+            );
+            let c = command(&["unshare", "-m", "-p", "-f", "/bin/sh", "-c", &script]).spawn()?;
+            let deadline = Instant::now() + SOON;
+            let children = format!("/proc/{0}/task/{0}/children", c.id());
+            h.children.push(c);
+            let pid = loop {
+                if let Ok(pid) = fs::read_to_string(&children)?.trim().parse() {
+                    break pid;
+                }
+                ensure!(Instant::now() < deadline, "no process behind unshare -p");
+                sleep(Duration::from_millis(20));
+            };
+            h.pids.push(("overlay", pid));
+        }
+        for (what, pid) in &h.pids {
+            let deadline = Instant::now() + SOON;
+            while !runs_sleep(*pid) {
+                ensure!(Instant::now() < deadline, "{what} ({pid}) runs no copy");
+                sleep(Duration::from_millis(20));
+            }
+        }
+        Ok(h)
+    }
+
+    /// Checks the outcome `ok` of a kill that said `text` about these: every
+    /// one was ended and named, and that is a success; only the overlay one
+    /// may be left, named as such, and then it is a failure.
+    fn check(&self, by: &str, ok: bool, killed: &[u32], text: &str) -> Result<()> {
+        let mut left = false;
+        for (what, pid) in &self.pids {
+            let runs = runs_sleep(*pid);
+            println!(
+                "{by}: {what} ({pid}) {}",
+                if runs { "left" } else { "ended" }
+            );
+            if runs && *what == "overlay" {
+                left = true;
+                let named = format!("{pid} (runs or maps a file of this size on another layer)");
+                ensure!(
+                    text.contains(&named),
+                    "{by}: {what} {pid} left unnamed: {text}"
+                );
+            } else {
+                ensure!(!runs, "{by}: {what} ({pid}) still runs the file: {text}");
+                ensure!(killed.contains(pid), "{by}: {what} {pid} not in {killed:?}");
+            }
+        }
+        ensure!(
+            ok != left,
+            "{by}: success {ok} with a holder left {left}: {text}"
+        );
+        Ok(())
+    }
+}
+
+impl Drop for Holders {
+    fn drop(&mut self) {
+        let _ = command(&["systemctl", "stop", HOLDER_UNIT]).status();
+        // The last one started is not a child of this process.
+        if let Some(("overlay", pid)) = self.pids.last()
+            && runs_sleep(*pid)
+        {
+            signal(&[*pid as i32], libc::SIGKILL);
+        }
+        for c in &mut self.children {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        let _ = command(&["systemctl", "reset-failed", HOLDER_UNIT]).status();
+    }
+}
+
+/// Whether `pid` runs a `sleep` under [`DIR`]; a zombie has no `exe`.
+fn runs_sleep(pid: u32) -> bool {
+    fs::read_link(format!("/proc/{pid}/exe")).is_ok_and(|p| p.to_string_lossy().contains("/sleep"))
+        && fs::read_to_string(format!("/proc/{pid}/cmdline"))
+            .is_ok_and(|c| c.starts_with(DIR) && c.contains("/sleep\0"))
+}
+
+/// A quarantine ends every process that runs the file, whatever its mount
+/// namespace, by `trueroot quarantine add` and by the daemon alike. One that
+/// may run it (the file under an overlay) is not killed unseen: it is named,
+/// and the quarantine counts as failed.
+fn av_holder_kill_reaches_every_mount(ctx: &Ctx) -> Result<()> {
+    for layer in [false, true] {
+        let cfg = av_prepare(ctx, "av_mode = \"enforce\"\nenforce_enabled = true\n")?;
+        let exe = PathBuf::from(format!("{DIR}/watch/sleep"));
+        let place = || -> Result<()> {
+            copy_exe("/bin/sleep", exe.to_str().context("path")?, 0o755)?;
+            fs::OpenOptions::new()
+                .append(true)
+                .open(&exe)?
+                .write_all(MARKER)
+                .context("appending the marker")
+        };
+
+        place()?;
+        let h = Holders::start(&exe, layer)?;
+        let path = exe.to_str().context("path")?;
+        let out = ctx.trueroot_cli(&["quarantine", "add", path, "--config", CONFIG_PATH]);
+        let text = format!(
+            "{}: {}{}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        println!("{text}");
+        let killed: Vec<u32> = text
+            .split_once("killed [")
+            .and_then(|(_, t)| t.split_once(']'))
+            .map(|(list, _)| list.split(", ").filter_map(|p| p.parse().ok()).collect())
+            .unwrap_or_default();
+        h.check("cli", out.status.success(), &killed, &text)?;
+        ensure!(!exe.exists(), "{path} is still there");
+        drop(h);
+
+        // The daemon finds the file in its watch directory when it starts.
+        remove_tree(&Path::new(STATE_DIR).join("quarantine"))?;
+        remove_tree(&Path::new(DIR).join("layer"))?;
+        place()?;
+        let h = Holders::start(&exe, layer)?;
+        let d = av_start(ctx, &cfg, &[])?;
+        let e = ctx
+            // Not the one the command left for the daemon to send.
+            .wait_event(
+                |e| {
+                    is_av(e, "av_quarantine", &exe)
+                        && scan_of(e).is_some_and(|s| s.trigger.as_deref() != Some("operator"))
+                },
+                SOON,
+            )
+            .context("av_quarantine for the file in the watch directory")?;
+        println!("{}", show(&e));
+        let scan = scan_of(&e).context("av_quarantine without scan")?;
+        let text = scan.quarantine_error.clone().unwrap_or_default();
+        // Not `event.outcome`: that is `failure` for all that is denied.
+        let ok = scan.quarantine_error.is_none() && scan.holders_remaining == Some(0);
+        h.check("daemon", ok, &scan.killed_pids, &text)?;
+        let failed = u64::from(!ok);
+        wait_scanner(ctx, "the failure counted", |s| {
+            s["quarantine"]["failed"] == failed
+        })?;
+        drop(d);
+    }
+    holders_that_are_only_reported(ctx)?;
+    a_holder_that_is_started_again(ctx)?;
+    fresh()
+}
+
+/// A supervisor starts the program again after the kill, while the command
+/// still copies the file: it is killed as well once the name is gone.
+fn a_holder_that_is_started_again(ctx: &Ctx) -> Result<()> {
+    let mut in_time = false;
+    // How it is started again, after how many ms, and the size in MiB: the
+    // command copies the file for longer than the supervisor waits.
+    for (by_systemd, wait, size) in [
+        (false, 0, 50),
+        (false, 10, 20),
+        (false, 50, 200),
+        (true, 50, 20),
+        (true, 100, 200),
+    ] {
+        let what = format!("systemd {by_systemd}, {wait} ms, {size} MiB");
+        in_time |= started_again(ctx, by_systemd, wait, size).context(what)?;
+    }
+    ensure!(in_time, "no program was started again in time");
+    Ok(())
+}
+
+/// Whether the program was started again before the command was done.
+fn started_again(ctx: &Ctx, by_systemd: bool, wait: u32, size: u64) -> Result<bool> {
+    av_prepare(ctx, "av_mode = \"enforce\"\nenforce_enabled = true\n")?;
+    let exe = PathBuf::from(format!("{DIR}/watch/again/sleep"));
+    let path = exe.to_str().context("path")?;
+    copy_exe("/bin/sleep", path, 0o755)?;
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&exe)?
+        .set_len(size << 20)?;
+    let m = fs::metadata(&exe)?;
+    let running = || -> Result<Vec<u32>> {
+        let pids = fs::read_dir("/proc")?.flatten();
+        let pids = pids.filter_map(|e| e.file_name().to_str()?.parse().ok());
+        let same = |pid: &u32| {
+            fs::metadata(format!("/proc/{pid}/exe"))
+                .is_ok_and(|e| (e.dev(), e.ino()) == (m.dev(), m.ino()))
+        };
+        Ok(pids.filter(same).collect())
+    };
+    let restart = format!("RestartSec={wait}ms");
+    let once = format!("exec {path} 600");
+    let again = format!("while [ -e {path} ]; do {path} 600; sleep 0.{wait:03}; done");
+    let mut supervisor = if by_systemd {
+        // Through a shell, as in `Holders::start`.
+        command(&[
+            "systemd-run",
+            "--quiet",
+            "--unit",
+            HOLDER_UNIT,
+            "-p",
+            "Restart=always",
+            "-p",
+            &restart,
+            "-p",
+            "StartLimitIntervalSec=0",
+            "/bin/sh",
+            "-c",
+            &once,
+        ])
+        .spawn()?
+    } else {
+        command(&["/bin/sh", "-c", &again]).spawn()?
+    };
+    let result = (|| {
+        let deadline = Instant::now() + SOON;
+        while running()?.is_empty() {
+            ensure!(Instant::now() < deadline, "the program does not run");
+            sleep(Duration::from_millis(20));
+        }
+        let out = ctx.trueroot_cli(&["quarantine", "add", path, "--config", CONFIG_PATH]);
+        // Longer than the supervisor waits.
+        sleep(Duration::from_millis(300));
+        let left = running()?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        println!(
+            "{}: {text}{}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        ensure!(left.is_empty(), "{left:?} still run the file");
+        ensure!(out.status.success(), "it did not end well");
+        let killed = text.split_once("killed [").map_or("", |(_, t)| t);
+        Ok(killed.contains(", "))
+    })();
+    if by_systemd {
+        let _ = command(&["systemctl", "stop", HOLDER_UNIT]).status();
+        let _ = command(&["systemctl", "reset-failed", HOLDER_UNIT]).status();
+    }
+    for pid in running()? {
+        // SAFETY: plain syscall. Only this scenario's supervisor runs it.
+        unsafe { libc::kill(i32::try_from(pid)?, libc::SIGKILL) };
+    }
+    let _ = supervisor.kill();
+    let _ = supervisor.wait();
+    result
+}
+
+/// Maps a file executable, and waits.
+const MAP: &str = "import mmap, os, sys, time
+f = os.open(sys.argv[1], os.O_RDONLY)
+m = mmap.mmap(f, 4096, flags=mmap.MAP_PRIVATE, prot=mmap.PROT_READ | mmap.PROT_EXEC)
+os.close(f)
+time.sleep(600)
+";
+
+/// What `trueroot quarantine add` may leave running, but not in silence: a
+/// process with the pid that an old `status.json` gives for the daemon, and one
+/// that maps the file through an overlay with `xino=on`, under an inode number
+/// that is not the file's own.
+fn holders_that_are_only_reported(ctx: &Ctx) -> Result<()> {
+    av_prepare(ctx, "av_mode = \"enforce\"\nenforce_enabled = true\n")?;
+    // Ubuntu 26.04's and nixpkgs' `sleep` is one program for every tool: under
+    // another name it ends at once.
+    let lib = PathBuf::from(format!("{DIR}/lib/sleep"));
+    fs::create_dir_all(format!("{DIR}/lib"))?;
+    let path = lib.to_str().context("path")?;
+    copy_exe("/bin/sleep", path, 0o755)?;
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&lib)?
+        .write_all(MARKER)?;
+    // Layers on two file systems: only then the numbers differ.
+    let shm = "/dev/shm/trueroot-avtest";
+    fs::create_dir_all(format!("{shm}/lower"))?;
+    fs::create_dir_all(format!("{shm}/merged"))?;
+    let script = format!(
+        "mount -t overlay overlay -o ro,xino=on,lowerdir={DIR}/lib:{shm}/lower {shm}/merged && \
+         exec python3 -c \"$0\" {shm}/merged/sleep"
+    );
+    // The mount goes with the process.
+    let mut mapped = command(&["unshare", "-m", "/bin/sh", "-c", &script, MAP]).spawn()?;
+    let mut claimed = command(&[path, "600"]).spawn()?;
+    let result = (|| {
+        let maps = format!("/proc/{}/maps", mapped.id());
+        let deadline = Instant::now() + SOON;
+        let line = loop {
+            let text = fs::read_to_string(&maps)?;
+            if let Some(l) = text.lines().find(|l| l.contains("/merged/sleep")) {
+                break l.to_owned();
+            }
+            ensure!(Instant::now() < deadline, "the library is not mapped");
+            sleep(Duration::from_millis(20));
+        };
+        println!("inode {}, mapped as {line}", fs::metadata(&lib)?.ino());
+        let run = Path::new(STATUS_PATH).parent().context("path")?;
+        fs::create_dir_all(run)?;
+        fs::write(STATUS_PATH, format!("{{\"pid\": {}}}", claimed.id()))?;
+
+        let out = ctx.trueroot_cli(&["quarantine", "add", path, "--config", CONFIG_PATH]);
+        let text = format!(
+            "{}: {}{}",
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        println!("{text}");
+        ensure!(out.status.code() == Some(70), "holders are left: {text}");
+        let end = claimed.try_wait()?;
+        ensure!(
+            end.is_none(),
+            "the process status.json names has ended, {end:?}: {text}"
+        );
+        let why = "status.json has this pid for the daemon, but it runs another program";
+        ensure!(
+            text.contains(&format!("{} ({why})", claimed.id())),
+            "it is not named: {text}"
+        );
+        // Older kernels show the file itself in the mapping: then it is killed.
+        let left = mapped.try_wait()?.is_none();
+        println!(
+            "through the overlay: {}",
+            if left { "left" } else { "ended" }
+        );
+        ensure!(
+            !left || text.contains(&format!("{} (", mapped.id())),
+            "the holder through the overlay is left unnamed: {text}"
+        );
+        Ok(())
+    })();
+    for c in [&mut mapped, &mut claimed] {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+    fs::remove_file(STATUS_PATH)?;
+    fs::remove_dir_all(shm)?;
+    result
+}
+
+/// Why a process is left that has the file's numbers and not the file.
+const OTHER_FILE: &str =
+    "runs or maps another file, or an earlier content, with this device and inode number";
+
+/// An overlay, unmounted at the end.
+struct Overlay {
+    merged: PathBuf,
+}
+
+impl Overlay {
+    /// Over `lower`, under [`DIR`]; `upper` gets a folder `u` and a folder `w`.
+    fn mount(lower: &str, upper: &Path, merged: &Path) -> Result<Self> {
+        for d in [&upper.join("u"), &upper.join("w"), merged] {
+            fs::create_dir_all(d)?;
+        }
+        let (upper, at) = (upper.display(), merged.to_str().context("path")?);
+        let opts = format!("lowerdir={lower},upperdir={upper}/u,workdir={upper}/w");
+        run_tool(&["mount", "-t", "overlay", "overlay", "-o", &opts, at])?;
+        let merged = merged.to_owned();
+        Ok(Self { merged })
+    }
+
+    fn file(&self, name: &str) -> String {
+        self.merged.join(name).display().to_string()
+    }
+}
+
+impl Drop for Overlay {
+    fn drop(&mut self) {
+        let _ = command(&["umount", "-l", &self.merged.to_string_lossy()]).status();
+    }
+}
+
+fn run_tool(argv: &[&str]) -> Result<()> {
+    let status = command(argv).status()?;
+    ensure!(status.success(), "{argv:?}: {status}");
+    Ok(())
+}
+
+/// A process in a mount namespace of its own that has a file mapped.
+struct Mapped(Child);
+
+impl Mapped {
+    /// Runs the program `file`, which is a copy of `sleep`.
+    fn runs(file: &str) -> Result<Self> {
+        Self::start(&["unshare", "-m", file, "600"], file)
+    }
+
+    /// Maps the first page of `file` executable, as a library.
+    fn maps(file: &str) -> Result<Self> {
+        Self::start(&["unshare", "-m", "python3", "-c", MAP, file], file)
+    }
+
+    fn start(argv: &[&str], file: &str) -> Result<Self> {
+        let child = Self(command(argv).spawn()?);
+        let deadline = Instant::now() + SOON;
+        while !fs::read_to_string(format!("/proc/{}/maps", child.0.id()))?.contains(file) {
+            ensure!(Instant::now() < deadline, "{file} is not mapped");
+            sleep(Duration::from_millis(20));
+        }
+        Ok(child)
+    }
+
+    fn left(&mut self) -> Result<bool> {
+        sleep(Duration::from_millis(200));
+        Ok(self.0.try_wait()?.is_none())
+    }
+
+    /// Left running, and `text` says so.
+    fn named(&mut self, text: &str) -> Result<()> {
+        ensure!(self.left()?, "it was killed: {text}");
+        let named = format!("{} ({OTHER_FILE})", self.0.id());
+        ensure!(text.contains(&named), "left without a word: {text}");
+        Ok(())
+    }
+}
+
+impl Drop for Mapped {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// The exit code and the output of `trueroot quarantine add`.
+fn quarantine_add(ctx: &Ctx, file: &str) -> (Option<i32>, String) {
+    let out = ctx.trueroot_cli(&["quarantine", "add", file, "--config", CONFIG_PATH]);
+    let text = format!(
+        "{}: {}{}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    println!("{text}");
+    (out.status.code(), text)
+}
+
+/// `path`, a `sleep` that the marker rule matches.
+fn marked_sleep(path: &Path) -> Result<()> {
+    copy_exe("/bin/sleep", path.to_str().context("path")?, 0o755)?;
+    let mut f = fs::OpenOptions::new().append(true).open(path)?;
+    f.write_all(MARKER).context("appending the marker")
+}
+
+/// A file on an overlay is known by more than its device and inode number: a
+/// process that has the file itself is killed, by the command and by the
+/// daemon, and one that has another file, or an earlier content, under the same
+/// numbers is named and left alone.
+fn av_holder_on_an_overlay_needs_proof(ctx: &Ctx) -> Result<()> {
+    a_container_on_an_overlay(ctx)?;
+    a_library_written_through_an_overlay(ctx)?;
+    two_files_with_one_number(ctx)?;
+    remove_tree(Path::new(DIR))?;
+    fresh()
+}
+
+/// What a container does: programs and libraries of its image.
+fn a_container_on_an_overlay(ctx: &Ctx) -> Result<()> {
+    for by_daemon in [false, true] {
+        let cfg = av_prepare(ctx, "av_mode = \"enforce\"\nenforce_enabled = true\n")?;
+        let dir = Path::new(DIR).join("image");
+        let lower = dir.join("l");
+        marked_sleep(&lower.join("sleep"))?;
+        copy_exe(
+            "/bin/sleep",
+            &format!("{}/other/sleep", lower.display()),
+            0o755,
+        )?;
+        let merged = Path::new(DIR).join("watch/m");
+        let ovl = Overlay::mount(&lower.display().to_string(), &dir, &merged)?;
+        let file = ovl.file("sleep");
+        let mut runs = Mapped::runs(&file)?;
+        let mut maps = Mapped::maps(&file)?;
+        let mut other = Mapped::runs(&ovl.file("other/sleep"))?;
+        if by_daemon {
+            let d = av_start(ctx, &cfg, &[])?;
+            let e = ctx.wait_event(|e| is_av(e, "av_quarantine", Path::new(&file)), SOON)?;
+            let shown = show(&e);
+            println!("{shown}");
+            let scan = scan_of(&e).context("av_quarantine without scan")?;
+            ensure!(scan.quarantine_error.is_none(), "{shown}");
+            ensure!(scan.holders_remaining == Some(0), "{shown}");
+            drop(d);
+        } else {
+            let (code, text) = quarantine_add(ctx, &file);
+            ensure!(code == Some(0), "exit {code:?}: {text}");
+        }
+        ensure!(!runs.left()?, "daemon {by_daemon}: the program still runs");
+        ensure!(!maps.left()?, "daemon {by_daemon}: the library is in use");
+        ensure!(other.left()?, "daemon {by_daemon}: another program is gone");
+    }
+    Ok(())
+}
+
+/// After a write through the overlay the file is another one below it, with
+/// the numbers it had; what was mapped before stays mapped. With an appended
+/// marker every byte the first process has is also in the file.
+fn a_library_written_through_an_overlay(ctx: &Ctx) -> Result<()> {
+    for append in [false, true] {
+        av_prepare(ctx, "av_mode = \"enforce\"\nenforce_enabled = true\n")?;
+        let dir = Path::new(DIR).join("lib");
+        fs::create_dir_all(dir.join("l"))?;
+        fs::write(dir.join("l/lib.so"), [0x90; 8192])?;
+        let lower = dir.join("l").display().to_string();
+        let ovl = Overlay::mount(&lower, &dir, &dir.join("m"))?;
+        let file = ovl.file("lib.so");
+        let id = || fs::metadata(&file).map(|m| (m.dev(), m.ino()));
+        let before = id()?;
+        let mut old = Mapped::maps(&file)?;
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .append(append)
+            .open(&file)?;
+        f.write_all(MARKER)?;
+        drop(f);
+        ensure!(id()? == before, "the numbers changed: nothing to test");
+        let mut new = Mapped::maps(&file)?;
+        let (code, text) = quarantine_add(ctx, &file);
+        ensure!(!new.left()?, "append {append}: the holder is left: {text}");
+        old.named(&text)
+            .with_context(|| format!("append {append}"))?;
+        ensure!(code == Some(70), "append {append}: exit {code:?}: {text}");
+    }
+    Ok(())
+}
+
+/// As installed. The comparison needs `CAP_SYS_ADMIN`, without which the
+/// daemon still runs and scans: a limit in the shipped unit would leave every
+/// holder on an overlay running.
+fn av_overlay_holders_under_the_shipped_unit(ctx: &Ctx) -> Result<()> {
+    overlay_holders_under_the_shipped_unit(ctx)?;
+    remove_tree(Path::new(DIR))?;
+    fresh()
+}
+
+fn overlay_holders_under_the_shipped_unit(ctx: &Ctx) -> Result<()> {
+    let cfg = av_prepare(ctx, "av_mode = \"enforce\"\nenforce_enabled = true\n")?;
+    let dir = Path::new(DIR).join("image");
+    let lower = dir.join("l");
+    marked_sleep(&lower.join("sleep"))?;
+    fs::write(lower.join("lib.so"), [0x90; 8192])?;
+    let merged = Path::new(DIR).join("watch/m");
+    let ovl = Overlay::mount(&lower.display().to_string(), &dir, &merged)?;
+    let [program, lib] = ["sleep", "lib.so"].map(|name| ovl.file(name));
+    let id = || fs::metadata(&lib).map(|m| (m.dev(), m.ino()));
+    let before = id()?;
+    let mut runs = Mapped::runs(&program)?;
+    let mut old = Mapped::maps(&lib)?;
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&lib)?
+        .write_all(MARKER)?;
+    ensure!(id()? == before, "the numbers changed: nothing to test");
+    let mut new = Mapped::maps(&lib)?;
+
+    ctx.prepare_daemon(&cfg);
+    let unit = ShippedUnit::start()?;
+    let pid = unit.pid().with_context(|| unit.journal())?;
+    wait_scanning(ctx, pid).with_context(|| unit.journal())?;
+    let status = fs::read_to_string(format!("/proc/{pid}/status"))?;
+    let caps = status.lines().find(|l| l.starts_with("CapEff"));
+    println!("the daemon {pid} in the shipped unit: {caps:?}");
+    let quarantined = |file: &str| {
+        let e = ctx
+            .wait_event(|e| is_av(e, "av_quarantine", Path::new(file)), SOON)
+            .with_context(|| unit.journal())?;
+        println!("{}", show(&e));
+        scan_of(&e).cloned().context("av_quarantine without scan")
+    };
+    let scan = quarantined(&program)?;
+    ensure!(!runs.left()?, "the program still runs: {scan:?}");
+    ensure!(
+        scan.quarantine_error.is_none() && scan.holders_remaining == Some(0),
+        "{scan:?}"
+    );
+    let scan = quarantined(&lib)?;
+    ensure!(!new.left()?, "the library is in use: {scan:?}");
+    old.named(&scan.quarantine_error.unwrap_or_default())?;
+    ensure!(unit.pid()? == pid, "the daemon was started again");
+    Ok(())
+}
+
+/// Two btrfs subvolumes as layers: the overlay shows one device for both, and
+/// each counts its inodes from the same number. The files are copies.
+fn two_files_with_one_number(ctx: &Ctx) -> Result<()> {
+    av_prepare(ctx, "av_mode = \"enforce\"\nenforce_enabled = true\n")?;
+    let magic = trueroot_common::fsid::fs_magic(Path::new(DIR))?;
+    if magic != trueroot_common::fsid::BTRFS_SUPER_MAGIC {
+        println!("{}: no btrfs here, two layers not tested", ctx.distro);
+        return Ok(());
+    }
+    let dir = Path::new(DIR).join("two");
+    fs::create_dir_all(&dir)?;
+    let [a, b, up] = ["a", "b", "up"].map(|v| dir.join(v).display().to_string());
+    let volumes = [&a, &b, &up];
+    for v in volumes {
+        run_tool(&["btrfs", "subvolume", "create", v])?;
+    }
+    marked_sleep(&Path::new(&a).join("one"))?;
+    marked_sleep(&Path::new(&b).join("two"))?;
+    let result = (|| {
+        let ovl = Overlay::mount(&format!("{a}:{b}"), Path::new(&up), &dir.join("m"))?;
+        let [one, two] = ["one", "two"].map(|name| ovl.file(name));
+        let id = |f: &str| fs::metadata(f).map(|m| (m.dev(), m.ino()));
+        println!("one {:?}, two {:?}", id(&one)?, id(&two)?);
+        ensure!(id(&one)? == id(&two)?, "two numbers: nothing to test");
+        let mut target = Mapped::runs(&one)?;
+        let mut runs = Mapped::runs(&two)?;
+        let mut maps = Mapped::maps(&two)?;
+        let (code, text) = quarantine_add(ctx, &one);
+        ensure!(!target.left()?, "the holder is left: {text}");
+        runs.named(&text).context("runs the other file")?;
+        maps.named(&text).context("maps the other file")?;
+        ensure!(code == Some(70), "exit {code:?}: {text}");
+        Ok(())
+    })();
+    for v in volumes {
+        let _ = command(&["btrfs", "subvolume", "delete", v]).status();
+    }
+    result
 }

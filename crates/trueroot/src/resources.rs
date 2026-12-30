@@ -1,18 +1,16 @@
-//! What the daemon itself uses, read from `/proc/self` for the coverage
-//! event.
-
-use std::fs;
+//! What the daemon itself uses, read from procfs for the coverage event.
 
 use trueroot_events::Resources;
 
+use crate::procfs::Procfs;
 use crate::seed::ns_per_tick;
 
 /// `None` when any of it could not be read: a zero would look measured.
-pub fn read() -> Option<Resources> {
-    let status = fs::read_to_string("/proc/self/status").ok()?;
-    let stat = fs::read_to_string("/proc/self/stat").ok()?;
-    let fds = fs::read_dir("/proc/self/fd").ok()?.count() as u64;
-    parse(&status, &stat, fds, ns_per_tick())
+pub fn read(proc: &Procfs) -> Option<Resources> {
+    let me = std::process::id();
+    let text = |name| String::from_utf8(proc.read(me, name).ok()?).ok();
+    let fds = proc.open_files(me).ok()? as u64;
+    parse(&text("status")?, &text("stat")?, fds, ns_per_tick())
 }
 
 /// `fds` counts the descriptor that listed the directory, which is not one
@@ -68,7 +66,7 @@ mod tests {
 
     #[test]
     fn reads_this_process() {
-        let a = read().unwrap();
+        let a = read(&Procfs::mounted().unwrap()).unwrap();
         assert!(a.anonymous_bytes > 0 && a.rss_bytes >= a.anonymous_bytes);
         assert!(a.open_files >= 3, "{}", a.open_files);
     }

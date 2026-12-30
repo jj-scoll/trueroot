@@ -9,6 +9,7 @@
 #[cfg(feature = "fsid")]
 pub mod fsid;
 
+pub mod foreign;
 pub mod net;
 
 pub mod tags {
@@ -30,6 +31,12 @@ pub mod tags {
     /// group exists (docs/superpowers/specs/2026-12-09-handoff-tag-addendum.md).
     pub const HANDOFF: u32 = 128;
     pub const ALL: u32 = 255;
+
+    /// No tag, and not in `ALL`: `AGENT` was given for want of the notes or
+    /// the room to tell an exec's tags before it runs. The program that
+    /// records the exec takes both bits off again; if none does, the task's
+    /// next exec takes this one off, and `AGENT` stays.
+    pub const PRESUMED: u32 = 1 << 31;
 
     /// Tags self-protection guards (the self class's rule and the
     /// `selfprot` hooks): every tag of the Phase 0 set but `PKG_MANAGER`,
@@ -409,6 +416,9 @@ pub mod drop_idx {
     pub const EXEC: u32 = 0;
     pub const EXIT: u32 = 1;
     pub const POLICY_MATCH: u32 = 2;
+    /// An exec handled without the notes of its start, or without the room to
+    /// tell its tags before it runs: they are not there, or there was no
+    /// memory for them.
     pub const SCRATCH_MISS: u32 = 3;
     pub const TGID_MAP_FULL: u32 = 4;
     /// A `RawFork` the ring buffer had no room for.
@@ -478,10 +488,15 @@ pub mod xcount {
 pub mod maps {
     pub const TASK_LINEAGE: &str = "TASK_LINEAGE";
     pub const LINEAGE_BY_TGID: &str = "LINEAGE_BY_TGID";
-    /// tgid -> the address of the `mm_struct` in which that process mapped
-    /// code from a file that not only root can write.
+    /// tgid -> [`StartRow`](crate::foreign::StartRow), for every process
+    /// with lineage.
     pub const FOREIGN_CODE: &str = "FOREIGN_CODE";
     pub const EXEC_SCRATCH: &str = "EXEC_SCRATCH";
+    /// An exec's state between the LSM programs that tag it early
+    /// (kernel-only value).
+    pub const EXEC_EARLY: &str = "EXEC_EARLY";
+    /// Where the tags of an exec are worked out early (kernel-only value).
+    pub const EXEC_WORK: &str = "EXEC_WORK";
     pub const CATALOGUE_INODE: &str = "CATALOGUE_INODE";
     pub const CATALOGUE_ARGV: &str = "CATALOGUE_ARGV";
     pub const UNSAFE_FLAGS: &str = "UNSAFE_FLAGS";
@@ -625,6 +640,8 @@ pub mod maps {
         LINEAGE_BY_TGID,
         FOREIGN_CODE,
         EXEC_SCRATCH,
+        EXEC_EARLY,
+        EXEC_WORK,
         CATALOGUE_INODE,
         CATALOGUE_ARGV,
         UNSAFE_FLAGS,
@@ -1006,6 +1023,7 @@ pub struct FlagKey {
 pub struct ExecScratch {
     pub first: InodeKey,
     pub last: InodeKey,
+    /// 1 after round 0, 2 after any interpreter round.
     pub rounds: u32,
     /// `bprm->argc` at round 0, before any interpreter round rewrote argv.
     pub argc0: u32,
@@ -1625,6 +1643,7 @@ mod pod {
         SessionRef,
         TaskLineage,
         InodeKey,
+        crate::foreign::StartRow,
         CatalogueEntry,
         ArgKey,
         FlagKey,

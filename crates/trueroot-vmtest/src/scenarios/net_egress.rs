@@ -24,8 +24,8 @@ use trueroot_events::{Effective, Event, Mode};
 use trueroot_policy::{CompiledEgress, EgressQuery, compile_egress, evaluate_egress};
 
 use super::lineage::{EV, show};
-use super::loader::fresh;
-use super::net::{RESPONDER, ResponderGuard, listener, net_stat};
+use super::loader::{fresh, start_ready};
+use super::net::{OtherNetns, RESPONDER, ResponderGuard, listener, net_stat};
 use super::net_dns::{
     RESOLVER_IP, dns_reply, hash_key, learned, learned_map, name_hash, pinned, question_name,
     resolver_on,
@@ -44,6 +44,10 @@ pub const SCENARIOS: &[Scenario] = &[
         dns_learn_then_connect_allows,
     ),
     s("egress_audit_never_learned", egress_audit_never_learned),
+    s(
+        "egress_names_stay_in_their_netns",
+        egress_names_stay_in_their_netns,
+    ),
     s(
         "egress_alert_survives_full_ring",
         egress_alert_survives_full_ring,
@@ -101,8 +105,8 @@ const CONNECTS_PAST_ROOM: usize = 7500;
 
 /// A listener on every address that accepts and drops, so any number of
 /// connects complete.
-struct Acceptor {
-    port: u16,
+pub(super) struct Acceptor {
+    pub(super) port: u16,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -116,8 +120,12 @@ impl Drop for Acceptor {
     }
 }
 
-fn acceptor() -> Result<Acceptor> {
-    let l = TcpListener::bind("0.0.0.0:0").context("listening on 0.0.0.0")?;
+pub(super) fn acceptor() -> Result<Acceptor> {
+    acceptor_on(0)
+}
+
+fn acceptor_on(port: u16) -> Result<Acceptor> {
+    let l = TcpListener::bind(("0.0.0.0", port)).context("listening on 0.0.0.0")?;
     let port = l.local_addr()?.port();
     l.set_nonblocking(true)?;
     let stop = Arc::new(AtomicBool::new(false));
@@ -167,7 +175,7 @@ const EMPTY_SET: EgressSet = EgressSet {
 
 /// Writes the same rules and sets to both halves of the pinned maps, so
 /// the policy selector does not matter. Unused slots are cleared.
-fn write_egress(rules: &[EgressRule], sets: &[EgressSet]) -> Result<()> {
+pub(super) fn write_egress(rules: &[EgressRule], sets: &[EgressSet]) -> Result<()> {
     let empty = EgressRule {
         tag_mask: 0,
         mode: 0,
@@ -185,7 +193,7 @@ fn write_egress(rules: &[EgressRule], sets: &[EgressSet]) -> Result<()> {
 
 /// A set of names (hashed with the host's key), IPv4 host addresses and
 /// ports; `None` for the ports is every port.
-fn set(names: &[&str], hosts: &[&str], ports: Option<&[u16]>) -> Result<EgressSet> {
+pub(super) fn set(names: &[&str], hosts: &[&str], ports: Option<&[u16]>) -> Result<EgressSet> {
     let mut out = EMPTY_SET;
     ensure!(names.len() <= SET_NAMES_MAX && hosts.len() <= SET_CIDRS_MAX);
     for (i, n) in names.iter().enumerate() {
@@ -504,7 +512,7 @@ fn egress_alert_overflow_is_counted(ctx: &Ctx) -> Result<()> {
 }
 
 fn egress_audit_never_learned(ctx: &Ctx) -> Result<()> {
-    let d = begin(ctx, CFG, &[])?;
+    let mut d = begin(ctx, CFG, &[])?;
     let _r = resolver()?;
     let a = acceptor()?;
     let (_other, other_port) = listener("0.0.0.0:0")?;
@@ -577,6 +585,88 @@ fn egress_audit_never_learned(ctx: &Ctx) -> Result<()> {
         "address of another name: {}",
         show(&e)
     );
+
+    // After a restart the row is still in the pinned map, and the name is
+    // not known: no literal address.
+    d.sigterm_and_wait(Duration::from_secs(10))?;
+    let (d, _) = start_ready(ctx, CFG, &[])?;
+    write_standard(mode::AUDIT, a.port)?;
+    let (e, _) = would_deny(ctx, OTHER_IP, a.port)?;
+    ensure!(
+        reason(&e) == "never_learned,shared_address",
+        "address of another name after a restart: {}",
+        show(&e)
+    );
+    let (e, _) = would_deny(ctx, UNLEARNED_IP, a.port)?;
+    ensure!(
+        reason(&e) == "literal_ip",
+        "never-learned address after a restart: {}",
+        show(&e)
+    );
+    drop(d);
+    fresh()
+}
+
+/// Whoever owns a network namespace can run a resolver at the trusted address
+/// in it. What such a resolver says allows connects from that namespace and
+/// none from the host. A name the host learned allows in both.
+fn egress_names_stay_in_their_netns(ctx: &Ctx) -> Result<()> {
+    let d = begin(ctx, CFG, &[])?;
+    let _r = resolver()?;
+    let a = acceptor()?;
+    write_standard(mode::AUDIT, a.port)?;
+    let (_, out) = client(&["--resolve", HOSTWIDE, "--resolver", RESOLVER_IP])?;
+    ensure!(out.contains(HOSTWIDE_IP), "untagged resolve: {out}");
+
+    {
+        let _other = OtherNetns::enter()?;
+        let _r = resolver_on(RESPONDER, |q| {
+            let ip: Ipv4Addr = OTHER_IP.parse().expect("an address");
+            dns_reply(q, 0, &[ip], &[], 300)
+        })?;
+        let _a = acceptor_on(a.port)?;
+        let (pid, ok) = resolve_then_connect(ctx, ALLOWED, a.port)?;
+        ensure!(ok, "the connect in the namespace failed");
+        let e = ctx
+            .wait_event(|e| is(e, "connect", pid, a.port), EV)
+            .context("no connect event from the namespace")?;
+        ensure!(
+            e.destination
+                .as_ref()
+                .is_some_and(|d| d.ip == OTHER_IP && d.domain.as_deref() == Some(ALLOWED)),
+            "connect event: {}",
+            show(&e)
+        );
+        no_match(ctx, pid)?;
+        allowed(ctx, HOSTWIDE_IP, a.port)
+            .context("a name of the host, connected to from the namespace")?;
+    }
+
+    {
+        // As a container does whose DNS container asked for it.
+        let _third = OtherNetns::enter()?;
+        let _a = acceptor_on(a.port)?;
+        let (e, _) = would_deny(ctx, OTHER_IP, a.port)
+            .context("in a third namespace, an address another one learned")?;
+        ensure!(
+            reason(&e) == "never_learned"
+                && e.destination.as_ref().is_some_and(|d| d.domain.is_none()),
+            "the third namespace's event: {}",
+            show(&e)
+        );
+    }
+
+    let (e, _) = would_deny(ctx, OTHER_IP, a.port)
+        .context("on the host, an address that only the namespace's resolver gave")?;
+    ensure!(
+        reason(&e) == "literal_ip" && e.destination.as_ref().is_some_and(|d| d.domain.is_none()),
+        "the host's event carries the namespace's name: {}",
+        show(&e)
+    );
+    let (pid, _) = resolve_then_connect(ctx, ALLOWED, a.port)?;
+    ctx.wait_event(|e| is(e, "connect", pid, a.port), EV)
+        .context("no connect event for the host's own answer")?;
+    no_match(ctx, pid)?;
     drop(d);
     fresh()
 }
@@ -824,6 +914,7 @@ fn parity(compiled: &CompiledEgress, e: &Event, dns_live: bool) -> Result<()> {
             _pad: 0,
             root_start_ns: 0,
         }; 2],
+        scope: 0,
         daddr: v4_mapped(ip.octets()),
         dport: dest.port,
         now_ns: boot_ns(),
@@ -890,6 +981,16 @@ fn egress_shipped_rule_audits_pkg_install(ctx: &Ctx) -> Result<()> {
     );
     println!("shipped rule: {host_ip}:{} -> {}", a.port, reason(&e));
     allowed(ctx, "127.0.0.1", a.port)?;
+
+    // The kernel takes the unspecified address for loopback, after the hook.
+    let (_lo, lo_port) = listener("127.0.0.1:0")?;
+    let (_, ok) = tagged_connect(ctx, "0.0.0.0", lo_port)?;
+    ensure!(ok, "a connect to 0.0.0.0 did not reach loopback");
+    allowed(ctx, "0.0.0.0", lo_port)?;
+    let (_lo6, lo6_port) = listener("[::1]:0")?;
+    let (_, ok) = tagged_connect(ctx, "[::]", lo6_port)?;
+    ensure!(ok, "a connect to :: did not reach loopback");
+    allowed(ctx, "[::]", lo6_port)?;
     end_policy(d)
 }
 

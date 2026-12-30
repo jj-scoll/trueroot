@@ -471,6 +471,47 @@ fn unarmed_cross_hook_reads_degraded_until_it_arms() {
     assert_eq!(cov(&e).status, CoverageStatus::Partial);
 }
 
+/// Work that is stuck is a coverage loss from the tick it is seen, named in
+/// `tier_reasons`, and over with the tick that finds it done. That it takes
+/// longer and longer is no news.
+#[test]
+fn stuck_work_reads_degraded_until_it_is_done() {
+    use trueroot::coverage::{Enforce, snapshot_from_status};
+    use trueroot::status::{Status, Stuck};
+    let with = |seconds: &[u64]| {
+        let stuck = seconds.iter().map(|s| Stuck {
+            work: "writing status.json".into(),
+            seconds: *s,
+        });
+        let status = Status {
+            tier: "T2".into(),
+            stuck: stuck.collect(),
+            ..Status::default()
+        };
+        let read = snapshot_from_status(&status, (0, 0), vec![], Enforce::Off);
+        Snapshot {
+            stuck: read.stuck,
+            tier_reasons: read.tier_reasons,
+            ..t2()
+        }
+    };
+    let (mut t, clock) = tracker();
+    assert_eq!(
+        cov(&t.tick(with(&[])).unwrap()).status,
+        CoverageStatus::Partial
+    );
+    advance(&clock, 1);
+    let e = t.tick(with(&[10])).expect("stuck work emits at once");
+    assert_eq!(cov(&e).status, CoverageStatus::Degraded);
+    assert_eq!(cov(&e).tier_reasons, ["writing status.json is stuck"]);
+    assert!(cov(&e).tamper.is_empty());
+    advance(&clock, 1);
+    assert!(t.tick(with(&[11])).is_none(), "still stuck is quiet");
+    advance(&clock, 1);
+    let e = t.tick(with(&[])).expect("done emits at once");
+    assert_eq!(cov(&e).status, CoverageStatus::Partial);
+}
+
 /// The snapshot takes the count from `status.json` `cross_hook` and says
 /// why in `tier_reasons`; an armed or absent count adds nothing.
 #[test]
@@ -497,6 +538,49 @@ fn unarmed_cross_hook_is_read_from_status_with_a_reason() {
         assert_eq!(armed.cross_hook_unarmed, 0);
         assert!(armed.tier_reasons.is_empty(), "{:?}", armed.tier_reasons);
     }
+}
+
+/// Issue 2: execs lost too slowly for a tamper verdict degrade the coverage
+/// and say why, for as long as the status shows them.
+#[test]
+fn a_slow_exec_loss_reads_degraded_with_a_reason() {
+    use trueroot::coverage::{Enforce, snapshot_from_status};
+    use trueroot::status::{CrossHookStatus, Status, StoreStatus};
+    let with = |slow_loss: u64| {
+        let status = Status {
+            tier: "T2".into(),
+            cross_hook: Some(CrossHookStatus {
+                variant: "bprm_execve".into(),
+                slow_loss,
+                ..CrossHookStatus::default()
+            }),
+            store: StoreStatus {
+                open: true,
+                ..StoreStatus::default()
+            },
+            ..Status::default()
+        };
+        snapshot_from_status(&status, (0, 0), vec![], Enforce::Off)
+    };
+    let (mut t, clock) = tracker();
+    let e = t.tick(with(0)).expect("the first tick emits");
+    assert_eq!(cov(&e).status, CoverageStatus::Partial);
+    advance(&clock, 1);
+    let e = t.tick(with(6)).expect("a slow loss emits at once");
+    assert_eq!(cov(&e).status, CoverageStatus::Degraded);
+    assert!(cov(&e).tamper.is_empty());
+    assert_eq!(
+        cov(&e).tier_reasons,
+        [
+            "6 execs of the last 7 days were counted on bprm_execve and never by the \
+             exec program: something may hide execs slowly"
+        ]
+    );
+    advance(&clock, 1);
+    assert!(t.tick(with(6)).is_none(), "the same loss is quiet");
+    advance(&clock, 1);
+    let e = t.tick(with(0)).expect("its end emits at once");
+    assert_eq!(cov(&e).status, CoverageStatus::Partial);
 }
 
 /// Item 8 C: with no exec count program attached the check is off for the
@@ -813,14 +897,14 @@ mod daemon_side {
     #[test]
     fn store_open_failure_is_logged_not_fatal_and_reads_degraded() {
         let dir = tempfile::tempdir().unwrap();
-        // The parent of the store dir is missing: `Store::open` creates only
+        // The parent of the store dir is missing: `Store::start` creates only
         // the leaf, so this fails.
         let cfg = Config {
             state_dir: dir.path().join("missing").join("state"),
             ..Config::default()
         };
         let (store, st) = open_store(&cfg, clock());
-        assert!(store.is_none());
+        assert!(store.is_some(), "it is tried again");
         assert!(!st.open);
         assert!(st.error.as_deref().is_some_and(|e| !e.is_empty()), "{st:?}");
 
@@ -2035,6 +2119,38 @@ mod daemon_side {
         advance(&c, 1);
         scanner(&mut s).state = "running".into();
         let e = t.tick(snap(&s)).expect("down to running");
+        assert_eq!(cov(&e).status, CoverageStatus::Partial);
+    }
+
+    /// Fewer rules than imported: reported at once, with the names, and
+    /// `degraded` for as long as it lasts.
+    #[test]
+    fn lost_rule_files_are_degraded_and_named() {
+        let c = clock();
+        let mut t = CoverageTracker::new(INTERVAL, c.clone());
+        let mut s = av_status("running");
+        assert_eq!(
+            cov(&t.tick(snap(&s)).unwrap()).status,
+            CoverageStatus::Partial
+        );
+        advance(&c, 1);
+        scanner(&mut s).rules_missing = vec!["a".into(), "b".into()];
+        for _ in 0..2 {
+            let e = t.tick(snap(&s)).expect("at once, then each interval");
+            assert_eq!(cov(&e).status, CoverageStatus::Degraded);
+            assert_eq!(cov(&e).tier_reasons, ["antivirus rule files missing: a, b"]);
+            advance(&c, 60);
+        }
+        scanner(&mut s).rules_missing.clear();
+        scanner(&mut s).rules_damaged = vec!["a".into(), "b".into()];
+        for _ in 0..2 {
+            let e = t.tick(snap(&s)).expect("at once, then each interval");
+            assert_eq!(cov(&e).status, CoverageStatus::Degraded);
+            assert_eq!(cov(&e).tier_reasons, ["antivirus rule files damaged: a, b"]);
+            advance(&c, 60);
+        }
+        scanner(&mut s).rules_damaged.clear();
+        let e = t.tick(snap(&s)).expect("the interval");
         assert_eq!(cov(&e).status, CoverageStatus::Partial);
     }
 

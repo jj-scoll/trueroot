@@ -4,7 +4,9 @@
 //! `127.0.0.77:53`. Lima legs only: the nixosTest leg's resolver and
 //! loopback setup is unread.
 
+use std::fs::File;
 use std::net::{Ipv6Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::os::fd::AsRawFd;
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
@@ -235,11 +237,25 @@ pub(super) fn leg_tier(ctx: &Ctx) -> &'static str {
     }
 }
 
-/// A UDP responder thread: answers every datagram with `reply(query)`.
-/// Dropping the guard stops and joins it.
+/// A thread that answers on a socket of its own. Dropping the guard stops
+/// and joins it, which frees the address: the scenarios of a shard run in one
+/// process, and the next one binds it again.
 pub(super) struct ResponderGuard {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
+}
+
+impl ResponderGuard {
+    /// Runs `serve`, which returns soon after its flag is set and leaves
+    /// nothing behind that holds the socket.
+    pub(super) fn run(serve: impl FnOnce(&AtomicBool) + Send + 'static) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        Self {
+            stop,
+            thread: Some(thread::spawn(move || serve(&flag))),
+        }
+    }
 }
 
 impl Drop for ResponderGuard {
@@ -251,26 +267,59 @@ impl Drop for ResponderGuard {
     }
 }
 
+/// A UDP responder: answers every datagram with `reply(query)`.
 pub(super) fn responder(
     bind: SocketAddr,
     reply: impl Fn(&[u8]) -> Vec<u8> + Send + 'static,
 ) -> Result<ResponderGuard> {
     let sock = UdpSocket::bind(bind).with_context(|| format!("binding responder {bind}"))?;
     sock.set_read_timeout(Some(Duration::from_millis(100)))?;
-    let stop = Arc::new(AtomicBool::new(false));
-    let flag = stop.clone();
-    let thread = thread::spawn(move || {
+    Ok(ResponderGuard::run(move |stop| {
         let mut buf = [0u8; 4096];
-        while !flag.load(Ordering::Relaxed) {
+        while !stop.load(Ordering::Relaxed) {
             if let Ok((n, from)) = sock.recv_from(&mut buf) {
                 let _ = sock.send_to(&reply(&buf[..n]), from);
             }
         }
-    });
-    Ok(ResponderGuard {
-        stop,
-        thread: Some(thread),
-    })
+    }))
+}
+
+/// This thread in a network namespace of its own, with loopback up, until
+/// the guard is dropped. Sockets it opens, and processes and threads it
+/// starts, are in that namespace and stay there.
+pub(super) struct OtherNetns {
+    host: File,
+}
+
+impl OtherNetns {
+    pub(super) fn enter() -> Result<Self> {
+        let host = File::open("/proc/thread-self/ns/net").context("this thread's namespace")?;
+        // SAFETY: no pointer is passed; only this thread moves.
+        if unsafe { libc::unshare(libc::CLONE_NEWNET) } != 0 {
+            return Err(std::io::Error::last_os_error()).context("unshare(CLONE_NEWNET)");
+        }
+        let guard = Self { host };
+        let sock = UdpSocket::bind("0.0.0.0:0").context("a socket to set lo up with")?;
+        // SAFETY: valid when all-zero.
+        let mut req: libc::ifreq = unsafe { std::mem::zeroed() };
+        req.ifr_name[0] = b'l' as _;
+        req.ifr_name[1] = b'o' as _;
+        req.ifr_ifru.ifru_flags = libc::IFF_UP as _;
+        // SAFETY: `req` is a live `ifreq` that names an interface.
+        if unsafe { libc::ioctl(sock.as_raw_fd(), libc::SIOCSIFFLAGS as _, &raw mut req) } != 0 {
+            return Err(std::io::Error::last_os_error()).context("setting lo up");
+        }
+        Ok(guard)
+    }
+}
+
+impl Drop for OtherNetns {
+    fn drop(&mut self) {
+        // SAFETY: a live namespace descriptor.
+        let r = unsafe { libc::setns(self.host.as_raw_fd(), libc::CLONE_NEWNET) };
+        // Every later scenario would run in the wrong namespace.
+        assert!(r == 0, "setns: {}", std::io::Error::last_os_error());
+    }
 }
 
 /// One query to `server` from a fresh socket bound to `bind`; the reply.

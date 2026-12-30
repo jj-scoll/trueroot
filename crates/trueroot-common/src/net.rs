@@ -25,9 +25,15 @@ pub mod net_stat {
     pub const DNS_BUSY: u32 = 6;
     /// A reply from an address that is not a configured resolver.
     pub const DNS_UNTRUSTED_SOURCE: u32 = 7;
-    /// A reply to a socket no query was seen from.
+    /// A reply to a socket no query was seen from: it has no row, and there
+    /// was room for one.
     pub const DNS_NO_QUERY: u32 = 8;
-    /// A query socket `DNS_SOCK` had no room for.
+    /// A reply to a socket without a row, all of whose places in `DNS_SOCK`
+    /// others have taken: it was not learned. Once some thousand sockets have
+    /// asked, every place is taken, and this also counts what was
+    /// [`DNS_NO_QUERY`] before: a reply to a socket that asked before the
+    /// daemon started, or a packet nobody asked for. Or a query socket that
+    /// found no room, because an earlier release had filled the map.
     pub const DNS_SOCK_FULL: u32 = 9;
     /// A new `(name, address)` row in `DNS_LEARNED`.
     pub const DNS_LEARNED: u32 = 10;
@@ -97,7 +103,8 @@ pub struct FlowVal {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub struct DnsKey {
-    /// [`dns_name_hash`] of the question name.
+    /// [`dns_name_hash`] of the question name, [`in_scope`] of the network
+    /// namespace that asked.
     pub name_hash: u64,
     pub addr: [u8; 16],
 }
@@ -110,18 +117,114 @@ pub struct DnsVal {
     pub q_tgid: u32,
     pub q_tags: u32,
     /// That process's package session, else its agent session, else zero.
+    /// Its `_pad` is the [`netns_scope`] of the socket.
     pub q_session: SessionRef,
 }
 
-/// `DNS_SOCK` value, keyed by socket cookie: a socket that sent to a
-/// resolver on port 53.
+/// `DNS_SOCK` value, keyed by [`sock_row`]: a socket that sent to a
+/// resolver on port 53. In the map it is [`DnsSockVal::marked`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub struct DnsSockVal {
     pub tgid: u32,
     pub tags: u32,
+    /// As `DnsVal.q_session`.
     pub session: SessionRef,
+    /// Boot time of the last send, in the map in steps of 2^20 ns (1 ms).
     pub last_ns: u64,
+}
+
+/// Rows a socket can be in; a new one takes the oldest.
+pub const DNS_SOCK_WAYS: u64 = 4;
+
+/// `4 * 768` is three quarters of `DNS_SOCK`. The rest is for 0.1.0-rc.4,
+/// which puts no socket in a full map: after a rollback it has 1024 free rows
+/// until its first sweep, one flow window after its start, deletes the old
+/// ones. That is enough for about 17 new query sockets a second
+/// (docs/limitations.md).
+const DNS_SOCK_BUCKETS: u64 = 768;
+
+/// The first of the [`DNS_SOCK_WAYS`] keys of the socket with `cookie`; the
+/// others follow. A user can read the cookies of his own sockets and work out
+/// those of others, because Linux counts them up. So the place is a keyed hash
+/// of the whole cookie: which sockets share places cannot be told from their
+/// cookies. What is seen of it says nothing about `key`, which hashes the
+/// names too. The top bit keeps the keys apart from the plain cookies that
+/// 0.1.0-rc.4 and before used.
+#[inline(always)]
+pub fn sock_row(cookie: u64, key: &DnsHashKey) -> u64 {
+    let mut hash = Sip13::new(key);
+    hash.block(cookie);
+    // The top byte is the length of a name: none of two words has this one.
+    let group = hash.finish(0xff << 56) % DNS_SOCK_BUCKETS;
+    (1 << 63) | (group * DNS_SOCK_WAYS)
+}
+
+/// The key under which the socket with `cookie` gets its row: its own row's,
+/// else that of a free place, else that of the oldest row in its
+/// [`DNS_SOCK_WAYS`] places. The second value says that the place was free. `row`
+/// looks a key up in `DNS_SOCK`.
+#[inline(always)]
+pub fn sock_place(
+    cookie: u64,
+    key: &DnsHashKey,
+    row: impl Fn(u64) -> Option<DnsSockVal>,
+) -> (u64, bool) {
+    let first = sock_row(cookie, key);
+    let (mut to, mut oldest) = (first, u64::MAX);
+    let mut i = 0;
+    while i < DNS_SOCK_WAYS {
+        let age = match row(first + i) {
+            Some(v) if v.unmarked(cookie, key).is_some() => 0,
+            Some(v) => v.last_ns,
+            None => 1,
+        };
+        if age < oldest {
+            (to, oldest) = (first + i, age);
+        }
+        i += 1;
+    }
+    (to, oldest == 1)
+}
+
+/// Linux has no pid of more bits (`PID_MAX_LIMIT`).
+const PID_BITS: u32 = 22;
+const PID: u32 = (1 << PID_BITS) - 1;
+
+impl DnsSockVal {
+    /// This row as the map holds it: with 40 bits of the socket's `cookie`,
+    /// 20 below the time and 10 above each pid. The scope, the pid and the upper
+    /// 20 of the cookie are added to the lower 20 under `key`. So a row with the
+    /// pid or the time of one socket and the scope of another passes as the first
+    /// one's with a chance of at most about 1 in 2^19, whatever pids and cookies a
+    /// user picks. Some do pass at each `key`, but without it nobody can tell
+    /// which. (With an exclusive or in place of the additions a few cookies would
+    /// pass at far more keys than the rest.)
+    #[inline(always)]
+    pub const fn marked(mut self, cookie: u64, key: &DnsHashKey, now_ns: u64) -> Self {
+        let who = (self.session._pad as u64) << PID_BITS | self.tgid as u64;
+        let high = (cookie >> 20) & 0xf_ffff;
+        let low = cookie
+            .wrapping_add(who.wrapping_mul(key.k1 | 1) >> 44)
+            .wrapping_add(high.wrapping_mul(key.k0 | 1) >> 44);
+        self.last_ns = (now_ns & !0xf_ffff) | (low & 0xf_ffff);
+        self.tgid |= ((cookie >> 20) as u32) << PID_BITS;
+        self.session.root_tgid |= ((cookie >> 30) as u32) << PID_BITS;
+        self
+    }
+
+    /// The row without its marks, or `None` when it is another socket's.
+    #[inline(always)]
+    pub const fn unmarked(self, cookie: u64, key: &DnsHashKey) -> Option<Self> {
+        let mut row = self;
+        row.tgid &= PID;
+        row.session.root_tgid &= PID;
+        let own = row.marked(cookie, key, self.last_ns);
+        let diff = (own.last_ns ^ self.last_ns)
+            | (own.tgid ^ self.tgid) as u64
+            | (own.session.root_tgid ^ self.session.root_tgid) as u64;
+        if diff == 0 { Some(row) } else { None }
+    }
 }
 
 /// `DNS_HASH_KEY[0]`: the host's key for [`dns_name_hash`]. All zero means
@@ -211,7 +314,8 @@ pub struct RawNetConn {
     pub first_ns: u64,
     /// Flow rows: calls in the window. Else 1.
     pub count: u32,
-    /// Flow rows: the connects among `count` (`FlowVal.connects`). Else 0.
+    /// Flow rows: the connects among `count` (`FlowVal.connects`). Else the
+    /// [`netns_scope`] of the socket.
     pub connects: u32,
 }
 
@@ -225,7 +329,8 @@ pub struct RawDnsLearn {
     /// The record's TTL as sent, before the clamp.
     pub ttl_s: u32,
     pub name_len: u16,
-    pub _pad: u16,
+    /// [`netns_id`] of the socket that asked (the former `_pad`).
+    pub netns: u16,
     /// The question name in wire format (length-prefixed labels, no root
     /// byte), as sent: not lower-cased.
     pub name: [u8; 256],
@@ -286,11 +391,66 @@ pub fn dotted_to_wire(name: &str) -> Option<([u8; DNS_NAME_MAX], usize)> {
     Some((out, len))
 }
 
+/// Which network namespace a DNS answer counts in: 0 for the host's (the
+/// initial one), so that its rows read as those of 0.1.0-rc.4 and before.
+/// Whoever owns another namespace can put a resolver of their own at a trusted
+/// address in it. The kernel counts namespace cookies up and does not reuse
+/// them. No branch: each outcome would be a state of its own to the verifier
+/// for the rest of the program (docs/spikes/verifier-counts.md).
+#[inline(always)]
+pub const fn netns_scope(cookie: u64, host_cookie: u64) -> u32 {
+    let d = cookie ^ host_cookie;
+    d as u32 | (d >> 32) as u32
+}
+
+/// `scope` ([`netns_scope`]) in 16 bits, for the names in events: 0 for the
+/// host's and no other. Two others can have the same. Linux counts namespace
+/// cookies up in blocks of 4096, one block to a CPU: with this divisor the first
+/// 500 of each of 127 CPUs differ.
+#[inline(always)]
+pub const fn netns_id(scope: u32) -> u16 {
+    // The carry of adding 2^32 - 1: 0 when `scope` is 0, else 1.
+    let other = ((scope as u64 + 0xffff_ffff) >> 32) as u32;
+    ((scope - other) % 65_024 + other) as u16
+}
+
+/// `name_hash` as `DNS_LEARNED` keys it for `scope` ([`netns_scope`]).
+#[inline(always)]
+pub const fn in_scope(name_hash: u64, scope: u32) -> u64 {
+    name_hash ^ (scope as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+}
+
 /// `::ffff:a.b.c.d`.
 pub const fn v4_mapped(a: [u8; 4]) -> [u8; 16] {
     [
         0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, a[0], a[1], a[2], a[3],
     ]
+}
+
+/// Four bytes of an address.
+#[inline(always)]
+const fn word(a: &[u8; 16], at: usize) -> u64 {
+    u32::from_ne_bytes([a[at], a[at + 1], a[at + 2], a[at + 3]]) as u64
+}
+
+/// The third [`word`] of a v4-mapped address.
+const MAPPED: u64 = u32::from_ne_bytes([0, 0, 0xff, 0xff]) as u64;
+
+/// 4 for a v4-mapped address, else 6. No branch, for the reason
+/// [`netns_scope`] has none.
+#[inline(always)]
+pub const fn addr_family(a: &[u8; 16]) -> u8 {
+    let other = word(a, 0) | word(a, 4) | (word(a, 8) ^ MAPPED);
+    // The carry of adding 2^32 - 1: 0 when `other` is 0, else 1.
+    4 + 2 * ((other + 0xffff_ffff) >> 32) as u8
+}
+
+/// 0 for `::` and for a v4-mapped `0.0.0.0`, and for no other address. No
+/// branch: the caller takes one, on this and what else it asks.
+#[inline(always)]
+pub const fn specified(a: &[u8; 16]) -> u64 {
+    let w = word(a, 8);
+    word(a, 0) | word(a, 4) | word(a, 12) | (w * (w ^ MAPPED))
 }
 
 /// SipHash-1-3 state, fed one 8-byte word at a time so the kernel parser

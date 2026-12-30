@@ -31,7 +31,8 @@ pub enum Need {
     Optional,
     /// Read by a program that always loads, through a helper that checks for
     /// [`UNRESOLVED`] first: unresolved, the field it fills reads as unset
-    /// and nothing else changes.
+    /// and nothing else changes for that program. A group that requires it is
+    /// not attached.
     Checked,
 }
 
@@ -84,6 +85,11 @@ pub const OFFSETS: &[(&str, Need, &[MemberPath])] = &[
         "OFF_TASK_SESSIONID",
         Need::Checked,
         &[&[("task_struct", "sessionid")]],
+    ),
+    (
+        "OFF_TASK_SELF_EXEC_ID",
+        Need::Checked,
+        &[&[("task_struct", "self_exec_id")]],
     ),
     (
         "OFF_TASK_EXIT_CODE",
@@ -246,6 +252,16 @@ pub const OFFSETS: &[(&str, Need, &[MemberPath])] = &[
     // Who can write a file whose code a process maps.
     ("OFF_INODE_UID", Need::Optional, &[&[("inode", "i_uid")]]),
     ("OFF_INODE_MODE", Need::Optional, &[&[("inode", "i_mode")]]),
+    (
+        "OFF_SB_USER_NS",
+        Need::Optional,
+        &[&[("super_block", "s_user_ns")]],
+    ),
+    (
+        "OFF_USER_NS_LEVEL",
+        Need::Optional,
+        &[&[("user_namespace", "level")]],
+    ),
 ];
 
 /// How an LSM hook argument is picked out of the hook's prototype.
@@ -396,6 +412,12 @@ pub const LSM_ARGS: &[LsmArg] = &[
         &[2],
     ),
     (
+        "ARG_MMAP_FILE_FLAGS",
+        "bpf_lsm_mmap_file",
+        ArgSel::Named("flags"),
+        &[3],
+    ),
+    (
         "ARG_MMAP_FILE_RET",
         "bpf_lsm_mmap_file",
         ArgSel::Count,
@@ -407,6 +429,12 @@ pub const LSM_ARGS: &[LsmArg] = &[
         "security_mmap_file",
         ArgSel::Named("prot"),
         &[1],
+    ),
+    (
+        "ARG_SEC_MMAP_FILE_FLAGS",
+        "security_mmap_file",
+        ArgSel::Named("flags"),
+        &[2],
     ),
 ];
 
@@ -1211,21 +1239,44 @@ mod tests {
         assert_eq!(args.unresolved.len(), 2, "{:?}", args.unresolved);
     }
 
-    /// What the foreign-code programs read: who owns a mapped file and who
-    /// may write it, and where the twin's `prot` is.
+    /// Whether the owner of a file is the kernel's word for it depends on
+    /// the mount: what kind it is, and whose user namespace it was made in.
     #[test]
-    fn foreign_code_reads_the_owner_the_mode_and_prot() {
+    fn foreign_code_reads_who_answers_for_the_mount() {
+        for (global, path) in [
+            ("OFF_SB_MAGIC", ("super_block", "s_magic")),
+            ("OFF_SB_USER_NS", ("super_block", "s_user_ns")),
+            ("OFF_USER_NS_LEVEL", ("user_namespace", "level")),
+        ] {
+            assert!(
+                OFFSETS.contains(&(global, Need::Optional, &[&[path]])),
+                "{global}"
+            );
+        }
+    }
+
+    /// What the foreign-code programs read: who owns a mapped file and who
+    /// may write it, and where `prot` and `flags` are.
+    #[test]
+    fn foreign_code_reads_the_owner_the_mode_and_the_mapping() {
         for (global, member) in [("OFF_INODE_UID", "i_uid"), ("OFF_INODE_MODE", "i_mode")] {
             assert!(
                 OFFSETS.contains(&(global, Need::Optional, &[&[("inode", member)]])),
                 "{global}"
             );
         }
+        for (global, name, at) in [
+            ("ARG_SEC_MMAP_FILE_PROT", "prot", &[1][..]),
+            ("ARG_SEC_MMAP_FILE_FLAGS", "flags", &[2]),
+        ] {
+            let row = (global, "security_mmap_file", ArgSel::Named(name), at);
+            assert!(LSM_ARGS.contains(&row), "{global}");
+        }
         assert!(LSM_ARGS.contains(&(
-            "ARG_SEC_MMAP_FILE_PROT",
-            "security_mmap_file",
-            ArgSel::Named("prot"),
-            &[1]
+            "ARG_MMAP_FILE_FLAGS",
+            "bpf_lsm_mmap_file",
+            ArgSel::Named("flags"),
+            &[3]
         )));
     }
 

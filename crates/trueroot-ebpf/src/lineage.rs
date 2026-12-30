@@ -31,7 +31,7 @@ pub const ORPHAN_TRACKED: u32 = tags::AGENT
     | tags::HANDOFF;
 
 /// `BPF_LOCAL_STORAGE_GET_F_CREATE`.
-const F_CREATE: u64 = 1;
+pub const F_CREATE: u64 = 1;
 
 pub const EMPTY: TaskLineage = TaskLineage {
     tags: 0,

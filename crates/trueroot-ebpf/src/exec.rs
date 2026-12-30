@@ -1,12 +1,20 @@
-//! Exec: `fentry/security_bprm_check` records each binary-handler round in
-//! `EXEC_SCRATCH`; `tp_btf/sched_process_exec` computes the new lineage and
-//! emits `RawExec`.
+//! Exec: two programs on `security_bprm_check` record each binary-handler
+//! round in `EXEC_SCRATCH`; `tp_btf/sched_process_exec` computes the new
+//! lineage and emits `RawExec`.
 //!
 //! **Rounds.** `security_bprm_check` runs once per `search_binary_handler`
 //! round: round 0 is the file passed to execve (`bprm->interp ==
 //! bprm->filename`, the same pointer, until an interpreter round replaces
 //! `interp`); each `#!` or binfmt_misc round adds one. Round 0 also keeps
 //! `bprm->argc` as `argc0`.
+//!
+//! **Two writers.** The kernel does not run a tracing program on a CPU where
+//! that program is already running, and once the exec has succeeded nothing
+//! leads from it to the script file any more. So [`note_round`] runs in
+//! `trueroot_bprm` and again in the `exec_target` program on the same hook
+//! (`hooks.rs`), and writes the same row both times. The second one is an
+//! LSM program at T2, which the kernel does not skip (Linux 6.1.54 on);
+//! below T2 it is an fentry program, skipped independently of the first.
 //!
 //! **The command as typed.** After interpreter rounds argv is
 //! `[interp, (i_arg), ..., filename, user args...]` (context RULING 2):
@@ -34,35 +42,57 @@
 //! `EXEC_SCRATCH` row, so a row still there when `bprm_execve` returns 0
 //! is an exec it did not run for, and `on_recover` does its work then:
 //! the same task, before it returns to user space.
+//!
+//! **Tags before both.** The kernel can skip both for the same exec. It does
+//! not skip an LSM program (Linux 6.1.54 on), so at T2 [`on_committed`]
+//! computes the lineage first, on `bprm_committed_creds`: the exec can no
+//! longer fail back into the old program, and no instruction of the new one
+//! has run. It writes the lineage and nothing else. The program that records
+//! the exec then starts from the lineage before the exec, which
+//! `on_committed` kept, and comes to the same result, now with its event and
+//! its counts. If neither runs, the lineage stays and the exec is a counted
+//! loss of its event only.
+//!
+//! What `on_committed` needs from the rounds it finds in the task's storage
+//! ([`EarlyExec`]), and the room to work in a row of `EXEC_WORK` that is the
+//! task's for that one run. Without either it cannot tell the tags, and takes
+//! the program for an agent ([`presume_agent`]) until one of the two programs
+//! that record the exec gives it its own.
+//!
+//! While a daemon starts over another one the programs of both are attached,
+//! so each runs twice for an exec, on the same maps. The second
+//! `on_committed` finds its work done ([`tagged`]).
 
 use aya_ebpf::{
     bindings::task_struct,
     helpers::generated::{
         bpf_get_current_task_btf, bpf_probe_read_kernel_str, bpf_probe_read_user,
+        bpf_task_storage_delete, bpf_task_storage_get,
     },
-    programs::{BtfTracePointContext, FEntryContext, FExitContext},
+    programs::{BtfTracePointContext, FExitContext},
 };
 use trueroot_common::{
     CatalogueEntry, ExecScratch, InodeKey, KIND_EXEC, KIND_LAUNCH_GUARD, RawExec, RawLaunchGuard,
-    config_idx, drop_idx, guard_flag, match_kind, tags, xcount,
+    TaskLineage, config_idx, drop_idx, guard_flag, match_kind, tags, xcount,
 };
 
-use core::ptr::write_bytes;
+use core::ptr::{null, null_mut, write_bytes};
 
 use crate::ancestry::{ancestry, web_unit};
 use crate::argv::{
-    ArgvWork, ExecVars, argv_token, gate_token, read_args, set_arg_key, set_basename_key,
+    ArgvWork, ExecVars, Junk, argv_token, gate_token, read_args, set_arg_key, set_basename_key,
     set_flag_key, set_gate_key, vr, vw,
 };
 use crate::events::{count_drop, count_x, current_pid, fill_header, reserve, reserve_alert};
-use crate::lineage::{is_empty, lineage_get, lineage_store, mirror, orphan_check};
+use crate::lineage::{EMPTY, F_CREATE, is_empty, lineage_get, lineage_store, mirror, orphan_check};
 use crate::maps::{
-    ARGV_WORK, CATALOGUE_ARGV, CATALOGUE_INODE, EXEC_SCRATCH, RECOVER_WORK, UNSAFE_FLAGS,
+    ARGV_WORK, CATALOGUE_ARGV, CATALOGUE_INODE, EXEC_EARLY, EXEC_SCRATCH, EXEC_WORK,
+    LINEAGE_BY_TGID, RECOVER_WORK, TASK_LINEAGE, UNSAFE_FLAGS,
 };
 use crate::offsets::{
-    NO_INODE, OFF_BPRM_ARGC, OFF_BPRM_FILE, OFF_BPRM_FILENAME, OFF_BPRM_INTERP, OFF_DENTRY_NAME,
-    OFF_FILE_DENTRY, OFF_MM_ARG_END, OFF_MM_ARG_START, OFF_TASK_MM, file_inode_key, login_of,
-    process_start_ns, rd, tgid_of,
+    NO_INODE, OFF_BPRM_ARGC, OFF_BPRM_FILE, OFF_BPRM_FILENAME, OFF_BPRM_INTERP, OFF_BPRM_MM,
+    OFF_BPRM_P, OFF_DENTRY_NAME, OFF_FILE_DENTRY, OFF_MM_ARG_END, OFF_MM_ARG_START, OFF_TASK_MM,
+    exec_count, file_inode_key, login_of, process_start_ns, rd, tgid_of,
 };
 
 /// Longest `base` honoured: three nested interpreter rounds with an
@@ -71,32 +101,270 @@ const MAX_BASE: u32 = 4;
 const ARGS_LEN: u64 = 512;
 const PATH_LEN: u32 = 256;
 
-/// # Safety
-/// Must be called from the `security_bprm_check` fentry program.
-#[inline(always)]
-pub unsafe fn on_bprm(ctx: &FEntryContext) {
-    let bprm: u64 = ctx.arg(0);
+/// Notes the binary-handler round `bprm` is in. Two programs run it for each
+/// round, so a second run must leave the row as it is.
+///
+/// Not inlined: in the `exec_target` program the row would take the policy
+/// walk's frame past the verifier's 512-byte stack limit.
+#[inline(never)]
+pub fn note_round(bprm: u64) {
     let key = file_inode_key(rd::<u64>(bprm, &OFF_BPRM_FILE).unwrap_or(0));
     if key == NO_INODE {
         return;
     }
     let pid = current_pid();
-    let interp = rd::<u64>(bprm, &OFF_BPRM_INTERP).unwrap_or(0);
-    let filename = rd::<u64>(bprm, &OFF_BPRM_FILENAME).unwrap_or(1);
-    if interp == filename {
-        let argc = rd::<i32>(bprm, &OFF_BPRM_ARGC).unwrap_or(0);
-        let s = ExecScratch {
-            first: key,
-            last: key,
-            rounds: 1,
-            argc0: if argc > 0 { argc as u32 } else { 0 },
-        };
-        let _ = EXEC_SCRATCH.insert(&pid, &s, 0);
+    if is_first_round(bprm) {
+        let _ = EXEC_SCRATCH.insert(&pid, &first_round(bprm, key), 0);
     } else if let Some(s) = EXEC_SCRATCH.get_ptr_mut(&pid) {
         // SAFETY: a valid map value pointer.
         unsafe {
             (*s).last = key;
-            (*s).rounds += 1;
+            (*s).rounds = 2;
+        }
+    }
+}
+
+#[inline(always)]
+fn is_first_round(bprm: u64) -> bool {
+    let interp = rd::<u64>(bprm, &OFF_BPRM_INTERP).unwrap_or(0);
+    interp == rd::<u64>(bprm, &OFF_BPRM_FILENAME).unwrap_or(1)
+}
+
+#[inline(always)]
+fn first_round(bprm: u64, key: InodeKey) -> ExecScratch {
+    let argc = rd::<i32>(bprm, &OFF_BPRM_ARGC).unwrap_or(0);
+    ExecScratch {
+        first: key,
+        last: key,
+        rounds: 1,
+        argc0: if argc > 0 { argc as u32 } else { 0 },
+    }
+}
+
+/// [`EarlyExec::stage`]: the binary-handler rounds are noted.
+const ROUNDS_NOTED: u32 = 1;
+
+/// [`EarlyExec::stage`] once [`on_committed`] has written the lineage of the
+/// exec that `task` is in or has made last: no other exec of it within 2^30
+/// has the same. So the tags of an earlier exec are not taken for this one's.
+/// The notes of one that failed can be: they carry no count, and an exec that
+/// nothing noted goes by them if it ends in the same file.
+#[inline(always)]
+fn tagged(task: *mut task_struct) -> u32 {
+    (exec_count(task as u64) as u32) << 2 | 2
+}
+
+/// One exec of a task, from its first round to the program that records it.
+/// Every thread that execs has one until it ends, and the kernel allocates
+/// it: kept small, with [`ArgvWork`] elsewhere.
+#[repr(C)]
+pub struct EarlyExec {
+    round: ExecScratch,
+    stage: u32,
+    /// The task had a lineage before the exec, `prev`.
+    had: u32,
+    prev: TaskLineage,
+    /// The lineage [`on_committed`] wrote.
+    wrote: TaskLineage,
+}
+
+// With the kernel's own 80 bytes or less it fits in an object of 256.
+const _: () = assert!(size_of::<EarlyExec>() == 176);
+
+/// The current task's [`EXEC_EARLY`] value, or null.
+#[inline(always)]
+unsafe fn early_of(task: *mut task_struct, flags: u64) -> *mut EarlyExec {
+    // SAFETY: the caller's `task` is a trusted task pointer.
+    unsafe { bpf_task_storage_get(EXEC_EARLY.as_ptr(), task, null_mut(), flags) }.cast()
+}
+
+/// [`note_round`] for [`on_committed`]. The first round starts the state
+/// again, so nothing of an exec that failed is left in it. Only an LSM
+/// program may call this: a round that is not noted leaves the state of the
+/// round before. A task that gets no state, for want of memory, is one that
+/// `on_committed` finds none for. Not inlined, for the reason given there.
+#[inline(never)]
+pub fn note_early(bprm: u64) {
+    let key = file_inode_key(rd::<u64>(bprm, &OFF_BPRM_FILE).unwrap_or(0));
+    let first = is_first_round(bprm);
+    // SAFETY: the current task is trusted; a non-null result is its value.
+    unsafe {
+        let task = bpf_get_current_task_btf();
+        if first {
+            // Presumed for an exec before this one, which nothing recorded:
+            // what the task then ran may have been an agent, so it stays one.
+            if let Some(l) = lineage_get(task)
+                && (*l).tags & tags::PRESUMED != 0
+            {
+                (*l).tags &= !tags::PRESUMED;
+                // `l` may be the task's storage; the row has the mark too.
+                if let Some(row) = LINEAGE_BY_TGID.get_ptr_mut(&tgid_of(task as u64)) {
+                    (*row).tags &= !tags::PRESUMED;
+                }
+            }
+        }
+        let e = early_of(task, if first { F_CREATE } else { 0 });
+        if e.is_null() {
+            return;
+        }
+        if first {
+            (*e).round = first_round(bprm, key);
+            (*e).stage = ROUNDS_NOTED;
+        } else {
+            (*e).round.last = key;
+            (*e).round.rounds = 2;
+        }
+    }
+}
+
+/// Gives the current task the lineage of the program it is about to run.
+///
+/// # Safety
+/// Must be called from an LSM program on `bprm_committed_creds`, with its
+/// argument.
+#[inline(always)]
+pub unsafe fn on_committed(bprm: u64) {
+    // SAFETY: per the function contract; the current task is trusted.
+    unsafe {
+        let task = bpf_get_current_task_btf();
+        if !tag_early(task, bprm) {
+            presume_agent(task);
+        }
+    }
+}
+
+/// [`on_committed`]; false if the tags cannot be told.
+///
+/// The work area is a row of `EXEC_WORK` under the task's pid, which no other
+/// living task has. So a run that preempts this one takes another row, and
+/// this one goes on with its own. The same run removes the row at its end; a
+/// BPF program always comes to its end.
+#[inline(always)]
+unsafe fn tag_early(task: *mut task_struct, bprm: u64) -> bool {
+    // SAFETY: `task` is the current one, `e` its own value and `w` its own
+    // row. The junk is only written to: a run that preempts this one may use
+    // it too. What the row starts with is what some exec left in the CPU's
+    // work value; that is also what `on_exec` starts with.
+    unsafe {
+        let e = early_of(task, 0);
+        let key = file_inode_key(rd::<u64>(bprm, &OFF_BPRM_FILE).unwrap_or(0));
+        if e.is_null() || key == NO_INODE || (*e).round.last != key {
+            return false;
+        }
+        // While a daemon takes over from one before it, the programs of both
+        // are attached. The first of them has done it for the second.
+        let tagged = tagged(task);
+        if (*e).stage == tagged {
+            return true;
+        }
+        if (*e).stage != ROUNDS_NOTED {
+            return false;
+        }
+        let Some(cpu) = ARGV_WORK.get_ptr_mut(0) else {
+            return false;
+        };
+        let pid = current_pid();
+        if EXEC_WORK.insert(&pid, &(*cpu).w, 0).is_err() {
+            return false;
+        }
+        let Some(w) = EXEC_WORK.get_ptr_mut(&pid) else {
+            return false;
+        };
+        match lineage_get(task) {
+            Some(p) => {
+                (*e).prev = *p;
+                (*e).had = 1;
+            }
+            None => {
+                (*e).prev = (*w).zero;
+                (*e).had = 0;
+            }
+        }
+        record::<true>(
+            task,
+            0,
+            &raw const (*e).round,
+            bprm,
+            w,
+            &raw mut (*cpu).junk,
+        );
+        (*e).wrote = (*w).l;
+        (*e).stage = tagged;
+        let _ = EXEC_WORK.remove(&pid);
+        true
+    }
+}
+
+/// The safe side for an exec whose tags cannot be told before it runs: it is
+/// an agent's. [`before_early`] takes that back in a program that records the
+/// exec. No memory is needed for it: where the task's storage has none, the
+/// row in `LINEAGE_BY_TGID` counts, and that map has its memory from the
+/// start.
+#[inline(always)]
+unsafe fn presume_agent(task: *mut task_struct) {
+    count_drop(drop_idx::SCRATCH_MISS);
+    // SAFETY: the caller's `task` is trusted; a lineage pointer is valid for
+    // the program run.
+    unsafe {
+        let mut l = lineage_get(task).map_or(EMPTY, |p| *p);
+        if l.tags & tags::AGENT != 0 {
+            return;
+        }
+        l.tags |= tags::AGENT | tags::PRESUMED;
+        let tgid = tgid_of(task as u64);
+        if l.agent_session.root_tgid == 0 {
+            l.agent_session.root_tgid = tgid;
+            l.agent_session.root_start_ns = process_start_ns(task as u64);
+        }
+        lineage_store(task, &l);
+        mirror(tgid, &l);
+    }
+}
+
+/// Puts the lineage before this exec back into `w` if what `w` has is what
+/// [`on_committed`] wrote. Anything else came after it and stays.
+#[inline(always)]
+unsafe fn before_early(task: *mut task_struct, w: *mut ArgvWork) {
+    // SAFETY: the caller's `task` is trusted and `w` valid; both lineages
+    // are 8 aligned words.
+    unsafe {
+        let l = &raw mut (*w).l;
+        let e = early_of(task, 0);
+        let mut stage = 0;
+        if !e.is_null() {
+            stage = (*e).stage;
+            // It has served, also for the recorder of a second daemon. The
+            // value stays for the task's next exec: freed here it would wait
+            // for a grace period, and a loop of execs, which any user can
+            // start, would fill the memory with such values.
+            (*e).stage = 0;
+        }
+        if (*l).tags & tags::PRESUMED != 0 {
+            (*l).tags &= !(tags::AGENT | tags::PRESUMED);
+            if (*l).child_tags & tags::AGENT == 0 {
+                (*l).agent_session = (*w).zero.agent_session;
+            }
+            if is_empty(&*l) {
+                // It had none, and has none again until it is stored.
+                bpf_task_storage_delete(TASK_LINEAGE.as_ptr(), task);
+                let _ = LINEAGE_BY_TGID.remove(&tgid_of(task as u64));
+                vw(&raw mut (*w).v.had, 0);
+            }
+            return;
+        }
+        if e.is_null() {
+            return;
+        }
+        let (now, early) = (l.cast_const(), &raw const (*e).wrote);
+        let mut differs = 0;
+        let mut k = 0;
+        while k < size_of::<TaskLineage>() / 8 {
+            differs |= vr(now.cast::<u64>().add(k)) ^ vr(early.cast::<u64>().add(k));
+            k += 1;
+        }
+        if stage == tagged(task) && differs == 0 {
+            (*w).l = (*e).prev;
+            vw(&raw mut (*w).v.had, (*e).had);
         }
     }
 }
@@ -224,15 +492,43 @@ unsafe fn unsafe_flag(w: *mut ArgvWork, have: u32) -> bool {
 /// Must be called from the `sched_process_exec` BTF tracepoint.
 #[inline(always)]
 pub unsafe fn on_exec(ctx: &BtfTracePointContext) {
-    let Some(w) = ARGV_WORK.get_ptr_mut(0) else {
+    let Some(c) = ARGV_WORK.get_ptr_mut(0) else {
         return;
     };
-    // SAFETY: the tracepoint's arguments; `w` is this CPU's work value.
-    unsafe { record(ctx.arg(0), ctx.arg::<u64>(1) as u32, ctx.arg(2), w) };
+    // SAFETY: the tracepoint's arguments; `c` is this CPU's work value.
+    unsafe {
+        let (w, junk) = (&raw mut (*c).w, &raw mut (*c).junk);
+        let old_pid = ctx.arg::<u64>(1) as u32;
+        record::<false>(ctx.arg(0), old_pid, null(), ctx.arg(2), w, junk);
+    }
     // After another thread's exec the task has the leader's pid. A row the
     // leader left there (its own exec failed) is not this exec's, and
     // `on_recover` must not take it for one.
     let _ = EXEC_SCRATCH.remove(&current_pid());
+}
+
+/// Whether the `bprm_execve` with one parameter that has just returned ran a
+/// program. It returns 0 to `execveat` with `AT_EXECVE_CHECK` too (Linux
+/// 6.14), which only asks whether the kernel would run the file. An exec
+/// takes `mm` out of the bprm; that question leaves it there.
+///
+/// An `mm` that cannot be read is no exec, and `SCRATCH_MISS` says so. Only
+/// the count and the recovery hang on this: [`on_exec`] and [`on_committed`]
+/// give the tags whatever it says. A kernel without the field in its BTF
+/// gets neither program: the loader counts on `begin_new_exec`, which that
+/// question does not reach, and has a line in `reasons`.
+#[inline(always)]
+pub fn ran_a_program(ctx: &FExitContext) -> bool {
+    if ctx.arg::<i32>(1) != 0 {
+        return false;
+    }
+    match rd::<u64>(ctx.arg(0), &OFF_BPRM_MM) {
+        Some(mm) => mm == 0,
+        None => {
+            count_drop(drop_idx::SCRATCH_MISS);
+            false
+        }
+    }
 }
 
 /// Records the exec that has just succeeded if [`on_exec`] did not run for
@@ -240,8 +536,8 @@ pub unsafe fn on_exec(ctx: &BtfTracePointContext) {
 /// pid it had before, so it is not found here and stays a counted loss.
 ///
 /// # Safety
-/// Must be called from the fexit of a `bprm_execve` with one parameter,
-/// when it returned 0.
+/// Must be called from the fexit of a `bprm_execve` with one parameter, if
+/// [`ran_a_program`].
 #[inline(always)]
 pub unsafe fn on_recover(ctx: &FExitContext) {
     let pid = current_pid();
@@ -254,22 +550,27 @@ pub unsafe fn on_recover(ctx: &FExitContext) {
     if last != file_inode_key(rd::<u64>(bprm, &OFF_BPRM_FILE).unwrap_or(0)) {
         return;
     }
-    let Some(w) = RECOVER_WORK.get_ptr_mut(0) else {
+    let Some(c) = RECOVER_WORK.get_ptr_mut(0) else {
         return;
     };
     count_x(xcount::EXEC_RECOVERED);
     // SAFETY: the current task as a trusted pointer; `bprm` is freed only
-    // after `bprm_execve` has returned to its caller; `w` is this CPU's
+    // after `bprm_execve` has returned to its caller; `c` is this CPU's
     // work value, which no other program uses.
-    unsafe { record(bpf_get_current_task_btf(), pid, bprm, w) };
+    unsafe {
+        let (w, junk) = (&raw mut (*c).w.w, &raw mut (*c).w.junk);
+        record::<false>(bpf_get_current_task_btf(), pid, null(), bprm, w, junk);
+    }
 }
 
 /// The new lineage and the `RawExec` of `task`, which has just executed
-/// `bprm`; `old_pid` is the pid that ran the bprm rounds.
+/// `bprm`; `old_pid` is the pid that ran the bprm rounds. `EARLY`: it is
+/// [`on_committed`] that asks, which writes the lineage only and has the
+/// rounds in `early`.
 ///
 /// # Safety
-/// `task` must be a trusted task pointer and `w` this CPU's value of a work
-/// map that only the calling program uses.
+/// `task` must be a trusted task pointer, `w` a map value that only this
+/// program run uses, `junk` in a map value, and `early` too if `EARLY`.
 ///
 /// The body runs in phases. Each phase leaves its results in `w.v` /
 /// `w.l` (map memory, volatile) and the next reads them back, so the
@@ -278,9 +579,15 @@ pub unsafe fn on_recover(ctx: &FExitContext) {
 /// failed read doubled the paths through the rest of the program, and the
 /// first Task 9 build hit the 1M-instruction limit.
 #[inline(always)]
-unsafe fn record(task: *mut task_struct, old_pid: u32, bprm: u64, w: *mut ArgvWork) {
+unsafe fn record<const EARLY: bool>(
+    task: *mut task_struct,
+    old_pid: u32,
+    early: *const ExecScratch,
+    bprm: u64,
+    w: *mut ArgvWork,
+    junk: *mut Junk,
+) {
     let t = task as u64;
-    crate::foreign::on_exec(t);
 
     // SAFETY: `w` is this CPU's work value; every access below stays
     // inside it, and every `v` field is read only with `vr`.
@@ -288,7 +595,8 @@ unsafe fn record(task: *mut task_struct, old_pid: u32, bprm: u64, w: *mut ArgvWo
         let v = &raw mut (*w).v;
         write_bytes(v.cast::<u8>(), 0, size_of::<ExecVars>());
 
-        // Phase 1: the lineage before this exec, and the bprm rounds.
+        // Phase 1: the lineage before this exec, the file now running, and
+        // the bprm rounds.
         // SAFETY: the caller's `task` is a trusted task pointer.
         match lineage_get(task) {
             Some(p) => {
@@ -297,20 +605,9 @@ unsafe fn record(task: *mut task_struct, old_pid: u32, bprm: u64, w: *mut ArgvWo
             }
             None => (*w).l = (*w).zero,
         }
-        // The scratch is keyed by the pid that ran the bprm rounds: a
-        // non-leader thread's exec takes the leader's pid in de_thread.
-        match EXEC_SCRATCH.get(&old_pid).copied() {
-            Some(s) => {
-                let _ = EXEC_SCRATCH.remove(&old_pid);
-                vw(&raw mut (*v).rounds, s.rounds);
-                vw(&raw mut (*v).argc0, s.argc0);
-                vw(&raw mut (*v).first.dev, s.first.dev);
-                vw(&raw mut (*v).first.ino, s.first.ino);
-            }
-            None => count_drop(drop_idx::SCRATCH_MISS),
+        if !EARLY {
+            before_early(task, w);
         }
-
-        // Phase 2: file, m1 (script), m2 (exe), class, base, argv bounds.
         let file = rd::<u64>(bprm, &OFF_BPRM_FILE).unwrap_or(0);
         vw(&raw mut (*v).file, file);
         let k = file_inode_key(file);
@@ -318,6 +615,28 @@ unsafe fn record(task: *mut task_struct, old_pid: u32, bprm: u64, w: *mut ArgvWo
             vw(&raw mut (*v).exe.dev, k.dev);
             vw(&raw mut (*v).exe.ino, k.ino);
         }
+        // The scratch is keyed by the pid that ran the bprm rounds: a
+        // non-leader thread's exec takes the leader's pid in de_thread.
+        let row = if EARLY {
+            early
+        } else {
+            EXEC_SCRATCH.get_ptr(&old_pid).unwrap_or(null())
+        };
+        if !row.is_null() && (*row).last == k {
+            vw(&raw mut (*v).rounds, (*row).rounds);
+            vw(&raw mut (*v).argc0, (*row).argc0);
+            vw(&raw mut (*v).first.dev, (*row).first.dev);
+            vw(&raw mut (*v).first.ino, (*row).first.ino);
+        } else if !EARLY {
+            // A row that does not end with the file now running lacks a
+            // round, or is left from an exec that failed.
+            count_drop(drop_idx::SCRATCH_MISS);
+        }
+        if !EARLY {
+            let _ = EXEC_SCRATCH.remove(&old_pid);
+        }
+
+        // Phase 2: m1 (script), m2 (exe), class, base, argv bounds.
         let rounds = vr(&raw const (*v).rounds);
         let first = InodeKey {
             dev: vr(&raw const (*v).first.dev),
@@ -359,25 +678,32 @@ unsafe fn record(task: *mut task_struct, old_pid: u32, bprm: u64, w: *mut ArgvWo
             let b = argc - argc0;
             vw(&raw mut (*v).base, if b > MAX_BASE { MAX_BASE } else { b });
         }
-        let mm = rd::<u64>(t, &OFF_TASK_MM).unwrap_or(0);
-        vw(
-            &raw mut (*v).arg_start,
-            rd::<u64>(mm, &OFF_MM_ARG_START).unwrap_or(0),
-        );
-        vw(
-            &raw mut (*v).arg_end,
-            rd::<u64>(mm, &OFF_MM_ARG_END).unwrap_or(0),
-        );
+        // The kernel sets the bounds in the `mm` only after `on_committed`.
+        // The arguments are there already, from `bprm->p` on, and the walk
+        // ends at the last of `argc`.
+        let (start, end) = if EARLY {
+            (rd::<u64>(bprm, &OFF_BPRM_P).unwrap_or(0), u64::MAX)
+        } else {
+            let mm = rd::<u64>(t, &OFF_TASK_MM).unwrap_or(0);
+            (
+                rd::<u64>(mm, &OFF_MM_ARG_START).unwrap_or(0),
+                rd::<u64>(mm, &OFF_MM_ARG_END).unwrap_or(0),
+            )
+        };
+        vw(&raw mut (*v).arg_start, start);
+        vw(&raw mut (*v).arg_end, end);
 
         // Phase 3: argv. A walk that stopped short may have missed an
         // unsafe flag, the token or the gate: counted, never silent.
-        if read_args(
+        let cut = read_args(
             w,
+            junk,
             vr(&raw const (*v).arg_start),
             vr(&raw const (*v).arg_end),
             vr(&raw const (*v).base),
             vr(&raw const (*v).argc),
-        ) {
+        );
+        if cut && !EARLY {
             count_drop(drop_idx::ARGV_TRUNCATED);
         }
 
@@ -419,7 +745,8 @@ unsafe fn record(task: *mut task_struct, old_pid: u32, bprm: u64, w: *mut ArgvWo
         // Phase 6: tags, child_tags with gate rows, unsafe launch, and the
         // launch guard's exec-time record when the guard is not armed
         // (KW1-c: audit only, from the argv window read above).
-        if crate::maps::config(config_idx::GUARD_ARMED) == 0
+        if !EARLY
+            && crate::maps::config(config_idx::GUARD_ARMED) == 0
             && let Some((cfg, sel)) = crate::guard::launch_cfg()
         {
             vw(&raw mut (*v).guard_on, 1);
@@ -482,7 +809,15 @@ unsafe fn record(task: *mut task_struct, old_pid: u32, bprm: u64, w: *mut ArgvWo
         if vr(&raw const (*v).had) != 0 || !is_empty(&*l) {
             // After de_thread the exec'ing task leads its group.
             lineage_store(task, &*l);
-            mirror(tgid, &*l);
+            if EARLY {
+                let _ = LINEAGE_BY_TGID.insert(&tgid, &*l, 0);
+            } else {
+                mirror(tgid, &*l);
+                crate::foreign::on_exec(t, tgid, vr(&raw const (*v).had) != 0);
+            }
+        }
+        if EARLY {
+            return;
         }
 
         // Phase 8: the event.

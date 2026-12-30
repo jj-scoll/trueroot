@@ -3,15 +3,18 @@
 
 use std::ffi::CString;
 use std::fs;
+use std::io::{self, Read};
 use std::os::fd::{AsRawFd, BorrowedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
+use std::time::Duration;
 
 use trueroot_common::fsid::{
-    BCACHEFS_SUPER_MAGIC, BTRFS_SUPER_MAGIC, Mounts, encode_kernel_dev, fs_magic, inode_key_for,
-    inode_key_is_unique, kernel_dev_for, parse_mountinfo_dev, statx, statx_fd,
+    BCACHEFS_SUPER_MAGIC, BTRFS_SUPER_MAGIC, Mounts, ReadLimit, encode_kernel_dev, find_kernel_dev,
+    fs_magic, inode_key_for, inode_key_is_unique, kernel_dev_for, parse_mountinfo_dev, statx,
+    statx_fd,
 };
 
 #[test]
@@ -237,4 +240,94 @@ fn an_open_file_is_known_without_its_server() {
         WAITED => panic!("it waited for the server"),
         other => panic!("not opened, or no inode or mount id ({other})"),
     }
+}
+
+/// A table that must not be read further than `left`.
+struct Table<R> {
+    text: R,
+    left: usize,
+}
+
+impl<R: Read> Read for Table<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.text.read(buf)?;
+        self.left = self.left.checked_sub(n).expect("read on past the limit");
+        Ok(n)
+    }
+}
+
+const MIB: usize = 1 << 20;
+const HOUR: Duration = Duration::from_secs(3600);
+
+fn limit(bytes: usize) -> ReadLimit {
+    ReadLimit {
+        bytes: bytes as u64,
+        time: HOUR,
+    }
+}
+
+/// The device of a mount is found whatever the lines before it are like: a
+/// long one, one that is no mount, one with a name that is not UTF-8.
+#[test]
+fn find_kernel_dev_reads_field_3_of_the_mount() {
+    let mut text = b"35 1 8:3 / /".to_vec();
+    text.extend(vec![b'a'; 3 * MIB]);
+    text.extend(b" rw - ext4 /dev/sda3 rw\nnot a mount\n\n");
+    text.extend(b"36 35 0:31 / /\xff\\01237 rw - btrfs /dev/vda3 rw\n");
+    text.extend(b"2147483647 2147483647 4095:1048575 / /last rw - ext4 x rw");
+    let find = |id| find_kernel_dev(&text[..], id, &mut limit(4 * MIB)).ok();
+    assert_eq!(find(35), Some(encode_kernel_dev(8, 3)));
+    assert_eq!(find(36), Some(31));
+    assert_eq!(
+        find(2_147_483_647),
+        Some(encode_kernel_dev(4095, 1_048_575))
+    );
+    assert_eq!(find(37), None);
+    let cut = |text: &[u8]| find_kernel_dev(text, 36, &mut limit(MIB)).ok();
+    assert_eq!(cut(b"36 35 0:3"), Some(3), "the end of the table");
+    assert_eq!(cut(b"36 35 garbage / /\n"), None);
+}
+
+/// Nothing after the mount is read, however much there is.
+#[test]
+fn find_kernel_dev_stops_at_the_mount() {
+    let text = b"36 35 0:31 / / rw - btrfs /dev/vda3 rw\n".chain(io::repeat(b'a'));
+    let table = Table { text, left: MIB };
+    let mut left = limit(8 * MIB);
+    assert_eq!(find_kernel_dev(table, 36, &mut left).ok(), Some(31));
+    assert!(left.bytes >= 7 * MIB as u64 && left.time < HOUR, "{left:?}");
+}
+
+/// One endless line, and endless short ones: no more is read than allowed,
+/// and what was read is no longer there for the next table. The second limit
+/// is not a whole number of 64 KiB pieces.
+#[test]
+fn find_kernel_dev_reads_no_more_than_it_may() {
+    for (byte, most) in [
+        (b'a', 2 * MIB),
+        (b'\n', 2 * MIB),
+        (b'a', 100_000),
+        (b'\n', 100_000),
+    ] {
+        let text = io::repeat(byte);
+        let mut left = limit(most);
+        let table = Table { text, left: most };
+        assert!(find_kernel_dev(table, 36, &mut left).is_err());
+        assert_eq!(left.bytes, 0);
+        let table = Table {
+            text: &b"36 35 0:31 / / rw\n"[..],
+            left: 0,
+        };
+        assert!(find_kernel_dev(table, 36, &mut left).is_err());
+    }
+    let mut left = ReadLimit {
+        bytes: u64::MAX,
+        time: Duration::from_millis(10),
+    };
+    let table = Table {
+        text: io::repeat(b'a'),
+        left: 512 * MIB,
+    };
+    assert!(find_kernel_dev(table, 36, &mut left).is_err());
+    assert_eq!(left.time, Duration::ZERO);
 }

@@ -114,6 +114,9 @@ struct Node {
     /// Of a process that no record names, that is not known.
     asked: bool,
     failed: bool,
+    /// The kernel knows it since this start: seeding gave it its lineage, or
+    /// it was forked meanwhile by one it gave it to.
+    first: bool,
 }
 
 /// How often the record is read again at once because it names a parent whose
@@ -134,6 +137,7 @@ impl Node {
             held: None,
             asked: false,
             failed: false,
+            first: false,
         }
     }
 
@@ -172,7 +176,8 @@ struct Tree<'a, W> {
     fixups: u64,
 }
 
-/// Seeds every process of `world` (see the module docs of [`super`]).
+/// Seeds every process of `world` (see the module docs of [`super`]). Also
+/// returns those the kernel had nothing for before this start.
 ///
 /// A child the kernel gave nothing is on record before the kernel looks its
 /// parent up ([`World::forks`]). So once a process holds its lineage, every
@@ -188,7 +193,7 @@ pub(super) fn seed(
     resolved: &ResolvedCatalogue,
     npt: u64,
     limit: Limit,
-) -> io::Result<SeedStats> {
+) -> io::Result<(SeedStats, BTreeSet<Id>)> {
     let mut t = Tree {
         world,
         resolved,
@@ -238,7 +243,9 @@ pub(super) fn seed(
             break (listing, true);
         }
     };
-    Ok(t.finish(&last, incomplete))
+    let first = t.nodes.iter().filter(|(_, n)| n.first);
+    let first = first.map(|(id, _)| *id).collect();
+    Ok((t.finish(&last, incomplete), first))
 }
 
 impl<W: World> Tree<'_, W> {
@@ -253,7 +260,7 @@ impl<W: World> Tree<'_, W> {
         let forks = self.forks();
         let unread = |(id, n): (&Id, &Node)| match &n.image {
             Image::Unread => Some(*id),
-            Image::Read(p) if p.exe_path.is_empty() => Some(*id),
+            Image::Read(p) if p.unread => Some(*id),
             _ => None,
         };
         let ids: Vec<Id> = self.nodes.iter().filter_map(unread).collect();
@@ -415,6 +422,7 @@ impl<W: World> Tree<'_, W> {
 
     fn give(&mut self, id: Id, n: &mut Node, quick: bool) -> bool {
         let parent = n.parent.and_then(|p| self.nodes.get(&p));
+        n.first |= n.recorded && parent.is_some_and(|p| p.first);
         let inherited = parent
             .and_then(|p| p.gives.as_ref())
             .map(|g| inherit(id, g));
@@ -432,6 +440,7 @@ impl<W: World> Tree<'_, W> {
         // one that was listed in the instant before its fork was on record:
         // it can get a tag its parent has only from a later exec.
         let from = parent.and_then(|p| if n.recorded { &p.gives } else { &p.rec }.clone());
+        let new_parent = parent.is_some_and(|p| p.first);
         if !quick && matches!(n.image, Image::Unread) {
             self.look(id, n);
         }
@@ -460,6 +469,9 @@ impl<W: World> Tree<'_, W> {
         match put {
             Put::Written => {
                 wrote = true;
+                // One that the kernel knew the parent of was forked while no
+                // program ran. It has the code its parent had by then.
+                n.first = new_parent || !n.parent.is_some_and(|p| self.world.holds(p));
                 base = Some(want.clone());
             }
             Put::Exists(k) => {
@@ -530,11 +542,17 @@ impl<W: World> Tree<'_, W> {
     fn finish(self, last: &Listing, incomplete: bool) -> SeedStats {
         let cut = cut_off(&self.nodes);
         let live = || last.procs.iter().filter_map(|(id, _)| self.nodes.get(id));
+        let unread = || {
+            live().filter_map(|n| match &n.image {
+                Image::Read(p) if p.unread => Some(p),
+                _ => None,
+            })
+        };
         let gaps = SeedGaps {
-            unreadable: last.unreadable.len() as u64
-                + live()
-                    .filter(|n| matches!(&n.image, Image::Read(p) if p.exe_path.is_empty()))
-                    .count() as u64,
+            unreadable: last.unreadable.len() as u64 + unread().count() as u64,
+            assumed: unread()
+                .filter(|p| p.args_withheld && p.exe.is_some())
+                .count() as u64,
             unresolved: last
                 .procs
                 .iter()

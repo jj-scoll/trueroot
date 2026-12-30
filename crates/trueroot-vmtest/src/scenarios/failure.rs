@@ -11,14 +11,16 @@ use std::thread::{self, JoinHandle, sleep};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
+use jiff::{ToSpan, civil::Date};
 use trueroot::heartbeat;
 use trueroot::loader::pinned_link_id;
 use trueroot_events::{CoverageStatus, Tamper};
 
 use super::Scenario;
 use super::coverage::{coverage, is_coverage};
+use super::ecs::{Owner, beating, status_cli, wait_status_where};
 use super::loader::{NO_DROP_WINDOW, READY, entries, fresh, links_dir, print_log, settle};
-use super::policy::{agent_opens_canary, begin, end, rule_id};
+use super::policy::{agent_opens_canary, begin, end, remove_dir, rule_id};
 use crate::ctx::{CONFIG_PATH, Ctx, TRUEROOT_BIN, write_file};
 
 pub const SCENARIOS: &[Scenario] = &[
@@ -41,6 +43,31 @@ pub const SCENARIOS: &[Scenario] = &[
         name: "store_disk_full_keeps_running",
         distros: &[],
         run: store_disk_full_keeps_running,
+    },
+    Scenario {
+        name: "store_failed_at_start_recovers",
+        distros: &[],
+        run: store_failed_at_start_recovers,
+    },
+    Scenario {
+        name: "store_damaged_after_open_recovers",
+        distros: &[],
+        run: store_damaged_after_open_recovers,
+    },
+    Scenario {
+        name: "store_deleted_recovers",
+        distros: &[],
+        run: store_deleted_recovers,
+    },
+    Scenario {
+        name: "store_day_that_stays_stops_nothing",
+        distros: &[],
+        run: store_day_that_stays_stops_nothing,
+    },
+    Scenario {
+        name: "explain_names_a_store_full_before_the_alert",
+        distros: &[],
+        run: explain_names_a_store_full_before_the_alert,
     },
 ];
 
@@ -259,20 +286,56 @@ const LOOP_RESTARTS: u32 = 6;
 /// 25 s together.
 const LOOP_SLOWER_THAN: Duration = Duration::from_secs(20);
 
-/// Removes the unit file when dropped, which must be after its [`Unit`].
+/// Removes the unit file when dropped, which must be after its [`Unit`], and
+/// the shipped unit's slice, which has no file here.
 struct UnitFile<'a>(&'a Path);
 
 impl Drop for UnitFile<'_> {
     fn drop(&mut self) {
         let _ = fs::remove_file(self.0);
+        let _ = run("systemctl", &["stop", "trueroot.slice"]);
         let _ = run("systemctl", &["daemon-reload"]);
+    }
+}
+
+pub(super) const SHIPPED_AS: &str = "trueroot-vmtest-shipped.service";
+const SHIPPED_FILE: &str = "/run/systemd/system/trueroot-vmtest-shipped.service";
+
+/// The daemon in the shipped unit, not one word of it changed but its name.
+pub(super) struct ShippedUnit {
+    // Dropped in this order.
+    unit: Unit,
+    _file: UnitFile<'static>,
+}
+
+impl ShippedUnit {
+    /// After [`Ctx::prepare_daemon`].
+    pub(super) fn start() -> Result<Self> {
+        Unit::clear(SHIPPED_AS);
+        let path = Path::new(SHIPPED_FILE);
+        let file = UnitFile(path);
+        write_file(path, SHIPPED_UNIT)?;
+        run("systemctl", &["daemon-reload"])?;
+        let unit = Unit(SHIPPED_AS);
+        run("systemctl", &["start", SHIPPED_AS])?;
+        Ok(Self { unit, _file: file })
+    }
+
+    pub(super) fn pid(&self) -> Result<u32> {
+        let pid = self.unit.property("MainPID")?.parse()?;
+        ensure!(pid > 0, "no main process");
+        Ok(pid)
+    }
+
+    pub(super) fn journal(&self) -> String {
+        self.unit.journal()
     }
 }
 
 /// The shipped unit, with a main process that fails at once, is still being
 /// restarted after more failures than systemd's default start limit allows,
 /// more and more slowly where systemd knows `RestartSteps=` (254).
-/// `MemoryMax=` and `CPUWeight=` are in force as shipped.
+/// `MemoryMax=`, `MemoryMin=` and `OOMScoreAdjust=` are in force as shipped.
 fn crash_loop_backs_off(_ctx: &Ctx) -> Result<()> {
     let exec = SHIPPED_UNIT
         .lines()
@@ -317,17 +380,18 @@ fn crash_loop_backs_off(_ctx: &Ctx) -> Result<()> {
         sleep(Duration::from_millis(200));
     };
     let took = start.elapsed();
-    let (memory, weight) = (unit.property("MemoryMax")?, unit.property("CPUWeight")?);
+    let (memory, kept) = (unit.property("MemoryMax")?, unit.property("MemoryMin")?);
+    let adj = unit.property("OOMScoreAdjust")?;
     println!(
         "systemd {version}: {restarts} restarts in {took:?}, \
-         MemoryMax {memory}, CPUWeight {weight}"
+         MemoryMax {memory}, MemoryMin {kept}, OOMScoreAdjust {adj}"
     );
     ensure!(
         version < 254 || took > LOOP_SLOWER_THAN,
         "{restarts} restarts in only {took:?}: the delay does not grow"
     );
     ensure!(
-        memory == (1u64 << 30).to_string() && weight == "200",
+        memory == (1u64 << 30).to_string() && kept == (256u64 << 20).to_string() && adj == "-999",
         "limits not in force"
     );
     drop(unit);
@@ -675,6 +739,12 @@ fn store_disk_full_keeps_running(ctx: &Ctx) -> Result<()> {
         sleep(Duration::from_millis(100));
     };
     println!("store status: {}", status["store"]);
+    // A full disk is no damage.
+    ensure!(
+        status["store"]["set_aside"].is_null(),
+        "a file was set aside: {}",
+        status["store"]
+    );
 
     // Alive: the same daemon still beats.
     let beat = status["heartbeat_ns"].as_u64().unwrap_or(0);
@@ -700,4 +770,330 @@ fn store_disk_full_keeps_running(ctx: &Ctx) -> Result<()> {
         rule_id(&e)
     );
     end(d)
+}
+
+// ---------------------------------------------------------------------------
+// store_failed_at_start_recovers
+
+const STORE_DIR: &str = "/var/lib/trueroot/store";
+
+/// A store directory that root does not own is refused: the daemon starts,
+/// says that nothing is stored, and opens the store by itself once the owner
+/// is right. A day file that is no database any more is kept under another
+/// name, and a new one takes the events.
+fn store_failed_at_start_recovers(ctx: &Ctx) -> Result<()> {
+    // An earlier scenario can leave it at its size limit.
+    remove_dir(STORE_DIR)?;
+    // Declared before the daemon, so the daemon is gone before the restore.
+    let owner = Owner::refuse(STORE_DIR)?;
+    let mut d = begin(ctx, "", None)?;
+    exec_true(50)?;
+    let s = wait_status_where(ctx, WITHIN, "store.dropped_telemetry > 0", |s| {
+        s["store"]["dropped_telemetry"].as_u64() > Some(0)
+    })?;
+    println!("refused at start: store {}", s["store"]);
+    ensure!(s["store"]["open"] == false, "store open: {}", s["store"]);
+    let (_, text) = status_cli(ctx);
+    ensure!(
+        text.contains("store: NOT OPEN: nothing is stored"),
+        "trueroot status does not say `store: NOT OPEN`:\n{text}"
+    );
+    beating(ctx, d.pid())?;
+
+    owner.restore()?;
+    let restored = Instant::now();
+    let reopen_within = trueroot::store::REOPEN_EVERY + WITHIN;
+    // It is tried on a write: keep events flowing.
+    while ctx.status_json()?["store"]["open"] != true {
+        exec_true(5)?;
+        ensure!(
+            restored.elapsed() < reopen_within,
+            "store still closed {reopen_within:?} after root owns {STORE_DIR} again: {}",
+            ctx.status_json()?["store"]
+        );
+        sleep(Duration::from_millis(200));
+    }
+    println!("opened {:?} after the restore", restored.elapsed());
+    stores_events(ctx)?;
+    let (_, text) = status_cli(ctx);
+    ensure!(
+        !text.contains("NOT OPEN"),
+        "trueroot status still says so after the store opened:\n{text}"
+    );
+    // Not killed: that leaves the WAL, and SQLite reads the header from there.
+    let status = d.sigterm_and_wait(WITHIN)?;
+    ensure!(status.success(), "the daemon exited {status} on SIGTERM");
+    end(d)?;
+
+    let day = newest_day()?;
+    ensure!(
+        !Path::new(&format!("{day}-wal")).exists(),
+        "{day} still has its WAL after a clean stop"
+    );
+    let mut bytes = fs::read(&day).with_context(|| format!("reading {day}"))?;
+    bytes[..100].fill(0x5a);
+    fs::write(&day, &bytes)?;
+    let d = begin(ctx, "", None)?;
+    let s = ctx.status_json()?;
+    println!("corrupt at start: store {}", s["store"]);
+    ensure!(s["store"]["open"] == true, "store not open: {}", s["store"]);
+    let kept = s["store"]["set_aside"]
+        .as_str()
+        .context("status.json does not name the kept file")?
+        .to_owned();
+    ensure!(
+        kept.starts_with(&format!("{day}.corrupt-")),
+        "{day} is kept as {kept}"
+    );
+    ensure!(fs::read(&kept)? == bytes, "{kept} was changed");
+    let (_, text) = status_cli(ctx);
+    ensure!(text.contains(&kept), "status does not name {kept}:\n{text}");
+    stores_events(ctx)?;
+    fs::remove_file(&kept)?;
+    end(d)
+}
+
+/// The newest day file of the store.
+fn newest_day() -> Result<String> {
+    let mut days = Vec::new();
+    for e in fs::read_dir(STORE_DIR).context("listing the store")? {
+        let p = e?.path().display().to_string();
+        if p.ends_with(".db") {
+            days.push(p);
+        }
+    }
+    days.sort();
+    days.pop().context("no day file in the store")
+}
+
+/// Runs a command and waits until the store counts no loss for it and
+/// `trueroot explain` finds its exec.
+fn stores_events(ctx: &Ctx) -> Result<()> {
+    let mark = Instant::now();
+    let pid = Command::new("/bin/true")
+        .spawn()
+        .context("running /bin/true")
+        .and_then(|mut c| {
+            let pid = c.id();
+            c.wait()?;
+            Ok(pid)
+        })?;
+    let e = ctx.wait_event(
+        |e| e.event.action == "exec" && e.process.as_ref().is_some_and(|p| p.pid == pid),
+        WITHIN,
+    )?;
+    let id = e.event.id.to_string();
+    loop {
+        let out = ctx.trueroot_cli(&["explain", &id, "--config", CONFIG_PATH]);
+        if out.status.success() {
+            return Ok(());
+        }
+        ensure!(
+            mark.elapsed() < WITHIN,
+            "explain {id} exited {}: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        sleep(Duration::from_millis(200));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// store_damaged_after_open_recovers
+
+/// Events are stored, and the status names a gap whose cause has `what`.
+fn stores_after_a_gap(ctx: &Ctx, what: &str) -> Result<serde_json::Value> {
+    stores_events(ctx)?;
+    let mut s = wait_status_where(ctx, WITHIN, what, |s| {
+        s["store"]["gap"].as_str().is_some_and(|g| g.contains(what))
+    })?;
+    println!("store {}", s["store"]);
+    ensure!(s["store"]["open"] == true, "not open: {}", s["store"]);
+    let (_, text) = status_cli(ctx);
+    ensure!(
+        text.contains("store: gap: "),
+        "status names no gap:\n{text}"
+    );
+    Ok(s["store"].take())
+}
+
+/// SQLite opens a file with a damaged table and refuses the first write to it.
+/// The file is kept as it is, and a new one takes the events.
+fn store_damaged_after_open_recovers(ctx: &Ctx) -> Result<()> {
+    remove_dir(STORE_DIR)?;
+    let mut d = begin(ctx, "", None)?;
+    exec_true(50)?;
+    stores_events(ctx)?;
+    // Not killed: that leaves the WAL, and SQLite reads the pages from there.
+    let status = d.sigterm_and_wait(WITHIN)?;
+    ensure!(status.success(), "the daemon exited {status} on SIGTERM");
+    end(d)?;
+
+    // The second page is the root of `processes`, the first table made.
+    let day = newest_day()?;
+    let mut bytes = fs::read(&day).with_context(|| format!("reading {day}"))?;
+    ensure!(bytes.len() > 8192, "{day} has {} bytes", bytes.len());
+    bytes[4096..8192].fill(0x5a);
+    fs::write(&day, &bytes)?;
+
+    let d = begin(ctx, "", None)?;
+    exec_true(50)?;
+    let store = stores_after_a_gap(ctx, "is damaged")?;
+    let kept = store["set_aside"]
+        .as_str()
+        .context("status.json does not name the kept file")?;
+    ensure!(fs::read(kept)? == bytes, "{kept} was changed");
+    beating(ctx, d.pid())?;
+    end(d)
+}
+
+/// The store's folder is deleted under the running daemon: it is made again,
+/// and takes the next events.
+fn store_deleted_recovers(ctx: &Ctx) -> Result<()> {
+    remove_dir(STORE_DIR)?;
+    let d = begin(ctx, "", None)?;
+    exec_true(50)?;
+    stores_events(ctx)?;
+    fs::remove_dir_all(STORE_DIR)?;
+    exec_true(50)?;
+    stores_after_a_gap(ctx, "was deleted or replaced")?;
+    let day = newest_day()?;
+    ensure!(fs::metadata(&day)?.len() > 0, "{day} is empty");
+    beating(ctx, d.pid())?;
+    end(d)
+}
+
+// ---------------------------------------------------------------------------
+// store_day_that_stays_stops_nothing
+
+/// Keeps even root from deleting a file, until it is dropped.
+struct Immutable<'a>(&'a str);
+
+impl<'a> Immutable<'a> {
+    fn make(path: &'a str) -> Result<Self> {
+        run("chattr", &["+i", path])?;
+        Ok(Self(path))
+    }
+}
+
+impl Drop for Immutable<'_> {
+    fn drop(&mut self) {
+        let _ = run("chattr", &["-i", self.0]);
+    }
+}
+
+/// The store is over its limit and the oldest day cannot be deleted: the next
+/// one goes, new events are stored, and the failure is counted.
+fn store_day_that_stays_stops_nothing(ctx: &Ctx) -> Result<()> {
+    const DAY_BYTES: u64 = 32 << 20;
+    remove_dir(STORE_DIR)?;
+    let mut d = begin(ctx, "", None)?;
+    exec_true(50)?;
+    stores_events(ctx)?;
+    // Not killed: that leaves the WAL.
+    let status = d.sigterm_and_wait(WITHIN)?;
+    ensure!(status.success(), "the daemon exited {status} on SIGTERM");
+    end(d)?;
+
+    // Two earlier days with the rows of this one. SQLite does not look at what
+    // follows its last page.
+    let day = newest_day()?;
+    let date: Date = day
+        .strip_prefix(&format!("{STORE_DIR}/events-"))
+        .and_then(|d| d.strip_suffix(".db"))
+        .with_context(|| format!("no day in {day}"))?
+        .parse()?;
+    let [stays, goes] =
+        [2, 1].map(|n| format!("{STORE_DIR}/events-{}.db", date.saturating_sub(n.days())));
+    for old in [&stays, &goes] {
+        fs::copy(&day, old).with_context(|| format!("copying {day} to {old}"))?;
+        fs::OpenOptions::new()
+            .write(true)
+            .open(old)?
+            .set_len(DAY_BYTES)?;
+    }
+    fs::remove_file(&day)?;
+    let held = Immutable::make(&stays)?;
+    ensure!(
+        fs::remove_file(&stays).is_err(),
+        "root can delete {stays} in spite of chattr +i"
+    );
+
+    let d = begin(ctx, &format!("store_max_bytes = {}\n", 2 * DAY_BYTES), None)?;
+    exec_true(50)?;
+    stores_events(ctx).context("nothing is stored beside a day that cannot be deleted")?;
+    ensure!(
+        Path::new(&stays).exists() && !Path::new(&goes).exists(),
+        "want {stays} there and {goes} gone"
+    );
+    // The status is written once a second, so the one there now can be older
+    // than the deletion.
+    let what = "one day deleted and the failure counted";
+    wait_status_where(ctx, WITHIN, what, |s| {
+        s["store"]["days_deleted"] == 1 && s["store"]["delete_errors"].as_u64() > Some(0)
+    })?;
+    beating(ctx, d.pid())?;
+    let store = ctx.status_json()?["store"].take();
+    println!("store {store}");
+    ensure!(
+        store["days_deleted"] == 1 && store["degraded"] == false && store["dropped_telemetry"] == 0,
+        "more than one day or events were lost: {store}"
+    );
+    end(d)?;
+    drop(held);
+    remove_dir(STORE_DIR)
+}
+
+// ---------------------------------------------------------------------------
+// explain_names_a_store_full_before_the_alert
+
+/// The store is at its limit when an agent starts, so its ancestors are not in
+/// it, but the alert is. No coverage report follows for an hour: `explain`
+/// goes by the one before the alert.
+fn explain_names_a_store_full_before_the_alert(ctx: &Ctx) -> Result<()> {
+    remove_dir(STORE_DIR)?;
+    let cfg = format!("{FLOOD_CFG}store_max_bytes = {}\n", 4 << 20);
+    let d = begin(ctx, &cfg, None)?;
+    let n = fill_store(ctx)?;
+    println!("store at its limit after {n} execs");
+    let full = |e: &trueroot_events::Event| coverage(e).is_some_and(|c| c.store_degraded);
+    ctx.wait_event(|e| is_coverage(e) && full(e), WITHIN)
+        .context("no coverage event with store_degraded")?;
+
+    let alert = agent_opens_canary(ctx)?;
+    let id = alert.event.id.to_string();
+    let deadline = Instant::now() + WITHIN;
+    let text = loop {
+        let out = ctx.trueroot_cli(&["explain", &id, "--config", CONFIG_PATH]);
+        if out.status.success() {
+            break String::from_utf8_lossy(&out.stdout).into_owned();
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "explain {id} exited {}: {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        sleep(Duration::from_millis(200));
+    };
+    println!("{text}");
+    let reports = ctx.events_matching(is_coverage);
+    let (before, after): (Vec<_>, Vec<_>) =
+        reports.iter().partition(|e| e.timestamp < alert.timestamp);
+    ensure!(
+        after.is_empty(),
+        "{} coverage reports after the alert: this run says nothing about the one before",
+        after.len()
+    );
+    let last = before.last().context("no coverage report")?;
+    ensure!(full(last), "the last report does not say full");
+    ensure!(
+        text.contains("(process not in store)"),
+        "every ancestor is in the full store"
+    );
+    let note = format!("note: the store was full at {};", last.timestamp);
+    ensure!(text.contains(&note), "explain lacks {note:?}");
+    end(d)?;
+    // Full, it would take no rows of processes from the next scenario.
+    remove_dir(STORE_DIR)
 }

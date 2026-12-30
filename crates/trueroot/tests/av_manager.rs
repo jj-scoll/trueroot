@@ -9,7 +9,7 @@ use std::os::fd::{AsFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::{FileExt, symlink};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, sync_channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -17,8 +17,8 @@ use trueroot::av::cache::{Cookie, SkipReason, Verdict};
 use trueroot::av::engine::RuleMeta;
 use trueroot::av::kernel::{DenyMap, NoDenyMap, VecDenyMap};
 use trueroot::av::manager::{
-    LinkResult, Manager, ScannerState, SocketLink, TEST_CRASH_MARKER, WorkerLink, own_exe,
-    spawn_worker,
+    LinkResult, Manager, ScannerSnapshot, ScannerState, SocketLink, TEST_CRASH_MARKER, WorkerLink,
+    own_exe, spawn_worker,
 };
 use trueroot::av::opener::HangFs;
 use trueroot::av::outbox;
@@ -30,7 +30,7 @@ use trueroot::av::sweep::{expand_watch_dirs, walk};
 use trueroot::av::worker::Hello;
 use trueroot::clock::{Clock, FakeClock, SystemClock};
 use trueroot::config::Config;
-use trueroot_common::fsid;
+use trueroot_common::{InodeKey, fsid};
 use trueroot_events::Event;
 
 const MARKER: &str = "TRUEROOT-AV-TEST-MARKER";
@@ -59,6 +59,9 @@ fn hello() -> Hello {
 #[derive(Clone, Default)]
 struct Fake {
     spawn_fails: Arc<AtomicBool>,
+    /// Rule sets a new worker has to do without.
+    missing: Arc<Mutex<Vec<String>>>,
+    damaged: Arc<Mutex<Vec<String>>>,
     spawns: Arc<AtomicU64>,
     kills: Arc<AtomicU64>,
     /// Scans seen, by the file's first line.
@@ -73,7 +76,9 @@ impl Fake {
             return Err(io::Error::other("no worker in this test"));
         }
         self.spawns.fetch_add(1, Ordering::SeqCst);
-        Ok(Box::new(FakeLink(self.clone(), hello())))
+        let missing = self.missing.lock().unwrap().clone();
+        let damaged = self.damaged.lock().unwrap().clone();
+        Ok(Box::new(FakeLink(self.clone(), hello(), missing, damaged)))
     }
 
     fn scans_of(&self, tag: &str) -> u64 {
@@ -89,11 +94,19 @@ impl Fake {
     }
 }
 
-struct FakeLink(Fake, Hello);
+struct FakeLink(Fake, Hello, Vec<String>, Vec<String>);
 
 impl WorkerLink for FakeLink {
     fn info(&self) -> &Hello {
         &self.1
+    }
+
+    fn missing(&self) -> &[String] {
+        &self.2
+    }
+
+    fn damaged(&self) -> &[String] {
+        &self.3
     }
 
     fn scan(&mut self, fd: BorrowedFd, _size: u64, _deadline: Duration) -> LinkResult {
@@ -639,6 +652,76 @@ fn epoch_change_restarts_workers_and_queues_sweep() {
     assert_eq!(r.events("av_match").len(), 1, "the same match is a repeat");
 }
 
+/// The epoch is a number in a file, and that file can be put back from a copy.
+/// Other rules under a number seen before are a change like any other.
+#[test]
+fn other_rules_under_the_same_epoch_are_a_change() {
+    let dir = tmp();
+    let watch = dir.path().join("watch");
+    fs::create_dir_all(&watch).unwrap();
+    // A match: a clean file this new can be scanned twice.
+    fs::write(watch.join("watched"), format!("watched\n{MARKER}\n")).unwrap();
+    let cfg = config(dir.path(), &format!("av_watch_dirs = [{watch:?}]\n"));
+    fs::create_dir_all(&cfg.state_dir).unwrap();
+    let sigs = cfg.sigs_dir();
+    let rules = dir.path().join("testset.yar");
+    fs::write(&rules, RULE).unwrap();
+    RuleStore::open(&sigs).unwrap().add(&rules, "MIT").unwrap();
+    let fake = Fake::default();
+    let r = Rig::start(dir, cfg, fake.clone(), fake_spawn(&fake));
+    wait("the first sweep", || r.fake.scans_of("watched") == 1);
+    r.idle();
+    assert_eq!((r.fake.spawns(), r.mgr().snapshot().rules_epoch), (1, 1));
+
+    let manifest = RuleStore::manifest_path(&sigs);
+    let text = fs::read_to_string(&manifest).unwrap();
+    fs::rename(sigs.join("testset.yar"), sigs.join("another.yar")).unwrap();
+    let copy = sigs.join("copy");
+    fs::write(&copy, text.replace("\"testset\"", "\"another\"")).unwrap();
+    fs::rename(&copy, &manifest).unwrap();
+    wait("the workers to restart", || r.fake.spawns() >= 2);
+    wait("the sweep after the change", || {
+        r.fake.scans_of("watched") == 2
+    });
+    assert_eq!(r.mgr().snapshot().rules_epoch, 1);
+}
+
+/// The daemon's event pipeline ends when nobody can send any more.
+#[test]
+fn a_manager_that_is_given_up_lets_go_of_the_event_channel() {
+    let (dir, cfg) = prepared("");
+    let fake = Fake::default();
+    let r = Rig::start(dir, cfg, fake.clone(), fake_spawn(&fake));
+    r.mgr().give_up();
+    let end = loop {
+        match r.rx.recv_timeout(Duration::from_secs(10)) {
+            Ok(_) => {}
+            Err(e) => break e,
+        }
+    };
+    assert_eq!(end, RecvTimeoutError::Disconnected);
+}
+
+/// A `sigs add` between the daemon's read of the store and the manager's
+/// first look at it.
+#[test]
+fn rules_imported_while_the_manager_starts_are_seen() {
+    let (dir, cfg) = prepared("");
+    let early = RuleStore::load(&cfg.sigs_dir()).unwrap();
+    add_set(&cfg, dir.path(), "s");
+    let (tx, _rx) = sync_channel(16);
+    let fake = Fake::default();
+    let mgr = Manager::start(&cfg, early, tx, Arc::new(SystemClock), fake_spawn(&fake));
+    std::thread::sleep(Duration::from_secs(3));
+    let epoch = mgr.snapshot().rules_epoch;
+    mgr.shutdown();
+    assert_eq!(
+        epoch,
+        RuleStore::load(&cfg.sigs_dir()).unwrap().epoch(),
+        "the manager stays on the old rules"
+    );
+}
+
 #[test]
 fn excluded_roots_are_never_queued() {
     let dir = tmp();
@@ -798,6 +881,62 @@ fn real_worker_scans_through_the_manager() {
     assert_eq!(r.events("av_skip").len(), 0);
 }
 
+/// A rule file that is gone or damaged does not switch the scanner off, and it
+/// is said which one it is until the store is put right.
+#[test]
+fn lost_rule_files_are_reported_and_the_rest_still_scans() {
+    let dir = tmp();
+    let cfg = config(dir.path(), "av_strict_grace_s = 5\n");
+    fs::create_dir_all(&cfg.state_dir).unwrap();
+    let mut store = RuleStore::open(&cfg.sigs_dir()).unwrap();
+    let (kept, gone) = (dir.path().join("testset.yar"), dir.path().join("gone.yar"));
+    fs::write(&kept, RULE).unwrap();
+    fs::write(&gone, "rule other { condition: false }").unwrap();
+    store.add(&kept, "MIT").unwrap();
+    store.add(&gone, "MIT").unwrap();
+    let cut = dir.path().join("cut.yar");
+    fs::write(&cut, "rule cut { condition: false }").unwrap();
+    store.add(&cut, "MIT").unwrap();
+    let sigs = cfg.sigs_dir();
+    fs::remove_file(sigs.join("gone.yar")).unwrap();
+    fs::write(sigs.join("cut.yar"), "rule cut {").unwrap();
+    // A worker that finds a set missing waits for the store's lock.
+    drop(store);
+    let at = sigs.clone();
+    // SAFETY: no arguments, no side effects.
+    let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+    let mut r = Rig::start(dir, cfg, Fake::default(), move || {
+        spawn_worker(
+            Path::new(env!("CARGO_BIN_EXE_trueroot")),
+            uid,
+            gid,
+            &sigs,
+            false,
+        )
+    });
+    wait("a scanner that runs or is down", || {
+        !matches!(r.mgr().snapshot().state, ScannerState::Starting)
+    });
+    let s = r.mgr().snapshot();
+    assert_eq!(s.state, ScannerState::Running);
+    assert_eq!(s.rules_missing, ["gone"]);
+    assert_eq!(s.rules_damaged, ["cut"]);
+    let marked = r.file("marked", MARKER);
+    r.scan(&marked);
+    assert_eq!(r.events("av_match").len(), 1);
+
+    let mut store = RuleStore::open(&at).unwrap();
+    store.remove("gone").unwrap();
+    store.add(&cut, "MIT").unwrap();
+    wait("a store that is whole", || {
+        let s = r.mgr().snapshot();
+        s.rules_epoch == store.epoch()
+            && s.workers == 1
+            && s.rules_missing.is_empty()
+            && s.rules_damaged.is_empty()
+    });
+}
+
 impl Rig {
     fn submit_exec(&self, path: &Path) -> bool {
         self.mgr().job_sender().try_send(Job {
@@ -911,7 +1050,6 @@ fn crash_marker_crashes_a_real_worker_only_when_asked() {
 /// mode; every unscanned reason lands under its own name.
 #[test]
 fn scanner_status_is_the_snapshot_and_the_configured_mode() {
-    use trueroot::av::manager::ScannerSnapshot;
     use trueroot::status::ScannerStatus;
 
     let cfg = Config::parse("av_enabled = true\nav_strict = \"audit\"\n").unwrap();
@@ -920,6 +1058,8 @@ fn scanner_status_is_the_snapshot_and_the_configured_mode() {
         workers: 2,
         rules_epoch: 7,
         rules: 3,
+        rules_missing: vec!["gone".into()],
+        rules_damaged: vec!["cut".into()],
         landlock_abi: Some(4),
         seccomp: true,
         uid: 65534,
@@ -941,6 +1081,8 @@ fn scanner_status_is_the_snapshot_and_the_configured_mode() {
     assert_eq!((s.mode.as_str(), s.strict.as_str()), ("audit", "audit"));
     assert!(!s.strict_suspended);
     assert_eq!((s.workers, s.rules_epoch, s.rules), (2, 7, 3));
+    assert_eq!(s.rules_missing, ["gone"]);
+    assert_eq!(s.rules_damaged, ["cut"]);
     assert_eq!(s.sandbox.landlock_abi, Some(4));
     assert!(s.sandbox.seccomp);
     assert_eq!(s.sandbox.uid, 65534);
@@ -1052,6 +1194,492 @@ fn clean_rescan_of_a_denied_key_clears_it() {
     wait("the deny entry to be cleared", || !rig.mgr().denied(key));
     assert_eq!(rig.mgr().snapshot().deny_entries, 0);
     assert!(KnownBad::open(&kb).unwrap().all().is_empty());
+}
+
+/// A clean answer from fewer rules says nothing about a file that a rule set
+/// now missing may have flagged: its deny entry and its listing stay. They go
+/// once the rules are whole again.
+#[test]
+fn a_clean_rescan_with_rules_missing_keeps_the_deny_entry() {
+    let (dir, cfg) = prepared("");
+    let p = plain_file(dir.path(), "was-bad", "matched by a rule set now gone");
+    let kb = cfg.av_dir().join("known-bad.json");
+    KnownBad::open(&kb)
+        .unwrap()
+        .add(&p, &"0".repeat(64))
+        .unwrap();
+    let key = key_of(&p);
+    let mut deny = VecDenyMap::default();
+    let cookie = trueroot::av::cache::Cookie::of(&fs::metadata(&p).unwrap());
+    deny.insert(key, cookie, 7).unwrap();
+    let mut store = RuleStore::open(&cfg.sigs_dir()).unwrap();
+    let rules = dir.path().join("testset.yar");
+    fs::write(&rules, RULE).unwrap();
+    let fake = Fake::default();
+    fake.missing.lock().unwrap().push("gone".into());
+    let rig = Rig::start_full(
+        dir,
+        cfg,
+        fake.clone(),
+        Arc::new(SystemClock),
+        Box::new(deny),
+        fake_spawn(&fake),
+    );
+    wait("a clean verdict", || {
+        rig.verdict(&p) == Some(Verdict::Clean)
+    });
+    rig.idle();
+    assert!(rig.mgr().denied(key), "the deny entry is gone");
+    assert_eq!(KnownBad::open(&kb).unwrap().all().len(), 1);
+
+    // A worker started after the file is back: this epoch's verdicts still
+    // lack the rules, so it stays reported.
+    fake.missing.lock().unwrap().clear();
+    rig.scan(&rig.file("crasher", "CRASH"));
+    wait("the next worker", || rig.mgr().snapshot().workers == 1);
+    assert_eq!(rig.mgr().snapshot().rules_missing, ["gone"]);
+
+    store.add(&rules, "MIT").unwrap();
+    wait("the new rules", || {
+        let s = rig.mgr().snapshot();
+        s.rules_epoch == store.epoch() && s.rules_missing.is_empty()
+    });
+    rig.scan(&p);
+    wait("the deny entry to be cleared", || !rig.mgr().denied(key));
+}
+
+/// The rules can change while a worker that lacks a set is still scanning.
+/// Its clean answer lacks that set all the same: the worker that gave the
+/// answer decides, not what the store says by the time it comes.
+#[test]
+fn a_rule_change_during_a_scan_with_rules_missing_keeps_the_deny_entry() {
+    rule_change_during_a_scan(|f| &f.missing, |s| s.rules_missing);
+}
+
+/// The same for a set whose file does not hold what was imported.
+#[test]
+fn a_rule_change_during_a_scan_with_rules_damaged_keeps_the_deny_entry() {
+    rule_change_during_a_scan(|f| &f.damaged, |s| s.rules_damaged);
+}
+
+fn rule_change_during_a_scan(
+    lost: fn(&Fake) -> &Mutex<Vec<String>>,
+    named: fn(ScannerSnapshot) -> Vec<String>,
+) {
+    let (dir, cfg) = prepared("");
+    let p = plain_file(dir.path(), "was-bad", "matched by a rule set now gone");
+    // Past the margin in which a clean answer is not believed.
+    std::thread::sleep(Duration::from_millis(100));
+    KnownBad::open(&cfg.av_dir().join("known-bad.json"))
+        .unwrap()
+        .add(&p, &"0".repeat(64))
+        .unwrap();
+    let key = key_of(&p);
+    let mut deny = VecDenyMap::default();
+    let cookie = Cookie::of(&fs::metadata(&p).unwrap());
+    deny.insert(key, cookie, 7).unwrap();
+    let mut store = RuleStore::open(&cfg.sigs_dir()).unwrap();
+    let rules = dir.path().join("testset.yar");
+    fs::write(&rules, RULE).unwrap();
+    let fake = Fake::default();
+    lost(&fake).lock().unwrap().push("gone".into());
+    let (scanning, go) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (s, g) = (scanning.clone(), go.clone());
+    *fake.on_scan.lock().unwrap() = Some(Box::new(move |_| {
+        s.store(true, Ordering::SeqCst);
+        while !g.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }));
+    let rig = Rig::start_full(
+        dir,
+        cfg,
+        fake.clone(),
+        Arc::new(SystemClock),
+        Box::new(deny),
+        fake_spawn(&fake),
+    );
+    wait("the scan", || scanning.load(Ordering::SeqCst));
+    assert_eq!(named(rig.mgr().snapshot()), ["gone"]);
+    store.add(&rules, "MIT").unwrap();
+    wait("the new epoch", || {
+        rig.mgr().snapshot().rules_epoch == store.epoch()
+    });
+    go.store(true, Ordering::SeqCst);
+    wait("a clean verdict", || {
+        rig.verdict(&p) == Some(Verdict::Clean)
+    });
+    wait("the next worker, which lacks the set too", || {
+        named(rig.mgr().snapshot()) == ["gone"]
+    });
+    rig.idle();
+    assert_eq!(
+        rig.fake.scans_of("was-bad"),
+        1,
+        "the first answer was taken"
+    );
+    assert!(rig.mgr().denied(key), "the deny entry is gone");
+}
+
+/// A worker that knows the sets the store held when it started. With the set
+/// `s` it finds the marker; without, it waits for `go` and answers clean.
+struct DatedLink {
+    hello: Hello,
+    has_s: bool,
+    gate: Gate,
+}
+
+#[derive(Clone, Default)]
+struct Gate {
+    /// Scans without `s` that have started.
+    old_scans: Arc<AtomicU64>,
+    go: Arc<AtomicBool>,
+}
+
+impl Gate {
+    fn open(&self) {
+        self.go.store(true, Ordering::SeqCst);
+    }
+
+    fn wait_for_the_old_scan(&self) {
+        wait("the scan without `s`", || {
+            self.old_scans.load(Ordering::SeqCst) == 1
+        });
+    }
+}
+
+impl WorkerLink for DatedLink {
+    fn info(&self) -> &Hello {
+        &self.hello
+    }
+
+    fn scan(&mut self, fd: BorrowedFd, size: u64, _deadline: Duration) -> LinkResult {
+        let mut buf = vec![0u8; size as usize];
+        File::from(fd.try_clone_to_owned().unwrap())
+            .read_exact_at(&mut buf, 0)
+            .unwrap();
+        if self.has_s {
+            return match String::from_utf8_lossy(&buf).contains(MARKER) {
+                true => LinkResult::Match(vec![0]),
+                false => LinkResult::Clean,
+            };
+        }
+        self.gate.old_scans.fetch_add(1, Ordering::SeqCst);
+        wait("the gate", || self.gate.go.load(Ordering::SeqCst));
+        LinkResult::Clean
+    }
+
+    fn kill(&mut self) {}
+}
+
+fn dated_rig(dir: tempfile::TempDir, cfg: Config, deny: Box<dyn DenyMap + Send>) -> (Rig, Gate) {
+    let gate = Gate::default();
+    let (sigs, g) = (cfg.sigs_dir(), gate.clone());
+    let clock = Arc::new(SystemClock);
+    let rig = Rig::start_full(dir, cfg, Fake::default(), clock, deny, move || {
+        Ok(Box::new(DatedLink {
+            hello: hello(),
+            has_s: RuleStore::load(&sigs)?.list().iter().any(|s| s.name == "s"),
+            gate: g.clone(),
+        }) as Link)
+    });
+    (rig, gate)
+}
+
+fn add_set(cfg: &Config, dir: &Path, name: &str) {
+    let rules = dir.join(format!("{name}.yar"));
+    fs::write(&rules, RULE).unwrap();
+    let mut store = RuleStore::open(&cfg.sigs_dir()).unwrap();
+    store.add(&rules, "MIT").unwrap();
+}
+
+fn wait_for_the_new_rules(rig: &Rig, cfg: &Config) {
+    let epoch = RuleStore::load(&cfg.sigs_dir()).unwrap().epoch();
+    wait("the new epoch", || {
+        rig.mgr().snapshot().rules_epoch == epoch
+    });
+}
+
+/// Two workers. One still scans the file with the rules from before `sigs add
+/// s`; the other has `s`, matches and denies it (the quarantine is full, so
+/// the file stays). The clean answer that comes last changes nothing.
+#[test]
+fn an_answer_from_older_rules_keeps_a_newer_deny_entry() {
+    let (dir, cfg) = prepared(
+        "av_workers = 2\nav_mode = \"enforce\"\nenforce_enabled = true\n\
+         quarantine_max_bytes = 1\n",
+    );
+    let root = dir.path().to_owned();
+    let p = plain_file(&root, "bad", MARKER);
+    std::thread::sleep(Duration::from_millis(100));
+    let deny = Box::new(VecDenyMap::default());
+    let (rig, gate) = dated_rig(dir, cfg.clone(), deny);
+    rig.submit(&p);
+    gate.wait_for_the_old_scan();
+    add_set(&cfg, &root, "s");
+    wait_for_the_new_rules(&rig, &cfg);
+    rig.submit(&p);
+    wait("the match", || {
+        rig.mgr().denied(key_of(&p)) && rig.mgr().snapshot().quarantine_failed == 1
+    });
+    gate.open();
+    rig.idle();
+    assert!(rig.mgr().denied(key_of(&p)), "the deny entry is gone");
+    let kb = KnownBad::open(&cfg.av_dir().join("known-bad.json")).unwrap();
+    assert_eq!(kb.all().len(), 1);
+    assert_eq!(rig.verdict(&p), Some(Verdict::Match(vec![0])));
+}
+
+/// A deny table that can stop whoever asks it for an entry.
+struct SlowDeny {
+    map: VecDenyMap,
+    stop: Arc<AtomicBool>,
+    stopped: Arc<AtomicBool>,
+}
+
+impl DenyMap for SlowDeny {
+    fn insert(&mut self, key: InodeKey, c: Cookie, rule_ref: u32) -> io::Result<()> {
+        self.map.insert(key, c, rule_ref)
+    }
+    fn remove(&mut self, key: InodeKey) -> io::Result<()> {
+        self.map.remove(key)
+    }
+    fn hits(&self, key: InodeKey) -> io::Result<Option<u32>> {
+        self.map.hits(key)
+    }
+    fn contains(&self, key: InodeKey) -> bool {
+        if self.stop.load(Ordering::SeqCst) {
+            self.stopped.store(true, Ordering::SeqCst);
+            wait("the deny table", || !self.stop.load(Ordering::SeqCst));
+        }
+        self.map.contains(key)
+    }
+    fn len(&self) -> u64 {
+        self.map.len()
+    }
+}
+
+/// When the clean answer comes, relative to `sigs add s`.
+enum Answer {
+    AfterTheDaemonSawTheRules,
+    BeforeTheDaemonSawTheRules,
+    /// It came first, and was about to lift the entry.
+    WhileTheRulesChange,
+}
+
+/// The file is denied because of `s`. `sigs remove s`, a scan of it starts,
+/// `sigs add s`, the scan ends clean: the store has `s`, so the entry stays.
+fn remove_and_add_around_a_scan(answer: Answer) {
+    let (dir, cfg) = prepared("");
+    let root = dir.path().to_owned();
+    let p = plain_file(&root, "bad", MARKER);
+    std::thread::sleep(Duration::from_millis(100));
+    let key = key_of(&p);
+    let (stop, stopped) = (Arc::<AtomicBool>::default(), Arc::<AtomicBool>::default());
+    let mut deny = SlowDeny {
+        map: VecDenyMap::default(),
+        stop: stop.clone(),
+        stopped: stopped.clone(),
+    };
+    let cookie = Cookie::of(&fs::metadata(&p).unwrap());
+    deny.insert(key, cookie, 7).unwrap();
+    add_set(&cfg, &root, "s");
+    let (rig, gate) = dated_rig(dir, cfg.clone(), Box::new(deny));
+    let mut store = RuleStore::open(&cfg.sigs_dir()).unwrap();
+    store.remove("s").unwrap();
+    drop(store);
+    wait_for_the_new_rules(&rig, &cfg);
+    rig.submit(&p);
+    gate.wait_for_the_old_scan();
+    match answer {
+        Answer::AfterTheDaemonSawTheRules => {
+            add_set(&cfg, &root, "s");
+            wait_for_the_new_rules(&rig, &cfg);
+            gate.open();
+        }
+        Answer::BeforeTheDaemonSawTheRules => {
+            add_set(&cfg, &root, "s");
+            gate.open();
+        }
+        Answer::WhileTheRulesChange => {
+            stop.store(true, Ordering::SeqCst);
+            gate.open();
+            wait("the answer", || stopped.load(Ordering::SeqCst));
+            add_set(&cfg, &root, "s");
+            wait_for_the_new_rules(&rig, &cfg);
+            stop.store(false, Ordering::SeqCst);
+        }
+    }
+    wait("the scan with `s`", || {
+        rig.verdict(&p) == Some(Verdict::Match(vec![0])) || !rig.mgr().denied(key)
+    });
+    assert!(rig.mgr().denied(key), "the deny entry is gone");
+}
+
+#[test]
+fn remove_and_add_around_a_scan_keep_the_deny_entry() {
+    remove_and_add_around_a_scan(Answer::AfterTheDaemonSawTheRules);
+}
+
+/// The daemon looks at the store once a second; the rules count from the
+/// moment `sigs add` wrote them.
+#[test]
+fn rules_the_daemon_has_not_seen_yet_keep_the_deny_entry() {
+    remove_and_add_around_a_scan(Answer::BeforeTheDaemonSawTheRules);
+}
+
+#[test]
+fn rules_that_change_while_an_entry_is_lifted_keep_it() {
+    remove_and_add_around_a_scan(Answer::WhileTheRulesChange);
+}
+
+/// The answer from older rules is not used, so the file is scanned again. It
+/// is in no watched directory: no sweep would do it.
+#[test]
+fn a_file_that_is_clean_under_the_new_rules_too_is_let_go() {
+    let (dir, cfg) = prepared("");
+    let root = dir.path().to_owned();
+    let p = plain_file(&root, "was-bad", "clean by every rule");
+    std::thread::sleep(Duration::from_millis(100));
+    let key = key_of(&p);
+    let mut deny = VecDenyMap::default();
+    let cookie = Cookie::of(&fs::metadata(&p).unwrap());
+    deny.insert(key, cookie, 7).unwrap();
+    let (rig, gate) = dated_rig(dir, cfg.clone(), Box::new(deny));
+    rig.submit(&p);
+    gate.wait_for_the_old_scan();
+    add_set(&cfg, &root, "s");
+    wait_for_the_new_rules(&rig, &cfg);
+    gate.open();
+    rig.idle();
+    assert_eq!(rig.verdict(&p), Some(Verdict::Clean));
+    assert!(!rig.mgr().denied(key), "denied for ever");
+}
+
+/// Answers by the rules its store had when it started; by what the worker
+/// before it had, if the store cannot be read.
+struct RulesLink {
+    hello: Hello,
+    has_s: bool,
+    scans: Arc<AtomicU64>,
+}
+
+impl WorkerLink for RulesLink {
+    fn info(&self) -> &Hello {
+        &self.hello
+    }
+
+    fn scan(&mut self, _: BorrowedFd, _: u64, _: Duration) -> LinkResult {
+        self.scans.fetch_add(1, Ordering::SeqCst);
+        match self.has_s {
+            true => LinkResult::Match(vec![0]),
+            false => LinkResult::Clean,
+        }
+    }
+
+    fn kill(&mut self) {}
+}
+
+/// The rule set `s` flagged the file, which is denied and stays, as the
+/// quarantine is full. Also gives the number of scans, and whether the worker
+/// has `s`.
+fn denied_by_s() -> (Rig, Config, PathBuf, Arc<AtomicU64>, Arc<AtomicBool>) {
+    let (dir, cfg) =
+        prepared("av_mode = \"enforce\"\nenforce_enabled = true\nquarantine_max_bytes = 1\n");
+    let root = dir.path().to_owned();
+    let p = plain_file(&root, "bad", MARKER);
+    std::thread::sleep(Duration::from_millis(100));
+    add_set(&cfg, &root, "s");
+    let scans = Arc::new(AtomicU64::new(0));
+    let has_s = Arc::new(AtomicBool::new(true));
+    let (sigs, count, last) = (cfg.sigs_dir(), scans.clone(), has_s.clone());
+    let clock = Arc::new(SystemClock);
+    let deny = Box::new(VecDenyMap::default());
+    let rig = Rig::start_full(dir, cfg.clone(), Fake::default(), clock, deny, move || {
+        if let Ok(store) = RuleStore::load(&sigs) {
+            last.store(!store.list().is_empty(), Ordering::SeqCst);
+        }
+        Ok(Box::new(RulesLink {
+            hello: hello(),
+            has_s: last.load(Ordering::SeqCst),
+            scans: count.clone(),
+        }) as Link)
+    });
+    rig.scan(&p);
+    assert!(rig.mgr().denied(key_of(&p)));
+    (rig, cfg, p, scans, has_s)
+}
+
+fn remove_s(cfg: &Config) {
+    let mut store = RuleStore::open(&cfg.sigs_dir()).unwrap();
+    store.remove("s").unwrap();
+}
+
+/// Lets the daemon read the rule store, or not. False for root, which no mode
+/// keeps out.
+fn readable(cfg: &Config, yes: bool) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = fs::Permissions::from_mode(if yes { 0o600 } else { 0 });
+    fs::set_permissions(RuleStore::manifest_path(&cfg.sigs_dir()), mode).unwrap();
+    RuleStore::load(&cfg.sigs_dir()).is_ok() == yes
+}
+
+/// While the store cannot be read, nothing shows that no rule flags the file:
+/// it stays denied. Once it can be read again that ends, without another scan
+/// being asked for.
+#[test]
+fn a_file_is_let_go_once_the_rule_store_can_be_read_again() {
+    let (mut rig, cfg, p, scans, has_s) = denied_by_s();
+    let key = key_of(&p);
+    remove_s(&cfg);
+    // The epoch is known before the worker that goes by it has read the store.
+    wait("a worker without s", || !has_s.load(Ordering::SeqCst));
+    if !readable(&cfg, false) {
+        println!("SKIPPED: root reads every file");
+        return;
+    }
+    let before = scans.load(Ordering::SeqCst);
+    assert!(rig.submit(&p));
+    wait("the skip", || rig.unscanned(SkipReason::IoError) == 1);
+    std::thread::sleep(Duration::from_secs(5));
+    assert!(rig.mgr().denied(key), "let go without a look at the rules");
+    let tries = scans.load(Ordering::SeqCst) - before;
+    assert!(tries <= 7, "{tries} scans in some 8 s");
+    assert_eq!(rig.unscanned(SkipReason::IoError), 1, "counted once");
+    let skips = rig.events("av_skip");
+    assert_eq!(skips.len(), 1, "{skips:?}");
+    assert_eq!(skip_reason(&skips[0]), Some("io_error"));
+
+    readable(&cfg, true);
+    wait("the file to be let go", || !rig.mgr().denied(key));
+    rig.idle();
+    assert_eq!(rig.verdict(&p), Some(Verdict::Clean));
+}
+
+/// The rules changed, and the one look at them that follows fails.
+#[test]
+fn a_rule_change_that_could_not_be_read_at_first_is_seen_later() {
+    let (rig, cfg, ..) = denied_by_s();
+    let epoch = || rig.mgr().snapshot().rules_epoch;
+    let old = epoch();
+    // The change and its mode come between two looks, or nearly always: the
+    // other order is no failure of this test.
+    std::thread::sleep(Duration::from_millis(1200));
+    remove_s(&cfg);
+    if !readable(&cfg, false) {
+        println!("SKIPPED: root reads every file");
+        return;
+    }
+    std::thread::sleep(Duration::from_millis(2500));
+    if epoch() != old {
+        println!("SKIPPED: the daemon looked before the mode was changed");
+        return;
+    }
+    readable(&cfg, true);
+    wait_for_the_new_rules(&rig, &cfg);
 }
 
 fn stored_item(cfg: &Config, dir: &Path, at: jiff::Timestamp) -> String {
@@ -1362,15 +1990,30 @@ fn enforce_match_is_quarantined_and_reported() {
     let scan = e.lineage.as_ref().unwrap().scan.as_ref().unwrap();
     let id = scan.quarantine_id.clone().expect("quarantine id");
     assert_eq!(scan.holders_remaining, Some(0));
-    assert!(scan.quarantine_error.is_none());
+    // Another user than root cannot look into every process: then the holders
+    // are not known, which is a failure, and the entry stays.
+    let undecided = u64::from(euid() != 0 && scan.quarantine_error.is_some());
+    if undecided == 1 {
+        let e = scan.quarantine_error.as_deref().unwrap();
+        assert!(e.contains("that could not be read"), "{e}");
+        // The daemon has the file open itself, to scan it.
+        assert!(!e.contains(&format!("{} (", std::process::id())), "{e}");
+    } else {
+        assert_eq!(scan.quarantine_error, None);
+    }
     assert_eq!(e.event.types, vec!["denied".to_owned()]);
     assert!(!p.exists(), "the name is removed");
     let store = QuarantineStore::open(&cfg.quarantine_dir(), cfg.quarantine_max_bytes).unwrap();
     assert_eq!(store.get(&id).unwrap().key, key);
     let snap = rig.mgr().snapshot();
     assert_eq!(snap.quarantine_items, 1);
-    assert_eq!(snap.quarantine_failed, 0);
-    assert_eq!(snap.deny_entries, 0, "single link: the entry leaves");
+    let state = rig.mgr().state();
+    assert_eq!((state.quarantine_items, state.state), (0, snap.state));
+    assert_eq!(snap.quarantine_failed, undecided);
+    assert_eq!(
+        snap.deny_entries as u64, undecided,
+        "single link: the entry leaves"
+    );
 }
 
 /// Audit mode (the default): a match is an alert only, nothing moves.

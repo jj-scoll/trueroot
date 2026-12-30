@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use object::{Object, ObjectSection, ObjectSymbol};
+use object::{Object, ObjectSection, ObjectSymbol, RelocationTarget, SectionKind, SymbolKind};
 use trueroot::ebpf_obj::EBPF_OBJ;
 use trueroot_common::maps;
 
@@ -33,7 +33,8 @@ fn object_declares_every_contract_map() {
     // + ALERTS and ALERT_SEQ (the overflow ring for alerts) + FOREIGN_CODE
     // + RECOVER_WORK.
     // + SEED_FORKS and SEED_CTL (forks during seeding) + DAEMON_CGROUP.
-    assert_eq!(maps::ALL.len(), 69);
+    // + EXEC_EARLY and EXEC_WORK.
+    assert_eq!(maps::ALL.len(), 71);
     assert!(maps::ALL.contains(&maps::XCOUNT));
     assert!(maps::ALL.contains(&maps::SELF_SEEN));
     assert!(maps::ALL.contains(&maps::WEB_UNITS));
@@ -115,33 +116,132 @@ const RC2_PINS: &[(&str, u32, u32, u32, u32, u32)] = &[
     ("XCOUNT", 2, 4, 8, 8, 0),
 ];
 
+/// The maps v0.1.0-rc.4 leaves pinned, read from the object in its released
+/// binary.
+#[rustfmt::skip]
+const RC4_PINS: &[(&str, u32, u32, u32, u32, u32)] = &[
+    ("ALERTS", 27, 0, 112, 1048576, 0),
+    ("ALERT_SEQ", 6, 4, 8, 1, 0),
+    ("ANY_DIR_A", 1, 48, 4, 64, 0),
+    ("ANY_DIR_B", 1, 48, 4, 64, 0),
+    ("ARGV_WORK", 6, 4, 6152, 1, 0),
+    ("AV_CONFIG", 2, 4, 8, 8, 0),
+    ("AV_DENY", 1, 16, 40, 4096, 0),
+    ("AV_DROPS", 6, 4, 8, 8, 0),
+    ("CATALOGUE_ARGV", 1, 136, 16, 1024, 0),
+    ("CATALOGUE_INODE", 1, 16, 16, 4096, 0),
+    ("CONFIG", 2, 4, 8, 10, 0),
+    ("DAEMON_CGROUP", 2, 4, 8, 8, 0),
+    ("DIR_CLASS_A", 1, 16, 8, 1024, 0),
+    ("DIR_CLASS_B", 1, 16, 8, 1024, 0),
+    ("DNS_HASH_KEY", 2, 4, 16, 1, 0),
+    ("DNS_LEARNED", 1, 24, 32, 65536, 0),
+    ("DNS_RESOLVERS", 1, 16, 4, 16, 0),
+    ("DNS_SCRATCH", 6, 4, 744, 1, 0),
+    ("DNS_SOCK", 1, 8, 32, 4096, 0),
+    ("DROPS", 6, 4, 8, 16, 0),
+    ("EGRESS_RULES_A", 2, 4, 16, 8, 0),
+    ("EGRESS_RULES_B", 2, 4, 16, 8, 0),
+    ("EGRESS_SETS_A", 2, 4, 280, 8, 0),
+    ("EGRESS_SETS_B", 2, 4, 280, 8, 0),
+    ("EVENTS", 27, 0, 112, 8388608, 0),
+    ("EXEC_SCRATCH", 9, 4, 40, 16384, 0),
+    ("FIM_DIR", 1, 16, 8, 4096, 0),
+    ("FIM_INODE", 1, 16, 8, 16384, 0),
+    ("FOREIGN_CODE", 1, 4, 8, 65536, 0),
+    ("GUARD_SCRATCH", 9, 4, 456, 1024, 0),
+    ("GUARD_TEST", 2, 4, 56, 1, 0),
+    ("HEARTBEAT", 2, 4, 8, 1, 0),
+    ("ISOLATION", 2, 4, 16, 1, 0),
+    ("ISO_ALLOW", 1, 32, 1, 64, 0),
+    ("ISO_SAMPLE", 1, 32, 8, 64, 0),
+    ("ISO_STATS", 6, 4, 8, 8, 0),
+    ("LAUNCH_CFG_A", 2, 4, 8, 1, 0),
+    ("LAUNCH_CFG_B", 2, 4, 8, 1, 0),
+    ("LAUNCH_PARENTS_A", 1, 16, 1, 1024, 0),
+    ("LAUNCH_PARENTS_B", 1, 16, 1, 1024, 0),
+    ("LAUNCH_UNITS_A", 1, 128, 4, 1024, 0),
+    ("LAUNCH_UNITS_B", 1, 128, 4, 1024, 0),
+    ("LINEAGE_BY_TGID", 1, 4, 64, 65536, 0),
+    ("NAMED_A", 1, 48, 4, 512, 0),
+    ("NAMED_B", 1, 48, 4, 512, 0),
+    ("NET_CTL", 2, 4, 8, 1, 0),
+    ("NET_FLOWS", 1, 24, 32, 16384, 0),
+    ("NET_STATS", 6, 4, 8, 19, 0),
+    ("OBJ_CLASS_A", 1, 16, 4, 4096, 0),
+    ("OBJ_CLASS_B", 1, 16, 4, 4096, 0),
+    ("OPENERS_A", 1, 24, 1, 1024, 0),
+    ("OPENERS_B", 1, 24, 1, 1024, 0),
+    ("POLICY_SEL", 2, 4, 4, 1, 0),
+    ("RECOVER_WORK", 6, 4, 6152, 1, 0),
+    ("RESP_ACTIVE", 2, 4, 4, 1, 0),
+    ("RESP_SESSIONS", 1, 16, 40, 64, 0),
+    ("RULES_A", 1, 4, 200, 1024, 0),
+    ("RULES_B", 1, 4, 200, 1024, 0),
+    ("SEED_CTL", 2, 4, 8, 2, 0),
+    ("SEED_FORKS", 1, 16, 32, 16384, 0),
+    ("SELF_IDS", 1, 8, 1, 256, 0),
+    ("SELF_SEEN", 9, 24, 16, 4096, 0),
+    ("SEQ", 6, 4, 8, 1, 0),
+    ("TASK_LINEAGE", 29, 4, 64, 0, 1),
+    ("UNSAFE_FLAGS", 1, 64, 1, 1024, 0),
+    ("UNTAGGED_OBJ_A", 1, 16, 16, 64, 0),
+    ("UNTAGGED_OBJ_B", 1, 16, 16, 64, 0),
+    ("WEB_UNITS", 1, 144, 16, 1024, 0),
+    ("XCOUNT", 2, 4, 8, 8, 0),
+];
+
+/// The names of `pins` that this version defines differently and so replaces.
+fn replaced(pins: &[(&'static str, u32, u32, u32, u32, u32)]) -> Vec<&'static str> {
+    let obj = aya_obj::Object::parse(EBPF_OBJ).unwrap();
+    let mut names = Vec::new();
+    for &(name, ty, key, value, entries, flags) in pins {
+        let m = obj
+            .maps
+            .get(name)
+            .unwrap_or_else(|| panic!("{name} missing"));
+        let now = (
+            m.map_type(),
+            m.key_size(),
+            m.value_size(),
+            m.max_entries(),
+            m.map_flags(),
+        );
+        if now != (ty, key, value, entries, flags) {
+            println!(
+                "{name}: {now:?}, was {:?}",
+                (ty, key, value, entries, flags)
+            );
+            names.push(name);
+        }
+    }
+    names
+}
+
 /// An upgrade from rc.2 keeps what its maps hold. In `CONFIG` that is the
 /// policy generation: starting again at 1, it would give the alerts of one
 /// policy the rule names of another.
 #[test]
 fn an_upgrade_from_rc2_keeps_its_maps() {
     // Counters, which start at 0 again: `net_stat::WOULD_DENY_LOST` is new.
-    const REPLACED: &[&str] = &[maps::NET_STATS];
-    let obj = aya_obj::Object::parse(EBPF_OBJ).unwrap();
-    let differ: Vec<_> = RC2_PINS
-        .iter()
-        .filter_map(|&(name, ty, key, value, entries, flags)| {
-            let m = obj
-                .maps
-                .get(name)
-                .unwrap_or_else(|| panic!("{name} missing"));
-            let now = (
-                m.map_type(),
-                m.key_size(),
-                m.value_size(),
-                m.max_entries(),
-                m.map_flags(),
-            );
-            (now != (ty, key, value, entries, flags)).then_some((name, now))
-        })
-        .collect();
-    let names: Vec<_> = differ.iter().map(|(name, _)| *name).collect();
-    assert_eq!(names, REPLACED, "{differ:?}");
+    assert_eq!(replaced(RC2_PINS), [maps::NET_STATS]);
+}
+
+/// The same for rc.4, the version this one can go back to: there the same two
+/// are replaced again. Each costs a row of `SELF_IDS` while the daemon loads
+/// (`rc4_and_this_version_fit_in_self_ids_in_turn` counts two). Two maps are
+/// new, and none is renamed or gone.
+#[test]
+fn an_upgrade_from_rc4_replaces_two_maps() {
+    // What a process was started as is new in the first (docs/usage.md says
+    // what its loss means). The second holds nothing between two execs.
+    let want = [maps::FOREIGN_CODE, maps::RECOVER_WORK];
+    assert_eq!(replaced(RC4_PINS), want);
+    let theirs: BTreeSet<_> = RC4_PINS.iter().map(|p| p.0).collect();
+    let ours: BTreeSet<_> = maps::ALL.iter().copied().collect();
+    assert!(theirs.is_subset(&ours));
+    let new: Vec<_> = ours.difference(&theirs).copied().collect();
+    assert_eq!(new, [maps::EXEC_EARLY, maps::EXEC_WORK]);
 }
 
 /// The daemon's cgroups have a map of their own, so that `CONFIG` keeps its
@@ -341,8 +441,12 @@ fn object_has_the_exec_recovery_program() {
     assert!(syms.contains(&"trueroot_xrec"), "{syms:?}");
     let obj = aya_obj::Object::parse(EBPF_OBJ).unwrap();
     let size = |m: &str| obj.maps.get(m).map(aya_obj::Map::value_size);
-    assert!(size("RECOVER_WORK").is_some(), "no RECOVER_WORK");
-    assert_eq!(size("RECOVER_WORK"), size(maps::ARGV_WORK));
+    // As in 0.1.0-rc.4: a pin of that size may be one that 0.1.0-rc.3 left
+    // unguarded and 0.1.0-rc.4 then took again and guarded. Another size makes
+    // the loader replace it. ARGV_WORK keeps its size, and with it its pin.
+    const RC4: u32 = 6152;
+    assert_eq!(size(maps::ARGV_WORK), Some(RC4));
+    assert_eq!(size(maps::RECOVER_WORK), Some(RC4 + 8));
 }
 
 /// The helper a `call` names, 0 for a call within the object.
@@ -399,6 +503,30 @@ fn next_calls_reads_offsets_of_jumps_only() {
     assert_eq!(next_calls(&code, 0), [(3, 2), (4, 3)]);
 }
 
+/// The map that the helper call at `at` in the program section `sec` gets: the
+/// one that was put in the first argument's register last. The instructions
+/// before the call are read back to the next jump or call at most.
+fn map_of_call(file: &object::File<'_>, sec: &str, at: usize) -> String {
+    let insns = section(file, sec);
+    let insn = |i: usize| &insns[i * 8..][..8];
+    let load = (0..at)
+        .rev()
+        // The second half of a 64-bit constant has the opcode 0.
+        .take_while(|&i| !matches!(insn(i)[0] & 7, 5 | 6))
+        .find(|&i| insn(i)[0] != 0 && insn(i)[1] & 0xf == 1 && !matches!(insn(i)[0] & 7, 2 | 3))
+        .unwrap_or_else(|| panic!("{sec}: no map before the call at {at}"));
+    assert_eq!(insn(load)[0], 0x18, "{sec}: no constant at {load}");
+    let code = file.section_by_name(sec).unwrap();
+    let (_, reloc) = code
+        .relocations()
+        .find(|(offset, _)| *offset == load as u64 * 8)
+        .unwrap_or_else(|| panic!("{sec}: the constant at {load} is no map"));
+    let object::RelocationTarget::Symbol(index) = reloc.target() else {
+        panic!("{sec}: {reloc:?}");
+    };
+    file.symbol_by_index(index).unwrap().name().unwrap().into()
+}
+
 /// A new process can get the pid of one whose exit left a lineage row
 /// behind. With a parent that has no lineage nothing is written over the
 /// row, so the fork program has to remove it.
@@ -407,6 +535,10 @@ fn next_calls_reads_offsets_of_jumps_only() {
 /// child's task storage. So the program looks at the storage once the row is
 /// gone, and not before, and writes the row again if there is a value. It
 /// looks nowhere else for one, and counts a row it could not write.
+///
+/// The other row it removes is the one in `FOREIGN_CODE`, when the parent has
+/// none there. No look at the storage follows that. The exit program removes
+/// one row from each.
 #[test]
 fn the_fork_program_removes_a_map_row() {
     const LOOKUP: i32 = 1;
@@ -422,13 +554,39 @@ fn the_fork_program_removes_a_map_row() {
         let is_delete = |i: &usize| helper(&code[*i]) == Some(DELETE);
         (0..code.len()).filter(is_delete).collect()
     };
-    assert_eq!(deletes(&code("tp_btf/sched_process_exit")).len(), 2);
-    let fork = code("tp_btf/sched_process_fork");
-    let [delete] = deletes(&fork)[..] else {
-        panic!("deletes at {:?}", deletes(&fork));
-    };
-    let [(look, STORAGE_GET)] = next_calls(&fork, delete)[..] else {
-        panic!("after the delete: {:?}", next_calls(&fork, delete));
+    const EXIT: &str = "tp_btf/sched_process_exit";
+    const FORK: &str = "tp_btf/sched_process_fork";
+    let ended: Vec<_> = deletes(&code(EXIT))
+        .into_iter()
+        .map(|d| map_of_call(&file, EXIT, d))
+        .collect();
+    let mut sorted = ended.clone();
+    sorted.sort();
+    assert_eq!(sorted, [maps::FOREIGN_CODE, maps::LINEAGE_BY_TGID]);
+    let fork = code(FORK);
+    for d in deletes(&fork) {
+        let looks = matches!(next_calls(&fork, d)[..], [(_, STORAGE_GET)]);
+        let want = if looks {
+            maps::LINEAGE_BY_TGID
+        } else {
+            maps::FOREIGN_CODE
+        };
+        assert_eq!(map_of_call(&file, FORK, d), want, "the delete at {d}");
+    }
+    let after: Vec<_> = deletes(&fork)
+        .into_iter()
+        .map(|d| next_calls(&fork, d))
+        .collect();
+    assert_eq!(after.len(), 2, "after the deletes: {after:?}");
+    let looks: Vec<usize> = after
+        .iter()
+        .filter_map(|next| match next[..] {
+            [(look, STORAGE_GET)] => Some(look),
+            _ => None,
+        })
+        .collect();
+    let [look] = looks[..] else {
+        panic!("after the deletes: {after:?}");
     };
     let [(put, UPDATE)] = next_calls(&fork, look)[..] else {
         panic!("after the read: {:?}", next_calls(&fork, look));
@@ -437,6 +595,56 @@ fn the_fork_program_removes_a_map_row() {
     let [(_, LOOKUP)] = next_calls(&fork, put)[..] else {
         panic!("after the update: {:?}", next_calls(&fork, put));
     };
+}
+
+/// The programs whose code refers to the global `name`.
+fn programs_that_read<'a>(file: &'a object::File<'a>, name: &str) -> BTreeSet<&'a str> {
+    let global = file
+        .symbols()
+        .find(|s| s.name() == Ok(name) && s.is_definition())
+        .unwrap_or_else(|| panic!("{name} missing from embedded eBPF object"));
+    let range = global.address()..global.address() + global.size();
+    let mut found = BTreeSet::new();
+    for code in file.sections().filter(|s| s.kind() == SectionKind::Text) {
+        let insns = code.data().unwrap();
+        for (at, reloc) in code.relocations() {
+            let RelocationTarget::Symbol(index) = reloc.target() else {
+                continue;
+            };
+            let target = file.symbol_by_index(index).unwrap();
+            // The symbol can be the section: the instruction has the rest.
+            let imm = &insns[at as usize + 4..][..4];
+            let imm = i32::from_le_bytes(imm.try_into().unwrap());
+            let address = target.address().wrapping_add_signed(imm.into());
+            if target.section_index() != global.section_index() || !range.contains(&address) {
+                continue;
+            }
+            found.extend(
+                file.symbols()
+                    .filter(|s| s.kind() == SymbolKind::Text)
+                    .filter(|s| s.section_index() == Some(code.index()))
+                    .filter(|s| (s.address()..s.address() + s.size()).contains(&at))
+                    .filter_map(|s| s.name().ok()),
+            );
+        }
+    }
+    found
+}
+
+/// Whether the tags that `trueroot_xcred` left are those of this exec, or of
+/// an earlier one that nothing recorded, shows in a mark that no two execs of
+/// a process share: the kernel's count of its execs. The program that leaves
+/// the mark and both that record an exec have to read that count.
+///
+/// The address of the process's memory is no such mark. Of three execs A, B
+/// and C, C can get the memory that A had. If nothing recorded A, and no
+/// program ran for B, C would keep A's tags.
+#[test]
+fn the_mark_of_early_tags_is_the_count_of_execs() {
+    let file = object::File::parse(EBPF_OBJ).unwrap();
+    let readers = programs_that_read(&file, "OFF_TASK_SELF_EXEC_ID");
+    let want = ["trueroot_exec", "trueroot_xcred", "trueroot_xrec"];
+    assert_eq!(readers, BTreeSet::from(want));
 }
 
 /// The mark that voids an opener exception: the program on the LSM hook and
@@ -455,6 +663,26 @@ fn object_has_the_foreign_code_programs() {
     let obj = aya_obj::Object::parse(EBPF_OBJ).unwrap();
     let rows = |m: &str| obj.maps.get(m).expect("map missing").max_entries();
     assert_eq!(rows(maps::FOREIGN_CODE), rows(maps::LINEAGE_BY_TGID));
+    let map = obj.maps.get(maps::FOREIGN_CODE).expect("map missing");
+    let want = size_of::<trueroot_common::foreign::StartRow>();
+    assert_eq!((map.value_size() as usize, want), (32, 32));
+}
+
+/// `trueroot_bprm` makes a `FOREIGN_CODE` row, not only changes one: a
+/// process with lineage and none after an exec is one whose exec began before
+/// the program was attached.
+#[test]
+fn the_program_before_an_exec_makes_a_row() {
+    const UPDATE: i32 = 2;
+    const SEC: &str = "fentry/security_bprm_check";
+    let file = object::File::parse(EBPF_OBJ).unwrap();
+    let program = file.symbol_by_name("trueroot_bprm").unwrap();
+    let first = program.address() as usize / 8;
+    let code = section(&file, SEC);
+    let updates = (first..first + program.size() as usize / 8)
+        .filter(|&i| helper(&code[i * 8..][..8]) == Some(UPDATE));
+    let maps: Vec<_> = updates.map(|i| map_of_call(&file, SEC, i)).collect();
+    assert!(maps.contains(&maps::FOREIGN_CODE.into()), "{maps:?}");
 }
 
 /// Every offset the loader writes exists in the object (`override_global`
@@ -602,6 +830,13 @@ fn object_has_the_guard_and_the_bprm_noop() {
                 .any(|s| object::ObjectSymbol::name(&s) == Ok("PAGE_OFFSET_BASE_ADDR")),
         "PAGE_OFFSET_BASE_ADDR is not a global of the object"
     );
+}
+
+/// The loader writes it; a name it does not find would fail every load.
+#[test]
+fn object_has_the_net_task_storage_global() {
+    let file = object::File::parse(EBPF_OBJ).unwrap();
+    assert!(file.symbols().any(|s| s.name() == Ok("NET_TASK_STORAGE")));
 }
 
 /// W4: the five net programs and their always-rejected stand-ins.

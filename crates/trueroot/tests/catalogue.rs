@@ -3,13 +3,14 @@
 //! BPF or `/sys/fs/bpf`.
 
 use std::cell::RefCell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use trueroot::catalogue::gather::{Answer, Found, Part, RawPath, Round, What};
 use trueroot::catalogue::{
     self, CatalogueFile, CatalogueKeys, CatalogueMaps, Refresher, ResolvedCatalogue, apply_diff,
     argv_token, diff, resolve,
@@ -894,6 +895,8 @@ exe = ["nix-daemon"]
 struct FakeMaps {
     ops: RefCell<Vec<String>>,
     keys: CatalogueKeys,
+    /// Rows of `keys.inode` that are not empty.
+    rows: BTreeMap<InodeKey, CatalogueEntry>,
     fail_puts: usize,
 }
 
@@ -909,10 +912,15 @@ impl FakeMaps {
 }
 
 impl CatalogueMaps for FakeMaps {
-    fn put_inode(&mut self, k: &InodeKey, _: &CatalogueEntry) -> io::Result<()> {
+    fn put_inode(&mut self, k: &InodeKey, v: &CatalogueEntry) -> io::Result<()> {
         self.put(format!("put inode {}", k.ino))?;
         self.keys.inode.insert(*k);
+        self.rows.insert(*k, *v);
         Ok(())
+    }
+    fn inode(&self, k: &InodeKey) -> io::Result<Option<CatalogueEntry>> {
+        let row = self.rows.get(k).copied().unwrap_or(entry(0, 0));
+        Ok(self.keys.inode.contains(k).then_some(row))
     }
     fn put_argv(&mut self, k: &ArgKey, _: &CatalogueEntry) -> io::Result<()> {
         self.put(format!("put argv {}", k.interp_class))?;
@@ -1835,4 +1843,206 @@ fn refresh_time_with_many_version_directories() {
     let took = t.elapsed();
     eprintln!("600 version directories, {} rows: {took:?}", r.inode.len());
     assert!(took < catalogue::REFRESH_INTERVAL / 3, "{took:?}");
+}
+
+/// A round of a [`Gatherer`]: the file, what each home gave (inode numbers of
+/// `agent` files), and the homes that did not answer.
+fn round(file: &CatalogueFile, gave: &[(&str, &[u64])], held: &[&str]) -> Round {
+    let part = |home: &str| Part::new(What::Home, home);
+    let found = |home: &str, ino: u64| Found {
+        entry: 0,
+        name: 0,
+        dir: 0,
+        path: RawPath(format!("{home}/{ino}").into()),
+        canon: RawPath(format!("{home}/{ino}").into()),
+        rooted: false,
+        system: false,
+        home: Some(RawPath(home.into())),
+        outside: false,
+        key: Some((1, ino)),
+        magic: None,
+        problem: None,
+    };
+    Round {
+        file: Some(Ok((file.clone(), true))),
+        answers: gave
+            .iter()
+            .map(|(home, inos)| {
+                let found = inos.iter().map(|i| found(home, *i)).collect();
+                let cut = Vec::new();
+                (part(home), Answer { found, cut })
+            })
+            .collect(),
+        unanswered: held.iter().map(|h| part(h)).collect(),
+        ended: None,
+    }
+}
+
+fn agent_file(extra: &str) -> CatalogueFile {
+    CatalogueFile::parse(&format!(
+        "search_paths = [\"/home/*/bin\"]\n\
+         [[entry]]\nid = \"agent\"\ntags = [\"AGENT\"]\nexe = [\"agent\"{extra}]\n"
+    ))
+    .unwrap()
+}
+
+/// What an earlier daemon left: a row of the held home (5), one that nobody
+/// has any more (6), and one with trust (7).
+fn left_by_an_earlier_daemon() -> FakeMaps {
+    let mut maps = FakeMaps::default();
+    for (ino, tags) in [(5, tags::AGENT), (6, tags::AGENT), (7, tags::PKG_MANAGER)] {
+        maps.keys.inode.insert(ikey(ino));
+        maps.rows.insert(ikey(ino), entry(1, tags));
+    }
+    maps.keys
+        .argv
+        .insert(catalogue::arg_key(interp::NODE, "old").unwrap());
+    maps
+}
+
+fn inodes(maps: &FakeMaps) -> Vec<u64> {
+    maps.keys.inode.iter().map(|k| k.ino).collect()
+}
+
+#[test]
+fn at_start_a_home_without_an_answer_loses_no_row() {
+    let (file, mut maps) = (agent_file(""), left_by_an_earlier_daemon());
+    let mut r = Refresher::new();
+    let now = Instant::now();
+    r.refresh_round(
+        round(&file, &[("/home/a", &[1])], &["/home/b"]),
+        &mut maps,
+        now,
+    )
+    .unwrap();
+    // Not the row with trust: its file may be gone, and its number used again.
+    assert_eq!(inodes(&maps), [1, 5, 6]);
+    assert!(maps.keys.argv.is_empty(), "the file says all about those");
+
+    // It stays that way until every home has answered.
+    r.refresh_round(
+        round(&file, &[("/home/a", &[2])], &["/home/b"]),
+        &mut maps,
+        now,
+    )
+    .unwrap();
+    assert_eq!(inodes(&maps), [2, 5, 6]);
+    let all: &[(&str, &[u64])] = &[("/home/a", &[2]), ("/home/b", &[5])];
+    r.refresh_round(round(&file, all, &[]), &mut maps, now)
+        .unwrap();
+    assert_eq!(inodes(&maps), [2, 5]);
+}
+
+#[test]
+fn a_home_that_stops_answering_keeps_what_it_gave() {
+    let (file, mut maps) = (agent_file(""), FakeMaps::default());
+    let mut r = Refresher::new();
+    let now = Instant::now();
+    let all: &[(&str, &[u64])] = &[("/home/a", &[1, 2]), ("/home/b", &[5])];
+    r.refresh_round(round(&file, all, &[]), &mut maps, now)
+        .unwrap();
+    r.refresh_round(
+        round(&file, &[("/home/a", &[2])], &["/home/b"]),
+        &mut maps,
+        now,
+    )
+    .unwrap();
+    assert_eq!(inodes(&maps), [2, 5], "one that answers is still followed");
+
+    // Also under a new catalogue, which its old answer does not fit.
+    let new = agent_file(", \"other\"");
+    r.refresh_round(
+        round(&new, &[("/home/a", &[2])], &["/home/b"]),
+        &mut maps,
+        now,
+    )
+    .unwrap();
+    assert_eq!(inodes(&maps), [2, 5]);
+    // A home that is gone, not one without an answer.
+    r.refresh_round(round(&new, &[("/home/a", &[2])], &[]), &mut maps, now)
+        .unwrap();
+    assert_eq!(inodes(&maps), [2]);
+}
+
+/// The search path that is missing can have the file that a user's link leads to.
+#[test]
+fn a_link_changes_no_row_while_a_search_path_has_no_answer() {
+    let file = |extra: &str| {
+        CatalogueFile::parse(&format!(
+            "search_paths = [\"/usr/local/bin\", \"/home/*/bin\"]\n\
+             [[entry]]\nid = \"agent\"\ntags = [\"AGENT\"]\nexe = [\"agent\"{extra}]\n\
+             [[entry]]\nid = \"other\"\ntags = [\"PKG_INSTALL\"]\nexe = [\"other\"]\n"
+        ))
+        .unwrap()
+    };
+    let (file, changed) = (file(""), file(", \"new\""));
+    let search = Part::new(What::Search, "/usr/local/bin");
+    // Of `/home/a`: a file of its own (1), and links to the system's, for the
+    // entry that has the row (6), for another one (5), and without a row (8).
+    let of_home = |file: &CatalogueFile, inos: &[u64]| {
+        let mut r = round(file, &[("/home/a", inos)], &[]);
+        for f in r.answers.values_mut().flat_map(|a| &mut a.found) {
+            let (_, ino) = f.key.unwrap();
+            (f.entry, f.system) = (usize::from(ino != 6), ino != 1);
+        }
+        r
+    };
+    let mut maps = left_by_an_earlier_daemon();
+    let mut r = Refresher::new();
+    let held = |r: &mut Refresher, maps: &mut FakeMaps, file, homes: &[&[u64]], want: &[u64]| {
+        for inos in homes {
+            let mut round = of_home(file, inos);
+            round.unanswered.insert(search.clone());
+            r.refresh_round(round, maps, Instant::now()).unwrap();
+            assert_eq!(inodes(maps), want);
+            assert_eq!(maps.rows[&ikey(5)], entry(1, tags::AGENT));
+            assert_eq!(maps.rows[&ikey(8)], entry(2, tags::PKG_INSTALL));
+        }
+    };
+    // Row 6 also stays when the link to it is gone.
+    let homes: &[&[u64]] = &[&[1, 5, 6, 8], &[1, 5, 8], &[1, 5, 8]];
+    held(&mut r, &mut maps, &file, homes, &[1, 5, 6, 8]);
+
+    let mut all = of_home(&file, &[1, 5, 8]);
+    let mut found = all.answers.values().next().unwrap().found[1].clone();
+    (found.entry, found.rooted, found.home) = (0, true, None);
+    let answer = Answer {
+        found: vec![found],
+        cut: Vec::new(),
+    };
+    all.answers.insert(search.clone(), answer);
+    r.refresh_round(all, &mut maps, Instant::now()).unwrap();
+    // What it answered counts when it stops answering, and its row stays when
+    // that no longer fits the catalogue file.
+    held(&mut r, &mut maps, &file, &homes[1..], &[1, 5, 8]);
+    held(&mut r, &mut maps, &changed, &homes[1..], &[1, 5, 8]);
+}
+
+#[test]
+fn a_catalogue_file_without_an_answer_changes_nothing() {
+    let mut maps = left_by_an_earlier_daemon();
+    let mut r = Refresher::new();
+    let none = Round {
+        unanswered: [Part::new(What::File, "/etc/trueroot/catalogue.toml")].into(),
+        ..Round::default()
+    };
+    assert_eq!(none.missing(), ["/etc/trueroot/catalogue.toml"]);
+    assert!(r.refresh_round(none, &mut maps, Instant::now()).is_err());
+    assert_eq!(inodes(&maps), [5, 6, 7]);
+    assert!(maps.ops.borrow().is_empty());
+}
+
+/// Rows that are only kept must not take the room of those that are known.
+#[test]
+fn kept_rows_give_way_when_the_map_is_full() {
+    let (file, mut maps) = (agent_file(""), FakeMaps::default());
+    for ino in 0..4096 {
+        maps.keys.inode.insert(ikey(1000 + ino));
+    }
+    let mut r = Refresher::new();
+    let partial = round(&file, &[("/home/a", &[1])], &["/home/b"]);
+    r.refresh_round(partial, &mut maps, Instant::now()).unwrap();
+    assert_eq!(inodes(&maps), [1]);
+    let ops = maps.ops.borrow();
+    assert_eq!(ops.last().unwrap(), "put inode 1", "room first");
 }

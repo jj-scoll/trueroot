@@ -15,13 +15,22 @@ use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 
 use super::Scenario;
+use super::av::remove_sigs;
 use super::lineage::command;
 use super::loader::{READY, fresh, start_ready};
 use crate::ctx::Ctx;
 
 /// The Lima legs with BPF-LSM. Without it no hook reports a file change, and
 /// on NixOS `/bin/cat` does not exist.
-pub(super) const LEGS: &[&str] = &["fedora", "debian12", "ubuntu2404", "alma9"];
+pub(super) const LEGS: &[&str] = &[
+    "fedora",
+    "debian12",
+    "ubuntu2404",
+    "alma9",
+    "ubuntu2604",
+    "al2023",
+    "debian13",
+];
 
 pub const SCENARIOS: &[Scenario] = &[Scenario {
     name: "server_profile_alerts_once_each",
@@ -37,7 +46,7 @@ const CRON_DIR: &str = "/etc/cron.d";
 const CRON_FILE: &str = "/etc/cron.d/trueroot-vmtest";
 /// `nobody`: no login, no lineage tag, and may not read `/etc/shadow`. The
 /// rule is about the attempt.
-const NOBODY: u32 = 65534;
+pub(super) const NOBODY: u32 = 65534;
 /// `fim_settle_ms` (2 s) and the feed's flush, with room for a slow leg.
 const SOON: Duration = Duration::from_secs(20);
 
@@ -101,11 +110,11 @@ pub(super) fn clean() -> Result<()> {
         FORWARD_DIR,
         "/var/lib/trueroot/fim",
         "/var/lib/trueroot/av",
-        "/var/lib/trueroot/sigs",
         "/run/trueroot/fim",
     ] {
         remove_dir(dir)?;
     }
+    remove_sigs()?;
     if Path::new(CRON_FILE).exists() {
         fs::remove_file(CRON_FILE).with_context(|| format!("removing {CRON_FILE}"))?;
     }

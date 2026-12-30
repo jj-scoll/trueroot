@@ -46,15 +46,24 @@
 //! dead or untagged processes and rewrites rows that disagree with task
 //! storage, so a reused pid does not inherit a stale row (review I5).
 //!
+//! After the walk each process with lineage also gets the mirror row if it has
+//! none, and, if it got its lineage from this start, a `FOREIGN_CODE` row that
+//! names the program it runs now ([`start_row`]). Without that row no opener
+//! exception counts for it. So a new version of the daemon vouches for no
+//! process that an earlier one gave its lineage, until its next exec. How many
+//! have none, and why, is in [`SeedStats::void`].
+//!
 //! Every seeded tag is reported with `match_kind::SEED` (see
 //! [`SeedRecord::origins`] and `EntityCache::add_seeded`).
 
+use std::collections::BTreeMap;
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 use std::path::Path;
 use std::time::Duration;
 
 use aya::maps::{Array, HashMap as BpfHashMap, Map, MapData};
+use trueroot_common::foreign::StartRow;
 use trueroot_common::{
     CatalogueEntry, InodeKey, SessionRef, TaskLineage, WebUnitKey, maps, seed_ctl, tags,
 };
@@ -63,10 +72,18 @@ use crate::catalogue::{self, ResolvedCatalogue};
 use crate::procfs::Procfs;
 use crate::task_storage::TaskStorageMap;
 
+mod args;
 mod kernel;
+mod start;
 mod tree;
+#[cfg(test)]
+mod upgrade;
 
+pub use args::serve as serve_args;
 use kernel::Kernel;
+pub use start::{
+    KEPT_FILE, NoStart, forget_starts, is_kept, keep_map, kept_map, stale_starts, start_row,
+};
 use tree::Limit;
 
 /// What seeding needs to know about one running process.
@@ -84,6 +101,10 @@ pub struct ProcInfo {
     pub exe_path: Vec<u8>,
     /// `/proc/<pid>/cmdline`, split at NULs.
     pub argv: Vec<Vec<u8>>,
+    /// `argv` is empty because it did not come, which its user can bring about.
+    pub args_withheld: bool,
+    /// Not all of this could be read, or not of one program: it is counted.
+    pub unread: bool,
     /// The cgroup v2 path of `/proc/<pid>/cgroup` (its `0::` line); empty
     /// when there is none.
     pub cgroup: Vec<u8>,
@@ -149,6 +170,23 @@ pub struct SeedStats {
     pub records: Vec<SeedRecord>,
     /// Every process read, tagged or not, for the entity cache.
     pub procs: Vec<SeedProc>,
+    /// How many processes with lineage no opener exception counts for.
+    pub void: BTreeMap<NoStart, u64>,
+}
+
+impl SeedStats {
+    /// [`Self::void`] for the log; `None` when there is nothing to say.
+    pub fn void_line(&self) -> Option<String> {
+        let all: u64 = self.void.values().sum();
+        let each: Vec<String> = self.void.iter().map(|(w, n)| format!("{n} {w}")).collect();
+        (all > 0).then(|| {
+            format!(
+                "no opener exception counts for {all} running processes until they are started \
+                 again: {}",
+                each.join(", ")
+            )
+        })
+    }
 }
 
 /// How the line in `status.json` `reasons` about [`SeedGaps`] starts.
@@ -163,6 +201,9 @@ pub const SKIPPED: &str = "runs of the fork program were skipped by the kernel, 
 pub struct SeedGaps {
     /// Alive, and what it is or what it runs could not be read.
     pub unreadable: u64,
+    /// Those of them whose program was found and whose arguments did not come:
+    /// they have the restricting tags that these could have given them.
+    pub assumed: u64,
     /// With an ancestor that exited before it was read: what that one held
     /// may be missing.
     pub unresolved: u64,
@@ -190,6 +231,10 @@ impl SeedGaps {
     pub fn reason(&self) -> Option<String> {
         let mut parts: Vec<String> = [
             (self.unreadable, "could not be read"),
+            (
+                self.assumed,
+                "of these are taken for what their arguments could have made them",
+            ),
             (self.unresolved, "had an ancestor that exited unread"),
             (self.unwritten, "could not be written"),
             (self.forks_lost, "forks were not recorded"),
@@ -302,7 +347,11 @@ pub fn compute(
         .collect();
 
     let self_tags = hits.iter().fold(0, |a, e| a | e.self_tags);
-    let added = self_tags & !l.tags;
+    // Its user can keep its arguments back: it may be whatever they make it.
+    let (own, children) = m_exe
+        .filter(|_| p.args_withheld)
+        .map_or((0, 0), |e| resolved.by_any_argument(&e));
+    let added = (self_tags | own) & !l.tags;
     // As `exec.rs` phase 6: WEB_SPAWN when a web runtime's lineage runs a
     // non-runtime image. Its origin names this process with no catalogue
     // id, as `EntityCache::origins` does for the kernel path.
@@ -315,6 +364,7 @@ pub fn compute(
             .filter(|e| e.id != 0)
             .fold(0, |a, e| a | resolved.child_tags(e, &argv));
     }
+    l.child_tags |= children;
     for bit in bits(added) {
         origins.retain(|o| o.tag != bit);
         origins.push(SeedOrigin {
@@ -412,6 +462,14 @@ pub struct SeedMaps<'a> {
     pub by_tgid: &'a mut BpfHashMap<MapData, u32, TaskLineage>,
     /// `SEED_FORKS`, which seeding empties.
     pub forks: &'a mut BpfHashMap<MapData, SessionRef, [SessionRef; 2]>,
+    /// `FOREIGN_CODE`; `None` when it is not available.
+    pub started: Option<BpfHashMap<MapData, u32, StartRow>>,
+}
+
+/// The task-storage value of process `tgid`; an error when there is no such
+/// process.
+pub fn lineage_of(task: &TaskStorageMap, tgid: u32) -> io::Result<Option<TaskLineage>> {
+    task.get(pidfd_open(tgid)?.as_raw_fd())
 }
 
 /// The map `name` by its pin in `dir`. Never from the loaded object: the
@@ -526,8 +584,8 @@ const LIMIT: Limit = Limit {
 
 /// Seeds every running process (see the module docs) through the pinned maps
 /// in `dir`. `beat` beats the heartbeat, and is called for each process: all
-/// of them can take longer than `heartbeat_timeout_s`, one that hangs must
-/// not look alive.
+/// of them can take longer than `heartbeat_timeout_s`, one that hangs must not
+/// look alive.
 pub fn seed_existing(
     dir: &Path,
     resolved: &ResolvedCatalogue,
@@ -538,10 +596,17 @@ pub fn seed_existing(
     let mut by_tgid =
         BpfHashMap::try_from(open(maps::LINEAGE_BY_TGID)?).map_err(|e| e.to_string())?;
     let mut forks = BpfHashMap::try_from(open(maps::SEED_FORKS)?).map_err(|e| e.to_string())?;
+    let started = open(maps::FOREIGN_CODE)
+        .and_then(|m| BpfHashMap::try_from(m).map_err(|e| e.to_string()))
+        .inspect_err(|e| {
+            log::error!("seed: opener exceptions are void for running processes: {e}");
+        })
+        .ok();
     let mut maps = SeedMaps {
         task: &task,
         by_tgid: &mut by_tgid,
         forks: &mut forks,
+        started,
     };
     seed_with(&mut maps, resolved, beat).map_err(|e| e.to_string())
 }
@@ -552,25 +617,18 @@ fn seed_with(
     beat: &dyn Fn(),
 ) -> io::Result<SeedStats> {
     let npt = ns_per_tick();
-    let (proc, shared) = match Procfs::detached() {
-        Ok(own) => (own, false),
-        Err(e) => {
-            log::warn!("seed: no procfs of its own ({e}); reading /proc");
-            (Procfs::mounted()?, true)
-        }
-    };
+    let proc = Procfs::own()?;
     let mut kernel = Kernel::new(maps, proc, npt, beat)?;
-    let mut stats = tree::seed(&mut kernel, resolved, npt, LIMIT)?;
+    let (mut stats, first) = tree::seed(&mut kernel, resolved, npt, LIMIT)?;
+    stats.void = kernel.starts(first);
     stats.gaps.unwritten += kernel.unmirrored;
     stats.gaps.forks_unread = kernel.fork_errors();
-    stats.gaps.shared_proc = shared;
+    stats.gaps.shared_proc = !proc.is_own();
     Ok(stats)
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeMap;
-
     use trueroot_common::interp;
 
     use super::*;
@@ -629,14 +687,29 @@ mod tests {
             exe_name: name.into(),
             exe_path: format!("/bin/{name}").into_bytes(),
             argv: argv.iter().map(|a| a.as_bytes().to_vec()).collect(),
+            args_withheld: false,
+            unread: false,
             cgroup: Vec::new(),
             read_ns: 0,
             image_ns: 0,
         }
     }
 
-    fn tagged(t: u32) -> TaskLineage {
+    pub(super) fn tagged(t: u32) -> TaskLineage {
         TaskLineage { tags: t, ..EMPTY }
+    }
+
+    #[test]
+    fn the_log_says_how_many_have_no_start_and_why() {
+        let mut s = SeedStats::default();
+        assert_eq!(s.void_line(), None);
+        s.void = BTreeMap::from([(NoStart::Lost, 2), (NoStart::Exe, 1)]);
+        assert_eq!(
+            s.void_line().unwrap(),
+            "no opener exception counts for 3 running processes until they are started again: \
+             1 whose program could not be identified, \
+             2 that this version did not see start, as after an upgrade"
+        );
     }
 
     /// Review I5: rows of dead processes and of processes without a
@@ -906,6 +979,55 @@ mod tests {
             NS,
         );
         assert!(is_empty(&r.lineage));
+    }
+
+    /// Its user can keep the arguments from being read. That must not hide
+    /// an agent, and must not make anything trusted.
+    #[test]
+    fn a_program_that_hides_its_arguments_is_what_they_can_make_it() {
+        const PYTHON_EXE: InodeKey = InodeKey { dev: 1, ino: 14 };
+        let mut c = catalogue();
+        c.argv.insert(
+            catalogue::arg_key(interp::NODE, "pm.js").unwrap(),
+            entry(7, 0, 0, 0),
+        );
+        c.argv.insert(
+            catalogue::gate_key(7, "add").unwrap(),
+            entry(7, 0, tags::PKG_INSTALL, 0),
+        );
+        c.argv.insert(
+            catalogue::arg_key(interp::PYTHON, "web.py").unwrap(),
+            entry(8, tags::WEB_RUNTIME | tags::PKG_MANAGER, 0, 0),
+        );
+        c.inode
+            .insert(PYTHON_EXE, (entry(0, 0, 0, interp::PYTHON), "/py".into()));
+        let hides = |tgid, ppid, exe, name| ProcInfo {
+            args_withheld: true,
+            ..proc_(tgid, ppid, Some(exe), name, &[])
+        };
+        let node = compute(&hides(9, 1, NODE_EXE, "node"), None, &c, NS);
+        assert_eq!(node.lineage.tags, tags::AGENT);
+        assert_eq!(node.lineage.child_tags, tags::PKG_INSTALL);
+        assert_eq!(node.lineage.agent_session.root_tgid, 9);
+        assert_eq!(node.catalogue_id, 0);
+        let kid = compute(&proc_(10, 9, None, "sh", &["sh"]), Some(&node), &c, NS);
+        assert_eq!(kid.lineage.tags, tags::AGENT | tags::PKG_INSTALL);
+        // One that is known without them, but not what it does.
+        let pm = compute(&hides(11, 1, PM_EXE, "lt-pm"), None, &c, NS);
+        assert_eq!(
+            (pm.lineage.tags, pm.lineage.child_tags),
+            (0, tags::PKG_INSTALL)
+        );
+        // Nothing depends on them, or nothing that takes rights away.
+        for (exe, name) in [(PYTHON_EXE, "python"), (InodeKey { dev: 1, ino: 99 }, "sh")] {
+            let r = compute(&hides(12, 1, exe, name), None, &c, NS);
+            assert!(is_empty(&r.lineage), "{name}: {r:?}");
+        }
+        // Below a web server it is what the server started, as without them.
+        let web = compute(&proc_(13, 1, Some(WEB_EXE), "web", &["web"]), None, &c, NS);
+        let r = compute(&hides(14, 13, NODE_EXE, "node"), Some(&web), &c, NS);
+        let want = tags::WEB_RUNTIME | tags::WEB_SPAWN | tags::AGENT;
+        assert_eq!(r.lineage.tags, want);
     }
 
     #[test]

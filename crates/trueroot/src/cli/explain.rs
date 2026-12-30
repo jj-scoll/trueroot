@@ -1,11 +1,14 @@
 //! `trueroot explain <event-id>`: why an event looks the way it does.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
+use jiff::{SignedDuration, Timestamp};
 use trueroot_events::{EntityId, Event, EventId};
 
 use super::{EXIT_MALFORMED_ID, EXIT_NOT_FOUND, label, report_read_error, sanitize};
 use crate::config::Config;
+use crate::replay::CoveragePoint;
 use crate::store::{ReadError, StoreReader};
 
 pub fn run(cfg: &Config, id: &str) -> u8 {
@@ -31,7 +34,7 @@ pub fn run(cfg: &Config, id: &str) -> u8 {
         }
         Err(e) => return report_read_error(&e),
     };
-    match render(&event, &reader) {
+    match render(&event, &reader, cfg.coverage_interval_s) {
         Ok(s) => {
             print!("{s}");
             0
@@ -40,7 +43,34 @@ pub fn run(cfg: &Config, id: &str) -> u8 {
     }
 }
 
-fn render(e: &Event, reader: &StoreReader) -> Result<String, ReadError> {
+/// When the store was full, by the first coverage report after `at` or, if
+/// that says otherwise or is missing, by the last one before. A full store
+/// keeps alerts and refuses the rows of processes.
+fn store_full_near(
+    reader: &StoreReader,
+    at: Timestamp,
+    interval_s: u64,
+) -> Result<Option<Timestamp>, ReadError> {
+    let interval = SignedDuration::from_secs(i64::try_from(interval_s).unwrap_or(i64::MAX));
+    let near = interval.saturating_mul(2);
+    let since = at.checked_sub(near).unwrap_or(Timestamp::MIN);
+    let until = at.checked_add(near).unwrap_or(Timestamp::MAX);
+    let (mut before, mut after) = (None, None);
+    reader.scan(since, until, &["coverage"], &mut |json| {
+        let point = serde_json::from_str(json)
+            .ok()
+            .and_then(|e| CoveragePoint::from_event(&e));
+        match point {
+            Some(p) if p.at < at => before = Some(p),
+            Some(p) if after.is_none() => after = Some(p),
+            _ => {}
+        }
+    })?;
+    let mut full = [after, before].into_iter().flatten();
+    Ok(full.find(|p| p.store_degraded).map(|p| p.at))
+}
+
+fn render(e: &Event, reader: &StoreReader, interval_s: u64) -> Result<String, ReadError> {
     let mut out = String::new();
     let _ = writeln!(out, "Event");
     let _ = writeln!(out, "  id:       {}", e.event.id);
@@ -244,10 +274,12 @@ fn render(e: &Event, reader: &StoreReader) -> Result<String, ReadError> {
     if chain.is_empty() {
         out.push_str("  (event has no process)\n");
     }
+    let mut missing = false;
+    let mut unread = BTreeMap::new();
     for (i, ent) in chain.iter().enumerate() {
         let n = i + 1;
         let ent_s = sanitize(ent.as_str());
-        match reader.process(ent)? {
+        match reader.process(ent, &mut unread)? {
             Some(p) => {
                 let _ = writeln!(
                     out,
@@ -257,6 +289,7 @@ fn render(e: &Event, reader: &StoreReader) -> Result<String, ReadError> {
                 );
             }
             None => {
+                missing = true;
                 let _ = writeln!(out, "  {n}. {ent_s}  (process not in store)");
             }
         }
@@ -274,6 +307,22 @@ fn render(e: &Event, reader: &StoreReader) -> Result<String, ReadError> {
                 );
             }
         }
+    }
+
+    if missing {
+        for (day, why) in &unread {
+            let _ = writeln!(
+                out,
+                "  note: the store's file of {day} could not be read, and may have it: {}",
+                sanitize(why)
+            );
+        }
+    }
+    if missing && let Some(at) = store_full_near(reader, e.timestamp, interval_s)? {
+        let _ = writeln!(
+            out,
+            "  note: the store was full at {at}; what started while it was full is not in it"
+        );
     }
 
     out.push_str("\nTags\n");

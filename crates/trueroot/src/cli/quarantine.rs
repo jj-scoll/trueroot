@@ -17,7 +17,7 @@ use trueroot_events::{Event, EventId, User};
 
 use super::{EXIT_ERROR, EXIT_NOT_FOUND, EXIT_PERMISSION, sanitize};
 use crate::av::cache::Cookie;
-use crate::av::holders;
+use crate::av::holders::Never;
 use crate::av::kernel::NoDenyMap;
 use crate::av::manager::{LinkResult, spawn_worker};
 use crate::av::outbox;
@@ -167,7 +167,9 @@ pub fn add(cfg: &Config, path: &Path) -> u8 {
         );
         return EXIT_REFUSED;
     }
-    let key = match fsid::inode_key_for(path) {
+    // Of the file that is open: `path` can lead to another one by now, and
+    // the processes that hold the file with this key are killed.
+    let key = match fsid::Mounts::read().and_then(|m| m.key(&fsid::statx_fd(f.as_fd())?)) {
         Ok(k) => k,
         Err(e) => return io_exit("resolving the file's mount", &e),
     };
@@ -196,8 +198,6 @@ pub fn add(cfg: &Config, path: &Path) -> u8 {
         Ok(b) => b,
         Err(e) => return io_exit("known-bad list", &e),
     };
-    let extra: Vec<u32> = daemon_pid(cfg).into_iter().collect();
-    let never = own.map_or_else(|| extra.clone(), |own| holders::never_list(own, &extra));
     let m = MatchCtx {
         scan_fd: f.as_fd(),
         key,
@@ -216,7 +216,7 @@ pub fn add(cfg: &Config, path: &Path) -> u8 {
         rule_ref: 0,
         rules_epoch: 0,
         chain: &[],
-        never: &never,
+        never: &Never::here(daemon_pid(cfg)),
         // Refused above; the daemon's own check is for scans.
         own: None,
         operator: true,
@@ -251,9 +251,14 @@ pub fn add(cfg: &Config, path: &Path) -> u8 {
     }
     let code = emitted(cfg, &e);
     if o.failed {
-        match (&o.quarantine_error, o.holders_remaining) {
-            (Some(err), _) => eprintln!("trueroot: {err}"),
-            (None, n) => eprintln!("trueroot: {n} process(es) still hold the file"),
+        if let Some(err) = &o.quarantine_error {
+            eprintln!("trueroot: {}", sanitize(err));
+        }
+        if o.holders_remaining > 0 {
+            eprintln!(
+                "trueroot: {} process(es) still hold the file",
+                o.holders_remaining
+            );
         }
         return EXIT_ERROR;
     }
@@ -281,6 +286,12 @@ fn rescan(cfg: &Config, fd: BorrowedFd) -> Result<bool, String> {
         link.pid(),
     ) {
         let _ = fs::write(to, pid.to_string());
+    }
+    // The rule set that flagged the file may be one of these.
+    for (what, names) in [("missing", link.missing()), ("damaged", link.damaged())] {
+        if !names.is_empty() {
+            return Err(format!("rule files {what}: {}", names.join(", ")));
+        }
     }
     let size = fd
         .try_clone_to_owned()

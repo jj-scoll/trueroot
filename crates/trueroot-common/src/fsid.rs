@@ -18,17 +18,27 @@
 use std::collections::BTreeMap;
 use std::ffi::{CStr, CString};
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use crate::InodeKey;
+
+/// How much of somebody else's files may still be read, and for how long.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadLimit {
+    pub bytes: u64,
+    pub time: Duration,
+}
 
 /// `statfs.f_type` of btrfs.
 pub const BTRFS_SUPER_MAGIC: i64 = 0x9123_683E;
 /// `f_type` of cgroup v2.
 pub const CGROUP2_SUPER_MAGIC: i64 = 0x6367_7270;
+/// `statfs.f_type` of overlayfs.
+pub const OVERLAYFS_SUPER_MAGIC: i64 = 0x794c_7630;
 /// `statfs.f_type` of bcachefs.
 pub const BCACHEFS_SUPER_MAGIC: i64 = 0xca45_1a4e;
 
@@ -61,6 +71,45 @@ pub fn parse_mountinfo_dev(mountinfo: &str, mnt_id: u64) -> Option<(u32, u32)> {
         .find_map(|(id, dev)| (id == mnt_id).then_some(dev))
 }
 
+/// The kernel `s_dev` of mount `mnt_id` in `table`, the mountinfo of another
+/// process. Keeps no more than the beginning of a line, stops at the mount
+/// and reads no more than `left`, which it takes its share from.
+pub fn find_kernel_dev(mut table: impl Read, mnt_id: u64, left: &mut ReadLimit) -> io::Result<u64> {
+    /// More than the three fields before the names take.
+    const HEAD: usize = 64;
+    let began = Instant::now();
+    let dev_in = |head: &[u8]| {
+        parse_mountinfo_dev(&String::from_utf8_lossy(head), mnt_id)
+            .map(|(maj, min)| encode_kernel_dev(maj, min))
+    };
+    let mut buf = vec![0; 64 << 10];
+    let mut head = Vec::with_capacity(HEAD);
+    let found = 'table: loop {
+        if left.bytes == 0 || began.elapsed() >= left.time {
+            break Err(io::Error::other("the mount table is too long"));
+        }
+        let max = usize::try_from(left.bytes).map_or(buf.len(), |b| b.min(buf.len()));
+        let n = match table.read(&mut buf[..max]) {
+            Ok(0) => break dev_in(&head).ok_or_else(|| io::ErrorKind::NotFound.into()),
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => break Err(e),
+        };
+        left.bytes -= n as u64;
+        for part in buf[..n].split_inclusive(|&b| b == b'\n') {
+            head.extend(&part[..part.len().min(HEAD - head.len())]);
+            if part.ends_with(b"\n") {
+                if let Some(dev) = dev_in(&head) {
+                    break 'table Ok(dev);
+                }
+                head.clear();
+            }
+        }
+    };
+    left.time = left.time.saturating_sub(began.elapsed());
+    found
+}
+
 /// A parsed mount table: mount id → kernel `s_dev`. Parse it once per pass
 /// (catalogue resolve, policy compile) and key every file against it. A
 /// table read before a mount appeared cannot key files on that mount.
@@ -70,10 +119,15 @@ pub struct Mounts {
 }
 
 impl Mounts {
-    /// Reads `/proc/self/mountinfo`. An unreadable or empty table is an
-    /// error, so a caller can never mistake "no mounts" for "no files".
+    /// Reads `/proc/self/mountinfo`, see [`Mounts::of_table`].
     pub fn read() -> io::Result<Self> {
-        let m = Self::parse(&read_lossy("/proc/self/mountinfo")?);
+        Self::of_table(&read_lossy("/proc/self/mountinfo")?)
+    }
+
+    /// Parses the text of `/proc/self/mountinfo`. An empty table is an
+    /// error, so a caller can never mistake "no mounts" for "no files".
+    pub fn of_table(mountinfo: &str) -> io::Result<Self> {
+        let m = Self::parse(mountinfo);
         if m.devs.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -230,23 +284,34 @@ pub fn statx(path: &Path, flags: libc::c_int) -> io::Result<libc::statx> {
     statx_at(libc::AT_FDCWD, &c, flags | libc::AT_STATX_SYNC_AS_STAT)
 }
 
-/// [`statx`] of the file `fd` is open on (`O_PATH` is enough), from what the
-/// kernel holds of it: on a network mount a server that is gone would hold up
+/// [`statx`] of the file `fd` is open on (`O_PATH` is enough), with its size,
+/// from what the kernel holds of it: on a network mount a server that is gone would hold up
 /// the caller for as long as it is. Inode number and mount id do not change
-/// while the file is open; type, mode and owner can be out of date.
+/// while the file is open; type, mode, owner and size can be out of date.
 pub fn statx_fd(fd: BorrowedFd<'_>) -> io::Result<libc::statx> {
     let flags = libc::AT_EMPTY_PATH | libc::AT_STATX_DONT_SYNC;
     statx_at(fd.as_raw_fd(), c"", flags)
 }
 
+/// [`statx_fd`] of the file `path` leads to, for links of `/proc` that lead to
+/// a file the kernel has open: looking up any other path can wait for a server.
+pub fn statx_cached(path: &Path) -> io::Result<libc::statx> {
+    let c = CString::new(path.as_os_str().as_bytes())?;
+    statx_at(libc::AT_FDCWD, &c, libc::AT_STATX_DONT_SYNC)
+}
+
 fn statx_at(dir: libc::c_int, c: &CStr, flags: libc::c_int) -> io::Result<libc::statx> {
     // SAFETY: an all-zero statx is a valid value (integers and padding).
     let mut stx: libc::statx = unsafe { core::mem::zeroed() };
-    let mask = libc::STATX_TYPE
+    let mut mask = libc::STATX_TYPE
         | libc::STATX_MODE
         | libc::STATX_UID
         | libc::STATX_INO
         | libc::STATX_MNT_ID;
+    // Asked of a network mount with a sync, it would write out dirty pages.
+    if flags & libc::AT_STATX_DONT_SYNC != 0 {
+        mask |= libc::STATX_SIZE;
+    }
     // SAFETY: `c` is NUL-terminated and `stx` is a valid, writable statx;
     // both outlive the call.
     let rc = unsafe { libc::statx(dir, c.as_ptr(), flags, mask, &mut stx) };

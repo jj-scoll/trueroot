@@ -25,11 +25,39 @@
 //! never deleted. The first hour after a start or a step of the wall clock
 //! nothing is deleted for its age (see [`RetentionClock`]).
 //!
+//! # A file that does not open
+//!
+//! The daemon starts without it ([`Store::start`]). The writer tries again
+//! when events arrive, at most every [`REOPEN_EVERY`]; until then events are
+//! counted as dropped and [`StoreHandle::status`] has the reason. A file that
+//! SQLite calls corrupt is renamed, with its WAL, and a new one started
+//! ([`set_aside`]). It counts toward the size limit and is the first to go when
+//! that asks for room ([`Inner::evict`]); a day keeps the last
+//! [`KEPT_PER_DAY`]. Its age is no reason. The log and
+//! [`StoreStatus::corrupt_deleted`] say what was deleted.
+//!
+//! SQLite reads one page of a file to open it, so it can also find the damage
+//! at any later write. The file is then renamed in the same way and the events
+//! at hand go into a new one; when that happens twice within
+//! [`REOPEN_EVERY`], the new one waits for as long
+//! ([`Inner::close_damaged`]). Only what SQLite calls corrupt counts: a lock, a
+//! full or read-only disk and a failed read leave the file where it is.
+//!
+//! # A file that is deleted
+//!
+//! SQLite goes on writing to a file that no longer has its name, where nobody
+//! can read it. So the writer looks before each group of events whether the name
+//! still leads to the open file, and otherwise starts a new one
+//! ([`Inner::close_deleted`]).
+//!
 //! # Size limit
 //!
-//! `max_bytes` covers every day file with its WAL and index, today's included.
+//! `max_bytes` covers every day file with its WAL and index, today's included,
+//! and the corrupt files that were kept.
 //!
-//! - **Older day files** go first, whole, with the alerts in them. Those are
+//! - **Corrupt files** go first, the oldest of them before the others, also
+//!   those of today: damage that keeps coming back must not cost the good days.
+//! - **Older day files** go next, whole, with the alerts in them. Those are
 //!   counted as evicted, not as dropped.
 //! - **Telemetry** stops an eighth of the limit below it (at most 256 MiB),
 //!   once no older day file is left to delete. The store is then degraded and
@@ -55,10 +83,10 @@
 //! deleting the full day.
 
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     fs,
     io::ErrorKind,
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex, MutexGuard, PoisonError,
@@ -70,11 +98,12 @@ use std::{
 
 use anyhow::{Context, Result};
 use jiff::{Timestamp, civil::Date};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, config::DbConfig, params};
 use trueroot_events::{EntityId, Event, EventId, Tag};
 
 use crate::clock::{Clock, RetentionClock, day_of, past_retention};
 use crate::sink_queue::event_bytes;
+use crate::status::StoreStatus;
 
 const SCHEMA: &str = include_str!("store/schema.sql");
 
@@ -101,6 +130,10 @@ const MIN_ALERT_LIMIT: u64 = 1 << 20;
 /// it) stops alert writes too: deleting rows only makes it grow.
 const WAL_SLACK: u64 = 16 << 20;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+/// How many corrupt files of one day are kept.
+const KEPT_PER_DAY: usize = 9;
+/// How long the writer waits after a day file did not open.
+pub const REOPEN_EVERY: Duration = Duration::from_secs(30);
 /// Telemetry rows deleted per transaction when alerts need room.
 const PURGE_ROWS: usize = 512;
 /// Disk space one event can take beyond its JSON: a partly used overflow page
@@ -113,7 +146,8 @@ pub struct StoreConfig {
     /// Day files older than this many days before today are deleted (today
     /// plus this many previous days are kept).
     pub retention_days: u32,
-    /// Size limit over all day files (db + wal + shm), today's included.
+    /// Size limit over all day files (db + wal + shm), today's and the kept
+    /// corrupt ones included.
     pub max_bytes: u64,
 }
 
@@ -253,13 +287,45 @@ struct Shared {
     dropped_coverage: AtomicU64,
     evicted_alerts: AtomicU64,
     days_deleted: AtomicU64,
+    delete_errors: AtomicU64,
     degraded: AtomicBool,
+    /// None while a file is open.
+    closed: Mutex<Option<Closed>>,
+    /// The last time in which nothing was stored, once it is over.
+    gap: Mutex<Option<String>>,
+    /// The last corrupt day file that was renamed, by its new name.
+    set_aside: Mutex<Option<String>>,
+    /// How many corrupt files of each day were deleted.
+    corrupt_deleted: Mutex<BTreeMap<Date, u64>>,
     /// Writer batches that panicked. Non-zero means events were lost and the
     /// daemon should report the store as unhealthy.
     writer_failures: AtomicU64,
 }
 
+/// A time in which nothing is stored.
+struct Closed {
+    /// Why, for the status: the last failure.
+    error: String,
+    since: Timestamp,
+    /// What began it.
+    cause: String,
+    /// [`Shared::lost`] when it began.
+    lost: u64,
+}
+
 impl Shared {
+    /// Every event counted as lost so far.
+    fn lost(&self) -> u64 {
+        [
+            &self.dropped_telemetry,
+            &self.dropped_alerts,
+            &self.dropped_coverage,
+        ]
+        .iter()
+        .map(|n| n.load(Ordering::Relaxed))
+        .sum()
+    }
+
     /// Counts one lost event. The daemon's own coverage events are not
     /// alerts, and have a counter that coverage does not report: a refused
     /// one would otherwise be the loss that makes the next one due.
@@ -286,11 +352,18 @@ struct Inner {
 
 struct Open {
     file: Option<(Date, Connection)>,
-    /// Bytes of every other day file, as of the last [`Open::recount`].
+    /// Device and inode of that file.
+    id: Option<(u64, u64)>,
+    /// Bytes of every other day file and of the corrupt ones that are kept, as
+    /// of the last [`Open::recount`].
     closed: u64,
     /// Event ids from here up hold no telemetry in the open file, so the next
     /// [`purge_telemetry`] starts below. `None`: not known.
     purged_to: Option<String>,
+    /// Boot time of the last failed try to open a file, in ns.
+    failed_at: Option<u64>,
+    /// Boot time at which a file was last found damaged after it had opened.
+    damaged_at: Option<u64>,
     ages: RetentionClock,
 }
 
@@ -311,6 +384,7 @@ impl Open {
             .iter()
             .filter(|(d, _)| Some(*d) != open)
             .map(|(_, b)| b)
+            .chain(list_kept(dir).values())
             .sum();
     }
 
@@ -411,6 +485,25 @@ impl StoreHandle {
     pub fn writer_failures(&self) -> u64 {
         self.shared.writer_failures.load(Ordering::Relaxed)
     }
+
+    /// The `store` part of `status.json`.
+    pub fn status(&self) -> StoreStatus {
+        let error = lock(&self.shared.closed).as_ref().map(|c| c.error.clone());
+        StoreStatus {
+            open: error.is_none(),
+            error,
+            set_aside: lock(&self.shared.set_aside).clone(),
+            corrupt_deleted: days_and_files(&lock(&self.shared.corrupt_deleted)),
+            gap: lock(&self.shared.gap).clone(),
+            degraded: self.store_degraded(),
+            dropped_telemetry: self.dropped_telemetry(),
+            dropped_alerts: self.dropped_alerts(),
+            dropped_coverage: self.dropped_coverage(),
+            evicted_alerts: self.evicted_alerts(),
+            days_deleted: self.days_deleted(),
+            delete_errors: self.shared.delete_errors.load(Ordering::Relaxed),
+        }
+    }
 }
 
 /// The store as a pipeline sink. A refused event is already counted in the
@@ -433,30 +526,20 @@ fn count_drop(s: &Shared, e: &Event) -> SubmitResult {
 }
 
 impl Store {
-    /// Creates `cfg.dir` (mode 0700) if needed, opens today's file and starts
-    /// the writer thread.
+    /// [`Store::start`], but an error when today's file does not open.
     pub fn open(cfg: StoreConfig, clock: Arc<dyn Clock>) -> Result<Store> {
-        // The daemon runs as root, so the directory must be root-owned (the
-        // effective uid); a symlink or a directory owned by someone else is
-        // refused. Day files hold command lines, so tighten to 0700.
-        // SAFETY: geteuid has no preconditions.
-        let owner = unsafe { libc::geteuid() };
-        // Created 0700 from the start; `ensure_dir` is then a no-op on a new dir.
-        // Only the leaf is created here; a missing parent is the operator's
-        // (or the unit's StateDirectory=) to provide.
-        fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&cfg.dir)
-            .or_else(|e| match e.kind() {
-                std::io::ErrorKind::AlreadyExists => Ok(()),
-                _ => Err(e),
-            })
-            .with_context(|| format!("creating store dir {}", cfg.dir.display()))?;
-        crate::secure::ensure_dir(&cfg.dir, owner)
-            .and_then(|()| fs::set_permissions(&cfg.dir, fs::Permissions::from_mode(0o700)))
-            .with_context(|| format!("securing store dir {}", cfg.dir.display()))?;
+        let store = Self::start(cfg, clock)?;
+        match store.handle().status().error {
+            Some(e) => Err(anyhow::anyhow!(e)),
+            None => Ok(store),
+        }
+    }
+
+    /// Creates `cfg.dir` (mode 0700) if needed, opens today's file and starts
+    /// the writer thread, which keeps trying if that failed. An error only
+    /// when there is no thread.
+    pub fn start(cfg: StoreConfig, clock: Arc<dyn Clock>) -> Result<Store> {
         let today = day_of(clock.now_utc());
-        let conn = open_day(&cfg.dir, today)?;
         let shared = Arc::new(Shared {
             q: Mutex::new(Queues::default()),
             work: Condvar::new(),
@@ -466,22 +549,30 @@ impl Store {
             dropped_coverage: AtomicU64::new(0),
             evicted_alerts: AtomicU64::new(0),
             days_deleted: AtomicU64::new(0),
+            delete_errors: AtomicU64::new(0),
             degraded: AtomicBool::new(false),
+            closed: Mutex::new(None),
+            gap: Mutex::new(None),
+            set_aside: Mutex::new(None),
+            corrupt_deleted: Mutex::new(BTreeMap::new()),
             writer_failures: AtomicU64::new(0),
         });
-        let mut open = Open {
-            file: Some((today, conn)),
+        let open = Open {
+            file: None,
+            id: None,
             closed: 0,
             purged_to: None,
+            failed_at: None,
+            damaged_at: None,
             ages: RetentionClock::new(clock.clone(), "store"),
         };
-        open.recount(&cfg.dir);
         let inner = Arc::new(Inner {
             cfg,
             clock,
             shared,
             open: Mutex::new(open),
         });
+        inner.open_file(&mut lock(&inner.open), today);
         let w = inner.clone();
         let writer = std::thread::Builder::new()
             .name("trueroot-store".into())
@@ -572,8 +663,12 @@ impl Store {
 
     /// Searches today's file, then each earlier file still on disk.
     pub fn process(&self, id: &EntityId) -> Option<ProcessRow> {
-        self.view()
-            .process(id)
+        let mut unread = BTreeMap::new();
+        let found = self.view().process(id, &mut unread);
+        for why in unread.values() {
+            log::warn!("store: process {id}: {why}");
+        }
+        found
             .inspect_err(|e| log::warn!("store: process {id}: {e}"))
             .ok()
             .flatten()
@@ -723,22 +818,29 @@ impl StoreReader {
         first_err.map_or(Ok(None), Err)
     }
 
-    /// See [`Store::process`].
-    pub fn process(&self, id: &EntityId) -> Result<Option<ProcessRow>, ReadError> {
-        let mut first_err = None;
+    /// See [`Store::process`]. A day file that cannot be read goes into
+    /// `unread`, with the reason, and the search goes on; one that this user
+    /// may not read is an `Err`.
+    pub fn process(
+        &self,
+        id: &EntityId,
+        unread: &mut BTreeMap<Date, String>,
+    ) -> Result<Option<ProcessRow>, ReadError> {
         for d in self.days_today_first() {
             let found = self.reader(d).and_then(|conn| {
                 let Some(conn) = conn else { return Ok(None) };
-                query_process(&conn, id)
-                    .map_err(|e| ReadError::Other(format!("process {id} in {d}: {e}")))
+                query_process(&conn, id).map_err(|e| ReadError::Other(format!("reading {d}: {e}")))
             });
             match found {
                 Ok(Some(p)) => return Ok(Some(p)),
                 Ok(None) => {}
-                Err(e) => first_err = first_err.or(Some(e)),
+                Err(e @ ReadError::PermissionDenied(_)) => return Err(e),
+                Err(e) => {
+                    unread.insert(d, e.to_string());
+                }
             }
         }
-        first_err.map_or(Ok(None), Err)
+        Ok(None)
     }
 
     /// The newest `coverage` event (by event time) across all day files.
@@ -918,6 +1020,15 @@ fn query_process(conn: &Connection, id: &EntityId) -> rusqlite::Result<Option<Pr
     .optional()
 }
 
+/// Device and inode of what `path` names; none when there is nothing.
+fn file_id(path: &Path) -> std::io::Result<Option<(u64, u64)>> {
+    match fs::symlink_metadata(path) {
+        Ok(m) => Ok(Some((m.dev(), m.ino()))),
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 fn day_path(dir: &Path, day: Date) -> PathBuf {
     dir.join(format!("events-{day}.db"))
 }
@@ -952,38 +1063,151 @@ fn list_days(dir: &Path) -> Vec<(Date, u64)> {
     out
 }
 
+/// The day and the number in the name of a kept corrupt file or its WAL or
+/// index, as [`set_aside`] writes it. None for every other name.
+fn kept_name(name: &str) -> Option<(Date, u64)> {
+    let (day, n) = name.strip_prefix("events-")?.split_once(".db.corrupt-")?;
+    let n = n
+        .strip_suffix("-wal")
+        .or_else(|| n.strip_suffix("-shm"))
+        .unwrap_or(n);
+    let kept = (day.parse().ok()?, n.parse().ok()?);
+    name.starts_with(&kept_file(kept)).then_some(kept)
+}
+
+fn kept_file((day, n): (Date, u64)) -> String {
+    format!("events-{day}.db.corrupt-{n}")
+}
+
+/// The corrupt files in `dir` that [`set_aside`] kept, oldest first, each with
+/// the bytes of db + wal + shm. Regular files only: nothing else is its work.
+fn list_kept(dir: &Path) -> BTreeMap<(Date, u64), u64> {
+    let mut out = BTreeMap::new();
+    for e in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = e.file_name();
+        // Not followed: `metadata` of an entry is the entry's own.
+        if let Some(kept) = name.to_str().and_then(kept_name)
+            && let Ok(m) = e.metadata()
+            && m.is_file()
+        {
+            *out.entry(kept).or_default() += m.len();
+        }
+    }
+    out
+}
+
+/// `<day> (<n> files), ...`; none without any.
+fn days_and_files(days: &BTreeMap<Date, u64>) -> Option<String> {
+    let each: Vec<String> = days
+        .iter()
+        .map(|(day, n)| format!("{day} ({n} file{})", if *n == 1 { "" } else { "s" }))
+        .collect();
+    (!each.is_empty()).then(|| each.join(", "))
+}
+
+/// Creates the store directory if needed and checks that it is safe to use.
+fn prepare_dir(dir: &Path) -> Result<()> {
+    // The daemon runs as root, so the directory must be root-owned (the
+    // effective uid); a symlink or a directory owned by someone else is
+    // refused. Day files hold command lines, so tighten to 0700.
+    // SAFETY: geteuid has no preconditions.
+    let owner = unsafe { libc::geteuid() };
+    // Only the leaf is created here; a missing parent is the operator's
+    // (or the unit's StateDirectory=) to provide.
+    crate::secure::create_dir(dir, 0o700)
+        .with_context(|| format!("creating store dir {}", dir.display()))?;
+    crate::secure::ensure_private_dir(dir, owner)
+        .with_context(|| format!("securing store dir {}", dir.display()))
+}
+
+/// Whether SQLite says that the file is no database, or a damaged one. Not a
+/// full disk, a failed read, a lock or a missing permission.
+fn is_corrupt(e: &rusqlite::Error) -> bool {
+    matches!(
+        e.sqlite_error_code(),
+        Some(ErrorCode::NotADatabase | ErrorCode::DatabaseCorrupt)
+    )
+}
+
+/// Whether less than [`REOPEN_EVERY`] passed since `at`, both boot times.
+fn within_reopen(now: Option<u64>, at: Option<u64>) -> bool {
+    let since = now.zip(at).map(|(n, at)| n.saturating_sub(at));
+    since.is_some_and(|ns| u128::from(ns) < REOPEN_EVERY.as_nanos())
+}
+
+/// Renames a corrupt day file to `<name>.corrupt-<n>`, and its WAL and index
+/// to match, so that SQLite's tools find them together. `n` counts up, so the
+/// highest is the newest.
+fn set_aside(dir: &Path, day: Date) -> Result<PathBuf> {
+    let from = day_path(dir, day);
+    let with = |p: &Path, sfx: &str| PathBuf::from(format!("{}{sfx}", p.display()));
+    // The database last: after a crash in between, what is left is still
+    // corrupt and gets the same number. A new database beside the old WAL
+    // would make SQLite delete the WAL.
+    let parts: Vec<&str> = ["-wal", "-shm", ""]
+        .into_iter()
+        .filter(|sfx| with(&from, sfx).symlink_metadata().is_ok())
+        .collect();
+    let last = fs::read_dir(dir)?
+        .flatten()
+        .filter_map(|e| kept_name(e.file_name().to_str()?))
+        .filter_map(|(d, n)| (d == day).then_some(n))
+        .max();
+    let last = last.unwrap_or(0);
+    // The last number again only when such a crash left it without a database.
+    let to = [last, last.saturating_add(1)]
+        .map(|n| dir.join(kept_file((day, n))))
+        .into_iter()
+        .skip(usize::from(last == 0))
+        .find(|to| {
+            let mut parts = parts.iter().chain(&[""]);
+            parts.all(|sfx| with(to, sfx).symlink_metadata().is_err())
+        })
+        .with_context(|| format!("no name is left to keep {} under", from.display()))?;
+    for sfx in parts {
+        fs::rename(with(&from, sfx), with(&to, sfx))
+            .with_context(|| format!("renaming {}{sfx}", from.display()))?;
+    }
+    Ok(to)
+}
+
 /// Opens (creating, mode 0600) one day's database and applies the schema.
 fn open_day(dir: &Path, day: Date) -> Result<Connection> {
     let path = day_path(dir, day);
     // SQLite copies the main file's mode to -wal/-shm, so creating it 0600
     // first keeps command lines out of group/world reach.
-    let new = fs::OpenOptions::new()
+    fs::OpenOptions::new()
         .create(true)
         .append(true)
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW)
         .open(&path)
-        .and_then(|f| f.metadata())
-        .with_context(|| format!("creating {}", path.display()))?
-        .len()
-        == 0;
+        .with_context(|| format!("creating {}", path.display()))?;
     let conn = Connection::open_with_flags(
         &path,
         OpenFlags::default() | OpenFlags::SQLITE_OPEN_NOFOLLOW,
     )
     .with_context(|| format!("opening {}", path.display()))?;
     conn.busy_timeout(BUSY_TIMEOUT)?;
+    // Closing copies the WAL into the database and deletes it. Not into a
+    // file that turns out to be corrupt.
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
     conn.execute_batch(SCHEMA)
         .with_context(|| format!("applying schema to {}", path.display()))?;
-    if new {
+    // Not the file's length: a try that a full disk ended leaves a header.
+    let empty: bool = conn
+        .query_row("SELECT NOT EXISTS (SELECT 1 FROM events)", [], |r| r.get(0))
+        .with_context(|| format!("reading {}", path.display()))?;
+    if empty {
         // For `stored_alerts`. Not in a file that has none: building it reads
         // the whole file, at start-up, and fails on a full disk.
         conn.execute_batch(&format!(
-            "CREATE INDEX events_alert ON events (kind, rule_id) WHERE {}",
+            "CREATE INDEX IF NOT EXISTS events_alert ON events (kind, rule_id) WHERE {}",
             alert_sql()
         ))
         .with_context(|| format!("indexing {}", path.display()))?;
     }
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)?;
     Ok(conn)
 }
 
@@ -1103,40 +1327,63 @@ impl Inner {
             let n = rest.iter().take_while(|e| day_for(e) == day).count();
             let (group, tail) = rest.split_at(n);
             rest = tail;
-            self.write_group(day, group, &mut opened_new);
+            self.write_group(day, today, group, &mut opened_new);
         }
         opened_new
     }
 
-    fn write_group(&self, day: Date, group: &[Event], opened_new: &mut bool) {
+    fn write_group(&self, mut day: Date, today: Date, group: &[Event], opened_new: &mut bool) {
         let mut guard = lock(&self.open);
         let open = &mut *guard;
-        if open.day() != Some(day) {
-            open.file = None; // close (and checkpoint) the previous file
-            match open_day(&self.cfg.dir, day) {
-                Ok(c) => {
-                    open.file = Some((day, c));
-                    open.purged_to = None;
-                    open.recount(&self.cfg.dir);
-                    *opened_new = true;
-                }
-                Err(e) => {
-                    log::error!("store: {e:#}");
-                    self.account_lost(group.iter());
+        let mut group: Vec<&Event> = group.iter().collect();
+        self.close_deleted(open);
+        // Once more when the open file turns out to be damaged.
+        let mut again = true;
+        loop {
+            if open.day() != Some(day) {
+                if !self.open_file(open, day) {
+                    self.account_lost(group.into_iter());
                     return;
+                }
+                *opened_new = true;
+            }
+            match self.write_to_open(open, group) {
+                Ok(()) => return self.opened(),
+                Err((e, unwritten)) => {
+                    self.close_damaged(open, &e);
+                    if !std::mem::take(&mut again) {
+                        self.account_lost(unwritten.into_iter());
+                        return;
+                    }
+                    group = unwritten;
+                    // As in `write_batch`: the past day has no file now.
+                    day = today;
                 }
             }
         }
+    }
 
-        let (tele, alerts): (Vec<&Event>, Vec<&Event>) =
-            group.iter().partition(|e| is_telemetry(e));
-        let mut to_write: Vec<&Event> = Vec::with_capacity(group.len());
+    /// Writes what there is room for, and counts the rest as lost. When SQLite
+    /// calls the file corrupt, returns the events that are not in it.
+    fn write_to_open<'a>(
+        &self,
+        open: &mut Open,
+        group: Vec<&'a Event>,
+    ) -> Result<(), (rusqlite::Error, Vec<&'a Event>)> {
+        let (tele, mut alerts): (Vec<&Event>, Vec<&Event>) =
+            group.into_iter().partition(|e| is_telemetry(e));
+        let mut to_write: Vec<&Event> = Vec::with_capacity(tele.len() + alerts.len());
         if !alerts.is_empty() {
-            if self.room_for_alerts(open, &alerts) {
-                to_write.extend(alerts);
-            } else {
-                self.degrade("size limit reached with no telemetry left to delete");
-                self.account_lost(alerts.into_iter());
+            match self.room_for_alerts(open, &alerts) {
+                Ok(true) => to_write.extend(alerts),
+                Ok(false) => {
+                    self.degrade("size limit reached with no telemetry left to delete");
+                    self.account_lost(alerts.into_iter());
+                }
+                Err(e) => {
+                    alerts.extend(tele);
+                    return Err((e, alerts));
+                }
             }
         }
         if !tele.is_empty() {
@@ -1150,13 +1397,15 @@ impl Inner {
             }
         }
         let Some((_, conn)) = open.file.as_mut() else {
-            return;
+            self.account_lost(to_write.into_iter());
+            return Ok(());
         };
         if to_write.is_empty() {
-            return;
+            return Ok(());
         }
         match insert_events(conn, &to_write) {
             Ok(()) => {}
+            Err(e) if is_corrupt(&e) => return Err((e, to_write)),
             Err(e) if is_disk_full(&e, || fs_full(&self.cfg.dir)) => {
                 log::error!("store: disk full ({e}); telemetry writes stopped, store_degraded");
                 self.shared.degraded.store(true, Ordering::Relaxed);
@@ -1167,6 +1416,9 @@ impl Inner {
                 if !a.is_empty()
                     && let Err(e2) = insert_events(conn, &a)
                 {
+                    if is_corrupt(&e2) {
+                        return Err((e2, a));
+                    }
                     log::error!("store: alert write failed while degraded: {e2}");
                     self.account_lost(a.into_iter());
                 }
@@ -1174,6 +1426,173 @@ impl Inner {
             Err(e) => {
                 log::error!("store: write failed: {e}");
                 self.account_lost(to_write.into_iter());
+            }
+        }
+        Ok(())
+    }
+
+    /// Closes the open file, which SQLite found damaged, and renames it. The
+    /// next event starts a new one; only after [`REOPEN_EVERY`] when the file
+    /// cannot be renamed or was itself started within that time.
+    fn close_damaged(&self, open: &mut Open, e: &rusqlite::Error) {
+        let Some((day, conn)) = open.file.take() else {
+            return;
+        };
+        // The WAL is kept with the file, not copied into it.
+        if let Err(e) = conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true) {
+            log::debug!("store: closing a damaged file: {e}");
+        }
+        drop(conn);
+        open.purged_to = None;
+        let now = self.clock.boot_ns();
+        let again = within_reopen(now, open.damaged_at);
+        open.damaged_at = now;
+        let dir = &self.cfg.dir;
+        let cause = format!("{} is damaged: {e}", day_path(dir, day).display());
+        let kept = self.keep_aside(day, &cause);
+        if again || kept.is_err() {
+            open.failed_at = now;
+        }
+        open.recount(dir);
+        self.not_open(match kept {
+            Ok(()) => cause,
+            Err(e) => format!("{e:#}"),
+        });
+    }
+
+    /// Closes the open file when its name is gone or names another file: with
+    /// it go the events that were in it.
+    fn close_deleted(&self, open: &mut Open) {
+        let Some(path) = open.day().map(|d| day_path(&self.cfg.dir, d)) else {
+            return;
+        };
+        match file_id(&path) {
+            Ok(Some(id)) if Some(id) == open.id => return,
+            Ok(_) => {}
+            // Says nothing about the file.
+            Err(_) => return,
+        }
+        let Some((_, conn)) = open.file.take() else {
+            return;
+        };
+        let events = conn.query_row("SELECT count(*) FROM events", [], |r| r.get::<_, i64>(0));
+        // Closing would delete the WAL by its name, which may be another's.
+        if let Err(e) = conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true) {
+            log::debug!("store: closing a deleted file: {e}");
+        }
+        drop(conn);
+        open.purged_to = None;
+        open.recount(&self.cfg.dir);
+        self.not_open(format!(
+            "{} was deleted or replaced, with {} events in it",
+            path.display(),
+            events.map_or_else(|_| "an unknown number of".to_owned(), |n| n.to_string())
+        ));
+    }
+
+    /// [`set_aside`], logged and named in the status. Of the day's corrupt files
+    /// only the last [`KEPT_PER_DAY`] stay.
+    fn keep_aside(&self, day: Date, why: &str) -> Result<()> {
+        let kept = set_aside(&self.cfg.dir, day).with_context(|| why.to_owned())?;
+        log::error!(
+            "event store: {why}; the file is kept as {}, and a new one started",
+            kept.display()
+        );
+        *lock(&self.shared.set_aside) = Some(kept.display().to_string());
+        let mut files: Vec<_> = list_kept(&self.cfg.dir)
+            .into_iter()
+            .filter(|((d, _), _)| *d == day)
+            .collect();
+        // Not the one just kept, whatever becomes of the others.
+        files.pop();
+        let mut over = (files.len() + 1).saturating_sub(KEPT_PER_DAY);
+        for (file, bytes) in files {
+            if over == 0 {
+                break;
+            }
+            let why = format!("only the last {KEPT_PER_DAY} of a day are kept");
+            over -= usize::from(self.delete_kept(file, bytes, &why).is_some());
+        }
+        Ok(())
+    }
+
+    /// Nothing is stored from now on, or still not.
+    fn not_open(&self, cause: String) {
+        let error = format!(
+            "nothing is stored until the event store opens (tried at most every {} s): {cause}",
+            REOPEN_EVERY.as_secs()
+        );
+        let mut closed = lock(&self.shared.closed);
+        match &mut *closed {
+            Some(c) if c.error == error => {}
+            Some(c) => {
+                log::error!("{error}");
+                c.error = error;
+            }
+            None => {
+                log::error!("{error}");
+                *closed = Some(Closed {
+                    error,
+                    since: self.clock.now_utc(),
+                    cause,
+                    lost: self.shared.lost(),
+                });
+            }
+        }
+    }
+
+    /// Events are stored (again).
+    fn opened(&self) {
+        let Some(c) = lock(&self.shared.closed).take() else {
+            return;
+        };
+        let gap = format!(
+            "{:.0} to {:.0}, {} events not stored: {}",
+            c.since,
+            self.clock.now_utc(),
+            self.shared.lost() - c.lost,
+            c.cause
+        );
+        log::warn!("event store open; events are stored again; {gap}");
+        *lock(&self.shared.gap) = Some(gap);
+    }
+
+    /// Makes `day`'s file the open one. When that fails the file open now
+    /// stays, and for [`REOPEN_EVERY`] nothing is tried.
+    fn open_file(&self, open: &mut Open, day: Date) -> bool {
+        let now = self.clock.boot_ns();
+        if within_reopen(now, open.failed_at) {
+            return false;
+        }
+        let dir = &self.cfg.dir;
+        let opened = prepare_dir(dir).and_then(|()| {
+            open_day(dir, day).or_else(|e| {
+                if !e.downcast_ref().is_some_and(is_corrupt) {
+                    return Err(e);
+                }
+                self.keep_aside(day, &format!("{e:#}"))?;
+                open_day(dir, day)
+            })
+        });
+        match opened {
+            Ok(c) => {
+                // Closes (and checkpoints) the previous file.
+                open.file = Some((day, c));
+                open.id = file_id(&day_path(dir, day)).ok().flatten();
+                open.purged_to = None;
+                open.failed_at = None;
+                open.recount(dir);
+                true
+            }
+            Err(e) => {
+                open.failed_at = now;
+                // An event of an earlier day does not stop today's.
+                if open.day().is_some_and(|d| d > day) {
+                    log::error!("store: {e:#}");
+                    return false;
+                }
+                self.not_open(format!("{e:#}"));
+                false
             }
         }
     }
@@ -1208,12 +1627,13 @@ impl Inner {
     }
 
     /// Whether `alerts` can be written within the limit, after deleting older
-    /// day files and then as much of the open file's telemetry as it takes.
-    fn room_for_alerts(&self, open: &mut Open, alerts: &[&Event]) -> bool {
+    /// day files and then as much of the open file's telemetry as it takes. An
+    /// error only when SQLite calls the open file corrupt.
+    fn room_for_alerts(&self, open: &mut Open, alerts: &[&Event]) -> rusqlite::Result<bool> {
         let dir = &self.cfg.dir;
         let limit = self.cfg.max_bytes.max(MIN_ALERT_LIMIT);
         if open.bytes(dir) < limit {
-            return true;
+            return Ok(true);
         }
         self.evict_or_log(open, limit);
         let need: u64 = alerts
@@ -1225,19 +1645,20 @@ impl Inner {
             if wal_bytes(dir, open.day()) >= WAL_SLACK {
                 open.truncate_wal();
                 if wal_bytes(dir, open.day()) >= WAL_SLACK {
-                    return false;
+                    return Ok(false);
                 }
                 continue; // that may have been enough
             }
             let Some((_, conn)) = open.file.as_mut() else {
-                return false;
+                return Ok(false);
             };
             match free_bytes(conn) {
-                Ok(free) if free >= need => return true,
+                Ok(free) if free >= need => return Ok(true),
                 Ok(_) => {}
+                Err(e) if is_corrupt(&e) => return Err(e),
                 Err(e) => {
                     log::error!("store: reading the free page count: {e}");
-                    return false;
+                    return Ok(false);
                 }
             }
             if !emptied {
@@ -1255,42 +1676,57 @@ impl Inner {
                 }
                 Ok(None) => {
                     open.truncate_wal();
-                    return open.bytes(dir) < limit;
+                    return Ok(open.bytes(dir) < limit);
                 }
+                Err(e) if is_corrupt(&e) => return Err(e),
                 Err(e) => {
                     log::error!("store: deleting telemetry to make room for alerts: {e}");
-                    return false;
+                    return Ok(false);
                 }
             }
         }
-        true
+        Ok(true)
     }
 
-    /// Deletes whole day files other than today's and the open one until the
-    /// store is smaller than `limit`: past days first, oldest first, then
-    /// future-dated ones (left by a clock that was set back).
+    /// Deletes files until the store is smaller than `limit`: kept corrupt files
+    /// first, oldest first, then whole day files other than today's and the open
+    /// one, oldest first, so that future-dated ones (left by a clock that was set
+    /// back) go last.
     ///
     /// What a checkpoint copied from the WAL counts twice until the WAL is
     /// emptied, and after a long read that can be most of the store. So it is
     /// emptied before anything is given up for good. While a reader still
     /// holds it that does nothing, without waiting.
+    ///
+    /// A file that cannot be deleted does not protect the next one.
     fn evict(&self, open: &mut Open, limit: u64) -> Result<Vec<PathBuf>> {
         let dir = &self.cfg.dir;
         if open.bytes(dir) < limit {
             return Ok(Vec::new());
         }
         let today = day_of(self.clock.now_utc());
-        let mut days = list_days(dir);
-        days.retain(|(d, _)| *d != today && Some(*d) != open.day());
-        if !days.is_empty() || wal_bytes(dir, open.day()) >= WAL_SLACK {
+        // Each with the number of a corrupt file; none for a day's own file.
+        let mut files: Vec<(Date, Option<u64>, u64)> = list_days(dir)
+            .into_iter()
+            .filter(|(d, _)| *d != today && Some(*d) != open.day())
+            .map(|(d, bytes)| (d, None, bytes))
+            .collect();
+        let kept = list_kept(dir).into_iter();
+        files.extend(kept.map(|((d, n), bytes)| (d, Some(n), bytes)));
+        if !files.is_empty() || wal_bytes(dir, open.day()) >= WAL_SLACK {
             open.truncate_wal();
         }
-        days.sort_unstable_by_key(|(d, _)| (*d > today, *d));
+        files.sort_unstable_by_key(|&(d, n, _)| (n.is_none(), d, n));
         let expired = self.expired_days(open);
         let mut deleted = Vec::new();
-        for (day, bytes) in days {
+        for (day, kept, bytes) in files {
             if open.bytes(dir) < limit {
                 break;
+            }
+            if let Some(n) = kept {
+                deleted.extend(self.delete_kept((day, n), bytes, "making room"));
+                open.recount(dir);
+                continue;
             }
             // A file past its retention goes anyway; that is no loss.
             let alerts = if expired.contains(&day) {
@@ -1306,10 +1742,12 @@ impl Inner {
                     Err(e) => format!("alerts included but not counted: {e}"),
                 }
             );
-            deleted.push(self.delete_day(day)?);
-            self.shared
-                .evicted_alerts
-                .fetch_add(alerts.unwrap_or(0), Ordering::Relaxed);
+            if let Some(path) = self.delete_day(day) {
+                deleted.push(path);
+                self.shared
+                    .evicted_alerts
+                    .fetch_add(alerts.unwrap_or(0), Ordering::Relaxed);
+            }
             open.recount(dir);
         }
         Ok(deleted)
@@ -1325,11 +1763,47 @@ impl Inner {
             .collect()
     }
 
-    /// Deletes and counts one day file. The caller logs why.
-    fn delete_day(&self, day: Date) -> Result<PathBuf> {
-        let path = remove_day(&self.cfg.dir, day)?;
-        self.shared.days_deleted.fetch_add(1, Ordering::Relaxed);
-        Ok(path)
+    /// Deletes and counts one day file. The caller logs why. None, a log line
+    /// and a count of its own, when it cannot be deleted.
+    fn delete_day(&self, day: Date) -> Option<PathBuf> {
+        let path = day_path(&self.cfg.dir, day);
+        self.delete_db(&path).then_some(path)
+    }
+
+    /// Whether the database is gone now. Counts either way.
+    fn delete_db(&self, db: &Path) -> bool {
+        let done = remove_db(db);
+        let count = match &done {
+            Ok(()) => &self.shared.days_deleted,
+            Err(e) => {
+                log::error!("store: {} is still there: {e:#}", db.display());
+                &self.shared.delete_errors
+            }
+        };
+        count.fetch_add(1, Ordering::Relaxed);
+        done.is_ok()
+    }
+
+    /// Deletes and counts one kept corrupt file. None, and a log line, when it
+    /// cannot be deleted.
+    fn delete_kept(&self, kept: (Date, u64), bytes: u64, why: &str) -> Option<PathBuf> {
+        let path = self.cfg.dir.join(kept_file(kept));
+        log::warn!(
+            "store: {why}: deleting the corrupt file {} ({bytes} bytes); its events were \
+             in no other file",
+            path.display()
+        );
+        if !self.delete_db(&path) {
+            return None;
+        }
+        *lock(&self.shared.corrupt_deleted)
+            .entry(kept.0)
+            .or_default() += 1;
+        let mut named = lock(&self.shared.set_aside);
+        if named.as_deref() == path.to_str() {
+            *named = None;
+        }
+        Some(path)
     }
 
     fn evict_or_log(&self, open: &mut Open, limit: u64) {
@@ -1352,7 +1826,7 @@ impl Inner {
                 "store: deleting {day}, older than retention_days = {}",
                 self.cfg.retention_days
             );
-            deleted.push(self.delete_day(day)?);
+            deleted.extend(self.delete_day(day));
         }
         open.recount(dir);
         if !self.shared.degraded.load(Ordering::Relaxed) {
@@ -1434,13 +1908,12 @@ fn purge_telemetry(
     Ok(Some(n))
 }
 
-fn remove_day(dir: &Path, day: Date) -> Result<PathBuf> {
-    let db = day_path(dir, day);
+/// Deletes a database with its WAL and index.
+fn remove_db(db: &Path) -> Result<()> {
     for sfx in ["-wal", "-shm"] {
         remove_if_present(Path::new(&format!("{}{sfx}", db.display())))?;
     }
-    remove_if_present(&db)?;
-    Ok(db)
+    remove_if_present(db)
 }
 
 fn remove_if_present(p: &Path) -> Result<()> {
@@ -1525,6 +1998,8 @@ fn json<T: serde::Serialize>(v: &T) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
     use trueroot_events::{Lineage, Process};
 
     use super::*;
@@ -1655,6 +2130,108 @@ mod tests {
         assert_eq!(clamp_day(Some(d("2026-11-23")), today, 0), today);
     }
 
+    /// Of all the errors SQLite has, two say that the file is damaged.
+    #[test]
+    fn only_two_sqlite_errors_mean_a_corrupt_file() {
+        use rusqlite::ffi;
+        let corrupt: Vec<i32> = (1..=ffi::SQLITE_NOTADB)
+            .filter(|&code| {
+                is_corrupt(&rusqlite::Error::SqliteFailure(ffi::Error::new(code), None))
+            })
+            .collect();
+        assert_eq!(corrupt, [ffi::SQLITE_CORRUPT, ffi::SQLITE_NOTADB]);
+        for code in [
+            ffi::SQLITE_IOERR_READ,
+            ffi::SQLITE_IOERR_CORRUPTFS,
+            ffi::SQLITE_READONLY_DBMOVED,
+            ffi::SQLITE_BUSY_SNAPSHOT,
+        ] {
+            let e = rusqlite::Error::SqliteFailure(ffi::Error::new(code), None);
+            assert!(!is_corrupt(&e), "{code}");
+        }
+    }
+
+    /// Damage that shows only while telemetry is deleted to make room for an
+    /// alert: the alert goes into the new file.
+    #[test]
+    fn damage_found_while_making_room_costs_no_alert() {
+        let at: Timestamp = "2026-11-24T10:00:00Z".parse().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_store(dir.path(), at, 2 << 20);
+        let fill: Vec<Event> = (0..1500).map(|i| exec(at, i, 2000)).collect();
+        for batch in fill.chunks(100) {
+            store.inner.write_batch(batch);
+        }
+        let day = day_path(dir.path(), day_of(at));
+        {
+            let open = lock(&store.inner.open);
+            open.truncate_wal();
+            // SQLite would go on with the pages it has in memory.
+            let (_, conn) = open.file.as_ref().unwrap();
+            conn.execute_batch("PRAGMA shrink_memory").unwrap();
+        }
+        let len = fs::metadata(&day).unwrap().len();
+        let garbage = vec![0x5a; (len - 4096) as usize];
+        let f = fs::OpenOptions::new().write(true).open(&day).unwrap();
+        std::os::unix::fs::FileExt::write_all_at(&f, &garbage, 4096).unwrap();
+
+        let mut alert = exec(at, 9999, 10);
+        alert.event.action = "policy_match".into();
+        let mut open = lock(&store.inner.open);
+        open.closed = store.inner.cfg.max_bytes; // full, whatever the WAL held
+        let e = store
+            .inner
+            .room_for_alerts(&mut open, &[&alert])
+            .unwrap_err();
+        assert!(is_corrupt(&e), "{e}");
+        open.closed = store.inner.cfg.max_bytes;
+        drop(open);
+        let dropped = store.dropped_alerts();
+        store.inner.write_batch(std::slice::from_ref(&alert));
+        assert_eq!(store.dropped_alerts(), dropped);
+        assert!(store.get_event(&alert.event.id).is_some());
+    }
+
+    /// The first try to store the alert finds no room, the second one the
+    /// damage: the alert goes into the new file, and what was given up for want
+    /// of room stays counted.
+    #[test]
+    fn damage_found_while_alerts_are_retried_keeps_the_alert() {
+        let at: Timestamp = "2026-11-24T10:00:00Z".parse().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_store(dir.path(), at, 1 << 30);
+        let fill: Vec<Event> = (0..200).map(|i| exec(at, i, 2000)).collect();
+        store.inner.write_batch(&fill);
+        let day = day_path(dir.path(), day_of(at));
+        {
+            let open = lock(&store.inner.open);
+            open.truncate_wal();
+            let (_, conn) = open.file.as_ref().unwrap();
+            let count = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap() };
+            // The pages stay in memory for the first try.
+            assert!(count("SELECT count(*) + sum(length(json)) FROM events") > 0);
+            let pages = count("PRAGMA page_count");
+            conn.pragma_update(None, "max_page_count", pages).unwrap();
+        }
+        let len = fs::metadata(&day).unwrap().len();
+        let garbage = vec![0x5a; len as usize - 4096];
+        let f = fs::OpenOptions::new().write(true).open(&day).unwrap();
+        std::os::unix::fs::FileExt::write_all_at(&f, &garbage, 4096).unwrap();
+
+        let mut alert = exec(at, 9999, 50_000);
+        alert.event.action = "policy_match".into();
+        store
+            .inner
+            .write_batch(&[alert.clone(), exec(at, 10_000, 10)]);
+        assert!(dir.path().join("events-2026-11-24.db.corrupt-1").exists());
+        assert!(
+            store.store_degraded(),
+            "the first try was refused for want of room"
+        );
+        assert_eq!((store.dropped_alerts(), store.dropped_telemetry()), (0, 1));
+        assert!(store.get_event(&alert.event.id).is_some());
+    }
+
     #[test]
     fn disk_full_degrades_and_stops_telemetry() {
         let at: Timestamp = "2026-11-24T10:00:00Z".parse().unwrap();
@@ -1727,7 +2304,10 @@ mod tests {
         ] {
             open.closed = total - file;
             assert_eq!(store.inner.room_for_telemetry(&mut open), telemetry);
-            assert_eq!(store.inner.room_for_alerts(&mut open, &[&alert]), alerts);
+            assert_eq!(
+                store.inner.room_for_alerts(&mut open, &[&alert]).unwrap(),
+                alerts
+            );
         }
     }
 
@@ -1859,5 +2439,20 @@ mod tests {
         assert!(is_telemetry(&change(FimVerdict::AdoptedInitial)));
         assert!(is_telemetry(&change(FimVerdict::Recorded)));
         assert!(!is_telemetry(&change(FimVerdict::Finding)));
+    }
+
+    /// Only what `set_aside` writes is the store's to count and delete.
+    #[test]
+    fn other_names_are_no_kept_files() {
+        let day: Date = "2026-12-01".parse().unwrap();
+        for sfx in ["", "-wal", "-shm"] {
+            let name = format!("events-2026-12-01.db.corrupt-12{sfx}");
+            assert_eq!(kept_name(&name), Some((day, 12)), "{name}");
+        }
+        for n in ["01", "+1", "1-journal", "1.recovered", "1-wal-wal", ""] {
+            let name = format!("events-2026-12-01.db.corrupt-{n}");
+            assert_eq!(kept_name(&name), None, "{name}");
+        }
+        assert_eq!(kept_name("events-2026-12-01.db"), None);
     }
 }

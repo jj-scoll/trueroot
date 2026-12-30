@@ -89,18 +89,18 @@ pub(super) const PATH: &str =
     "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/run/lt-pm";
 
 pub(super) const AGENT: &str = "/usr/local/bin/lt-agent";
-const LT_NODE: &str = "/usr/local/bin/lt-node";
-const LT_NPX: &str = "/usr/local/bin/lt-npx";
+pub(super) const LT_NODE: &str = "/usr/local/bin/lt-node";
+pub(super) const LT_NPX: &str = "/usr/local/bin/lt-npx";
 const LT_PNPM: &str = "/usr/local/bin/lt-pnpm";
 pub(super) const LT_NPM: &str = "/usr/local/bin/lt-npm";
-const LT_PM: &str = "/usr/local/bin/lt-pm";
+pub(super) const LT_PM: &str = "/usr/local/bin/lt-pm";
 const SUID_ID: &str = "/usr/local/bin/suid-id";
 /// PKG_MANAGER is never granted on btrfs (Fedora's root) and only on
 /// root-controlled paths, so its fixture lives on a tmpfs of its own under
 /// `/run` (see [`mount_pm_dir`]).
 pub(super) const PM_DIR: &str = "/run/lt-pm";
 const OPT: &str = "/opt/lt";
-const WORK: &str = "/var/tmp/trueroot-lt";
+pub(super) const WORK: &str = "/var/tmp/trueroot-lt";
 
 /// Argv values the test catalogue tags AGENT, per interpreter class.
 const ARGV_VALUES: &[(u32, &str)] = &[
@@ -133,7 +133,7 @@ exe = ["lt-pnpm"]
 id = "lt-agent"
 tags = ["AGENT"]
 exe = ["lt-agent"]
-scripts = ["/opt/lt/agent.sh"]
+scripts = ["/opt/lt/agent.sh", "/opt/lt/agent-child.sh", "/opt/lt/agent-text"]
 unsafe_flags = ["--yolo", "--lt-flag-of-exactly-flag-max-bytes-48-long-xyzw"]
 argv = [
     { interp = "node", value = "/opt/lt/cli.js" },
@@ -237,6 +237,12 @@ pub(super) fn install_fixtures() -> Result<()> {
     copy_exe("/bin/true", &format!("{PM_DIR}/lt-dpkg"), 0o755)?;
 
     write_exe(&format!("{OPT}/agent.sh"), "#!/bin/sh\nexit 0\n")?;
+    for script in ["agent-child.sh", "plain.sh"] {
+        let text = "#!/bin/sh\n/opt/lt/pkg-child\nexit 0\n";
+        write_exe(&format!("{OPT}/{script}"), text)?;
+    }
+    // In the catalogue, and no binary handler takes it.
+    write_exe(&format!("{OPT}/agent-text"), "exit 0\n")?;
     write_exe(&format!("{OPT}/tool.py"), "#!/usr/bin/python3\npass\n")?;
     write_exe(
         &format!("{OPT}/tool-node"),

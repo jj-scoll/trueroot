@@ -251,14 +251,19 @@ testPkgs.testers.runNixOSTest {
     with subtest("nixos_frozen_daemon_resumed"):
         # The module's own daemon, limits and watchdog timer.
         limits = machine.succeed(
-            "systemctl show -p MemoryMax -p CPUWeight -p OOMPolicy -p RestartMaxDelayUSec trueroot"
+            "systemctl show -p MemoryMax -p MemoryMin -p Slice -p OOMPolicy -p OOMScoreAdjust -p KillMode -p RestartMaxDelayUSec trueroot"
         ).split()
         assert sorted(limits) == [
-            "CPUWeight=200",
+            "KillMode=process",
             "MemoryMax=1073741824",
+            "MemoryMin=268435456",
             "OOMPolicy=continue",
+            "OOMScoreAdjust=-999",
             "RestartMaxDelayUSec=15s",
+            "Slice=trueroot.slice",
         ], limits
+        limits = machine.succeed("systemctl show -p MemoryMin -p CPUWeight trueroot.slice").split()
+        assert sorted(limits) == ["CPUWeight=200", "MemoryMin=268435456"], limits
         pid = machine.succeed("systemctl show -p MainPID --value trueroot").strip()
         machine.succeed(f"kill -STOP {pid}")
         machine.wait_until_succeeds(

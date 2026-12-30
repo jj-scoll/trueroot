@@ -109,8 +109,6 @@ pub struct ArgvWork {
     /// compiler cannot see as constants.
     pub zero: TaskLineage,
     pub heads: [[u8; BUFU]; NREL],
-    /// Destination for reads whose bytes are not kept.
-    pub junk: [u8; JUNKU],
     /// Raw byte length (without the NUL) of each kept argument.
     pub lens: [u32; NREL],
     /// Kept arguments read completely: `heads[..have]` are valid.
@@ -123,6 +121,19 @@ pub struct ArgvWork {
     /// Scratch of the `WEB_UNITS` lookup (`ancestry::web_unit`).
     pub unit: crate::ancestry::WebUnitState,
 }
+
+/// [`ArgvWork`] with the room its reads need. The size is part of two pinned
+/// maps: another one replaces their pins on upgrade.
+#[repr(C, align(8))]
+pub struct CpuWork {
+    pub w: ArgvWork,
+    pub junk: Junk,
+}
+
+/// Destination for reads whose bytes are not kept. Nothing reads it.
+pub type Junk = [u8; JUNKU];
+
+const _: () = assert!(size_of::<CpuWork>() == 6152);
 
 #[inline(always)]
 pub unsafe fn vr<T>(p: *const T) -> T {
@@ -142,10 +153,12 @@ pub unsafe fn vw<T>(p: *mut T, v: T) {
 /// had read all of them.
 ///
 /// # Safety
-/// `w` must point at the per-CPU `ARGV_WORK` value.
+/// `w` must point at a map value no other program run uses, `junk` into a
+/// map value.
 #[inline(always)]
 pub unsafe fn read_args(
     w: *mut ArgvWork,
+    junk: *mut Junk,
     arg_start: u64,
     arg_end: u64,
     base: u32,
@@ -185,7 +198,7 @@ pub unsafe fn read_args(
             }
             // Two call sites with constant sizes: a kept head, or junk.
             let (n, size) = if head.is_null() {
-                let dst = (&raw mut (*w).junk).cast::<c_void>();
+                let dst = junk.cast::<c_void>();
                 (
                     bpf_probe_read_user_str(dst, JUNK, uva as *const c_void),
                     JUNK,
@@ -458,7 +471,7 @@ pub unsafe fn set_gate_key(w: *mut ArgvWork, id: u32, j: usize) {
 /// name). False when it is empty, unreadable or over 126 bytes.
 ///
 /// # Safety
-/// `w` must point at the per-CPU `ARGV_WORK` value.
+/// As for [`read_args`].
 #[inline(always)]
 pub unsafe fn set_basename_key(w: *mut ArgvWork, name: u64) -> bool {
     // SAFETY: writes stay inside `w.key`.

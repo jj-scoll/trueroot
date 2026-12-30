@@ -6,7 +6,8 @@ use std::net::IpAddr;
 
 use trueroot_common::net::{
     DnsHashKey, DnsKey, DnsVal, EgressCidr, EgressRule, EgressSet, SET_CIDRS_MAX, SET_NAMES_MAX,
-    SET_PORTS_ANY, SET_PORTS_MAX, dns_name_hash, dotted_to_wire, grade, reason, v4_mapped, verdict,
+    SET_PORTS_ANY, SET_PORTS_MAX, dns_name_hash, dotted_to_wire, grade, in_scope, reason,
+    v4_mapped, verdict,
 };
 use trueroot_common::{SessionRef, mode};
 use trueroot_events::Mode;
@@ -114,6 +115,8 @@ pub struct EgressQuery<'a> {
     pub tgid: u32,
     /// The lineage's package session and agent session.
     pub sessions: [SessionRef; 2],
+    /// The network namespace of the socket (`netns_scope`); 0 is the host's.
+    pub scope: u32,
     /// v4-mapped for IPv4.
     pub daddr: [u8; 16],
     pub dport: u16,
@@ -187,11 +190,18 @@ pub fn evaluate_egress(
         }
 
         for &name_hash in &set.names[..(set.n_names as usize).min(SET_NAMES_MAX)] {
-            let key = DnsKey {
-                name_hash,
-                addr: q.daddr,
+            let row_in = |scope| {
+                learned(&DnsKey {
+                    name_hash: in_scope(name_hash, scope),
+                    addr: q.daddr,
+                })
             };
-            let Some(row) = learned(&key) else { continue };
+            // The namespace's own row, else the host's.
+            let mut row = row_in(q.scope);
+            if q.scope != 0 && row.is_none_or(|r| r.expires_ns < q.now_ns) {
+                row = row_in(0).or(row);
+            }
+            let Some(row) = row else { continue };
             if row.expires_ns < q.now_ns {
                 expired_seen = true;
                 continue;

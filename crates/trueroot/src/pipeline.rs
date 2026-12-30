@@ -64,6 +64,8 @@ pub struct Pipeline {
     clock_fallbacks: Arc<AtomicU64>,
     live_evicted: Arc<AtomicU64>,
     parents_unchecked: Arc<AtomicU64>,
+    /// See [`Pipeline::decoded_ns`].
+    decoded_ns: Arc<AtomicU64>,
     decoder: JoinHandle<()>,
     writer: JoinHandle<()>,
 }
@@ -129,8 +131,10 @@ impl Pipeline {
         let clock_fallbacks = cache.clock_fallbacks();
         let live_evicted = cache.live_evicted();
         let parents_unchecked = cache.parents_unchecked();
+        let decoded_ns = Arc::new(AtomicU64::new(0));
         let events = ev_tx.clone();
         let c = decode.clone();
+        let marked = decoded_ns.clone();
         let identity = taps.identity.take();
         let decoder = thread::Builder::new()
             .name("trueroot-decode".into())
@@ -141,6 +145,11 @@ impl Pipeline {
                         if let Some(c) = &taps.catching_up {
                             c.store(false, Ordering::Relaxed);
                         }
+                        continue;
+                    }
+                    // A mark: no ring record is as short as a time.
+                    if let Ok(at) = buf.as_slice().try_into() {
+                        marked.store(u64::from_ne_bytes(at), Ordering::Release);
                         continue;
                     }
                     match decode_record_counted(&buf, &c) {
@@ -219,9 +228,23 @@ impl Pipeline {
             clock_fallbacks,
             live_evicted,
             parents_unchecked,
+            decoded_ns,
             decoder,
             writer,
         }
+    }
+
+    /// Every record from before `read_ns` is in the queue
+    /// (`RingCounters::read_ns`). Puts that time behind them, for
+    /// [`Self::decoded_ns`]. Never blocks: a full queue takes no mark.
+    pub fn mark(&self, read_ns: u64) {
+        let _ = self.tx.try_send(read_ns.to_ne_bytes().to_vec());
+    }
+
+    /// The last [`Self::mark`] the decoder has reached: it has taken every
+    /// record from before that time.
+    pub fn decoded_ns(&self) -> u64 {
+        self.decoded_ns.load(Ordering::Acquire)
     }
 
     /// Where the ring-buffer reader sends each record's bytes. The
@@ -262,6 +285,7 @@ impl Pipeline {
             clock_fallbacks,
             live_evicted,
             parents_unchecked,
+            decoded_ns: _,
         } = self;
         drop(tx);
         drop(events);

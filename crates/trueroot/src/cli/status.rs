@@ -5,10 +5,16 @@
 //! alive below T2 or with an unhealthy pipeline (not started, a thread died,
 //! the ECS sink or forward feed closed, stuck or out of space, the detection
 //! thread dead, or Sigma rules that failed to load) or with an antivirus
-//! scanner that is configured and not running, 3 when it is not running (no
+//! scanner that is configured and not running or has to do without imported
+//! rules whose file is gone, 3 when it is not running (no
 //! status file, or its pid is dead). Drop and scanner counters never affect
-//! the exit code. Also 1 when the policy asked for last is not in force; one
-//! in force without some of its objects is a warning only.
+//! the exit code, nor does an event store that is not open: that is shown
+//! only. Also 1 when the policy asked for last is not in force; one
+//! in force without some of its objects is a warning only. And 1 when the
+//! canary has not come back for [`UNPROVEN_MAX`] rounds in a row: losses can
+//! explain each of them without tamper, but nothing shows that execs are seen.
+//! And 1 when `status.json` is older than [`CURRENT_FOR_S`], or names work of
+//! the daemon that is stuck or directories that the catalogue got no answer from.
 //!
 //! `--expect-tier` replaces the T2 in that rule: 0 at that tier or better.
 //! It also exits 1 until the daemon's first heartbeat.
@@ -19,12 +25,17 @@ use std::io::ErrorKind;
 use std::path::Path;
 
 use super::{EXIT_ERROR, EXIT_NOT_RUNNING, EXIT_PERMISSION, sanitize};
+use crate::canary::UNPROVEN_MAX;
 use crate::clock::{Clock, SystemClock};
 use crate::config::Config;
 use crate::kernel_fix::Verdict;
 use crate::probe::{self, Tier, TierDecision};
 use crate::status::{self, EcsStatus, SigmaStatus, Status};
 use crate::watchdog;
+
+/// The daemon writes `status.json` every second. One that is older than this no
+/// longer says how the daemon is.
+const CURRENT_FOR_S: u64 = 10;
 
 pub fn run(cfg: &Config, json: bool, expect_tier: Option<Tier>) -> u8 {
     let path = cfg.run_dir.join(status::FILE_NAME);
@@ -61,9 +72,11 @@ pub fn run(cfg: &Config, json: bool, expect_tier: Option<Tier>) -> u8 {
 
     let age_ns = heartbeat_age_ns(&SystemClock, st.heartbeat_ns);
     let (decision, tier) = decision(&st);
+    let old = is_old(age_ns);
     if json {
         let v = serde_json::json!({
             "running": true,
+            "current": !old,
             "tier_line": probe::status_line(&decision),
             "heartbeat_age_ns": age_ns,
             "status": st,
@@ -97,10 +110,31 @@ pub fn run(cfg: &Config, json: bool, expect_tier: Option<Tier>) -> u8 {
     let pipeline_unhealthy =
         !p.started || !p.alive || ecs_unhealthy || forward_unhealthy || sigma_unhealthy;
     // A configured scanner that is not running; its counters never count.
-    let scanner_unhealthy = st.scanner.as_ref().is_some_and(|s| s.state != "running");
+    // `packaging/install.sh` leaves missing and damaged rule files out of its
+    // health gate.
+    let scanner_unhealthy = st.scanner.as_ref().is_some_and(|s| {
+        s.state != "running" || !s.rules_missing.is_empty() || !s.rules_damaged.is_empty()
+    });
+    let canary_unproven = st
+        .canary
+        .as_ref()
+        .is_some_and(|c| c.unproven >= UNPROVEN_MAX);
     let below = rank(tier) < rank(expect_tier.unwrap_or(Tier::T2));
     let no_policy = st.policy.not_in_force();
-    u8::from(below || stale || pipeline_unhealthy || scanner_unhealthy || no_policy)
+    // `packaging/install.sh` leaves it out of its health gate: a user decides
+    // whether their directories answer.
+    let catalogue_unanswered = !st.catalogue.unanswered.is_empty();
+    u8::from(
+        below
+            || stale
+            || old
+            || !st.stuck.is_empty()
+            || pipeline_unhealthy
+            || scanner_unhealthy
+            || canary_unproven
+            || no_policy
+            || catalogue_unanswered,
+    )
 }
 
 /// Tiers in order, the best highest.
@@ -146,6 +180,11 @@ fn heartbeat_age_ns(clock: &dyn Clock, heartbeat_ns: u64) -> Option<u64> {
     Some(clock.boot_ns()?.saturating_sub(heartbeat_ns))
 }
 
+/// Whether a file whose last heartbeat is `age_ns` ago is out of date.
+fn is_old(age_ns: Option<u64>) -> bool {
+    age_ns.is_some_and(|ns| ns / 1_000_000_000 > CURRENT_FOR_S)
+}
+
 fn decision(st: &Status) -> (TierDecision, Tier) {
     let mut reasons = st.reasons.clone();
     let tier = st.tier.parse().unwrap_or_else(|()| {
@@ -165,7 +204,19 @@ fn names(v: &[String]) -> String {
 
 pub fn render(st: &Status, d: &TierDecision, age_ns: Option<u64>, timeout_s: u64) -> String {
     let mut out = String::new();
+    if is_old(age_ns) {
+        let _ = writeln!(
+            out,
+            "NOT CURRENT: status.json was written {}s ago, and what follows was so then. The \
+             daemon hangs or cannot write the file: see its journal",
+            age_ns.unwrap_or(0) / 1_000_000_000
+        );
+    }
     let _ = writeln!(out, "{}", sanitize(&probe::status_line(d)));
+    for s in &st.stuck {
+        let work = sanitize(&s.work);
+        let _ = writeln!(out, "STUCK: {work}, for {}s", s.seconds);
+    }
     for r in &d.reasons {
         let _ = writeln!(out, "reason: {}", sanitize(r));
     }
@@ -224,6 +275,23 @@ pub fn render(st: &Status, d: &TierDecision, age_ns: Option<u64>, timeout_s: u64
     if let Some(s) = &st.self_protection {
         // The reason is among those above.
         let _ = writeln!(out, "self-protection: {}", sanitize(&s.state));
+    }
+    // Not `!open`, which is also so before the daemon has tried.
+    if let Some(e) = &st.store.error {
+        let _ = writeln!(out, "store: NOT OPEN: {}", sanitize(e));
+    }
+    if let Some(p) = &st.store.set_aside {
+        let _ = writeln!(out, "store: a corrupt database was kept as {}", sanitize(p));
+    }
+    if let Some(days) = &st.store.corrupt_deleted {
+        let days = sanitize(days);
+        let _ = writeln!(
+            out,
+            "store: events lost with deleted corrupt files of {days}"
+        );
+    }
+    if let Some(gap) = &st.store.gap {
+        let _ = writeln!(out, "store: gap: {}", sanitize(gap));
     }
     let _ = writeln!(out, "hooks attached: {}", names(&st.hooks_attached));
     let _ = writeln!(out, "hooks failed: {}", names(&st.hooks_failed));
@@ -292,6 +360,23 @@ pub fn render(st: &Status, d: &TierDecision, age_ns: Option<u64>, timeout_s: u64
         "catalogue: {} entries, {} unmatchable",
         st.catalogue.entries, st.catalogue.unmatchable
     );
+    if !st.catalogue.unanswered.is_empty() {
+        let _ = writeln!(
+            out,
+            "catalogue: NOT COMPLETE: no answer from {}; new programs there are not known",
+            sanitize(&st.catalogue.unanswered.join(", "))
+        );
+    }
+    if let Some(c) = &st.canary {
+        let run = match c.unproven {
+            0 => String::new(),
+            n if n < UNPROVEN_MAX => format!(", {n} rounds in a row not proven"),
+            n => {
+                format!(", NOT PROVEN for {n} rounds in a row: exec telemetry may be blind")
+            }
+        };
+        let _ = writeln!(out, "canary: {}{run}", sanitize(&c.state));
+    }
     if let Some(s) = &st.scanner {
         let state = if s.state == "running" {
             sanitize(&s.state)
@@ -306,6 +391,25 @@ pub fn render(st: &Status, d: &TierDecision, age_ns: Option<u64>, timeout_s: u64
             s.backlog,
             s.unscanned.total()
         );
+        if !s.rules_missing.is_empty() {
+            let names: Vec<String> = s.rules_missing.iter().map(|n| sanitize(n)).collect();
+            let _ = writeln!(
+                out,
+                "         RULE FILES MISSING: {}; files are scanned without them (trueroot sigs \
+                 add, or sigs remove)",
+                names.join(", ")
+            );
+        }
+        if !s.rules_damaged.is_empty() {
+            let names: Vec<String> = s.rules_damaged.iter().map(|n| sanitize(n)).collect();
+            let _ = writeln!(
+                out,
+                "         RULE FILES DAMAGED: {}; files are scanned without them (trueroot sigs \
+                 add --licence <SPDX id> <file>, with <state_dir>/sigs/<name>.yar as the file \
+                 to accept what it holds now, or sigs remove)",
+                names.join(", ")
+            );
+        }
     } else {
         // Off is a setting, not a fault: the `av` group is attached only
         // while the antivirus is enabled.
@@ -502,6 +606,34 @@ mod tests {
     use crate::fim::FimStatus;
     use crate::status::SelfProtStatus;
 
+    /// An old file never reads as how the daemon is now.
+    #[test]
+    fn render_says_first_that_the_file_is_old_and_what_is_stuck() {
+        let mut st = Status {
+            tier: "T2".into(),
+            ..Status::default()
+        };
+        let (d, _) = decision(&st);
+        let at = |st: &Status, s: u64| render(st, &d, Some(s * 1_000_000_000), 30);
+        assert!(at(&st, 10).starts_with("tier: T2"), "{}", at(&st, 10));
+        let old = at(&st, 11);
+        assert!(
+            old.starts_with("NOT CURRENT: status.json was written 11s ago"),
+            "{old}"
+        );
+        assert!(!old.contains("STUCK"), "{old}");
+        st.stuck = vec![crate::status::Stuck {
+            work: "writing\nit".into(),
+            seconds: 12,
+        }];
+        let out = at(&st, 0);
+        let line = out.lines().nth(1).unwrap();
+        assert!(
+            line.starts_with("STUCK: writing") && line.ends_with("it, for 12s"),
+            "{out}"
+        );
+    }
+
     #[test]
     fn render_shows_skipped_programs() {
         let mut st = Status {
@@ -550,6 +682,36 @@ mod tests {
             ),
             "{on}"
         );
+    }
+
+    #[test]
+    fn render_says_that_nothing_is_stored_and_where_a_corrupt_file_is() {
+        let mut st = Status {
+            tier: "T2".into(),
+            ..Status::default()
+        };
+        let (d, _) = decision(&st);
+        assert!(!render(&st, &d, None, 30).contains("store:"));
+        st.store.error = Some("nothing is stored: a\nb".into());
+        st.store.set_aside = Some("/s/events-2026-12-01.db.corrupt-1".into());
+        let out = render(&st, &d, None, 30);
+        assert!(
+            out.contains("\nstore: NOT OPEN: nothing is stored: a"),
+            "{out}"
+        );
+        assert!(!out.contains("a\nb"), "{out}");
+        assert!(out.contains("kept as /s/events-2026-12-01.db.corrupt-1\n"));
+        st.store.error = None;
+        st.store.gap = Some("a to b, 2 events not stored: c".into());
+        st.store.corrupt_deleted = Some("2026-12-01 (1 file)".into());
+        let out = render(&st, &d, None, 30);
+        assert!(!out.contains("NOT OPEN"));
+        assert!(
+            out.contains("\nstore: gap: a to b, 2 events not stored: c\n"),
+            "{out}"
+        );
+        let lost = "\nstore: events lost with deleted corrupt files of 2026-12-01 (1 file)\n";
+        assert!(out.contains(lost), "{out}");
     }
 
     /// The state too, not only the reason of a `partial` one. An older

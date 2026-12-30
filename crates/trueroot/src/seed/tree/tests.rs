@@ -37,6 +37,8 @@ struct Proc {
     covered: bool,
     /// It has no `exe`, as a process that is ending.
     blank: bool,
+    /// Its arguments do not come.
+    withheld: bool,
     /// The kernel's row for its pid.
     row: Option<TaskLineage>,
     /// What an exec program that is held up has still to write.
@@ -69,6 +71,8 @@ struct Sim {
     script: Option<Script>,
     /// Processes read since [`World::progress`], and the most there were.
     silent_reads: (u32, u32),
+    /// What [`seed`] says the kernel knows since this start.
+    first: BTreeSet<Id>,
 }
 
 fn own_tags(exe: &str) -> u32 {
@@ -94,6 +98,7 @@ impl Sim {
             read: false,
             covered: false,
             blank: false,
+            withheld: false,
             row: None,
             held: None,
         };
@@ -109,6 +114,7 @@ impl Sim {
             max_pid: u32::MAX,
             script: None,
             silent_reads: (0, 0),
+            first: BTreeSet::new(),
         }
     }
 
@@ -145,6 +151,7 @@ impl Sim {
             read: false,
             covered: false,
             blank: false,
+            withheld: false,
             row: lineage,
             held: None,
             ..p
@@ -273,7 +280,8 @@ impl Sim {
     fn run(&mut self) -> SeedStats {
         self.attached = true;
         self.old = self.clock;
-        let stats = seed(self, &catalogue(), NS, LIMIT).unwrap();
+        let (stats, first) = seed(self, &catalogue(), NS, LIMIT).unwrap();
+        self.first = first;
         self.script = None;
         stats
     }
@@ -353,6 +361,8 @@ impl World for Sim {
             exe_name: exe.into(),
             exe_path: path.into_bytes(),
             argv: vec![p.exe.into(), b"install".to_vec()],
+            args_withheld: p.withheld,
+            unread: p.blank || p.withheld,
             cgroup: Vec::new(),
             read_ns: self.steps,
             image_ns: self.steps + 1,
@@ -451,6 +461,39 @@ fn control_a_still_tree_is_seeded_in_one_pass() {
     assert_eq!(sim.wrong(), []);
     assert_eq!((stats.seeded, stats.fixups), (3, 0));
     assert_eq!(stats.records.len(), 3);
+}
+
+/// Of a process that had its lineage before, and of what it forks, it is not
+/// known what became of it since it was started.
+#[test]
+fn only_what_this_start_tagged_is_seen_for_the_first_time() {
+    let mut sim = Sim::new();
+    let agent = with_agent(&mut sim, 3);
+    sim.fork(agent);
+    let known = with_agent(&mut sim, 0);
+    let l = TaskLineage {
+        tags: tags::AGENT,
+        ..EMPTY
+    };
+    let p = sim.procs.get_mut(&known).unwrap();
+    (p.lineage, p.row) = (Some(l), Some(l));
+    sim.script = Some(Box::new(move |s, n| {
+        if n % 8 == 0 && n < 400 {
+            s.fork(agent);
+            s.fork(known);
+        }
+    }));
+    sim.run();
+    assert_eq!(sim.wrong(), []);
+    for (&pid, p) in &sim.procs {
+        let want = pid == agent || p.ppid == agent;
+        assert_eq!(
+            sim.first.contains(&sim.id(pid)),
+            want,
+            "{pid} of {}",
+            p.ppid
+        );
+    }
 }
 
 /// A chain that grows all through the start: each process forks the next.
@@ -1094,10 +1137,30 @@ fn a_start_without_a_gap_reports_none() {
     assert_eq!((gaps.reason(), gaps), (None, SeedGaps::default()));
 }
 
+/// Its program is known, so that events it causes later name it.
+#[test]
+fn a_process_whose_arguments_did_not_come_is_counted_and_keeps_its_program() {
+    let mut sim = Sim::new();
+    let agent = with_agent(&mut sim, 3);
+    sim.procs.get_mut(&agent).unwrap().withheld = true;
+    let stats = sim.run();
+    assert_eq!((stats.gaps.unreadable, stats.gaps.assumed), (1, 1));
+    let p = stats.procs.iter().find(|p| p.tgid == agent).unwrap();
+    assert_eq!(p.executable, "/bin/agent");
+    // Of a program that was not found nothing is known that they could make it.
+    let mut sim = Sim::new();
+    with_agent(&mut sim, 3);
+    let sh = sim.fork(1);
+    sim.procs.get_mut(&sh).unwrap().withheld = true;
+    let gaps = sim.run().gaps;
+    assert_eq!((gaps.unreadable, gaps.assumed), (1, 0));
+}
+
 #[test]
 fn every_gap_is_in_the_reason() {
     let gaps = SeedGaps {
         unreadable: 1,
+        assumed: 1,
         unresolved: 2,
         unwritten: 3,
         forks_lost: 4,
@@ -1110,10 +1173,53 @@ fn every_gap_is_in_the_reason() {
     assert_eq!(
         gaps.reason().unwrap(),
         "running processes were not all seeded: 1 could not be read; \
+         1 of these are taken for what their arguments could have made them; \
          2 had an ancestor that exited unread; 3 could not be written; \
          4 forks were not recorded; 5 runs of the fork program were skipped by \
          the kernel, on the whole host; stopped at its limit, so some may still \
          be untagged; the record of forks could not be read in full; \
          read through /proc, which root can mount over; no map"
     );
+}
+
+/// The kernel had the lineage of the parent before this start, but not the
+/// child's: it was forked while no program ran. It has the code its parent
+/// had, and nobody knows what that is.
+#[test]
+fn a_child_forked_unseen_by_a_known_process_is_not_new() {
+    let mut sim = Sim::new();
+    let known = with_agent(&mut sim, 0);
+    let l = TaskLineage {
+        tags: tags::AGENT,
+        child_tags: tags::AGENT,
+        ..EMPTY
+    };
+    let p = sim.procs.get_mut(&known).unwrap();
+    (p.lineage, p.row) = (Some(l), Some(l));
+    let child = sim.fork(known);
+    let grandchild = sim.fork(child);
+    assert!(sim.procs[&child].lineage.is_none());
+    sim.run();
+    for pid in [known, child, grandchild] {
+        assert_ne!(sim.tags(pid), 0);
+        assert!(!sim.first.contains(&sim.id(pid)), "{pid}");
+    }
+}
+
+/// The same when the parent has run another program since, which explains no
+/// lineage: the kernel has it all the same.
+#[test]
+fn a_child_of_a_known_process_that_runs_another_program_is_not_new() {
+    let mut sim = Sim::new();
+    let known = with_agent(&mut sim, 0);
+    let child = sim.fork(known);
+    let l = TaskLineage {
+        tags: tags::AGENT,
+        ..EMPTY
+    };
+    let p = sim.procs.get_mut(&known).unwrap();
+    (p.exe, p.lineage, p.row) = ("init", Some(l), Some(l));
+    sim.run();
+    assert_ne!(sim.tags(child), 0);
+    assert!(!sim.first.contains(&sim.id(child)));
 }

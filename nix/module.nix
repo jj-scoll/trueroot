@@ -153,8 +153,20 @@ in
         RestartSteps = 6;
         RestartMaxDelaySec = 15;
         TimeoutStopSec = 90;
+        KillMode = "process";
         MemoryMax = "1G";
         OOMPolicy = "continue";
+        OOMScoreAdjust = -999;
+        MemoryMin = "256M";
+        Slice = "trueroot.slice";
+      };
+    };
+
+    # packaging/systemd/trueroot.slice says why.
+    systemd.slices.trueroot = {
+      description = "trueroot daemon";
+      sliceConfig = {
+        MemoryMin = "256M";
         CPUWeight = 200;
       };
     };

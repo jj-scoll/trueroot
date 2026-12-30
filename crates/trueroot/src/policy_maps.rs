@@ -956,11 +956,29 @@ const TRACEFS_PROBE_FILES: [&str; 3] = [
     "/sys/kernel/tracing/dynamic_events",
 ];
 
+/// The daemon's systemd unit and its slice, each where it is `installed`.
+/// Neither their drop-ins nor the watchdog's units.
+pub fn unit_files(installed: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
+    ["trueroot.service", "trueroot.slice"]
+        .iter()
+        .filter_map(|unit| {
+            [
+                "/etc/systemd/system",
+                "/usr/lib/systemd/system",
+                "/lib/systemd/system",
+            ]
+            .iter()
+            .map(|dir| Path::new(dir).join(unit))
+            .find(|p| installed(p))
+        })
+        .collect()
+}
+
 /// trueroot's own files, which the daemon adds to every policy as the
 /// `trueroot.self` class (W1 Task 11): the pin root, the state and run
 /// directories and the event feeds as trees (one that does not exist when
 /// the policy is compiled is left out); the config file, the catalogue, this
-/// executable, its systemd unit (where one is installed) and the tracefs
+/// executable, its systemd unit and slice ([`unit_files`]) and the tracefs
 /// probe-event files ([`TRACEFS_PROBE_FILES`]) one by one.
 pub fn self_paths(cfg: &crate::config::Config, config_path: &Path) -> SelfPaths {
     let mut files = vec![
@@ -969,16 +987,7 @@ pub fn self_paths(cfg: &crate::config::Config, config_path: &Path) -> SelfPaths 
     ];
     let exe = std::env::current_exe().ok();
     files.extend(exe.clone());
-    files.extend(
-        [
-            "/etc/systemd/system/trueroot.service",
-            "/usr/lib/systemd/system/trueroot.service",
-            "/lib/systemd/system/trueroot.service",
-        ]
-        .iter()
-        .map(PathBuf::from)
-        .find(|p| p.exists()),
-    );
+    files.extend(unit_files(Path::exists));
     files.extend(TRACEFS_PROBE_FILES.iter().map(PathBuf::from));
     SelfPaths {
         dirs: [
@@ -1168,6 +1177,7 @@ impl<B: MapBackend> PolicyRuntime<B> {
                     .maps
                     .apply(&c)
                     .map_err(|e| format!("{}: {e}", origin.display()))?;
+                crate::watched::record(&self.dir, &p, &c);
                 let coverage = object_coverage(&p, &c);
                 log::info!(
                     "policy {} applied: generation {g}, coverage {coverage:?}",
@@ -1251,9 +1261,23 @@ impl<B: MapBackend> PolicyRuntime<B> {
     }
 
     /// [`Self::start`] with `beat` called meanwhile: what an earlier daemon
-    /// left in force stays so while this one compiles.
+    /// left in force stays so while this one compiles. One that hangs would
+    /// beat for ever, so the log says that it is still loading.
     pub fn start_beating(&mut self, beat: impl Fn() + Send) {
-        heartbeat::beating(heartbeat::INTERVAL, beat, || self.start());
+        let report = |since: Duration| {
+            log::error!(
+                "the first policy load has not ended after {} s; until it does, only what an \
+                 earlier daemon left in force is enforced, and the daemon does not get ready",
+                since.as_secs()
+            );
+        };
+        heartbeat::beating(
+            heartbeat::INTERVAL,
+            beat,
+            heartbeat::LOAD_OVERDUE,
+            report,
+            || self.start(),
+        );
     }
 
     /// On SIGHUP: apply `pending.toml` if present. Success renames it to

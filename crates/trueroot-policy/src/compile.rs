@@ -92,6 +92,8 @@ pub struct LinkInfo {
     pub dirs: Vec<InodeKey>,
     /// All of them are by the owner of what the path leads to.
     pub own: bool,
+    /// The user whose links they all are, if they are one user's.
+    pub by: Option<u32>,
     /// Only root can change what is at the place the path leads to.
     pub to_roots: bool,
 }
@@ -119,14 +121,14 @@ pub struct Grade {
     route: Route,
     /// It does not give way to a directory of another class.
     stays: bool,
-    /// No link is on it, or only links by the owner of what it leads to, which
-    /// is not root's.
+    /// No link is on it, or only links by the owner of what it leads to. Not
+    /// so a link of root's to a place that only root can change.
     own: bool,
 }
 
 impl Grade {
     fn new(found: &Found, stays: bool) -> Self {
-        let own = |link: &LinkInfo| link.own && !link.to_roots;
+        let own = |link: &LinkInfo| link.own && !(link.to_roots && link.by == Some(0));
         Self {
             route: found.route,
             stays,
@@ -242,6 +244,7 @@ pub struct Matches {
 /// - `*` matches dotfiles (`glob`'s default), so a hidden key is still covered.
 /// - Unreadable directories are skipped silently, because `Resolver` has no
 ///   error channel. The daemon runs as root, so this should be rare.
+///   [`FsResolver::unreadable`] names them.
 /// - What wildcards find where others than root can add to it is held only
 ///   up to the rows of the map it is for, for each home; the rest is counted.
 /// - Every key is the kernel's `(i_sb->s_dev, ino)` from
@@ -359,6 +362,21 @@ impl FsResolver {
         }
     }
 
+    /// The directories that `globs` search for names and that cannot be
+    /// read, so what they would match there is not known. What is below a
+    /// directory that an entry ends in (`dir/`, `dir/**`) needs no search.
+    pub fn unreadable(&self, globs: &[String]) -> BTreeSet<PathBuf> {
+        let mut out = BTreeSet::new();
+        for glob in globs {
+            for (pattern, _) in self.expand(glob.strip_suffix("**").unwrap_or(glob)) {
+                each_match(&pattern, &mut |_| {}, &mut |dir| {
+                    out.insert(dir.to_path_buf());
+                });
+            }
+        }
+        out
+    }
+
     /// What `path` leads to, with its [`Found`]. A path too long to follow
     /// by name ([`FsResolver::follow`]), or that changed meanwhile, is
     /// resolved by the kernel and counts as a link of someone else's: the
@@ -369,6 +387,7 @@ impl FsResolver {
             let link = LinkInfo {
                 dirs: Vec::new(),
                 own: false,
+                by: None,
                 to_roots: found.route == Route::Root,
             };
             let found = Found {
@@ -486,6 +505,10 @@ impl FsResolver {
             link: (route == Route::Link).then(|| LinkInfo {
                 dirs: link_dirs,
                 own: link_uids.iter().all(|&uid| uid == at.uid),
+                by: link_uids
+                    .first()
+                    .copied()
+                    .filter(|by| link_uids.iter().all(|uid| uid == by)),
                 to_roots: at.roots,
             }),
         };
@@ -538,40 +561,44 @@ impl FsResolver {
         for glob in literal.iter().chain(&wild) {
             for (pattern, home) in self.expand(glob) {
                 let home = home.map(|h| (h, self.canonical(h)));
-                each_match(&pattern, &mut |path| {
-                    if !keep(&path) || seen.contains(&path) {
-                        return;
-                    }
-                    // One object, whatever takes its name meanwhile. If it
-                    // dangles there is no file to protect.
-                    let Some((object, found)) = self.look_up(&path) else {
-                        return;
-                    };
-                    let Ok(at) = object.path() else {
-                        return;
-                    };
-                    if let Some((home, real)) = &home
-                        && !at.starts_with(real)
-                    {
-                        let (first, count) =
-                            escaped.entry(*home).or_insert_with(|| (path.clone(), 0));
-                        *count += 1;
-                        if path < *first {
-                            *first = path;
+                each_match(
+                    &pattern,
+                    &mut |path| {
+                        if !keep(&path) || seen.contains(&path) {
+                            return;
                         }
-                        return;
-                    }
-                    if !want(&object) {
-                        return;
-                    }
-                    if is_literal(glob) || is_roots(self, &path) {
-                        seen.insert(path);
-                        out.objects.push(found);
-                    } else {
-                        let grade = (hold.grade)(&found);
-                        held.add(self.home_of(&path), grade, found);
-                    }
-                });
+                        // One object, whatever takes its name meanwhile. If it
+                        // dangles there is no file to protect.
+                        let Some((object, found)) = self.look_up(&path) else {
+                            return;
+                        };
+                        let Ok(at) = object.path() else {
+                            return;
+                        };
+                        if let Some((home, real)) = &home
+                            && !at.starts_with(real)
+                        {
+                            let (first, count) =
+                                escaped.entry(*home).or_insert_with(|| (path.clone(), 0));
+                            *count += 1;
+                            if path < *first {
+                                *first = path;
+                            }
+                            return;
+                        }
+                        if !want(&object) {
+                            return;
+                        }
+                        if is_literal(glob) || is_roots(self, &path) {
+                            seen.insert(path);
+                            out.objects.push(found);
+                        } else {
+                            let grade = (hold.grade)(&found);
+                            held.add(self.home_of(&path), grade, found);
+                        }
+                    },
+                    &mut |_| {},
+                );
             }
         }
         out.more = held.more;
@@ -710,8 +737,9 @@ impl FsResolver {
 /// Calls `f` for each path `pattern` matches, in no particular order, as
 /// [`glob::glob_with`] finds them. That holds the names of everything in a
 /// directory at once; this reads one after the other. Only a pattern with a
-/// `**`, or a relative one, is left to it.
-fn each_match(pattern: &str, f: &mut dyn FnMut(PathBuf)) {
+/// `**`, or a relative one, is left to it. Calls `unread` for each directory
+/// that could not be searched.
+fn each_match(pattern: &str, f: &mut dyn FnMut(PathBuf), unread: &mut dyn FnMut(&Path)) {
     let parts: Result<Vec<Pattern>, _> = pattern
         .split('/')
         .filter(|part| !part.is_empty())
@@ -719,40 +747,68 @@ fn each_match(pattern: &str, f: &mut dyn FnMut(PathBuf)) {
         .collect();
     match parts {
         Ok(parts) if pattern.starts_with('/') && parts.iter().all(|p| p.as_str() != "**") => {
-            descend(PathBuf::from("/"), &parts, pattern.ends_with('/'), f);
+            descend(
+                PathBuf::from("/"),
+                &parts,
+                pattern.ends_with('/'),
+                f,
+                unread,
+            );
         }
-        _ => glob::glob_with(pattern, MATCH)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .for_each(f),
+        _ => {
+            for found in glob::glob_with(pattern, MATCH).into_iter().flatten() {
+                match found {
+                    Ok(path) => f(path),
+                    Err(e) => unread(e.path()),
+                }
+            }
+        }
     }
 }
 
 /// [`each_match`] for the components `parts` below `at`. With `dir`, only
 /// directories match.
-fn descend(at: PathBuf, parts: &[Pattern], dir: bool, f: &mut dyn FnMut(PathBuf)) {
+fn descend(
+    at: PathBuf,
+    parts: &[Pattern],
+    dir: bool,
+    f: &mut dyn FnMut(PathBuf),
+    unread: &mut dyn FnMut(&Path),
+) {
     let Some((part, rest)) = parts.split_first() else {
         if !dir || at.is_dir() {
             f(at);
         }
         return;
     };
+    // Nothing there is an answer; anything else is none.
+    let failed = |e: &io::Error| {
+        !matches!(
+            e.kind(),
+            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+        )
+    };
     let name = part.as_str();
     if !name.contains(['*', '?', '[']) {
         let path = at.join(name);
-        if path.symlink_metadata().is_ok() {
-            descend(path, rest, dir, f);
+        match path.symlink_metadata() {
+            Ok(_) => descend(path, rest, dir, f, unread),
+            Err(e) if failed(&e) => unread(&at),
+            Err(_) => {}
         }
         return;
     }
     // Not in the listing; `glob` finds them only for a pattern with a dot.
     let dots = [".", ".."].map(OsString::from).into_iter();
     let dots = dots.filter(|_| name.starts_with('.') && at.is_dir());
-    let listed = fs::read_dir(&at).into_iter().flatten().flatten();
+    let listed = fs::read_dir(&at);
+    if listed.as_ref().is_err_and(failed) {
+        unread(&at);
+    }
+    let listed = listed.into_iter().flatten().flatten();
     for entry in dots.chain(listed.map(|e| e.file_name())) {
         if entry.to_str().is_some_and(|n| part.matches_with(n, MATCH)) {
-            descend(at.join(entry), rest, dir, f);
+            descend(at.join(entry), rest, dir, f, unread);
         }
     }
 }
@@ -1318,18 +1374,33 @@ impl<'a, K: Ord + Copy, V: Ord + Copy> Claims<'a, K, V> {
 /// link is in a directory of the same class (`.env` to `shared/env` in the
 /// document root), or it is by the owner of the file (dotfiles) and that class
 /// would not see them make a hard link either.
+///
+/// A directory that a class holds only by a link of the directory's owner is
+/// that class's against the links of others, with neither exception. It counts
+/// for nothing against the owner's own links: they are all the owner's word.
 struct Judge<'a> {
     classes: &'a [&'a ObjectClass],
-    /// The directories that a class holds by a path without such links, with
-    /// the depth: what a link leads to is not held against other links.
-    firm: BTreeMap<InodeKey, (u32, u32)>,
+    /// The directories that a class holds by a path without such links or by
+    /// a link of their owner, with the depth and, for such a link, that owner.
+    /// What the link of someone else leads to is not held against other links.
+    firm: BTreeMap<InodeKey, (u32, u32, Option<u32>)>,
     /// Files an `exclude` takes out of a directory class, by that class.
     non_members: Claims<'a, (InodeKey, u32), ()>,
 }
 
 impl Judge<'_> {
-    fn holder<'k>(&self, dirs: impl IntoIterator<Item = &'k InodeKey>) -> Option<u32> {
-        walk(dirs, |key| self.firm.get(key).copied())
+    /// The class that holds what is in `dirs`, and whether it does by a link
+    /// of the directory's owner, of which only those that `counts` takes are
+    /// looked at.
+    fn holder<'k>(
+        &self,
+        dirs: impl IntoIterator<Item = &'k InodeKey>,
+        counts: impl Fn(u32) -> bool,
+    ) -> Option<(u32, bool)> {
+        let held = |key: &InodeKey| self.firm.get(key).filter(|e| e.2.is_none_or(&counts));
+        walk(dirs, |key| {
+            held(key).map(|&(cid, depth, owner)| ((cid, owner.is_some()), depth))
+        })
     }
 
     /// The grade of `found` for class `cid`, and the other class that covers
@@ -1338,18 +1409,22 @@ impl Judge<'_> {
         let Some(link) = &found.link else {
             return (Grade::new(found, true), None);
         };
-        let kept = self.holder(inside.then_some(&found.key).into_iter().chain(&found.dirs));
+        let dirs = inside.then_some(&found.key).into_iter().chain(&found.dirs);
+        let kept = self.holder(dirs, |owner| !link.own && link.by != Some(owner));
         // A file that the directory's class excludes is not in it.
         let member = |kept: &u32| !self.non_members.rows.contains_key(&(found.key, *kept));
-        let Some(kept) = kept.filter(|&kept| kept != cid).filter(member) else {
+        let kept = kept.filter(|(kept, _)| *kept != cid && member(kept));
+        let Some((kept, by_owners_link)) = kept else {
             return (Grade::new(found, true), None);
         };
         // The self class has no entry in `classes`, and gives nothing away.
         let class = self.classes.get(kept as usize - 1);
         let lists = |hook: Hook| class.is_none_or(|c| c.hook_set().contains(&hook));
-        let stays = !link.to_roots
+        let beside = || self.holder(&link.dirs, |_| false) == Some((kept, false));
+        let stays = !by_owners_link
+            && !link.to_roots
             && !lists(Hook::FileOpen)
-            && (self.holder(&link.dirs) == Some(kept) || link.own && !lists(Hook::InodeLink));
+            && (beside() || link.own && !lists(Hook::InodeLink));
         (Grade::new(found, stays), Some(kept))
     }
 
@@ -1464,10 +1539,10 @@ fn fit<K: Ord + Copy, V>(
 /// The class the kernel's directory walk gives an object in `dirs`, nearest
 /// first: that of the first with an entry (class and depth, from `at`) whose
 /// depth reaches it.
-fn walk<'k>(
+fn walk<'k, C>(
     dirs: impl IntoIterator<Item = &'k InodeKey>,
-    at: impl Fn(&InodeKey) -> Option<(u32, u32)>,
-) -> Option<u32> {
+    at: impl Fn(&InodeKey) -> Option<(C, u32)>,
+) -> Option<C> {
     let mut levels = dirs.into_iter().zip(1..=DIR_WALK_DEPTH);
     levels.find_map(|(key, level)| at(key).filter(|e| e.1 >= level).map(|e| e.0))
 }
@@ -1569,18 +1644,23 @@ impl Entries {
 /// `OBJ_CLASS` holds one class per inode. One that two classes resolve to goes
 /// to the class with the better [`Route`] to it, so that a link others than
 /// root can make takes nothing out of the class whose own path holds it. Of
-/// two such links, one by the owner of what it leads to is the better. The
-/// other class reports [`Warning::KeptByOtherClass`]. It does so too where
+/// two such links, one by the owner of what it leads to is the better, unless
+/// it is root's and leads to a place that only root can change. The other
+/// class reports [`Warning::KeptByOtherClass`]. It does so too where
 /// such a link leads to what a directory of another class covers. The link's
 /// class keeps that only if others than root can change it, the directory's
 /// class does not list `file_open`, and either that class covers the link too
 /// or the link is by the owner of what it leads to and the class does not
-/// list `inode_link`; it reports [`Warning::TakenByLink`]. Two classes with
-/// equally good paths both lose the inode, with [`Warning::ObjectInTwoClasses`]:
-/// picking one would let a hard link downgrade a file's protection, and failing
-/// the whole policy would let any user void it. The same inode reached twice
-/// within one class (hard links, overlapping globs) is kept once. Directories
-/// and names are treated the same way, each against its own kind.
+/// list `inode_link`; it reports [`Warning::TakenByLink`]. A directory that a
+/// class has by a link of the directory's owner loses nothing to the links of
+/// others.
+///
+/// Two classes with equally good paths both lose the inode, with
+/// [`Warning::ObjectInTwoClasses`]: picking one would let a hard link downgrade
+/// a file's protection, and failing the whole policy would let any user void
+/// it. The same inode reached twice within one class (hard links, overlapping
+/// globs) is kept once. Directories and names are treated the same way, each
+/// against its own kind.
 ///
 /// The rule all this must keep: whatever names, links, files or directories
 /// other users add, a file that has a guard without them still has it, or
@@ -1683,16 +1763,10 @@ fn compile_to(
             Rank::Found
         }
     };
-    // What the directory entries of all classes lead to, with what else each
-    // search says.
+    // What the directory entries of all classes lead to: the class, the depth,
+    // the rank and the directory; with what else each search says.
     let dirs_by = |judge: &Judge| {
-        let mut dirs: Claims<InodeKey, u32> = Claims::new(self_cid);
-        let own_dirs = self_cid
-            .iter()
-            .flat_map(|cid| self_dirs.iter().map(|d| (*cid, d)));
-        for (cid, found) in own_dirs {
-            dirs.claim(found.key, own(cid, TREE_DEPTH, found.clone()));
-        }
+        let mut dirs: Vec<(u32, u32, Rank, Found)> = Vec::new();
         let mut searches = Vec::new();
         for (cid, entries) in (1..).zip(&entries) {
             let hold = Hold {
@@ -1705,31 +1779,64 @@ fn compile_to(
                 let found = r.dirs(std::slice::from_ref(glob), &hold);
                 all.escaped.extend(found.escaped);
                 all.more += found.more;
-                for found in found.objects {
-                    any = true;
+                any |= !found.objects.is_empty();
+                dirs.extend(found.objects.into_iter().map(|found| {
                     let rank = glob_rank(glob, is_roots(r, &found.path));
-                    let (key, home) = (found.key, r.home_of(&found.path));
-                    let judged = judge.judge(cid, found, true);
-                    dirs.claim(key, Row::new(cid, *depth, rank, home, judged));
-                }
+                    (cid, *depth, rank, found)
+                }));
             }
             searches.push((all, any));
         }
         (dirs, searches)
     };
-    // Twice: which directories are held without a link comes first, then the
-    // links are judged by them.
+    let claim_dirs = |judge: &Judge, found: Vec<(u32, u32, Rank, Found)>| {
+        let mut dirs: Claims<InodeKey, u32> = Claims::new(self_cid);
+        let own_dirs = self_cid
+            .iter()
+            .flat_map(|cid| self_dirs.iter().map(|d| (*cid, d)));
+        for (cid, found) in own_dirs {
+            dirs.claim(found.key, own(cid, TREE_DEPTH, found.clone()));
+        }
+        for (cid, depth, rank, found) in found {
+            let (key, home) = (found.key, r.home_of(&found.path));
+            let judged = judge.judge(cid, found, true);
+            dirs.claim(key, Row::new(cid, depth, rank, home, judged));
+        }
+        dirs
+    };
+    // Which directories are held without a link comes first, then those that a
+    // link of their owner gives a class, then all links are judged by both.
+    // The third step needs no search: it changes the grade of no path that the
+    // second one goes by.
     let mut judge = Judge {
         classes: &classes,
         firm: BTreeMap::new(),
         non_members: Claims::new(None),
     };
-    let firm = dirs_by(&judge).0.settle().owner.into_iter();
+    let firm = claim_dirs(&judge, dirs_by(&judge).0).settle().owner;
     judge.firm = firm
+        .into_iter()
         .filter(|(_, row)| row.found().route != Route::Link)
-        .map(|(key, row)| (key, (row.cid, row.value)))
+        .map(|(key, row)| (key, (row.cid, row.value, None)))
         .collect();
-    let (dirs, searches) = dirs_by(&judge);
+    let (found, searches) = dirs_by(&judge);
+    let by_owner = |found: &Found| found.link.is_some() && Grade::new(found, true).own;
+    let linked: BTreeSet<InodeKey> = found
+        .iter()
+        .filter(|(.., found)| by_owner(found))
+        .map(|(.., found)| found.key)
+        .collect();
+    let to_linked = found
+        .iter()
+        .filter(|(.., found)| linked.contains(&found.key));
+    let to_linked = to_linked.cloned().collect();
+    let to_linked = claim_dirs(&judge, to_linked).settle().owner.into_iter();
+    let to_linked = to_linked.filter(|(_, row)| by_owner(row.found()));
+    judge.firm.extend(to_linked.map(|(key, row)| {
+        let by = row.found().link.as_ref().and_then(|link| link.by);
+        (key, (row.cid, row.value, by))
+    }));
+    let dirs = claim_dirs(&judge, found);
 
     // What `r` only counted: the class, the map, whether it is excluded
     // files, and how many.

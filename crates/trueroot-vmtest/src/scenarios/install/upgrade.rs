@@ -3,38 +3,50 @@
 //! the server profile is on with enforcement. By name only
 //! (`super::super::BY_NAME_ONLY`): `cargo xtask vmtest` stages the archives
 //! that `TRUEROOT_VMTEST_PREV_ARCHIVE` and `TRUEROOT_VMTEST_NEW_ARCHIVE`
-//! name. Written for v0.1.0-rc.3 as the earlier one.
+//! name. The earlier one is v0.1.0-rc.4 or v0.1.0-rc.3; going back is promised
+//! only to the first ([`Host::makes_room`]).
 //!
 //! Every fault comes from outside trueroot: a file system that is frozen for
 //! a snapshot, a limit in a drop-in of the operator's, a SIGKILL as the OOM
 //! killer sends it. Neither installer is changed.
 
+mod release_check;
+
 use std::collections::BTreeSet;
+use std::ffi::CString;
 use std::fs;
+use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::thread::sleep;
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{self, JoinHandle, sleep};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, bail, ensure};
+use trueroot_common::config_idx;
 use trueroot_events::{Effective, Event};
 
+use super::super::ecs::beating;
 use super::super::lineage::{
     AGENT, CATALOGUE, command, exec_by_pid, install_fixtures, is_exec, pid,
 };
 use super::super::loader::{
-    TaggedShell, UPGRADE_DECOY, UPGRADE_DIR, UPGRADE_POLICY, UPGRADE_SECRET,
+    TaggedShell, UPGRADE_DECOY, UPGRADE_DIR, UPGRADE_POLICY, UPGRADE_SECRET, fresh, pinned_config,
 };
 use super::super::policy::{POLICY_DIR, effective, file_path, is_policy, remove_dir};
 use super::super::prevention::{helper_in, opened_by_id, own_ids};
-use super::super::server_profile::{LEGS, clean};
+use super::super::server_profile::{LEGS, NOBODY, clean};
 use super::{
-    Harness, LEFT_BY_PROFILE, SIGMA_DIR, TREE, UNITS, USER_RULE, WORK, ensure_rules, ensure_running,
+    Harness, LEFT_BY_PROFILE, SIGMA_DIR, TREE, UNITS, USER_RULE, WORK, ensure_memory_kept,
+    ensure_removed, ensure_rules, ensure_running,
 };
+use crate::bench::arms::boottime_ns;
 use crate::ctx::{
-    CATALOGUE_PATH, CONFIG_PATH, Ctx, ECS_DIR, PIN_ROOT, PROG_PREFIX, TRUEROOT_BIN, wait_until,
-    write_file,
+    CATALOGUE_PATH, CONFIG_PATH, Ctx, ECS_DIR, PIN_ROOT, PROG_PREFIX, RUN_DIR, STATUS_PATH,
+    TRUEROOT_BIN, wait_until, write_file,
 };
 use crate::scenarios::Scenario;
 
@@ -54,6 +66,11 @@ const INTO_THE_WATCH: Duration = Duration::from_secs(3);
 /// Longer than the 2 s after which a feed counts as stuck, by enough for
 /// several of the installer's looks.
 const SPELL: Duration = Duration::from_secs(8);
+/// The policy that this trueroot ships. 0.1.0-rc.4 reads it too.
+const SHIPPED_POLICY: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../trueroot/assets/policy.toml"
+));
 
 pub const SCENARIOS: &[Scenario] = &[
     Scenario {
@@ -75,6 +92,26 @@ pub const SCENARIOS: &[Scenario] = &[
         name: "install_upgrade_crash",
         distros: LEGS,
         run: install_upgrade_crash,
+    },
+    Scenario {
+        name: "install_back_to_release",
+        distros: LEGS,
+        run: install_back_to_release,
+    },
+    Scenario {
+        name: "release_check_roundtrip",
+        distros: LEGS,
+        run: release_check::roundtrip,
+    },
+    Scenario {
+        name: "release_check_cut_off",
+        distros: LEGS,
+        run: release_check::cut_off,
+    },
+    Scenario {
+        name: "release_check_fresh_purge",
+        distros: LEGS,
+        run: release_check::fresh_purge,
     },
 ];
 
@@ -134,7 +171,7 @@ fn out_of(cmd: &str, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
 
-fn property(name: &str) -> Result<String> {
+pub(super) fn property(name: &str) -> Result<String> {
     out_of(
         "systemctl",
         &["show", "-p", name, "--value", "trueroot.service"],
@@ -301,6 +338,77 @@ impl Drop for DropIn {
     }
 }
 
+/// The user's policy: the shipped one, and the rules that these tests ask for.
+fn active_policy() -> Result<String> {
+    let tests = UPGRADE_POLICY
+        .strip_prefix("version = 1\n")
+        .context("the test policy has another first line")?;
+    Ok(format!("{SHIPPED_POLICY}{tests}"))
+}
+
+/// Prints for every start of the service, those by an installer too, how long
+/// it took until the daemon was healthy, and what its version reads in the
+/// policy.
+struct Starts {
+    over: Arc<AtomicBool>,
+    watch: Option<JoinHandle<()>>,
+}
+
+impl Starts {
+    fn watch() -> Self {
+        let over = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&over);
+        let watch = thread::spawn(move || {
+            let mut last = 0;
+            while !stop.load(Ordering::Relaxed) {
+                sleep(Duration::from_millis(50));
+                let status = fs::read_to_string(STATUS_PATH).unwrap_or_default();
+                let status: serde_json::Value = serde_json::from_str(&status).unwrap_or_default();
+                let pid = status["pid"].as_u64().unwrap_or_default();
+                if pid == 0 || pid == last || !healthy() {
+                    continue;
+                }
+                last = pid;
+                match Self::describe(pid, boottime_ns()) {
+                    Ok(start) => println!("{start}"),
+                    Err(e) => println!("the start of {pid}: {e:#}"),
+                }
+            }
+        });
+        Self {
+            over,
+            watch: Some(watch),
+        }
+    }
+
+    /// The start of `pid`, which was found healthy at `now`.
+    fn describe(pid: u64, now: u64) -> Result<String> {
+        // systemd's clock stands still in suspend, which no test VM does.
+        let begun: u64 = property("ExecMainStartTimestampMonotonic")?.parse()?;
+        ensure!(u64::from(main_pid()?) == pid, "it has ended already");
+        let took = Duration::from_nanos(now.saturating_sub(begun * 1000));
+        let policy = format!("{POLICY_DIR}/active.toml");
+        let check = out_of(TRUEROOT_BIN, &["policy", "check", &policy])?;
+        Ok(format!(
+            "{}: pid {pid} was healthy {took:.2?} after its start, with {}",
+            out_of(TRUEROOT_BIN, &["--version"])?,
+            check
+                .lines()
+                .find(|l| l.starts_with("policy OK"))
+                .context("policy check does not say OK")?
+        ))
+    }
+}
+
+impl Drop for Starts {
+    fn drop(&mut self) {
+        self.over.store(true, Ordering::Relaxed);
+        if let Some(watch) = self.watch.take() {
+            let _ = watch.join();
+        }
+    }
+}
+
 /// A host on which the earlier release was installed by its own `install.sh`
 /// and is in use.
 struct Host<'a> {
@@ -313,6 +421,9 @@ struct Host<'a> {
     prev_maps: BTreeSet<String>,
     /// What the user has under `/etc/trueroot`.
     files: Vec<(PathBuf, Vec<u8>)>,
+    /// The last daemon seen, and the generation of its policy.
+    policy: (u32, u64),
+    _starts: Starts,
     // Dropped in this order: uninstall.sh stops the daemon first.
     _harness: Harness,
     _feed: Option<FeedDisk>,
@@ -347,7 +458,7 @@ impl<'a> Host<'a> {
             write_file(Path::new(f), "x\n")?;
         }
         let active = Path::new(POLICY_DIR).join("active.toml");
-        write_file(&active, UPGRADE_POLICY)?;
+        write_file(&active, &active_policy()?)?;
         let user_rule = Path::new(SIGMA_DIR).join("user.yml");
         write_file(&user_rule, USER_RULE)?;
         for (path, mode) in [(Path::new(SIGMA_DIR), 0o755), (&user_rule, 0o644)] {
@@ -363,6 +474,7 @@ impl<'a> Host<'a> {
         let mine = Path::new(WORK).join("config.toml");
         write_file(&mine, &config)?;
 
+        let starts = Starts::watch();
         let mine = mine.to_str().context("path is not UTF-8")?;
         let ended = Install::start(&prev.dir, &["--config", mine])?.end()?;
         ensure!(ended.code == Some(0), "installing {}", prev.version);
@@ -379,6 +491,8 @@ impl<'a> Host<'a> {
             new,
             prev_maps: names(&maps_dir())?,
             files,
+            policy: (0, 0),
+            _starts: starts,
             _harness: harness,
             _feed: feed,
         };
@@ -397,10 +511,26 @@ impl<'a> Host<'a> {
         let daemon = main_pid()?;
         let exe = fs::read_link(format!("/proc/{daemon}/exe"))?;
         ensure!(exe == Path::new(TRUEROOT_BIN), "{what} runs as {exe:?}");
+        let unit = fs::read_to_string(rel.dir.join("systemd/trueroot.service"))?;
+        let wanted = unit.lines().find_map(|l| l.strip_prefix("OOMScoreAdjust="));
+        let adj = fs::read_to_string(format!("/proc/{daemon}/oom_score_adj"))?;
+        println!("{what}: oom_score_adj {}", adj.trim());
+        ensure!(
+            adj.trim() == wanted.unwrap_or("0"),
+            "{what} runs with oom_score_adj {}, its unit says {wanted:?}",
+            adj.trim()
+        );
+        ensure_memory_kept(&unit).with_context(|| what.clone())?;
         for unit in UNITS {
             let name = Path::new(unit).file_name().context("a unit has a name")?;
+            let shipped = rel.dir.join("systemd").join(name);
+            if !shipped.exists() {
+                // 0.1.0-rc.4 has no slice, and so does not remove one.
+                println!("{what} has no {name:?}; left: {}", Path::new(unit).exists());
+                continue;
+            }
             ensure!(
-                fs::read(unit)? == fs::read(rel.dir.join("systemd").join(name))?,
+                fs::read(unit)? == fs::read(shipped)?,
                 "{unit} is not that of {what}"
             );
         }
@@ -432,6 +562,15 @@ impl<'a> Host<'a> {
             status["policy"]
         );
         ensure_rules(self.ctx)?;
+        // Alerts name their rule by it: with new maps it starts again at 1.
+        let (last, was) = self.policy;
+        let generation = pinned_config(config_idx::POLICY_GEN)?;
+        println!("{what}: policy generation {was} -> {generation}");
+        ensure!(
+            generation > was || (daemon == last && generation == was),
+            "{what} has policy generation {generation} after {was}"
+        );
+        self.policy = (daemon, generation);
 
         let agent = self.agent.pid();
         let denied = |e: &Event| {
@@ -498,6 +637,45 @@ impl<'a> Host<'a> {
         Ok(reached)
     }
 
+    /// Whether the earlier version removes rows of `SELF_IDS` before it adds
+    /// its own. 0.1.0-rc.3 does not, and can lack some of them until a reboot
+    /// when it is put back (docs/limitations.md).
+    fn makes_room(&self) -> bool {
+        !self.prev.version.contains("0.1.0-rc.3")
+    }
+
+    /// The earlier version is back in place of the new one: it protects itself
+    /// at once, or is only asked what is in reach if it makes no room.
+    fn went_back(&self) -> Result<()> {
+        if self.makes_room() {
+            return self.protects_itself(false);
+        }
+        let reached = self.own_objects_in_reach(false)?;
+        println!(
+            "{}: in reach of a tagged process until a reboot: {reached:?}",
+            self.prev.version
+        );
+        Ok(())
+    }
+
+    /// What a reboot does to trueroot: no map or link is left, and the
+    /// earlier version loads the policy from its file.
+    fn as_after_a_reboot(&mut self) -> Result<()> {
+        out_of("systemctl", &["stop", "trueroot.service"])?;
+        fresh()?;
+        out_of("systemctl", &["start", "trueroot.service"])?;
+        ensure!(
+            within(Duration::from_secs(60), || self.is_up(None)),
+            "the earlier version did not come up in new maps"
+        );
+        // The tag of the first shell went with the maps, and no process
+        // outlives a reboot.
+        self.agent = TaggedShell::start()?;
+        self.policy = (0, 0);
+        self.runs(false)?;
+        self.protects_itself(false)
+    }
+
     fn protects_itself(&self, new: bool) -> Result<()> {
         let reached = self.own_objects_in_reach(new)?;
         ensure!(
@@ -549,6 +727,11 @@ impl<'a> Host<'a> {
                 self.prev.version
             ),
         ])?;
+        let last = ended.said.lines().last().unwrap_or_default();
+        ensure!(
+            last.contains("now check the policy, then reboot"),
+            "the last line does not ask for a reboot: {last}"
+        );
         no_leftovers()?;
         self.runs(false)
     }
@@ -634,27 +817,79 @@ fn install_upgrade_from_release(ctx: &Ctx) -> Result<()> {
     let old_programs = loaded_programs();
     let old_links = own_ids("link_id:")?;
     ensure!(!old_programs.is_empty(), "no program is loaded");
-    let marker = exec_by_pid(ctx, host.agent.pid(), "lt-agent")?.event.id;
-    let marker = marker.to_string();
-    let explain = || ctx.trueroot_cli(&["explain", &marker, "--config", CONFIG_PATH]);
-    ensure!(
-        within(Duration::from_secs(20), || explain().status.success()),
-        "the store has no {marker}"
-    );
+    // A store that is behind drops telemetry and counts it, as the earlier
+    // versions did on a busy machine: take an event that it has.
+    let explain = |id: &str| ctx.trueroot_cli(&["explain", id, "--config", CONFIG_PATH]);
+    let mut marker = String::new();
+    let mut stored = false;
+    for _ in 0..5 {
+        let mut child = command(&[AGENT, "-c", ":"]).spawn()?;
+        child.wait()?;
+        marker = exec_by_pid(ctx, child.id(), "lt-agent")?
+            .event
+            .id
+            .to_string();
+        stored = within(Duration::from_secs(10), || {
+            explain(&marker).status.success()
+        });
+        if stored {
+            break;
+        }
+        println!("not stored: {marker}; {}", ctx.status_json()?["store"]);
+    }
+    ensure!(stored, "the store has none of 5 events");
     let baseline = first_baseline()?;
+    writes_everywhere("the old version")?;
+    let were_open = listable();
+    println!("others can list, before: {were_open:?}");
+    let old = main_pid()?;
 
+    // Another user has one of them open: the old version stays, and goes on.
+    {
+        let other = Holder::of(RUN_DIR, 0)?;
+        let ended = Install::start(&host.new.dir, &[])?.end()?;
+        ensure!(ended.code == Some(2), "with it open: {:?}", ended.code);
+        ended.says(&[
+            &format!(
+                "process {} of nobody (uid {NOBODY}) has {RUN_DIR} open",
+                other.0.id()
+            ),
+            "nothing was installed. End them, then run install.sh again",
+        ])?;
+        host.runs(false)?;
+        host.protects_itself(false)?;
+        ensure!(listable().is_empty(), "others can list {:?}", listable());
+        ensure!(main_pid()? == old, "the refused upgrade restarted {old}");
+        beating(ctx, old)?;
+        println!("after the refusal: still pid {old}, its heartbeat goes on");
+        writes_everywhere("the old version, after the refusal")?;
+    }
+
+    // One that cannot list it does not stop the upgrade.
+    let other = Holder::of(RUN_DIR, libc::O_PATH)?;
     let ended = Install::start(&host.new.dir, &[])?.end()?;
+    drop(other);
     ensure!(ended.code == Some(0), "upgrade: {:?}", ended.code);
     ended.says(&[
         &format!("installing {}", host.new.version),
         &format!("{} is healthy", host.new.version),
     ])?;
+    // An earlier version that has them closed gives no reason for it.
+    if !were_open.is_empty() {
+        ended.says(&["restart the host once"])?;
+    }
     host.runs(true)?;
     host.protects_itself(true)?;
+    let new = main_pid()?;
+    ensure!(new != old, "still pid {old}");
+    beating(ctx, new)?;
+    println!("after the upgrade: pid {old} -> {new}, its heartbeat goes on");
+    writes_everywhere("the new version")?;
+    ensure!(listable().is_empty(), "others can list {:?}", listable());
 
     // Kept: the old version's events, in the store and in the feed, and what
     // file integrity had learnt.
-    let out = explain();
+    let out = explain(&marker);
     ensure!(
         out.status.success(),
         "the store lost {marker}: {}",
@@ -699,6 +934,126 @@ fn install_upgrade_from_release(ctx: &Ctx) -> Result<()> {
     Ok(())
 }
 
+/// The directories in which the daemon makes files.
+const DAEMON_DIRS: [&str; 10] = [
+    RUN_DIR,
+    "/run/trueroot/fim",
+    "/var/lib/trueroot",
+    POLICY_DIR,
+    "/var/lib/trueroot/av",
+    "/var/lib/trueroot/sigs",
+    "/var/lib/trueroot/sigs/staging",
+    "/var/log/trueroot",
+    ECS_DIR,
+    "/var/log/trueroot/forward",
+];
+
+/// Those that others than root can list.
+fn listable() -> Vec<&'static str> {
+    DAEMON_DIRS
+        .into_iter()
+        .filter(|d| fs::metadata(d).is_ok_and(|m| m.permissions().mode() & 0o044 != 0))
+        .collect()
+}
+
+/// The newest file directly in `dir`, and when it was written.
+fn newest(dir: &str) -> Option<(SystemTime, PathBuf)> {
+    fs::read_dir(dir)
+        .ok()?
+        .filter_map(|e| {
+            let e = e.ok()?;
+            let meta = e.metadata().ok().filter(fs::Metadata::is_file)?;
+            Some((meta.modified().ok()?, e.path()))
+        })
+        .max()
+}
+
+/// The running daemon writes in each of [`DAEMON_DIRS`] that gets a file from
+/// it without an import or a new policy, after a change that file integrity
+/// alerts on. Prints the mode and the newest file of them all.
+fn writes_everywhere(what: &str) -> Result<()> {
+    const WATCHED: &str = "/etc/udev/rules.d/99-trueroot-vmtest.rules";
+    let begun = SystemTime::now();
+    write_file(Path::new(WATCHED), &format!("# {begun:?}\n"))?;
+    let mut silent = vec![
+        RUN_DIR,
+        "/run/trueroot/fim",
+        ECS_DIR,
+        "/var/log/trueroot/forward",
+    ];
+    let written = within(Duration::from_secs(60), || {
+        silent.retain(|d| newest(d).is_none_or(|(at, _)| at <= begun));
+        silent.is_empty()
+    });
+    for dir in DAEMON_DIRS {
+        let mode = fs::metadata(dir).map(|m| format!("{:o}", m.permissions().mode() & 0o7777));
+        let file = newest(dir).map(|(at, path)| match at.duration_since(begun) {
+            Ok(after) => format!("{} written {after:?} after the change", path.display()),
+            Err(e) => format!("{} written {:?} before it", path.display(), e.duration()),
+        });
+        println!("{what}: {dir}: mode {mode:?}, {file:?}");
+    }
+    fs::remove_file(WATCHED)?;
+    ensure!(written, "{what} wrote nothing in {silent:?}");
+    let journal = out_of(
+        "journalctl",
+        &["-b", "-o", "cat", &format!("_PID={}", main_pid()?)],
+    )?;
+    let refused: Vec<_> = journal
+        .lines()
+        .filter(|l| l.to_lowercase().contains("permission denied"))
+        .collect();
+    ensure!(refused.is_empty(), "{what}: {refused:?}");
+    println!(
+        "{what}: none of its {} log lines says \"permission denied\"",
+        journal.lines().count()
+    );
+    Ok(())
+}
+
+/// A process of `nobody` that has a directory open, which root opened for it.
+struct Holder(Child);
+
+impl Holder {
+    fn of(dir: &str, flags: i32) -> Result<Self> {
+        let c = CString::new(dir)?;
+        // Not `OpenOptions`: with musl, `custom_flags` drops `O_PATH`.
+        // SAFETY: a NUL-terminated path that outlives the call.
+        let fd = unsafe { libc::open(c.as_ptr(), flags | libc::O_CLOEXEC) };
+        ensure!(fd >= 0, "{dir}: {}", std::io::Error::last_os_error());
+        // SAFETY: the open above returned it, and nothing else has it.
+        let open = unsafe { OwnedFd::from_raw_fd(fd) };
+        // The process gets this same open file. Whether it can list with it:
+        let mut names = [0_u8; 4096];
+        // SAFETY: getdents64 writes at most the length it is given.
+        let n = unsafe { libc::syscall(libc::SYS_getdents64, fd, names.as_mut_ptr(), names.len()) };
+        let error = std::io::Error::last_os_error().raw_os_error();
+        let as_asked = match flags & libc::O_PATH {
+            0 => n > 0,
+            _ => n == -1 && error == Some(libc::EBADF),
+        };
+        ensure!(as_asked, "INVALID: listing {dir} gave {n}, {error:?}");
+        let holder = Self(
+            Command::new("sleep")
+                .arg("600")
+                .stdin(open)
+                .uid(NOBODY)
+                .gid(NOBODY)
+                .spawn()?,
+        );
+        let fd = format!("/proc/{}/fd/0", holder.0.id());
+        ensure!(fs::read_link(&fd)? == Path::new(dir), "{fd} is not {dir}");
+        Ok(holder)
+    }
+}
+
+impl Drop for Holder {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 /// The name and the first bytes of the oldest file-integrity baseline
 /// segment: a new baseline would start with other ones.
 fn first_baseline() -> Result<(PathBuf, Vec<u8>)> {
@@ -716,68 +1071,68 @@ fn first_baseline() -> Result<(PathBuf, Vec<u8>)> {
     Ok((first, head))
 }
 
-/// Freezes the feed's file system for [`SPELL`] and returns how long the
-/// daemon was not healthy.
-fn stall_the_feed() -> Result<Duration> {
+/// Freezes the feed's file system for [`SPELL`]. Returns for how long, up to
+/// the thaw, the daemon said that the feed is stuck and was not healthy. The
+/// daemon itself has to go on beating.
+fn stall_the_feed(ctx: &Ctx) -> Result<Duration> {
     let frozen = Frozen::feed()?;
-    let begun = Instant::now();
+    let (begun, written) = (Instant::now(), newest(ECS_DIR));
     let mut sick = None;
     while begun.elapsed() < SPELL {
         // Something to write, though the installer's looks are that too.
         command(&["/bin/true"]).status()?;
-        if !healthy() {
+        if ctx.status_json()?["pipeline"]["ecs"]["stalled"] == true && !healthy() {
             sick.get_or_insert_with(Instant::now);
+        } else {
+            sick = None;
         }
         sleep(Duration::from_millis(200));
     }
+    let beat = ctx.status_json()?["heartbeat_ns"].as_u64().unwrap_or(0);
+    let age = Duration::from_nanos(boottime_ns().saturating_sub(beat));
+    ensure!(
+        newest(ECS_DIR) == written,
+        "INVALID: the feed did not stall, it was written to"
+    );
     drop(frozen);
+    println!("the feed stalled; the daemon's last beat was {age:.1?} before the thaw");
+    ensure!(
+        age < SPELL / 2,
+        "the daemon does not beat while a feed stalls"
+    );
     Ok(sick.map_or(Duration::ZERO, |t| t.elapsed()))
 }
 
 /// The disk under the ECS feed stalls for some seconds while the installer
-/// watches the new version. The earlier release's `install.sh` goes back for
-/// that; the new one waits and keeps the new version.
+/// watches the new version. `trueroot status` exits 1 for most of it, and the
+/// installer waits for it and keeps the new version.
+///
+/// This had a control: the earlier release's `install.sh` goes back for the
+/// same stall. That was true of 0.1.0-rc.3 only. The one of 0.1.0-rc.4 waits
+/// too, so now the time that the installer takes shows that it saw the stall.
 fn install_upgrade_short_stall(ctx: &Ctx) -> Result<()> {
     let mut host = Host::with_prev(ctx, true)?;
-
-    // The same archive and the same stall, but the installer of the earlier
-    // release: this is what shows that the stall matters.
-    let control = Path::new(WORK).join("control");
-    let from = host.new.dir.to_str().context("path is not UTF-8")?;
-    let to = control.to_str().context("path is not UTF-8")?;
-    out_of("cp", &["-a", from, to])?;
-    fs::copy(host.prev.dir.join("install.sh"), control.join("install.sh"))?;
-    let sums = fs::read_to_string(control.join("SHA256SUMS"))?;
-    let script = control.join("install.sh");
-    let sum = out_of("sha256sum", &[script.to_str().context("not UTF-8")?])?;
-    let sum = sum.split(' ').next().unwrap_or_default();
-    let sums: String = sums
-        .lines()
-        .map(|l| match l.strip_suffix("  ./install.sh") {
-            Some(_) => format!("{sum}  ./install.sh\n"),
-            None => format!("{l}\n"),
-        })
-        .collect();
-    fs::write(control.join("SHA256SUMS"), sums)?;
-    let run = host.upgrade_until_watched(&control)?;
-    stall_the_feed()?;
-    let ended = run.end()?;
-    println!("the earlier install.sh: exit {:?}", ended.code);
-    host.rolled_back(&ended)
-        .context("the earlier install.sh does not go back for this stall")?;
-
     let run = host.upgrade_until_watched(&host.new.dir)?;
-    let sick = stall_the_feed()?;
+    let daemon = main_pid()?;
+    let sick = stall_the_feed(ctx)?;
+    let thawed = Instant::now();
     println!("not healthy for {sick:?}");
     ensure!(
         sick > Duration::from_secs(3),
         "the installer can have missed it"
     );
     let ended = run.end()?;
+    let after = thawed.elapsed();
     ensure!(ended.code == Some(0), "upgrade: {:?}", ended.code);
     ended.says(&[&format!("{} is healthy", host.new.version)])?;
-    println!("kept after {:?}", ended.took);
-    ensure!(main_pid()? != 0 && property("NRestarts")? == "0");
+    println!("kept after {:?}, {after:?} after the thaw", ended.took);
+    // It wants 15 good looks in a row, one a second. Those from before the
+    // stall do not count any more: with them it would end some 5 s after it.
+    ensure!(
+        after > Duration::from_secs(12),
+        "the installer did not begin again after the stall"
+    );
+    ensure!(main_pid()? == daemon && property("NRestarts")? == "0");
     no_leftovers()?;
     host.runs(true)
 }
@@ -811,12 +1166,14 @@ fn install_upgrade_lasting_fault(ctx: &Ctx) -> Result<()> {
 
     let ended = Install::start(&host.new.dir, &[])?.end()?;
     host.rolled_back(&ended)?;
-    host.protects_itself(false)
+    host.went_back()?;
+    // The installer asks for it.
+    host.as_after_a_reboot()
 }
 
 /// The new daemon is killed, as by the OOM killer, while the installer
 /// watches it. systemd starts it again and it gets healthy, but the installer
-/// goes back.
+/// goes back. The policy is in force before and after the reboot it asks for.
 fn install_upgrade_crash(ctx: &Ctx) -> Result<()> {
     let mut host = Host::with_prev(ctx, false)?;
     let run = host.upgrade_until_watched(&host.new.dir)?;
@@ -825,9 +1182,66 @@ fn install_upgrade_crash(ctx: &Ctx) -> Result<()> {
     println!("killed {daemon}");
     let ended = run.end()?;
     host.rolled_back(&ended)?;
-    // Not checked: docs/limitations.md asks for a reboot after a rollback to
-    // v0.1.0-rc.3, and says why.
-    let reached = host.own_objects_in_reach(false)?;
-    println!("in reach of a tagged process: {reached:?}");
+    host.went_back()?;
+    // The installer asks for it.
+    host.as_after_a_reboot()
+}
+
+/// Going back as docs/usage.md says: the earlier release's `install.sh` over
+/// the new version, nothing uninstalled. The shell that was tagged before all
+/// this keeps its tag, the policy its rules and a growing generation, and the
+/// earlier version protects its own objects, without a reboot. Then the new
+/// version once more, and `uninstall.sh --purge`, which leaves nothing.
+///
+/// With 0.1.0-rc.3 as the earlier one this shows what is not promised, and then
+/// the way that is: the new version uninstalled first.
+fn install_back_to_release(ctx: &Ctx) -> Result<()> {
+    let mut host = Host::with_prev(ctx, false)?;
+    let install = |dir: &Path, version: &str| -> Result<()> {
+        let ended = Install::start(dir, &[])?.end()?;
+        ensure!(ended.code == Some(0), "{version}: {:?}", ended.code);
+        ended.says(&[&format!("{version} is healthy")])?;
+        no_leftovers()
+    };
+    install(&host.new.dir, &host.new.version)?;
+    host.runs(true)?;
+    host.protects_itself(true)?;
+
+    install(&host.prev.dir, &host.prev.version)?;
+    host.runs(false)?;
+    host.went_back()?;
+    if !host.makes_room() {
+        // Not a matter of the first start only.
+        let old = main_pid()?;
+        out_of("systemctl", &["restart", "trueroot.service"])?;
+        ensure!(
+            within(Duration::from_secs(60), || host.is_up(Some(old))),
+            "the earlier version did not come up again"
+        );
+        host.runs(false)?;
+        host.went_back()?;
+        host.as_after_a_reboot()?;
+
+        // The way that docs/usage.md gives: uninstall the new version first.
+        install(&host.new.dir, &host.new.version)?;
+        let script = host.new.dir.join("uninstall.sh");
+        out_of("sh", &[&script.to_string_lossy(), "--keep-lsm"])?;
+        install(&host.prev.dir, &host.prev.version)?;
+        host.agent = TaggedShell::start()?;
+        host.policy = (0, 0);
+        host.runs(false)?;
+        return host.protects_itself(false);
+    }
+
+    install(&host.new.dir, &host.new.version)?;
+    host.runs(true)?;
+    host.protects_itself(true)?;
+
+    let script = host.new.dir.join("uninstall.sh");
+    out_of("sh", &[&script.to_string_lossy(), "--purge", "--keep-lsm"])?;
+    ensure_removed()?;
+    for dir in ["/etc/trueroot", "/var/lib/trueroot", "/var/log/trueroot"] {
+        ensure!(!Path::new(dir).exists(), "--purge left {dir}");
+    }
     Ok(())
 }

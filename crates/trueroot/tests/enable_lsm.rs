@@ -145,6 +145,171 @@ fn existing_lsm_parameter_is_refused_and_names_the_file() {
     }
 }
 
+/// Every way a file that `update-grub` reads can set `lsm=`: refused, with
+/// the file named and nothing written.
+#[test]
+fn an_lsm_parameter_is_seen_however_it_is_written() {
+    let grub = "etc/default/grub";
+    let local = "etc/default/grub.d/60-local.cfg";
+    let cases: [(&str, &[u8]); 16] = [
+        (grub, b"GRUB_CMDLINE_LINUX=\"lsm=apparmor\"\n"),
+        (grub, b"GRUB_CMDLINE_LINUX='lsm=apparmor'\n"),
+        (grub, b"GRUB_CMDLINE_LINUX=lsm=apparmor\n"),
+        (grub, b"GRUB_CMDLINE_LINUX=\"quiet \\\"lsm=apparmor\\\"\"\n"),
+        (grub, b"  export GRUB_CMDLINE_LINUX=\"lsm=apparmor\"\n"),
+        (grub, b"GRUB_CMDLINE_LINUX+=\" lsm=apparmor\"\n"),
+        (grub, b"GRUB_CMDLINE_LINUX=\"quiet \\\n  lsm=apparmor\"\n"),
+        (grub, b"GRUB_CMDLINE_LINUX=\"quiet\nlsm=apparmor\"\n"),
+        (grub, b"MORE='lsm=apparmor'\nGRUB_CMDLINE_LINUX=\"$MORE\"\n"),
+        (
+            grub,
+            b"GRUB_CMDLINE_LINUX_RECOVERY=\"single lsm=apparmor\"\n",
+        ),
+        (grub, b"# caf\xe9\nGRUB_CMDLINE_LINUX=\"lsm=apparmor\"\n"),
+        (grub, b"GRUB_CMDLINE_LINUX=\"lsm=apparmor\"\r\n"),
+        (grub, b"GRUB_CMDLINE_LINUX=\"lsm=yama lsm=apparmor\"\n"),
+        (local, b"GRUB_CMDLINE_LINUX=\"$GRUB_CMDLINE_LINUX lsm=\"\n"),
+        (local, b"GRUB_CMDLINE_LINUX='lsm=apparmor'"),
+        (local, b"[ -e /x ] && GRUB_CMDLINE_LINUX='lsm=apparmor'\n"),
+    ];
+    let mut missed = Vec::new();
+    for (rel, body) in cases {
+        let d = ubuntu();
+        fs::write(d.path().join(rel), body).unwrap();
+        let before = tree(d.path());
+        match plan(d.path(), &facts(UBUNTU_LIST, true)) {
+            Outcome::Refuse { hint, .. } if hint.contains(&format!("/{rel} ")) => {}
+            _ => missed.push(String::from_utf8_lossy(body)),
+        }
+        assert_eq!(tree(d.path()), before);
+    }
+    assert!(missed.is_empty(), "not seen: {missed:#?}");
+}
+
+/// Neither a comment nor another parameter is an `lsm=`.
+#[test]
+fn what_is_no_lsm_parameter_does_not_refuse() {
+    for body in [
+        "# GRUB_CMDLINE_LINUX=\"lsm=apparmor\"\n",
+        "   #lsm=apparmor\n",
+        "GRUB_CMDLINE_LINUX=\"security=apparmor lsm.debug foo.lsm=1 xlsm=y no-lsm=z\"\n",
+        "GRUB_DISTRIBUTOR=`( . /etc/os-release; echo ${NAME:-Ubuntu} ) 2>/dev/null || echo Ubuntu`\n",
+        "",
+    ] {
+        let d = ubuntu();
+        put(d.path(), "etc/default/grub", body);
+        the_plan(d.path(), UBUNTU_LIST);
+    }
+}
+
+/// `lsm=` with `bpf` in it that is not active yet waits for a reboot, not
+/// for an edit. Of several, any without `bpf` may be the one that counts.
+#[test]
+fn an_lsm_parameter_that_has_bpf_needs_a_reboot_only() {
+    for (words, reboot) in [
+        ("lsm=yama,apparmor,bpf", true),
+        ("lsm=yama,bpf lsm=apparmor,bpf", true),
+        ("lsm=yama,bpf lsm=apparmor", false),
+        ("lsm=apparmor lsm=yama,bpf", false),
+        ("lsm=yama,bpfx", false),
+        ("lsm=", false),
+    ] {
+        let d = ubuntu();
+        put(
+            d.path(),
+            "etc/default/grub",
+            &format!("GRUB_CMDLINE_LINUX=\"{words}\"\n"),
+        );
+        let (_, hint) = refused(plan(d.path(), &facts(UBUNTU_LIST, true)));
+        assert_eq!(hint.contains("reboot"), reboot, "{words}: {hint}");
+    }
+}
+
+/// The running kernel was started with an `lsm=` that none of the files
+/// shows: a menu entry of its own, another boot loader, a file read by one of
+/// these. Where it comes from is not known, so nothing is written.
+#[test]
+fn an_lsm_parameter_of_the_running_kernel_is_refused() {
+    for (cmdline, refuse) in [
+        (
+            "BOOT_IMAGE=/vmlinuz root=/dev/vda1 ro lsm=yama,apparmor\n",
+            true,
+        ),
+        ("root=/dev/vda1 \"lsm=yama,apparmor\"\n", true),
+        ("BOOT_IMAGE=/vmlinuz root=/dev/vda1 ro quiet\n", false),
+    ] {
+        let d = ubuntu();
+        put(d.path(), "proc/cmdline", cmdline);
+        let before = tree(d.path());
+        match plan(d.path(), &facts(UBUNTU_LIST, true)) {
+            Outcome::Refuse { hint, .. } if refuse => {
+                assert!(hint.contains("/proc/cmdline"), "{hint}");
+            }
+            Outcome::Plan(_) if !refuse => {}
+            other => panic!("{cmdline}: {other:?}"),
+        }
+        assert_eq!(tree(d.path()), before);
+    }
+}
+
+/// Boot entries that GRUB's settings do not write (`kernel-install`,
+/// systemd-boot) on a host that has `update-grub` too.
+#[test]
+fn an_lsm_parameter_of_a_boot_entry_is_refused() {
+    for rel in [
+        "boot/loader/entries/6.8.0.conf",
+        "boot/efi/loader/entries/6.8.0.conf",
+        "efi/loader/entries/6.8.0.conf",
+        "etc/kernel/cmdline",
+    ] {
+        let d = ubuntu();
+        put(
+            d.path(),
+            rel,
+            "options root=/dev/vda1 ro lsm=yama,apparmor\n",
+        );
+        let (_, hint) = refused(plan(d.path(), &facts(UBUNTU_LIST, true)));
+        assert!(hint.contains(&format!("/{rel}")), "{rel}: {hint}");
+    }
+}
+
+/// A settings file that cannot be read, or that reads another file, may set
+/// `lsm=` without showing it.
+#[test]
+fn a_settings_file_that_does_not_show_all_is_refused() {
+    let rel = "etc/default/grub.d/70-more.cfg";
+    for body in [
+        ". /etc/more\n",
+        "  source /etc/more\n",
+        "x=1; . /etc/more\n",
+    ] {
+        let d = ubuntu();
+        put(d.path(), rel, body);
+        let (_, hint) = refused(plan(d.path(), &facts(UBUNTU_LIST, true)));
+        assert!(hint.contains(&format!("/{rel}")), "{body}: {hint}");
+    }
+    let d = ubuntu();
+    // Read as a file, this is an error for root too.
+    fs::create_dir(d.path().join(rel)).unwrap();
+    let (_, hint) = refused(plan(d.path(), &facts(UBUNTU_LIST, true)));
+    assert!(hint.contains(&format!("/{rel}")), "{hint}");
+}
+
+/// `update-grub` reads `*.cfg` only: a leftover of an editor or of the
+/// package manager sets nothing.
+#[test]
+fn a_file_grub_does_not_read_is_no_reason_to_refuse() {
+    for name in ["60-local.cfg.dpkg-old", ".60-local.cfg.swp", ".hidden.cfg"] {
+        let d = ubuntu();
+        put(
+            d.path(),
+            &format!("etc/default/grub.d/{name}"),
+            "GRUB_CMDLINE_LINUX=\"lsm=apparmor\"\n",
+        );
+        the_plan(d.path(), UBUNTU_LIST);
+    }
+}
+
 #[test]
 fn systemd_boot_is_refused_and_writes_nothing() {
     let d = tempfile::tempdir().unwrap();

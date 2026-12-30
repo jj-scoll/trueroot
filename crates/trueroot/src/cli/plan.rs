@@ -19,17 +19,19 @@ use serde::Serialize;
 use trueroot_common::{InodeKey, fsid::Mounts};
 use trueroot_events::{Event, Mode};
 use trueroot_policy::{
-    ACTION_DENY, CompiledPolicy, MODE_ENFORCE, Policy, PolicyError, SelfPaths, Warning,
+    ACTION_DENY, CompiledPolicy, FsResolver, MODE_ENFORCE, ObjectClass, Policy, PolicyError,
+    SelfPaths, Warning,
 };
 
 use super::{EXIT_ERROR, EXIT_PERMISSION, label, report_read_error, sanitize};
 use crate::config::Config;
 use crate::policy_maps::{self, ACTIVE, SHIPPED, SourceError};
 use crate::replay::{
-    CoveragePoint, Evidence, Replay, Replayed, Tally, Unresolved, deny_rules, evidence,
+    CoveragePoint, Evidence, Replay, Replayed, Tally, Unresolved, WatchedRule, deny_rules, evidence,
 };
 use crate::status;
 use crate::store::{DayScan, StoreReader};
+use crate::watched::Watched;
 
 /// The replay ran, and the record does not cover all of it.
 pub const EXIT_INCOMPLETE: u8 = 1;
@@ -38,7 +40,7 @@ pub const EXIT_INCOMPLETE: u8 = 1;
 pub const EXIT_INVALID: u8 = 2;
 
 /// What a replay cannot reproduce, printed with every report.
-const LIMITS: [&str; 9] = [
+const LIMITS: [&str; 10] = [
     "Only matches are recorded: an open that no rule of the policy then in force matched \
      left no record, so a class, path or tag the candidate adds has nothing to replay.",
     "A rule counts as recorded in a coverage report only when the policy then in force had \
@@ -46,9 +48,16 @@ const LIMITS: [&str; 9] = [
      the same hooks and suffixes, and the same id, paths, names and exclusions (with the \
      same [web] roots) for every class: any class can take a file from another one, so a \
      candidate that adds, drops, renames or moves any class has no recorded rule. Reports \
-     from a daemon that did not yet write these signatures count as not recorded. Files a \
-     glob matches, what an except_openers name resolved to, and the daemon's own files may \
-     have changed all the same.",
+     from a daemon that did not yet write these signatures count as not recorded. What an \
+     except_openers name resolved to and the daemon's own files may have changed all the \
+     same.",
+    "Files are compared as each apply of the policy found them and as they are now: one \
+     that was replaced or made in between, or renamed into its class since the last apply, \
+     is named above. Not seen: \
+     a file that came and went between two applies, one that did not fit the kernel map and is \
+     gone, one replaced twice by the same inode number, and what was made between a boot and \
+     the daemon's start. In a directory of a class nothing watches what is on another file \
+     system mounted below it, or what a link there leads to outside.",
     "except_openers are today's files: where an exception could change the answer, a \
      record whose opener key does not fit today's file at its executable's path, or whose \
      executable is gone, is marked uncertain. A program that still exists and is no longer \
@@ -120,6 +129,18 @@ struct Scan {
     elapsed_ms: u64,
 }
 
+/// A file of a deny rule's class that the kernel did not watch.
+#[derive(Serialize)]
+struct Unwatched {
+    class: String,
+    path: String,
+    /// The apply that still found the file from before.
+    from: Timestamp,
+    /// The apply that found this one; `None`: it is still not watched.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    to: Option<Timestamp>,
+}
+
 #[derive(Serialize)]
 struct Report {
     candidate: Candidate,
@@ -128,11 +149,12 @@ struct Report {
     #[serde(flatten)]
     replay: Replayed,
     evidence: Evidence,
+    unwatched: Vec<Unwatched>,
     scan: Scan,
     /// Nothing below says a record is missing or an answer assumed.
     complete: bool,
     incomplete: Vec<String>,
-    limits: [&'static str; 9],
+    limits: [&'static str; 10],
 }
 
 /// `90`, `90s`, `15m`, `4h` or `7d`, in seconds.
@@ -351,6 +373,92 @@ fn incomplete(r: &Replayed, e: &Evidence, days: &[DayScan], unparsed: u64) -> Ve
         ));
     }
     why
+}
+
+/// The files of the deny rules' classes that were not watched for some of
+/// the window, by the daemon's list of what each apply keyed; what is not
+/// known goes to `why`. Nothing without a coverage report or a deny rule:
+/// then there is no evidence to doubt, or none is asked for.
+fn unwatched(
+    cfg: &Config,
+    (model, compiled): (&Policy, &CompiledPolicy),
+    rules: &[WatchedRule],
+    points: &[CoveragePoint],
+    since: Timestamp,
+    why: &mut Vec<String>,
+) -> Vec<Unwatched> {
+    const UNKNOWN: &str = "which files were watched is not known";
+    if rules.is_empty() || points.is_empty() {
+        return Vec::new();
+    }
+    let dir = policy_maps::policy_dir(&cfg.state_dir);
+    let lists = Watched::read(&dir).and_then(|then| Ok((then, Watched::of(model, compiled)?)));
+    let (then, now) = match lists {
+        Ok(l) => l,
+        Err(e) => {
+            why.push(format!(
+                "{UNKNOWN}: reading {}: {e} (the daemon writes it when it applies a policy)",
+                dir.join(crate::watched::FILE).display()
+            ));
+            return Vec::new();
+        }
+    };
+    if then.classes != now.classes {
+        why.push(format!(
+            "{UNKNOWN}: the policy applied at {} has other classes than the candidate",
+            then.applied_at
+        ));
+        return Vec::new();
+    }
+    let known = rules.iter().map(|r| then.known_since_for(&r.class)).max();
+    if let Some(known) = known.filter(|known| points.iter().any(|p| p.at < *known)) {
+        why.push(format!("{UNKNOWN} before {known}"));
+    }
+    let past = then.changed.iter().filter(|c| c.to > since);
+    let mut all: Vec<Unwatched> = past
+        .map(|c| Unwatched {
+            class: c.class.clone(),
+            path: c.path.clone(),
+            from: c.from,
+            to: Some(c.to),
+        })
+        .collect();
+    all.extend(
+        now.changed_since(&then)
+            .into_iter()
+            .map(|(class, path)| Unwatched {
+                class,
+                path,
+                from: then.applied_at,
+                to: None,
+            }),
+    );
+    all.retain(|u| rules.iter().any(|r| r.class == u.class));
+    all.sort_by(|a, b| (&a.class, a.to, &a.path).cmp(&(&b.class, b.to, &b.path)));
+    for files in all.chunk_by(|a, b| a.class == b.class && a.to.is_none() == b.to.is_none()) {
+        let shown: Vec<&str> = files.iter().take(3).map(|u| u.path.as_str()).collect();
+        let more = match files.len() - shown.len() {
+            0 => String::new(),
+            n => format!(" and {n} more (all of them with --json)"),
+        };
+        let shown = format!("{}{more}", shown.join(", "));
+        let (n, class) = (files.len(), &files[0].class);
+        why.push(if files[0].to.is_none() {
+            format!(
+                "{n} file(s) of class {class} are not watched: they were replaced, made or \
+                 renamed after the policy was applied at {}, and what opens them leaves no record: {shown}. \
+                 A daemon restart or `trueroot policy apply <file>` finds them",
+                then.applied_at
+            )
+        } else {
+            format!(
+                "{n} file(s) of class {class} were not watched for a part of the window: they \
+                 were replaced, made or renamed between two applies of the policy, and what opened them \
+                 until the second left no record: {shown}"
+            )
+        });
+    }
+    all
 }
 
 fn render(r: &Report) -> String {
@@ -634,8 +742,8 @@ pub fn run(cfg: &Config, since: &str, policy: Option<&Path>, json: bool) -> u8 {
     // while the record was made: no recorded opener can be checked against
     // it, and that program's own opens read as denials.
     for w in &compiled.warnings {
-        if let Warning::OpenersNotFound { names, rules } = w {
-            incomplete.push(format!(
+        match w {
+            Warning::OpenersNotFound { names, rules } => incomplete.push(format!(
                 "except_openers entry {} of rule {} names no file today: the exception is \
                  empty in this replay, so what that program opened is counted as denied",
                 names
@@ -644,9 +752,45 @@ pub fn run(cfg: &Config, since: &str, policy: Option<&Path>, json: bool) -> u8 {
                     .collect::<Vec<_>>()
                     .join(", "),
                 rules.join(", ")
-            ));
+            )),
+            // An excluded file that did not fit is watched as a member.
+            Warning::LeftOut {
+                class,
+                map,
+                count,
+                max,
+                excluded: false,
+            } if rules.iter().any(|r| r.class == *class) => incomplete.push(format!(
+                "{count} file(s) of class {class} did not fit the kernel map {map}, which holds \
+                 {max} for all classes, and are not watched: what opens them leaves no record"
+            )),
+            _ => {}
         }
     }
+    match FsResolver::system() {
+        Ok(resolver) => {
+            let denied = |c: &&ObjectClass| rules.iter().any(|r| r.class == c.id);
+            for c in model.object_class.iter().filter(denied) {
+                for dir in resolver.unreadable(&c.paths) {
+                    incomplete.push(format!(
+                        "{} could not be read: which files of class {} are in it, and whether \
+                         they are watched, is not known",
+                        dir.display(),
+                        c.id
+                    ));
+                }
+            }
+        }
+        Err(e) => incomplete.push(format!("reading the mount table: {e}")),
+    }
+    let unwatched = unwatched(
+        cfg,
+        (&model, &compiled),
+        &rules,
+        &points,
+        since,
+        &mut incomplete,
+    );
     let report = Report {
         candidate,
         window: Window {
@@ -660,6 +804,7 @@ pub fn run(cfg: &Config, since: &str, policy: Option<&Path>, json: bool) -> u8 {
         },
         replay: replayed,
         evidence,
+        unwatched,
         scan: Scan {
             days: scanned
                 .days

@@ -13,9 +13,11 @@ use std::{
 use jiff::Timestamp;
 use trueroot::{
     clock::FakeClock,
+    policy_maps::compile_source,
     store::{Store, StoreConfig},
+    watched,
 };
-use trueroot_common::{InodeKey, fsid};
+use trueroot_common::{DIR_WALK_DEPTH, InodeKey, OBJ_CLASS_MAX, fsid};
 use trueroot_events::{
     Coverage, Detection, EntityId, Event, EventId, HookFailure, Lineage, ObjectCoverage,
     ObjectState, Opener, Process, Tag, Tamper, TamperRecord,
@@ -152,8 +154,30 @@ except_openers = [{tool:?}]
         self.coverage_of(&self.policy("audit"), minutes)
     }
 
-    /// As [`Self::coverage`], from a daemon whose policy was `recorded`.
+    /// What the daemon writes down when it applies `policy`, as of `ago_s`
+    /// ago.
+    fn applied(&self, policy: &str, ago_s: u64) {
+        let dir = self.dir.path().join("state/policy");
+        let (p, c) = compile_source(policy, &Default::default()).unwrap();
+        watched::record(&dir, &p, &c);
+        let file = dir.join(watched::FILE);
+        let text = fs::read_to_string(&file).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let (now, then) = (&v["applied_at"], self.at(ago_s).to_string());
+        fs::write(&file, text.replace(now.as_str().unwrap(), &then)).unwrap();
+    }
+
+    /// Another file at `rel`, as an editor saves one.
+    fn replace(&self, rel: &str) {
+        let new = self.dir.path().join("new");
+        fs::write(&new, "new").unwrap();
+        fs::rename(&new, self.dir.path().join(rel)).unwrap();
+    }
+
+    /// As [`Self::coverage`], from a daemon whose policy was `recorded`,
+    /// applied two hours ago.
     fn coverage_of(&self, recorded: &str, minutes: u64) -> Vec<Event> {
+        self.applied(recorded, 7200);
         let recorded = trueroot_policy::parse(recorded).unwrap();
         let watched: Vec<String> = trueroot::replay::watch_signatures(&recorded)
             .into_iter()
@@ -312,7 +336,7 @@ fn plan_without_a_policy_file_promotes_the_policy_in_force() {
     env.fill_usual();
     // The policy in force audits; as written it would only report.
     let active = env.dir.path().join("state/policy/active.toml");
-    fs::create_dir(active.parent().unwrap()).unwrap();
+    fs::create_dir_all(active.parent().unwrap()).unwrap();
     fs::write(&active, env.policy("audit")).unwrap();
 
     let out = env.plan(&["--since", "1h", "--policy", active.to_str().unwrap()]);
@@ -924,6 +948,288 @@ fn plan_clamps_since_to_the_retention() {
     assert!(s.contains("would deny 3"), "{s}");
 }
 
+/// `plan --since <since>` of the usual candidate.
+fn plan_since(env: &Env, since: &str) -> (i32, String) {
+    let candidate = env.candidate();
+    let out = env.plan(&["--since", since, "--policy", candidate.to_str().unwrap()]);
+    (
+        code(&out),
+        format!("{}\nstderr: {}", stdout(&out), stderr(&out)),
+    )
+}
+
+/// Issue 1: the kernel watches the inode a path had at the apply. What opens
+/// the file that is there now leaves no record.
+#[test]
+fn a_file_replaced_since_the_apply_makes_the_evidence_incomplete() {
+    let env = Env::new();
+    env.fill_usual();
+    // Written in place it is the same inode, still watched.
+    fs::write(env.dir.path().join("guarded/secret"), "other").unwrap();
+    let (code, s) = plan_since(&env, "1h");
+    assert_eq!(code, 0, "{s}");
+
+    env.replace("guarded/secret");
+    let (code, s) = plan_since(&env, "1h");
+    assert_eq!(code, 1, "{s}");
+    assert!(!s.contains("Evidence is complete"), "{s}");
+    let line = s
+        .lines()
+        .find(|l| l.contains("are not watched") && l.contains("class secrets"))
+        .unwrap_or_else(|| panic!("{s}"));
+    assert!(line.contains(&env.path("guarded/secret")), "{line}");
+    assert!(line.contains("`trueroot policy apply <file>`"), "{line}");
+    let candidate = env.candidate();
+    let args = ["--since", "1h", "--json", "--policy"];
+    let out = env.plan(&[&args[..], &[candidate.to_str().unwrap()]].concat());
+    let v: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(v["complete"], false);
+    assert_eq!(v["unwatched"][0]["class"], "secrets");
+    assert_eq!(v["unwatched"][0]["path"], env.path("guarded/secret"));
+}
+
+/// The next apply keys the new file. A window from before it still holds the
+/// time when the file was not watched; one from after it does not.
+#[test]
+fn a_file_replaced_between_two_applies_counts_for_the_window_it_is_in() {
+    let env = Env::new();
+    env.fill_usual();
+    env.replace("guarded/secret");
+    env.applied(&env.policy("audit"), 1800);
+    // Applied again with nothing changed: that is no news.
+    env.applied(&env.policy("audit"), 900);
+    let (code, s) = plan_since(&env, "1h");
+    assert_eq!(code, 1, "{s}");
+    let line = s
+        .lines()
+        .find(|l| l.contains("were not watched") && l.contains("class secrets"))
+        .unwrap_or_else(|| panic!("{s}"));
+    assert!(line.contains(&env.path("guarded/secret")), "{line}");
+    assert!(!s.contains("are not watched"), "{s}");
+    let (code, s) = plan_since(&env, "20m");
+    assert_eq!(code, 0, "{s}");
+}
+
+/// A daemon from before the list, or one that could not write it: what was
+/// watched is not known, and `plan` says that.
+#[test]
+fn without_the_list_of_watched_files_the_evidence_is_not_complete() {
+    let env = Env::new();
+    env.fill_usual();
+    fs::remove_file(env.dir.path().join("state/policy").join(watched::FILE)).unwrap();
+    let (code, s) = plan_since(&env, "1h");
+    assert_eq!(code, 1, "{s}");
+    assert!(s.contains("which files were watched is not known"), "{s}");
+    // The list begins at the first apply that writes it.
+    env.applied(&env.policy("audit"), 1800);
+    let (code, s) = plan_since(&env, "1h");
+    assert_eq!(code, 1, "{s}");
+    assert!(
+        s.contains("which files were watched is not known before"),
+        "{s}"
+    );
+    let (code, s) = plan_since(&env, "20m");
+    assert_eq!(code, 0, "{s}");
+}
+
+/// `plan` after `change`, with the class on `paths` (in the fixture's
+/// directory).
+fn plan_paths(paths: &[&str], change: impl Fn(&Env)) -> (i32, String) {
+    let env = Env::new();
+    let paths: Vec<String> = paths.iter().map(|p| env.path(p)).collect();
+    let policy = |mode: &str| {
+        env.policy(mode).replace(
+            &format!("[{:?}]", env.path("guarded/secret")),
+            &format!("{paths:?}"),
+        )
+    };
+    env.fill(env.coverage_of(&policy("audit"), 61));
+    fs::write(env.candidate(), policy("enforce")).unwrap();
+    change(&env);
+    let (code, s) = plan_since(&env, "1h");
+    (code, s)
+}
+
+/// Files the kernel finds by their directory or name need no apply.
+#[test]
+fn new_files_the_kernel_finds_by_directory_or_name_are_watched() {
+    let new = |env: &Env| {
+        env.replace("guarded/secret");
+        fs::write(env.dir.path().join("guarded/more"), "m").unwrap();
+    };
+    let (code, s) = plan_paths(&["guarded/"], new);
+    assert_eq!(code, 0, "{s}");
+    let (code, s) = plan_paths(&["guarded/**"], |env| {
+        new(env);
+        fs::create_dir_all(env.dir.path().join("guarded/a/b")).unwrap();
+        fs::write(env.dir.path().join("guarded/a/b/c"), "c").unwrap();
+    });
+    assert_eq!(code, 0, "{s}");
+    // Named, and absent at the apply.
+    let (code, s) = plan_paths(&["guarded/later"], |env| {
+        fs::write(env.dir.path().join("guarded/later"), "l").unwrap();
+        env.replace("guarded/later");
+    });
+    assert_eq!(code, 0, "{s}");
+}
+
+/// A home that is made after the apply is in no map.
+#[test]
+fn a_home_made_after_the_apply_is_not_watched() {
+    for paths in ["homes/*/key", "homes/*/keys/"] {
+        let (code, s) = plan_paths(&[paths], |env| {
+            let home = env.dir.path().join("homes/new");
+            fs::create_dir_all(home.join("keys")).unwrap();
+            fs::write(home.join("key"), "k").unwrap();
+        });
+        assert_eq!(code, 1, "{paths}: {s}");
+        assert!(s.contains("homes/new/key"), "{paths}: {s}");
+    }
+}
+
+/// `count` files at `guarded/f<n>`.
+fn many(env: &Env, count: usize) {
+    for i in 0..count {
+        fs::write(env.dir.path().join(format!("guarded/f{i:05}")), "x").unwrap();
+    }
+}
+
+/// The kernel map holds `OBJ_CLASS_MAX` files. What opens one that did not
+/// fit leaves no record.
+#[test]
+fn files_that_did_not_fit_the_kernel_map_make_the_evidence_incomplete() {
+    let env = Env::new();
+    many(&env, OBJ_CLASS_MAX + 104);
+    let policy = |mode: &str| {
+        env.policy(mode).replace(
+            &format!("[{:?}]", env.path("guarded/secret")),
+            &format!("[{:?}]", env.path("guarded/f*")),
+        )
+    };
+    env.fill(env.coverage_of(&policy("audit"), 61));
+    fs::write(env.candidate(), policy("enforce")).unwrap();
+    let (code, s) = plan_since(&env, "1h");
+    assert_eq!(code, 1, "{s}");
+    assert!(!s.contains("Evidence is complete"), "{s}");
+    let line = s
+        .lines()
+        .find(|l| l.contains("did not fit the kernel map OBJ_CLASS"))
+        .unwrap_or_else(|| panic!("{s}"));
+    assert!(line.contains("104 file(s)"), "{line}");
+    assert!(line.contains("class secrets"), "{line}");
+    // Everything fits today, and what did not at the apply is not watched yet.
+    for i in 0..200 {
+        fs::remove_file(env.dir.path().join(format!("guarded/f{i:05}"))).unwrap();
+    }
+    let (code, s) = plan_since(&env, "1h");
+    assert!(!s.contains("did not fit the kernel map OBJ_CLASS"), "{s}");
+    assert_eq!(code, 1, "{s}");
+    assert!(
+        s.contains("104 file(s) of class secrets are not watched"),
+        "{s}"
+    );
+}
+
+/// The kernel looks for a directory of a class `DIR_WALK_DEPTH` directories
+/// up from a file and no further, also when the file is in a tree.
+#[test]
+fn a_new_directory_in_a_tree_is_watched_as_far_down_as_the_kernel_looks() {
+    // `up`: how many directories up from the new file the tree is.
+    for (up, want) in [(DIR_WALK_DEPTH, 0), (DIR_WALK_DEPTH + 1, 1)] {
+        let above: String = (1..up - 1).map(|i| format!("{i}/")).collect();
+        let dir = format!("guarded/{above}new/");
+        // The new file by its own name, and by the directory it is in.
+        for own in [format!("{dir}f*"), format!("guarded/{above}*/")] {
+            let (code, s) = plan_paths(&["guarded/**", &own], |env| {
+                fs::create_dir_all(env.dir.path().join(&dir)).unwrap();
+                fs::write(env.dir.path().join(&dir).join("file"), "f").unwrap();
+            });
+            assert_eq!(code, want, "{up} directories, {own}: {s}");
+        }
+    }
+}
+
+/// A tree in a tree reaches further down than the outer one does.
+#[test]
+fn a_tree_made_in_another_tree_is_not_watched_to_its_end() {
+    let (code, s) = plan_paths(&["guarded/**", "guarded/*/htdocs/**"], |env| {
+        let dir = env.dir.path().join("guarded/new/htdocs/a/b/c");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("deep"), "d").unwrap();
+    });
+    assert_eq!(code, 1, "{s}");
+    assert!(s.contains("guarded/new/htdocs"), "{s}");
+}
+
+/// Only what a deny rule could have matched is missing from the record.
+#[test]
+fn a_class_without_a_deny_rule_does_not_make_the_evidence_incomplete() {
+    let env = Env::new();
+    fs::create_dir(env.dir.path().join("other")).unwrap();
+    fs::write(env.dir.path().join("other/file"), "o").unwrap();
+    let policy = |mode: &str| {
+        format!(
+            "{}\n[[object_class]]\nid = \"other\"\nhook = \"file_open\"\npaths = [{:?}, {:?}]\n",
+            env.policy(mode),
+            // By its name: it has its place in the map before the rest.
+            env.path("other/file"),
+            env.path("guarded/f*"),
+        )
+    };
+    many(&env, OBJ_CLASS_MAX + 104);
+    env.fill(env.coverage_of(&policy("audit"), 61));
+    fs::write(env.candidate(), policy("enforce")).unwrap();
+    env.replace("other/file");
+    let (code, s) = plan_since(&env, "1h");
+    assert!(s.contains("did not fit"), "a warning says so: {s}");
+    assert_eq!(code, 0, "{s}");
+}
+
+/// A decoy is keyed by its inode, also in a class that holds its directory.
+#[test]
+fn a_replaced_decoy_makes_the_evidence_incomplete() {
+    let env = Env::new();
+    fs::create_dir(env.dir.path().join("decoys")).unwrap();
+    fs::write(env.dir.path().join("decoys/a"), "d").unwrap();
+    let policy = |mode: &str| {
+        format!(
+            "{}\n[[object_class]]\nid = \"decoys\"\nhook = \"file_open\"\npaths = [{:?}]\n\
+             [[rule]]\nid = \"decoy.read\"\nobject_class = \"decoys\"\nuntagged_paths = [{:?}]\n\
+             action = \"deny\"\n",
+            env.policy(mode),
+            env.path("decoys/"),
+            env.path("decoys/a"),
+        )
+    };
+    env.fill(env.coverage_of(&policy("audit"), 61));
+    fs::write(env.candidate(), policy("enforce")).unwrap();
+    let (code, s) = plan_since(&env, "1h");
+    assert_eq!(code, 0, "{s}");
+    env.replace("decoys/a");
+    let (code, s) = plan_since(&env, "1h");
+    assert_eq!(code, 1, "{s}");
+    assert!(
+        s.contains("1 file(s) of class decoys are not watched"),
+        "{s}"
+    );
+}
+
+/// The list is of the classes that were applied. What it lacks for another
+/// class was not replaced or made since.
+#[test]
+fn a_list_of_other_classes_names_no_file() {
+    let env = Env::new();
+    fs::write(env.dir.path().join("guarded/more"), "m").unwrap();
+    let candidate = env.policy("enforce").replace(
+        &format!("[{:?}]", env.path("guarded/secret")),
+        &format!("[{:?}]", env.path("guarded/*")),
+    );
+    let (code, s) = plan_after(&env, &env.policy("audit"), &candidate);
+    assert_eq!(code, 1, "{s}");
+    assert!(s.contains("has other classes than the candidate"), "{s}");
+    assert!(!s.contains("are not watched"), "{s}");
+}
+
 /// Every file under `dir`: its bytes and modification time.
 fn snapshot(dir: &Path) -> BTreeMap<PathBuf, (Vec<u8>, SystemTime)> {
     let mut out = BTreeMap::new();
@@ -951,7 +1257,7 @@ fn plan_changes_nothing_on_disk() {
     let env = Env::new();
     env.fill_usual();
     let active = env.dir.path().join("state/policy/active.toml");
-    fs::create_dir(active.parent().unwrap()).unwrap();
+    fs::create_dir_all(active.parent().unwrap()).unwrap();
     fs::write(&active, env.policy("audit")).unwrap();
     let before = snapshot(env.dir.path());
 
@@ -989,4 +1295,153 @@ fn plan_changes_nothing_on_disk() {
     assert!(before == after, "no file or directory is modified");
     // No pending policy was handed to a daemon.
     assert!(!env.dir.path().join("state/policy/pending.toml").exists());
+}
+
+/// The way `cred.ssh` is written: a directory with exclusions. The kernel goes
+/// by the inode, which was excluded at the apply.
+#[test]
+fn an_excluded_file_that_got_a_guarded_name_makes_the_evidence_incomplete() {
+    let env = Env::new();
+    let policy = |mode: &str| {
+        env.policy(mode).replace(
+            &format!("[{:?}]", env.path("guarded/secret")),
+            &format!("[\"{}/\"]\nexclude = [\"config*\"]", env.path("guarded")),
+        )
+    };
+    fs::write(env.path("guarded/config.new"), "c").unwrap();
+    env.fill(env.coverage_of(&policy("audit"), 61));
+    fs::write(env.candidate(), policy("enforce")).unwrap();
+    let mv = |from: &str, to: &str| fs::rename(env.path(from), env.path(to)).unwrap();
+    mv("guarded/config.new", "guarded/config");
+    let (code, s) = plan_since(&env, "1h");
+    assert_eq!(code, 0, "{s}");
+    mv("guarded/config", "guarded/id_new");
+    let (code, s) = plan_since(&env, "1h");
+    assert_eq!(code, 1, "{s}");
+    let line = s.lines().find(|l| l.contains("are not watched"));
+    let line = line.unwrap_or_else(|| panic!("{s}"));
+    assert!(line.contains(&env.path("guarded/id_new")), "{line}");
+    assert!(!s.contains("Evidence is complete"), "{s}");
+}
+
+/// A class of `guarded/config` alone.
+fn other_class(env: &Env) -> String {
+    format!(
+        "[[object_class]]\nid = \"other\"\nhook = \"file_open\"\npaths = [{:?}]\n",
+        env.path("guarded/config")
+    )
+}
+
+/// The usual policy on all of `guarded/` but `config*`.
+fn tree_policy(env: &Env, mode: &str) -> String {
+    env.policy(mode).replace(
+        &format!("[{:?}]", env.path("guarded/secret")),
+        &format!("[\"{}/\"]\nexclude = [\"config*\"]", env.path("guarded")),
+    )
+}
+
+/// The daemon does not search the directories at an apply, so it does not know
+/// where a file is that it had keyed under another path: `plan` says that. A
+/// class of files alone is not concerned, nor is the time after the apply.
+#[test]
+fn a_file_that_was_gone_at_an_apply_leaves_the_time_before_it_unknown() {
+    let files = |env: &Env, mode: &str| env.policy(mode) + &other_class(env);
+    let policies: [(&dyn Fn(&Env, &str) -> String, bool); 2] =
+        [(&tree_policy, false), (&files, true)];
+    for (policy, known) in policies {
+        let env = Env::new();
+        fs::write(env.path("guarded/config"), "c").unwrap();
+        env.fill(env.coverage_of(&policy(&env, "audit"), 61));
+        fs::write(env.candidate(), policy(&env, "enforce")).unwrap();
+        fs::rename(env.path("guarded/config"), env.path("guarded/id_new")).unwrap();
+        env.applied(&policy(&env, "audit"), 1800);
+        let (code, s) = plan_since(&env, "1h");
+        let line = format!(
+            "which files were watched is not known before {}",
+            env.at(1800)
+        );
+        assert_eq!(s.contains(&line), !known, "{s}");
+        assert_eq!(s.contains("Evidence is complete"), known, "{s}");
+        assert_eq!(code == 0, known, "{s}");
+        let (code, s) = plan_since(&env, "20m");
+        assert_eq!(code, 0, "{s}");
+    }
+}
+
+/// Of the classes of several rules, the one known for the shortest time counts.
+#[test]
+fn one_class_that_was_not_searched_leaves_the_time_before_it_unknown() {
+    let env = Env::new();
+    let policy = |mode: &str| {
+        let rule = "[[rule]]\nid = \"other.agent\"\nobject_class = \"other\"\ntags = [\"AGENT\"]\n";
+        tree_policy(&env, mode)
+            + &other_class(&env)
+            + &format!("{rule}action = \"deny\"\nmode = \"{mode}\"\n")
+    };
+    fs::write(env.path("guarded/config"), "c").unwrap();
+    env.fill(env.coverage_of(&policy("audit"), 61));
+    fs::write(env.candidate(), policy("enforce")).unwrap();
+    fs::rename(env.path("guarded/config"), env.path("guarded/id_new")).unwrap();
+    env.applied(&policy("audit"), 1800);
+    let (_, s) = plan_since(&env, "1h");
+    let at = env.at(1800);
+    let line = format!("which files were watched is not known before {at}");
+    assert!(s.contains(&line), "{s}");
+}
+
+/// An excluded file that did not fit is watched like any other in its
+/// directory: too much is recorded, and nothing is missing.
+#[test]
+fn excluded_files_that_did_not_fit_the_kernel_map_leave_the_evidence_complete() {
+    let env = Env::new();
+    many(&env, OBJ_CLASS_MAX + 104);
+    let policy = |mode: &str| {
+        env.policy(mode).replace(
+            &format!("[{:?}]", env.path("guarded/secret")),
+            &format!("[\"{}/\"]\nexclude = [\"f*\"]", env.path("guarded")),
+        )
+    };
+    env.fill(env.coverage_of(&policy("audit"), 61));
+    fs::write(env.candidate(), policy("enforce")).unwrap();
+    let (code, s) = plan_since(&env, "1h");
+    assert!(s.contains("did not fit"), "a warning says so: {s}");
+    assert_eq!(code, 0, "{s}");
+}
+
+/// What a wildcard would find in a directory that cannot be read is not known.
+#[test]
+fn a_directory_that_cannot_be_read_makes_the_evidence_incomplete() {
+    use std::os::unix::fs::PermissionsExt;
+    // SAFETY: plain syscall.
+    if unsafe { libc::geteuid() } == 0 {
+        println!("SKIPPED: root reads every directory");
+        return;
+    }
+    for (paths, code) in [
+        ("guarded/*/key", 1),
+        ("guarded/locked/k*", 1),
+        ("guarded/secret", 0),
+    ] {
+        let env = Env::new();
+        let locked = env.dir.path().join("guarded/locked");
+        let mode = |m| fs::set_permissions(&locked, fs::Permissions::from_mode(m)).unwrap();
+        fs::create_dir(&locked).unwrap();
+        fs::write(locked.join("key"), "k").unwrap();
+        let policy = |mode: &str| {
+            let paths = env.path(paths);
+            env.policy(mode)
+                .replace(&env.path("guarded/secret"), &paths)
+        };
+        mode(0);
+        env.fill(env.coverage_of(&policy("audit"), 61));
+        fs::write(env.candidate(), policy("enforce")).unwrap();
+        let (got, s) = plan_since(&env, "1h");
+        mode(0o700);
+        assert_eq!(got, code, "{paths}: {s}");
+        assert_eq!(s.contains("Evidence is complete"), code == 0, "{s}");
+        let named = s
+            .lines()
+            .any(|l| l.contains("could not be read") && l.contains(&env.path("guarded/locked")));
+        assert_eq!(named, code == 1, "{paths}: {s}");
+    }
 }

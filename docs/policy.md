@@ -29,9 +29,11 @@ except_openers = ["ssh", "ssh-keygen", "ssh-add", "ssh-agent", "scp", "sftp"]
 
 `except_openers` names the programs a rule lets through. Their opens are
 recorded as excepted, at informational severity, and raise no alert. The
-exception does not hold for a process that mapped executable code from a file
-that not only root can write, such as a library preloaded from a home
-directory: the rule then applies to it as to any other program.
+exception does not hold for a process that loaded code from a file that not
+only root can write, such as a library preloaded from a home directory, for
+one that was started as another program and changed its `/proc/<pid>/exe`,
+or for one whose start the sensor has no record of: the rule then applies to
+it as to any other program.
 
 `exclude` takes files out of a class. It works on the files that exist when
 the policy is loaded, and each takes a row in a kernel map of fixed size. If
