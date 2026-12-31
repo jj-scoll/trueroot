@@ -37,7 +37,7 @@ done
 ROOT=${TRUEROOT_INSTALL_ROOT:-}
 BIN=/usr/local/bin/trueroot
 UNIT_DIR=/etc/systemd/system
-UNITS="trueroot.service trueroot-watchdog.service trueroot-watchdog.timer trueroot.slice"
+UNITS="trueroot.service trueroot-watchdog.service trueroot-watchdog.timer trueroot.slice init.scope.d/10-trueroot.conf"
 LSM_DROP_IN=/etc/default/grub.d/99-trueroot-lsm.cfg
 
 # The only paths this script deletes. Each is fixed here: none comes from
@@ -49,6 +49,7 @@ remove() {
 	/etc/systemd/system/trueroot-watchdog.service) ;;
 	/etc/systemd/system/trueroot-watchdog.timer) ;;
 	/etc/systemd/system/trueroot.slice) ;;
+	/etc/systemd/system/init.scope.d/10-trueroot.conf) ;;
 	/sys/fs/bpf/trueroot | /run/trueroot | /var/lib/trueroot-install) ;;
 	/etc/trueroot | /var/lib/trueroot | /var/log/trueroot)
 		[ "$PURGE" = 1 ] || {
@@ -110,6 +111,7 @@ remove /sys/fs/bpf/trueroot || {
 for u in $UNITS; do
 	remove "$UNIT_DIR/$u" || failed=1
 done
+rmdir "$ROOT$UNIT_DIR/init.scope.d" 2>/dev/null || : # only if it is empty
 systemctl daemon-reload || failed=1
 for p in "$BIN" /run/trueroot /var/lib/trueroot-install; do
 	remove "$p" || failed=1

@@ -409,6 +409,14 @@ mod programs {
         unsafe { crate::selfprot::on_sigio(ctx.arg(0), ctx.arg(2)) }
     }
 
+    /// `selfprot.task_setrlimit` group; the previous verdict as above.
+    #[lsm(hook = "task_setrlimit")]
+    pub fn trueroot_rlim(ctx: LsmContext) -> i32 {
+        // SAFETY: arguments 0 and 1 of task_setrlimit are the target
+        // `struct task_struct *` and the resource.
+        unsafe { crate::selfprot::on_setrlimit(ctx.arg(0), ctx.arg(1)) }
+    }
+
     /// `selfprot.cgroup` group, beside the other `file_open` programs; the
     /// previous verdict as above.
     #[lsm(hook = "file_open")]

@@ -4,11 +4,13 @@
 
 use std::ffi::CString;
 use std::os::fd::AsRawFd;
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::time::Duration;
 
 use anyhow::bail;
-use trueroot_events::Tamper;
+use aya::maps::{HashMap as BpfHashMap, Map, MapData};
+use trueroot_events::{Tag, Tamper};
 
 use super::super::av;
 use super::*;
@@ -29,8 +31,8 @@ fn stopped(pid: u32) -> bool {
 }
 
 fn signal(pid: u32, sig: i32) {
-    // SAFETY: kill(2) has no memory arguments; `pid` is a daemon that the
-    // scenario started and has not reaped.
+    // SAFETY: kill(2) has no memory arguments; `pid` is a process that the
+    // scenario started.
     unsafe { libc::kill(pid.cast_signed(), sig) };
 }
 
@@ -284,11 +286,11 @@ fn frozen(cg: &str) -> bool {
         .is_ok_and(|s| s.lines().any(|l| l == "frozen 1"))
 }
 
-/// The `cgroup_attach_task` record of the daemon's move by the shell run as
-/// `pid` (`argv0`).
-fn move_record(ctx: &Ctx, pid: u32, argv0: &str, daemon: u32) -> Result<Event> {
+/// The `cgroup_attach_task` record of the move of `moved` by the shell that
+/// was run as `pid` (`argv0`).
+fn move_record(ctx: &Ctx, pid: u32, argv0: &str, moved: u32) -> Result<Event> {
     let root = entity(&exec_by_pid(ctx, pid, argv0)?)?;
-    let want = format!("daemon pid {daemon}, moved to another cgroup");
+    let want = format!("daemon pid {moved}, moved to another cgroup");
     ctx.wait_event(
         |e| {
             in_chain(e, &root)
@@ -671,17 +673,354 @@ pub(super) fn watchdog_ignores_covered_cgroup(ctx: &Ctx) -> Result<()> {
     sp_end(d)
 }
 
+/// In a pid namespace of its own the daemon has another pid than the one the
+/// kernel knows it by, and guards whatever process of the host has that number:
+/// as pid 1 the host's init, with all that init has started. So it refuses to
+/// start there, and leaves nothing behind.
+pub(super) fn other_pid_namespace_refused(ctx: &Ctx) -> Result<()> {
+    const LOG: &str = "/var/tmp/trueroot-sp-pidns.log";
+    let pid_file = format!("{RUN_DIR}/trueroot.pid");
+    // The policy, the catalogue and the config stay for the starts below.
+    let mut d = sp_begin(ctx, ENFORCE)?;
+    d.sigterm_and_wait(Duration::from_secs(10))?;
+    let mut failed = Vec::new();
+    for (what, script) in [
+        ("as pid 1", r#"exec "$0" "$@""#),
+        ("as another pid", r#""$0" "$@"; exit $?"#),
+    ] {
+        super::super::loader::fresh()?;
+        super::super::loader::remove_file_if_present(Path::new(&pid_file))?;
+        let mut inside = command(&["unshare", "--pid", "--fork", "--mount-proc", "--kill-child"])
+            .args(["/bin/sh", "-c", script, crate::ctx::TRUEROOT_BIN])
+            .args(crate::ctx::DAEMON_ARGS)
+            .stderr(fs::File::create(LOG)?)
+            .spawn()?;
+        let mut ended = None;
+        wait_until(
+            "the daemon to end or to run",
+            Duration::from_secs(60),
+            || {
+                ended = inside.try_wait().ok().flatten();
+                ended.is_some() || (ctx.status_json().is_ok() && beat().is_ok_and(|b| b > 0))
+            },
+        )?;
+        let said = super::super::loader::print_log(Path::new(LOG));
+        if let Some(status) = ended {
+            println!("case {what}: ended with {status}");
+            if status.code() != Some(1) || !said.contains("pid namespace") {
+                failed.push(format!(
+                    "{what}: {status}, and no word of the pid namespace"
+                ));
+            }
+        } else {
+            failed.push(format!("{what}: it runs; {}", guards_instead(ctx)?));
+            let _ = inside.kill();
+            let _ = inside.wait();
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        for left in [Path::new(&pid_file), Path::new(crate::ctx::PIN_ROOT)] {
+            if left.exists() {
+                failed.push(format!("{what}: it left {}", left.display()));
+            }
+        }
+    }
+    super::super::loader::fresh()?;
+    sp_end(d)?;
+    ensure!(failed.is_empty(), "cases failed: {failed:#?}");
+    Ok(())
+}
+
+/// Which process of the host is taken for the daemon, and what an agent gets
+/// that ends a child of the host's init.
+fn guards_instead(ctx: &Ctx) -> Result<String> {
+    let tgid = super::super::loader::pinned_u64_array(trueroot_common::maps::CONFIG)?
+        .get(&trueroot_common::config_idx::DAEMON_TGID, 0)?;
+    let (_, _, orphan) = sh_in(
+        "/bin/sh",
+        "sleep 300 > /dev/null 2>&1 & echo $! >&2; exit 0",
+    )?;
+    let orphan: u32 = orphan.trim().parse().context("the pid of the orphan")?;
+    let of_init = child_since(orphan, 1).is_some();
+    let (_, got) = helper_in(AGENT, &format!("kill TERM {orphan}"))?;
+    signal(orphan, libc::SIGKILL);
+    println!(
+        "{:?}",
+        ctx.status_json().map(|s| s["self_protection"].clone())
+    );
+    Ok(format!(
+        "CONFIG[DAEMON_TGID] = {tgid}; an agent ends an orphan (a child of init: {of_init}): {got}"
+    ))
+}
+
+/// What is tried on a process that a daemon started: the daemon's pid, and
+/// who to ask for the pid of that process.
+pub(super) type OnChild = fn(&Ctx, u32, &dyn Fn() -> Result<u32>) -> Result<()>;
+
 /// What the daemon starts is as well protected as the daemon: it believes
 /// what a scan worker or a helper answers.
 pub(super) fn selfprot_covers_a_scan_worker(ctx: &Ctx) -> Result<()> {
+    on_a_scan_worker(ctx, guarded_as_the_daemon)
+}
+
+/// A signal the kernel sends for a file reaches a scan worker as little as it
+/// reaches the daemon.
+pub(super) fn kernel_sent_signal_spares_a_scan_worker(ctx: &Ctx) -> Result<()> {
+    on_a_scan_worker(ctx, no_file_signal_arrives)
+}
+
+/// `SELF_SEEN` holds what was refused, for the repeats. Processes outside every
+/// guarded lineage that have the kernel send a scan worker signals, one process
+/// after another, share a row for each signal: they do not push out the rows of
+/// an agent, and the records still tell of every signal. The worker's uid is all
+/// they need.
+pub(super) fn file_signal_flood_keeps_guarded_repeats(ctx: &Ctx) -> Result<()> {
+    on_a_scan_worker(ctx, |ctx, daemon, child| {
+        use trueroot_common::self_hook::{FILE_SEND_SIGIOTASK, TASK_KILL};
+        const HOOK: &str = "file_send_sigiotask";
+        const NOBODY: u32 = 65534;
+        // Three times the rows of the map, at 64 signals each.
+        const SENDERS: u64 = 192;
+        let worker = child()?;
+        let since = child_since(worker, daemon);
+        let flood = |senders: u64| -> Result<()> {
+            let (worker, senders) = (worker.to_string(), senders.to_string());
+            let out = command(&[VMTEST, "helper", "sigio-flood", &worker, &senders])
+                .uid(NOBODY)
+                .gid(NOBODY)
+                .stdout(std::process::Stdio::piped())
+                .output()?;
+            let said = String::from_utf8_lossy(&out.stdout);
+            ensure!(said.trim() == "ok", "the flood: {said}");
+            Ok(())
+        };
+        let (_, got) = helper_in(AGENT, &format!("kill TERM {daemon}"))?;
+        ensure!(got == "EPERM", "an agent's SIGTERM to the daemon: {got}");
+        let (_, got) = helper_in(AGENT, &format!("sigio pipe STOP {worker}"))?;
+        ensure!(got == "ok", "an agent's file signal: {got}");
+        let on_worker = |key: &[u32; 6]| (key[1], key[2]) == (FILE_SEND_SIGIOTASK, worker);
+        let mut agents = seen_rows()?;
+        agents.retain(|key, _| on_worker(key) || (key[1], key[2]) == (TASK_KILL, daemon));
+        ensure!(
+            agents.len() == 2 && agents.keys().all(|key| key[0] != 0),
+            "INVALID: rows of the agent: {agents:?}"
+        );
+
+        let at = Instant::now();
+        flood(SENDERS)?;
+        let took = at.elapsed();
+        let (kept, others): (SeenRows, SeenRows) = seen_rows()?
+            .into_iter()
+            .partition(|(key, _)| agents.contains_key(key));
+        let rows = others.keys().filter(|key| on_worker(key)).count();
+        println!(
+            "{SENDERS} senders in {took:?}: {rows} rows; those of the agent were {agents:?} and \
+             are {kept:?}"
+        );
+        // The next record of each signal has the repeats.
+        std::thread::sleep(Duration::from_nanos(
+            trueroot_common::SELF_SEEN_WINDOW_NS + 1_000_000_000,
+        ));
+        flood(1)?;
+        let want = format!("daemon pid {worker}, signal ");
+        let mut told = (0, 0, 0);
+        let whole = wait_until("the records to tell of every signal", EV, || {
+            let records = ctx.events_matching(|e| {
+                effective(e) == Some(Effective::Denied)
+                    && !tags(e).contains(&Tag::Agent)
+                    && self_info(e).is_some_and(|i| {
+                        i.hook == HOOK && i.target.starts_with(&want) && !i.record_only
+                    })
+            });
+            let signals = records
+                .iter()
+                .filter_map(self_info)
+                .map(|i| 1 + u64::from(i.suppressed));
+            let senders = records.iter().filter_map(|e| Some(e.process.as_ref()?.pid));
+            let senders = senders.collect::<std::collections::BTreeSet<_>>();
+            told = (records.len(), senders.len(), signals.sum::<u64>());
+            told.2 == (SENDERS + 1) * 64
+        });
+        println!(
+            "{} records name {} senders and tell of {} signals",
+            told.0, told.1, told.2
+        );
+        let still = child_since(worker, daemon);
+        ensure!(
+            since.is_some() && since == still,
+            "the worker: started at {since:?}, now {still:?}"
+        );
+        ensure!(
+            rows == 64,
+            "the flood has {rows} rows, not one for each signal"
+        );
+        ensure!(kept == agents, "the flood pushed out rows of the agent");
+        whole.map(drop)
+    })
+}
+
+/// `SELF_SEEN`: the words of each `SelfSeenKey` and of its `SelfSeen`.
+type SeenRows = std::collections::BTreeMap<[u32; 6], [u32; 4]>;
+
+fn seen_rows() -> Result<SeenRows> {
+    let pin = Path::new(crate::ctx::PIN_ROOT)
+        .join("maps")
+        .join(maps::SELF_SEEN);
+    let data = MapData::from_pin(&pin).with_context(|| format!("opening {}", pin.display()))?;
+    let map: BpfHashMap<_, [u32; 6], [u32; 4]> = BpfHashMap::try_from(Map::from_map_data(data)?)?;
+    Ok(map.iter().collect::<Result<_, _>>()?)
+}
+
+fn on_a_scan_worker(ctx: &Ctx, tries: OnChild) -> Result<()> {
     let cfg = av::av_prepare(ctx, ENFORCE)?;
     let d = sp_begin(ctx, &cfg)?;
     av::wait_scanning(ctx, d.pid())?;
-    guarded_as_the_daemon(ctx, d.pid(), &|| {
+    tries(ctx, d.pid(), &|| {
         let workers = av::workers(d.pid())?;
         Ok(workers.first().context("no scan worker")?.cast_unsigned())
     })?;
     sp_end(d)
+}
+
+/// What the threads of `pid` have started.
+fn children_of(pid: u32) -> Result<Vec<u32>> {
+    let mut children = Vec::new();
+    for task in fs::read_dir(format!("/proc/{pid}/task"))? {
+        // A thread may have ended.
+        let of = fs::read_to_string(task?.path().join("children")).unwrap_or_default();
+        children.extend(of.split_whitespace().filter_map(|c| c.parse::<u32>().ok()));
+    }
+    Ok(children)
+}
+
+/// A daemon that an agent started has scan workers of the agent's lineage. Each
+/// sets limits on itself before it scans: that is no attempt on the daemon and
+/// leaves no record. In audit mode: enforcement keeps such a daemon from its own
+/// files, and it never gets as far.
+pub(super) fn scan_worker_of_a_tagged_daemon_limits_itself(ctx: &Ctx) -> Result<()> {
+    let cfg = av::av_prepare(ctx, "")?;
+    // The policy, the catalogue and the rules stay for the start below.
+    let mut d = sp_begin(ctx, &cfg)?;
+    d.sigterm_and_wait(Duration::from_secs(10))?;
+    super::super::loader::fresh()?;
+    // The kernel removes them a while after their links.
+    let left = super::super::loader::settle(ctx, |n| n == 0);
+    ensure!(left == 0, "{left} programs of the first daemon are left");
+    ctx.prepare_daemon(&cfg);
+    let (bin, args) = (crate::ctx::TRUEROOT_BIN, crate::ctx::DAEMON_ARGS.join(" "));
+    let mut shell = command(&[AGENT, "-c", &format!("{bin} {args}; exit $?")])
+        .stderr(std::process::Stdio::inherit())
+        .spawn()?;
+    // From /proc: one that cannot write its status is to be ended too.
+    let mut daemon = None;
+    let found = wait_until("the agent's daemon", Duration::from_secs(10), || {
+        let children = children_of(shell.id()).unwrap_or_default();
+        daemon = children.first().copied();
+        daemon.is_some()
+    });
+    let Some(daemon) = daemon else {
+        shell.kill()?;
+        shell.wait()?;
+        return found.map(drop);
+    };
+    let tried = || -> Result<()> {
+        av::wait_scanning(ctx, daemon)?;
+        let worker = *av::workers(daemon)?.first().context("no scan worker")?;
+        let started = ctx.wait_event(
+            |e| {
+                e.process
+                    .as_ref()
+                    .is_some_and(|p| p.pid == worker.cast_unsigned())
+            },
+            EV,
+        )?;
+        ensure!(
+            tags(&started).contains(&Tag::Agent),
+            "INVALID: the worker is not tagged: {}",
+            show(&started)
+        );
+        let limited = ctx.events_matching(|e| self_hook(e) == Some("task_setrlimit"));
+        ensure!(limited.is_empty(), "recorded: {}", show(&limited[0]));
+        Ok(())
+    }();
+    signal(daemon, libc::SIGTERM);
+    shell.wait()?;
+    tried.and(sp_end(d))
+}
+
+/// What `sig` did to `pid`, `None` if it did not arrive. A process that waits
+/// for a filesystem neither stops nor ends, and has the signal pending.
+fn hit(pid: u32, sig: i32) -> Option<&'static str> {
+    let Ok(status) = fs::read_to_string(format!("/proc/{pid}/status")) else {
+        return Some("ended");
+    };
+    let field = |name: &str| {
+        let line = status.lines().find_map(|l| l.strip_prefix(name));
+        line.unwrap_or_default().trim()
+    };
+    let pending = |name: &str| {
+        u64::from_str_radix(field(name), 16).is_ok_and(|set| set >> (sig - 1) & 1 == 1)
+    };
+    match field("State:").chars().next() {
+        Some('Z' | 'X') => Some("ended"),
+        Some('T') => Some("stopped"),
+        _ if pending("SigPnd:") || pending("ShdPnd:") => Some("pending"),
+        _ => None,
+    }
+}
+
+/// No signal that the kernel sends for a file arrives at a process that
+/// `daemon` started, whoever set it up, and each leaves a record that names
+/// the process. `child` may be short-lived: the records are looked at last.
+pub(super) fn no_file_signal_arrives(
+    ctx: &Ctx,
+    daemon: u32,
+    child: &dyn Fn() -> Result<u32>,
+) -> Result<()> {
+    // SIGKILL last: it ends one that is not protected.
+    const TRIES: [(&str, &str, &str, i32); 4] = [
+        (AGENT, "lt-agent", "STOP", libc::SIGSTOP),
+        ("/bin/sh", "sh", "STOP", libc::SIGSTOP),
+        (AGENT, "lt-agent", "KILL", libc::SIGKILL),
+        ("/bin/sh", "sh", "KILL", libc::SIGKILL),
+    ];
+    let pid = child()?;
+    let since = child_since(pid, daemon);
+    let mut seen = Vec::new();
+    for (shell, _, name, sig) in TRIES {
+        let (from, got) = helper_in(shell, &format!("sigio pipe {name} {pid}"))?;
+        seen.push((from, got, hit(pid, sig)));
+        signal(pid, libc::SIGCONT);
+    }
+    let still = child_since(pid, daemon);
+
+    let mut failed = Vec::new();
+    for ((shell, argv0, name, sig), (from, got, hit)) in TRIES.iter().zip(&seen) {
+        let want = format!("daemon pid {pid}, signal {sig}");
+        let recorded = || -> Result<Event> {
+            let root = entity(&exec_by_pid(ctx, *from, argv0)?)?;
+            ctx.wait_event(
+                |e| {
+                    in_chain(e, &root)
+                        && effective(e) == Some(Effective::Denied)
+                        && self_info(e).is_some_and(|i| {
+                            i.hook == "file_send_sigiotask" && i.target == want && !i.record_only
+                        })
+                },
+                EV,
+            )
+        };
+        let record = recorded().map(|e| show(&e));
+        println!("case {shell} {name}: helper {got}, signal arrived {hit:?}, record {record:?}");
+        if got != "ok" || hit.is_some() || record.is_err() {
+            failed.push(format!("{shell} {name}: {hit:?}"));
+        }
+    }
+    println!("the child {pid} of {daemon}: started at {since:?}, after the tries {still:?}");
+    if since.is_none() || (since != still && seen.iter().all(|(.., hit)| hit.is_none())) {
+        failed.push("INVALID: the child had ended before the last try".into());
+    }
+    ensure!(failed.is_empty(), "cases failed: {failed:#?}");
+    Ok(())
 }
 
 /// The start time of `pid` when it is a child of `parent` that has not ended.
@@ -702,19 +1041,23 @@ pub(super) fn guarded_as_the_daemon(
     daemon: u32,
     child: &dyn Fn() -> Result<u32>,
 ) -> Result<()> {
-    const CASES: [(&str, &str, &str); 4] = [
+    const CASES: [(&str, &str, &str); 7] = [
         ("read mem", "EACCES", "ptrace_access_check"),
         ("write_open mem", "EPERM", "proc_file_open"),
         ("read environ", "EPERM", "proc_file_open"),
-        ("kill", "EPERM", "task_kill"),
+        // Decades of CPU time.
+        ("cpu-limit PID 1000000000", "EPERM", "task_setrlimit"),
+        ("open-files PID -1", "EPERM", "task_setrlimit"),
+        ("open-files PID +1", "EPERM", "task_setrlimit"),
+        ("kill TERM PID", "EPERM", "task_kill"),
     ];
     let tries = |shell: &str, pid: u32| -> Result<Vec<(u32, String)>> {
         let one = |(what, ..): &(&str, _, _)| match what.split_once(' ') {
-            Some((op, file)) => {
+            Some((op, file)) if !file.contains("PID") => {
                 let (from, code) = fsop_abs(shell, op, &format!("/proc/{pid}/{file}"), "")?;
                 Ok((from, errno_word(code)))
             }
-            None => helper_in(shell, &format!("kill TERM {pid}")),
+            _ => helper_in(shell, &what.replace("PID", &pid.to_string())),
         };
         CASES.iter().map(one).collect()
     };
@@ -725,7 +1068,10 @@ pub(super) fn guarded_as_the_daemon(
 
     let pid = child()?;
     let since = child_since(pid, daemon);
+    let limits = || fs::read_to_string(format!("/proc/{pid}/limits"));
+    let before = limits()?;
     let by_agent = tries(AGENT, pid)?;
+    let same = limits().is_ok_and(|after| after == before);
     let still = child_since(pid, daemon);
     let by_shell = tries("/bin/sh", pid)?;
 
@@ -753,6 +1099,8 @@ pub(super) fn guarded_as_the_daemon(
             check("the record of the agent", what, &record, "names the child");
         }
     }
+    let limits = if same { "as before" } else { "changed" };
+    check("agent on the child", "its limits", limits, "as before");
     for ((what, ..), (_, got)) in CASES.iter().zip(&on_other?) {
         check("agent on another", what, got, "ok");
     }

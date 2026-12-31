@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
 use trueroot_common::{FimWatch, InodeKey, fim_watch};
 
 use crate::fim::hasher;
@@ -16,7 +17,7 @@ use crate::fim::scan::PathIndex;
 use crate::fim::watch::Expanded;
 
 /// Which of the two watch maps.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Which {
     Inode,
     Dir,
@@ -88,6 +89,11 @@ impl FimMaps {
         let inodes = held(Which::Inode);
         let dirs = held(Which::Dir);
         Self { io, inodes, dirs }
+    }
+
+    /// The maps, for a worker in a process of its own.
+    pub(super) fn into_io(self) -> Box<dyn WatchMapIo> {
+        self.io
     }
 
     /// The loaded object's watch maps, and `CONFIG` opened again from its

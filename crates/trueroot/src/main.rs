@@ -136,6 +136,11 @@ enum Cmd {
         #[cfg(feature = "vm-tests")]
         #[arg(long, hide = true, default_value_t = 0)]
         test_hang_main_loop_after_s: u64,
+        /// VM tests only: the daemon waits this long before it attaches each
+        /// program of the core and lsm groups.
+        #[cfg(feature = "vm-tests")]
+        #[arg(long, hide = true, default_value_t = 0)]
+        test_slow_attach_ms: u64,
         /// VM tests only: exec and exit records are swallowed in the decoder,
         /// no loss counted, standing in for kernel-side blinding (item 8 D).
         #[cfg(feature = "vm-tests")]
@@ -1007,6 +1012,7 @@ fn main() -> ExitCode {
             test_pause_consumer_ms,
             test_pause_decoder_ms,
             test_hang_main_loop_after_s,
+            test_slow_attach_ms,
             test_blind_exec,
             test_no_fork_program,
             test_no_exec_program,
@@ -1028,6 +1034,7 @@ fn main() -> ExitCode {
                 pause_consumer_ms: test_pause_consumer_ms,
                 pause_decoder_ms: test_pause_decoder_ms,
                 hang_main_loop_after_s: test_hang_main_loop_after_s,
+                slow_attach_ms: test_slow_attach_ms,
                 blind_exec: test_blind_exec,
                 no_fork_program: test_no_fork_program,
                 no_exec_program: test_no_exec_program,

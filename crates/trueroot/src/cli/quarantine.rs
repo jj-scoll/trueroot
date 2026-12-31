@@ -9,6 +9,7 @@ use std::io;
 use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::Path;
+use std::process::Command;
 
 use jiff::Timestamp;
 use sha2::{Digest, Sha256};
@@ -216,7 +217,7 @@ pub fn add(cfg: &Config, path: &Path) -> u8 {
         rule_ref: 0,
         rules_epoch: 0,
         chain: &[],
-        never: &Never::here(daemon_pid(cfg)),
+        never: &Never::here(Path::new("/proc"), daemon_pid(cfg)),
         // Refused above; the daemon's own check is for scans.
         own: None,
         operator: true,
@@ -274,7 +275,7 @@ fn rescan(cfg: &Config, fd: BorrowedFd) -> Result<bool, String> {
         (euid(), unsafe { libc::getegid() })
     };
     let mut link = spawn_worker(
-        Path::new("/proc/self/exe"),
+        Command::new("/proc/self/exe"),
         uid,
         gid,
         &cfg.sigs_dir(),

@@ -21,6 +21,8 @@ use trueroot_common::InodeKey;
 use trueroot_common::fsid::Mounts;
 use trueroot_events::{EntityId, EventId, ecs::Rule};
 
+use super::files;
+
 /// What the store keeps beside each payload. `uid`, `gid`, `mode`,
 /// `mtime_ns`, `size`, `nlink` and `sha256` are filled by
 /// [`QuarantineStore::put`] from the descriptor it copies, whatever the
@@ -167,6 +169,8 @@ pub struct QuarantineStore {
     dir: PathBuf,
     key: [u8; KEY_LEN],
     max_bytes: u64,
+    /// See [`Self::by_helper`].
+    by_helper: bool,
 }
 
 const KEY_LEN: usize = 32;
@@ -199,7 +203,25 @@ impl QuarantineStore {
             dir: dir.to_path_buf(),
             key,
             max_bytes,
+            by_helper: false,
         })
+    }
+
+    /// For the daemon, which must not wait for the user whose file or directory
+    /// it is: a helper process reads the file and removes the name ([`files`]).
+    pub fn by_helper(self) -> Self {
+        Self {
+            by_helper: true,
+            ..self
+        }
+    }
+
+    /// [`remove_name`].
+    pub(super) fn remove_name(&self, path: &Path, want: InodeKey) -> Result<(), RemoveError> {
+        match self.by_helper {
+            true => files::remove_name(path, want),
+            false => remove_name(path, want),
+        }
     }
 
     fn bin(&self, id: &str) -> PathBuf {
@@ -250,24 +272,22 @@ impl QuarantineStore {
     ) -> io::Result<()> {
         let mut out = create_new(bin_tmp, 0o400)?;
         let mut hasher = Sha256::new();
-        let mut buf = vec![0u8; CHUNK];
         let mut at = 0u64;
-        loop {
-            let n = match src.read_at(&mut buf, at) {
-                Ok(0) => break,
-                Ok(n) => n,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e),
-            };
-            hasher.update(&buf[..n]);
-            xor(&self.key, at, &mut buf[..n]);
-            out.write_all(&buf[..n])?;
-            at += n as u64;
+        let read = match self.by_helper {
+            true => files::read,
+            false => files::read_here,
+        };
+        read(src.as_fd(), u64::MAX, &mut |part| {
+            hasher.update(&*part);
+            xor(&self.key, at, part);
+            out.write_all(part)?;
+            at += part.len() as u64;
             if at > self.max_bytes {
                 // The file grew past the cap while it was being copied.
                 return Err(io::Error::from(io::ErrorKind::QuotaExceeded));
             }
-        }
+            Ok(())
+        })?;
         out.sync_all()?;
         sc.id = id.to_owned();
         sc.uid = md.uid();
@@ -400,6 +420,16 @@ impl QuarantineStore {
 /// renamed back and the result is [`RemoveError::Swapped`]. Other hard
 /// links to the file are left alone.
 pub fn remove_name(path: &Path, want: InodeKey) -> Result<(), RemoveError> {
+    remove_name_on(path, want, &Mounts::read()?)
+}
+
+/// [`remove_name`] with the mount table of before: once the name is changed,
+/// nothing here should have to wait.
+pub(super) fn remove_name_on(
+    path: &Path,
+    want: InodeKey,
+    mounts: &Mounts,
+) -> Result<(), RemoveError> {
     let (dir, name) = split(path)?;
     let dfd = open_dir(dir)?;
     let tmp = hidden_name("trueroot-q")?;
@@ -408,7 +438,7 @@ pub fn remove_name(path: &Path, want: InodeKey) -> Result<(), RemoveError> {
         Some(libc::EPERM) => RemoveError::Immutable,
         _ => RemoveError::Io(e),
     })?;
-    let key = statx_at(&dfd, &tmp).and_then(|stx| Mounts::read()?.key(&stx));
+    let key = statx_at(&dfd, &tmp).and_then(|stx| mounts.key(&stx));
     if matches!(key, Ok(k) if k == want) {
         unlink_at(&dfd, &tmp)?;
         sync_dir(dir)?;

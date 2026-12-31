@@ -681,7 +681,10 @@ static PROC: OnceLock<&Procfs> = OnceLock::new();
 
 pub fn use_own_procfs() {
     match Procfs::own() {
-        Ok(proc) => drop(PROC.set(proc)),
+        Ok(proc) => {
+            let _ = PROC.set(proc);
+            trueroot_common::fsid::read_proc_from(proc.root());
+        }
         Err(e) => log::warn!("opening /proc: {e}"),
     }
 }
@@ -918,7 +921,7 @@ fn pinned_pid(pins: &PinLayout) -> Option<u32> {
 }
 
 /// A slot of a pinned array of `u64`, unless it is 0.
-fn pinned_slot(pins: &PinLayout, map: &str, slot: u32) -> Option<u64> {
+pub(crate) fn pinned_slot(pins: &PinLayout, map: &str, slot: u32) -> Option<u64> {
     let map = Map::Array(MapData::from_pin(pins.maps().join(map)).ok()?);
     let slots: Array<MapData, u64> = Array::try_from(map).ok()?;
     slots.get(&slot, 0).ok().filter(|&v| v != 0)
@@ -929,6 +932,13 @@ fn pinned_slot(pins: &PinLayout, map: &str, slot: u32) -> Option<u64> {
 /// which a freeze could be hidden.
 fn in_cgroup_v2(slot: impl Fn(&str, u32) -> Option<u64>) -> bool {
     slot(maps::DAEMON_CGROUP, 0).is_some()
+}
+
+/// When the daemon that wrote the pid file started, in `CLOCK_BOOTTIME` ns;
+/// `None` without a pid file that says so.
+pub(crate) fn daemon_started_ns(pid_path: &Path) -> Option<u64> {
+    let ns = Daemon::open(pid_path)?.started_ns();
+    (ns > 0).then_some(ns)
 }
 
 /// True when the pid file names a live process that is the one that wrote

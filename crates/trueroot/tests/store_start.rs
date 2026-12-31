@@ -690,6 +690,156 @@ fn a_day_that_cannot_be_deleted_stops_nothing() {
     assert!(errors > 0, "the failure is not counted");
 }
 
+/// No other day makes the room that is taken by what stays: the good days are
+/// kept, older or newer, until what is in the way can go.
+#[test]
+fn a_day_that_stays_and_leaves_no_room_costs_no_other_day() {
+    const MIB: usize = 1 << 20;
+    let good = ["2026-11-27", "2026-11-29"].map(|day| format!("events-{day}.db"));
+    for (stay, size) in [
+        (&["events-2026-11-26.db"][..], 5),
+        (&["events-2026-11-28.db"], 5),
+        (&["events-2026-11-30.db"], 5),
+        (&["events-2026-11-30.db.corrupt-1"], 5),
+        // Each of them alone would leave room.
+        (&["events-2026-11-25.db", "events-2026-11-26.db"], 3),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let at = |name: &str| tmp.path().join(name);
+        for name in &good {
+            fs::write(at(name), vec![0; MIB / 4]).unwrap();
+        }
+        // Root can delete any file, but not a folder this way.
+        for name in stay {
+            fs::write(at(name), vec![0; size * MIB]).unwrap();
+            fs::create_dir(at(&format!("{name}-wal"))).unwrap();
+        }
+        let clock = clock();
+        let store = Store::start(store_config(tmp.path(), 4 << 20), clock.clone()).unwrap();
+        assert!(!stores(&store, &clock, 1), "{stay:?}: the test's own check");
+        let mut alert = exec(&clock, 3);
+        alert.event.action = "signature_match".into();
+        let id = alert.event.id;
+        store.handle().submit(alert);
+        store.flush();
+        assert!(store.get_event(&id).is_none(), "{stay:?}");
+        assert_eq!(store.handle().dropped_alerts(), 1, "{stay:?}");
+        let deleted = store.retention_sweep().unwrap();
+        assert!(deleted.is_empty(), "{stay:?}: {deleted:?}");
+        assert!(good.iter().all(|f| at(f).exists()), "{stay:?}");
+        for name in stay {
+            fs::remove_dir(at(&format!("{name}-wal"))).unwrap();
+        }
+        store.retention_sweep().unwrap();
+        assert!(good.iter().all(|f| at(f).exists()), "{stay:?}, deleted");
+        assert!(stores(&store, &clock, 2), "{stay:?}");
+    }
+}
+
+/// Two small older days, and a file of today of some MiB, whose size is
+/// returned with them.
+fn a_large_today(dir: &Path, clock: &Arc<FakeClock>) -> ([PathBuf; 2], u64) {
+    let store = Store::start(store_config(dir, 1 << 30), clock.clone()).unwrap();
+    for _ in 0..3 {
+        for n in 0..500 {
+            store.handle().submit(big(clock, n, 2000));
+        }
+        store.flush();
+    }
+    drop(store);
+    let good = ["2026-11-27", "2026-11-29"].map(|day| dir.join(format!("events-{day}.db")));
+    for day in &good {
+        fs::write(day, vec![0; 1 << 18]).unwrap();
+    }
+    (good, fs::metadata(dir.join(DAY)).unwrap().len())
+}
+
+/// Today's file is over the limit by itself after the limit was lowered. It
+/// stays until the day ends, and no other day makes room beside it. Then it is
+/// the one that goes.
+#[test]
+fn a_file_of_today_over_the_limit_costs_no_other_day() {
+    let tmp = tempfile::tempdir().unwrap();
+    let clock = clock();
+    let (good, size) = a_large_today(tmp.path(), &clock);
+    let max = 2 << 20;
+    assert!(size > max, "the test's own check: {size}");
+    let store = Store::start(store_config(tmp.path(), max), clock.clone()).unwrap();
+    assert!(!stores(&store, &clock, 1), "the test's own check");
+    // Alerts take the room of today's telemetry.
+    let mut alert = exec(&clock, 3);
+    alert.event.action = "signature_match".into();
+    let id = alert.event.id;
+    store.handle().submit(alert);
+    store.flush();
+    assert!(store.get_event(&id).is_some());
+    let deleted = store.retention_sweep().unwrap();
+    assert!(deleted.is_empty(), "{deleted:?}");
+    assert!(good.iter().all(|day| day.exists()));
+
+    clock.advance(Duration::from_secs(24 * 3600));
+    assert_eq!(store.retention_sweep().unwrap(), [tmp.path().join(DAY)]);
+    assert!(good.iter().all(|day| day.exists()));
+    assert!(stores(&store, &clock, 2));
+}
+
+/// Older days that are over the limit without it go, the oldest first, until
+/// the rest is below the size at which telemetry stops.
+#[test]
+fn a_file_of_today_over_the_limit_keeps_the_older_days_that_fit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let clock = clock();
+    let (good, size) = a_large_today(tmp.path(), &clock);
+    let max = 2 << 20;
+    assert!(size > max, "the test's own check: {size}");
+    // With the two of `good` 9/8 of the limit, and 5/8 without the oldest.
+    let [oldest, newer] = [("2026-11-26", 1 << 20), ("2026-11-28", 3 << 18)].map(|(day, bytes)| {
+        let path = tmp.path().join(format!("events-{day}.db"));
+        fs::write(&path, vec![0; bytes]).unwrap();
+        path
+    });
+    let store = Store::start(store_config(tmp.path(), max), clock.clone()).unwrap();
+    store.retention_sweep().unwrap();
+    assert!(!oldest.exists(), "the older days are over the limit");
+    assert!(newer.exists() && good.iter().all(|day| day.exists()));
+}
+
+/// Telemetry that has stopped resumes at three quarters of the limit, and the
+/// older days have to be below that too.
+#[test]
+fn a_file_of_today_over_the_limit_keeps_less_once_telemetry_has_stopped() {
+    let tmp = tempfile::tempdir().unwrap();
+    let clock = clock();
+    let (good, size) = a_large_today(tmp.path(), &clock);
+    let max = 2 << 20;
+    assert!(size > max, "the test's own check: {size}");
+    // With the two of `good` 13/16 of the limit.
+    let oldest = tmp.path().join("events-2026-11-26.db");
+    fs::write(&oldest, vec![0; 9 << 17]).unwrap();
+    let store = Store::start(store_config(tmp.path(), max), clock.clone()).unwrap();
+    assert!(store.retention_sweep().unwrap().is_empty());
+    assert!(!stores(&store, &clock, 1), "telemetry has stopped");
+    assert_eq!(store.retention_sweep().unwrap(), [oldest]);
+    assert!(good.iter().all(|day| day.exists()));
+}
+
+/// One that leaves room below the limit costs them: the limit is kept where it
+/// can be.
+#[test]
+fn a_file_of_today_within_the_limit_still_costs_the_older_days() {
+    let tmp = tempfile::tempdir().unwrap();
+    let clock = clock();
+    let (good, size) = a_large_today(tmp.path(), &clock);
+    // Between where telemetry stops, 7/8 of it, and the limit.
+    let max = size + size / 16;
+    let store = Store::start(store_config(tmp.path(), max), clock.clone()).unwrap();
+    store.retention_sweep().unwrap();
+    assert!(!good[0].exists());
+    let files = fs::read_dir(tmp.path()).unwrap();
+    let all: u64 = files.map(|f| f.unwrap().metadata().unwrap().len()).sum();
+    assert!(all < max, "{all} bytes with a limit of {max}");
+}
+
 /// The same for the files that are deleted for their age.
 #[test]
 fn an_expired_day_that_cannot_be_deleted_stops_nothing() {

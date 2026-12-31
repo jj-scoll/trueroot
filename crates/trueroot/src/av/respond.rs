@@ -17,9 +17,7 @@ use trueroot_events::{EntityId, Rule};
 use crate::av::cache::Cookie;
 use crate::av::holders::{KillOutcome, Never};
 use crate::av::kernel::DenyMap;
-use crate::av::quarantine::{
-    AllowList, KnownBad, QuarantineStore, RemoveError, Sidecar, remove_name,
-};
+use crate::av::quarantine::{AllowList, KnownBad, QuarantineStore, RemoveError, Sidecar};
 use crate::config::{AvMode, Config};
 
 /// FNV-1a (32-bit) of `"<namespace>.<identifier>"`, with 0 mapped to 1:
@@ -90,8 +88,12 @@ pub struct Outcome {
     pub holders_remaining: u32,
     pub quarantine_id: Option<String>,
     pub quarantine_error: Option<String>,
-    /// Adds 1 to `scanner.quarantine.failed`.
+    /// Not all of it is done, or that is not known. Adds 1 to
+    /// `scanner.quarantine.failed`, or to `unsettled` there.
     pub failed: bool,
+    /// `failed` only because the last search for holders did not settle: the
+    /// file is quarantined, and no process is known to be left.
+    pub unsettled: bool,
 }
 
 impl Outcome {
@@ -104,6 +106,7 @@ impl Outcome {
             quarantine_id: None,
             quarantine_error: None,
             failed: false,
+            unsettled: false,
         }
     }
 }
@@ -119,7 +122,7 @@ pub fn respond(
     bad: &mut KnownBad,
 ) -> Outcome {
     respond_with(m, cfg, deny, q, allow, bad, &mut |key, never| {
-        crate::av::holders::kill_holders(m.scan_fd, key, never, 5)
+        crate::av::holders::kill_holders(Path::new("/proc"), m.scan_fd, key, never, 5)
     })
 }
 
@@ -196,6 +199,7 @@ pub fn respond_with(
     //    the file may still run.
     let killed = kill(m.key, m.never);
     let mut undecided = killed.undecided;
+    let known = !killed.unsettled;
     let mut out = Outcome {
         killed_pids: killed.killed,
         holders_remaining: count(&killed.remaining),
@@ -219,7 +223,7 @@ pub fn respond_with(
     };
     out.quarantine_id = Some(id);
     // 7. The name.
-    let removed = remove_name(m.path, m.key);
+    let removed = q.remove_name(m.path, m.key);
     // The file as it is now: the names it has left and the change time
     // the removal gave it. Read from the scanned descriptor, so it is this
     // file's own count and not the one a stored item of the same path and
@@ -248,11 +252,25 @@ pub fn respond_with(
     //    table, `trueroot quarantine add`). The entry is made to match first,
     //    for the file's other names. What the first search left is found
     //    again if it still holds the file, so this answer replaces that one.
+    //    But one that was signalled and is not found again was killed. A
+    //    search that did not settle may not have come to it: then what the
+    //    first one knew stands.
     let refreshed = refresh_entry(m, deny, &now);
     let again = kill(m.key, m.never);
+    let new = |pid: &u32| !again.killed.contains(pid) && !again.remaining.contains(pid);
+    let mut left = again.remaining.clone();
+    let mut first = None;
+    if again.unsettled {
+        left.extend(killed.remaining.into_iter().filter(new));
+        first = undecided.filter(|_| known);
+    } else {
+        out.killed_pids
+            .extend(killed.signalled.into_iter().filter(new));
+    }
     out.killed_pids.extend(again.killed);
-    out.holders_remaining = count(&again.remaining);
-    undecided = again.undecided;
+    out.holders_remaining = count(&left);
+    let unsettled = again.unsettled && first.is_none();
+    undecided = joined([first, again.undecided]);
     // 9. Done.
     known_bad_remove(bad, m.path);
     let held = out.holders_remaining > 0 || undecided.is_some();
@@ -265,6 +283,7 @@ pub fn respond_with(
     } else if let Err(e) = deny.remove(m.key) {
         log::warn!("av: removing the deny entry of {}: {e}", m.path.display());
     }
+    out.unsettled = unsettled && out.holders_remaining == 0 && deny_error.is_none();
     out.quarantine_error = joined([deny_error, undecided]);
     out.failed = held || out.quarantine_error.is_some();
     out
@@ -305,8 +324,8 @@ fn write_entry(m: &MatchCtx, deny: &mut dyn DenyMap, cookie: Cookie) -> Result<(
 /// Writes `m`'s deny entry again with the change time its inode has `now`.
 ///
 /// The kernel matches an entry on the change time and size it holds, and
-/// taking a name away ([`remove_name`] renames, then unlinks) moves the
-/// inode's change time. An entry that stays after that (other hard links,
+/// taking a name away ([`crate::av::quarantine::remove_name`] renames, then
+/// unlinks) moves the inode's change time. An entry that stays after that (other hard links,
 /// a holder that would not die, a removal that failed part-way) would be
 /// in the table and match nothing, so it is written again. Between the
 /// removal and this write the file's other names pass the hook. An error

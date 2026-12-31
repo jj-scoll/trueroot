@@ -826,18 +826,38 @@ mod tests {
     /// Whatever scenario comes next in the process binds the same address.
     #[test]
     fn a_dropped_slow_resolver_frees_its_address() {
-        // An address no other test uses, so that none takes the port.
-        let free = UdpSocket::bind("127.7.7.7:0").unwrap();
-        let addr = free.local_addr().unwrap().to_string();
-        drop(free);
-        let r = slow_resolver(&addr, Duration::from_millis(20)).unwrap();
-        let s = UdpSocket::bind("127.0.0.1:0").unwrap();
-        s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-        s.send_to(&dns_query(7, "a.test"), &addr).unwrap();
-        s.recv(&mut [0u8; 512]).expect("no reply");
-        // One more, whose answer is still due when the guard goes.
-        s.send_to(&dns_query(7, "b.test"), &addr).unwrap();
-        drop(r);
-        UdpSocket::bind(&addr).expect("the address is still taken");
+        let run = std::thread::spawn(|| {
+            // Other tests start programs meanwhile. Such a child has a copy of
+            // every descriptor until its exec, and one that has a copy of the
+            // resolver's socket holds the address, whatever the guard does.
+            // So this thread and those it starts get a table of their own.
+            // SAFETY: no pointer is passed, and what it closes are the copies
+            // in the new table, which nothing here uses.
+            let r = unsafe {
+                libc::syscall(
+                    libc::SYS_close_range,
+                    3,
+                    libc::c_uint::MAX,
+                    libc::CLOSE_RANGE_UNSHARE,
+                )
+            };
+            assert_eq!(r, 0, "close_range: {}", std::io::Error::last_os_error());
+            // An address no other test uses, so that none takes the port.
+            let free = UdpSocket::bind("127.7.7.7:0").unwrap();
+            let addr = free.local_addr().unwrap().to_string();
+            drop(free);
+            let r = slow_resolver(&addr, Duration::from_millis(20)).unwrap();
+            let s = UdpSocket::bind("127.0.0.1:0").unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            s.send_to(&dns_query(7, "a.test"), &addr).unwrap();
+            s.recv(&mut [0u8; 512]).expect("no reply");
+            // One more, whose answer is still due when the guard goes.
+            s.send_to(&dns_query(7, "b.test"), &addr).unwrap();
+            drop(r);
+            UdpSocket::bind(&addr).expect("the address is still taken");
+        });
+        if let Err(e) = run.join() {
+            std::panic::resume_unwind(e);
+        }
     }
 }

@@ -8,7 +8,6 @@ use std::io::{self, Read, Seek};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::FileExt;
 use std::os::unix::process::CommandExt;
-use std::path::Path;
 use std::process::{Child, Command, ExitCode, Stdio};
 use std::time::{Duration, Instant};
 
@@ -30,21 +29,10 @@ const MAX_RULES: u32 = 1_000_000;
 #[cfg(feature = "test-hooks")]
 pub const TEST_OPEN_ID: u64 = u64::MAX;
 
-/// Gives up what the unit's `OOMScoreAdjust=` does for the daemon, and what each
-/// of its children inherits: a worker holds what strangers wrote, and a lost
-/// one is replaced. Best effort.
-///
-/// For the child to do itself, before anything else, and not between fork and
-/// exec: every user can make a lookup under `/proc/self` wait as long as they
-/// like, and until the exec the daemon waits with the child.
-pub fn share_oom_risk() {
-    let _ = std::fs::write("/proc/self/oom_score_adj", "0");
-}
-
 /// Runs the worker on `sock_fd`. Exit 0 when the daemon closes the socket,
-/// 1 after a `Fatal`.
+/// 1 after a `Fatal`. Looks nothing up in `/proc`, where a lookup can take
+/// long.
 pub fn run(sock_fd: RawFd, uid: u32, gid: u32) -> ExitCode {
-    share_oom_risk();
     // SAFETY: F_GETFD only reads the descriptor table.
     if unsafe { libc::fcntl(sock_fd, libc::F_GETFD) } < 0 {
         eprintln!("trueroot: scan-worker is started by the daemon");
@@ -53,7 +41,11 @@ pub fn run(sock_fd: RawFd, uid: u32, gid: u32) -> ExitCode {
     // SAFETY: the daemon started this process with the socket on `sock_fd`
     // (checked open above) and nothing else here owns it.
     let sock = unsafe { OwnedFd::from_raw_fd(sock_fd) };
-    match serve(sock.as_fd(), uid, gid) {
+    // Started in the daemon's own procfs (`Procfs::command`).
+    let served = std::env::set_current_dir("/")
+        .map_err(|e| format!("leaving the directory it was started in: {e}"))
+        .and_then(|()| serve(sock.as_fd(), uid, gid));
+    match served {
         Ok(()) => ExitCode::SUCCESS,
         Err(reason) => {
             let _ = proto::send(sock.as_fd(), &FromWorker::Fatal { reason }.encode(), &[]);
@@ -205,9 +197,8 @@ fn scan_fd(
 // ---------------------------------------------------------------------------
 // The daemon's side.
 
-/// Starts `exe scan-worker`, see [`spawn_with_socket`].
-pub fn spawn(exe: &Path, uid: u32, gid: u32) -> io::Result<(Child, OwnedFd)> {
-    let mut cmd = Command::new(exe);
+/// Starts `cmd scan-worker`, see [`spawn_with_socket`]. `cmd` is this program.
+pub fn spawn(mut cmd: Command, uid: u32, gid: u32) -> io::Result<(Child, OwnedFd)> {
     cmd.arg("scan-worker")
         .arg("--uid")
         .arg(uid.to_string())

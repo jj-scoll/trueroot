@@ -1,7 +1,7 @@
 use core::mem::{align_of, size_of};
 use trueroot_common::{
     DirClass, EventHeader, FLAG_MAX, FlagKey, GuardTest, InodeKey, IsoAllowKey, IsolationState,
-    IterTaskRec, LaunchCfg, NameKey, RawExec, RawFork, RawLaunchGuard, RawPolicyMatch,
+    IterTaskRec, LaunchCfg, NameKey, RawExec, RawExecTags, RawFork, RawLaunchGuard, RawPolicyMatch,
     RawSelfProtection, RuleEntry, RuleSet, SelfId, SessionMark, SessionRef, TaskLineage, tags,
 };
 
@@ -151,6 +151,8 @@ fn layouts_are_pinned() {
     assert_eq!(core::mem::offset_of!(RawExec, loginuid), 1184);
     assert_eq!(core::mem::offset_of!(RawExec, sessionid), 1188);
     assert_eq!(size_of::<RawFork>(), 112);
+    // Told from a `RawFork` by its length alone.
+    assert_eq!(size_of::<RawExecTags>(), 128);
     assert_eq!(align_of::<EventHeader>(), 8);
 
     // W1. `RawPolicyMatch` was 408 bytes before it gained `hook`, a pad
@@ -365,9 +367,10 @@ fn w1_constants_are_pinned() {
             self_hook::KERNEL_MODULE_REQUEST,
             self_hook::FILE_SEND_SIGIOTASK,
             self_hook::CGROUP_FILE_OPEN,
-            self_hook::CGROUP_ATTACH_TASK
+            self_hook::CGROUP_ATTACH_TASK,
+            self_hook::TASK_SETRLIMIT
         ],
-        [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+        [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
     );
     assert_eq!(self_hook::NAMES[0], "task_kill");
     assert_eq!(self_hook::NAMES[5], "kernel_read_file");
@@ -382,10 +385,11 @@ fn w1_constants_are_pinned() {
             "kernel_module_request",
             "file_send_sigiotask",
             "cgroup_file_open",
-            "cgroup_attach_task"
+            "cgroup_attach_task",
+            "task_setrlimit"
         ]
     );
-    assert_eq!(self_hook::NAMES.len(), 15);
+    assert_eq!(self_hook::NAMES.len(), 16);
     use trueroot_common::{DAEMON_CGROUP_LEVELS, self_cgroup, self_proc};
     assert_eq!(DAEMON_CGROUP_LEVELS, 8);
     // By their first 15 bytes, as the kernel side reads a name.

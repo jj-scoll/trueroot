@@ -112,32 +112,48 @@ impl Drop for Page {
 
 /// Whether the page at `addr` of `theirs` is the page at `offset` of `file`;
 /// `None` when it is no longer a page of any file.
-fn is_page_of(theirs: &Memory, addr: u64, file: &File, offset: u64) -> io::Result<Option<bool>> {
+/// `me` is this process's folder.
+fn is_page_of(
+    me: &Path,
+    theirs: &Memory,
+    addr: u64,
+    file: &File,
+    offset: u64,
+) -> io::Result<Option<bool>> {
     if theirs.frame(addr)?.is_none() {
         return Ok(None);
     }
-    let me = Memory::open(Path::new("/proc/self"))?;
+    let me = Memory::open(me)?;
     let page = Page::map(file, offset)?;
-    // The kernel can move a page between two looks.
+    one_frame(|| theirs.frame(addr), || me.frame(page.addr())).map(Some)
+}
+
+/// Whether two pages are in one frame. The kernel can move a page between two
+/// looks, and put the other one in its place.
+fn one_frame(
+    mut theirs: impl FnMut() -> io::Result<Option<u64>>,
+    mut ours: impl FnMut() -> io::Result<Option<u64>>,
+) -> io::Result<bool> {
     for _ in 0..3 {
-        let before = theirs.frame(addr)?;
-        let ours = me.frame(page.addr())?;
-        if before.is_some() && before == ours && theirs.frame(addr)? == before {
-            return Ok(Some(true));
+        let before = theirs()?;
+        let ours = ours()?;
+        if before.is_some() && before == ours && theirs()? == before {
+            return Ok(true);
         }
     }
-    Ok(Some(false))
+    Ok(false)
 }
 
 /// Whether `a` and `b`, neither of them empty, are open on one file.
-pub fn one_file(a: &File, b: &File) -> io::Result<bool> {
-    let me = Memory::open(Path::new("/proc/self"))?;
+pub fn one_file(proc_root: &Path, a: &File, b: &File) -> io::Result<bool> {
+    let me = proc_root.join("self");
     let page = Page::map(a, 0)?;
-    Ok(is_page_of(&me, page.addr(), b, 0)? == Some(true))
+    Ok(is_page_of(&me, &Memory::open(&me)?, page.addr(), b, 0)? == Some(true))
 }
 
-/// Whether process `dir` has the content of `file` at `start..end`, where it
-/// mapped a file from `offset` on. `size` is that of `file`.
+/// Whether process `dir`, a folder under `/proc`, has the content of `file` at
+/// `start..end`, where it mapped a file from `offset` on. `size` is that of
+/// `file`.
 pub fn maps_file(
     dir: &Path,
     (start, end): (u64, u64),
@@ -146,9 +162,10 @@ pub fn maps_file(
     size: u64,
 ) -> io::Result<bool> {
     let theirs = Memory::open(dir)?;
+    let me = dir.with_file_name("self");
     let end = end.min(start.saturating_add(size.saturating_sub(offset)));
     for addr in (start..end).step_by(page_size() as usize).take(PAGES) {
-        if let Some(same) = is_page_of(&theirs, addr, file, offset + (addr - start))? {
+        if let Some(same) = is_page_of(&me, &theirs, addr, file, offset + (addr - start))? {
             return Ok(same);
         }
     }
@@ -171,6 +188,63 @@ mod tests {
         assert_eq!(read(PRESENT | OF_A_FILE), Err(hidden));
     }
 
+    /// Two pages: theirs leaves its frame, and ours is put there.
+    #[test]
+    fn a_page_that_moved_between_two_looks_is_not_the_same() {
+        let looks = |theirs: &[u64], ours: &[u64]| {
+            let (mut theirs, mut ours) = (theirs.iter(), ours.iter());
+            one_frame(|| Ok(theirs.next().copied()), || Ok(ours.next().copied())).unwrap()
+        };
+        assert!(looks(&[1, 1], &[1]), "the test's own check");
+        assert!(!looks(&[1, 2, 2, 2], &[1, 1, 1]));
+        // One page that both have, and that moved meanwhile.
+        assert!(looks(&[1, 2, 2], &[2, 2]));
+    }
+
+    /// Stands for a process that wrote to the first pages of what it mapped.
+    #[test]
+    fn a_page_of_its_own_does_not_decide() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = File::open("/proc/self/exe").unwrap();
+        let start = 16 * page_size();
+        let looked_at = |own: usize| {
+            let own = std::iter::repeat_n(PRESENT, 16 + own);
+            // Of a file, and hidden: the look at it ends with an error.
+            let map = own.chain(std::iter::repeat_n(PRESENT | OF_A_FILE, 100));
+            let map: Vec<u8> = map.flat_map(u64::to_ne_bytes).collect();
+            std::fs::write(dir.path().join("pagemap"), map).unwrap();
+            let end = start + 100 * page_size();
+            maps_file(dir.path(), (start, end), 0, &file, u64::MAX).map_err(|e| e.kind())
+        };
+        for own in [0, 1, PAGES - 1] {
+            assert_eq!(looked_at(own), Err(io::ErrorKind::PermissionDenied));
+        }
+        assert_eq!(looked_at(PAGES), Ok(false), "no proof");
+    }
+
+    /// A program is mapped in parts, each from an offset of its own. With root
+    /// the answer; without, that there is none.
+    #[test]
+    fn a_part_of_a_file_is_known_by_its_offset() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("parts");
+        let page = page_size();
+        std::fs::write(&path, vec![7; 3 * page as usize]).unwrap();
+        let file = File::open(&path).unwrap();
+        let part = Page::map(&file, page).unwrap();
+        let at = (part.addr(), part.addr() + page);
+        let from = |offset| {
+            maps_file(Path::new("/proc/self"), at, offset, &file, 3 * page).map_err(|e| e.kind())
+        };
+        let hidden = Err(io::ErrorKind::PermissionDenied);
+        if from(page) == hidden {
+            println!("SKIPPED: not root");
+            assert_eq!(from(0), hidden);
+        } else {
+            assert_eq!((from(page), from(0)), (Ok(true), Ok(false)));
+        }
+    }
+
     /// With root the answer; without, that there is none.
     #[test]
     fn one_file_and_a_copy_of_it() {
@@ -180,7 +254,8 @@ mod tests {
             std::fs::write(f, [7; 5000]).unwrap();
         }
         let same = |x: &Path, y: &Path| {
-            one_file(&File::open(x).unwrap(), &File::open(y).unwrap()).map_err(|e| e.kind())
+            let [x, y] = [x, y].map(|p| File::open(p).unwrap());
+            one_file(Path::new("/proc"), &x, &y).map_err(|e| e.kind())
         };
         let hidden = Err(io::ErrorKind::PermissionDenied);
         if same(&a, &a) == hidden {

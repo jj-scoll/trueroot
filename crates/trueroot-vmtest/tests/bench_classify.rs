@@ -102,6 +102,8 @@ fn omitted_fields_are_in_the_table() {
         assert!(!paths.iter().any(|p| p == path), "{path} is serialised");
         assert_eq!(class_of(path), Some(Class::Health), "{path}");
     }
+    assert!(!paths.iter().any(|p| p == "after_crash"));
+    assert_eq!(class_of("after_crash"), Some(Class::Ignore));
     // `fim` itself is omitted while file integrity is disabled.
     let off = leaves(&serde_json::to_value(Status::default()).unwrap());
     assert!(!off.iter().any(|p| p.starts_with("fim")), "{off:?}");
@@ -139,6 +141,7 @@ fn status_structs_are_destructured_exhaustively() {
         cross_hook: _,
         integrity: _,
         stuck: _,
+        after_crash: _,
     } = Status::default();
     let ResponseStatus {
         enabled: _,
@@ -222,6 +225,7 @@ fn status_structs_are_destructured_exhaustively() {
         items: _,
         bytes: _,
         failed: _,
+        unsettled: _,
     } = QuarantineStatus::default();
     let Unscanned {
         size: _,
@@ -278,6 +282,7 @@ fn status_structs_are_destructured_exhaustively() {
         egress: _,
         resolver_grade: _,
         resolvers: _,
+        unanswered: _,
         kernel: _,
         user: _,
     } = NetStatus::default();
@@ -337,6 +342,7 @@ fn status_structs_are_destructured_exhaustively() {
         last_error: _,
         rejected: _,
         untagged_entries: _,
+        unanswered: _,
         objects: _,
         class_hooks: _,
         watched: _,
@@ -589,7 +595,10 @@ fn scanner_counters_are_loss_or_ignore() {
         let path = format!("scanner.unscanned.{leaf}");
         assert_eq!(class_of(&path), Some(Class::Loss), "{path}");
     }
-    assert_eq!(class_of("scanner.quarantine.failed"), Some(Class::Loss));
+    for leaf in ["failed", "unsettled"] {
+        let path = format!("scanner.quarantine.{leaf}");
+        assert_eq!(class_of(&path), Some(Class::Loss), "{path}");
+    }
     assert_eq!(class_of("scanner.state"), Some(Class::Health));
     for path in [
         "scanner.unscanned.size",

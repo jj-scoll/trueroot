@@ -25,8 +25,11 @@ let
   # state_dir/policy/active.toml, else its compiled-in shipped policy; it
   # reads pending.toml only on SIGHUP. So the configured policy is handed
   # over after start (and on reload) with `trueroot policy apply`, which
-  # stages pending.toml, sends SIGHUP and waits for the new generation or
-  # the rejection. Skipped when the policy is already the active one.
+  # stages pending.toml, sends SIGHUP and waits until the daemon has made it
+  # active.toml or refused it. A load that takes longer than that wait goes on
+  # with pending.toml still there. Skipped when the policy is already the
+  # active one. All of it has to fit into the 90 s that systemd gives the
+  # command: 30 s here, 35 s for the check and 18 s for the daemon.
   #
   # The daemon installs its SIGHUP handler and loads its start policy
   # before it first writes status.json, so a status.json carrying $MAINPID
@@ -58,7 +61,11 @@ let
       exit 1
     fi
     if ! ${cfg.package}/bin/trueroot policy apply "$policy"; then
-      echo "services.trueroot.policy ($policy) was not applied; the daemon keeps its current policy" >&2
+      if ${pkgs.diffutils}/bin/cmp -s "$policy" ${lib.escapeShellArg "${stateDir}/policy/pending.toml"}; then
+        echo "services.trueroot.policy ($policy) is not in force yet; until it is, the daemon keeps its current policy" >&2
+      else
+        echo "services.trueroot.policy ($policy) was not applied; the daemon keeps its current policy" >&2
+      fi
       exit 1
     fi
   '';
@@ -170,6 +177,16 @@ in
         CPUWeight = 200;
       };
     };
+
+    # Memory for PID 1; the file says why. As a package, because the host can have
+    # settings of its own in systemd.units."init.scope". Those count only with
+    # overrideStrategy = "asDropin", and are ignored without a message otherwise.
+    systemd.packages = [
+      (pkgs.runCommand "trueroot-init-scope" { } ''
+        install -D -m 0644 ${../packaging/systemd/init.scope.d/10-trueroot.conf} \
+          $out/lib/systemd/system/init.scope.d/10-trueroot.conf
+      '')
+    ];
 
     systemd.services.trueroot-watchdog = {
       description = "trueroot watchdog: unpin links if the daemon is dead, resume it if it is frozen";

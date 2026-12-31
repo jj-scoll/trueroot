@@ -113,6 +113,15 @@ applies; it does not promise that the daemon starts on every kernel it covers.
 Builds target x86_64 and ARM64 (aarch64), both musl. Every VM leg runs
 x86_64: the ARM64 build has never been run in a test.
 
+## Where the daemon runs
+
+The daemon must run in the host's pid namespace. In a container or a system
+container (LXC, systemd-nspawn) it has another pid than the one the host's
+kernel knows it by, and would guard another process in its own place. It
+refuses to start there: it logs the reason and exits with status 1, before it
+writes a file or loads anything into the kernel. A container that is given the
+host's pid namespace passes this check, but no such setup is tested.
+
 ## Platforms that cannot be covered
 
 Serverless container platforms, such as AWS Fargate, cannot be covered.

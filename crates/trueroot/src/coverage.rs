@@ -35,7 +35,7 @@ use crate::loader::policy_hook_of;
 use crate::procfs::Procfs;
 use crate::resources;
 use crate::status::{EcsStatus, PolicyStatus, SigmaStatus, Status, StoreStatus};
-use crate::store::{Store, StoreConfig, StoreHandle};
+use crate::store::{Store, StoreConfig, StoreHandle, SubmitResult};
 
 /// What no v1 hook covers: credential stores (spec G3) and the gaps W1
 /// states (`docs/limitations.md`). Always reported, so the status is
@@ -150,7 +150,14 @@ pub struct Snapshot {
     /// `self_protection.state` is `partial`: tagged processes can reach some
     /// of the daemon's own BPF objects by id. Makes the status `degraded`.
     pub self_ids_short: bool,
+    /// `status.json` `after_crash`. In the first event it makes the status
+    /// `degraded`; later ones leave it out.
+    pub after_crash: bool,
 }
+
+/// What `trueroot status` and `trueroot coverage` say of `after_crash`.
+pub const AFTER_CRASH: &str = "a daemon before this one did not stop in order: events from before \
+                               the crash can be missing";
 
 /// W5 gap A: no fork closure for kill-lineage and freeze.
 pub const RESPONSE_GAP_NO_CLOSURE: &str = "kill-lineage and freeze run without fork closure";
@@ -379,6 +386,7 @@ impl CoverageTracker {
         let thawed = snapshot.response.as_ref().map_or(0, |r| r.thawed);
         let resp_due = self.last.as_ref().is_some_and(|l| l.response != response);
         let new_thaw = thawed > self.last.as_ref().map_or(0, |l| l.thawed);
+        let after_crash = snapshot.after_crash && self.last.is_none();
         let (new_drops, new_failure, due) = match &self.last {
             None => (
                 certain(&snapshot.kernel_drops) != KernelDrops::default()
@@ -492,6 +500,7 @@ impl CoverageTracker {
                 || snapshot.seed_gap
                 || snapshot.self_ids_short
                 || new_thaw
+                || after_crash
                 || snapshot.response.as_ref().is_some_and(resp_degraded),
             !permanent_gaps.is_empty() || snapshot.network.as_ref().is_some_and(net_gap),
         );
@@ -553,6 +562,7 @@ impl CoverageTracker {
                 network: snapshot.network,
                 response: snapshot.response,
                 integrity: snapshot.integrity,
+                after_crash,
             },
         ))
     }
@@ -566,7 +576,7 @@ impl CoverageTracker {
 /// failure, a failed hook, a degraded store, a scanner that is down or that
 /// newly left a file unscanned, a tamper, file integrity that is
 /// [`fim_degraded`], a cross-hook exec count that is off, not armed or shows
-/// a slow loss); `Partial` while
+/// a slow loss, the first event after a crash); `Partial` while
 /// permanent gaps exist (always, in v1); otherwise `Full`.
 pub fn derive_status(tier: &str, degraded: bool, has_gaps: bool) -> CoverageStatus {
     match tier {
@@ -813,6 +823,7 @@ pub fn snapshot_from_status(
             .reasons
             .iter()
             .any(|r| r.starts_with(crate::seed::GAP_REASON)),
+        after_crash: status.after_crash,
         tier: status.tier.clone(),
         tier_reasons,
         hooks_attached: status.hooks_attached.clone(),
@@ -920,6 +931,7 @@ pub fn snapshot_from_status(
                 u.kernel_record_drops,
                 u.unresolved,
                 s.quarantine.failed,
+                s.quarantine.unsettled,
             ]
             .into_iter()
             .fold(0, u64::saturating_add)
@@ -1053,12 +1065,13 @@ pub fn tamper_of(
 /// Owns the tracker and delivers its events to every sink: through the
 /// pipeline when there is one (ECS file and store), else straight to the
 /// store. A full pipeline queue (what an overload produces) holds the event
-/// for the next tick instead of losing it.
+/// for the next tick instead of losing it, until a later event replaces it.
 pub struct CoverageEmitter {
     tracker: CoverageTracker,
     events: Option<SyncSender<Event>>,
     store: Option<StoreHandle>,
     pending: Option<Event>,
+    crash_said: bool,
     identity: Option<Identity>,
 }
 
@@ -1073,6 +1086,7 @@ impl CoverageEmitter {
             events,
             store,
             pending: None,
+            crash_said: false,
             identity: None,
         }
     }
@@ -1089,10 +1103,24 @@ impl CoverageEmitter {
         self.pending.is_some()
     }
 
+    /// True once an event with `after_crash` is with the pipeline or the store.
+    pub fn crash_said(&self) -> bool {
+        self.crash_said
+    }
+
     pub fn tick(&mut self, snapshot: Snapshot) {
         if let Some(mut e) = self.tracker.tick(snapshot) {
             if let Some(c) = e.lineage.as_mut().and_then(|l| l.coverage.as_mut()) {
                 c.resources = Procfs::own().ok().and_then(resources::read);
+                // The tracker says each of these once, and nobody has the event
+                // that this one replaces. Its counts are in this one's.
+                if let Some(waited) = self.pending.as_ref().and_then(coverage_of) {
+                    c.after_crash |= waited.after_crash;
+                    if waited.status == CoverageStatus::Degraded && c.status != CoverageStatus::None
+                    {
+                        c.status = CoverageStatus::Degraded;
+                    }
+                }
             }
             self.pending = Some(e);
         }
@@ -1102,10 +1130,14 @@ impl CoverageEmitter {
     }
 
     /// The event back when the pipeline queue is full: retry later.
-    fn deliver(&self, e: Event) -> Option<Event> {
+    fn deliver(&mut self, e: Event) -> Option<Event> {
+        let after_crash = coverage_of(&e).is_some_and(|c| c.after_crash);
         let e = match &self.events {
             Some(tx) => match tx.try_send(e) {
-                Ok(()) => return None,
+                Ok(()) => {
+                    self.crash_said |= after_crash;
+                    return None;
+                }
                 Err(TrySendError::Full(e)) => return Some(e),
                 Err(TrySendError::Disconnected(e)) => e,
             },
@@ -1118,8 +1150,13 @@ impl CoverageEmitter {
             if let Some(i) = &self.identity {
                 i.stamp(&mut e);
             }
-            h.submit(e);
+            let taken = h.submit(e) == SubmitResult::Queued;
+            self.crash_said |= after_crash && taken;
         }
         None
     }
+}
+
+fn coverage_of(e: &Event) -> Option<&Coverage> {
+    e.lineage.as_ref()?.coverage.as_ref()
 }

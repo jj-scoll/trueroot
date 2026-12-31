@@ -19,9 +19,10 @@ use std::collections::BTreeMap;
 use std::ffi::{CStr, CString};
 use std::fs;
 use std::io::{self, Read};
-use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd};
+use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, RawFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use crate::InodeKey;
@@ -48,6 +49,59 @@ pub const BCACHEFS_SUPER_MAGIC: i64 = 0xca45_1a4e;
 /// name. Only for fields that are ASCII, never for the names themselves.
 pub fn read_lossy(path: impl AsRef<Path>) -> io::Result<String> {
     Ok(String::from_utf8_lossy(&fs::read(path)?).into_owned())
+}
+
+/// See [`read_proc_from`].
+static PROC: OnceLock<BorrowedFd<'static>> = OnceLock::new();
+
+/// Has this process read its files of `/proc` in `root`, a procfs that nobody
+/// else uses. Without it, as in every command, that is `/proc`.
+pub fn read_proc_from(root: BorrowedFd<'static>) {
+    let _ = PROC.set(root);
+}
+
+/// Where `name`, a path below `/proc`, is read.
+fn in_proc(name: &str) -> io::Result<(RawFd, CString)> {
+    Ok(match PROC.get() {
+        Some(root) => (root.as_raw_fd(), CString::new(name)?),
+        None => (libc::AT_FDCWD, CString::new(format!("/proc/{name}"))?),
+    })
+}
+
+/// The text of `name`, a path below `/proc`, as [`read_lossy`] has it.
+pub fn read_proc(name: &str) -> io::Result<String> {
+    let (dir, path) = in_proc(name)?;
+    let mut text = Vec::new();
+    open_at(dir, &path, libc::O_RDONLY)?.read_to_end(&mut text)?;
+    // Not copied when it is UTF-8: the kernel's symbols are 10 MB and more.
+    Ok(String::from_utf8(text)
+        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
+}
+
+/// Where the symlink `name`, a path below `/proc`, leads to.
+pub fn read_proc_link(name: &str) -> io::Result<PathBuf> {
+    let (dir, path) = in_proc(name)?;
+    read_link_at(dir, &path)
+}
+
+fn open_at(dir: RawFd, path: &CStr, flags: libc::c_int) -> io::Result<fs::File> {
+    // SAFETY: `path` is NUL-terminated and outlives the call.
+    let fd = unsafe { libc::openat(dir, path.as_ptr(), libc::O_CLOEXEC | flags) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `openat` returned this descriptor and nothing else owns it.
+    Ok(unsafe { fs::File::from_raw_fd(fd) })
+}
+
+fn read_link_at(dir: RawFd, path: &CStr) -> io::Result<PathBuf> {
+    let mut buf = vec![0u8; libc::PATH_MAX as usize];
+    // SAFETY: `path` is NUL-terminated, and `buf` is writable for the length
+    // given.
+    let n = unsafe { libc::readlinkat(dir, path.as_ptr(), buf.as_mut_ptr().cast(), buf.len()) };
+    let n = usize::try_from(n).map_err(|_| io::Error::last_os_error())?;
+    buf.truncate(n);
+    Ok(std::ffi::OsString::from_vec(buf).into())
 }
 
 /// The kernel's internal `dev_t` encoding (`MKDEV`): `major << 20 | minor`.
@@ -121,7 +175,7 @@ pub struct Mounts {
 impl Mounts {
     /// Reads `/proc/self/mountinfo`, see [`Mounts::of_table`].
     pub fn read() -> io::Result<Self> {
-        Self::of_table(&read_lossy("/proc/self/mountinfo")?)
+        Self::of_table(&read_proc("self/mountinfo")?)
     }
 
     /// Parses the text of `/proc/self/mountinfo`. An empty table is an
@@ -148,6 +202,11 @@ impl Mounts {
         }
     }
 
+    /// The kernel `s_dev` of the mount with this id.
+    pub fn dev(&self, mnt_id: u64) -> Option<u64> {
+        self.devs.get(&mnt_id).copied()
+    }
+
     /// The kernel `s_dev` of the mount `stx` reports (`STATX_MNT_ID`).
     pub fn kernel_dev(&self, stx: &libc::statx) -> io::Result<u64> {
         if stx.stx_mask & libc::STATX_MNT_ID == 0 {
@@ -156,7 +215,7 @@ impl Mounts {
                 "statx returned no STATX_MNT_ID (kernel older than 5.8)",
             ));
         }
-        self.devs.get(&stx.stx_mnt_id).copied().ok_or_else(|| {
+        self.dev(stx.stx_mnt_id).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::NotFound,
                 format!("mount id {} not in /proc/self/mountinfo", stx.stx_mnt_id),
@@ -216,13 +275,7 @@ impl Handle {
     fn open_at(dir: Option<&Handle>, name: &Path, flags: libc::c_int) -> io::Result<Self> {
         let c = CString::new(name.as_os_str().as_bytes())?;
         let at = dir.map_or(libc::AT_FDCWD, |d| d.file.as_raw_fd());
-        // SAFETY: `c` is NUL-terminated and outlives the call.
-        let fd = unsafe { libc::openat(at, c.as_ptr(), libc::O_PATH | libc::O_CLOEXEC | flags) };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: `openat` returned this descriptor and nothing else owns it.
-        let file = unsafe { fs::File::from_raw_fd(fd) };
+        let file = open_at(at, &c, libc::O_PATH | flags)?;
         let flags = libc::AT_EMPTY_PATH | libc::AT_STATX_SYNC_AS_STAT;
         let stx = statx_at(file.as_raw_fd(), c"", flags)?;
         Ok(Self { file, stx })
@@ -255,25 +308,18 @@ impl Handle {
 
     /// Where the object is now, without a symlink in the path.
     pub fn path(&self) -> io::Result<PathBuf> {
-        fs::read_link(format!("/proc/self/fd/{}", self.file.as_raw_fd()))
+        read_proc_link(&format!("self/fd/{}", self.file.as_raw_fd()))
     }
 
     /// The target of this symlink.
     pub fn read_link(&self) -> io::Result<PathBuf> {
-        let mut buf = vec![0u8; libc::PATH_MAX as usize];
-        // SAFETY: the name is an empty NUL-terminated string, the descriptor
-        // is open, and `buf` is writable for the length given.
-        let n = unsafe {
-            libc::readlinkat(
-                self.file.as_raw_fd(),
-                c"".as_ptr(),
-                buf.as_mut_ptr().cast(),
-                buf.len(),
-            )
-        };
-        let n = usize::try_from(n).map_err(|_| io::Error::last_os_error())?;
-        buf.truncate(n);
-        Ok(std::ffi::OsString::from_vec(buf).into())
+        read_link_at(self.file.as_raw_fd(), c"")
+    }
+}
+
+impl AsRawFd for Handle {
+    fn as_raw_fd(&self) -> RawFd {
+        self.file.as_raw_fd()
     }
 }
 

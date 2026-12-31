@@ -47,7 +47,7 @@ use trueroot_events::Tamper;
 use crate::btf;
 use crate::config::Config;
 use crate::ebpf_obj::EBPF_OBJ;
-use crate::heartbeat::Heartbeat;
+use crate::heartbeat::{self, Heartbeat, Starting};
 use crate::integrity;
 use crate::probe::{AttachKind, Tier};
 use crate::procfs::Procfs;
@@ -495,6 +495,9 @@ pub struct TestSwitches {
     /// The main loop stops for good this long after it began, and nothing
     /// else does; 0 is never.
     pub hang_main_loop_after_s: u64,
+    /// Each program of the core and `lsm` groups is attached this much later,
+    /// standing in for a host without free memory.
+    pub slow_attach_ms: u64,
     /// Exec and exit records are dropped in the decoder, uncounted.
     pub blind_exec: bool,
     /// Allocate memory until the cgroup's OOM killer ends the daemon.
@@ -853,6 +856,12 @@ const OPTIONAL_LSM: &[OptionalLsm] = &[
         "selfprot.file_send_sigiotask",
         "file_send_sigiotask",
         "trueroot_sigio",
+        &[]
+    ),
+    selfprot!(
+        "selfprot.task_setrlimit",
+        "task_setrlimit",
+        "trueroot_rlim",
         &[]
     ),
     // The control files of the daemon's cgroup, and the tracepoint that
@@ -1224,11 +1233,9 @@ fn attach_group<L>(
 /// twin where that is not attached. For a process without lineage it does
 /// nothing. It stays if `file_open` fails later and the tier becomes T1.
 ///
-/// The maps are guarded by id before anything is attached, each link as soon
-/// as it is attached, and so is each program of the core group. The program of
-/// `marks` gets its row in [`write_self_ids`], as those of the later groups
-/// do: before that the map has no room for them, and an fd of an LSM or fentry
-/// program cannot attach it a second time, as one of a tracepoint program can.
+/// The maps are guarded by id before anything is attached, and each link and
+/// its program as soon as it is attached. The programs of the later groups get
+/// their rows in [`write_self_ids`]: before that the map has no room for them.
 ///
 /// A core program that fails is the error. One of `marks` costs its hook, as in
 /// every optional group.
@@ -1243,7 +1250,13 @@ fn attach_core<K: Kernel>(
 ) -> Result<LsmOutcome<K::Link>, LoadError> {
     kernel.guard_maps(pins);
     let mut out = LsmOutcome::new(tier);
-    let mut attach = |hook: &Hook| attach_guarded(kernel, hook, program_of(hook)?);
+    let mut attach = |hook: &Hook| {
+        let program = program_of(hook)?;
+        let link = attach_guarded(kernel, hook, program)?;
+        let id = kernel.program_id(program);
+        kernel.guard_now(self_kind::PROG, format!("program {program}"), id);
+        Ok(link)
+    };
     if tier == Tier::T2 {
         attach_group(&mut out, marks, unresolved, &mut attach);
     }
@@ -1264,11 +1277,7 @@ fn attach_core<K: Kernel>(
         out.fail(name, format!("{why}: {unmarked}"));
     }
     for hook in CORE.iter().filter(|h| !skip.contains(&h.name)) {
-        let program = program_of(hook)?;
-        let link = attach_guarded(kernel, hook, program)?;
-        let id = kernel.program_id(program);
-        kernel.guard_now(self_kind::PROG, format!("program {program}"), id);
-        out.attached.push((hook.name, link));
+        out.attached.push((hook.name, attach(hook)?));
     }
     Ok(out)
 }
@@ -2141,6 +2150,39 @@ pub fn raise_memlock() -> io::Result<()> {
     Ok(())
 }
 
+/// Has the BPF library look up the kernel's version now, from uname(2).
+///
+/// The limit on open files is 0 meanwhile, so that the library goes by that
+/// call alone. On some systems the patch level it gives is not the exact one;
+/// nothing here goes by the patch level. The limit is that of the whole
+/// process, so this is for the time in which it has one thread.
+pub fn learn_kernel_version() -> io::Result<()> {
+    let set = |lim: &libc::rlimit| {
+        // SAFETY: `lim` is a valid rlimit that outlives the call.
+        match unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, lim) } {
+            0 => Ok(()),
+            _ => Err(io::Error::last_os_error()),
+        }
+    };
+    let mut usual = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `usual` is writable and outlives the call.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut usual) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    set(&libc::rlimit {
+        rlim_cur: 0,
+        ..usual
+    })?;
+    let version = aya::util::KernelVersion::current();
+    set(&usual)?;
+    version
+        .map(drop)
+        .map_err(|e| io::Error::other(e.to_string()))
+}
+
 /// [`load_and_attach_with`] without a test switch.
 pub fn load_and_attach(tier: Tier, cfg: &Config, pins: &PinLayout) -> Result<Loaded, LoadError> {
     load_and_attach_with(
@@ -2148,6 +2190,7 @@ pub fn load_and_attach(tier: Tier, cfg: &Config, pins: &PinLayout) -> Result<Loa
         cfg,
         pins,
         &TestSwitches::default(),
+        &Starting::new(heartbeat::INTERVAL, heartbeat::STEP_MAX),
         &|| {},
         &mut |_, _| {},
     )
@@ -2163,9 +2206,9 @@ pub fn load_and_attach(tier: Tier, cfg: &Config, pins: &PinLayout) -> Result<Loa
 /// program reads it ([`btf::Need::Core`]); one only optional LSM groups read
 /// costs the groups that require it, not the load.
 ///
-/// If the `core` group fails, `HEARTBEAT` and `CONFIG` are left untouched,
-/// so a previous daemon's pinned programs are not re-armed; the caller
-/// decides what to do with their links (the daemon unpins them).
+/// If the `core` group fails, this has left `HEARTBEAT` and `CONFIG`
+/// untouched, so it does not re-arm a previous daemon's pinned programs; the
+/// caller decides what to do with their links (the daemon unpins them).
 ///
 /// `on_maps` is called when the maps are pinned and no program of this load is
 /// attached yet: for rows the programs must find.
@@ -2173,8 +2216,11 @@ pub fn load_and_attach(tier: Tier, cfg: &Config, pins: &PinLayout) -> Result<Loa
 /// `on_core` is called once the core group runs and `CONFIG` is written: what
 /// must not wait for the other groups, whose load takes seconds. It gets the
 /// object to read only: the programs of those groups name its maps by fd, so
-/// a map taken out of it here would make them fail to load. It beats the
-/// heartbeat itself if it can take long.
+/// a map taken out of it here would make them fail to load.
+///
+/// `starting` beats from the first heartbeat on (or before it already, if the
+/// caller has it do so), and each program that is attached is a step of it.
+/// After an error the caller ends that.
 ///
 /// `t.reject_program` names a hook (one of [`TEST_REJECT_HOOKS`]) whose
 /// program is replaced by one the verifier always rejects.
@@ -2194,6 +2240,7 @@ pub fn load_and_attach_with(
     cfg: &Config,
     pins: &PinLayout,
     t: &TestSwitches,
+    starting: &Starting,
     on_maps: &dyn Fn(),
     on_core: &mut dyn FnMut(&Ebpf, &Heartbeat),
 ) -> Result<Loaded, LoadError> {
@@ -2242,7 +2289,7 @@ pub fn load_and_attach_with(
     }
     let mut base_addr = *guard_readiness.as_ref().unwrap_or(&0);
     if t.corrupt_page_offset && base_addr != 0 {
-        base_addr = fs::read_to_string("/proc/kallsyms")
+        base_addr = trueroot_common::fsid::read_proc("kallsyms")
             .ok()
             .and_then(|k| crate::kallsyms::symbol(&k, "jiffies"))
             .unwrap_or(1);
@@ -2258,8 +2305,9 @@ pub fn load_and_attach_with(
     // (`attach_core`), so that they guard them too. For the rest, reusing a
     // compatible map pin or creating a missing one changes nothing for them,
     // and replacing an incompatible pin only swaps the path, since they hold
-    // the old map by reference. HEARTBEAT and CONFIG, which they share, are
-    // written only after the core group attaches.
+    // the old map by reference. CONFIG, which they share, is written only after
+    // the core group attaches; HEARTBEAT too, unless this start already beats
+    // for them (`go_on_beating` in daemon.rs).
     let (mut ebpf, state_resets) = load_object(cfg, pins, &offsets.values, true)?;
     // No link pinned: no program has run since the last one was detached
     // (watchdog, Tx, crash recovery), so mirror rows of processes that
@@ -2278,6 +2326,7 @@ pub fn load_and_attach_with(
         name: maps::HEARTBEAT,
         source,
     })?);
+    let heartbeat = Arc::new(heartbeat);
 
     let mut skip = Vec::new();
     if t.no_fork_program {
@@ -2289,6 +2338,7 @@ pub fn load_and_attach_with(
     let mut kernel = Bpf {
         ebpf: &mut ebpf,
         btf: &btf,
+        starting,
     };
     let core = attach_core(
         &mut kernel,
@@ -2297,12 +2347,19 @@ pub fn load_and_attach_with(
         marks_group(),
         &offsets.unresolved,
         &skip,
-        |hook| program_of(hook, test_reject, &args.values),
+        |hook| {
+            std::thread::sleep(Duration::from_millis(t.slow_attach_ms));
+            program_of(hook, test_reject, &args.values)
+        },
     )?;
     let hooks_attached = core.attached.iter().map(|(n, _)| n.to_string()).collect();
 
     // Beat before writing CONFIG so enforcement never sees a stale beat.
     heartbeat.beat()?;
+    // The programs of a previous daemon go on refusing while the other groups
+    // are attached, which can take longer than the heartbeat may be old.
+    let beats = heartbeat.clone();
+    starting.beat_with(move || beats.beat());
     write_config(&mut ebpf, cfg)?;
     // A mark in the pinned maps belonged to a daemon that is gone; the
     // fork deny would act on it as soon as it is attached below.
@@ -2324,7 +2381,7 @@ pub fn load_and_attach_with(
         cross_hook: None,
         exec_recovered_before: 0,
         state_resets,
-        heartbeat: Arc::new(heartbeat),
+        heartbeat,
         guard_readiness,
         guard_selftest: None,
         integrity_sentinel,
@@ -2343,6 +2400,7 @@ pub fn load_and_attach_with(
     let left_out = |g: &OptionalLsm| absent.iter().chain(&done).any(|a| a.name == g.name);
     optional.retain(|g| !left_out(g));
     let lsm = attach_lsm(tier, &optional, &offsets.unresolved, |hook| {
+        std::thread::sleep(Duration::from_millis(t.slow_attach_ms));
         let reject = test_reject_for(hook.name, test_reject);
         let program = program_of(hook, reject, &args.values)?;
         let extra = (hook.name == "bprm_check_security")
@@ -2356,11 +2414,23 @@ pub fn load_and_attach_with(
         };
         // The kernel runs one hook's programs in attach order.
         if extra == Some("before") {
-            test_links.push(attach(&mut loaded.ebpf, &btf, &noop, noop.program)?);
+            test_links.push(attach(
+                &mut loaded.ebpf,
+                &btf,
+                starting,
+                &noop,
+                noop.program,
+            )?);
         }
-        let link = attach(&mut loaded.ebpf, &btf, hook, program)?;
+        let link = attach(&mut loaded.ebpf, &btf, starting, hook, program)?;
         if extra == Some("after") {
-            test_links.push(attach(&mut loaded.ebpf, &btf, &noop, noop.program)?);
+            test_links.push(attach(
+                &mut loaded.ebpf,
+                &btf,
+                starting,
+                &noop,
+                noop.program,
+            )?);
         }
         Ok(link)
     });
@@ -2392,7 +2462,7 @@ pub fn load_and_attach_with(
         // stand-in.
         let reject = test_reject_for(hook.name, test_reject);
         let link = program_of(hook, reject, &args.values)
-            .and_then(|program| attach(&mut loaded.ebpf, &btf, hook, program));
+            .and_then(|program| attach(&mut loaded.ebpf, &btf, starting, hook, program));
         match link {
             Ok(link) => {
                 loaded.unpinned.push((hook.name, link));
@@ -2441,7 +2511,7 @@ pub fn load_and_attach_with(
     }
     if cfg.fim_enabled {
         let fim = attach_fim(loaded.tier, test_reject, |hook, program| {
-            attach(&mut loaded.ebpf, &btf, hook, program)
+            attach(&mut loaded.ebpf, &btf, starting, hook, program)
         });
         loaded.reasons.extend(fim.reasons);
         loaded.hooks_failed.extend(fim.failed);
@@ -2457,7 +2527,7 @@ pub fn load_and_attach_with(
         // why; here it only means there is nothing to attach to.
         if Path::new(NET_CGROUP).join("cgroup.controllers").exists() {
             let net = attach_net(test_reject, |hook, program| {
-                attach(&mut loaded.ebpf, &btf, hook, program)
+                attach(&mut loaded.ebpf, &btf, starting, hook, program)
             });
             // `attach_net` pushes one reason per failed hook, in step.
             loaded
@@ -2478,7 +2548,7 @@ pub fn load_and_attach_with(
     let xok = attach_xok(
         test_reject,
         |func| xok_params(func, &params, &offsets.unresolved),
-        |hook, program| attach(&mut loaded.ebpf, &btf, hook, program),
+        |hook, program| attach(&mut loaded.ebpf, &btf, starting, hook, program),
     );
     if let Some((name, link)) = xok.attached {
         loaded.unpinned.push((name, link));
@@ -2495,7 +2565,7 @@ pub fn load_and_attach_with(
             crate::kernel_maps::exec_recovered(&xcount).unwrap_or_default();
     }
     let (link, why) = attach_recover(&params[0], loaded.cross_hook, |hook, program| {
-        attach(&mut loaded.ebpf, &btf, hook, program)
+        attach(&mut loaded.ebpf, &btf, starting, hook, program)
     });
     if let Some(link) = link {
         loaded.unpinned.push((RECOVER.name, link));
@@ -2520,7 +2590,8 @@ pub fn guard_selftest(l: &mut Loaded) -> Result<(), String> {
     use aya::maps::HashMap as BpfHashMap;
     use trueroot_common::{FlagKey, GuardTest, InodeKey, SELFTEST_ID};
 
-    let exe = std::env::current_exe().map_err(|e| format!("own executable: {e}"))?;
+    let exe = trueroot_common::fsid::read_proc_link("self/exe")
+        .map_err(|e| format!("own executable: {e}"))?;
     let key = trueroot_common::fsid::inode_key_for(&exe)
         .map_err(|e| format!("own executable {}: {e}", exe.display()))?;
     let mut rnd = [0u8; 12];
@@ -2805,10 +2876,16 @@ fn write_config(ebpf: &mut Ebpf, cfg: &Config) -> Result<(), LoadError> {
 fn attach(
     ebpf: &mut Ebpf,
     btf: &Btf,
+    starting: &Starting,
     hook: &Hook,
     program: &'static str,
 ) -> Result<FdLink, LoadError> {
-    attach_guarded(&mut Bpf { ebpf, btf }, hook, program)
+    let mut kernel = Bpf {
+        ebpf,
+        btf,
+        starting,
+    };
+    attach_guarded(&mut kernel, hook, program)
 }
 
 /// What [`attach_core`] and [`attach_guarded`] need of the kernel. The tests
@@ -2825,13 +2902,16 @@ trait Kernel {
 struct Bpf<'a> {
     ebpf: &'a mut Ebpf,
     btf: &'a Btf,
+    starting: &'a Starting,
 }
 
 impl Kernel for Bpf<'_> {
     type Link = FdLink;
 
     fn attach(&mut self, hook: &Hook, program: &'static str) -> Result<FdLink, LoadError> {
-        attach_program(self.ebpf, self.btf, hook, program)
+        let link = attach_program(self.ebpf, self.btf, hook, program);
+        self.starting.step();
+        link
     }
 
     fn link_id(&self, link: &FdLink) -> Result<u32, String> {
@@ -3088,7 +3168,7 @@ pub fn guard_readiness(f: &GuardFacts) -> Result<u64, String> {
 
 /// The facts [`guard_readiness`] reads, from this host.
 pub fn host_guard_facts(withheld: bool) -> GuardFacts {
-    let flags = fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
+    let flags = trueroot_common::fsid::read_proc("cpuinfo").unwrap_or_default();
     let has = |w: &str| {
         flags
             .lines()
@@ -3096,7 +3176,7 @@ pub fn host_guard_facts(withheld: bool) -> GuardFacts {
             .any(|l| l.split_ascii_whitespace().any(|x| x == w))
     };
     GuardFacts {
-        kallsyms: fs::read_to_string("/proc/kallsyms").ok(),
+        kallsyms: trueroot_common::fsid::read_proc("kallsyms").ok(),
         la57: has("la57"),
         mem_encrypt: has("sme") || has("sev"),
         withheld,
@@ -3295,12 +3375,23 @@ fn guard_maps(ebpf: &mut Ebpf, pins: &PinLayout) {
 fn guard_now(ebpf: &mut Ebpf, kind: u32, what: String, id: Result<u32, String>) {
     let (ids, unread) = readable(vec![(kind, what, id)]);
     log_unread(&unread);
-    let own: Vec<u32> = ebpf
-        .programs()
-        .filter_map(|(_, p)| Some(p.info().ok()?.id()))
-        .collect();
+    let loaded = ebpf.programs();
+    let own = own_programs(loaded.filter_map(|(name, p)| Some((name, p.info().ok()?.id()))));
     let refused = self_id_rows(ebpf).map(|mut rows| self_ids::add(&mut rows, &ids, &own));
     log_not_yet(refused);
+}
+
+/// The ids of the daemon's own programs, given with their names, in the order
+/// in which they keep their rows ([`self_ids::add`]). The core programs come
+/// first: an fd of a tracepoint program, as most of them are, can attach it a
+/// second time, and every record then comes twice. One of an LSM or fentry
+/// program, as the marking program is, cannot. Among equals the one loaded
+/// first comes first.
+fn own_programs<'a>(loaded: impl Iterator<Item = (&'a str, u32)>) -> Vec<u32> {
+    let core = |name: &str| CORE.iter().any(|h| h.program == name);
+    let mut own: Vec<(bool, u32)> = loaded.map(|(name, id)| (!core(name), id)).collect();
+    own.sort_unstable();
+    own.into_iter().map(|(_, id)| id).collect()
 }
 
 /// The ids that could be read, and a line for each that could not.
@@ -5015,11 +5106,11 @@ mod tests {
             ("inode_set_acl", "trueroot_isac"),
             ("inode_remove_acl", "trueroot_irac"),
         ];
-        // Then the launch guard (Task 9) and the fourteen self-protection
+        // Then the launch guard (Task 9) and the fifteen self-protection
         // groups (Task 11, the two kernel-code hooks, the three bpffs mount
         // hooks, the procfs open hook, the module autoload hook, the file
-        // signal hook, and the pair for the daemon's cgroup), none with a
-        // twin. Each row is
+        // signal hook, the resource limit hook, and the pair for the
+        // daemon's cgroup), none with a twin. Each row is
         // (group, hook name, kernel hook, program, requires): the hook name
         // is the link pin's, so the procfs open is named apart from the
         // policy's `file_open`.
@@ -5031,9 +5122,9 @@ mod tests {
         // Last the `exec_tags` group, with a test of its own.
         assert_eq!(
             OPTIONAL_LSM.len(),
-            want.len() + 1 + 14 + 1 + 1 + 1 + 1 + 1 + 1
+            want.len() + 1 + 15 + 1 + 1 + 1 + 1 + 1 + 1
         );
-        let xt = &OPTIONAL_LSM[want.len() + 1 + 14 + 1];
+        let xt = &OPTIONAL_LSM[want.len() + 1 + 15 + 1];
         assert_eq!(
             (xt.name, xt.requires, xt.twin_requires),
             ("exec_target", &[][..], &[][..])
@@ -5143,6 +5234,13 @@ mod tests {
                 "file_send_sigiotask",
                 "file_send_sigiotask",
                 "trueroot_sigio",
+                &[][..],
+            ),
+            (
+                "selfprot.task_setrlimit",
+                "task_setrlimit",
+                "task_setrlimit",
+                "trueroot_rlim",
                 &[][..],
             ),
         ];
@@ -6364,25 +6462,35 @@ mod tests {
     /// differently (`an_upgrade_from_rc4_replaces_two_maps` lists them), and the
     /// old one's row is there until the old programs are gone. So it is counted
     /// for those, and for all maps, which is the most a version can change.
+    ///
+    /// The same for 0.1.0-rc.5: it has that hook and this version's 71 maps, all
+    /// defined as here, but not `task_setrlimit`.
     #[test]
     fn rc4_and_this_version_fit_in_self_ids_in_turn() {
-        const RC4_MAPS: usize = 69;
-        const REPLACED: usize = 2;
+        // Maps, how many of them the other version replaces, and hooks more than
+        // in 0.1.0-rc.4.
+        const OLDER: [(&str, usize, usize, usize); 2] =
+            [("0.1.0-rc.4", 69, 2, 0), ("0.1.0-rc.5", 71, 0, 1)];
         let room = trueroot_common::SELF_IDS_ROWS as usize;
         let maps = maps::ALL.len();
         let mut bad = Vec::new();
-        for (profile, cfg) in &shipped_profiles() {
+        let mut in_use = std::collections::BTreeMap::new();
+        let profiles = shipped_profiles();
+        let cases = OLDER
+            .iter()
+            .flat_map(|older| profiles.iter().map(move |profile| (older, profile)));
+        for ((version, old_maps, replaced, more), (profile, cfg)) in cases {
             for (distro, acl, recover) in T2_HOOK_SETS {
                 let ours = (maps, hooks_at_t2(cfg, acl, recover));
-                let rc4 = (RC4_MAPS, rc4_hooks(cfg, acl, recover));
-                for replace in [REPLACED, maps] {
+                let old = (*old_maps, rc4_hooks(cfg, acl, recover) + more);
+                for replace in [*replaced, maps] {
                     let mut host = crate::self_ids::tests::Host::default();
-                    host.start(rc4.0, rc4.1, 3, 100);
+                    host.start(old.0, old.1, 3, 100);
                     host.replace = replace;
                     let turns = [
-                        ("upgrade", ours, rc4),
-                        ("back", rc4, ours),
-                        ("upgrade again", ours, rc4),
+                        ("upgrade", ours, old),
+                        ("back", old, ours),
+                        ("upgrade again", ours, old),
                     ];
                     for (turn, (maps, hooks), (_, old_hooks)) in turns {
                         let s = host.start(maps, hooks, 3, 100);
@@ -6390,7 +6498,7 @@ mod tests {
                         // The old links go last.
                         let most = s.loading.max(one + old_hooks);
                         let line = format!(
-                            "{profile} on {distro}, {turn}, {replace} maps replaced: {} rows \
+                            "{version}, {profile} on {distro}, {turn}, {replace} maps replaced: {} rows \
                              while it loads, {} with the old links, {} free of {room}: {s:?}",
                             s.loading,
                             one + old_hooks,
@@ -6399,7 +6507,11 @@ mod tests {
                         println!("{line}");
                         // With all maps replaced the old rows take the place of
                         // core programs until every hook is attached.
-                        let core = replace == REPLACED && (s.open, s.old_core) != (0, 0);
+                        let core = replace == *replaced && (s.open, s.old_core) != (0, 0);
+                        if replace == *replaced {
+                            let rows = in_use.entry((*version, turn)).or_insert(0);
+                            *rows = most.max(*rows);
+                        }
                         if (s.missing, s.exposed, s.rows) != (0, 0, one) || core || most >= room {
                             bad.push(line);
                         }
@@ -6409,11 +6521,22 @@ mod tests {
         }
         assert!(
             bad.is_empty(),
-            "0.1.0-rc.4 and this version do not fit in SELF_IDS in turn: some of the daemon's own \
-             objects would be open by id to a tagged process. A pinned map costs one row, a \
-             replaced one two, a hook two and one more for its old link:\n{}",
+            "an older release and this version do not fit in SELF_IDS in turn: some of the \
+             daemon's own objects would be open by id to a tagged process. A pinned map costs one \
+             row, a replaced one two, a hook two and one more for its old link:\n{}",
             bad.join("\n")
         );
+        // docs/limitations.md has the largest.
+        let in_use: Vec<_> = in_use.into_iter().collect();
+        let want = [
+            (("0.1.0-rc.4", "back"), 216),
+            (("0.1.0-rc.4", "upgrade"), 220),
+            (("0.1.0-rc.4", "upgrade again"), 220),
+            (("0.1.0-rc.5", "back"), 220),
+            (("0.1.0-rc.5", "upgrade"), 221),
+            (("0.1.0-rc.5", "upgrade again"), 221),
+        ];
+        assert_eq!(in_use, want);
     }
 
     /// [`hooks_at_t2`] against the row counts daemons logged in VMs with the
@@ -6422,9 +6545,9 @@ mod tests {
     fn the_hook_count_agrees_with_what_daemons_logged() {
         let rows =
             |acl, recover| maps::ALL.len() + 1 + 2 * hooks_at_t2(&Config::default(), acl, recover);
-        assert_eq!(rows(false, false), 156, "debian12");
-        assert_eq!(rows(true, false), 160, "alma9");
-        assert_eq!(rows(true, true), 162, "fedora");
+        assert_eq!(rows(false, false), 158, "debian12");
+        assert_eq!(rows(true, false), 162, "alma9");
+        assert_eq!(rows(true, true), 164, "fedora");
     }
 
     #[test]
@@ -6498,9 +6621,9 @@ mod tests {
         }
     }
 
-    /// Before seeding: the maps first, then the link of the program that marks
-    /// foreign code, then the link and the program of each core hook before the
-    /// next one is attached.
+    /// Before seeding: the maps first, then the link and the program of the
+    /// hook that marks foreign code and of each core hook, before the next one
+    /// is attached.
     #[test]
     fn the_core_group_is_guarded_by_id_as_it_is_attached() {
         let (link, prog) = (self_kind::LINK, self_kind::PROG);
@@ -6511,12 +6634,8 @@ mod tests {
             let mut kernel = FakeKernel::default();
             let out = core_with(&mut kernel, tier, &[]).unwrap();
             assert_eq!(out.attached.len(), 1 + CORE.len());
-            let mut want = vec![
-                "guard the maps".to_string(),
-                format!("attach {} to {}", marks.program, marks.name),
-                format!("guard {link} link of {} Ok(1)", marks.name),
-            ];
-            for (n, hook) in (2..).zip(CORE) {
+            let mut want = vec!["guard the maps".to_string()];
+            for (n, hook) in (1..).zip(std::iter::once(marks).chain(CORE)) {
                 want.push(format!("attach {} to {}", hook.program, hook.name));
                 want.push(format!("guard {link} link of {} Ok({n})", hook.name));
                 let id = 100 + n;
@@ -6524,6 +6643,18 @@ mod tests {
             }
             assert_eq!(kernel.log, want, "{tier}");
         }
+    }
+
+    /// The marking program is loaded first and has the lowest id.
+    #[test]
+    fn the_core_programs_keep_their_rows_longest() {
+        let marks = marks_group().hooks[0].program;
+        let names = std::iter::once(marks).chain(CORE.iter().map(|h| h.program));
+        let loaded = names.chain([LSM[0].program]).zip(1..);
+        let mut loaded: Vec<(&str, u32)> = loaded.collect();
+        // The object lists them in no order that means something.
+        loaded.reverse();
+        assert_eq!(own_programs(loaded.into_iter()), [2, 3, 4, 5, 1, 6]);
     }
 
     /// `attach`, which every other group uses, is this and the kernel.

@@ -6,6 +6,7 @@ use trueroot_events::Event;
 
 use super::{EXIT_ERROR, EXIT_NOT_FOUND, report_read_error, sanitize};
 use crate::config::Config;
+use crate::coverage::AFTER_CRASH;
 use crate::store::StoreReader;
 
 pub fn run(cfg: &Config, json: bool) -> u8 {
@@ -64,6 +65,9 @@ pub fn render(e: &Event) -> String {
     let _ = writeln!(out, "  status:               {}", c.status.as_str());
     let _ = writeln!(out, "  tier:                 {}", sanitize(&c.tier));
     let _ = writeln!(out, "  tier reasons:         {}", list(&c.tier_reasons));
+    if c.after_crash {
+        let _ = writeln!(out, "  after a crash:        {AFTER_CRASH}");
+    }
     let _ = writeln!(out, "  attached hooks:       {}", list(&c.hooks_attached));
     let failed: Vec<String> = c
         .hooks_failed

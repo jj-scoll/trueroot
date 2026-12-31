@@ -43,8 +43,8 @@ fn file(dir: &Path, name: &str) -> PathBuf {
     p
 }
 
-/// A fake `/proc/<pid>` with an `exe` link to `exe` (none when `None`)
-/// and a `maps` file.
+/// A fake `/proc/<pid>` with an `exe` link to `exe` (none when `None`), a
+/// `maps` file, and the `stat` of a process that started at 1.
 fn fake_pid(root: &Path, pid: u32, exe: Option<&Path>, maps: &str) {
     let d = root.join(pid.to_string());
     fs::create_dir_all(&d).unwrap();
@@ -52,6 +52,8 @@ fn fake_pid(root: &Path, pid: u32, exe: Option<&Path>, maps: &str) {
         symlink(e, d.join("exe")).unwrap();
     }
     fs::write(d.join("maps"), maps).unwrap();
+    let stat = format!("{pid} (a) S {}1 0\n", "0 ".repeat(18));
+    fs::write(d.join("stat"), stat).unwrap();
 }
 
 /// The link of [`map_line`]'s mapping, to `file`.
@@ -139,7 +141,8 @@ fn pid_1_is_never_killed() {
     assert_eq!(found.holders, Vec::<u32>::new());
     let text = "process(es) that hold the file, not killed: 1 (it is the init process)";
     assert_eq!(found.undecided().as_deref(), Some(text));
-    assert!(kill_candidates(&root, &[1], &target(&bad), soon()).is_empty());
+    let (killed, late) = kill_candidates(&root, &[1], &target(&bad), soon());
+    assert!(killed.is_empty() && late.is_empty());
 }
 
 /// A process that has `file` open, and runs `exe`.
@@ -301,7 +304,8 @@ fn kill_spares_a_candidate_that_no_longer_holds() {
     let other = file(t.path(), "other");
     let root = t.path().join("proc");
     fake_pid(&root, child.0.id(), Some(&other), "");
-    assert!(kill_candidates(&root, &[child.0.id()], &target(&sleep), soon()).is_empty());
+    let (killed, late) = kill_candidates(&root, &[child.0.id()], &target(&sleep), soon());
+    assert!(killed.is_empty() && late.is_empty());
     std::thread::sleep(Duration::from_millis(100));
     assert!(
         child.0.try_wait().unwrap().is_none(),
@@ -317,11 +321,28 @@ fn kill_takes_a_candidate_that_still_holds() {
     let mut unrelated = Reap(Command::new("sleep").arg("30").spawn().unwrap());
     wait_exec(&holder.0, &sleep);
     let both = [holder.0.id(), unrelated.0.id()];
-    let killed = kill_candidates(Path::new("/proc"), &both, &target(&sleep), soon());
-    assert_eq!(killed, vec![holder.0.id()]);
+    let (killed, late) = kill_candidates(Path::new("/proc"), &both, &target(&sleep), soon());
+    assert_eq!((killed, late.len()), (vec![holder.0.id()], 0));
     assert_eq!(exit_signal(&mut holder.0), Some(libc::SIGKILL));
     assert!(
         unrelated.0.try_wait().unwrap().is_none(),
         "unrelated child must be alive"
     );
+}
+
+/// The signal is sent whatever the time is, so the process is given back also
+/// when there is none left to wait for its end.
+#[test]
+fn a_candidate_that_is_killed_without_time_to_wait_is_given_back() {
+    let t = tmp();
+    let sleep = sleep_copy(t.path());
+    let mut holder = Reap(spawn_sleep(&sleep));
+    wait_exec(&holder.0, &sleep);
+    let pid = holder.0.id();
+    let now = Instant::now();
+    let (killed, late) = kill_candidates(Path::new("/proc"), &[pid], &target(&sleep), now);
+    assert_eq!(exit_signal(&mut holder.0), Some(libc::SIGKILL));
+    let late = late.iter().map(|(pid, _)| *pid);
+    let given: Vec<u32> = killed.into_iter().chain(late).collect();
+    assert_eq!(given, [pid]);
 }

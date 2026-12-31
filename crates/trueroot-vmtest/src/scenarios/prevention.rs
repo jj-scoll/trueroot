@@ -35,6 +35,7 @@ use crate::ctx::{Ctx, DaemonGuard};
 mod daemon;
 mod fakes;
 pub mod gaps;
+mod hung;
 pub mod opener;
 pub(super) use daemon::Cover;
 
@@ -323,6 +324,26 @@ pub const SCENARIOS: &[Scenario] = &[
         run: daemon::selfprot_covers_a_scan_worker,
     },
     Scenario {
+        name: "other_pid_namespace_refused",
+        distros: T2_LEGS,
+        run: daemon::other_pid_namespace_refused,
+    },
+    Scenario {
+        name: "kernel_sent_signal_spares_a_scan_worker",
+        distros: T2_LEGS,
+        run: daemon::kernel_sent_signal_spares_a_scan_worker,
+    },
+    Scenario {
+        name: "file_signal_flood_keeps_guarded_repeats",
+        distros: T2_LEGS,
+        run: daemon::file_signal_flood_keeps_guarded_repeats,
+    },
+    Scenario {
+        name: "scan_worker_of_a_tagged_daemon_limits_itself",
+        distros: T2_LEGS,
+        run: daemon::scan_worker_of_a_tagged_daemon_limits_itself,
+    },
+    Scenario {
         name: "daemon_cgroup_guarded",
         distros: T2_LEGS,
         run: daemon::daemon_cgroup_guarded,
@@ -356,6 +377,11 @@ pub const SCENARIOS: &[Scenario] = &[
         name: "watchdog_ignores_covered_cgroup",
         distros: &[],
         run: daemon::watchdog_ignores_covered_cgroup,
+    },
+    Scenario {
+        name: "hung_main_loop_ends_enforcement",
+        distros: T2_LEGS,
+        run: hung::hung_main_loop_ends_enforcement,
     },
     Scenario {
         name: "stale_heartbeat_fails_open_w1",
@@ -3955,6 +3981,24 @@ fn sp_cases(
         println!("case stat: FAILED: got {}", errno_word(code));
         f.push("stat".into());
     }
+    // A limit of CPU time ends the process that has used it up. This one is
+    // decades away.
+    let before = cpu_limit(daemon)?;
+    let secs = if want.is_none() { 2 } else { 1 } * 1_000_000_000u64;
+    let (pid, got) = helper_in(shell, &format!("cpu-limit {daemon} {secs}"))?;
+    check(f, "cpu_limit", pid, got, "EPERM", Some("task_setrlimit"));
+    let after = cpu_limit(daemon)?;
+    if (before == after) == denied {
+        println!("case cpu_limit_set: ok");
+    } else {
+        println!("case cpu_limit_set: FAILED: {before:?}, then {after:?}");
+        f.push("cpu_limit_set".into());
+    }
+    // Another limit, in both directions.
+    for (name, by) in [("open_files_lowered", "-1"), ("open_files_raised", "+1")] {
+        let (pid, got) = helper_in(shell, &format!("open-files {daemon} {by}"))?;
+        check(f, name, pid, got, "EPERM", Some("task_setrlimit"));
+    }
     // trueroot's own objects answer a tagged get with ENOENT, so a walk
     // over every id (bpftool's list) skips them instead of stopping.
     let (pid, got) = helper_in(shell, &format!("bpf-map-fd-by-id {map_id}"))?;
@@ -4195,6 +4239,13 @@ fn sp_cases(
     Ok(())
 }
 
+/// The limit of CPU time of `pid`, as its `limits` file has it.
+fn cpu_limit(pid: u32) -> Result<String> {
+    let all = fs::read_to_string(format!("/proc/{pid}/limits"))?;
+    let line = all.lines().find(|l| l.starts_with("Max cpu time"));
+    Ok(line.context("no limit of CPU time")?.to_owned())
+}
+
 /// The running kernel is `major.minor` or later.
 fn kernel_at_least(major: u32, minor: u32) -> Result<bool> {
     let r = fs::read_to_string("/proc/sys/kernel/osrelease").context("reading osrelease")?;
@@ -4379,10 +4430,10 @@ fn most_self_id_rows<T>(body: impl FnOnce() -> Result<T>) -> Result<(T, usize)> 
 /// this build left (`rc4_and_this_version_fit_in_self_ids_in_turn` counts them
 /// on the host). 0.1.0-rc.4 is the oldest version this holds for.
 ///
-/// Then the upgrade back, without a reboot. The earlier release has a
-/// `RECOVER_WORK` of another size, or does not know the map and did not guard
-/// it, so what is in it by then is not this build's: it must make a new one,
-/// and keep that at a restart.
+/// Then the upgrade back, without a reboot. A `RECOVER_WORK` of another size
+/// (0.1.0-rc.4), or one that the earlier release did not guard, is not this
+/// build's: it must make a new one. One that was guarded and has the size of
+/// this build's (from 0.1.0-rc.5) it keeps. Either way a restart keeps it.
 fn selfprot_own_ids_over_rollback(ctx: &Ctx) -> Result<()> {
     use super::server_profile::{clean, install_packs};
     let (prev, earlier, this) = super::loader::earlier_release(ctx)?;
@@ -4424,7 +4475,9 @@ fn selfprot_own_ids_over_rollback(ctx: &Ctx) -> Result<()> {
         let cpus = recover_work()?.get(&0, 0)?;
         Ok(cpus.iter().any(|w| w.windows(16).any(|b| b == [MARK; 16])))
     };
-    // One it guards has that release's size, which `recover_work` refuses.
+    // Nobody could write to one it guards. This build keeps that one if it has
+    // the size of its own, as from 0.1.0-rc.5; `recover_work` refuses another.
+    let keeps = guarded && recover_work().is_ok();
     if !guarded {
         let mut work = recover_work()?;
         let cpus = work.get(&0, 0)?.len();
@@ -4445,8 +4498,9 @@ fn selfprot_own_ids_over_rollback(ctx: &Ctx) -> Result<()> {
     let (new, still) = (pinned_map_id(&pin)?, marked()?);
     println!("upgrade back: RECOVER_WORK {id} -> {new}; what was written is in it: {still}");
     ensure!(
-        new != id && !still,
-        "this build took the RECOVER_WORK that {earlier} left"
+        !still && (new == id) == keeps,
+        "RECOVER_WORK that {earlier} left: this build keeps it: {}, expected: {keeps}",
+        new == id
     );
     d.sigterm_and_wait(std::time::Duration::from_secs(20))?;
     super::loader::remove_file_if_present(boot_assess)?;
@@ -4486,14 +4540,12 @@ struct NewObject {
     got: bool,
 }
 
-/// The program that marks foreign code. It is attached before seeding, as the
-/// core group is, but guarded by id only once every hook is attached, as the
-/// programs of the later groups are (`attach_core` in the loader, and
-/// `docs/limitations.md`). Its link is guarded at once.
+/// The program that marks foreign code. It is attached before seeding, ahead of
+/// the core group, and guarded by id as they are (`attach_core` in the loader).
 const MARKS_PROGRAM: &str = "trueroot_fcode";
 
-/// Those of `new` that a tagged process got and must not get while the daemon
-/// seeds: all but the program [`MARKS_PROGRAM`], of which there must be one.
+/// Those of `new` that a tagged process got while the daemon seeds: there must
+/// be none. [`MARKS_PROGRAM`], the first program attached, must be among `new`.
 fn open_while_seeding(new: &[NewObject]) -> Result<Vec<String>> {
     let marks = |o: &&NewObject| o.what == "prog" && o.name == MARKS_PROGRAM;
     let n = new.iter().filter(marks).count();
@@ -4503,7 +4555,7 @@ fn open_while_seeding(new: &[NewObject]) -> Result<Vec<String>> {
     );
     Ok(new
         .iter()
-        .filter(|o| o.got && !marks(o))
+        .filter(|o| o.got)
         .map(|o| format!("{} {}", o.what, o.name))
         .collect())
 }
@@ -4539,9 +4591,8 @@ fn new_objects(pid: u32) -> Result<Vec<NewObject>> {
 /// from the moment they exist, not only once all hooks are attached: the
 /// programs of the daemon before it go on refusing, and need the ids. While
 /// it seeds, slowed down, those are the links of the hooks attached so far, the
-/// programs of the core group and a map that did not fit any more (another ring
-/// size makes a new `EVENTS`), but not [`MARKS_PROGRAM`]; after that, the links
-/// as they come.
+/// programs of these hooks and a map that did not fit any more (another ring
+/// size makes a new `EVENTS`); after that, the links as they come.
 fn selfprot_new_objects_while_seeding(ctx: &Ctx) -> Result<()> {
     const CFG: &str = "enforce_enabled = true\n";
     let events = std::path::Path::new(crate::ctx::PIN_ROOT)
@@ -4681,6 +4732,7 @@ fn selfprot_tagged_denied(ctx: &Ctx) -> Result<()> {
         "file_send_sigiotask",
         "cgroup_file_open",
         "cgroup_attach_task",
+        "task_setrlimit",
     ] {
         ensure!(hooks.iter().any(|x| x == h), "{h} not attached: {sp}");
     }
@@ -5211,7 +5263,7 @@ fn selfprot_untagged_recorded(ctx: &Ctx) -> Result<()> {
     sp_end(d)
 }
 
-/// Below T2 the fifteen hooks are not attached: `off` with the tier, and the
+/// Below T2 the sixteen hooks are not attached: `off` with the tier, and the
 /// self class reports through the inode twins.
 fn selfprot_below_t2(ctx: &Ctx) -> Result<()> {
     let d = sp_begin(ctx, "enforce_enabled = true\n")?;
@@ -5901,30 +5953,15 @@ mod tests {
         ("map", "EVENTS"),
     ];
 
-    /// The marking program may be open, and need not be.
+    /// Each is named, the marking program like the others.
     #[test]
-    fn the_marking_program_may_be_open_while_seeding() {
-        assert_eq!(open(&SEEDING, &[("prog", MARKS_PROGRAM)]), Ok(vec![]));
+    fn no_object_may_be_open_while_seeding() {
         assert_eq!(open(&SEEDING, &[]), Ok(vec![]));
-    }
-
-    /// Everything else is named, the link of the marking program too, and also
-    /// beside the marking program.
-    #[test]
-    fn no_other_object_may_be_open_while_seeding() {
-        for other in SEEDING {
-            if other == ("prog", MARKS_PROGRAM) {
-                continue;
-            }
-            let want = Ok(vec![format!("{} {}", other.0, other.1)]);
-            assert_eq!(open(&SEEDING, &[other]), want);
-            assert_eq!(open(&SEEDING, &[("prog", MARKS_PROGRAM), other]), want);
+        let names = SEEDING.map(|(what, name)| format!("{what} {name}"));
+        for (one, name) in SEEDING.into_iter().zip(&names) {
+            assert_eq!(open(&SEEDING, &[one]), Ok(vec![name.clone()]));
         }
-        // A name that only begins like it.
-        let mut held = SEEDING.to_vec();
-        held.push(("prog", "trueroot_fcodef"));
-        let want = Ok(vec!["prog trueroot_fcodef".to_string()]);
-        assert_eq!(open(&held, &[("prog", "trueroot_fcodef")]), want);
+        assert_eq!(open(&SEEDING, &SEEDING), Ok(names.to_vec()));
     }
 
     /// With none of the name, or two, nothing says which program is meant.

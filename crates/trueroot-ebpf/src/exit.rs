@@ -7,10 +7,14 @@
 //! `live == 0` means the exiting thread is the group's last (true on 5.14
 //! as on current kernels).
 
-use aya_ebpf::{bindings::task_struct, programs::BtfTracePointContext};
+use aya_ebpf::{
+    bindings::{BPF_RB_FORCE_WAKEUP, task_struct},
+    programs::BtfTracePointContext,
+};
 use trueroot_common::{KIND_EXIT, RawExit, drop_idx};
 
 use crate::events::{fill_header, reserve};
+use crate::exec::unrecorded;
 use crate::lineage::{EMPTY, lineage_get};
 use crate::maps::{FOREIGN_CODE, LINEAGE_BY_TGID};
 use crate::offsets::{OFF_SIGNAL_LIVE, OFF_TASK_EXIT_CODE, OFF_TASK_SIGNAL, rd, tgid_of};
@@ -36,7 +40,14 @@ pub unsafe fn on_exit(ctx: &BtfTracePointContext) {
             fill_header(&raw mut (*r).hdr, KIND_EXIT, size_of::<RawExit>(), t, &l);
             (*r).exit_code = rd::<i32>(t, &OFF_TASK_EXIT_CODE).unwrap_or(0);
         }
-        e.submit(0);
+        // The record of its exec would have woken the daemon.
+        // SAFETY: as above.
+        let wakeup = if unsafe { unrecorded(task) } {
+            BPF_RB_FORCE_WAKEUP
+        } else {
+            0
+        };
+        e.submit(wakeup.into());
     }
     let tgid = tgid_of(t);
     let _ = LINEAGE_BY_TGID.remove(&tgid);

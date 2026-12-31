@@ -67,7 +67,7 @@ impl Fx {
             // No package database below it: no truth source answers.
             root: self.root.join("no-such-root"),
             built_ins: false,
-            homes: Vec::new(),
+            homes: Some(Vec::new()),
             close_observer: None,
         };
         Worker::new(
@@ -143,6 +143,13 @@ fn pkg_manager() -> (EntityId, Who) {
     }))
     .unwrap();
     (id, (process, User::new("0", "0"), lineage))
+}
+
+/// The same when the exec that made it one has no record.
+fn unrecorded_pkg_manager() -> (EntityId, Who) {
+    let (id, (process, user, mut lineage)) = pkg_manager();
+    lineage.tag_origin.clear();
+    (id, (process, user, lineage))
 }
 
 #[test]
@@ -356,6 +363,39 @@ fn a_package_managers_change_waits_for_its_exit_and_names_it() {
     assert_eq!(evs[0].process.as_ref().unwrap().entity_id, txn);
     assert_eq!(fim_of(&evs[0]).txn.as_deref(), Some(txn.as_str()));
     assert!(!fim_of(&evs[0]).verdict.is_finding());
+}
+
+/// With no origin to name another, a package manager is a transaction of its
+/// own: its own exit ends it and no other one, and without that exit the
+/// longest time a transaction may take.
+#[test]
+fn a_package_manager_without_an_origin_is_its_own_transaction() {
+    for exit_recorded in [true, false] {
+        let fx = Fx::new("");
+        let mut w = fx.adopted(Capture::Hooks);
+        let a = fx.put("a", "one, upgraded");
+        let key = w.index.key_of(&a).unwrap();
+        let (id, who) = unrecorded_pkg_manager();
+        w.handle(written_by(raw(fim_op::OPEN_WRITE, key), &who), fx.t0);
+        w.handle(written_by(raw(fim_op::CLOSE_WRITE, key), &who), fx.t0);
+        let (other, _, _) = someone();
+        w.handle(FimMsg::Exit(other.entity_id), fx.t0);
+        let mut now = fx.t0 + Duration::from_secs(fx.cfg.fim_txn_max_s) - SETTLE;
+        w.tick(now);
+        let evs = fx.events();
+        assert!(evs.is_empty(), "held for the process: {evs:#?}");
+        if exit_recorded {
+            w.handle(FimMsg::Exit(id.clone()), now);
+        } else {
+            now += SETTLE;
+        }
+        w.tick(now);
+        let evs = fx.events();
+        assert_eq!(evs.len(), 1, "exit recorded {exit_recorded}: {evs:#?}");
+        assert_eq!(evs[0].process.as_ref().unwrap().entity_id, id);
+        assert_eq!(fim_of(&evs[0]).txn.as_deref(), Some(id.as_str()));
+        assert!(!fim_of(&evs[0]).verdict.is_finding());
+    }
 }
 
 #[test]
@@ -597,7 +637,7 @@ fn the_thread_starts_scans_and_stops() {
             capture: Capture::ScanOnly,
             root: fx.root.join("no-such-root"),
             built_ins: false,
-            homes: Vec::new(),
+            homes: Some(Vec::new()),
             close_observer: None,
         },
         Instant::now(),
@@ -1032,7 +1072,7 @@ fn replaced_by(rel: &str, by_package_manager: bool) -> Event {
             capture: Capture::Hooks,
             root: fx.root.clone(),
             built_ins: false,
-            homes: Vec::new(),
+            homes: Some(Vec::new()),
             close_observer: None,
         },
         fx.t0,
@@ -1557,12 +1597,17 @@ fn a_late_scan_leaves_what_a_package_manager_wrote_to_its_exit() {
 /// A package manager's open transaction does not vouch for a file that
 /// another process's slow rename put in its place, whether the package
 /// manager wrote it before that rename's wait ended or after, and whether
-/// the late scan or the exit comes first.
+/// the late scan or the exit comes first. Nor does one without an origin.
 #[test]
 fn a_slow_rename_over_a_held_file_is_not_accepted_with_it() {
-    for (written_first, scan_first) in [(true, false), (true, true), (false, false), (false, true)]
+    let cases = [(true, false), (true, true), (false, false), (false, true)];
+    let managers = [pkg_manager(), unrecorded_pkg_manager()];
+    for ((written_first, scan_first), (txn, who)) in cases
+        .into_iter()
+        .flat_map(|case| managers.clone().map(|m| (case, m)))
     {
-        let case = format!("{written_first} {scan_first}");
+        let origin = &who.2.tag_origin;
+        let case = format!("{written_first} {scan_first} {origin:?}");
         let fx = Fx::new("");
         let mut w = fx.adopted(Capture::Hooks);
         let a = fx.root.join("a");
@@ -1570,7 +1615,6 @@ fn a_slow_rename_over_a_held_file_is_not_accepted_with_it() {
         fs::write(&src, "planted").unwrap();
         let dir = w.index.key_of(&fx.root).unwrap();
         let ka = w.index.key_of(&a).unwrap();
-        let (txn, who) = pkg_manager();
         let mut r = rename_in(dir, "src", "a", hasher::lstat_meta(&src).unwrap().key);
         r.parent = hasher::lstat_meta(&fx.cfg.state_dir).unwrap().key;
         let upgrade = |w: &mut Worker, now| {

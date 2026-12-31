@@ -10,7 +10,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
-use std::io;
+use std::io::{self, Read};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
@@ -31,6 +32,10 @@ use trueroot_policy::{
 };
 
 use crate::heartbeat;
+#[cfg(doc)]
+use crate::host_files::START_MAX;
+use crate::host_files::{Compiled, Failed, HostFiles, Source};
+use crate::secure;
 use crate::status::PolicyStatus;
 
 /// One of the per-set policy maps.
@@ -978,16 +983,15 @@ pub fn unit_files(installed: impl Fn(&Path) -> bool) -> Vec<PathBuf> {
 /// `trueroot.self` class (W1 Task 11): the pin root, the state and run
 /// directories and the event feeds as trees (one that does not exist when
 /// the policy is compiled is left out); the config file, the catalogue, this
-/// executable, its systemd unit and slice ([`unit_files`]) and the tracefs
-/// probe-event files ([`TRACEFS_PROBE_FILES`]) one by one.
+/// executable and the tracefs probe-event files ([`TRACEFS_PROBE_FILES`]) one
+/// by one. The compile adds the systemd unit and slice ([`unit_files`]).
 pub fn self_paths(cfg: &crate::config::Config, config_path: &Path) -> SelfPaths {
     let mut files = vec![
         config_path.to_path_buf(),
         PathBuf::from(crate::catalogue::DEFAULT_PATH),
     ];
-    let exe = std::env::current_exe().ok();
+    let exe = trueroot_common::fsid::read_proc_link("self/exe").ok();
     files.extend(exe.clone());
-    files.extend(unit_files(Path::exists));
     files.extend(TRACEFS_PROBE_FILES.iter().map(PathBuf::from));
     SelfPaths {
         dirs: [
@@ -1006,11 +1010,13 @@ pub fn self_paths(cfg: &crate::config::Config, config_path: &Path) -> SelfPaths 
 }
 
 /// The class that `w` says is not guarded as the policy file has it, because
-/// something did not fit the kernel maps or stays in another class.
+/// something did not fit the kernel maps, stays in another class or did not
+/// answer.
 fn left_out_of(w: &Warning) -> Option<&str> {
     match w {
         Warning::LeftOut { class, .. }
         | Warning::NameNotGuarded { class, .. }
+        | Warning::NotRead { class, .. }
         | Warning::KeptByOtherClass { class, .. } => Some(class),
         _ => None,
     }
@@ -1030,6 +1036,16 @@ fn deny_collision(p: &Policy, c: &CompiledPolicy) -> bool {
             if denies(first) || denies(second))
             || matches!(w, Warning::KeptByOtherClass { class, .. } if denies(class))
     })
+}
+
+/// Why a policy is loaded.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum When {
+    /// The daemon starts, and is not ready before.
+    First,
+    Asked,
+    /// [`PolicyRuntime::retry`].
+    Again,
 }
 
 /// The daemon's policy state: the maps, the names table the pipeline reads,
@@ -1052,6 +1068,10 @@ pub struct PolicyRuntime<B: MapBackend> {
     untagged_entries: u64,
     /// Compiled into every policy as the `trueroot.self` class.
     self_paths: SelfPaths,
+    /// Looks up what a policy names.
+    files: HostFiles,
+    /// Why the policy asked for last ([`PENDING`]) was refused.
+    refused: Option<String>,
     /// The host's DNS name hash key (`DNS_HASH_KEY[0]`); all zero when it
     /// could not be read or set.
     key: DnsHashKey,
@@ -1077,6 +1097,7 @@ impl<B: MapBackend> PolicyRuntime<B> {
                 launch_mode: None,
                 collision: false,
                 untagged_entries: 0,
+                unanswered: Vec::new(),
             })),
             coverage: Vec::new(),
             class_hooks: Vec::new(),
@@ -1085,6 +1106,8 @@ impl<B: MapBackend> PolicyRuntime<B> {
             collision: false,
             untagged_entries: 0,
             self_paths: SelfPaths::default(),
+            files: HostFiles::new(|| false),
+            refused: None,
             key,
             dir: policy_dir(state_dir),
         }
@@ -1094,6 +1117,12 @@ impl<B: MapBackend> PolicyRuntime<B> {
     /// class ([`self_paths`]).
     pub fn with_self_paths(mut self, s: SelfPaths) -> Self {
         self.self_paths = s;
+        self
+    }
+
+    /// Waits for no file once `stop` says that the daemon has to stop.
+    pub fn stopping(mut self, stop: fn() -> bool) -> Self {
+        self.files = HostFiles::new(stop);
         self
     }
 
@@ -1128,15 +1157,30 @@ impl<B: MapBackend> PolicyRuntime<B> {
     }
 
     /// Compile and apply `src`; on success publish its names and clear
-    /// `last_error`, on failure record it there. Returns the generation.
-    fn load(&mut self, src: &str, origin: &Path) -> Result<u64, String> {
+    /// `last_error`, unless that is about the policy asked for last and this is
+    /// not that one; on failure record it there. Returns the generation.
+    fn load(&mut self, src: &str, origin: &Path, when: When) -> Result<u64, String> {
         let mut collisions: Vec<String> = Vec::new();
         let mut left_out: Vec<String> = Vec::new();
+        let mut unanswered: Vec<String> = Vec::new();
         let mut egress_skipped = false;
+        let mut no_answer = false;
         let key = self.key;
-        let result = compile_source(src, &self.self_paths)
-            .map_err(|e| format!("{}: {e}", origin.display()))
-            .and_then(|(p, mut c)| {
+        let source = Source {
+            text: src.to_owned(),
+            own: self.self_paths.clone(),
+            dir: self.dir.clone(),
+            first: when == When::First,
+        };
+        let result = trueroot_policy::parse(src)
+            .map_err(|e| Failed::Invalid(e.to_string()))
+            .and_then(|p| Ok((p, self.files.compile(source)?)))
+            .map_err(|e| {
+                no_answer = matches!(e, Failed::NoAnswer(_));
+                format!("{}: {}", origin.display(), e.why())
+            })
+            .and_then(|(p, Compiled { policy, watched })| {
+                let mut c = policy;
                 // `compile` has no key; the egress rules are lowered here.
                 // Without a key the file rules still apply (egress is
                 // audit-only; losing the file rules to it is worse).
@@ -1162,7 +1206,12 @@ impl<B: MapBackend> PolicyRuntime<B> {
                             left_out.push(w.to_string());
                         }
                     }
+                    if let Warning::NotRead { path, .. } = w {
+                        unanswered.push(path.display().to_string());
+                    }
                 }
+                unanswered.sort();
+                unanswered.dedup();
                 // Publish names before the flip: the first record decided
                 // under the new generation must find them.
                 let next = self
@@ -1177,7 +1226,10 @@ impl<B: MapBackend> PolicyRuntime<B> {
                     .maps
                     .apply(&c)
                     .map_err(|e| format!("{}: {e}", origin.display()))?;
-                crate::watched::record(&self.dir, &p, &c);
+                match watched {
+                    Ok(list) => list.keep(&self.dir),
+                    Err(e) => crate::watched::done(&self.dir, Err(io::Error::other(e))),
+                }
                 let coverage = object_coverage(&p, &c);
                 log::info!(
                     "policy {} applied: generation {g}, coverage {coverage:?}",
@@ -1208,6 +1260,7 @@ impl<B: MapBackend> PolicyRuntime<B> {
                 s.launch_mode = self.launch_mode;
                 s.collision = self.collision;
                 s.untagged_entries = self.untagged_entries;
+                s.unanswered = unanswered;
                 // An applied policy that excluded colliding inodes, or left
                 // out its egress rules, a decoy or what did not fit, is
                 // still reported, so the loss of protection is not silent.
@@ -1224,7 +1277,16 @@ impl<B: MapBackend> PolicyRuntime<B> {
                 s.last_error = (!lost.is_empty())
                     .then(|| format!("{}: {}", origin.display(), lost.join("; ")));
                 s.rejected = Some(false);
+                // This is the one before it, loaded again.
+                if self.refused.is_some() {
+                    s.last_error.clone_from(&self.refused);
+                    s.rejected = Some(true);
+                }
             }),
+            // What it had is this policy, and the status says what it lacks.
+            Err(e) if no_answer && when == When::Again => {
+                log::warn!("policy not applied again; the kernel keeps what it had: {e}");
+            }
             Err(e) => {
                 log::error!("policy not applied; the kernel keeps what it had: {e}");
                 self.reject(e.clone());
@@ -1243,14 +1305,27 @@ impl<B: MapBackend> PolicyRuntime<B> {
     /// `policy.last_error`. The shipped policy is not substituted for a
     /// broken `active.toml`: that would silently drop the operator's rules.
     pub fn start(&mut self) {
+        self.load_active(When::Asked);
+    }
+
+    /// Applies the policy in force again if some of what it names had no answer
+    /// and may have one now.
+    pub fn retry(&mut self) {
+        if self.files.again() {
+            log::info!("policy: looking again at what did not answer in time");
+            self.load_active(When::Again);
+        }
+    }
+
+    fn load_active(&mut self, when: When) {
         let active = self.dir.join(ACTIVE);
         match fs::read_to_string(&active) {
             Ok(src) => {
-                let _ = self.load(&src, &active);
+                let _ = self.load(&src, &active, when);
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 log::info!("{} not found; using the shipped policy", active.display());
-                let _ = self.load(SHIPPED, Path::new("<shipped policy.toml>"));
+                let _ = self.load(SHIPPED, Path::new("<shipped policy.toml>"), when);
             }
             Err(e) => {
                 let msg = format!("reading {}: {e}", active.display());
@@ -1261,8 +1336,9 @@ impl<B: MapBackend> PolicyRuntime<B> {
     }
 
     /// [`Self::start`] with `beat` called meanwhile: what an earlier daemon
-    /// left in force stays so while this one compiles. One that hangs would
-    /// beat for ever, so the log says that it is still loading.
+    /// left in force stays so while this one compiles. That is over within
+    /// [`START_MAX`] whatever a user holds up, but not where no helper can run;
+    /// so the log says that it is still loading.
     pub fn start_beating(&mut self, beat: impl Fn() + Send) {
         let report = |since: Duration| {
             log::error!(
@@ -1276,7 +1352,7 @@ impl<B: MapBackend> PolicyRuntime<B> {
             beat,
             heartbeat::LOAD_OVERDUE,
             report,
-            || self.start(),
+            || self.load_active(When::First),
         );
     }
 
@@ -1284,25 +1360,42 @@ impl<B: MapBackend> PolicyRuntime<B> {
     /// `active.toml`; failure renames it to `rejected.toml` and keeps
     /// `active.toml`. `status` is updated before the rename, so a status
     /// write that starts after `pending.toml` disappears carries the result
-    /// (`trueroot policy apply` relies on this).
+    /// (`trueroot policy apply` relies on this). Another `pending.toml` that
+    /// comes meanwhile stays for the SIGHUP that comes with it.
     pub fn reload_pending(&mut self) {
         let pending = self.dir.join(PENDING);
-        let src = match fs::read_to_string(&pending) {
-            Ok(s) => s,
+        let mut src = String::new();
+        let read = fs::File::open(&pending).and_then(|mut file| {
+            file.read_to_string(&mut src)?;
+            Ok(file)
+        });
+        let file = match read {
+            Ok(file) => file,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return,
             Err(e) => {
                 let msg = format!("reading {}: {e}", pending.display());
                 log::error!("policy not applied: {msg}");
-                self.reject(msg);
+                self.reject(msg.clone());
+                self.refused = Some(msg);
                 return;
             }
         };
-        let to = if self.load(&src, &pending).is_ok() {
+        let again = self.files.take_again();
+        self.refused = None;
+        self.refused = self.load(&src, &pending, When::Asked).err();
+        let to = if self.refused.is_none() {
             ACTIVE
         } else {
+            self.files.put_back(again);
             REJECTED
         };
-        if let Err(e) = fs::rename(&pending, self.dir.join(to)) {
+        let id = |m: fs::Metadata| (m.dev(), m.ino());
+        let loaded = file.metadata().map(id).ok();
+        if fs::metadata(&pending).map(id).ok() != loaded {
+            if let Err(e) = secure::write_atomic(&self.dir.join(to), src.as_bytes()) {
+                log::error!("writing {to}: {e}");
+            }
+        } else if let Err(e) = fs::rename(&pending, self.dir.join(to)) {
             log::error!("renaming {} to {to}: {e}", pending.display());
             let _ = fs::remove_file(&pending);
         }

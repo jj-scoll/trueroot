@@ -21,14 +21,15 @@
 # which the daemon does not read and nothing here deletes, except
 # `uninstall.sh --purge`. A rollback moves it back.
 #
-# The new version must come up healthy within 60 s and stay so for 15 s
-# without a crash. If it does not, the previous binary, units and packs are
-# put back; on a first install, trueroot is removed again (event data is kept).
-# The same happens if the new version refuses the host's policy and the one
-# before it takes it. If that one refuses it too, or that is not known, the log
-# says so and the install goes on. So it does for a policy that is in force
-# without some of its objects, and for a policy file of the host that does not
-# fit the kernel maps.
+# The new version must come up healthy within 60 s, or 10 s if it crashes in an
+# upgrade, and stay so for 15 s without a crash. If it does not, the previous
+# binary, units and packs are put back; on a first install, trueroot is removed
+# again (event data is kept). The same happens if the new version refuses the
+# host's policy and the one before it takes it. If that one refuses it too, or
+# that is not known, the log says so and the install goes on. So it does for a
+# policy that is in force without some of its objects, and for a policy file of
+# the host that does not fit the kernel maps. An upgrade to a version that runs
+# without its BPF programs (tier Tx) is undone at once.
 #
 # Once the previous version is back, the log says to check the policy and then
 # to reboot. This script does not reboot the host.
@@ -62,7 +63,7 @@ umask 022
 # The terminal may be gone: a failed write must not end the script.
 trap '' PIPE
 log() {
-	echo "install: $*" >&2 || :
+	printf 'install: %s\n' "$*" >&2 || :
 	logger -t trueroot-install -- "$*" 2>/dev/null || :
 }
 refuse() {
@@ -94,7 +95,9 @@ ROOT=${TRUEROOT_INSTALL_ROOT:-}
 # Self-protection and the units expect exactly these paths.
 BIN=$ROOT/usr/local/bin/trueroot
 UNIT_DIR=$ROOT/etc/systemd/system
-UNITS="trueroot.slice trueroot.service trueroot-watchdog.service trueroot-watchdog.timer"
+UNITS="trueroot.slice trueroot.service trueroot-watchdog.service trueroot-watchdog.timer init.scope.d/10-trueroot.conf"
+# Settings for PID 1's own unit. The host can have files of its own here.
+SCOPE_DIR=$UNIT_DIR/init.scope.d
 ETC_CONFIG=$ROOT/etc/trueroot/config.toml
 SIGMA_DIR=$ROOT/etc/trueroot/sigma
 # In each pack this script installs: the pack's name, and the digest of its
@@ -165,7 +168,7 @@ exec 9>>"$LOCK"
 flock -n 9 || refuse "another install.sh is running, or another program has locked /run/trueroot-install.lock"
 
 clean_up() {
-	rm -rf "${NEW_BIN:?}" "${UNIT_DIR:?}/$SCRATCH" "${NEW_PACK:?}" "${OLD_PACK:?}" \
+	rm -rf "${NEW_BIN:?}" "${UNIT_DIR:?}/$SCRATCH" "${SCOPE_DIR:?}/$SCRATCH" "${NEW_PACK:?}" "${OLD_PACK:?}" \
 		"${STATE:?}/$SCRATCH" "${STATE:?}"/*.new
 }
 trap clean_up EXIT
@@ -180,14 +183,16 @@ version=$("$NEW_BIN" --version) || refuse "this host cannot run the binary (wron
 mkdir -p "$STATE"
 chmod 0700 "$STATE"
 
-# Runs a command for 10 s at most: its exit code, or 124. One that takes
-# longer stays behind, without the lock and without the caller's output. In
-# parentheses: around a function dash only sets them aside.
-limited() { # <output file> <command>...
-	out=$1
-	shift
+# Runs a command for a time: its exit code, or 124. One that takes longer
+# stays behind, without the lock and without the caller's output. In
+# parentheses: around a function dash only sets them aside. The output file is
+# made first, because the caller reads it even if the command came too late to.
+within() { # <seconds> <output file> <command>...
+	n=$(($1 * 10))
+	out=$2
+	shift 2
+	: >"$out"
 	("$@") </dev/null >"$out" 2>/dev/null 9>&- &
-	n=100
 	while kill -0 "$!" 2>/dev/null; do
 		[ "$n" -gt 0 ] || return 124
 		n=$((n - 1))
@@ -195,6 +200,7 @@ limited() { # <output file> <command>...
 	done
 	wait "$!"
 }
+limited() { within 10 "$@"; } # <output file> <command>...
 in_config() { # <key> <config file>...
 	key=$1
 	shift
@@ -220,35 +226,48 @@ daemon_dirs() {
 listable() { case $(stat -c %A "$1") in ????r* | ???????r*) ;; *) return 1 ;; esac; }
 # What processes have open under one of these names and can read: for each, a
 # line on the process (its directory in /proc has its owner) and one on what is
-# open. One on / ends the list if the search was not cut short; find's 1 and
-# xargs' 123 are for processes that ended meanwhile. What only has the name,
-# or cannot be read, is not a reason to stop: any user can have that. The user
-# is a number: to look up a name can take longer than all the rest. Both ends
-# of the pipe have a limit of their own, below that of `limited`, so that
-# nothing stays behind.
+# open. One on /. ends the list if the search was not cut short, and no path
+# that was cut off reads like that; find's 1 and xargs' 123 are for processes
+# that ended meanwhile. What only has the name, or cannot be read, is not a
+# reason to stop: any user can have that. The user is a number: to look up a
+# name can take longer than all the rest. Both ends of the pipe have a limit of
+# their own, below that of `limited`, so that nothing stays behind.
 # shellcheck disable=SC2329 # limited calls it
 open_dirs() { # -o -lname <directory>...
 	{
 		timeout 9 find /proc/[0-9]*/fd -maxdepth 1 -perm /400 \( -false "$@" \) -printf '%h/..\0%p\0' ||
-			[ $? = 1 ] && find / -maxdepth 0 -print0
+			[ $? = 1 ] && find /. -maxdepth 0 -print0
 	} | timeout 9 xargs -0 stat -L -c '%d:%i %u %n' || [ $? = 123 ]
 }
-# The three users, root aside, whose processes have room for the most open
-# files: "<files> <uid>".
+# The three users, root aside, who started the processes with room for the most
+# open files: "<files> <uid>". A setuid program counts for who started it. With
+# very many processes one command line does not hold all their files.
 # shellcheck disable=SC2329 # limited calls it
 most_open() {
-	grep -s -E '^(Uid|FDSize):' /proc/[0-9]*/status |
-		awk '/Uid:/ { uid = $3 } /FDSize:/ && uid { n[uid] += $2 }
+	printf '%s\0' /proc/[0-9]*/status | timeout 9 xargs -0 grep -s -E '^(Uid|FDSize):' |
+		awk '/Uid:/ { uid = $2 } /FDSize:/ && uid { n[uid] += $2 }
 			END { for (uid in n) printf "%.0f %s\n", n[uid], uid }' |
 		sort -rn | head -n 3
 }
-user() { echo "$(timeout 2 id -un "$1" 2>/dev/null || echo "?") (uid $1)"; }
+# Sets `who`. A name service that did not answer once is not asked again: each
+# time takes 2 s. id's 1 is for a user without a name.
+no_names=""
+user() { # <uid>
+	who="?"
+	[ -n "$no_names" ] || who=$(timeout 2 id -un "$1" 2>/dev/null) || {
+		[ $? = 1 ] || no_names=1
+		who="?"
+	}
+	who="$who (uid $1)"
+}
 # Only root may list these directories, which an earlier version left open to
 # everybody. The daemon does the same at each start. Here it is done while the
 # installed version still runs, and if it cannot be done, that one stays.
 close_directories() {
 	give_up() { # <why> <what to do>
 		log "$1, so nothing was installed. $2, then run install.sh again"
+		[ ! -e "$PENDING" ] ||
+			log "an earlier install did not finish, so the installed version has not passed the check, and it stays until then"
 		[ ! -e "$UNIT_DIR/trueroot.service" ] || systemctl is-active --quiet trueroot.service ||
 			log "no daemon is running, so this host is not protected. To start the installed version: systemctl start trueroot.service"
 		exit 2
@@ -283,7 +302,7 @@ close_directories() {
 	pid=-
 	while read -r id uid path; do
 		case $path in
-		/) whole=1 ;;
+		/.) whole=1 ;;
 		*/..)
 			pid=${path#/proc/}
 			pid=${pid%/fd/..}
@@ -296,7 +315,8 @@ close_directories() {
 			d=${d%%|*}
 			[ "$pid $d" != "$said" ] || continue
 			said="$pid $d"
-			log "process $pid of $(user "$owner") has $d open"
+			user "$owner"
+			log "process $pid of $who has $d open"
 			found=$((found + 1))
 			[ "$found" -lt 20 ] || break
 			;;
@@ -308,7 +328,8 @@ close_directories() {
 	[ "$code" != 0 ] || [ -z "$whole" ] || return 0
 	limited "$STATE/most.new" most_open || :
 	while read -r n uid; do
-		log "the processes of $(user "$uid") have room for $n open files"
+		user "$uid"
+		log "the processes of $who have room for $n open files"
 	done <"$STATE/most.new"
 	give_up "/proc does not say who has the daemon's directories open" \
 		"End the processes of a user with room for very many files, or restart the host"
@@ -461,6 +482,11 @@ put_pack() { # <dir> <pack>
 status_tier() {
 	sed -n 's/^    "tier": "\(T[0-2]\)",\{0,1\}$/\1/p'
 }
+# Whether the daemon runs without its programs. It writes no status before their
+# load has ended, and does not try again: one look is enough.
+at_tx() {
+	grep '^    "tier": "Tx",\{0,1\}$' >/dev/null
+}
 policy_error() {
 	sed -n 's/^      "last_error": "\(.*\)",\{0,1\}$/\1/p'
 }
@@ -474,7 +500,8 @@ policy_rejected() {
 rules_lost() {
 	grep -e '^      "rules_missing": \[$' -e '^      "rules_damaged": \[$' >/dev/null
 }
-# Whether the catalogue has to do without a directory that does not answer.
+# Whether the catalogue or the policy has to do without a directory that does
+# not answer, or the network programs without the host's resolver file.
 catalogue_waits() {
 	grep '^      "unanswered": \[$' >/dev/null
 }
@@ -504,8 +531,10 @@ ask_host() {
 	had=$(printf '%s\n' "$now" | status_tier)
 	took=unknown
 	if [ -e "$state/policy/active.toml" ]; then
+		# Not `timeout`: it waits for a process that no signal ends, as one that
+		# looks into a directory which a user holds.
 		code=0
-		timeout 60 "$BIN" policy check "$state/policy/active.toml" >/dev/null 2>&1 || code=$?
+		within 60 /dev/null "$BIN" policy check "$state/policy/active.toml" || code=$?
 		case $code in 0) took=yes ;; 2) took=no ;; esac
 	elif [ -n "$had" ]; then # the shipped one, if it is in force
 		case $(printf '%s\n' "$now" | policy_error) in
@@ -521,7 +550,7 @@ ask_host() {
 # unverified, so the backup that run made is the one to keep.
 ask_host
 back_up() {
-	rm -rf "${PREV:?}.new" && mkdir "$PREV.new" &&
+	rm -rf "${PREV:?}.new" && mkdir -p "$PREV.new/${SCOPE_DIR##*/}" &&
 		echo "$had $took" >"$PREV.new/before" || return 1
 	if [ -e "$BIN" ]; then
 		cp -p "$BIN" "$PREV.new/trueroot" || return 1
@@ -573,7 +602,7 @@ fi
 # The functions below run as conditions, where `set -e` is off: each step
 # is chained or checked.
 replace() {
-	mkdir -p "$UNIT_DIR" "$ROOT/etc/trueroot" || return 1
+	mkdir -p "$SCOPE_DIR" "$ROOT/etc/trueroot" || return 1
 	if [ -n "$CONFIG" ]; then
 		put 0644 "$CONFIG" "$NEW_CONFIG" &&
 			put 0644 "$NEW_CONFIG" "$ETC_CONFIG" || return 1
@@ -651,16 +680,37 @@ healthy() {
 	status_json_healthy
 }
 
+# What systemd restarts by itself, not a `systemctl restart`.
 restarts() { systemctl show -p NRestarts --value trueroot.service; }
+# Not true if systemd does not answer, as on a very busy host.
+crashed() { [ "$(restarts)" -gt "$n" ] 2>/dev/null; }
 
+# A busy host can need most of the 60 s to load the programs of a good version,
+# in one process. One that crashes instead may never come up, and nothing beats
+# meanwhile: heartbeat_timeout_s (30) after the last beat of the version before,
+# nothing is enforced any more. So it gets less time, and that version is back
+# before then. One at tier Tx has already removed the programs of that version
+# and does not load its own later, so it gets no time at all. Both are only for
+# an upgrade: without a version to go back to, it is 60 s.
+#
 # One good poll does not catch a daemon that comes up and then crashes: 15 in
-# a row, with no crash since the first (NRestarts counts what systemd restarts
-# by itself, not a `systemctl restart`). A short bad spell, such as a feed
+# a row, with no crash since the first. A short bad spell, such as a feed
 # whose disk stalls, starts the 15 again, for up to 60 s after the first.
-wait_healthy() {
-	deadline=$(($(date +%s) + 60))
+wait_healthy() { # <seconds to come up in if it crashes>
+	n=$(restarts)
+	begun=$(date +%s)
 	until healthy; do
-		[ -z "$stop" ] && [ "$(date +%s)" -lt "$deadline" ] || return 1
+		waited=$(($(date +%s) - begun))
+		[ -z "$stop" ] && [ "$waited" -lt 60 ] || return 1
+		[ "$waited" -lt "$1" ] || ! crashed || return 1
+		if [ "$1" -lt 60 ]; then
+			look=$(timeout 10 "$BIN" status --json 2>/dev/null) || :
+			if printf '%s\n' "$look" | at_tx; then
+				why="it runs without its programs (tier Tx), so nothing is enforced"
+				tx_run=_SYSTEMD_INVOCATION_ID=$(systemctl show -p InvocationID --value trueroot.service)
+				return 1
+			fi
+		fi
 		sleep 1
 	done
 	n=$(restarts)
@@ -765,6 +815,7 @@ put_previous() {
 			rm -f "${UNIT_DIR:?}/${u:?}" || units=0
 		fi
 	done
+	rmdir "$SCOPE_DIR" 2>/dev/null || : # only if it is empty
 }
 
 # The ids of the newer version can take the room of the previous one's in its
@@ -774,13 +825,26 @@ say_reboot() {
 	log "now check the policy, then reboot. With an error other than 'applied with ...' in the policy: line of 'trueroot status', this version refuses the policy, and none is in force after the reboot: first load one that it takes with: trueroot policy apply. Until the reboot some of its own BPF programs and links can be without protection"
 }
 
+# What the new version said, if it ran at tier Tx. The previous one does not
+# wait for this, so the log has to say whose words they are.
+say_tx() {
+	[ -n "$tx_run" ] || return 0
+	log "status and journal of $version, which was not accepted (journalctl $tx_run):"
+	printf '%s\n' "$look" >&2 || :
+	timeout -k 1 3 journalctl "$tx_run" -n 50 --no-pager >&2 || true
+}
+
 # 4. Replace, start and check.
 why=""
+tx_run=""
+# On a first install no version before waits to be put back.
+up=60
+[ ! -e "$PREV/trueroot" ] || up=10
 log "installing $version; it must be healthy at $TIER or better"
 if [ "$changed" = 1 ]; then
-	replace && activate restart && wait_healthy && policy_kept && ok=1 || ok=0
+	replace && activate restart && wait_healthy "$up" && policy_kept && ok=1 || ok=0
 else
-	activate start && wait_healthy && policy_kept && ok=1 || ok=0
+	activate start && wait_healthy 60 && policy_kept && ok=1 || ok=0
 fi
 if [ "$ok" = 1 ]; then
 	trap '' INT TERM # a verdict is a verdict
@@ -798,9 +862,10 @@ if [ -n "$stop" ]; then
 elif [ -n "$why" ]; then
 	log "$version is not accepted: $why"
 else
-	log "$version is not healthy at $TIER (60 s to come up, then 15 s without a crash)"
-	timeout 10 "$BIN" status --json >&2 || true
-	journalctl -u trueroot.service -n 50 --no-pager >&2 || true
+	log "$version is not healthy at $TIER (60 s to come up, or 10 s if it crashes in an upgrade, then 15 s without a crash)"
+	# The previous version has to beat before heartbeat_timeout_s ends.
+	timeout -k 1 3 "$BIN" status --json >&2 || true
+	timeout -k 1 3 journalctl -u trueroot.service -n 50 --no-pager >&2 || true
 fi
 if [ "$changed" = 0 ]; then
 	log "this run changed nothing, so there is nothing to put back"
@@ -832,11 +897,15 @@ if [ ! -e "$PREV/trueroot" ]; then
 fi
 log "putting the previous version back"
 put_previous || {
+	say_tx
 	log "the previous version could not be put back (full disk?); it is in $PREV. Make space and run install.sh again"
 	exit 3
 }
 [ "$units" = 1 ] || log "the units could not all be put back (full disk?)"
-if activate restart && wait_healthy; then
+# All its time: there is no other version to go back to.
+activate restart && wait_healthy 60 && ok=1
+say_tx
+if [ "$ok" = 1 ]; then
 	say_policy || log "its status could not be read, so whether it has a policy error is not known"
 	if [ "$packs$units" != 11 ]; then
 		log "the previous version is back and healthy: $("$BIN" --version), but not all its units and Sigma packs are; copies are in $PREV. Make space and run install.sh again"

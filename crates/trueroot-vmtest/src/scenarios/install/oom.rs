@@ -51,9 +51,10 @@ const HOG_BYTES: usize = 32 << 20;
 const LONG: Duration = Duration::from_secs(180);
 /// How long the next daemon may take once there is memory again.
 const BACK: Duration = Duration::from_secs(60);
-/// While the memory is full, the kernel ends a process about every second. So
-/// long without one, and it was not full.
-const NO_KILL: Duration = Duration::from_secs(30);
+/// So long without an allocation that had to wait for memory, and without a
+/// process that the kernel ended, and the memory was not full. The thread that
+/// looks once waited 22 s itself, while the host took no CPU from the guest.
+const NOT_FULL: Duration = Duration::from_secs(30);
 /// Seen in a daemon's cgroup after 2.5 days, on top of its own memory.
 const CACHE_MB: u32 = 360;
 /// The unit's `MemoryMin=`.
@@ -64,6 +65,12 @@ const LEFT_BYTES: usize = 100 << 20;
 const KEEP_PROCESSES: &str = "/run/systemd/system/trueroot.service.d/vmtest-left.conf";
 /// The unit's `OOMScoreAdjust=`.
 const PROTECTED: i32 = -999;
+/// The default `heartbeat_timeout_s`.
+const TIMEOUT: Duration = Duration::from_secs(30);
+/// How often [`host_oom_daemon_is_back_in_time`] ends the daemon, and how many
+/// rounds more it has for those in which the memory was not full.
+const KILLS: usize = 4;
+const VOID: usize = 2;
 
 const CLEANUP: &str = "/etc/systemd/system/trueroot-vmtest-cleanup";
 
@@ -278,12 +285,25 @@ fn meminfo_mb(key: &str) -> Result<u64> {
 
 /// Processes the OOM killer ended since boot.
 fn oom_kills() -> Result<u64> {
-    fs::read_to_string("/proc/vmstat")?
+    vmstat("oom_kill")
+}
+
+/// Allocations since boot that found no free memory on the host and had to take
+/// some from others first. The limit of a cgroup does not count here.
+fn stalls() -> Result<u64> {
+    vmstat("allocstall_")
+}
+
+/// The sum of what `/proc/vmstat` counts under names that begin with `name`.
+fn vmstat(name: &str) -> Result<u64> {
+    let text = fs::read_to_string("/proc/vmstat")?;
+    let counts: Vec<u64> = text
         .lines()
-        .find_map(|l| l.strip_prefix("oom_kill "))
-        .context("no oom_kill in /proc/vmstat")?
-        .parse()
-        .context("oom_kill")
+        .filter(|l| l.starts_with(name))
+        .filter_map(|l| l.split_once(' ')?.1.parse().ok())
+        .collect();
+    ensure!(!counts.is_empty(), "no {name} in /proc/vmstat");
+    Ok(counts.iter().sum())
 }
 
 /// The service's cgroup, in whatever slice it is. An error while it has none.
@@ -373,9 +393,18 @@ struct Watch {
     /// From the beginning until the kernel ended a process: the memory is full.
     full: Option<Duration>,
     /// The longest time without another one, from then to the end of the load.
+    /// Judges nothing: with a full memory the kernel can go on for minutes taking
+    /// pages from one process for another, and end none.
     no_kill: Duration,
+    /// [`stalls`], and as `last_kill` for the last one or the last kill.
+    stalls: u64,
+    last_stall: u64,
+    /// The longest time in which neither happened: the memory was not full.
+    not_full: Duration,
     /// The oldest heartbeat at any time.
     oldest: Duration,
+    /// The same since the next daemon first beat: how long that one was silent.
+    next: Option<Duration>,
     /// The longest time between two looks. Judges nothing.
     pause: Duration,
 }
@@ -392,19 +421,27 @@ impl Watch {
             last_kill: begun,
             full: None,
             no_kill: Duration::ZERO,
+            stalls: 0,
+            last_stall: begun,
+            not_full: Duration::ZERO,
             oldest: Duration::ZERO,
+            next: None,
             pause: Duration::ZERO,
         }
     }
 
-    /// `before` is read before `beat` and `kills`, `now` after them.
-    fn look(&mut self, before: u64, now: u64, beat: u64, kills: u64) {
+    /// `before` is read before `beat`, `kills` and `stalls`, `now` after them.
+    fn look(&mut self, before: u64, now: u64, beat: u64, kills: u64, stalls: u64) {
         let between = |then: u64, later: u64| Duration::from_nanos(later.saturating_sub(then));
         self.pause = self.pause.max(between(self.looked, now));
         if self.looked < self.end {
             if self.full.is_some() {
-                let gap = between(self.last_kill, now.min(self.end));
-                self.no_kill = self.no_kill.max(gap);
+                let now = now.min(self.end);
+                self.no_kill = self.no_kill.max(between(self.last_kill, now));
+                self.not_full = self.not_full.max(between(self.last_stall, now));
+            }
+            if kills > self.kills || stalls > self.stalls {
+                (self.stalls, self.last_stall) = (stalls, self.before);
             }
             if kills > self.kills {
                 self.full.get_or_insert(between(self.begun, now));
@@ -413,8 +450,15 @@ impl Watch {
         }
         // To now, not to the next beat: the daemon reads the clock for that one
         // and may be kept waiting before it writes it.
-        self.oldest = self.oldest.max(between(self.beat, now));
+        let age = between(self.beat, now);
+        self.oldest = self.oldest.max(age);
+        self.next = self.next.map(|n| n.max(age));
         (self.beat, self.looked, self.before) = (beat, now, before);
+    }
+
+    /// The last look saw the first beat of the next daemon.
+    fn next_beats(&mut self) {
+        self.next = Some(Duration::ZERO);
     }
 
     /// The load is over, and the daemon has beaten since: a stall that began
@@ -424,24 +468,56 @@ impl Watch {
     }
 
     fn stayed_full(&self) -> bool {
-        self.full.is_some_and(|f| f < NO_KILL) && self.no_kill < NO_KILL
+        self.full.is_some_and(|f| f < NOT_FULL) && self.not_full < NOT_FULL
     }
 }
 
 /// What [`under_pressure`] saw.
 struct Round {
     restart: Restart,
-    /// Seconds: the oldest heartbeat at any time.
-    oldest: f64,
+    /// [`Watch::stayed_full`]. If not, the round says nothing.
+    stayed_full: bool,
+    /// The oldest heartbeat at any time.
+    oldest: Duration,
+    /// [`Watch::next`].
+    next: Option<Duration>,
     /// How often the agent opened its file.
     opened: u32,
+    /// The daemon ended before the test killed it, or although it did not.
+    ended_alone: bool,
     line: String,
 }
 
 impl Round {
+    /// Whether the round shows something: the memory was full. An error when it
+    /// was not and the daemon failed all the same: with memory to spare it has
+    /// no excuse.
+    fn counts(&self) -> Result<bool> {
+        ensure!(
+            self.stayed_full || (self.opened == 0 && !self.ended_alone),
+            "the agent opened the secret {} times, the daemon ended by itself: {}; and the memory \
+             was not even full all the time: {}",
+            self.opened,
+            self.ended_alone,
+            self.line
+        );
+        Ok(self.stayed_full)
+    }
+
+    /// Says of a round that shows nothing that it is not the daemon's fault.
+    fn ensure_full(&self) -> Result<()> {
+        ensure!(
+            self.counts()?,
+            "CONDITION NOT MET, which says nothing about the daemon: the memory was not full all \
+             the time, or nobody looked: {}",
+            self.line
+        );
+        Ok(())
+    }
+
     fn ensure_enforced(&self) -> Result<()> {
         ensure!(
-            self.opened == 0 && self.oldest < 30.0,
+            self.opened == 0 && self.oldest < TIMEOUT,
             "enforcement stopped: {}",
             self.line
         );
@@ -573,7 +649,15 @@ impl Drop for LeftBehind {
 /// crash. Whichever daemon it is then has [`BACK`] after the end of the load to
 /// beat.
 fn under_pressure(service: &mut Service, kill_after: Option<Duration>) -> Result<Round> {
-    let time = LONG + kill_after.unwrap_or_default();
+    let round = full_for(LONG, service, kill_after)?;
+    round.ensure_full()?;
+    Ok(round)
+}
+
+/// [`under_pressure`] for `time` in place of [`LONG`]. The memory may not have
+/// been full ([`Round::stayed_full`]).
+fn full_for(time: Duration, service: &mut Service, kill_after: Option<Duration>) -> Result<Round> {
+    let time = time + kill_after.unwrap_or_default();
     let daemon = unit_pid("daemon").context("the unit has no daemon")?;
     // Not by `systemctl`, which has to be read from the disk under pressure.
     let procs = cgroup()?.join("cgroup.procs");
@@ -592,7 +676,12 @@ fn under_pressure(service: &mut Service, kill_after: Option<Duration>) -> Result
             if to_kill.is_some_and(|t| at >= t) {
                 to_kill = None;
                 // SAFETY: no memory involved; it is the pid just looked at.
-                unsafe { libc::kill(daemon as libc::pid_t, libc::SIGKILL) };
+                let r = unsafe { libc::kill(daemon as libc::pid_t, libc::SIGKILL) };
+                ensure!(
+                    r == 0,
+                    "killing the daemon: {}",
+                    std::io::Error::last_os_error()
+                );
             }
             // The cgroup is gone while nothing is in it.
             let now = fs::read_to_string(&procs).unwrap_or_default();
@@ -601,18 +690,22 @@ fn under_pressure(service: &mut Service, kill_after: Option<Duration>) -> Result
             let before = boottime_ns()?;
             let last = last_beat()?;
             let kills = oom_kills()?;
-            seen.look(before, boottime_ns()?, last, kills);
+            let stalls = stalls()?;
+            seen.look(before, boottime_ns()?, last, kills, stalls);
+            // Not `at`: the reads can have been kept waiting.
+            let seen_at = Some(begun.elapsed());
             if runs {
                 known = now.lines().map(str::to_owned).collect();
                 beat = last;
             } else if restart.gone.is_none() {
-                restart.gone = Some(at);
+                restart.gone = seen_at;
                 beat = last;
             } else if last > beat && restart.beat.is_none() {
-                restart.beat = Some(at);
+                restart.beat = seen_at;
+                seen.next_beats();
             }
             if !runs && restart.process.is_none() && now.lines().any(|p| !known.contains(p)) {
-                restart.process = Some(at);
+                restart.process = seen_at;
             }
             if seen.is_over() || at >= time + BACK {
                 return Ok((restart, seen));
@@ -634,13 +727,13 @@ fn under_pressure(service: &mut Service, kill_after: Option<Duration>) -> Result
     let kills = oom_kills()? - kills;
     let (restart, seen) = watched
         .with_context(|| format!("no heartbeat; the agent opened the secret {opened} times"))?;
-    let oldest = seen.oldest.as_secs_f64();
     let line = format!(
         "{kills} processes killed in {time:?}, the first after {:.1?}, then at most {:.1?} without \
-         one; longest time between two looks {:.1?}; \
-         daemon to be killed after {kill_after:?}: {restart:.1?}; oldest heartbeat {oldest:.1} s; \
+         one, and {:.1?} without an allocation that waited; longest time between two looks {:.1?}; \
+         daemon to be killed after {kill_after:?}: {restart:.1?}; oldest heartbeat {:.1?}, \
+         after the first one of the next daemon {:.1?}; \
          the agent opened the secret {opened} of {asked} times, first after {first_opened:.1?}",
-        seen.full, seen.no_kill, seen.pause
+        seen.full, seen.no_kill, seen.not_full, seen.pause, seen.oldest, seen.next
     );
     println!("{line}");
     println!(
@@ -649,14 +742,15 @@ fn under_pressure(service: &mut Service, kill_after: Option<Duration>) -> Result
         cgroup_mb().unwrap_or(0),
         waited()
     );
-    ensure!(
-        seen.stayed_full(),
-        "the memory was not full all the time, or nobody looked: {line}"
-    );
     Ok(Round {
         restart,
-        oldest,
+        stayed_full: seen.stayed_full(),
+        oldest: seen.oldest,
+        next: seen.next,
         opened,
+        ended_alone: restart
+            .gone
+            .is_some_and(|gone| kill_after.is_none_or(|t| gone < t)),
         line,
     })
 }
@@ -822,9 +916,11 @@ pub(super) fn host_oom_spares_the_daemon(ctx: &Ctx) -> Result<()> {
 /// something else while the memory is full, and how a running one does when its
 /// unit holds more than `MemoryMin=` keeps. It fails when no daemon comes back
 /// at all, or the one that does never finishes loading or lets the agent have
-/// its file, not when one comes back late.
+/// its file, not when one comes back late. One that has come back may not go
+/// silent for [`TIMEOUT`] again, however long it takes to load.
 pub(super) fn host_oom_restart_reported(ctx: &Ctx) -> Result<()> {
-    let mut service = Service::install(ctx, Duration::from_secs(1800))?;
+    let mut service = Service::install(ctx, Duration::from_secs(2400))?;
+    let mut silent = Vec::new();
     let mut round = |what: &str, kill_after| -> Result<()> {
         println!("== {what}");
         let round = under_pressure(&mut service, kill_after)?;
@@ -834,6 +930,14 @@ pub(super) fn host_oom_restart_reported(ctx: &Ctx) -> Result<()> {
             "the daemon was gone before it was to be killed: {}",
             round.line
         );
+        ensure!(
+            round.opened == 0 || round.oldest >= TIMEOUT,
+            "the agent opened the secret, and no heartbeat was late: {}",
+            round.line
+        );
+        if gone.is_some() && round.next.is_none_or(|n| n >= TIMEOUT) {
+            silent.push(format!("{what}: {}", round.line));
+        }
         // Whichever daemon it is by now.
         wait_until("a daemon that beats", BACK, || {
             heartbeat_age().is_ok_and(|age| age < 5.0)
@@ -848,7 +952,7 @@ pub(super) fn host_oom_restart_reported(ctx: &Ctx) -> Result<()> {
         // It beats before it attaches the programs that refuse: until then those
         // of the last one answer, or none, if the watchdog has removed them. It
         // writes its status once its own are attached.
-        let daemon = property("MainPID")?.parse()?;
+        let daemon: u32 = property("MainPID")?.parse()?;
         ctx.wait_status(daemon, BACK).with_context(|| {
             format!(
                 "{what}: {enforced}; the daemon beats, but does not finish loading: {}",
@@ -868,6 +972,12 @@ pub(super) fn host_oom_restart_reported(ctx: &Ctx) -> Result<()> {
             "== {what}: {enforced}; the agent is refused {:.1?} after the daemon had loaded",
             loaded.elapsed()
         );
+        sleep(Duration::from_secs(10));
+        ensure!(
+            unit_pid("daemon") == Some(daemon) && heartbeat_age()? < 5.0,
+            "{what}: the daemon had loaded, and is gone or silent 10 s later: {}",
+            round.line
+        );
         Ok(())
     };
     let early = Some(Duration::from_secs(10));
@@ -879,8 +989,110 @@ pub(super) fn host_oom_restart_reported(ctx: &Ctx) -> Result<()> {
     round("SIGKILL, and page cache", Some(Duration::from_secs(45)))?;
     ensure!(left.is_there()?, "the process that was to stay is gone");
     drop(left);
-    let _more = LeftBehind::start((KEPT_MB as usize) << 20)?;
-    round("more in the unit than is kept", None)
+    let more = LeftBehind::start((KEPT_MB as usize) << 20)?;
+    round("more in the unit than is kept", None)?;
+    ensure!(more.is_there()?, "the process that was to stay is gone");
+    ensure!(
+        silent.is_empty(),
+        "a daemon that had come back went silent:\n{}",
+        silent.join("\n")
+    );
+    Ok(())
+}
+
+/// The rounds of [`host_oom_daemon_is_back_in_time`].
+#[derive(Default)]
+struct Rounds {
+    full: usize,
+    void: usize,
+    late: Vec<String>,
+}
+
+impl Rounds {
+    /// Takes one up. An error when another one would change nothing.
+    fn add(&mut self, round: &Round) -> Result<()> {
+        if round.counts()? {
+            self.full += 1;
+            if let Err(e) = round.ensure_enforced() {
+                self.late.push(format!("{e}"));
+            }
+            return Ok(());
+        }
+        self.void += 1;
+        if self.void > VOID {
+            // The late ones were the daemon's fault, whatever these lack.
+            self.ensure_in_time()?;
+            round.ensure_full()?;
+        }
+        Ok(())
+    }
+
+    fn ensure_in_time(&self) -> Result<()> {
+        ensure!(
+            self.late.is_empty(),
+            "too late in {} of {} rounds:\n{}",
+            self.late.len(),
+            self.full,
+            self.late.join("\n")
+        );
+        Ok(())
+    }
+}
+
+/// A daemon that something ends while the memory is full: the next one beats
+/// before enforcement stops. PID 1 starts it, and without memory of its own
+/// (`MemoryMin=` of `init.scope`) it first waits for the pages of its program,
+/// which the kernel takes as fast as it reads them. Every round is run, so that
+/// a failure says how many were late.
+pub(super) fn host_oom_daemon_is_back_in_time(ctx: &Ctx) -> Result<()> {
+    let mut service = Service::install(ctx, Duration::from_secs(1800))?;
+    let mut rounds = Rounds::default();
+    while rounds.full < KILLS {
+        // A crash after others waits longer for its restart. By hand, so that
+        // each round is a first one.
+        let status = Command::new("systemctl")
+            .args(["restart", "trueroot.service"])
+            .status()?;
+        ensure!(status.success(), "systemctl restart: {status}");
+        ctx.wait_status(property("MainPID")?.parse()?, BACK)?;
+        wait_until("the agent to be refused", BACK, || {
+            service.agent.opens_the_secret().is_ok_and(|opened| !opened)
+        })?;
+        let round = full_for(TIMEOUT * 3, &mut service, Some(Duration::from_secs(10)))?;
+        let Restart { gone, beat, .. } = round.restart;
+        let away = beat.zip(gone).map(|(beat, gone)| beat.saturating_sub(gone));
+        println!(
+            "== away for {away:.1?}, memory full: {}, PID 1's scope: {}",
+            round.stayed_full,
+            init_scope()
+        );
+        rounds.add(&round)?;
+        // The next restart needs one that runs.
+        wait_until("a daemon that beats", BACK, || {
+            heartbeat_age().is_ok_and(|age| age < 5.0)
+        })?;
+    }
+    rounds.ensure_in_time()
+}
+
+/// What PID 1's cgroup holds and is kept, in KB.
+fn init_scope() -> String {
+    let scope = Path::new(CGROUPS).join("init.scope");
+    let read = |file: &str| fs::read_to_string(scope.join(file)).unwrap_or_default();
+    let kb = |bytes: &str| bytes.trim().parse::<u64>().map_or(0, |b| b / 1024);
+    let stat = read("memory.stat");
+    let stat: Vec<_> = stat
+        .lines()
+        .filter_map(|l| l.split_once(' '))
+        .filter(|(key, _)| ["anon", "file", "kernel", "file_mapped"].contains(key))
+        .map(|(key, bytes)| format!("{key} {}", kb(bytes)))
+        .collect();
+    format!(
+        "min {}, current {}, {}",
+        kb(&read("memory.min")),
+        kb(&read("memory.current")),
+        stat.join(", ")
+    )
 }
 
 #[cfg(test)]
@@ -892,9 +1104,9 @@ mod tests {
     const T0: u64 = 1000 * S;
 
     impl Watch {
-        /// A look that takes no time.
+        /// A look that takes no time, and sees no allocation wait.
         fn at(&mut self, now: u64, beat: u64, kills: u64) {
-            self.look(now, now, beat, kills);
+            self.look(now, now, beat, kills, 0);
         }
     }
 
@@ -968,7 +1180,7 @@ mod tests {
         let mut w = watched_for(100);
         // It reads the counter at 100.1 s and the clock at 120.1 s. One process
         // is ended just after the first, the next at 140 s.
-        w.look(T0 + 1001 * S / 10, T0 + 1201 * S / 10, T0 + 100 * S, 100);
+        w.look(T0 + 1001 * S / 10, T0 + 1201 * S / 10, T0 + 100 * S, 100, 0);
         w.at(T0 + 1202 * S / 10, T0 + 120 * S, 101);
         w.at(T0 + 140 * S, T0 + 140 * S, 102);
         assert!(
@@ -990,9 +1202,120 @@ mod tests {
     }
 
     #[test]
+    fn a_daemon_that_goes_silent_is_told_from_one_that_comes_late() {
+        let mut w = watched_for(10);
+        assert_eq!(w.next, None);
+        w.at(T0 + 70 * S, T0 + 70 * S, 70);
+        w.next_beats();
+        assert_eq!(w.oldest, Duration::from_secs(60));
+        w.at(T0 + 71 * S, T0 + 71 * S, 71);
+        assert_eq!(w.next, Some(Duration::from_secs(1)));
+        w.at(T0 + 111 * S, T0 + 111 * S, 111);
+        assert_eq!(w.next, Some(Duration::from_secs(40)));
+        assert_eq!(w.oldest, Duration::from_secs(60));
+    }
+
+    fn round(stayed_full: bool, opened: u32, ended_alone: bool) -> Round {
+        Round {
+            restart: Restart::default(),
+            stayed_full,
+            oldest: Duration::ZERO,
+            next: None,
+            opened,
+            ended_alone,
+            line: "numbers".into(),
+        }
+    }
+
+    #[test]
+    fn a_round_without_a_full_memory_says_that_it_shows_nothing() {
+        let r = round(false, 0, false);
+        assert!(!r.counts().unwrap());
+        let e = r.ensure_full().unwrap_err().to_string();
+        assert!(e.starts_with("CONDITION NOT MET"), "{e}");
+    }
+
+    #[test]
+    fn a_memory_that_was_not_full_does_not_excuse_the_daemon() {
+        for r in [round(false, 1, false), round(false, 0, true)] {
+            // Not another try, and not a condition that was not met.
+            assert!(r.counts().is_err());
+            let e = r.ensure_full().unwrap_err().to_string();
+            assert!(!e.contains("CONDITION NOT MET"), "{e}");
+        }
+    }
+
+    #[test]
+    fn a_round_with_a_full_memory_counts_whatever_the_daemon_did() {
+        for r in [round(true, 0, false), round(true, 1, true)] {
+            assert!(r.counts().unwrap());
+            r.ensure_full().unwrap();
+        }
+    }
+
+    #[test]
+    fn two_rounds_may_be_void_and_a_third_is_a_condition_not_met() {
+        let mut rounds = Rounds::default();
+        for _ in 0..VOID {
+            rounds.add(&round(false, 0, false)).unwrap();
+        }
+        let e = rounds.add(&round(false, 0, false)).unwrap_err().to_string();
+        assert!(e.starts_with("CONDITION NOT MET"), "{e}");
+        assert_eq!(rounds.full, 0);
+    }
+
+    #[test]
+    fn an_agent_that_got_through_is_not_a_void_round() {
+        for r in [round(false, 1, false), round(false, 0, true)] {
+            let mut rounds = Rounds::default();
+            assert!(rounds.add(&r).is_err());
+            assert_eq!(rounds.void, 0);
+        }
+    }
+
+    #[test]
+    fn void_rounds_do_not_hide_the_late_ones() {
+        let mut rounds = Rounds::default();
+        rounds.add(&round(true, 1, false)).unwrap();
+        for _ in 0..VOID {
+            rounds.add(&round(false, 0, false)).unwrap();
+        }
+        let e = rounds.add(&round(false, 0, false)).unwrap_err().to_string();
+        assert!(e.starts_with("too late in 1 of 1 rounds"), "{e}");
+    }
+
+    #[test]
     fn a_memory_that_never_fills_is_not_full() {
         let mut w = Watch::new(T0, LONG, T0, 7);
         w.at(T0 + 181 * S, T0 + 181 * S, 7);
         assert!(w.full.is_none() && !w.stayed_full());
+    }
+
+    /// 40 s with a kill a second, then none for 136 s, as in a run where the
+    /// kernel went on taking pages from one process for another.
+    fn no_kill_for_136_s(stalls: impl Fn(u64) -> u64) -> Watch {
+        let mut w = watched_for(40);
+        for i in 401..=1760 {
+            let now = T0 + i * S / 10;
+            w.look(now, now, now, 40, stalls(i));
+        }
+        for i in 1761..=1800 {
+            let now = T0 + i * S / 10;
+            w.look(now, now, now, 40 + i - 1760, stalls(i));
+        }
+        assert!(w.is_over());
+        w
+    }
+
+    #[test]
+    fn a_memory_is_full_without_kills_while_allocations_wait() {
+        assert!(no_kill_for_136_s(|i| i).stayed_full());
+    }
+
+    #[test]
+    fn a_memory_with_neither_kills_nor_allocations_that_wait_is_not_full() {
+        assert!(!no_kill_for_136_s(|_| 0).stayed_full());
+        // Some more at the end do not make up for it.
+        assert!(!no_kill_for_136_s(|i| i.saturating_sub(1760)).stayed_full());
     }
 }

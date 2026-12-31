@@ -236,8 +236,15 @@ pub fn write_json_in_place(path: &Path, json: &[u8]) -> io::Result<()> {
 /// Writes `bytes` to `path` via `.<name>.tmp` and a rename, so readers
 /// never see a torn file. The temp file is opened with `O_NOFOLLOW`.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let (tmp, _) = write_beside(path, bytes, 0o644)?;
-    fs::rename(&tmp, path)
+    write_atomic_kept(path, bytes).map(drop)
+}
+
+/// [`write_atomic`], and the file: while it is open, no later one has its inode
+/// number.
+pub fn write_atomic_kept(path: &Path, bytes: &[u8]) -> io::Result<File> {
+    let (tmp, file) = write_beside(path, bytes, 0o644)?;
+    fs::rename(&tmp, path)?;
+    Ok(file)
 }
 
 /// [`write_atomic`] for a file that is for its owner alone. On some file
