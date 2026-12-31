@@ -899,10 +899,11 @@ fn run_one(
     }
 }
 
-/// A leg passes when the guest exited 0; the guest's own summary line must
-/// also not report failures (a zero exit with `N failed` is still a FAIL).
+/// A leg passes when the guest exited 0 and its own summary line is there and
+/// reports no failures. The guest writes that line last, so one that exits 0
+/// without it ended early, and its scenarios were not all run.
 fn leg_passed(code: i32, counts: Option<(u32, u32)>) -> bool {
-    code == 0 && counts.is_none_or(|(_, failed)| failed == 0)
+    code == 0 && counts.is_some_and(|(_, failed)| failed == 0)
 }
 
 fn run_leg(
@@ -1166,7 +1167,8 @@ const NEXT: &str = "vmtest: next?";
 /// number of `queue`, which the VMs of a leg share. A number goes to one VM
 /// only, and a VM that ends well was told a number past the last scenario, so
 /// when all of them end well every scenario ran, once. One that dies with a
-/// number in hand ends badly, which fails the leg.
+/// number in hand ends badly or without a result line, which fails the leg
+/// ([`leg_passed`]).
 fn run_queued(sink: &Sink, cmd: &mut Command, queue: &AtomicUsize) -> Result<ExitStatus> {
     run_piped(sink, cmd.stdin(Stdio::piped()), |stdin| {
         let mut stdin = stdin.expect("stdin is piped");
@@ -1764,6 +1766,14 @@ mod tests {
         assert_eq!(run("2").0, Some(3));
         let (code, log) = run("");
         assert_eq!((code, log.lines().count()), (Some(0), 4), "{log}");
+
+        // One that ends well with a number in hand has no result line.
+        let sink = Sink::new(false);
+        let mut quits = Command::new("sh");
+        quits.args(["-c", "echo 'vmtest: next?'; read -r i"]);
+        let status = run_queued(&sink, &mut quits, &queue).unwrap();
+        assert_eq!(status.code(), Some(0));
+        assert!(!leg_passed(0, parse_counts(&sink.into_log())));
     }
 
     #[test]
@@ -2167,7 +2177,7 @@ mod tests {
     fn a_guest_that_reports_failures_is_not_a_pass() {
         assert!(!leg_passed(0, Some((3, 1))));
         assert!(leg_passed(0, Some((3, 0))));
-        assert!(leg_passed(0, None));
+        assert!(!leg_passed(0, None), "it ended before its result");
         assert!(!leg_passed(1, Some((3, 0))));
     }
 
