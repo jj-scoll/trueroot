@@ -179,21 +179,34 @@ const BACKLOG: usize = 8000;
 /// ([`with_window`]).
 const BACKLOG_PAUSE: Duration = Duration::from_secs(10);
 
-/// Forks a child that exits at once: one exit record. Returns its pid.
+/// A child process that exits at once: one exit record. Returns its pid.
+///
+/// It borrows this process's memory, as with vfork(2). A fork copies the page
+/// tables, which took 10 ms a child after a scenario that had left 580 MB in
+/// this process, and a burst has to fit the consumer's pause.
 pub(super) fn fork_and_exit() -> Result<u32> {
-    // SAFETY: the child calls only `_exit`, which is async-signal-safe.
-    let pid = unsafe { libc::fork() };
-    match pid {
-        -1 => Err(std::io::Error::last_os_error()).context("fork"),
-        // SAFETY: as above.
-        0 => unsafe { libc::_exit(0) },
-        _ => {
-            // SAFETY: a null status pointer is allowed.
-            let r = unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
-            ensure!(r == pid, "waitpid: {}", std::io::Error::last_os_error());
-            Ok(pid.cast_unsigned())
-        }
+    extern "C" fn exit_at_once(_: *mut libc::c_void) -> libc::c_int {
+        0
     }
+    let mut stack = [0u128; 1024];
+    // SAFETY: the child runs `exit_at_once` alone, on a stack of its own
+    // (which grows down from the end of `stack`), and this thread stands
+    // still until it has ended.
+    let pid = unsafe {
+        libc::clone(
+            exit_at_once,
+            stack.as_mut_ptr_range().end.cast(),
+            libc::CLONE_VM | libc::CLONE_VFORK | libc::SIGCHLD,
+            std::ptr::null_mut(),
+        )
+    };
+    if pid == -1 {
+        return Err(std::io::Error::last_os_error()).context("clone");
+    }
+    // SAFETY: a null status pointer is allowed.
+    let r = unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
+    ensure!(r == pid, "waitpid: {}", std::io::Error::last_os_error());
+    Ok(pid.cast_unsigned())
 }
 
 /// A daemon whose consumer, paused for `pause`, has [`BACKLOG`] exits of this
@@ -1886,7 +1899,35 @@ fn integrity_filtered_views_tamper(ctx: &Ctx) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Event, recovery_shown, same_in_every_run, xc_level};
+    use super::{Event, fork_and_exit, recovery_shown, same_in_every_run, xc_level};
+
+    /// A fork leaves the pages of its parent to be copied at the next write,
+    /// one fault each, and takes longer the more of them earlier scenarios
+    /// left here.
+    #[test]
+    fn a_child_that_exits_at_once_copies_nothing() {
+        let faults = || {
+            // SAFETY: all zeroes is a valid `rusage`, which the call fills.
+            let mut u: libc::rusage = unsafe { std::mem::zeroed() };
+            // SAFETY: as above.
+            assert_eq!(
+                unsafe { libc::getrusage(libc::RUSAGE_THREAD, &raw mut u) },
+                0
+            );
+            u.ru_minflt
+        };
+        let mut held = vec![1u8; 256 * 4096];
+        let mut one = || {
+            let before = faults();
+            fork_and_exit().unwrap();
+            held.iter_mut().step_by(4096).for_each(|b| *b ^= 1);
+            std::hint::black_box(&held);
+            faults() - before
+        };
+        // The smallest of a few: another test may fork at the same time.
+        let copied = (0..5).map(|_| one()).min().unwrap();
+        assert!(copied < 50, "{copied} faults for 256 pages");
+    }
 
     #[test]
     fn two_runs_of_a_command_read_the_same() {
