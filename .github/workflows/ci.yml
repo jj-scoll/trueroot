@@ -317,7 +317,9 @@ jobs:
           nix develop .#build -c cargo zigbuild --release --target x86_64-unknown-linux-musl --package trueroot --package trueroot-vmtest --features trueroot/vm-tests
           # Its own invocation, so xtask's dependency features cannot change the binaries above.
           nix develop .#build -c cargo zigbuild --release --target x86_64-unknown-linux-musl --package xtask
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      # wait-build.sh looks for this step by its name.
+      - name: upload the binaries
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: vm-binaries
           path: |

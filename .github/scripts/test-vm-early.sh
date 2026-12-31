@@ -29,13 +29,13 @@ for _ in $(seq 50); do
 done
 exit 1
 EOF2
-# gh: line N of $T/<artifacts|jobs> at the Nth call, the last one from then on.
+# gh: line N of $T/jobs at the Nth call, the last one from then on.
 cat > "$T/bin/gh" <<'EOF2'
 #!/usr/bin/env bash
-case "$*" in *artifacts*) f=artifacts ;; *jobs*) f=jobs ;; *) exit 2 ;; esac
-echo x >> "$T/$f.n"
-line=$(head -n "$(wc -l < "$T/$f.n")" "$T/$f" | tail -n 1)
-[ "$line" != fail ] || { echo "HTTP 502" >&2; exit 1; }
+echo x >> "$T/asked"
+case "$*" in *jobs*) ;; *) exit 2 ;; esac
+line=$(head -n "$(wc -l < "$T/asked")" "$T/jobs" | tail -n 1)
+[ "$line" != fail ] || { echo "HTTP 403: API rate limit exceeded" >&2; exit 1; }
 while [ $# -gt 0 ]; do
   if [ "$1" = --jq ]; then exec jq -r "$2" <<< "$line"; fi
   shift
@@ -91,21 +91,23 @@ step
 ok "the step ends although nix leaves a helper behind" [ $((SECONDS - t0)) -lt 5 ]
 ok "and shows what the script said" grep -q 'ci-s2 did not start' "$T/log"
 
-wait_build() {
-  rm -f "$T"/{artifacts,jobs}.n "$T/slept"
-  PATH="$T/bin:$PATH" REPO=o/r RUN_ID=7 GH_TOKEN=x bash "$here/wait-build.sh" > "$T/log" 2>&1
+wait_build() { # `timeout`: a wait without an end is a failed case
+  rm -f "$T"/{asked,slept}
+  PATH="$T/bin:$PATH" REPO=o/r RUN_ID=7 GH_TOKEN=x timeout 30 bash "$here/wait-build.sh" > "$T/log" 2>&1
 }
-none='{"artifacts":[]}'
-there='{"artifacts":[{"name":"vm-binaries","created_at":"2026-12-30T10:05:00Z"}]}'
-old='{"artifacts":[{"name":"vm-binaries","created_at":"2026-12-30T09:05:00Z"}]}'
-job() { # CONCLUSION: the build job, started at 10:00
-  echo '{"jobs":[{"name":"check","conclusion":"failure"},{"name":"build","started_at":"2026-12-30T10:00:00Z","conclusion":'"$1"'}]}'
+looks() { wc -l < "$T/asked"; }
+job() { # CONCLUSION [UPLOAD]: the build job, and how its upload ended
+  echo '{"jobs":[{"name":"check","conclusion":"failure"},{"name":"build","conclusion":'"$1"',"steps":[
+    {"name":"build","conclusion":null},{"name":"upload the binaries","conclusion":'"${2:-null}"'}]}]}' | tr -d '\n'
+  echo
 }
-printf '%s\n' "$none" "$none" "$there" > "$T/artifacts"
-job null > "$T/jobs"
+upload=$(awk '/^      - / { name = "" } sub(/^      - name: /, "") { name = $0 } /uses: actions\/upload-artifact@/ { u = name }
+  u && /^ *name: vm-binaries$/ { print u; exit }' "$here/../workflows/ci.yml")
+ok "ci.yml has the step with that name" [ "$upload" = "upload the binaries" ]
+{ job null; job null; job null '"success"'; } > "$T/jobs"
 ok "it waits until the binaries are there" wait_build
-ok "it looked three times" [ "$(wc -l < "$T/slept")" = 2 ]
-echo "$none" > "$T/artifacts"
+ok "it looked three times, with one request each" [ "$(looks)$(wc -l < "$T/slept")" = 32 ]
+ok "and at most six times a minute" [ "$(sort -n "$T/slept" | head -n 1)" -ge 10 ]
 { job null; job '"failure"'; } > "$T/jobs"
 wait_build
 ok "a build that failed ends the wait" [ $? = 1 ]
@@ -118,15 +120,24 @@ done
 job '"success"' > "$T/jobs"
 wait_build
 ok "a build that passed without binaries is an error" [ $? = 1 ]
-echo "$old" > "$T/artifacts"
+{ job '"success"'; job '"success"' '"success"'; } > "$T/jobs"
+ok "but not when the step is listed a moment after the job" wait_build
+job '"success"' '"success"' > "$T/jobs"
 ok "a rerun leg takes the binaries of a build that passed before" wait_build
-printf '%s\n' "$old" "$old" "$there" > "$T/artifacts"
-job null > "$T/jobs"
-wait_build
-ok "binaries of an earlier attempt are not taken while it builds again" [ "$?$(wc -l < "$T/slept")" = 02 ]
-printf '%s\n' fail "$none" "$there" > "$T/artifacts"
-{ echo fail; echo '{"jobs":[]}'; job null; } > "$T/jobs"
+{ echo fail; echo '{"jobs":[]}'; job null '"success"'; } > "$T/jobs"
 ok "a failed look is tried again" wait_build
+
+echo fail > "$T/jobs"
+wait_build
+ok "without any answer it gives up" [ $? = 1 ]
+ok "after some minutes" [ "$(awk '{ s += $1 } END { print (s >= 240 && s <= 600) }' "$T/slept")" = 1 ]
+ok "and says so" grep -q '::error::no answer from GitHub about the build job' "$T/log"
+ok "with what GitHub said" grep -q 'rate limit exceeded' "$T/log"
+echo '{"jobs":[]}' > "$T/jobs"
+wait_build
+ok "the same when GitHub never lists a build job" [ $? = 1 ]
+{ for _ in 1 2 3; do for _ in $(seq 20); do echo fail; done; job null; done; job null '"success"'; } > "$T/jobs"
+ok "one answer starts the count again" wait_build
 
 [ "$bad" = 0 ] && echo "all cases passed"
 exit "$bad"
