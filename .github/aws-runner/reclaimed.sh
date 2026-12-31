@@ -13,9 +13,13 @@ set -euo pipefail
 
 : "${RUN_ID:?}" "${REPO:?}" "${GH_TOKEN:?}" "${GITHUB_OUTPUT:?}"
 
-# ci-ok fails whenever another job does, and cleanup tests nothing.
+# ci-ok fails whenever another job does, and cleanup tests nothing. `waited`:
+# a vm leg that ended while it waited for the binaries of build (the step of
+# ci.yml that runs wait-build.sh), so before any test.
 jobs=$(gh api "repos/$REPO/actions/runs/$RUN_ID/attempts/1/jobs?per_page=100" --paginate \
-  --jq '.jobs[] | select(.name != "ci-ok" and .name != "cleanup") | {name, conclusion, label: .labels[0]}')
+  --jq '.jobs[] | select(.name != "ci-ok" and .name != "cleanup")
+    | {name, conclusion, label: .labels[0],
+       waited: any(.steps[]?; .name == "wait for the binaries" and .conclusion == "failure")}')
 # Each attempt 1 box as [state reason, job key, runner label]; those are the
 # labels a re-run asks for. AWS lists a terminated
 # box for about an hour.
@@ -28,14 +32,15 @@ boxes=$(aws ec2 describe-instances \
 
 # Every box whose job did not succeed is needed again: the reclaimed ones,
 # those of jobs skipped because a job they need was lost, and those of the vm
-# legs when build was lost: they wait for its binaries (wait-build.sh) and
-# fail without them, which says nothing about the tests.
+# legs that got no binaries because build was lost, which says nothing about
+# the tests. A leg that had them failed by itself: build can be lost after its
+# upload.
 labels=$(jq -nc --slurpfile jobs <(printf '%s\n' "$jobs") --argjson boxes "$boxes" '
   [$boxes[] | select(.[0] == "Server.SpotInstanceTermination") | .[2]] as $lost
   | [$jobs[] | select(.conclusion != "success" and .conclusion != "skipped") | .label] as $failed
   | [$jobs[] | select(.conclusion == "success") | .label] as $passed
   | (if any($jobs[]; .name == "build" and (.label | IN(($failed - ($failed - $lost))[])))
-     then [$boxes[] | select(.[1] | startswith("vm-")) | .[2]] else [] end) as $waited
+     then [$jobs[] | select(.waited) | .label] else [] end) as $waited
   | if ($failed | length) > 0 and ($failed - $lost - $waited | length) == 0
     then [$boxes[] | select(.[2] | IN($passed[]) | not) | {(.[1]): .[2]}] | add
     else {} end')
