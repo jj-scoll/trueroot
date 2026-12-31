@@ -17,7 +17,7 @@ use trueroot::policy_maps::SHIPPED;
 use super::loader::{fresh, settle};
 use super::policy::POLICY_DIR;
 use super::prevention::LSM_DROP_IN;
-use super::{LEGS, Scenario, T2_LEGS};
+use super::{LEGS, Scenario};
 use crate::ctx::{CONFIG_PATH, Ctx, PIN_ROOT, TRUEROOT_BIN, wait_until, write_file};
 
 pub const SCENARIOS: &[Scenario] = &[
@@ -33,7 +33,16 @@ pub const SCENARIOS: &[Scenario] = &[
     },
     Scenario {
         name: "install_upgrade_keeps_tier",
-        distros: T2_LEGS,
+        // `T2_LEGS` without NixOS, where `install.sh` refuses.
+        distros: &[
+            "fedora",
+            "debian12",
+            "ubuntu2404",
+            "alma9",
+            "ubuntu2604",
+            "al2023",
+            "debian13",
+        ],
         run: install_upgrade_keeps_tier,
     },
     Scenario {
@@ -435,7 +444,25 @@ fn install_upgrade_keeps_tier(ctx: &Ctx) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{NIXOS, T2_LEGS};
     use super::*;
+
+    /// `install.sh` refuses there.
+    #[test]
+    fn no_installer_scenario_runs_on_nixos() {
+        for s in SCENARIOS.iter().chain(upgrade::SCENARIOS) {
+            assert!(!s.applies_to(NIXOS), "{} lists it", s.name);
+        }
+    }
+
+    #[test]
+    fn the_tier_is_kept_on_every_other_t2_leg() {
+        let named = |s: &&Scenario| s.name == "install_upgrade_keeps_tier";
+        let tier = SCENARIOS.iter().find(named).unwrap();
+        for leg in T2_LEGS.iter().filter(|l| **l != NIXOS) {
+            assert!(tier.applies_to(leg), "not on {leg}");
+        }
+    }
 
     /// Without a VM: a file that `pack.sh` reads and the scenario does not
     /// lay out fails here.
