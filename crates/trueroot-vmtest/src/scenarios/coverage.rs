@@ -184,21 +184,34 @@ const BACKLOG: usize = 8000;
 /// ([`with_window`]).
 const BACKLOG_PAUSE: Duration = Duration::from_secs(10);
 
-/// Forks a child that exits at once: one exit record. Returns its pid.
+/// A child process that exits at once: one exit record. Returns its pid.
+///
+/// It borrows this process's memory, as with vfork(2). A fork copies the page
+/// tables, which took 10 ms a child after a scenario that had left 580 MB in
+/// this process, and a burst has to fit the consumer's pause.
 pub(super) fn fork_and_exit() -> Result<u32> {
-    // SAFETY: the child calls only `_exit`, which is async-signal-safe.
-    let pid = unsafe { libc::fork() };
-    match pid {
-        -1 => Err(std::io::Error::last_os_error()).context("fork"),
-        // SAFETY: as above.
-        0 => unsafe { libc::_exit(0) },
-        _ => {
-            // SAFETY: a null status pointer is allowed.
-            let r = unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
-            ensure!(r == pid, "waitpid: {}", std::io::Error::last_os_error());
-            Ok(pid.cast_unsigned())
-        }
+    extern "C" fn exit_at_once(_: *mut libc::c_void) -> libc::c_int {
+        0
     }
+    let mut stack = [0u128; 1024];
+    // SAFETY: the child runs `exit_at_once` alone, on a stack of its own
+    // (which grows down from the end of `stack`), and this thread stands
+    // still until it has ended.
+    let pid = unsafe {
+        libc::clone(
+            exit_at_once,
+            stack.as_mut_ptr_range().end.cast(),
+            libc::CLONE_VM | libc::CLONE_VFORK | libc::SIGCHLD,
+            std::ptr::null_mut(),
+        )
+    };
+    if pid == -1 {
+        return Err(std::io::Error::last_os_error()).context("clone");
+    }
+    // SAFETY: a null status pointer is allowed.
+    let r = unsafe { libc::waitpid(pid, std::ptr::null_mut(), 0) };
+    ensure!(r == pid, "waitpid: {}", std::io::Error::last_os_error());
+    Ok(pid.cast_unsigned())
 }
 
 /// A daemon whose consumer, paused for `pause`, has [`BACKLOG`] exits of this
@@ -580,8 +593,7 @@ fn canary_quiet_under_ring_flood(ctx: &Ctx) -> Result<()> {
     fresh()?;
     let cfg = format!("ringbuf_bytes = 16384\n{CANARY_CFG}");
     let log = std::path::Path::new("/tmp/trueroot-vmtest-flood.log");
-    let d = ctx.start_daemon_logged(&cfg, &[], log);
-    ctx.wait_status(d.pid(), READY)?;
+    let (d, _) = ctx.start_daemon_logged_ready(&cfg, &[], log, READY)?;
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let flooders: Vec<_> = (0..FLOODERS)
         .map(|_| {
@@ -689,6 +701,7 @@ const XC_WORK: &str = "/var/tmp/trueroot-xc";
 /// `status.json` `cross_hook` once it has a baseline: before that the
 /// check gives no verdict, and a change would be taken as the start state.
 fn xc_armed(ctx: &Ctx) -> Result<serde_json::Value> {
+    crate::hold::bare("compares a trampoline's count with a tracepoint's");
     let deadline = Instant::now() + XC_WITHIN;
     loop {
         let s = ctx.status_json()?;
@@ -745,6 +758,7 @@ fn cross_hook_fallback_balanced(ctx: &Ctx) -> Result<()> {
 /// [`cross_hook_balanced`] with the daemon started with `args`; the count
 /// must be attached to `want_variant`.
 fn xc_balanced(ctx: &Ctx, args: &[&str], want_variant: &str) -> Result<()> {
+    crate::hold::bare("reads which programs are attached");
     use std::os::unix::fs::PermissionsExt;
     const THREADS: u64 = 4;
     const EACH: u64 = 300;
@@ -983,6 +997,7 @@ pub(super) fn recovers() -> Result<bool> {
 /// `status` lists the recovery program as attached exactly where it fits,
 /// and never as failed.
 fn recovery_attached(status: &serde_json::Value, want: bool) -> Result<()> {
+    crate::hold::bare("reads which programs are attached");
     let attached = status["hooks_attached"].to_string().contains(RECOVER_HOOK);
     ensure!(
         attached == want,
@@ -1690,6 +1705,7 @@ const INTEGRITY_CFG: &str = "integrity_interval_s = 2\ncoverage_interval_s = 360
 
 /// `status.json` `integrity.checks`, once the first run has finished.
 fn integrity_checks(ctx: &Ctx) -> Result<Vec<serde_json::Value>> {
+    crate::hold::bare("reads what the daemon says of its trampolines");
     crate::ctx::wait_until("status.json integrity", WITHIN, || {
         ctx.status_json().is_ok_and(|s| s["integrity"].is_object())
     })?;
@@ -1888,7 +1904,35 @@ fn integrity_filtered_views_tamper(ctx: &Ctx) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Event, recovery_shown, same_in_every_run, xc_level};
+    use super::{Event, fork_and_exit, recovery_shown, same_in_every_run, xc_level};
+
+    /// A fork leaves the pages of its parent to be copied at the next write,
+    /// one fault each, and takes longer the more of them earlier scenarios
+    /// left here.
+    #[test]
+    fn a_child_that_exits_at_once_copies_nothing() {
+        let faults = || {
+            // SAFETY: all zeroes is a valid `rusage`, which the call fills.
+            let mut u: libc::rusage = unsafe { std::mem::zeroed() };
+            // SAFETY: as above.
+            assert_eq!(
+                unsafe { libc::getrusage(libc::RUSAGE_THREAD, &raw mut u) },
+                0
+            );
+            u.ru_minflt
+        };
+        let mut held = vec![1u8; 256 * 4096];
+        let mut one = || {
+            let before = faults();
+            fork_and_exit().unwrap();
+            held.iter_mut().step_by(4096).for_each(|b| *b ^= 1);
+            std::hint::black_box(&held);
+            faults() - before
+        };
+        // The smallest of a few: another test may fork at the same time.
+        let copied = (0..5).map(|_| one()).min().unwrap();
+        assert!(copied < 50, "{copied} faults for 256 pages");
+    }
 
     #[test]
     fn two_runs_of_a_command_read_the_same() {

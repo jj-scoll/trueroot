@@ -201,7 +201,7 @@ pub(super) fn av_prepare(ctx: &Ctx, extra_cfg: &str) -> Result<String> {
 }
 
 fn av_start(ctx: &Ctx, cfg: &str, extra_args: &[&str]) -> Result<DaemonGuard> {
-    let d = ctx.start_daemon_with(cfg, extra_args);
+    let (d, _) = ctx.start_daemon_ready(cfg, extra_args, READY)?;
     wait_scanning(ctx, d.pid())?;
     Ok(d)
 }
@@ -1174,8 +1174,7 @@ fn av_mmap_hook_unresolved_fails_open(ctx: &Ctx) -> Result<()> {
 /// status` says the antivirus is disabled.
 fn av_off_hook_not_attached(ctx: &Ctx) -> Result<()> {
     fresh()?;
-    let d = ctx.start_daemon("");
-    let status = ctx.wait_status(d.pid(), READY)?;
+    let (d, status) = ctx.start_daemon_ready("", &[], READY)?;
     ensure!(status["tier"] == "T2", "tier {} (want T2)", status["tier"]);
     for list in ["hooks_attached", "hooks_failed"] {
         let names = hooks(&status, list);

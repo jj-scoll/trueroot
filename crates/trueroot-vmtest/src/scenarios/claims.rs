@@ -336,6 +336,7 @@ pub const RUN_ALL: &[&str] = &[
     "crates/trueroot/src/cli/status.rs",
     // The harness core, and the scenario files other modules import.
     "crates/trueroot-vmtest/src/ctx.rs",
+    "crates/trueroot-vmtest/src/hold.rs",
     "crates/trueroot-vmtest/src/lib.rs",
     "crates/trueroot-vmtest/src/main.rs",
     "crates/trueroot-vmtest/src/soak.rs",

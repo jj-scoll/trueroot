@@ -31,11 +31,12 @@ concurrency:
   cancel-in-progress: true
 
 # Nix store caches (cache-nix-action on actions/cache): `nix-devshell-*` holds
-# the dev shell, saved by `check`, restored by check, dist and build;
-# `nix-nixos-*` holds what `nix flake check` needs. Both are saved on main only
-# and restored everywhere (PRs can read main's caches). The vm legs take lima
-# and qemu straight from cache.nixos.org. Both keys carry the installed Nix
-# version, so a Nix change starts a cold cache.
+# the dev shell, saved by `check`, restored by check and dist; `nix-build-*`
+# the smaller `build` shell, saved and restored by build; `nix-nixos-*` what
+# `nix flake check` needs. All are saved on main only and restored everywhere
+# (PRs can read main's caches). The vm legs take lima and qemu straight from
+# cache.nixos.org. Every key carries the installed Nix version, so a Nix change
+# starts a cold cache.
 #
 # The installer is pinned to v3.24.5: from v3.25.0 the store database has a
 # 10th ValidPaths column (provenance) that cache-nix-action v7.0.2's merge.sql
@@ -51,31 +52,17 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       code: ${{ steps.diff.outputs.code }}
-      # The vm legs for this event (a JSON list): vm's matrix and launch's
-      # boxes both come from here.
-      distros: ${{ github.event_name == 'pull_request' && '["ubuntu2404"]' || github.event_name == 'push' && '["ubuntu2404","debian12","alma9"]' || '["fedora","debian12","ubuntu2404","ubuntu2404-nolsm","alma9","ubuntu2604","al2023","debian13"]' }}
+      # The vm legs for this event (a JSON list).
+      distros: ${{ steps.diff.outputs.distros }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        if: github.event_name == 'pull_request'
         with:
           fetch-depth: 2
+          sparse-checkout: .github/scripts
       - id: diff
-        run: |
-          if [ "${{ github.event_name }}" != pull_request ]; then
-            echo code=true >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          # HEAD is the PR's merge commit; its first parent is the base.
-          files=$(git diff --name-only HEAD^1 HEAD)
-          code=false
-          while IFS= read -r f; do
-            case "$f" in
-              docs/*|*.md) ;;
-              *) code=true ;;
-            esac
-          done <<< "$files"
-          echo "$files"
-          echo "code=$code" | tee -a "$GITHUB_OUTPUT"
+        env:
+          EVENT: ${{ github.event_name }}
+        run: bash .github/scripts/changed.sh
 
   # Every job but changes, launch and cleanup runs on its own ephemeral EC2
   # box (c8i.8xlarge, nested KVM), not on GitHub's metered runners: on
@@ -84,14 +71,15 @@ jobs:
   # run in this event, from the same conditions those jobs use; each box runs
   # one single-use (JIT) runner whose label ends in a random nonce, then
   # powers itself off. A job runs on ubuntu-latest only when launch was
-  # skipped (changes failed, a PR from a fork, or another repository); a
-  # failed launch skips the jobs rather than leaving them queued for a box,
+  # skipped (a PR from a fork, or another repository); a failed launch skips
+  # the jobs rather than leaving them queued for a box,
   # and ci-ok then fails. A fork's PR gets no secrets or OIDC token, so its
   # code never reaches these boxes: it is tested on GitHub's runners instead.
   # The role's OIDC trust admits any ref of this repository. See
   # .github/aws-runner/.
+  #
+  # launch does not wait for `changes`; it asks the same script itself.
   launch:
-    needs: changes
     if: >-
       github.repository == 'jj-scoll/trueroot' &&
       (github.event_name != 'pull_request' ||
@@ -106,7 +94,14 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          sparse-checkout: .github/aws-runner
+          fetch-depth: 2
+          sparse-checkout: |
+            .github/aws-runner
+            .github/scripts
+      - id: diff
+        env:
+          EVENT: ${{ github.event_name }}
+        run: bash .github/scripts/changed.sh
       - uses: aws-actions/configure-aws-credentials@dc15517bef6b1d2dbba9c6871a971c61ecfbc08e # v6.3.2
         with:
           role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/trueroot-ci-runner
@@ -115,9 +110,9 @@ jobs:
       - id: launch
         name: launch the boxes
         env:
-          CODE: ${{ needs.changes.outputs.code }}
+          CODE: ${{ steps.diff.outputs.code }}
           NIGHTLY: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
-          DISTROS: ${{ join(fromJSON(needs.changes.outputs.distros), ' ') }}
+          DISTROS: ${{ join(fromJSON(steps.diff.outputs.distros), ' ') }}
           # dist's matrix (keep the two in step).
           DIST_TARGETS: x86_64-unknown-linux-musl aarch64-unknown-linux-musl
           RUN_ID: ${{ github.run_id }}
@@ -154,6 +149,10 @@ jobs:
       # file:line in panics and backtraces.
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
       CARGO_PROFILE_TEST_DEBUG: line-tables-only
+      # The checks run side by side, and the ones that build have a target
+      # folder each. GitHub's own runner has 4 threads and 14 GB of disk: there
+      # they take turns and share one folder.
+      TURN: ${{ needs.launch.result != 'success' && 'flock /tmp/turn' || '' }}
     steps:
       - name: free runner disk
         run: |
@@ -161,6 +160,38 @@ jobs:
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
           df -h /
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      # These need only the checkout, so they run while Nix is set up. A
+      # background step that fails, fails the job at `wait-all`.
+      - name: install and uninstall scripts
+        background: true
+        run: $TURN sh packaging/test-install.sh
+      - name: dogfood post-boot check
+        background: true
+        run: sh deploy/dogfood/test-postboot.sh
+      - name: dogfood setup
+        background: true
+        run: sh deploy/dogfood/test-setup.sh
+      - name: runner launch retries a failed listing
+        background: true
+        run: bash .github/aws-runner/test-launch.sh
+      - name: only jobs lost to a spot reclaim are re-run
+        background: true
+        run: bash .github/aws-runner/test-reclaimed.sh
+      - name: ci-ok gate verdicts
+        background: true
+        run: bash .github/scripts/test-ci-gate.sh
+      - name: release gate verdicts
+        background: true
+        run: bash .github/scripts/test-release-gate.sh
+      - name: which boxes and legs a run gets
+        background: true
+        run: bash .github/scripts/test-changed.sh
+      - name: cargo-test.sh verdicts
+        background: true
+        run: bash .github/scripts/test-cargo-test.sh
+      - name: VMs boot during the build
+        background: true
+        run: bash .github/scripts/test-vm-early.sh
       - uses: DeterminateSystems/nix-installer-action@3138316df39ed29be04236d7ffc686fa525866aa # v23
         with:
           source-tag: v3.24.5
@@ -171,37 +202,43 @@ jobs:
           primary-key: nix-devshell-${{ runner.os }}-${{ steps.nixver.outputs.v }}-${{ hashFiles('flake.nix', 'flake.lock') }}
           restore-prefixes-first-match: nix-devshell-${{ runner.os }}-${{ steps.nixver.outputs.v }}-
           save: ${{ github.ref == 'refs/heads/main' }}
-      - name: fmt
-        run: nix develop -c cargo fmt --check
-      - name: clippy
-        run: nix develop -c cargo clippy --workspace -- -D warnings
-      - name: shellcheck
-        run: nix develop -c shellcheck deploy/dogfood/*.sh deploy/wazuh/*.sh packaging/*.sh .github/aws-runner/*.sh .github/scripts/*.sh
-      - name: dogfood post-boot check
-        run: sh deploy/dogfood/test-postboot.sh
-      - name: dogfood setup
-        run: sh deploy/dogfood/test-setup.sh
-      - name: install and uninstall scripts
-        run: sh packaging/test-install.sh
-      - name: runner launch retries a failed listing
-        run: bash .github/aws-runner/test-launch.sh
-      - name: only jobs lost to a spot reclaim are re-run
-        run: bash .github/aws-runner/test-reclaimed.sh
-      - name: ci-ok gate verdicts
-        run: bash .github/scripts/test-ci-gate.sh
-      - name: release gate verdicts
-        run: bash .github/scripts/test-release-gate.sh
+      # At most 10 background steps run at once; the longest come first.
       - name: test
-        run: nix develop -c cargo test --workspace
+        background: true
+        run: $TURN nix develop -c bash .github/scripts/cargo-test.sh --workspace
+      - name: clippy
+        background: true
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target${{ needs.launch.result == 'success' && '/clippy' || '' }}
+        run: $TURN nix develop -c cargo clippy --workspace -- -D warnings
+      # The three share a target folder: one builds xtask, the others wait.
       - name: failure table
-        run: nix develop -c cargo xtask failure-table-check
+        background: true
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target${{ needs.launch.result == 'success' && '/xtask' || '' }}
+        run: $TURN nix develop -c cargo xtask failure-table-check
       - name: sigma boundary
-        run: nix develop -c cargo xtask sigma-boundary-check
-      - name: licenses
-        run: nix develop -c cargo deny check licenses sources
+        background: true
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target${{ needs.launch.result == 'success' && '/xtask' || '' }}
+        run: $TURN nix develop -c cargo xtask sigma-boundary-check
       # The release archive carries this file; a release needs this job green.
       - name: third-party licence texts are up to date
-        run: nix develop -c cargo xtask licences-check
+        background: true
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target${{ needs.launch.result == 'success' && '/xtask' || '' }}
+        run: $TURN nix develop -c cargo xtask licences-check
+      - name: fmt
+        background: true
+        run: nix develop -c cargo fmt --check
+      - name: shellcheck
+        background: true
+        run: nix develop -c shellcheck deploy/dogfood/*.sh deploy/wazuh/*.sh packaging/*.sh .github/aws-runner/*.sh .github/scripts/*.sh
+      - name: licenses
+        background: true
+        run: nix develop -c cargo deny check licenses sources
+      - name: every check above passed
+        wait-all:
       # A new RustSec advisory can appear without any change here, so it fails
       # the nightly only. Elsewhere the step shows its error and the job goes on.
       - name: advisories
@@ -266,19 +303,23 @@ jobs:
         run: echo "v=$(nix --version | tr -cs 'A-Za-z0-9.' '-')" >> "$GITHUB_OUTPUT"
       - uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7.0.2
         with:
-          primary-key: nix-devshell-${{ runner.os }}-${{ steps.nixver.outputs.v }}-${{ hashFiles('flake.nix', 'flake.lock') }}
-          restore-prefixes-first-match: nix-devshell-${{ runner.os }}-${{ steps.nixver.outputs.v }}-
-          save: false
+          # The `build` shell: half the size of the default one, which `check`
+          # keeps. Its own key, for a restore unpacks all that was saved.
+          primary-key: nix-build-${{ runner.os }}-${{ steps.nixver.outputs.v }}-${{ hashFiles('flake.nix', 'flake.lock') }}
+          restore-prefixes-first-match: nix-build-${{ runner.os }}-${{ steps.nixver.outputs.v }}-
+          save: ${{ github.ref == 'refs/heads/main' }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          cmd-format: nix develop -c {0}
+          cmd-format: nix develop .#build -c {0}
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: build
         run: |
-          nix develop -c cargo zigbuild --release --target x86_64-unknown-linux-musl --package trueroot --package trueroot-vmtest --features trueroot/vm-tests
+          nix develop .#build -c cargo zigbuild --release --target x86_64-unknown-linux-musl --package trueroot --package trueroot-vmtest --features trueroot/vm-tests
           # Its own invocation, so xtask's dependency features cannot change the binaries above.
-          nix develop -c cargo zigbuild --release --target x86_64-unknown-linux-musl --package xtask
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+          nix develop .#build -c cargo zigbuild --release --target x86_64-unknown-linux-musl --package xtask
+      # wait-build.sh looks for this step by its name.
+      - name: upload the binaries
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: vm-binaries
           path: |
@@ -333,9 +374,14 @@ jobs:
             --apply 'cs: builtins.concatStringsSep "\n" (map (c: c.outPath) (builtins.attrValues cs))' \
             | xargs -r nix store delete
 
+  # Does not need `build`: its box is up as early as build's, so it gets ready
+  # and boots its VMs while the binaries are compiled, then waits for them.
   vm:
-    needs: [changes, build, launch]
-    if: ${{ !cancelled() && needs.build.result == 'success' && (needs.launch.result == 'success' || needs.launch.result == 'skipped') }}
+    needs: [changes, launch]
+    if: ${{ !cancelled() && needs.changes.outputs.code == 'true' && (needs.launch.result == 'success' || needs.launch.result == 'skipped') }}
+    permissions:
+      actions: read # wait-build.sh
+      contents: read
     runs-on: ${{ fromJSON(needs.launch.outputs.labels || '{}')[format('vm-{0}', matrix.distro)] || 'ubuntu-latest' }}
     timeout-minutes: ${{ needs.launch.result == 'success' && 50 || 360 }}
     # On an EC2 box, Lima tries the image mirror first (xtask vmtest): the
@@ -343,6 +389,17 @@ jobs:
     # mirror-images.yml fills it. Anything missing falls back to upstream.
     env:
       TRUEROOT_IMAGE_MIRROR: ${{ needs.launch.result == 'success' && format('https://trueroot-ci-images-{0}.s3.ca-central-1.amazonaws.com', secrets.AWS_ACCOUNT_ID) || '' }}
+      TRUEROOT_VM_TAG: ci
+      # VMs per leg, which share its scenarios (`xtask vmtest --shards`).
+      # 3 on GitHub's runner: 12 GiB of the 14 GiB budget; 3 beat 2 by 10-34%
+      # on every leg, fast-feedback Task 8.
+      # 12 on an EC2 box (32 vCPU, 61 GiB): 48 GiB of VMs, and each VM
+      # averages half a core, so 48 vCPUs overcommit safely.
+      # 24 for ubuntu2404, the one leg measured with it (30 Dec, a box to
+      # itself): all scenarios took 279 s with 24 VMs and 472 s with 12. The
+      # VMs held 34 GiB of memory at most, 25 GiB stayed free. On the
+      # disk a VM takes 1 GiB, 2 at most, of the box's 100.
+      SHARDS: ${{ needs.launch.result == 'success' && (matrix.distro == 'ubuntu2404' && '24' || '12') || '3' }}
     strategy:
       fail-fast: false
       matrix:
@@ -362,29 +419,49 @@ jobs:
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
+      - id: boot
+        name: boot the VMs
+        if: inputs.scenarios == ''
+        background: true
+        env:
+          DISTRO: ${{ matrix.distro }}
+        # To a file: nix's crash handler lives as long as the VMs, and would
+        # keep the output of the step open.
+        run: |
+          rc=0
+          nix shell --inputs-from . nixpkgs#lima nixpkgs#qemu -c bash .github/scripts/boot-vms.sh "$DISTRO" "$SHARDS" > "$RUNNER_TEMP/boot-vms.log" 2>&1 || rc=$?
+          cat "$RUNNER_TEMP/boot-vms.log"
+          exit "$rc"
+      - name: wait for the binaries
+        env:
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          GH_TOKEN: ${{ github.token }}
+        run: nix shell --inputs-from . nixpkgs#gh -c bash .github/scripts/wait-build.sh
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: vm-binaries
           path: target/vm
       # The leg needs only limactl and qemu, taken from the flake's pinned
       # nixpkgs (the same store paths as the dev shell's), not the Rust toolchain.
-      # --shards 3 on GitHub's runner: three VMs each run a third of `all` (12 GiB of
-      # the 14 GiB budget; 3 beat 2 by 10-34% on every leg, fast-feedback Task 8).
-      # --shards 12 on an EC2 box (32 vCPU, 61 GiB): 48 GiB of VMs, and each VM
-      # averages half a core, so 48 vCPUs overcommit safely. On a PR,
-      # --changed origin/main runs only the scenario modules the diff can
-      # affect (main and the nightly run everything).
+      # On a PR, --changed origin/main runs only the scenario modules the diff
+      # can affect (main and the nightly run everything).
+      - name: the VMs are up
+        wait-all:
       - name: vmtest
         if: inputs.scenarios == ''
         env:
           CHANGED: ${{ github.event_name == 'pull_request' && '--changed origin/main' || '' }}
-          SHARDS: ${{ runner.environment == 'self-hosted' && '12' || '3' }}
+          # On a PR alone, daemons start on kernel functions that something
+          # already holds. main and the nightly start them as a user does.
+          HOLD: ${{ github.event_name == 'pull_request' && '--hold' || '' }}
         run: |
           chmod +x target/vm/xtask
-          # $CHANGED is deliberately unquoted: it must split into two words.
+          # Both deliberately unquoted: $CHANGED must split into two words,
+          # and $HOLD into none where it is empty.
           # shellcheck disable=SC2086
           nix shell --inputs-from . nixpkgs#lima nixpkgs#qemu -c \
-            target/vm/xtask vmtest --distro "${{ matrix.distro }}" --scenario all --shards "$SHARDS" $CHANGED --prebuilt target/vm
+            target/vm/xtask vmtest --distro "${{ matrix.distro }}" --scenario all --shards "$SHARDS" $CHANGED $HOLD --prebuilt target/vm
       # Targeted repeat (workflow_dispatch with `scenarios`): each repetition
       # gets its own freshly created VM (TRUEROOT_VM_TAG=rep<i>, so its own
       # Lima instance: one boot, a clean daemon and state dir) in which the

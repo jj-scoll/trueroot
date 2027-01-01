@@ -136,6 +136,7 @@ pub(crate) fn heartbeat_cfg() -> String {
 }
 
 pub(super) fn links_dir() -> std::path::PathBuf {
+    crate::hold::bare("looks at the link pins");
     Path::new(PIN_ROOT).join("links")
 }
 
@@ -188,9 +189,7 @@ pub(super) fn start_ready(
     cfg: &str,
     extra: &[&str],
 ) -> Result<(DaemonGuard, serde_json::Value)> {
-    let d = ctx.start_daemon_with(cfg, extra);
-    let status = ctx.wait_status(d.pid(), READY)?;
-    Ok((d, status))
+    ctx.start_daemon_ready(cfg, extra, READY)
 }
 
 /// Starts the daemon with its stderr in `log` and waits until it has
@@ -1485,6 +1484,7 @@ fn core_reject_is_tx_and_unpins_old_links(ctx: &Ctx) -> Result<()> {
 }
 
 fn core_reject_after(ctx: &Ctx, cfg: &str) -> Result<()> {
+    crate::hold::bare("reads which programs are attached");
     println!("config: {cfg:?}");
     fresh()?;
     let (mut a, _) = start_ready(ctx, cfg, &[])?;

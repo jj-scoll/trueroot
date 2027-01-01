@@ -18,9 +18,9 @@ case "$*" in
   *generate-jitconfig*)
     echo "$*" >> "$state/gh-args"
     for a in "$@"; do
-      case "$a" in name=*) echo "${a#name=}" >> "$state/names" ;; esac
+      case "$a" in name=*) name=${a#name=}; echo "$name" >> "$state/names" ;; esac
     done
-    printf 'QUJD\tself-hosted\n'
+    printf '%s\tself-hosted\n' "$(printf %s "$name" | base64 -w0)"
     ;;
   *actions/runners*)
     if [ ! -e "$state/listed" ]; then
@@ -34,10 +34,26 @@ case "$*" in
 esac
 EOF
 cat > "$tmp/bin/aws" <<'EOF'
-#!/bin/sh
+#!/usr/bin/env bash
+# With $TOGETHER, answers only once that many boxes have been asked for, or
+# fails after 5 s. $NO_BOX_FOR: a key that never gets one.
 echo "$*" >> "$FAKE_STATE/aws-args"
-echo i-0123456789abcdef0
+for a in "$@"; do
+  case "$a" in file://*) cat "${a#file://}" >> "$FAKE_STATE/user-data" ;; esac
+done
+if [ -n "${NO_BOX_FOR:-}" ] && [[ $* == *"Key=gh-job,Value=$NO_BOX_FOR}"* ]]; then
+  echo "no capacity" >&2
+  exit 1
+fi
+for _ in $(seq 50); do
+  [ "$(wc -l < "$FAKE_STATE/aws-args")" -lt "${TOGETHER:-1}" ] || { echo i-0123456789abcdef0; exit 0; }
+  "$REAL_SLEEP" 0.1
+done
+echo "the other boxes were not asked for" >&2
+exit 1
 EOF
+REAL_SLEEP=$(command -v sleep)
+export REAL_SLEEP
 printf '#!/bin/sh\n:\n' > "$tmp/bin/sleep"
 chmod +x "$tmp/bin/"*
 
@@ -86,3 +102,29 @@ grep -q 'labels\[\]=tr-1-1-a-0ld ' "$tmp/gh-args" || { cat "$tmp/gh-args"; echo 
 grep -q '^tr-1-2-a-' "$tmp/names" || { cat "$tmp/names"; echo "FAIL: relaunched runner has no name of its own"; exit 1; }
 if grep -q 'MarketType=spot' "$tmp/aws-args"; then cat "$tmp/aws-args"; echo "FAIL: MARKETS=on-demand asked for spot"; exit 1; fi
 echo "ok: a relaunch is on-demand and keeps the lost box's label"
+
+# Boxes are started side by side, each with the JIT config of its own runner,
+# and nothing that holds one is left behind.
+fresh() { rm -rf "$tmp"/{aws-args,gh-args,names,user-data,github-output,runner} && mkdir "$tmp/runner"; }
+several() {
+  PATH="$tmp/bin:$PATH" FAKE_STATE="$tmp" KEYS="a b c" RUN_ID=1 RUN_ATTEMPT=1 \
+    REPO=o/r GH_TOKEN=x GITHUB_OUTPUT="$out" RUNNER_TEMP="$tmp/runner" \
+    RUNNER_LAUNCH_TEMPLATE=lt-test RUNNER_SUBNETS="subnet-x" \
+    bash "$here/launch.sh" > "$tmp/log" 2>&1
+}
+fresh
+TOGETHER=3 MARKETS=spot several || { cat "$tmp/log"; echo "FAIL: the boxes are not started side by side"; exit 1; }
+grep -q 'all 3 runners online' "$tmp/log" || { cat "$tmp/log"; echo "FAIL: not all three are waited for"; exit 1; }
+[ "$(sed -n 's/^labels=//p' "$out" | jq -r 'keys | join(" ")')" = "a b c" ] || { cat "$out"; echo "FAIL: a key has no label"; exit 1; }
+[ "$(sed -n "s/^JIT='\(.*\)'$/\1/p" "$tmp/user-data" | sort -u | wc -l)" = 3 ] || { echo "FAIL: two boxes share a JIT config"; exit 1; }
+[ -z "$(ls -A "$tmp/runner")" ] || { ls -A "$tmp/runner"; echo "FAIL: files are left"; exit 1; }
+echo "ok: the boxes are started side by side"
+
+# One that cannot be started fails the launch, whichever it is.
+for key in a b c; do
+  fresh
+  if NO_BOX_FOR=$key several; then cat "$tmp/log"; echo "FAIL: a launch without $key passed"; exit 1; fi
+  grep -q "::error::$key: no box could be launched" "$tmp/log" || { cat "$tmp/log"; echo "FAIL: $key is not named"; exit 1; }
+  ! grep -q '^labels=' "$out" 2> /dev/null || { echo "FAIL: labels without $key"; exit 1; }
+done
+echo "ok: a box that cannot be started fails the launch"

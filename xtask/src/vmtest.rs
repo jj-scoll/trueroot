@@ -12,18 +12,19 @@
 //! untracked files (`scenarios/claims.rs` decides); a base that cannot be
 //! resolved, or any git failure, runs everything.
 //! `--shards N` gives each leg N instances `trueroot-<distro>-<tag>-s<k>`
-//! that run shard k of N of `all` at the same time (the guest's
-//! `--shard K/N`); the summary adds the shards' counts per leg.
+//! that share the scenarios of `all`: a VM that is free asks for the next one
+//! (the guest's `--shard queue`); the summary adds the shards' counts per leg.
 //! Instances stay on disk; delete them with
 //! `limactl delete -f trueroot-<distro>-<tag>`. Only instances carrying this
 //! worktree's tag are ever started, stopped or modified; untagged
 //! `trueroot-*` instances belong to older runs and are left alone.
 //! BPF is only ever loaded inside the guest, never on the host.
 
-use std::io::{BufRead, BufReader, Read};
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Output, Stdio};
+use std::process::{ChildStdin, Command, ExitStatus, Output, Stdio};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread::{self, sleep};
@@ -285,14 +286,17 @@ pub struct Plan {
     /// of units.
     pub jobs: usize,
     pub tag: String,
-    /// VMs per leg (`--shards`); each runs one shard of `all`.
+    /// VMs per leg (`--shards`), which share the scenarios of `all`.
     pub shards: usize,
     /// `--changed`: run only these scenario modules (guest `--modules`);
     /// `None` runs every module.
     pub modules: Option<Vec<&'static str>>,
+    /// `--hold`: the guests put placeholders on the daemon's kernel functions
+    /// (`crates/trueroot-vmtest/src/hold.rs`).
+    pub hold: bool,
 }
 
-/// One VM of a run: shard `shard` (1-based) of `leg`.
+/// One VM of a run: number `shard` (1-based) of `leg`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Unit<'a> {
     pub leg: &'a Leg,
@@ -330,7 +334,7 @@ impl Plan {
         }
     }
 
-    /// The guest command that runs `scenario` for `u`; `--shard K/N` only
+    /// The guest command that runs `scenario` for `u`; `--shard queue` only
     /// when sharded and `--modules` only under `--changed`, so a plain run
     /// sends exactly what it always has.
     pub fn guest_argv(&self, u: &Unit, scenario: &str) -> Vec<String> {
@@ -347,7 +351,7 @@ impl Plan {
         .to_vec();
         if self.shards > 1 {
             argv.push("--shard".to_owned());
-            argv.push(format!("{}/{}", u.shard, self.shards));
+            argv.push(if self.hold { "queue-held" } else { "queue" }.to_owned());
         }
         if let Some(modules) = &self.modules {
             argv.push("--modules".to_owned());
@@ -399,6 +403,7 @@ pub fn plan(distro: &str, scenario: &str, jobs: usize, shards: usize, tag: &str)
         tag: tag.to_owned(),
         shards,
         modules: None,
+        hold: false,
     })
 }
 
@@ -594,6 +599,7 @@ impl Binaries {
 /// keep running after a failure so the report is complete.
 /// `changed` is the `--changed` base ref: run only the modules its diff can
 /// affect (see [`changed_plan`]); nothing to run is a pass without a VM.
+#[expect(clippy::too_many_arguments, reason = "one per flag")]
 pub fn run(
     distro: &str,
     scenario: &str,
@@ -602,10 +608,15 @@ pub fn run(
     keep: bool,
     binaries: &Binaries,
     changed: Option<&str>,
+    hold: bool,
 ) -> Result<bool> {
     let root = std::fs::canonicalize(workspace_root()).context("canonicalizing the repo root")?;
     let tag = resolve_tag(env_tag()?.as_deref(), &root)?;
     let mut plan = plan(distro, scenario, jobs, shards, &tag)?;
+    if hold && shards == 1 {
+        bail!("--hold needs --shards 2 or more");
+    }
+    plan.hold = hold;
     if let Some(base) = changed {
         if scenario != "all" {
             bail!("--changed needs --scenario all, not {scenario:?}");
@@ -643,7 +654,22 @@ pub fn run(
         plan.jobs
     );
     let t0 = Instant::now();
-    let results = run_pool(&plan, |u| run_one(&plan, u, &bin_dir, scenario, keep, t0));
+    let queues: BTreeMap<&str, AtomicUsize> = plan
+        .legs
+        .iter()
+        .map(|l| (l.distro, AtomicUsize::new(0)))
+        .collect();
+    let results = run_pool(&plan, |u| {
+        run_one(
+            &plan,
+            u,
+            &queues[u.leg.distro],
+            &bin_dir,
+            scenario,
+            keep,
+            t0,
+        )
+    });
 
     let wall = t0.elapsed();
     println!(
@@ -822,6 +848,7 @@ fn summarize(results: &[LegResult], shards: usize) -> (String, bool) {
 fn run_one(
     plan: &Plan,
     u: &Unit,
+    queue: &AtomicUsize,
     bin_dir: &Path,
     scenario: &str,
     keep: bool,
@@ -834,7 +861,7 @@ fn run_one(
     sink.line(&format!("=== vmtest leg {label} ({inst})"));
     let mut code = None;
     let leg_run = catch_unwind(AssertUnwindSafe(|| {
-        run_leg(&sink, plan, u, &inst, bin_dir, scenario)
+        run_leg(&sink, plan, u, queue, &inst, bin_dir, scenario)
     }))
     .unwrap_or_else(|_| Err(anyhow::anyhow!("leg panicked")));
     match leg_run {
@@ -873,22 +900,24 @@ fn run_one(
     }
 }
 
-/// A leg passes when the guest exited 0; the guest's own summary line must
-/// also not report failures (a zero exit with `N failed` is still a FAIL).
+/// A leg passes when the guest exited 0 and its own summary line is there and
+/// reports no failures. The guest writes that line last, so one that exits 0
+/// without it ended early, and its scenarios were not all run.
 fn leg_passed(code: i32, counts: Option<(u32, u32)>) -> bool {
-    code == 0 && counts.is_none_or(|(_, failed)| failed == 0)
+    code == 0 && counts.is_some_and(|(_, failed)| failed == 0)
 }
 
 fn run_leg(
     sink: &Sink,
     plan: &Plan,
     u: &Unit,
+    queue: &AtomicUsize,
     inst: &str,
     bin_dir: &Path,
     scenario: &str,
 ) -> Result<i32> {
     stage(sink, u.leg, inst, bin_dir)?;
-    let status = run_logged(sink, guest(inst).args(plan.guest_argv(u, scenario)))
+    let status = run_queued(sink, guest(inst).args(plan.guest_argv(u, scenario)), queue)
         .context("running trueroot-vmtest in the guest")?;
     // A signal-killed ssh has no code; treat it as a failure.
     Ok(status.code().unwrap_or(1))
@@ -1041,8 +1070,9 @@ fn ensure_bpf_lsm(sink: &Sink, inst: &str) -> Result<()> {
     }
     let start = Instant::now();
     loop {
-        sleep(Duration::from_secs(10));
-        // Errors are expected while the guest reboots; keep polling.
+        sleep(Duration::from_secs(1));
+        // Until it is down the guest answers with the old list, which has no
+        // bpf. Errors are expected while it reboots; keep polling.
         if let Ok(lsm) = read_lsm(inst)
             && lsm_has_bpf(&lsm)
         {
@@ -1050,6 +1080,12 @@ fn ensure_bpf_lsm(sink: &Sink, inst: &str) -> Result<()> {
                 "{inst}: BPF-LSM active after reboot: {}",
                 lsm.trim()
             ));
+            // sshd is up before the boot is over. Fails for `degraded`, which
+            // is the image's own business.
+            run_logged(
+                sink,
+                guest(inst).args(["systemctl", "is-system-running", "--wait"]),
+            )?;
             return Ok(());
         }
         if start.elapsed() > REBOOT_TIMEOUT {
@@ -1089,6 +1125,7 @@ pub(crate) fn limactl() -> Command {
 /// `mirror` URL (`TRUEROOT_IMAGE_MIRROR`, set in CI only), each image with a
 /// digest gets an entry before it at `<mirror>/<algo>/<hex>`: Lima checks
 /// the same digest on it and falls back to the upstream entry on any error.
+/// CI's `boot-vms.sh` makes the VMs of a leg ahead of time in the same way.
 fn create_args(inst: &str, yaml: &Path, mirror: Option<&str>) -> Vec<String> {
     let mut args = vec![
         "create".into(),
@@ -1096,12 +1133,12 @@ fn create_args(inst: &str, yaml: &Path, mirror: Option<&str>) -> Vec<String> {
         format!("--name={inst}"),
     ];
     if let Some(m) = mirror {
-        let base = serde_json::to_string(&format!("{}/", m.trim_end_matches('/')))
-            .expect("a string serializes");
         args.push("--set".into());
-        args.push(format!(
-            r#".images |= ([.[] | select(.digest) | {{"location": {base} + (.digest | sub(":"; "/")), "arch": .arch, "digest": .digest}}] + .)"#
-        ));
+        args.push(
+            include_str!("../../vm/lima/mirror.yq")
+                .trim_end()
+                .replace("@MIRROR@", m.trim_end_matches('/')),
+        );
     }
     args.push(yaml.display().to_string());
     args
@@ -1120,22 +1157,59 @@ pub(crate) fn guest_ok(sink: &Sink, inst: &str, argv: &[&str]) -> Result<()> {
 
 /// Runs `cmd` with stdout and stderr piped line by line into `sink`.
 pub(crate) fn run_logged(sink: &Sink, cmd: &mut Command) -> Result<ExitStatus> {
+    run_piped(sink, cmd.stdin(Stdio::null()), |_| |_: &str| false)
+}
+
+/// What a guest prints when it is free (`NEXT` in `trueroot-vmtest`'s
+/// `scenarios`, which says what the answer means).
+const NEXT: &str = "vmtest: next?";
+
+/// [`run_logged`] for the guest's run: each [`NEXT`] is answered with the next
+/// number of `queue`, which the VMs of a leg share. A number goes to one VM
+/// only, and a VM that ends well was told a number past the last scenario, so
+/// when all of them end well every scenario ran, once. One that dies with a
+/// number in hand ends badly or without a result line, which fails the leg
+/// ([`leg_passed`]).
+fn run_queued(sink: &Sink, cmd: &mut Command, queue: &AtomicUsize) -> Result<ExitStatus> {
+    run_piped(sink, cmd.stdin(Stdio::piped()), |stdin| {
+        let mut stdin = stdin.expect("stdin is piped");
+        move |line: &str| {
+            let asked = line == NEXT;
+            if asked {
+                // A guest that is gone cannot read it; its exit status says so.
+                let _ = writeln!(stdin, "{}", queue.fetch_add(1, Ordering::SeqCst));
+            }
+            asked
+        }
+    })
+}
+
+/// Runs `cmd` with stdout and stderr piped line by line into `sink`, except
+/// the lines of stdout that `answer`, made from the child's stdin, takes.
+fn run_piped<A: FnMut(&str) -> bool + Send>(
+    sink: &Sink,
+    cmd: &mut Command,
+    answer: impl FnOnce(Option<ChildStdin>) -> A,
+) -> Result<ExitStatus> {
     let mut child = cmd
-        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .context("spawning limactl (is it on PATH? use `nix develop`)")?;
     let out = child.stdout.take().expect("stdout is piped");
     let err = child.stderr.take().expect("stderr is piped");
-    fn pump(r: impl Read, sink: &Sink) {
+    let mut answer = answer(child.stdin.take());
+    fn pump(r: impl Read, sink: &Sink, mut taken: impl FnMut(&str) -> bool) {
         for l in BufReader::new(r).split(b'\n').map_while(|l| l.ok()) {
-            sink.line(&String::from_utf8_lossy(&l));
+            let line = String::from_utf8_lossy(&l);
+            if !taken(&line) {
+                sink.line(&line);
+            }
         }
     }
     thread::scope(|s| {
-        s.spawn(|| pump(out, sink));
-        s.spawn(|| pump(err, sink));
+        s.spawn(move || pump(out, sink, &mut answer));
+        s.spawn(|| pump(err, sink, |_| false));
     });
     child.wait().context("waiting for limactl")
 }
@@ -1469,29 +1543,56 @@ mod tests {
 
     /// Which legs ci.yml runs per event. Every leg is a paid machine per run
     /// (owner rulings): a PR runs one, a push three, and the nightly and
-    /// dispatches run every leg. `launch` starts its boxes from this list.
+    /// dispatches run every leg. `changed.sh` says which; a leg it leaves
+    /// out never runs in CI, and nothing else would tell.
     #[test]
     fn ci_runs_every_leg_nightly_and_few_on_prs_and_pushes() {
+        let legs = |event: &str| -> Vec<String> {
+            // A pull request that changes code, whatever this checkout holds.
+            let out = Command::new("bash")
+                .args([
+                    "-c",
+                    "git() { echo src/a.rs; }; . .github/scripts/changed.sh",
+                ])
+                .current_dir(workspace_root())
+                .env("EVENT", event)
+                .env("GITHUB_OUTPUT", "/dev/null")
+                .output()
+                .unwrap();
+            let text = String::from_utf8(out.stdout).unwrap();
+            let list = text.lines().find_map(|l| l.strip_prefix("distros="));
+            let list = list.unwrap_or_else(|| panic!("{event}: {text}{:?}", out.stderr));
+            serde_json::from_str(list).unwrap()
+        };
+        assert_eq!(legs("pull_request"), ["ubuntu2404"]);
+        assert_eq!(legs("push"), ["ubuntu2404", "debian12", "alma9"]);
+        for event in ["schedule", "workflow_dispatch"] {
+            assert_eq!(legs(event), LEGS, "{event}: a leg is missing in changed.sh");
+        }
+
         let ci =
             std::fs::read_to_string(workspace_root().join(".github/workflows/ci.yml")).unwrap();
-        let line = ci
-            .lines()
-            .find(|l| l.trim_start().starts_with("distros: ${{"))
-            .expect("ci.yml's changes job has a distros output");
-        // `<pr test> && '[..]' || <push test> && '[..]' || '[..]'`
-        let lists: Vec<Vec<String>> = line
-            .split('\'')
-            .filter(|s| s.starts_with('['))
-            .map(|s| serde_json::from_str(s).unwrap())
-            .collect();
-        assert_eq!(lists.len(), 3, "{line}");
-        assert_eq!(lists[0], ["ubuntu2404"], "pull_request");
-        assert_eq!(lists[1], ["ubuntu2404", "debian12", "alma9"], "push");
-        assert_eq!(lists[2], LEGS, "nightly and dispatch");
-        assert!(
-            ci.contains("DISTROS: ${{ join(fromJSON(needs.changes.outputs.distros), ' ') }}"),
-            "launch must size its boxes from the same list"
-        );
+        // `changes` and `launch` ask the same script, so there is a box for
+        // each leg of the matrix.
+        for (n, line) in [
+            (2, "run: bash .github/scripts/changed.sh"),
+            (1, "distros: ${{ steps.diff.outputs.distros }}"),
+            (
+                1,
+                "DISTROS: ${{ join(fromJSON(steps.diff.outputs.distros), ' ') }}",
+            ),
+            (1, "distro: ${{ fromJSON(needs.changes.outputs.distros) }}"),
+            // main and the nightly start the daemon on a kernel as a user
+            // has it, without the placeholders of `--hold`.
+            (
+                1,
+                "HOLD: ${{ github.event_name == 'pull_request' && '--hold' || '' }}",
+            ),
+        ] {
+            let found = ci.lines().filter(|l| l.trim() == line).count();
+            assert_eq!(found, n, "ci.yml: {line}");
+        }
+        assert_eq!(ci.matches("--hold").count(), 1);
     }
 
     #[test]
@@ -1626,6 +1727,56 @@ mod tests {
         );
     }
 
+    /// Two stand-ins for guests: each runs what it is told, ends at a number
+    /// past 6, and stops early after `$1` scenarios when that is given.
+    #[test]
+    fn the_vms_of_a_leg_share_its_queue() {
+        let guest = |stop_after: &str| {
+            let mut sh = Command::new("sh");
+            sh.args(["-c", GUEST, "sh", stop_after]);
+            sh
+        };
+        const GUEST: &str = r#"n=0
+            while :; do
+              [ "$n" != "$1" ] || exit 3
+              echo 'vmtest: next?'
+              read -r i || exit 2
+              [ "$i" -lt 6 ] || exit 0
+              echo "ok s$i"; n=$((n + 1)); sleep 0.05
+            done"#;
+        let queue = AtomicUsize::new(0);
+        let run = |stop_after: &str| {
+            let sink = Sink::new(false);
+            let status = run_queued(&sink, &mut guest(stop_after), &queue).unwrap();
+            (status.code(), sink.into_log())
+        };
+        let (a, b) = thread::scope(|s| {
+            let a = s.spawn(|| run(""));
+            let b = run("");
+            (a.join().unwrap(), b)
+        });
+        assert_eq!((a.0, b.0), (Some(0), Some(0)));
+        let mut ran: Vec<&str> = a.1.lines().chain(b.1.lines()).collect();
+        ran.sort_unstable();
+        // Every scenario once, and no request in the log.
+        assert_eq!(ran, ["ok s0", "ok s1", "ok s2", "ok s3", "ok s4", "ok s5"]);
+        assert!(a.1.contains("ok") && b.1.contains("ok"), "one did it all");
+
+        // One dies: the other goes on, and the leg has a guest that failed.
+        queue.store(0, Ordering::SeqCst);
+        assert_eq!(run("2").0, Some(3));
+        let (code, log) = run("");
+        assert_eq!((code, log.lines().count()), (Some(0), 4), "{log}");
+
+        // One that ends well with a number in hand has no result line.
+        let sink = Sink::new(false);
+        let mut quits = Command::new("sh");
+        quits.args(["-c", "echo 'vmtest: next?'; read -r i"]);
+        let status = run_queued(&sink, &mut quits, &queue).unwrap();
+        assert_eq!(status.code(), Some(0));
+        assert!(!leg_passed(0, parse_counts(&sink.into_log())));
+    }
+
     #[test]
     fn a_sharded_leg_runs_each_shard_on_its_own_instance() {
         let p = plan("debian12,alma9", "all", 1, 2, "wt1").unwrap();
@@ -1649,7 +1800,7 @@ mod tests {
                 "--distro",
                 "debian12",
                 "--shard",
-                "2/2"
+                "queue"
             ])
         );
     }
@@ -2027,7 +2178,7 @@ mod tests {
     fn a_guest_that_reports_failures_is_not_a_pass() {
         assert!(!leg_passed(0, Some((3, 1))));
         assert!(leg_passed(0, Some((3, 0))));
-        assert!(leg_passed(0, None));
+        assert!(!leg_passed(0, None), "it ended before its result");
         assert!(!leg_passed(1, Some((3, 0))));
     }
 
@@ -2167,6 +2318,14 @@ mod tests {
     }
 
     #[test]
+    fn guest_argv_asks_for_the_placeholders() {
+        let mut p = plan("debian12", "all", 1, 2, "wt1").unwrap();
+        p.hold = true;
+        let argv = p.guest_argv(&p.units()[1], "all");
+        assert_eq!(argv[6..], ["--shard", "queue-held"]);
+    }
+
+    #[test]
     fn guest_argv_passes_the_selected_modules() {
         let mut p = plan("debian12", "all", 1, 2, "wt1").unwrap();
         p.modules = Some(vec!["av", "fim"]);
@@ -2181,7 +2340,7 @@ mod tests {
                 "--distro",
                 "debian12",
                 "--shard",
-                "2/2",
+                "queue",
                 "--modules",
                 "av,fim"
             ])

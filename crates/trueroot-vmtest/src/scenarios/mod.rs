@@ -4,13 +4,14 @@
 //! or, when it does not apply to the leg, `skip <name>`. A run ends with
 //! `vmtest <distro>: N passed, M failed`, and `, K skipped` if any were.
 
-use std::io::Write;
+use std::io::{BufRead, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::Duration;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 
 use crate::ctx::Ctx;
+use crate::hold;
 
 pub mod atomic;
 pub mod av;
@@ -211,45 +212,82 @@ pub fn shard<'a>(scenarios: &'a [Scenario], distro: &str, s: Shard) -> Vec<&'a S
     deal(scenarios, distro, s, weight)
 }
 
-/// Scenarios that take well over [`DEFAULT_SECS`]: seconds, the most any
-/// leg took on main run 46859849481 (debian12, ubuntu2404, alma9) or, for
-/// `fim_offline_change_reported_at_start`, fedora on run 46821373933. Only
-/// the shard deal reads these; a stale value costs balance, not coverage.
+/// Scenarios that take 25 s or more: seconds, the median of six runs of all
+/// scenarios on ubuntu2404 on a CI box (78d1a5a0, 30 December 2026), or what
+/// another leg took where that is more. Only the shard deal and
+/// [`queue_order`] read these; a stale value costs balance, not coverage.
 pub const SLOW: &[(&str, u32)] = &[
-    // 360,000 execs at 1,000 a second: 363 s on fedora, run 51166063954.
+    // 360,000 execs at 1,000 a second: fedora, run 51166063954.
     ("av_exec_load_anon_bounded", 363),
-    // Two health gates of 15 s and one of 60 s that must fail. Estimate.
-    ("install_bad_upgrade_uninstall", 110),
-    // Seven gates of 15 s and one of 60 s that must fail. Estimate.
-    ("install_upgrade_keeps_tier_and_policy", 185),
+    // This one and the others marked rc.6: the median of three runs of
+    // v0.1.0-rc.6 on ubuntu2404 (53092906813, 53092926837, 53100822395).
+    ("denials_continue_during_slow_core_load", 220),
+    // Estimates. As one scenario the two took 220 s (rc.6), and the policy
+    // half alone 109 s at T1, where each of its five daemon starts is 3 s
+    // shorter. The tier half now has an install of 20 s of its own.
+    ("install_upgrade_keeps_policy", 125),
+    ("install_upgrade_keeps_tier", 115),
+    ("net_flow_pid_reuse_not_misnamed", 110), // rc.6
+    ("first_policy_load_that_hangs_is_in_the_log", 103),
+    ("crash_is_said_by_the_next_daemon", 96), // rc.6
+    ("seed_follows_a_growing_tree", 81),
+    // fedora, run 46821373933.
     ("fim_offline_change_reported_at_start", 75),
+    ("response_failed_fork_frees_storage", 70),
+    ("install_bad_upgrade_uninstall", 66),   // rc.6
+    ("hung_main_loop_ends_enforcement", 63), // rc.6
+    ("fim_owned_hooks_attach", 60),
+    ("kill_lineage_fork_bomb_no_survivors", 60),
+    ("selfprot_tagged_denied", 53),
+    ("guard_exec_cost_reported", 52),
+    // The most a leg of run 46859849481 took.
     ("boot_assess_fallback", 51),
-    // Five starts, each with some 2,000 processes. Estimate.
-    ("seed_follows_a_growing_tree", 60),
-    ("fim_owned_hooks_attach", 46),
-    ("fim_kf1_hook_corpus", 36),
-    ("bench_harness_smoke", 29),
-    // Item 8 C: ten readings a second apart to arm, ten more for a
-    // verdict. Estimates.
-    ("cross_hook_balanced", 28),
-    ("cross_hook_fallback_balanced", 28),
-    ("cross_hook_starved_detected", 25),
-    ("cross_hook_trampoline_starved_detected", 25),
-    // Five rounds of 600 processes. Estimate.
-    ("exec_burst_recorded_or_counted", 25),
-    // Up to 7,200 commands under an exec loop: 38 s on al2023 for half of them.
+    ("denials_continue_during_slow_start", 51), // rc.6
+    ("store_failed_at_start_recovers", 48),
+    ("canary_quiet_under_ring_flood", 46),
+    ("stop_while_the_decoder_hangs", 46), // rc.6
+    ("fim_kf1_hook_corpus", 40),
+    ("kill_lineage_clone_kinds", 39),
+    // Up to 7,200 commands under an exec loop: al2023, for half of them.
     ("preempted_exec_is_recovered", 38),
-    ("policy_swap_no_gap", 27),
-    // 242 s at 20,000 execs per arm; 2,000 since, so about a tenth. Estimate.
-    ("guard_exec_cost_reported", 25),
-    ("egress_enforce_branch_is_gated", 22),
-    // Six loads, most of thousands of files, and three starts. Estimate.
+    ("kill_at_the_cap_comes_at_once", 36), // rc.6
+    ("canary_late_under_consumer_pause", 34),
+    ("canary_round_trips", 34),
+    ("fim_journal_bounded_while_busy", 34),
+    ("cross_hook_balanced", 32),
+    ("cross_hook_fallback_balanced", 32),
+    ("scanner_worker_crash_is_unscanned", 32),
+    ("connected_resolver_socket_stays_known", 31),
+    ("fim_busy_file_is_still_judged", 31),
+    ("policy_alert_survives_full_ring_tags_kept", 31),
+    ("cross_hook_trampoline_starved_detected", 30),
+    ("net_flow_names_program_before_exec", 30),
+    ("policy_swap_no_gap", 30),
+    ("alert_overflow_is_counted", 29),
+    ("alerts_past_the_queue_room_are_counted", 29),
+    ("bench_harness_smoke", 29),
+    ("cross_hook_starved_detected", 29),
+    ("denials_continue_during_slow_stop", 29),
+    ("egress_alert_overflow_is_counted", 29),
+    ("egress_alert_survives_full_ring", 29),
+    ("policy_alert_survives_full_queue", 29),
+    ("policy_deny_holds_in_full_ring", 29),
+    ("cred_system_by_lineage", 28),
+    ("egress_enforce_branch_is_gated", 27),
+    ("response_idle_fork_cost_reported", 27),
+    ("selfprot_untagged_recorded", 27),
+    ("av_holder_kill_reaches_every_mount", 26),
+    ("av_denied_file_opens_once_rules_are_readable", 25),
+    ("crash_loop_backs_off", 25),
+    // Five rounds of 600 processes. Estimate for the slower distros.
+    ("exec_burst_recorded_or_counted", 25),
+    ("net_tagged_connect_is_per_event", 25),
     ("policy_loads_past_map_capacity", 25),
-    ("net_tagged_connect_is_per_event", 21),
+    ("watchdog_resumes_frozen_daemon", 25),
 ];
 
 /// The weight of a scenario [`SLOW`] does not list: about the median.
-pub const DEFAULT_SECS: u32 = 8;
+pub const DEFAULT_SECS: u32 = 10;
 
 /// The shard-deal weight of the scenario called `name`.
 pub fn weight(name: &str) -> u32 {
@@ -284,6 +322,32 @@ fn deal<'a>(
         .map(|(sc, _)| sc)
         .collect()
 }
+
+/// What a guest prints when it is free, on a line of its own, to be told by
+/// the host which scenario of [`queue_order`] to run (`--shard queue`): the
+/// answer is a line with a number. `xtask/src/vmtest.rs` has the same text.
+pub const NEXT: &str = "vmtest: next?";
+
+/// The order in which the VMs of a leg take the scenarios: the heaviest
+/// first, so that a long one never starts last, and those that do not apply
+/// to `distro` at the end. With `held`, those that run without placeholders
+/// ([`hold::BARE`]) before all others: the numbers a VM gets only rise, so it
+/// puts its placeholders on once and has them on until its run ends. Every VM
+/// of a leg runs the same binary, so a number means the same scenario in each.
+fn queue_order<'a>(scenarios: &'a [Scenario], distro: &str, held: bool) -> Vec<&'a Scenario> {
+    let mut order: Vec<&Scenario> = scenarios.iter().collect();
+    order.sort_by_key(|s| {
+        (
+            !s.applies_to(distro),
+            held && !hold::is_bare(s.name),
+            std::cmp::Reverse(weight(s.name)),
+        )
+    });
+    order
+}
+
+/// Puts the placeholders on ([`hold::hold`]).
+pub type Hold<'a> = &'a mut dyn FnMut(&mut dyn Write) -> Result<hold::Held>;
 
 /// Runs the scenario called `name` (or every scenario for `all`) on
 /// `ctx.distro`, writing one line per scenario and the summary to `out`.
@@ -322,12 +386,75 @@ pub fn run_shard(
     out: &mut impl Write,
     clock: &mut dyn FnMut() -> Duration,
 ) -> Result<usize> {
+    if name != "all" && shard_of != Shard::WHOLE {
+        bail!("--shard needs scenario all, not {name:?}");
+    }
+    let scenarios = chosen(groups, name, modules, ctx)?;
+    let selected: Vec<&Scenario> = if name == "all" {
+        shard(&scenarios, &ctx.distro, shard_of)
+    } else {
+        scenarios.iter().filter(|s| s.name == name).collect()
+    };
+    if selected.is_empty() && name != "all" {
+        let known: Vec<_> = scenarios.iter().map(|s| s.name).collect();
+        bail!("unknown scenario {name:?}; expected one of {known:?} or all");
+    }
+    let mut selected = selected.into_iter();
+    run_each(&mut |_| Ok(selected.next()), ctx, out, clock)
+}
+
+/// [`run_shard`] of `all` where the host deals while the leg runs: before each
+/// scenario it asks on `out` ([`NEXT`]) and reads a number from `answers`, and
+/// one past the end of [`queue_order`] ends the run. The host gives each number
+/// once, so when every VM of a leg has ended well, every scenario ran once.
+/// Without an answer the run is an error, never a short one that passes.
+/// `hold` is called once, before the first scenario that is not in
+/// [`hold::BARE`]; that it fails is an error too.
+pub fn run_queue(
+    groups: &[(&str, &[Scenario])],
+    modules: Option<&[&str]>,
+    mut hold: Option<Hold>,
+    ctx: &Ctx,
+    out: &mut impl Write,
+    answers: &mut impl BufRead,
+    clock: &mut dyn FnMut() -> Duration,
+) -> Result<usize> {
+    let scenarios = chosen(groups, "all", modules, ctx)?;
+    let order = queue_order(&scenarios, &ctx.distro, hold.is_some());
+    let mut held = None;
+    let mut next = |out: &mut dyn Write| {
+        writeln!(out, "{NEXT}")?;
+        out.flush()?;
+        let mut line = String::new();
+        answers.read_line(&mut line)?;
+        let i: usize = line
+            .trim_end()
+            .parse()
+            .with_context(|| format!("the host's answer is not a number: {line:?}"))?;
+        let next = order.get(i).copied();
+        if next.is_some_and(|s| s.applies_to(&ctx.distro) && !hold::is_bare(s.name))
+            && let Some(hold) = hold.take()
+        {
+            held = Some(hold(out)?);
+        }
+        Ok(next)
+    };
+    let failed = run_each(&mut next, ctx, out, clock);
+    drop(held);
+    failed
+}
+
+/// The scenarios that a run of `name` picks from: those of `modules`, without
+/// [`BY_NAME_ONLY`] for `all`.
+fn chosen(
+    groups: &[(&str, &[Scenario])],
+    name: &str,
+    modules: Option<&[&str]>,
+    ctx: &Ctx,
+) -> Result<Vec<Scenario>> {
     let distro = ctx.distro.as_str();
     if !LEGS.contains(&distro) && distro != NIXOS {
         bail!("unknown distro {distro:?}; expected one of {LEGS:?} or {NIXOS:?}");
-    }
-    if name != "all" && shard_of != Shard::WHOLE {
-        bail!("--shard needs scenario all, not {name:?}");
     }
     if name != "all" && modules.is_some() {
         bail!("--modules needs scenario all, not {name:?}");
@@ -340,23 +467,24 @@ pub fn run_shard(
         let known: Vec<_> = groups.iter().map(|(g, _)| *g).collect();
         bail!("unknown module {bad:?}; expected one of {known:?}");
     }
-    let scenarios: Vec<Scenario> = groups
+    Ok(groups
         .iter()
         .filter(|(g, _)| modules.is_none_or(|m| m.contains(g)))
         .flat_map(|(_, s)| s.iter().copied())
         .filter(|s| name != "all" || !BY_NAME_ONLY.contains(&s.name))
-        .collect();
-    let selected: Vec<&Scenario> = if name == "all" {
-        shard(&scenarios, distro, shard_of)
-    } else {
-        scenarios.iter().filter(|s| s.name == name).collect()
-    };
-    if selected.is_empty() && name != "all" {
-        let known: Vec<_> = scenarios.iter().map(|s| s.name).collect();
-        bail!("unknown scenario {name:?}; expected one of {known:?} or all");
-    }
+        .collect())
+}
+
+/// Runs what `next` gives until it gives none, and writes the summary.
+fn run_each<'a>(
+    next: &mut dyn FnMut(&mut dyn Write) -> Result<Option<&'a Scenario>>,
+    ctx: &Ctx,
+    out: &mut impl Write,
+    clock: &mut dyn FnMut() -> Duration,
+) -> Result<usize> {
+    let distro = ctx.distro.as_str();
     let (mut passed, mut failed, mut skipped) = (0, 0, 0);
-    for s in selected {
+    while let Some(s) = next(out)? {
         if !s.applies_to(distro) {
             skipped += 1;
             writeln!(out, "skip {}", s.name)?;
@@ -842,6 +970,128 @@ mod tests {
             distros: &[],
             run: ok,
         }
+    }
+
+    /// The VMs of a leg one after another, each with these answers.
+    fn run_queue_to_string(distro: &str, answers: &str) -> (Result<usize>, String) {
+        let fx = fixtures();
+        let mut out = Vec::new();
+        let r = run_queue(
+            &[("fx", &fx)],
+            None,
+            None,
+            &Ctx::new(distro),
+            &mut out,
+            &mut answers.as_bytes(),
+            &mut || Duration::ZERO,
+        );
+        (r, String::from_utf8(out).unwrap())
+    }
+
+    #[test]
+    fn a_guest_runs_what_the_host_deals_it() {
+        let (r, out) = run_queue_to_string("fedora", "3\n0\n4\n");
+        assert_eq!(r.unwrap(), 1);
+        assert_eq!(
+            out,
+            "vmtest: next?\nFAIL d_panics (0 ms): panicked: daemon binary missing\n\
+             vmtest: next?\nok a_ok (0 ms)\nvmtest: next?\n\
+             vmtest fedora: 1 passed, 1 failed\n"
+        );
+        // Nothing was left for it.
+        let (r, out) = run_queue_to_string("fedora", "9\n");
+        assert_eq!(r.unwrap(), 0);
+        assert_eq!(out, "vmtest: next?\nvmtest fedora: 0 passed, 0 failed\n");
+    }
+
+    #[test]
+    fn a_guest_without_an_answer_does_not_pass() {
+        for answers in ["", "0\n", "0\n\n", "one\n", "-1\n"] {
+            let (r, _) = run_queue_to_string("fedora", answers);
+            assert!(r.is_err(), "{answers:?}");
+        }
+    }
+
+    #[test]
+    fn the_queue_holds_every_scenario_once_heaviest_first_and_skips_last() {
+        let all = all();
+        for distro in LEGS {
+            let order = queue_order(&all, distro, false);
+            let names: std::collections::BTreeSet<_> = order.iter().map(|s| s.name).collect();
+            assert_eq!((order.len(), names.len()), (all.len(), all.len()));
+            let applies = order.iter().filter(|s| s.applies_to(distro)).count();
+            assert!(order[..applies].iter().all(|s| s.applies_to(distro)));
+            assert!(order[..applies].is_sorted_by_key(|s| std::cmp::Reverse(weight(s.name))));
+        }
+    }
+
+    #[test]
+    fn with_placeholders_the_bare_scenarios_come_first() {
+        let all = all();
+        for distro in LEGS {
+            let order = queue_order(&all, distro, true);
+            assert_eq!(order.len(), all.len());
+            let applies = order.iter().filter(|s| s.applies_to(distro)).count();
+            assert!(order[..applies].iter().all(|s| s.applies_to(distro)));
+            let bare = order.iter().take_while(|s| hold::is_bare(s.name)).count();
+            assert!(bare > 0);
+            for part in [&order[..bare], &order[bare..applies]] {
+                assert!(part.is_sorted_by_key(|s| std::cmp::Reverse(weight(s.name))));
+            }
+            let late = order[bare..applies].iter().find(|s| hold::is_bare(s.name));
+            assert!(late.is_none(), "{:?}", late.map(|s| s.name));
+        }
+    }
+
+    #[test]
+    fn a_guest_puts_its_placeholders_on_once_before_the_first_scenario_for_them() {
+        let bare = named(hold::BARE[0].1[0]);
+        let t2 = Scenario {
+            distros: T2_LEGS,
+            ..named("t2")
+        };
+        let fx = [named("a"), t2, bare, named("b")];
+        let run = |distro: &str, answers: &str, holds: bool| {
+            let (mut out, mut held) = (Vec::new(), 0);
+            let mut hold = |out: &mut dyn Write| {
+                held += 1;
+                writeln!(out, "held")?;
+                if holds {
+                    Ok(hold::Held::none())
+                } else {
+                    bail!("no function could be held")
+                }
+            };
+            let r = run_queue(
+                &[("fx", &fx)],
+                None,
+                Some(&mut hold),
+                &Ctx::new(distro),
+                &mut out,
+                &mut answers.as_bytes(),
+                &mut || Duration::ZERO,
+            );
+            let out = String::from_utf8(out).unwrap();
+            let lines = out
+                .lines()
+                .filter(|l| *l != NEXT && !l.starts_with("vmtest "));
+            let lines: Vec<String> = lines.map(|l| l.replace(" (0 ms)", "")).collect();
+            (r, lines.join(","), held)
+        };
+        let first = format!("ok {}", bare.name);
+        let (r, out, held) = run("fedora", "0\n1\n2\n3\n4\n", true);
+        assert_eq!((r.unwrap(), held), (0, 1));
+        assert_eq!(out, format!("{first},held,ok a,ok t2,ok b"));
+        // Another guest took the rest, or the rest does not run here.
+        let (r, out, held) = run("fedora", "0\n4\n", true);
+        assert_eq!((r.unwrap(), out, held), (0, first.clone(), 0));
+        let (r, out, held) = run("ubuntu2404-nolsm", "0\n3\n4\n", true);
+        assert_eq!((r.unwrap(), held), (0, 0));
+        assert_eq!(out, format!("{first},skip t2"));
+        // It does not go on without them.
+        let (r, out, _) = run("fedora", "0\n1\n2\n", false);
+        assert!(r.is_err());
+        assert_eq!(out, format!("{first},held"));
     }
 
     /// Two modules of three scenarios each.

@@ -1,0 +1,1 @@
+.images |= ([.[] | select(.digest) | {"location": "@MIRROR@/" + (.digest | sub(":"; "/")), "arch": .arch, "digest": .digest}] + .)

@@ -26,7 +26,7 @@ use anyhow::{Context, Result, bail};
 const USAGE: &str = "usage:
   cargo xtask dist [--target x86_64-unknown-linux-musl|aarch64-unknown-linux-musl]
   cargo xtask size [--target x86_64-unknown-linux-musl|aarch64-unknown-linux-musl]
-  cargo xtask vmtest --distro <leg|list|all> [--scenario <name|all>] [--jobs N] [--shards N] [--changed [<base>]] [--keep] [--fast | --prebuilt <dir>]
+  cargo xtask vmtest --distro <leg|list|all> [--scenario <name|all>] [--jobs N] [--shards N] [--changed [<base>]] [--hold] [--keep] [--fast | --prebuilt <dir>]
   cargo xtask bench --distro <leg|list|all> [--workload <name|all|p7|calibration>] [--arms off,audit] [--reps N] [--label <name>] [--keep]
   cargo xtask dogfood-report --host <user@host> [--since 7d] [--ssh-config <path>]
   cargo xtask failure-table-check
@@ -50,6 +50,10 @@ const USAGE: &str = "usage:
   since `git merge-base <base> HEAD` (default origin/main), plus untracked
   files, can affect; it prints the selection and why. A base that is not
   found (or a shallow clone without it) runs everything.
+  --hold (with --shards) starts most daemons in 2 s instead of 9: each VM keeps
+  empty programs on the daemon's kernel functions, except for the scenarios
+  that this could change (crates/trueroot-vmtest/src/hold.rs). For pull
+  requests; main and the nightly run without.
   vmtest stops each instance after its leg; --keep leaves it running.
   --fast builds with the `vmtest` profile (Cargo.toml) instead of release: a
   much quicker rebuild after a small edit, with the same eBPF object. It is for
@@ -101,6 +105,7 @@ fn run(args: Vec<String>) -> Result<ExitCode> {
         "vmtest" => {
             let (rest, keep) = take_switch(rest, "--keep");
             let (rest, fast) = take_switch(&rest, "--fast");
+            let (rest, hold) = take_switch(&rest, "--hold");
             let (rest, changed) = take_changed(&rest);
             let mut flags = Flags::parse(
                 &rest,
@@ -128,6 +133,7 @@ fn run(args: Vec<String>) -> Result<ExitCode> {
                 keep,
                 &binaries,
                 changed.as_deref(),
+                hold,
             )?;
             Ok(if failed {
                 ExitCode::FAILURE

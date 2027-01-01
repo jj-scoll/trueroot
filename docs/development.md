@@ -32,6 +32,7 @@ which the dev shell provides:
 ```sh
 nix develop -c cargo xtask vmtest --distro ubuntu2404 --scenario all
 nix develop -c cargo xtask vmtest --distro all --changed   # only scenarios the diff can affect
+nix develop -c cargo xtask vmtest --distro ubuntu2404 --scenario all --shards 4 --hold   # faster, as on a pull request, see below
 nix develop -c cargo xtask vmtest --distro fedora --scenario <name> --fast   # quick rebuild, see below
 nix flake check -L                                         # the NixOS VM test
 ```
@@ -42,5 +43,11 @@ fraction of the time. The eBPF object is the same one: its build always uses
 `release`. Use it to try a change, then run the scenarios without it: CI tests the
 release build, which is what is shipped, and a slower daemon can hide or cause a
 timing failure.
+
+`--shards 4` runs the scenarios in four VMs of 4 GiB each. `--hold` keeps the
+kernel functions that the daemon attaches to occupied by empty programs, so that
+a daemon starts in 2 s instead of 9. Scenarios that could behave differently
+then run without them, as `crates/trueroot-vmtest/src/hold.rs` says. Pull
+requests run with it; main and the nightly run without.
 
 Run `cargo xtask` with no arguments for the full usage, including `bench`.

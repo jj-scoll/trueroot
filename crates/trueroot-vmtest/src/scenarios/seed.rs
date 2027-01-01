@@ -207,6 +207,7 @@ fn only_skipped(gap: Option<String>, skips: u64) -> bool {
 /// them the maps they use. At T2 every optional program is attached or in
 /// `hooks_failed`.
 fn all_loaded(ctx: &Ctx, status: &serde_json::Value) -> Result<()> {
+    crate::hold::bare("reads which programs are attached");
     let want = if T2_LEGS.contains(&ctx.distro.as_str()) {
         "T2"
     } else {

@@ -16,7 +16,8 @@ use trueroot::policy_maps::SHIPPED;
 
 use super::loader::{fresh, settle};
 use super::policy::POLICY_DIR;
-use super::{LEGS, Scenario, T2_LEGS};
+use super::prevention::LSM_DROP_IN;
+use super::{LEGS, Scenario};
 use crate::ctx::{CONFIG_PATH, Ctx, PIN_ROOT, TRUEROOT_BIN, wait_until, write_file};
 
 pub const SCENARIOS: &[Scenario] = &[
@@ -26,9 +27,23 @@ pub const SCENARIOS: &[Scenario] = &[
         run: install_bad_upgrade_uninstall,
     },
     Scenario {
-        name: "install_upgrade_keeps_tier_and_policy",
+        name: "install_upgrade_keeps_policy",
         distros: LEGS,
-        run: install_upgrade_keeps_tier_and_policy,
+        run: install_upgrade_keeps_policy,
+    },
+    Scenario {
+        name: "install_upgrade_keeps_tier",
+        // `T2_LEGS` without NixOS, where `install.sh` refuses.
+        distros: &[
+            "fedora",
+            "debian12",
+            "ubuntu2404",
+            "alma9",
+            "ubuntu2604",
+            "al2023",
+            "debian13",
+        ],
+        run: install_upgrade_keeps_tier,
     },
     Scenario {
         name: "host_oom_spares_the_daemon",
@@ -113,9 +128,12 @@ level: low
 ";
 
 /// Keeps the harness's `trueroot` aside while the scripts own its path, and
-/// puts it back however the scenario ends.
+/// puts it back however the scenario ends. So it does with the file that the
+/// VM got BPF-LSM from, which `uninstall.sh` removes: `enable_bpf_lsm_ubuntu`
+/// may come later in the same VM.
 pub(super) struct Harness {
     pub(super) kept: PathBuf,
+    lsm_drop_in: Option<Vec<u8>>,
 }
 
 impl Harness {
@@ -125,7 +143,8 @@ impl Harness {
         let kept = Path::new(WORK).join("harness-trueroot");
         fs::copy(TRUEROOT_BIN, &kept).context("copying the harness binary")?;
         fs::remove_file(TRUEROOT_BIN)?;
-        Ok(Self { kept })
+        let lsm_drop_in = fs::read(LSM_DROP_IN).ok();
+        Ok(Self { kept, lsm_drop_in })
     }
 }
 
@@ -136,6 +155,11 @@ impl Drop for Harness {
             .output();
         if let Err(e) = fs::copy(&self.kept, TRUEROOT_BIN) {
             eprintln!("restoring {TRUEROOT_BIN}: {e}");
+        }
+        if let Some(text) = &self.lsm_drop_in
+            && let Err(e) = fs::write(LSM_DROP_IN, text)
+        {
+            eprintln!("restoring {LSM_DROP_IN}: {e}");
         }
         let _ = fs::remove_file(CONFIG_PATH);
         for dir in LEFT_BY_PROFILE.iter().chain(&[POLICY_DIR]) {
@@ -338,47 +362,73 @@ fn install_bad_upgrade_uninstall(ctx: &Ctx) -> Result<()> {
     Ok(())
 }
 
-/// An upgrade whose daemon refuses the policy that the old one takes, or on a
-/// T2 leg one that loses the tier, is undone. A policy that both refuse does
-/// not undo one, and `--expect-tier T1` accepts the lower tier. One whose
-/// daemon loads no program (Tx) is undone without a wait.
-///
-/// All releases hold the same binary; what differs is the unit, which shows
-/// the daemon another policy file or hides a file of /sys from it. So this does
-/// not prove that a real pair of versions disagrees about a policy, only what
-/// `install.sh` does when the daemon in the new release refuses the host's.
-fn install_upgrade_keeps_tier_and_policy(ctx: &Ctx) -> Result<()> {
-    fresh()?;
-    let harness = Harness::set_aside()?;
-    for (path, text) in TREE.iter().chain(LICENCES) {
-        write_file(&Path::new(WORK).join(path), text)?;
+/// Releases of the harness's binary that differ in their unit only, which
+/// shows the daemon another policy file or hides a file of /sys from it. So the
+/// upgrade scenarios do not prove that a real pair of versions disagrees about
+/// a policy, only what `install.sh` does when the daemon in the new release
+/// refuses the host's.
+struct Upgrades {
+    harness: Harness,
+    active: PathBuf,
+    unit: PathBuf,
+    unit_text: String,
+}
+
+impl Upgrades {
+    /// Lays out the tree, and the shipped policy as the host's.
+    fn begin() -> Result<Self> {
+        fresh()?;
+        let harness = Harness::set_aside()?;
+        for (path, text) in TREE.iter().chain(LICENCES) {
+            write_file(&Path::new(WORK).join(path), text)?;
+        }
+        let active = Path::new(POLICY_DIR).join("active.toml");
+        let unit = Path::new(WORK).join("packaging/systemd/trueroot.service");
+        let unit_text = fs::read_to_string(&unit)?;
+        let _ = fs::remove_file(CONFIG_PATH);
+        let _ = fs::remove_dir_all(POLICY_DIR);
+        write_file(&active, SHIPPED)?;
+        Ok(Self {
+            harness,
+            active,
+            unit,
+            unit_text,
+        })
     }
-    let active = Path::new(POLICY_DIR).join("active.toml");
+
+    /// A release whose unit has `setting` too, and the text of that unit.
+    fn release_with(&self, name: &str, setting: &str) -> Result<(PathBuf, String)> {
+        let service = format!("[Service]\n{setting}\n");
+        let text = self.unit_text.replacen("[Service]\n", &service, 1);
+        write_file(&self.unit, &text)?;
+        Ok((release(name, &self.harness.kept)?, text))
+    }
+}
+
+/// The installed unit is this one.
+fn installed_is(text: &str) -> Result<bool> {
+    Ok(fs::read_to_string(UNITS[0])? == text)
+}
+
+/// An upgrade whose daemon refuses the policy that the old one takes is
+/// undone. A policy that both refuse does not undo one. One whose daemon loads
+/// no program (Tx) is undone without a wait: here and not with the tier, since
+/// this half runs on every leg.
+fn install_upgrade_keeps_policy(ctx: &Ctx) -> Result<()> {
+    let up = Upgrades::begin()?;
     let broken = Path::new(WORK).join("broken.toml");
     write_file(&broken, "not a policy\n")?;
-    let unit = Path::new(WORK).join("packaging/systemd/trueroot.service");
-    let unit_text = fs::read_to_string(&unit)?;
-    let release_with = |name: &str, setting: &str| {
-        let text = unit_text.replacen("[Service]\n", &format!("[Service]\n{setting}\n"), 1);
-        write_file(&unit, &text)?;
-        anyhow::Ok((release(name, &harness.kept)?, text))
-    };
-    let (good, good_unit) = release_with("good", "")?;
+    let (good, good_unit) = up.release_with("good", "")?;
     let bind = format!(
         "BindReadOnlyPaths={}:{}",
         broken.display(),
-        active.display()
+        up.active.display()
     );
-    let (refuses, _) = release_with("refuses", &bind)?;
-    let (blind, _) = release_with("blind", "InaccessiblePaths=/sys/kernel/btf/vmlinux")?;
-    let (newer, newer_unit) = release_with("newer", "# newer")?;
-    let (lower, lower_unit) = release_with("lower", "InaccessiblePaths=/sys/kernel/security/lsm")?;
-    let installed_is = |text: &str| anyhow::Ok(fs::read_to_string(UNITS[0])? == text);
+    let (refuses, _) = up.release_with("refuses", &bind)?;
+    let (blind, _) = up.release_with("blind", "InaccessiblePaths=/sys/kernel/btf/vmlinux")?;
+    let (newer, newer_unit) = up.release_with("newer", "# newer")?;
     let policy = || anyhow::Ok(ctx.status_json()?["policy"].clone());
 
-    let _ = fs::remove_file(CONFIG_PATH);
-    let _ = fs::remove_dir_all(POLICY_DIR);
-    write_file(&active, SHIPPED)?;
     let out = sh(&good.join("install.sh"), &[])?;
     ensure!(out.status.success(), "install.sh: {}", out.status);
     ensure!(policy()?["rejected"] == false, "{}", policy()?);
@@ -416,10 +466,10 @@ fn install_upgrade_keeps_tier_and_policy(ctx: &Ctx) -> Result<()> {
     ensure!(err.contains("host UNPROTECTED"), "its journal is not shown");
     ensure!(took < Duration::from_secs(60), "waited for it: {took:.1?}");
     ensure!(installed_is(&good_unit)?, "not rolled back");
-    ensure_running(ctx, &fs::read(&harness.kept)?)?;
+    ensure_running(ctx, &fs::read(&up.harness.kept)?)?;
 
     // Both refuse it: broken on disk since the old daemon read it.
-    write_file(&active, "not a policy\n")?;
+    write_file(&up.active, "not a policy\n")?;
     let out = sh(&newer.join("install.sh"), &[])?;
     let err = String::from_utf8_lossy(&out.stderr);
     ensure!(out.status.success(), "broken file: {}", out.status);
@@ -431,25 +481,57 @@ fn install_upgrade_keeps_tier_and_policy(ctx: &Ctx) -> Result<()> {
         .status
         .code();
     ensure!(code == Some(1), "status: {code:?} with a refused policy");
-    fs::remove_file(&active)?;
+    Ok(())
+}
 
-    if T2_LEGS.contains(&ctx.distro.as_str()) {
-        let out = sh(&lower.join("install.sh"), &[])?;
-        ensure!(out.status.code() == Some(1), "lower tier: {}", out.status);
-        ensure!(installed_is(&newer_unit)?, "not rolled back");
-        ensure!(ctx.status_json()?["tier"] == "T2", "not back at T2");
+/// An upgrade that loses the tier is undone, and `--expect-tier T1` accepts
+/// the lower tier.
+fn install_upgrade_keeps_tier(ctx: &Ctx) -> Result<()> {
+    let up = Upgrades::begin()?;
+    let (good, good_unit) = up.release_with("good", "")?;
+    let (lower, lower_unit) =
+        up.release_with("lower", "InaccessiblePaths=/sys/kernel/security/lsm")?;
+    fs::remove_file(&up.active)?;
+    let out = sh(&good.join("install.sh"), &[])?;
+    ensure!(out.status.success(), "install.sh: {}", out.status);
+    ensure!(
+        ctx.status_json()?["tier"] == "T2",
+        "not at T2 to begin with"
+    );
 
-        let out = sh(&lower.join("install.sh"), &["--expect-tier", "T1"])?;
-        ensure!(out.status.success(), "--expect-tier T1: {}", out.status);
-        ensure!(installed_is(&lower_unit)?, "not installed");
-        ensure!(ctx.status_json()?["tier"] == "T1", "not at T1");
-    }
+    let out = sh(&lower.join("install.sh"), &[])?;
+    ensure!(out.status.code() == Some(1), "lower tier: {}", out.status);
+    ensure!(installed_is(&good_unit)?, "not rolled back");
+    ensure!(ctx.status_json()?["tier"] == "T2", "not back at T2");
+
+    let out = sh(&lower.join("install.sh"), &["--expect-tier", "T1"])?;
+    ensure!(out.status.success(), "--expect-tier T1: {}", out.status);
+    ensure!(installed_is(&lower_unit)?, "not installed");
+    ensure!(ctx.status_json()?["tier"] == "T1", "not at T1");
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::{NIXOS, T2_LEGS};
     use super::*;
+
+    /// `install.sh` refuses there.
+    #[test]
+    fn no_installer_scenario_runs_on_nixos() {
+        for s in SCENARIOS.iter().chain(upgrade::SCENARIOS) {
+            assert!(!s.applies_to(NIXOS), "{} lists it", s.name);
+        }
+    }
+
+    #[test]
+    fn the_tier_is_kept_on_every_other_t2_leg() {
+        let named = |s: &&Scenario| s.name == "install_upgrade_keeps_tier";
+        let tier = SCENARIOS.iter().find(named).unwrap();
+        for leg in T2_LEGS.iter().filter(|l| **l != NIXOS) {
+            assert!(tier.applies_to(leg), "not on {leg}");
+        }
+    }
 
     /// Without a VM: a file that `pack.sh` reads and the scenario does not
     /// lay out fails here.

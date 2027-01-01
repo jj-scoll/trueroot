@@ -1,7 +1,9 @@
 //! `trueroot-vmtest run <scenario|all> --distro <leg> [--shard K/N]
 //! [--modules a,b]`: runs inside a VM as root; `--shard K/N` runs shard K of
-//! N of `all` (`scenarios::shard`); `--modules` limits `all` to those
-//! scenario modules (`scenarios::by_module`) before the shards are dealt.
+//! N of `all` (`scenarios::shard`), and `--shard queue` what the host deals
+//! it as it goes (`scenarios::run_queue`; `queue-held`: beside the
+//! placeholders of `hold`); `--modules` limits `all` to those scenario
+//! modules (`scenarios::by_module`) before the shards are dealt.
 //!
 //! `trueroot-vmtest list`: prints every scenario name, one per line (what
 //! `cargo xtask failure-table-check` checks `docs/failure-table.md` against).
@@ -86,8 +88,8 @@
 
 use std::ffi::CString;
 use std::fs::File;
-use std::io::Read;
-use std::os::fd::{FromRawFd, OwnedFd};
+use std::io::{BufReader, Read};
+use std::os::fd::{AsFd, FromRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::process::{Command, ExitCode, Stdio};
 
@@ -96,6 +98,7 @@ use std::time::Duration;
 use trueroot_events::Tag;
 use trueroot_vmtest::bench::{self, summary};
 use trueroot_vmtest::ctx::Ctx;
+use trueroot_vmtest::hold;
 use trueroot_vmtest::scenarios::{self, NIXOS};
 use trueroot_vmtest::soak;
 
@@ -1176,6 +1179,24 @@ fn parse_run_flags(rest: &[String]) -> Option<(String, Option<Vec<String>>)> {
     Some((shard.unwrap_or_else(|| "1/1".to_owned()), modules))
 }
 
+/// `--shard queue`, and the same with placeholders ([`hold`]).
+const QUEUE: &str = "queue";
+const QUEUE_HELD: &str = "queue-held";
+
+/// The host's answers: stdin, read through a descriptor that no child
+/// inherits. Descriptor 0 becomes a pipe at its end, which is what the
+/// scenarios and all they start find there without a queue.
+fn answers() -> anyhow::Result<BufReader<File>> {
+    use std::os::fd::AsRawFd;
+    let stdin = std::io::stdin().as_fd().try_clone_to_owned()?;
+    let (end, _) = std::io::pipe()?;
+    // SAFETY: dup2 on two descriptors that are open; nothing has read stdin.
+    if unsafe { libc::dup2(end.as_raw_fd(), 0) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    Ok(BufReader::new(File::from(stdin)))
+}
+
 fn run_scenarios(
     scenario: &str,
     distro: &str,
@@ -1185,18 +1206,20 @@ fn run_scenarios(
     let ctx = Ctx::new(distro);
     let t0 = std::time::Instant::now();
     let modules: Option<Vec<&str>> = modules.map(|m| m.iter().map(String::as_str).collect());
-    let run = |s| {
-        scenarios::run_shard(
-            &scenarios::by_module(),
-            scenario,
-            s,
-            modules.as_deref(),
-            &ctx,
-            &mut std::io::stdout(),
-            &mut || t0.elapsed(),
-        )
+    let (groups, modules) = (scenarios::by_module(), modules.as_deref());
+    let (out, clock) = (&mut std::io::stdout(), &mut || t0.elapsed());
+    let failed = if [QUEUE, QUEUE_HELD].contains(&shard) && scenario == "all" {
+        let mut hold = |out: &mut dyn std::io::Write| hold::hold(out);
+        let hold: Option<scenarios::Hold> = (shard == QUEUE_HELD).then_some(&mut hold);
+        answers().and_then(|mut a| {
+            scenarios::run_queue(&groups, modules, hold, &ctx, out, &mut a, clock)
+        })
+    } else {
+        shard
+            .parse()
+            .and_then(|s| scenarios::run_shard(&groups, scenario, s, modules, &ctx, out, clock))
     };
-    match shard.parse().and_then(run) {
+    match failed {
         Ok(0) => ExitCode::SUCCESS,
         Ok(_) => ExitCode::FAILURE,
         Err(e) => {

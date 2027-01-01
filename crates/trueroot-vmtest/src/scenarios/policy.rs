@@ -217,11 +217,10 @@ fn begin_logged(
     if let Some(src) = active {
         write(&format!("{POLICY_DIR}/active.toml"), src)?;
     }
-    let d = match log {
-        Some(log) => ctx.start_daemon_logged(cfg, args, log),
-        None => ctx.start_daemon_with(cfg, args),
+    let (d, status) = match log {
+        Some(log) => ctx.start_daemon_logged_ready(cfg, args, log, READY)?,
+        None => ctx.start_daemon_ready(cfg, args, READY)?,
     };
-    let status = ctx.wait_status(d.pid(), READY)?;
     ensure!(
         status["policy"]["last_error"].is_null()
             && status["policy"]["generation"].as_u64() > Some(0),
