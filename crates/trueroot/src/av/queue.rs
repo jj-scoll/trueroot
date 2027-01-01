@@ -1,12 +1,14 @@
-//! The scan queue: bounded, one entry per file, highest priority first.
+//! The scan queue: bounded, one entry per file and name, highest priority first.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use trueroot_common::{InodeKey, RawExec};
 use trueroot_events::Event;
+
+use crate::procfs::own_exe;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Priority {
@@ -44,7 +46,8 @@ pub struct Job {
     pub path: PathBuf,
     pub trigger: Trigger,
     pub priority: Priority,
-    /// The process whose exec asked, when one did.
+    /// The process whose exec asked, when one did. For a helper of the daemon it
+    /// is the daemon, which runs the same program and is still there.
     pub tgid: Option<u32>,
     /// The event that asked: its process, user and lineage go on the
     /// scanner's own events.
@@ -75,14 +78,41 @@ pub fn exec_jobs(raw: &RawExec, event: &Event) -> (Job, Option<Job>) {
     } else {
         path(&raw.path)
     };
-    (job(raw.exe, exe_path, Some(raw.hdr.tgid)), script)
+    // By the kernel's record: the event has no parent that is not in the table.
+    let daemon = std::process::id();
+    let helper = raw.hdr.ppid == daemon && path(&raw.path).as_os_str() == own_exe().as_str();
+    let tgid = if helper { daemon } else { raw.hdr.tgid };
+    (job(raw.exe, exe_path, Some(tgid)), script)
+}
+
+/// What the queue has one entry for, see [`place`].
+pub type Place = (InodeKey, PathBuf, Option<u32>);
+
+/// The longest path that an exec's record has room for.
+const RECORD_PATH_MAX: usize = 255;
+
+/// Whether `path` is a name from the root on, and none that may be cut.
+pub(super) fn is_whole(path: &Path) -> bool {
+    path.is_absolute() && path.as_os_str().len() < RECORD_PATH_MAX
+}
+
+/// The file of `j` and its name. Several files can have one key. A relative
+/// path, or one that may be cut, is a name only within its process.
+pub fn place(j: &Job) -> Place {
+    let of_event = || Some(j.context.as_ref()?.process.as_ref()?.pid);
+    let process = if is_whole(&j.path) {
+        None
+    } else {
+        j.tgid.or_else(of_event)
+    };
+    (j.key, j.path.clone(), process)
 }
 
 pub struct ScanQueue {
     max: usize,
     /// Indexed by priority, each first in, first out.
     lanes: [VecDeque<Job>; 3],
-    queued: BTreeMap<InodeKey, Priority>,
+    queued: BTreeMap<Place, Priority>,
 }
 
 impl ScanQueue {
@@ -94,15 +124,16 @@ impl ScanQueue {
         }
     }
 
-    /// Queues `j`. A key already queued keeps one entry, at the higher of
+    /// Queues `j`. A place already queued keeps one entry, at the higher of
     /// the two priorities. When the queue is full the newest job of the
     /// lowest priority is dropped and returned; that is `j` itself unless
     /// `j` outranks something queued.
     pub fn push(&mut self, j: Job) -> Option<Job> {
-        if let Some(&have) = self.queued.get(&j.key) {
+        let at = place(&j);
+        if let Some(&have) = self.queued.get(&at) {
             if j.priority > have {
-                self.lanes[have as usize].retain(|q| q.key != j.key);
-                self.queued.insert(j.key, j.priority);
+                self.lanes[have as usize].retain(|q| q.key != j.key || place(q) != at);
+                self.queued.insert(at, j.priority);
                 self.lanes[j.priority as usize].push_back(j);
             }
             return None;
@@ -114,17 +145,17 @@ impl ScanQueue {
                 return Some(j);
             }
             let victim = self.lanes[lowest].pop_back()?;
-            self.queued.remove(&victim.key);
+            self.queued.remove(&place(&victim));
             dropped = Some(victim);
         }
-        self.queued.insert(j.key, j.priority);
+        self.queued.insert(at, j.priority);
         self.lanes[j.priority as usize].push_back(j);
         dropped
     }
 
     pub fn pop(&mut self) -> Option<Job> {
         let j = self.lanes.iter_mut().rev().find_map(VecDeque::pop_front)?;
-        self.queued.remove(&j.key);
+        self.queued.remove(&place(&j));
         Some(j)
     }
 
@@ -167,6 +198,68 @@ mod tests {
         assert_eq!(j.priority, Priority::High);
         assert!(q.pop().is_none());
         assert_eq!(q.len(), 0);
+    }
+
+    /// A name that is not a full path is one only within its process.
+    #[test]
+    fn a_key_has_an_entry_for_each_name() {
+        let named = |path: &str, tgid, priority| Job {
+            path: path.into(),
+            tgid: Some(tgid),
+            ..job(1, priority)
+        };
+        let (low, high) = (Priority::Low, Priority::High);
+        // As long as an exec's record has room for, so maybe cut.
+        let long = format!("/{}", "n".repeat(254));
+        let mut q = ScanQueue::new(6);
+        for (path, tgid) in [
+            ("/a/x", 1),
+            ("/b/x", 2),
+            ("/a/x", 3),
+            ("x", 4),
+            ("x", 5),
+            ("x", 4),
+            (long.as_str(), 6),
+            (long.as_str(), 7),
+        ] {
+            assert!(q.push(named(path, tgid, low)).is_none());
+        }
+        assert_eq!(q.len(), 6);
+        let dropped = q.push(named("/c/x", 8, low)).expect("overflow");
+        assert_eq!(dropped.tgid, Some(8), "names count towards the limit");
+        assert!(q.push(named("/b/x", 9, high)).is_none());
+        let tgids: Vec<_> = std::iter::from_fn(|| q.pop()).map(|j| j.tgid).collect();
+        assert_eq!(tgids, [9, 1, 4, 5, 6, 7].map(Some));
+        assert!(q.is_empty());
+    }
+
+    /// The daemon starts its own program by a relative path, time and again.
+    #[test]
+    fn the_starts_of_the_daemons_program_have_one_entry() {
+        let event: Event = serde_json::from_str(include_str!(
+            "../../../trueroot-events/tests/golden/process_exec.json"
+        ))
+        .unwrap();
+        let daemon = std::process::id();
+        let name = format!("{daemon}/exe");
+        // `by` is from the kernel's record, `known` from the daemon's own table.
+        let started = |by, known: u32, tgid| {
+            let mut event = event.clone();
+            let process = event.process.as_mut().unwrap();
+            process.parent.as_mut().unwrap().pid = known;
+            // SAFETY: a padding-free `repr(C)` record of integers and bytes.
+            let mut raw: RawExec = unsafe { std::mem::zeroed() };
+            (raw.hdr.tgid, raw.hdr.ppid) = (tgid, by);
+            raw.path[..name.len()].copy_from_slice(name.as_bytes());
+            exec_jobs(&raw, &event).0
+        };
+        for (by, known, entries) in [(daemon, 1, 1), (daemon + 1, daemon, 2)] {
+            let mut q = ScanQueue::new(8);
+            for tgid in [8, 9] {
+                assert!(q.push(started(by, known, tgid)).is_none());
+            }
+            assert_eq!(q.len(), entries, "started by {by}, the daemon is {daemon}");
+        }
     }
 
     #[test]

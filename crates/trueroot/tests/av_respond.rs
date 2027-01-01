@@ -15,6 +15,7 @@ use trueroot::av::respond::{
     Action, FileMeta, MatchCtx, Outcome, OwnExe, clear, respond_with, rule_ref,
 };
 use trueroot::config::{AvMode, Config};
+use trueroot::helper;
 use trueroot_common::InodeKey;
 use trueroot_common::fsid::Mounts;
 use trueroot_events::Rule;
@@ -35,6 +36,7 @@ struct Env {
 }
 
 fn env_with_cap(max_bytes: u64) -> Env {
+    helper::set_exe(Path::new(env!("CARGO_BIN_EXE_trueroot")));
     let t = tempfile::Builder::new()
         .prefix("avr")
         .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
@@ -1002,6 +1004,32 @@ fn second_response_after_the_name_is_gone_leaves_no_entry() {
     assert!(e.bad.all().is_empty());
 }
 
+/// The file has no name left, and the one that the second response has is that
+/// of something else: a symlink that led to the file, or a new file.
+#[test]
+fn a_name_of_something_else_is_no_failure_when_the_file_has_none_left() {
+    for new in [false, true] {
+        let mut e = env();
+        let second = File::open(&e.file).unwrap();
+        let link = e.dir.join("link");
+        std::os::unix::fs::symlink(&e.file, &link).unwrap();
+        let log = RefCell::new(vec![]);
+        let first = run(&mut e, false, &log, none());
+        assert_eq!((first.action, first.failed), (Action::Quarantined, false));
+        if new {
+            fs::write(&e.file, "another file").unwrap();
+        } else {
+            e.file = link;
+        }
+        let o = run_fd(&mut e, &second, false, &log, none());
+        let got = (o.action, o.failed, o.quarantine_error.as_deref());
+        assert_eq!(got, (Action::Quarantined, false, None), "new file: {new}");
+        assert!(fs::symlink_metadata(&e.file).is_ok(), "that stays");
+        assert!(e.deny.is_empty(), "{:?}", e.deny.entries);
+        assert!(e.bad.all().is_empty());
+    }
+}
+
 /// The name is gone but the file lives on under another: that is a
 /// failure (the file was renamed away), and the entry stays.
 #[test]
@@ -1014,6 +1042,37 @@ fn name_gone_with_a_link_left_is_a_failure_and_keeps_the_entry() {
     assert_eq!((o.action, o.failed), (Action::QuarantineFailed, true));
     assert!(e.deny.contains(e.key));
     assert_eq!(e.bad.all().len(), 1);
+}
+
+/// The name is compared with the scanned file itself, whatever the key says:
+/// by the command and by the daemon's helper.
+#[test]
+fn a_name_goes_only_with_the_scanned_file() {
+    for by_helper in [false, true] {
+        let mut e = env();
+        if by_helper {
+            e.store = e.store.by_helper();
+        }
+        // The key is that of the file at the name; the scan had another open.
+        let scanned = e.dir.join("scanned");
+        fs::copy(&e.file, &scanned).unwrap();
+        let f = File::open(&scanned).unwrap();
+        let log = RefCell::new(vec![]);
+        let o = run_fd(&mut e, &f, false, &log, none());
+        assert!(
+            e.file.exists(),
+            "the name of another file is gone (by_helper: {by_helper})"
+        );
+        assert!(scanned.exists());
+        assert_eq!((o.action, o.failed), (Action::QuarantineFailed, true));
+        assert_eq!(
+            o.quarantine_error.as_deref(),
+            Some("name removal: the name now holds another file; left in place"),
+            "by_helper: {by_helper}"
+        );
+        assert!(e.deny.contains(e.key), "the entry stays");
+        assert_eq!(e.bad.all().len(), 1);
+    }
 }
 
 #[test]

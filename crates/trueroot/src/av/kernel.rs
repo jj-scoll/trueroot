@@ -29,6 +29,11 @@ pub trait DenyMap {
     /// Denied accesses counted on `key`'s entry; `None` when there is none.
     fn hits(&self, key: InodeKey) -> io::Result<Option<u32>>;
     fn contains(&self, key: InodeKey) -> bool;
+    /// Whether `key` has an entry for the file as it is with `_c`: the hook
+    /// lets it through in any other state.
+    fn holds(&self, key: InodeKey, _c: Cookie) -> bool {
+        self.contains(key)
+    }
     fn len(&self) -> u64;
     fn is_empty(&self) -> bool {
         self.len() == 0
@@ -256,6 +261,9 @@ impl DenyMap for BpfDenyMap {
     fn contains(&self, key: InodeKey) -> bool {
         self.deny.get(&key, 0).is_ok()
     }
+    fn holds(&self, key: InodeKey, c: Cookie) -> bool {
+        self.deny.get(&key, 0).is_ok_and(|e| cookie_of(&e) == c)
+    }
     fn len(&self) -> u64 {
         self.deny.keys().filter(Result::is_ok).count() as u64
     }
@@ -347,6 +355,9 @@ impl DenyMap for VecDenyMap {
     }
     fn contains(&self, key: InodeKey) -> bool {
         self.entries.iter().any(|(k, _, _)| *k == key)
+    }
+    fn holds(&self, key: InodeKey, c: Cookie) -> bool {
+        self.entries.iter().any(|(k, e, _)| *k == key && *e == c)
     }
     fn len(&self) -> u64 {
         self.entries.len() as u64

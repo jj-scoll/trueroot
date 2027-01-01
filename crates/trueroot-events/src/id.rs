@@ -10,7 +10,7 @@ use uuid::{NoContext, Timestamp as UuidTimestamp, Uuid};
 /// The inner UUID is always v7: every constructor path enforces it (`new_at`
 /// generates v7; `FromStr` and `Deserialize`, which goes through `FromStr`,
 /// reject other versions). The field is private, so `day()` cannot panic.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String")]
 pub struct EventId(Uuid);
 

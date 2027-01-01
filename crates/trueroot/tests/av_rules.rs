@@ -531,6 +531,24 @@ fn bundled_rules_are_not_plain_text_in_the_binary() {
 }
 
 #[test]
+fn a_path_with_parent_components_is_not_excluded_by_name() {
+    let roots = [PathBuf::from("/a/sigs")];
+    for p in ["/a/sigs", "/a/sigs/", "/a/sigs/x", "/a//sigs/./x"] {
+        assert!(rules::path_is_excluded(Path::new(p), &roots), "{p}");
+    }
+    for p in ["/a/sigs/../x", "/a/sigs/../../b/x", "/a/sigs/.."] {
+        assert!(!rules::path_is_excluded(Path::new(p), &roots), "{p}");
+    }
+    // A root is taken as it is configured.
+    let roots = [PathBuf::from("/a/x/../sigs")];
+    assert!(rules::path_is_excluded(Path::new("/a/x/../sigs/f"), &roots));
+    assert!(!rules::path_is_excluded(
+        Path::new("/a/x/../sigs/../f"),
+        &roots
+    ));
+}
+
+#[test]
 fn excluded_roots_match_by_component() {
     let cfg = Config::parse("state_dir = \"/var/lib/trueroot\"\n").unwrap();
     let roots = rules::excluded_roots(&cfg);

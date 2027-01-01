@@ -10,7 +10,7 @@ use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Read, Seek, Write};
 use std::os::fd::BorrowedFd;
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -546,9 +546,11 @@ pub fn excluded_roots(cfg: &Config) -> Vec<PathBuf> {
 }
 
 /// True when `path` is one of `roots` or under one, component by component
-/// (`/a/sigs-old` is not under `/a/sigs`).
+/// (`/a/sigs-old` is not under `/a/sigs`), as far as its text can tell. For a
+/// file that is open, [`is_excluded`] asks the kernel.
 pub fn path_is_excluded(path: &Path, roots: &[PathBuf]) -> bool {
-    roots.iter().any(|r| path.starts_with(r))
+    let below = |rest: &Path| !rest.components().any(|c| c == Component::ParentDir);
+    roots.iter().any(|r| path.strip_prefix(r).is_ok_and(below))
 }
 
 /// True when the open file `fd` lives under one of `roots`, going by the

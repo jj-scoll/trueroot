@@ -18,7 +18,7 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use trueroot_common::InodeKey;
-use trueroot_common::fsid::Mounts;
+use trueroot_common::fsid::stat_id;
 use trueroot_events::{EntityId, EventId, ecs::Rule};
 
 use super::files;
@@ -217,10 +217,10 @@ impl QuarantineStore {
     }
 
     /// [`remove_name`].
-    pub(super) fn remove_name(&self, path: &Path, want: InodeKey) -> Result<(), RemoveError> {
+    pub(super) fn remove_name(&self, path: &Path, file: BorrowedFd) -> Result<(), RemoveError> {
         match self.by_helper {
-            true => files::remove_name(path, want),
-            false => remove_name(path, want),
+            true => files::remove_name(path, file),
+            false => remove_name(path, file),
         }
     }
 
@@ -412,39 +412,40 @@ impl QuarantineStore {
     }
 }
 
-/// Removes the name `path` only if it still names the file `want`.
+/// Removes the name `path` only if it still names the open `file`.
 ///
-/// The name is first renamed (`RENAME_NOREPLACE`) to a random hidden name
-/// in the same directory, and that name is keyed with `statx` through
-/// [`Mounts`]. Only when the key is `want` is it unlinked; otherwise it is
-/// renamed back and the result is [`RemoveError::Swapped`]. Other hard
-/// links to the file are left alone.
-pub fn remove_name(path: &Path, want: InodeKey) -> Result<(), RemoveError> {
-    remove_name_on(path, want, &Mounts::read()?)
-}
-
-/// [`remove_name`] with the mount table of before: once the name is changed,
-/// nothing here should have to wait.
-pub(super) fn remove_name_on(
-    path: &Path,
-    want: InodeKey,
-    mounts: &Mounts,
-) -> Result<(), RemoveError> {
+/// A name that holds another file is left as it is. Since that can change up
+/// to the last moment, the name is then renamed (`RENAME_NOREPLACE`) to a
+/// random hidden name in the same directory, and looked at again. Only when it
+/// names `file` is it unlinked; otherwise it is renamed back. In both cases
+/// another file is [`RemoveError::Swapped`]. Other hard links to the file are
+/// left alone.
+pub fn remove_name(path: &Path, file: BorrowedFd) -> Result<(), RemoveError> {
     let (dir, name) = split(path)?;
     let dfd = open_dir(dir)?;
+    if !holds(&dfd, name, file)? {
+        return Err(RemoveError::Swapped);
+    }
+    take_name(&dfd, path, file)
+}
+
+/// The part of [`remove_name`] that changes the name, in `path`'s directory
+/// `dfd`.
+fn take_name(dfd: &File, path: &Path, file: BorrowedFd) -> Result<(), RemoveError> {
+    let (dir, name) = split(path)?;
     let tmp = hidden_name("trueroot-q")?;
-    rename_noreplace(&dfd, name, &tmp).map_err(|e| match e.raw_os_error() {
+    rename_noreplace(dfd, name, &tmp).map_err(|e| match e.raw_os_error() {
         Some(libc::EROFS) => RemoveError::ReadOnly,
         Some(libc::EPERM) => RemoveError::Immutable,
         _ => RemoveError::Io(e),
     })?;
-    let key = statx_at(&dfd, &tmp).and_then(|stx| mounts.key(&stx));
-    if matches!(key, Ok(k) if k == want) {
-        unlink_at(&dfd, &tmp)?;
+    let held = holds(dfd, &tmp, file);
+    if matches!(held, Ok(true)) {
+        unlink_at(dfd, &tmp)?;
         sync_dir(dir)?;
         return Ok(());
     }
-    rename_noreplace(&dfd, &tmp, name).map_err(|e| {
+    rename_noreplace(dfd, &tmp, name).map_err(|e| {
         RemoveError::Io(io::Error::new(
             e.kind(),
             format!(
@@ -454,10 +455,29 @@ pub(super) fn remove_name_on(
             ),
         ))
     })?;
-    match key {
+    match held {
         Ok(_) => Err(RemoveError::Swapped),
         Err(e) => Err(RemoveError::Io(e)),
     }
+}
+
+/// Whether `name` in `dfd` is the open `file`. Both are looked at now: the
+/// rename can change what an overlay says of a file, and while `file` is open
+/// no other file gets its inode number.
+fn holds(dfd: &File, name: &OsStr, file: BorrowedFd) -> io::Result<bool> {
+    let named = statx_at(dfd.as_fd(), name)?;
+    Ok(same_file(&named, &statx_at(file, OsStr::new(""))?))
+}
+
+/// Whether two looks were at one file. Device and inode number do not tell
+/// files apart on every file system: when a file was made and its subvolume
+/// have to be the same too, where both looks have them.
+fn same_file(a: &libc::statx, b: &libc::statx) -> bool {
+    let both = a.stx_mask & b.stx_mask;
+    let made = |s: &libc::statx| (s.stx_btime.tv_sec, s.stx_btime.tv_nsec);
+    stat_id(a) == stat_id(b)
+        && (both & libc::STATX_BTIME == 0 || made(a) == made(b))
+        && (both & libc::STATX_SUBVOL == 0 || a.stx_subvol == b.stx_subvol)
 }
 
 /// Puts an item back.
@@ -839,18 +859,19 @@ fn open_at(dfd: &File, name: &OsStr) -> io::Result<File> {
     Ok(File::from(unsafe { OwnedFd::from_raw_fd(fd) }))
 }
 
-fn statx_at(dfd: &File, name: &OsStr) -> io::Result<libc::statx> {
+/// Of `name` in the directory `dfd`, or of `dfd` itself without a name. What the
+/// kernel has of it is enough: none of this changes while the file is there.
+fn statx_at(dfd: BorrowedFd, name: &OsStr) -> io::Result<libc::statx> {
     let c = cstr(name)?;
     // SAFETY: an all-zero statx is a valid value (integers and padding).
     let mut stx: libc::statx = unsafe { std::mem::zeroed() };
-    // SAFETY: `c` is NUL-terminated, `dfd` is an open directory and `stx`
-    // is writable.
+    // SAFETY: `c` is NUL-terminated, `dfd` is open and `stx` is writable.
     let rc = unsafe {
         libc::statx(
             dfd.as_raw_fd(),
             c.as_ptr(),
-            libc::AT_SYMLINK_NOFOLLOW,
-            libc::STATX_INO | libc::STATX_MNT_ID,
+            libc::AT_SYMLINK_NOFOLLOW | libc::AT_EMPTY_PATH | libc::AT_STATX_DONT_SYNC,
+            libc::STATX_INO | libc::STATX_BTIME | libc::STATX_SUBVOL,
             &mut stx,
         )
     };
@@ -858,4 +879,64 @@ fn statx_at(dfd: &File, name: &OsStr) -> io::Result<libc::statx> {
         return Err(io::Error::last_os_error());
     }
     Ok(stx)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The name got another file after the look at it: that one is put back.
+    #[test]
+    fn a_name_that_changed_hands_is_put_back() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("evil");
+        fs::write(&p, b"bad").unwrap();
+        let scanned = File::open(&p).unwrap();
+        fs::rename(&p, d.path().join("moved")).unwrap();
+        fs::write(&p, b"someone else's file").unwrap();
+
+        let dfd = open_dir(d.path()).unwrap();
+        let taken = take_name(&dfd, &p, scanned.as_fd());
+        assert!(matches!(taken, Err(RemoveError::Swapped)), "{taken:?}");
+        assert_eq!(fs::read(&p).unwrap(), b"someone else's file");
+        let mut names: Vec<_> = fs::read_dir(d.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["evil", "moved"]);
+    }
+
+    /// Each of what a look gives tells two files apart. What one of the looks
+    /// does not have says nothing.
+    #[test]
+    fn one_file_is_told_from_another() {
+        type Change = fn(&mut libc::statx);
+        let f = tempfile::tempfile().unwrap();
+        let mut a = statx_at(f.as_fd(), OsStr::new("")).unwrap();
+        a.stx_mask |= libc::STATX_BTIME | libc::STATX_SUBVOL;
+        assert!(same_file(&a, &a));
+        let always: [(&str, Change); 3] = [
+            ("device, major", |s| s.stx_dev_major += 1),
+            ("device, minor", |s| s.stx_dev_minor += 1),
+            ("inode", |s| s.stx_ino += 1),
+        ];
+        let if_known: [(&str, u32, Change); 3] = [
+            ("made, s", libc::STATX_BTIME, |s| s.stx_btime.tv_sec += 1),
+            ("made, ns", libc::STATX_BTIME, |s| s.stx_btime.tv_nsec += 1),
+            ("subvolume", libc::STATX_SUBVOL, |s| s.stx_subvol += 1),
+        ];
+        for (what, change) in always {
+            let mut b = a;
+            change(&mut b);
+            assert!(!same_file(&a, &b), "{what}");
+        }
+        for (what, bit, change) in if_known {
+            let mut b = a;
+            change(&mut b);
+            assert!(!same_file(&a, &b), "{what}");
+            b.stx_mask &= !bit;
+            assert!(same_file(&a, &b) && same_file(&b, &a), "{what} unknown");
+        }
+    }
 }

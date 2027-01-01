@@ -109,6 +109,14 @@ pub fn encode_kernel_dev(major: u32, minor: u32) -> u64 {
     (u64::from(major) << 20) | u64::from(minor)
 }
 
+/// Device and inode as stat(2) has them. The device is not always the one the
+/// kernel compares ([`Mounts::key`]): btrfs has one per subvolume, an overlay
+/// one per layer.
+pub fn stat_id(stx: &libc::statx) -> (u64, u64) {
+    let dev = encode_kernel_dev(stx.stx_dev_major, stx.stx_dev_minor);
+    (dev, stx.stx_ino)
+}
+
 fn parse_line(line: &str) -> Option<(u64, (u32, u32))> {
     let mut f = line.split_ascii_whitespace();
     let id = f.next()?.parse::<u64>().ok()?;

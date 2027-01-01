@@ -10,23 +10,21 @@
 use std::ffi::{CStr, OsStr, OsString};
 use std::fs::{File, OpenOptions};
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::io::{self, Read};
+use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, IntoRawFd, OwnedFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::process;
 use std::time::{Duration, Instant};
 
-use trueroot_common::InodeKey;
-use trueroot_common::fsid::{Mounts, statx_fd};
+use trueroot_common::fsid::statx_fd;
 
 use super::cache::Cookie;
-use super::opener::{look, look_cached};
+use super::opener::{look, look_cached, look_started};
 use super::proto::{ProtoError, Reader};
 use super::quarantine::{self, RemoveError};
+use super::queue::is_whole;
 use crate::helper::{self, Helper, Reply, SCANNER, Task, Wait};
-use crate::procfs::Procfs;
 
 /// How long a file may take to be looked up.
 const LOOK_LIMIT: Duration = Duration::from_secs(2);
@@ -47,6 +45,7 @@ const LIST: u8 = 2;
 const REMOVE: u8 = 3;
 const READ: u8 = 4;
 const OPEN_DIR: u8 = 5;
+const LOOK_STARTED: u8 = 7;
 
 /// A file or directory in a directory that was listed.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -147,6 +146,17 @@ impl Looker {
             known => return known,
         }
         self.open(path, &[LOOK, u8::from(follow)])
+    }
+
+    /// The same as by [`look_started`].
+    pub fn look_started(&mut self, path: &Path, follow: bool) -> io::Result<OwnedFd> {
+        match look_cached(path, follow) {
+            // The file system of what it leads to is asked by the helper.
+            Ok(_) if !is_whole(path) => {}
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            known => return known,
+        }
+        self.open(path, &[LOOK_STARTED, u8::from(follow)])
     }
 
     /// Opens the directory `path` for reading, for at most [`LOOK_LIMIT`].
@@ -250,18 +260,13 @@ pub(super) fn read_here(
 /// [`quarantine::remove_name`] in a helper. Waits [`REMOVE_LIMIT`]: past that it
 /// failed for the caller, and the helper still does it once the directory is
 /// free.
-pub(super) fn remove_name(path: &Path, want: InodeKey) -> Result<(), RemoveError> {
+pub(super) fn remove_name(path: &Path, file: BorrowedFd) -> Result<(), RemoveError> {
     let owner = REMOVALS | owner_of(path);
-    // The helper's own way to the table would be `/proc`.
-    let mounts = Procfs::own()?.open(process::id(), "mountinfo")?;
     let mut helper = Helper::new(Task::Remove);
-    let mut msg = vec![REMOVE];
-    msg.extend(want.dev.to_le_bytes());
-    msg.extend(want.ino.to_le_bytes());
-    msg.extend(path.as_os_str().as_bytes());
+    let msg = [&[REMOVE], path.as_os_str().as_bytes()].concat();
     let wait = Wait::only(REMOVE_LIMIT);
     let answer = helper
-        .ask(owner, &msg, &[mounts.as_fd()], wait)
+        .ask(owner, &msg, &[file], wait)
         .and_then(|()| helper.answer(owner, wait));
     let (msg, _) = answer.map_err(io::Error::from)?;
     let mut r = Reader::new(&msg).map_err(io::Error::from)?;
@@ -281,23 +286,18 @@ pub(crate) fn serve(msg: &[u8], fds: Vec<OwnedFd>, reply: Reply) -> io::Result<(
     let given = fds.into_iter().next().map(File::from);
     match msg {
         [LOOK, follow, at @ ..] => opened(look(&path(at), *follow == 1)),
+        [LOOK_STARTED, follow, at @ ..] => opened(look_started(&path(at), *follow == 1)),
         [OPEN_DIR, at @ ..] => opened(open_dir(&path(at), 0).map(OwnedFd::from)),
         [LIST, at @ ..] => {
             let mut parts = Parts::new(LIST_PART, reply);
             let r = list(&path(at), &mut |entry| parts.add(|out| entry.put(out)));
             parts.end(&r)
         }
-        [REMOVE, rest @ ..] => {
-            let mut r = Reader::new(rest)?;
-            let want = InodeKey {
-                dev: r.u64()?,
-                ino: r.u64()?,
-            };
-            let mut table = Vec::new();
-            let mut file = given.ok_or(io::ErrorKind::InvalidData)?;
-            file.read_to_end(&mut table)?;
-            let mounts = Mounts::of_table(&String::from_utf8_lossy(&table))?;
-            let r = quarantine::remove_name_on(&path(r.rest()), want, &mounts);
+        [REMOVE, at @ ..] => {
+            let file = given.ok_or(io::ErrorKind::InvalidData)?;
+            let r = quarantine::remove_name(&path(at), file.as_fd());
+            // Next, the daemon looks for processes that have the file open.
+            drop(file);
             reply(&put_removed(&r), &[])
         }
         [READ, most @ ..] => {

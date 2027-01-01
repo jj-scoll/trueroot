@@ -42,6 +42,11 @@ pub struct Procfs {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExeId(u64, u64);
 
+/// The name by which [`Procfs::command`] starts this program.
+pub fn own_exe() -> String {
+    format!("{}/exe", std::process::id())
+}
+
 impl Procfs {
     /// The one this process keeps: [`Procfs::detached`], or without it (not
     /// root, a kernel before 5.8) the one at `/proc`, where a lookup can take
@@ -66,7 +71,7 @@ impl Procfs {
     /// goes on for longer goes to `/` first. It is not spared like the daemon
     /// when memory runs out (`OOMScoreAdjust=` in the unit, which it inherits).
     pub fn command(&'static self) -> Command {
-        let mut cmd = Command::new(format!("{}/exe", std::process::id()));
+        let mut cmd = Command::new(own_exe());
         // SAFETY: runs between fork and exec and makes only async-signal-safe
         // calls, on a descriptor that is never closed and one of its own.
         unsafe {

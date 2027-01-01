@@ -25,7 +25,7 @@ use trueroot::av::manager::{
 use trueroot::av::opener::HangFs;
 use trueroot::av::outbox;
 use trueroot::av::proto;
-use trueroot::av::quarantine::{KnownBad, QuarantineStore, Sidecar};
+use trueroot::av::quarantine::{AllowList, KnownBad, QuarantineStore, Sidecar};
 use trueroot::av::queue::{Job, Priority, Trigger};
 use trueroot::av::rules::{RuleStore, sha256_hex};
 use trueroot::av::sweep::{expand_watch_dirs, walk};
@@ -978,6 +978,78 @@ impl Rig {
     }
 }
 
+/// Whether the file of an exec is one of the scanner's own, the open file
+/// decides.
+#[test]
+fn an_exec_is_scanned_whatever_its_path_says() {
+    let dir = tmp();
+    let cfg = config(dir.path(), "");
+    let sigs = cfg.sigs_dir();
+    fs::create_dir_all(&sigs).unwrap();
+    for path in [sigs.join("../../files/tool"), sigs.join("tool")] {
+        let fake = Fake::default();
+        let f = fake.clone();
+        let r = Rig::start(tmp(), cfg.clone(), fake, move || f.spawn());
+        let mut child = Command::new("sleep").arg("60").spawn().unwrap();
+        let exe = format!("/proc/{}/exe", child.id());
+        let key = fsid::inode_key_for(Path::new(&exe)).unwrap();
+        let queued = r.mgr().job_sender().try_send(Job {
+            key,
+            path: path.clone(),
+            trigger: Trigger::Exec,
+            priority: Priority::High,
+            tgid: Some(child.id()),
+            context: None,
+        });
+        r.idle();
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(queued, "{}", path.display());
+        assert!(r.fake.total() >= 1, "{}", path.display());
+        assert_eq!(r.mgr().verdict(key), Some(Verdict::Clean));
+    }
+}
+
+/// A script is opened by its path, and then the open file decides.
+#[test]
+fn a_script_whose_path_passes_an_excluded_root_is_scanned() {
+    let dir = tmp();
+    let cfg = config(dir.path(), "");
+    let sigs = cfg.sigs_dir();
+    fs::create_dir_all(&sigs).unwrap();
+    let fake = Fake::default();
+    let f = fake.clone();
+    let mut r = Rig::start(dir, cfg, fake, move || f.spawn());
+    r.file("script", MARKER);
+    assert!(r.submit_exec(&sigs.join("../../files/script")));
+    r.idle();
+    assert_eq!(r.fake.scans_of("script"), 1);
+    assert_eq!(r.events("av_match").len(), 1);
+}
+
+/// A program that has ended, by a name through the process that looks. That is
+/// its file where a key names one file, and else may be another one.
+#[test]
+fn a_start_by_a_name_through_its_process() {
+    let r = Rig::new("");
+    let file = r.file("program", "plain").canonicalize().unwrap();
+    let below = file.strip_prefix("/").unwrap();
+    assert!(r.mgr().job_sender().try_send(Job {
+        key: key_of(&file),
+        path: Path::new("/proc/self/cwd").join(below),
+        trigger: Trigger::Exec,
+        priority: Priority::High,
+        tgid: Some(u32::MAX - 1),
+        context: None,
+    }));
+    r.idle();
+    let magic = fsid::file_magic(&File::open(&file).unwrap()).unwrap();
+    let one = fsid::inode_key_is_unique(magic) && magic != fsid::OVERLAYFS_SUPER_MAGIC;
+    // A file this new is scanned again before its clean answer is believed.
+    assert_eq!(r.fake.scans_of("program") > 0, one, "{magic:#x}");
+    assert_eq!(r.unscanned(SkipReason::Unresolved), u64::from(!one));
+}
+
 /// Slice 1's known-bad hit: every exec of a file whose match is current is
 /// counted as a hit, and none of them scans the file again.
 #[test]
@@ -1032,6 +1104,104 @@ fn exec_of_a_known_bad_file_is_a_hit_not_a_rescan() {
     assert!(r.fake.scans_of("bad") >= 2, "scanned again, as it changed");
     assert_eq!(r.verdict(&bad), Some(Verdict::Clean));
     assert_eq!(r.events("av_hit").len(), 2);
+}
+
+/// A file that matches, in enforce mode, after its first start. It is still
+/// there: the quarantine has no room for it. `set` comes before the scanner.
+fn stays(deny: VecDenyMap, set: impl FnOnce(&Path, &mut Config)) -> (Rig, PathBuf) {
+    let (dir, mut cfg) =
+        prepared("av_mode = \"enforce\"\nenforce_enabled = true\nquarantine_max_bytes = 1\n");
+    let p = plain_file(dir.path(), "bad", MARKER);
+    set(&p, &mut cfg);
+    let fake = Fake::default();
+    let rig = Rig::start_full(
+        dir,
+        cfg,
+        fake.clone(),
+        Arc::new(SystemClock),
+        Box::new(deny),
+        fake_spawn(&fake),
+    );
+    assert!(rig.submit_exec(&p));
+    rig.idle();
+    assert_eq!(rig.fake.scans_of("bad"), 1, "the first start");
+    (rig, p)
+}
+
+/// Each start leads to one response, and nothing else does.
+#[test]
+fn a_known_match_without_a_deny_entry_is_responded_to_at_each_start() {
+    let full = VecDenyMap {
+        fail_insert: true,
+        ..VecDenyMap::default()
+    };
+    let (mut rig, p) = stays(full, |_, _| {});
+    for start in 2..5 {
+        assert!(rig.submit_exec(&p));
+        rig.idle();
+        assert_eq!(rig.fake.scans_of("bad"), start, "start {start}");
+        assert_eq!(rig.mgr().snapshot().quarantine_failed, start);
+    }
+    assert_eq!(rig.events("av_hit").len(), 1, "one event, the rest counted");
+    rig.scan(&p);
+    assert_eq!(rig.fake.scans_of("bad"), 4, "a write is no start");
+}
+
+/// The entry refuses it: there is nothing more to do, however often it is tried.
+#[test]
+fn a_known_match_with_a_deny_entry_is_a_hit_only() {
+    let (mut rig, p) = stays(VecDenyMap::default(), |_, _| {});
+    assert!(rig.mgr().denied(key_of(&p)));
+    for _ in 0..3 {
+        assert!(rig.submit_exec(&p));
+        rig.idle();
+    }
+    assert_eq!(rig.fake.scans_of("bad"), 1, "not scanned again");
+    assert_eq!(rig.mgr().snapshot().quarantine_failed, 1);
+    assert_eq!(rig.events("av_hit").len(), 1);
+}
+
+/// No entry is missing for a file that the response leaves alone.
+#[test]
+fn a_match_that_is_only_reported_is_a_hit_only() {
+    let system = |p: &Path, cfg: &mut Config| {
+        cfg.av_alert_only_paths = vec![p.parent().unwrap().to_owned()];
+    };
+    let allowed = |p: &Path, cfg: &mut Config| {
+        let mut allow = AllowList::open(&cfg.av_dir().join("allow.json")).unwrap();
+        allow.add(&sha256_hex(&fs::read(p).unwrap())).unwrap();
+    };
+    for (mut rig, p) in [
+        stays(VecDenyMap::default(), system),
+        stays(VecDenyMap::default(), allowed),
+    ] {
+        assert!(!rig.mgr().denied(key_of(&p)));
+        for _ in 0..3 {
+            assert!(rig.submit_exec(&p));
+            rig.idle();
+        }
+        assert_eq!(rig.fake.scans_of("bad"), 1, "not scanned again");
+        assert_eq!(rig.events("av_hit").len(), 1);
+    }
+}
+
+/// In a system path it is only reported. That says nothing of its other names.
+#[test]
+fn a_match_that_is_only_reported_for_its_path_is_due_under_another() {
+    let mut other = PathBuf::new();
+    let (mut rig, _) = stays(VecDenyMap::default(), |p, cfg| {
+        let dir = p.parent().unwrap();
+        other = dir.with_file_name("other");
+        fs::hard_link(p, &other).unwrap();
+        cfg.av_alert_only_paths = vec![dir.to_owned()];
+    });
+    assert!(rig.submit_exec(&other));
+    rig.idle();
+    assert_eq!(rig.fake.scans_of("bad"), 2);
+    assert!(rig.mgr().denied(key_of(&other)));
+    assert_eq!(rig.events("av_match").len(), 1);
+    let done = rig.events("av_quarantine").len();
+    assert_eq!(done, 1, "the alert before it is another event");
 }
 
 /// `--test-av-crash-marker`: only a link made with the flag turns the crash
@@ -2045,6 +2215,44 @@ fn enforce_match_is_quarantined_and_reported() {
         snap.deny_entries as u64, undecided,
         "single link: the entry leaves"
     );
+}
+
+/// Each name that was taken away has its event. The same name again is a repeat.
+#[test]
+fn each_name_of_a_quarantined_file_is_reported_once() {
+    let (dir, cfg) = prepared("av_mode = \"enforce\"\nenforce_enabled = true\n");
+    let p = plain_file(dir.path(), "bad", MARKER);
+    let [other, kept] = ["other", "kept"].map(|name| p.with_file_name(name));
+    fs::hard_link(&p, &other).unwrap();
+    fs::hard_link(&p, &kept).unwrap();
+    let fake = Fake::default();
+    let mut rig = Rig::start_full(
+        dir,
+        cfg,
+        fake.clone(),
+        Arc::new(SystemClock),
+        Box::new(VecDenyMap::default()),
+        fake_spawn(&fake),
+    );
+    for name in [&p, &other] {
+        // Its change time moves on.
+        std::thread::sleep(Duration::from_millis(20));
+        rig.scan(name);
+        assert!(!name.exists());
+    }
+    fs::hard_link(&kept, &p).unwrap();
+    rig.scan(&p);
+    assert!(!p.exists());
+    let done = rig.events("av_quarantine");
+    let paths: Vec<_> = done
+        .iter()
+        .map(|e| &e.file.as_ref().unwrap().path)
+        .collect();
+    let names = [&p, &other].map(|p| p.display().to_string());
+    assert_eq!(paths, names.iter().collect::<Vec<_>>());
+    let item = |e: &Event| e.lineage.as_ref()?.scan.as_ref()?.quarantine_id.clone();
+    assert!(item(&done[0]).is_some());
+    assert_ne!(item(&done[0]), item(&done[1]));
 }
 
 /// Audit mode (the default): a match is an alert only, nothing moves.

@@ -71,7 +71,7 @@ pub struct MatchCtx<'a> {
     pub operator: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Action {
     AlertOnly,
     Allowed,
@@ -223,7 +223,7 @@ pub fn respond_with(
     };
     out.quarantine_id = Some(id);
     // 7. The name.
-    let removed = q.remove_name(m.path, m.key);
+    let removed = q.remove_name(m.path, m.scan_fd);
     // The file as it is now: the names it has left and the change time
     // the removal gave it. Read from the scanned descriptor, so it is this
     // file's own count and not the one a stored item of the same path and
@@ -235,10 +235,15 @@ pub fn respond_with(
     let no_name_left = now.as_ref().is_ok_and(|md| md.nlink() == 0);
     if let Err(e) = removed {
         // Two scans of one file can both match; the second response finds
-        // the name already taken away by the first. With no name left
+        // the name already taken away by the first, or something else at
+        // its own: a symlink to that name, or a new file. With no name left
         // anywhere that is the work done, not a failure.
         let already_gone = no_name_left
-            && matches!(&e, RemoveError::Io(io) if io.kind() == io::ErrorKind::NotFound);
+            && match &e {
+                RemoveError::Swapped => true,
+                RemoveError::Io(io) => io.kind() == io::ErrorKind::NotFound,
+                _ => false,
+            };
         if !already_gone {
             // It may have moved the name before it failed.
             if let Err(r) = refresh_entry(m, deny, &now) {

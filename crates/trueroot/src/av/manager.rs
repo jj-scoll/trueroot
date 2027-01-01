@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 use std::process::{self, Child, Command};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::SyncSender;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, TryLockError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -36,7 +36,7 @@ use trueroot_common::InodeKey;
 use trueroot_common::fsid::{Mounts, statx_fd};
 use trueroot_events::{Event, EventId, Rule};
 
-use super::cache::{Cookie, Due, SkipReason, Verdict, VerdictCache, racy_clean};
+use super::cache::{Cookie, Due, Ident, LeftAlone, SkipReason, Verdict, VerdictCache, racy_clean};
 use super::dedup::{Dedup, DedupKey, Seen};
 use super::files::{self, Entry, Looker};
 use super::holders::{self, KillOutcome, Never};
@@ -44,14 +44,14 @@ use super::kernel::{DenyMap, NoDenyMap};
 use super::opener::{self, MountView, Opened};
 use super::proto::{self, FromWorker, ToWorker, WireResult};
 use super::quarantine::{AllowList, KnownBad, QuarantineStore};
-use super::queue::{Job, Priority, ScanQueue, Trigger};
+use super::queue::{Job, Place, Priority, ScanQueue, Trigger, place};
 use super::report::PurgeTrigger;
 use super::respond::{self, Action, FileMeta, MatchCtx, Outcome, OwnExe};
 use super::rules::{RuleStore, Source, excluded_roots, open_rules, path_is_excluded};
 use super::worker::{self, Hello};
 use super::{outbox, report, sweep};
 use crate::clock::{Clock, RetentionClock, day_of};
-use crate::config::{AvLimits, Config};
+use crate::config::{AvLimits, AvMode, Config};
 use crate::helper::{self, NoAnswer};
 use crate::procfs::Procfs;
 
@@ -384,6 +384,7 @@ impl ScannerSnapshot {
 struct Prepared {
     job: Job,
     fd: OwnedFd,
+    id: Ident,
     cookie: Cookie,
     /// A worker already died on it once.
     crashed: bool,
@@ -425,9 +426,9 @@ struct Inner {
     /// events of one pass count as one.
     busy: usize,
     requeues: BTreeMap<InodeKey, u8>,
-    /// Execs of each queued file. The queue keeps one job per file; this
-    /// keeps the count, so every exec of a known-bad file is a hit.
-    execs: BTreeMap<InodeKey, u64>,
+    /// Execs of each entry of the queue, which has one job for all of them;
+    /// this keeps the count, so every exec of a known-bad file is a hit.
+    execs: BTreeMap<Place, u64>,
     cache: VerdictCache,
     dedup: Dedup,
     /// The first event of each key `dedup` knows, for its summaries.
@@ -445,18 +446,25 @@ impl Inner {
     /// Queues `job`; the job the full queue dropped for it, if any.
     fn push(&mut self, job: Job) -> Option<Job> {
         if job.trigger == Trigger::Exec {
-            *self.execs.entry(job.key).or_insert(0) += 1;
+            *self.execs.entry(place(&job)).or_insert(0) += 1;
         }
         let dropped = self.queue.push(job)?;
-        self.execs.remove(&dropped.key);
+        self.execs.remove(&place(&dropped));
         Some(dropped)
     }
 
     /// The next job and how many execs asked for it.
     fn pop(&mut self) -> Option<(Job, u64)> {
         let job = self.queue.pop()?;
-        let execs = self.execs.remove(&job.key).unwrap_or(0);
+        let execs = self.execs.remove(&place(&job)).unwrap_or(0);
         Some((job, execs))
+    }
+
+    /// Whether `p` is known to match under the rules of `generation`.
+    fn matched(&self, p: &Prepared, generation: u64) -> bool {
+        let known = self.cache.get(p.job.key);
+        self.cache.due(p.job.key, &p.id, p.cookie, generation) == Due::No
+            && known.is_some_and(|e| matches!(e.verdict, Verdict::Match(_)))
     }
 
     /// Emits `event` if it is the first for `key`, else counts it.
@@ -561,9 +569,10 @@ impl Shared {
     }
 
     /// Queues `job`. False when it is not wanted: its path is the
-    /// scanner's own, or the manager has stopped.
+    /// scanner's own, or the manager has stopped. For an exec the first
+    /// is asked once the job is taken up.
     fn submit(&self, job: Job) -> bool {
-        if path_is_excluded(&job.path, &self.excluded) {
+        if job.trigger != Trigger::Exec && path_is_excluded(&job.path, &self.excluded) {
             return false;
         }
         let mut g = self.lock();
@@ -623,8 +632,7 @@ impl Shared {
 
     /// `execs` execs of a file whose verdict is current. When that verdict
     /// is a match, each is a hit on a known-bad file: one `av_hit` per rule
-    /// for the first, the rest counted for the summary. The file is not
-    /// scanned again.
+    /// for the first, the rest counted for the summary.
     fn report_hits(
         &self,
         g: &mut Inner,
@@ -636,9 +644,13 @@ impl Shared {
         if execs == 0 {
             return;
         }
-        let Some(Verdict::Match(indices)) = g.cache.get(job.key).map(|e| e.verdict.clone()) else {
+        let Some(known) = g.cache.get(job.key) else {
             return;
         };
+        let Verdict::Match(indices) = known.verdict.clone() else {
+            return;
+        };
+        let file = known.id.mark(cookie);
         let now = self.clock.now_utc();
         let epoch = g.epoch;
         for rule in indices {
@@ -650,7 +662,11 @@ impl Shared {
                 report::rule_of(meta, src)
             };
             let event = report::hit_event(now, job, cookie.size, named, epoch);
-            let key = DedupKey::Hit { key: job.key, rule };
+            let key = DedupKey::Hit {
+                key: job.key,
+                file,
+                rule,
+            };
             let id = event.event.id;
             g.emit(key, event, now, out);
             // `emit` counted one; the key is now known, so these only count.
@@ -660,6 +676,40 @@ impl Shared {
         }
     }
 
+    /// Whether `job`'s file, whose verdict is current, needs a response all the
+    /// same: it was started (`execs`) or its last scan was put off, it matches, no
+    /// deny entry refuses it, and the last response did not leave it alone.
+    fn unanswered(&self, g: &Inner, job: &Job, execs: u64, cookie: Cookie) -> bool {
+        let Some(e) = g.cache.get(job.key) else {
+            return false;
+        };
+        if execs == 0 && !g.requeues.contains_key(&job.key) {
+            return false;
+        }
+        let cfg = &self.cfg;
+        if self.store.is_none()
+            || cfg.av_mode != AvMode::Enforce
+            || !cfg.enforce_enabled
+            || !matches!(e.verdict, Verdict::Match(_))
+        {
+            return false;
+        }
+        let alert_only = |path: &Path| cfg.av_alert_only_paths.iter().any(|p| path.starts_with(p));
+        match e.left_alone {
+            LeftAlone::Always => return false,
+            LeftAlone::ForItsPath if alert_only(&job.path) => return false,
+            LeftAlone::ForItsPath | LeftAlone::No => {}
+        }
+        // Not `resp()`, which could wait for a response, and that for `inner`.
+        // Not known because of one counts as no entry.
+        let refused = match self.resp.try_lock() {
+            Ok(resp) => resp.deny.holds(job.key, cookie),
+            Err(TryLockError::Poisoned(e)) => e.into_inner().deny.holds(job.key, cookie),
+            Err(TryLockError::WouldBlock) => false,
+        };
+        !refused
+    }
+
     /// Ends the wait for a scanned file with "no verdict", cached so that
     /// the same bytes under the same rules are not tried again.
     fn fail(&self, p: Prepared, reason: SkipReason, generation: u64) {
@@ -667,8 +717,16 @@ impl Shared {
         let mut out = Vec::new();
         let mut g = self.lock();
         g.requeues.remove(&p.job.key);
-        g.cache
-            .record(p.job.key, p.cookie, generation, Verdict::Failed(reason));
+        // A known match that was scanned again stays one.
+        if !g.matched(&p, generation) {
+            g.cache.record(
+                p.job.key,
+                &p.id,
+                p.cookie,
+                generation,
+                Verdict::Failed(reason),
+            );
+        }
         self.report_skip(&mut g, &p.job, reason, Some(p.cookie), &mut out);
         drop(g);
         // As in `finish`: busy until the event is out.
@@ -728,15 +786,23 @@ impl Shared {
                 // only if those are provably the bytes still there.
                 let trusted =
                     opener::unchanged(p.fd.as_fd(), &p.cookie) && !racy_clean(&p.cookie, started);
+                // This state of the file matched under these rules, so a clean
+                // answer is no verdict. If they changed, the file is due again.
+                let known = trusted && self.lock().matched(&p, generation);
+                if known && self.rules_are_of(generation) {
+                    return self.fail(p, SkipReason::IoError, generation);
+                }
                 // Fewer rules than imported cannot clear what the missing
                 // ones may have flagged. The worker that answered decides:
                 // the rules may have changed since it started.
-                let outdated = trusted && complete && !self.clear_if_flagged(&p.job, generation);
+                let outdated =
+                    known || trusted && complete && !self.clear_if_flagged(&p.job, generation);
                 let mut g = self.lock();
                 if trusted && !outdated {
                     g.busy -= 1;
                     g.requeues.remove(&key);
-                    g.cache.record(key, p.cookie, generation, Verdict::Clean);
+                    g.cache
+                        .record(key, &p.id, p.cookie, generation, Verdict::Clean);
                     self.counters.scanned.fetch_add(1, Ordering::Relaxed);
                 } else {
                     let tries = g.requeues.entry(key).or_insert(0);
@@ -795,7 +861,7 @@ impl Shared {
                     })
                     .collect();
                 g.cache
-                    .record(key, p.cookie, generation, Verdict::Match(indices));
+                    .record(key, &p.id, p.cookie, generation, Verdict::Match(indices));
                 drop(g);
                 // The job stays busy until its events are out, so an idle
                 // scanner has reported everything.
@@ -810,9 +876,19 @@ impl Shared {
                 let outcome = sha256
                     .as_deref()
                     .and_then(|sha| self.respond(&p, sha, &named, epoch, started));
+                let left_alone = match &outcome {
+                    Some(o) if o.action == Action::Allowed => LeftAlone::Always,
+                    Some(o) if o.action == Action::AlertOnly => match o.reason {
+                        Some("own executable") => LeftAlone::Always,
+                        _ => LeftAlone::ForItsPath,
+                    },
+                    _ => LeftAlone::No,
+                };
+                let file = p.id.mark(p.cookie);
                 let now = self.clock.now_utc();
                 let mut g = self.lock();
                 g.responding.remove(&key);
+                g.cache.responded(key, &p.id, p.cookie, left_alone);
                 match outcome {
                     Some(o) if !matches!(o.action, Action::AlertOnly | Action::Allowed) => {
                         let first = rules.first().map(|(i, _)| *i).unwrap_or(0);
@@ -825,7 +901,18 @@ impl Shared {
                             epoch,
                             &o,
                         );
-                        g.emit(DedupKey::Rule { key, rule: first }, event, now, &mut out);
+                        let item = match o.action {
+                            Action::Quarantined => o.quarantine_id.and_then(|id| id.parse().ok()),
+                            _ => None,
+                        };
+                        let key = DedupKey::Rule {
+                            key,
+                            file,
+                            rule: first,
+                            done: o.action,
+                            item,
+                        };
+                        g.emit(key, event, now, &mut out);
                     }
                     _ => {
                         for (rule, named) in rules {
@@ -837,7 +924,14 @@ impl Shared {
                                 named,
                                 epoch,
                             );
-                            g.emit(DedupKey::Rule { key, rule }, event, now, &mut out);
+                            let key = DedupKey::Rule {
+                                key,
+                                file,
+                                rule,
+                                done: Action::AlertOnly,
+                                item: None,
+                            };
+                            g.emit(key, event, now, &mut out);
                         }
                     }
                 }
@@ -943,7 +1037,8 @@ impl Shared {
     /// `resp` is held from the check to the removal, and a match writes its
     /// entry under it. So an entry that newer rules made is either there with
     /// the check failing, or written after the removal. `inner` is locked
-    /// inside `resp` here, and nowhere the other way round.
+    /// inside `resp` here, and nowhere the other way round: `unanswered` only
+    /// tries.
     fn clear_if_flagged(&self, job: &Job, generation: u64) -> bool {
         let mut g = self.resp();
         let Resp { deny, bad, .. } = &mut *g;
@@ -1291,7 +1386,7 @@ fn opener_thread(sh: &Shared) {
                     // Straight to the queue: a requeue is not another exec.
                     if let Some(dropped) = g.queue.push(job) {
                         sh.counters.count(SkipReason::QueueOverflow);
-                        g.execs.remove(&dropped.key);
+                        g.execs.remove(&place(&dropped));
                         g.overflowed.push(dropped);
                     }
                 }
@@ -1374,7 +1469,10 @@ fn opener_thread(sh: &Shared) {
             }
             Step::Open(job, execs) => {
                 let excluded = &sh.excluded;
-                let mut look = |path: &Path, follow: bool| looker.look(path, follow);
+                let mut look = |path: &Path, follow: bool| match job.trigger {
+                    Trigger::Exec => looker.look_started(path, follow),
+                    _ => looker.look(path, follow),
+                };
                 let mut open = |view: &MountView| match (job.trigger, job.tgid) {
                     (Trigger::Exec, Some(tgid)) => {
                         opener::open_exec(tgid, job.key, &job.path, view, excluded, &mut look)
@@ -1392,6 +1490,10 @@ fn opener_thread(sh: &Shared) {
                     view_read = Instant::now();
                     opened = open(&view);
                 }
+                let id = match &opened {
+                    Opened::File { fd, .. } => Ident::of(fd.as_fd()),
+                    Opened::Skip(_) => Ident::Unknown,
+                };
                 let mut g = sh.lock();
                 match opened {
                     Opened::Skip(reason) => {
@@ -1401,13 +1503,17 @@ fn opener_thread(sh: &Shared) {
                     }
                     Opened::File { fd, cookie, .. } => {
                         let generation = g.generation;
-                        if g.cache.due(job.key, cookie, generation) == Due::No {
-                            g.requeues.remove(&job.key);
+                        let known = g.cache.due(job.key, &id, cookie, generation) == Due::No;
+                        if known {
                             sh.report_hits(&mut g, &job, execs, cookie, &mut out);
+                        }
+                        if known && !sh.unanswered(&g, &job, execs, cookie) {
+                            g.requeues.remove(&job.key);
                         } else if cookie.size > sh.limits.max_scan_bytes {
                             sh.counters.count(SkipReason::Size);
                             g.cache.record(
                                 job.key,
+                                &id,
                                 cookie,
                                 generation,
                                 Verdict::Failed(SkipReason::Size),
@@ -1423,6 +1529,7 @@ fn opener_thread(sh: &Shared) {
                             g.ready.push_back(Prepared {
                                 job,
                                 fd,
+                                id,
                                 cookie,
                                 crashed: false,
                             });
@@ -1627,7 +1734,7 @@ fn sweep_file(sh: &Shared, view: &MountView, path: &Path, entry: &Entry) {
         ino: entry.ino,
     };
     let g = sh.lock();
-    let due = g.cache.due(key, entry.cookie, g.generation);
+    let due = g.cache.due_unopened(key, entry.cookie, g.generation);
     drop(g);
     if due != Due::No {
         sh.submit(sweep_job(key, path, Priority::Low));
@@ -1641,8 +1748,8 @@ pub struct JobSender(Arc<Shared>);
 impl JobSender {
     /// Queues `job` and returns at once. A full queue drops its newest
     /// lowest-priority job, which is counted `queue_overflow` and reported.
-    /// False when the job is not wanted at all: its path is one of the
-    /// scanner's own directories, or the manager has shut down.
+    /// False when the job is not wanted at all: the manager has shut down, or its
+    /// path is one of the scanner's own directories (an exec is not asked here).
     pub fn try_send(&self, job: Job) -> bool {
         self.0.submit(job)
     }
