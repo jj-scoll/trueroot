@@ -78,12 +78,8 @@ fn write_file(p: &Path, bytes: &[u8], mode: u32) {
 fn quarantine(store: &QuarantineStore, p: &Path, at: Timestamp) -> String {
     let f = File::open(p).unwrap();
     let id = store.put(f.as_fd(), sidecar(p, at)).unwrap();
-    remove_name(p, key_of_fd(&f)).unwrap();
+    remove_name(p, f.as_fd()).unwrap();
     id
-}
-
-fn key_of_fd(f: &File) -> InodeKey {
-    trueroot::av::opener::key_of_fd(f.as_fd(), &Mounts::read().unwrap()).unwrap()
 }
 
 fn read_fd(fd: std::os::fd::OwnedFd) -> Vec<u8> {
@@ -220,11 +216,12 @@ fn remove_name_refuses_a_swapped_file() {
     let d = tmp();
     let p = d.path().join("evil");
     write_file(&p, b"bad", 0o644);
-    let want = key_of(&p);
+    let scanned = File::open(&p).unwrap();
     let keep = d.path().join("keep-inode-alive");
     fs::rename(&p, &keep).unwrap();
     write_file(&p, b"someone else's file", 0o644);
-    assert!(matches!(remove_name(&p, want), Err(RemoveError::Swapped)));
+    let r = remove_name(&p, scanned.as_fd());
+    assert!(matches!(r, Err(RemoveError::Swapped)));
     assert_eq!(fs::read(&p).unwrap(), b"someone else's file");
     let strays: Vec<_> = fs::read_dir(d.path())
         .unwrap()
@@ -232,6 +229,29 @@ fn remove_name_refuses_a_swapped_file() {
         .filter(|n| n.ends_with(".trueroot-q"))
         .collect();
     assert!(strays.is_empty(), "{strays:?}");
+}
+
+/// The name of another file is not even renamed and put back: both would
+/// change the directory.
+#[test]
+fn remove_name_leaves_the_directory_of_another_file_alone() {
+    let d = tmp();
+    let p = d.path().join("other");
+    let evil = d.path().join("evil");
+    write_file(&p, b"someone else's file", 0o644);
+    write_file(&evil, b"bad", 0o644);
+    let scanned = File::open(&evil).unwrap();
+    let changed = || {
+        let md = fs::metadata(d.path()).unwrap();
+        (md.mtime(), md.mtime_nsec())
+    };
+    let before = changed();
+    // Longer than the clock of a file system takes for one step.
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    let r = remove_name(&p, scanned.as_fd());
+    assert!(matches!(r, Err(RemoveError::Swapped)));
+    assert_eq!(changed(), before);
+    assert_eq!(fs::read(&p).unwrap(), b"someone else's file");
 }
 
 #[test]
@@ -266,7 +286,7 @@ fn crash_between_fsync_and_unlink_is_resumed() {
     drop(store);
     let store = open_store(d.path());
     assert_eq!(store.find(&sha(b"bad"), &p), Some(id));
-    remove_name(&p, key_of(&p)).unwrap();
+    remove_name(&p, File::open(&p).unwrap().as_fd()).unwrap();
     assert!(!p.exists());
 }
 

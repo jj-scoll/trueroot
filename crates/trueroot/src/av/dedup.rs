@@ -9,14 +9,24 @@ use trueroot_common::InodeKey;
 use trueroot_events::EventId;
 
 use super::cache::{Cookie, SkipReason};
+use super::respond::Action;
 
 /// What makes two scanner events "the same".
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum DedupKey {
-    /// A rule matching a file; `rule` is the index in the engine's list.
-    Rule { key: InodeKey, rule: u32 },
+    /// A rule matching a file; `rule` is the index in the engine's list, `file`
+    /// is [`Ident::mark`](super::cache::Ident::mark). `done` is what was done
+    /// about it, `AlertOnly` for every event that says no more than the match.
+    /// `item` is what was stored for `Quarantined`: one name and its content.
+    Rule {
+        key: InodeKey,
+        file: u64,
+        rule: u32,
+        done: Action,
+        item: Option<EventId>,
+    },
     /// An access to a file `rule` is already known to match.
-    Hit { key: InodeKey, rule: u32 },
+    Hit { key: InodeKey, file: u64, rule: u32 },
     /// A file not scanned, for one state of the file and one reason.
     Skip {
         key: InodeKey,
@@ -149,6 +159,8 @@ impl Dedup {
 
 #[cfg(test)]
 mod tests {
+    use super::super::cache::Ident;
+    use super::super::deny_gc::FileHandle;
     use super::*;
 
     fn ts(s: i64) -> Timestamp {
@@ -158,7 +170,10 @@ mod tests {
     fn rule(ino: u64) -> DedupKey {
         DedupKey::Rule {
             key: InodeKey { dev: 1, ino },
+            file: 0,
             rule: 0,
+            done: Action::AlertOnly,
+            item: None,
         }
     }
 
@@ -167,6 +182,49 @@ mod tests {
     }
 
     const EVERY: Duration = Duration::from_secs(60);
+
+    /// One inode key and one rule, but not one file.
+    #[test]
+    fn each_file_with_a_key_is_reported() {
+        let now = Cookie {
+            ctime_sec: 1,
+            ctime_nsec: 0,
+            size: 1,
+        };
+        let later = Cookie {
+            ctime_sec: 2,
+            ..now
+        };
+        let [a, b] = [1, 2].map(|n| Ident::Handle(FileHandle::of_kind(0x4d, &[n])));
+        let mut d = Dedup::new(16, EVERY);
+        let mut seen = |file: &Ident, c: Cookie| {
+            let (key, file, rule) = (InodeKey { dev: 1, ino: 1 }, file.mark(c), 0);
+            let done = Action::AlertOnly;
+            let keys = [
+                DedupKey::Rule {
+                    key,
+                    file,
+                    rule,
+                    done,
+                    item: None,
+                },
+                DedupKey::Hit { key, file, rule },
+            ];
+            keys.map(|key| d.observe(key, id(1), ts(1), &mut Vec::new()))
+        };
+        let (first, repeat) = ([Seen::First; 2], [Seen::Repeat; 2]);
+        assert_eq!(seen(&a, now), first);
+        assert_eq!(seen(&a, now), repeat);
+        assert_eq!(seen(&a, later), repeat, "the same file, changed");
+        assert_eq!(seen(&b, now), first, "another file");
+        // Its key is enough.
+        assert_eq!(seen(&Ident::Key, now), first);
+        assert_eq!(seen(&Ident::Key, later), repeat);
+        // It could be another one as soon as it is not as it was.
+        assert_eq!(seen(&Ident::Unknown, now), first);
+        assert_eq!(seen(&Ident::Unknown, now), repeat);
+        assert_eq!(seen(&Ident::Unknown, later), first);
+    }
 
     #[test]
     fn first_emits_repeats_count() {

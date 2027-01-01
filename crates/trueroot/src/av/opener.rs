@@ -22,9 +22,12 @@ use std::path::{Path, PathBuf};
 use std::process;
 
 use trueroot_common::InodeKey;
-use trueroot_common::fsid::{Mounts, statx_fd};
+use trueroot_common::fsid::{
+    Mounts, OVERLAYFS_SUPER_MAGIC, file_magic, inode_key_is_unique, statx_fd,
+};
 
 use super::cache::{Cookie, SkipReason};
+use super::queue::is_whole;
 use super::rules::{is_excluded, path_is_excluded};
 use crate::helper::NoAnswer;
 use crate::procfs::Procfs;
@@ -178,9 +181,11 @@ fn look_with(path: &Path, follow: bool, resolve: u64) -> io::Result<OwnedFd> {
 }
 
 /// Looks `path` up with what the kernel has in memory (`RESOLVE_CACHED`): that
-/// takes no lock and asks no file system. `WouldBlock` when it is not enough.
+/// takes no lock and asks no file system. `WouldBlock` when it is not enough, and
+/// it never is for a link in /proc to what a process has open.
 pub fn look_cached(path: &Path, follow: bool) -> io::Result<OwnedFd> {
-    look_with(path, follow, libc::RESOLVE_CACHED).map_err(|e| match e.raw_os_error() {
+    let resolve = libc::RESOLVE_CACHED | libc::RESOLVE_NO_MAGICLINKS;
+    look_with(path, follow, resolve).map_err(|e| match e.raw_os_error() {
         // Linux before 5.12 does not know the flag.
         Some(libc::EINVAL) => io::ErrorKind::WouldBlock.into(),
         _ => e,
@@ -192,17 +197,50 @@ pub fn look(path: &Path, follow: bool) -> io::Result<OwnedFd> {
     look_with(path, follow, 0)
 }
 
+/// [`look`], but not through what a process has open: such a link in /proc is
+/// `ELOOP`. For a name that another process used, `/proc/self` is not this one.
+pub fn look_apart(path: &Path, follow: bool) -> io::Result<OwnedFd> {
+    look_with(path, follow, libc::RESOLVE_NO_MAGICLINKS)
+}
+
+/// [`look`] for the name that a file was started by. Where another file can have
+/// its key, the name has to lead there for every process: `ENOTUNIQ` if it is not
+/// a whole one, or one that [`look_apart`] does not follow.
+pub fn look_started(path: &Path, follow: bool) -> io::Result<OwnedFd> {
+    look_started_on(file_magic, path, follow)
+}
+
+/// [`look_started`]. `magic` says which file system a file is on.
+fn look_started_on(
+    magic: fn(&File) -> io::Result<i64>,
+    path: &Path,
+    follow: bool,
+) -> io::Result<OwnedFd> {
+    if is_whole(path) {
+        match look_apart(path, follow) {
+            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {}
+            looked => return looked,
+        }
+    }
+    let found = File::from(look(path, follow)?);
+    if magic(&found).is_ok_and(key_names_one_file) {
+        return Ok(found.into());
+    }
+    Err(io::Error::from_raw_os_error(libc::ENOTUNIQ))
+}
+
 /// Set when a helper process gave no answer.
 pub(super) fn no_answer(e: &io::Error) -> Option<&NoAnswer> {
     e.get_ref()?.downcast_ref()
 }
 
-/// Why there is no file: there was no answer, or else it is gone, or cannot be
-/// reached.
+/// Why there is no file: there was no answer, or nobody knows which one it is
+/// ([`look_started`]), or else it is gone, or cannot be reached.
 pub(super) fn why_not(e: &io::Error) -> SkipReason {
     match no_answer(e) {
         Some(NoAnswer::Late | NoAnswer::Refused) => SkipReason::Timeout,
         Some(NoAnswer::Failed(_)) => SkipReason::IoError,
+        None if e.raw_os_error() == Some(libc::ENOTUNIQ) => SkipReason::Unresolved,
         None => SkipReason::Vanished,
     }
 }
@@ -277,10 +315,29 @@ pub fn open_path(
     open_found(look(path, false), want, view, excluded)
 }
 
+/// Whether two files of a file system of type `magic` never have one key. The
+/// layers of an overlay can have the same inode numbers.
+fn key_names_one_file(magic: i64) -> bool {
+    magic != OVERLAYFS_SUPER_MAGIC && inode_key_is_unique(magic)
+}
+
 /// Opens the image the kernel reported at an exec: the running process's
-/// own `/proc/<tgid>/exe` first, then the daemon's, then `path`, each accepted
-/// only if it is the file `exe`.
+/// own `/proc/<tgid>/exe` first, then the daemon's, if its key names no other
+/// file, then `path`, each accepted only if it is the file `exe`.
 pub fn open_exec(
+    tgid: u32,
+    exe: InodeKey,
+    path: &Path,
+    view: &MountView,
+    excluded: &[PathBuf],
+    look: Look,
+) -> Opened {
+    open_exec_on(file_magic, tgid, exe, path, view, excluded, look)
+}
+
+/// [`open_exec`]. `magic` says which file system a file is on.
+fn open_exec_on(
+    magic: fn(&File) -> io::Result<i64>,
     tgid: u32,
     exe: InodeKey,
     path: &Path,
@@ -292,16 +349,20 @@ pub fn open_exec(
         return Opened::Skip(SkipReason::Fs);
     }
     // It leads to a file that is open: there is no name to look up.
-    let run_by = |pid| {
-        let runs = Procfs::own().and_then(|proc| proc.exe_file(pid));
-        open_found(runs.map(OwnedFd::from), Some(exe), view, excluded)
-    };
-    let opened = run_by(tgid);
+    let runs = Procfs::own().and_then(|proc| proc.exe_file(tgid));
+    let opened = open_found(runs.map(OwnedFd::from), Some(exe), view, excluded);
     if matches!(opened, Opened::File { .. } | Opened::Skip(SkipReason::Fs)) {
         return opened;
     }
-    // A helper of the daemon runs its program by a name that nobody else has.
-    if let opened @ Opened::File { .. } = run_by(process::id()) {
+    // The helpers of a command run this program, too, and end as soon as the
+    // daemon's. Its file system is asked last: that can wait.
+    let own = Procfs::own().and_then(|proc| proc.exe_file(process::id()));
+    if let Ok(own) = own
+        && let Ok(found) = own.try_clone()
+        && let opened @ Opened::File { .. } =
+            open_found(Ok(found.into()), Some(exe), view, excluded)
+        && magic(&own).is_ok_and(key_names_one_file)
+    {
         return opened;
     }
     // The path may itself be a symlink (`/usr/bin/python`); following it is
@@ -328,7 +389,10 @@ mod tests {
     use super::*;
     use std::fs;
     use std::io::Write;
+    use std::os::fd::AsRawFd;
     use std::os::unix::fs::symlink;
+
+    use trueroot_common::fsid::{BCACHEFS_SUPER_MAGIC, BTRFS_SUPER_MAGIC};
 
     // With time for the lookup.
     fn open_path(p: &Path, want: Option<InodeKey>, v: &MountView, not: &[PathBuf]) -> Opened {
@@ -491,17 +555,233 @@ mod tests {
     }
 
     /// A helper of the daemon that has ended: nothing is left of its process,
-    /// and the name it was started by was in a procfs of the daemon's.
-    #[test]
-    fn the_daemons_own_program_is_found_without_its_process() {
+    /// and the name it was started by was in a procfs of the daemon's. Who
+    /// started it is in the kernel's record; the event names another process.
+    fn open_ended(magic: Magic, by: u32, name: &str, exe: InodeKey) -> Opened {
         let mut child = std::process::Command::new("true").spawn().unwrap();
         let gone = child.id();
         child.wait().unwrap();
-        let own = trueroot_common::fsid::inode_key_for(&std::env::current_exe().unwrap()).unwrap();
-        let other = trueroot_common::fsid::inode_key_for(Path::new("/")).unwrap();
-        let open = |key| open_exec(gone, key, Path::new("7/exe"), &view(), &[]);
-        assert!(matches!(open(own), Opened::File { key, .. } if key == own));
-        assert!(matches!(open(other), Opened::Skip(SkipReason::Unresolved)));
+        let event: trueroot_events::Event = serde_json::from_str(include_str!(
+            "../../../trueroot-events/tests/golden/process_exec.json"
+        ))
+        .unwrap();
+        // SAFETY: a padding-free `repr(C)` record of integers and bytes.
+        let mut raw: trueroot_common::RawExec = unsafe { std::mem::zeroed() };
+        (raw.hdr.tgid, raw.hdr.ppid, raw.exe) = (gone, by, exe);
+        raw.path[..name.len()].copy_from_slice(name.as_bytes());
+        let (job, _) = crate::av::queue::exec_jobs(&raw, &event);
+        let tgid = job.tgid.unwrap();
+        open_exec_on(magic, tgid, job.key, &job.path, &view(), &[], &mut look)
+    }
+
+    type Magic = fn(&File) -> io::Result<i64>;
+
+    /// The keys of this program and of something else.
+    fn own_and_other() -> [InodeKey; 2] {
+        let program = std::env::current_exe().unwrap();
+        [program.as_path(), Path::new("/")]
+            .map(|p| trueroot_common::fsid::inode_key_for(p).unwrap())
+    }
+
+    /// Where two files can have one key.
+    #[test]
+    fn the_daemons_own_program_is_found_for_its_helpers_only() {
+        let magics: [Magic; 4] = [
+            |_| Ok(BTRFS_SUPER_MAGIC),
+            |_| Ok(BCACHEFS_SUPER_MAGIC),
+            |_| Ok(OVERLAYFS_SUPER_MAGIC),
+            |_| Err(io::ErrorKind::Unsupported.into()),
+        ];
+        let [own, other] = own_and_other();
+        let daemon = process::id();
+        let name = format!("{daemon}/exe");
+        for (n, magic) in magics.into_iter().enumerate() {
+            let opened = open_ended(magic, daemon, &name, own);
+            assert!(matches!(opened, Opened::File { key, .. } if key == own));
+            for (by, name, exe) in [
+                (daemon, name.as_str(), other),
+                (daemon, "another/exe", own),
+                (daemon + 1, &name, own),
+                (0, &name, own),
+            ] {
+                let opened = open_ended(magic, by, name, exe);
+                assert!(
+                    matches!(opened, Opened::Skip(SkipReason::Unresolved)),
+                    "{n}: {exe:?} as {name}, started by {by}, the daemon is {daemon}"
+                );
+            }
+        }
+    }
+
+    /// Where a key names one file, that is enough: the helpers of a command run
+    /// this program, too.
+    #[test]
+    fn the_daemons_own_program_is_found_by_a_key_that_names_one_file() {
+        let [own, other] = own_and_other();
+        let daemon = process::id();
+        let of_command = format!("{}/exe", daemon + 1);
+        // ext4, xfs
+        let magics: [Magic; 2] = [|_| Ok(0xef53), |_| Ok(0x5846_5342)];
+        for magic in magics {
+            let opened = open_ended(magic, daemon + 1, &of_command, own);
+            assert!(
+                matches!(opened, Opened::File { key, .. } if key == own),
+                "{own:?} as {of_command}, the daemon is {daemon}"
+            );
+            let opened = open_ended(magic, daemon + 1, &of_command, other);
+            assert!(matches!(opened, Opened::Skip(SkipReason::Unresolved)));
+        }
+        // And as it is where this program is.
+        let magic = file_magic(&File::open(std::env::current_exe().unwrap()).unwrap()).unwrap();
+        let one = inode_key_is_unique(magic) && magic != OVERLAYFS_SUPER_MAGIC;
+        let path = Path::new(&of_command);
+        let opened = open_exec(u32::MAX - 1, own, path, &view(), &[]);
+        assert_eq!(matches!(opened, Opened::File { .. }), one, "{magic:#x}");
+    }
+
+    /// What `name` leads to as the name of a program that has ended, and as that
+    /// of a script, on a file system of type `magic`.
+    fn open_started(magic: Magic, name: &Path, want: InodeKey) -> [Opened; 2] {
+        let mut look = |path: &Path, follow: bool| look_started_on(magic, path, follow);
+        let gone = u32::MAX - 1;
+        let program = open_exec_on(magic, gone, want, name, &view(), &[], &mut look);
+        let script = super::open_path(name, Some(want), &view(), &[], &mut look);
+        [program, script]
+    }
+
+    /// The names here lead to a file by the directory, the root or a descriptor
+    /// of the process that looks. Where a key names one file, it is that file.
+    #[test]
+    fn a_start_is_found_by_a_name_that_every_process_has_for_it() {
+        let here = std::env::current_dir().unwrap();
+        let file = here.join("Cargo.toml");
+        let want = trueroot_common::fsid::inode_key_for(&file).unwrap();
+        let (d, open) = (dir(), File::open(&here).unwrap());
+        let link = d.path().join("dir");
+        symlink("/proc/self/cwd", &link).unwrap();
+        let names = [
+            "Cargo.toml".to_owned(),
+            "./Cargo.toml".to_owned(),
+            "/proc/self/cwd/Cargo.toml".to_owned(),
+            "//proc/./self//cwd/Cargo.toml".to_owned(),
+            "/proc/../proc/self/cwd/Cargo.toml".to_owned(),
+            "/proc/thread-self/cwd/Cargo.toml".to_owned(),
+            format!("/proc/{}/cwd/Cargo.toml", process::id()),
+            format!("/proc/self/root{}", file.display()),
+            format!("/proc/self/fd/{}/Cargo.toml", open.as_raw_fd()),
+            format!("{}/Cargo.toml", link.display()),
+        ];
+        // ext4, xfs
+        let one: [Magic; 2] = [|_| Ok(0xef53), |_| Ok(0x5846_5342)];
+        let several: [Magic; 4] = [
+            |_| Ok(BTRFS_SUPER_MAGIC),
+            |_| Ok(BCACHEFS_SUPER_MAGIC),
+            |_| Ok(OVERLAYFS_SUPER_MAGIC),
+            |_| Err(io::ErrorKind::Unsupported.into()),
+        ];
+        for magic in one {
+            for name in names.iter().map(Path::new).chain([file.as_path()]) {
+                for opened in open_started(magic, name, want) {
+                    assert!(
+                        matches!(opened, Opened::File { key, .. } if key == want),
+                        "{name:?}"
+                    );
+                }
+            }
+        }
+        for magic in several {
+            for opened in open_started(magic, &file, want) {
+                assert!(matches!(opened, Opened::File { key, .. } if key == want));
+            }
+            let mut found = Vec::new();
+            for name in &names {
+                let opened = open_started(magic, Path::new(name), want);
+                for (what, opened) in ["program", "script"].into_iter().zip(opened) {
+                    if !matches!(opened, Opened::Skip(SkipReason::Unresolved)) {
+                        found.push(format!("{what} {name}"));
+                    }
+                }
+            }
+            assert_eq!(found, Vec::<String>::new());
+        }
+    }
+
+    /// The record of a start has room for 255 bytes. A name of that length may be
+    /// the beginning of a longer one, and lead to another file.
+    #[test]
+    fn a_start_is_found_by_a_name_that_is_whole() {
+        let file = std::env::current_dir().unwrap().join("Cargo.toml");
+        let want = trueroot_common::fsid::inode_key_for(&file).unwrap();
+        let ext4: Magic = |_| Ok(0xef53);
+        let btrfs: Magic = |_| Ok(BTRFS_SUPER_MAGIC);
+        let mut wrong = Vec::new();
+        for (len, magic, is_found) in [(254, btrfs, true), (255, ext4, true), (255, btrfs, false)] {
+            // More slashes at the front lead to the same file.
+            let name = format!("{:/>len$}", file.to_str().unwrap());
+            assert_eq!(name.len(), len);
+            let opened = open_started(magic, Path::new(&name), want);
+            for (what, opened) in ["program", "script"].into_iter().zip(opened) {
+                let right = match opened {
+                    Opened::File { key, .. } => is_found && key == want,
+                    Opened::Skip(reason) => !is_found && reason == SkipReason::Unresolved,
+                };
+                if !right {
+                    wrong.push(format!("{what}, {len} bytes, found: {}", !is_found));
+                }
+            }
+        }
+        assert_eq!(wrong, Vec::<String>::new());
+    }
+
+    /// The name of an interpreter is the one that its script has for it.
+    #[test]
+    fn an_interpreter_is_found_by_a_name_that_every_process_has_for_it() {
+        let event: trueroot_events::Event = serde_json::from_str(include_str!(
+            "../../../trueroot-events/tests/golden/process_exec.json"
+        ))
+        .unwrap();
+        // SAFETY: a padding-free `repr(C)` record of integers and bytes.
+        let mut raw: trueroot_common::RawExec = unsafe { std::mem::zeroed() };
+        raw.exe = trueroot_common::fsid::inode_key_for(Path::new("Cargo.toml")).unwrap();
+        raw.script = InodeKey { dev: 0, ino: 1 };
+        let ext4: Magic = |_| Ok(0xef53);
+        let btrfs: Magic = |_| Ok(BTRFS_SUPER_MAGIC);
+        for name in ["Cargo.toml", "/proc/self/cwd/Cargo.toml"] {
+            raw.args = [0; 512];
+            raw.args[..name.len()].copy_from_slice(name.as_bytes());
+            let (job, _) = crate::av::queue::exec_jobs(&raw, &event);
+            let [opened, _] = open_started(ext4, &job.path, job.key);
+            assert!(matches!(opened, Opened::File { .. }), "{name}");
+            let [opened, _] = open_started(btrfs, &job.path, job.key);
+            assert!(
+                matches!(opened, Opened::Skip(SkipReason::Unresolved)),
+                "{name}"
+            );
+        }
+    }
+
+    /// Not even when the kernel has every name on the way in memory.
+    #[test]
+    fn a_lookup_in_memory_goes_through_nothing_that_a_process_has_open() {
+        for dir in ["/proc/self/cwd", "/proc/thread-self/cwd"] {
+            let name = Path::new(dir).join("Cargo.toml");
+            look(&name, true).unwrap();
+            let e = look_cached(&name, true).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::WouldBlock, "{dir}");
+        }
+    }
+
+    /// A relative name that leads to nothing from the root on is a skip by
+    /// design.
+    #[test]
+    fn a_script_that_is_not_there_by_its_relative_name_is_vanished() {
+        let magics: [Magic; 2] = [|_| Ok(0xef53), |_| Ok(BTRFS_SUPER_MAGIC)];
+        let want = trueroot_common::fsid::inode_key_for(Path::new("Cargo.toml")).unwrap();
+        for magic in magics {
+            let [program, script] = open_started(magic, Path::new("./not-here"), want);
+            assert!(matches!(program, Opened::Skip(SkipReason::Unresolved)));
+            assert!(matches!(script, Opened::Skip(SkipReason::Vanished)));
+        }
     }
 
     #[test]
@@ -537,8 +817,11 @@ mod tests {
             panic!("not opened through /proc/<tgid>/exe");
         };
         assert_eq!(key, want);
-        // A dead tgid falls back to the path.
-        let Opened::File { key, .. } = open_exec(u32::MAX - 1, want, &exe, &view(), &[]) else {
+        // A dead tgid falls back to the path, here where the key is not enough.
+        let magic: Magic = |_| Ok(BTRFS_SUPER_MAGIC);
+        let gone = u32::MAX - 1;
+        let opened = open_exec_on(magic, gone, want, &exe, &view(), &[], &mut look);
+        let Opened::File { key, .. } = opened else {
             panic!("not opened through the path");
         };
         assert_eq!(key, want);

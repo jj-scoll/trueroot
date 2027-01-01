@@ -273,6 +273,7 @@ mod tests {
     use crate::av::dedup::DedupKey;
     use crate::av::engine::Engine;
     use crate::av::queue::{Priority, Trigger};
+    use crate::av::respond::Action;
     use trueroot_common::InodeKey;
     use trueroot_events::{EntityId, Lineage, Process, Tag, User};
 
@@ -406,7 +407,10 @@ mod tests {
         let s = Summary {
             key: DedupKey::Rule {
                 key: InodeKey { dev: 259, ino: 1 },
+                file: 0,
                 rule: 0,
+                done: Action::AlertOnly,
+                item: None,
             },
             repeat_count: 349,
             first_event_id: base.event.id,
@@ -472,7 +476,10 @@ mod tests {
         let s = Summary {
             key: DedupKey::Rule {
                 key: InodeKey { dev: 259, ino: 1 },
+                file: 0,
                 rule: 0,
+                done: Action::AlertOnly,
+                item: None,
             },
             repeat_count: 2,
             first_event_id: base.event.id,

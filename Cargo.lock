@@ -1920,7 +1920,7 @@ checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 
 [[package]]
 name = "trueroot"
-version = "0.1.0-rc.6"
+version = "0.1.0-rc.7"
 dependencies = [
  "anyhow",
  "aya",
@@ -1957,7 +1957,7 @@ dependencies = [
 
 [[package]]
 name = "trueroot-common"
-version = "0.1.0-rc.6"
+version = "0.1.0-rc.7"
 dependencies = [
  "aya",
  "libc",
@@ -1968,7 +1968,7 @@ dependencies = [
 
 [[package]]
 name = "trueroot-ebpf"
-version = "0.1.0-rc.6"
+version = "0.1.0-rc.7"
 dependencies = [
  "aya-ebpf",
  "trueroot-common",
@@ -1976,7 +1976,7 @@ dependencies = [
 
 [[package]]
 name = "trueroot-events"
-version = "0.1.0-rc.6"
+version = "0.1.0-rc.7"
 dependencies = [
  "jiff",
  "serde",
@@ -1987,7 +1987,7 @@ dependencies = [
 
 [[package]]
 name = "trueroot-policy"
-version = "0.1.0-rc.6"
+version = "0.1.0-rc.7"
 dependencies = [
  "glob",
  "libc",
@@ -2001,7 +2001,7 @@ dependencies = [
 
 [[package]]
 name = "trueroot-vmtest"
-version = "0.1.0-rc.6"
+version = "0.1.0-rc.7"
 dependencies = [
  "anyhow",
  "aya",
@@ -2431,7 +2431,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.1.0-rc.6"
+version = "0.1.0-rc.7"
 dependencies = [
  "anyhow",
  "object 0.41.0",

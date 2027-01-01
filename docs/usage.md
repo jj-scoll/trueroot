@@ -187,6 +187,30 @@ systemd.units."init.scope" = {
 };
 ```
 
+### Upgrade from v0.1.0-rc.6 to v0.1.0-rc.7
+
+rc.7 repairs faults of the scanner; its release notes say whom they
+concern. From rc.5 or rc.4 you can upgrade directly: do the steps of the next
+section with the rc.7 archive.
+
+1. Download, verify and unpack the rc.7 archive as above.
+2. Run `./install.sh --expect-tier T2` on a host that must block, and
+   `./install.sh` on any other.
+3. Run `trueroot status`. The line `policy: generation ...` must end in
+   `last error: none`, or in an error with `applied with`.
+4. Run `systemctl is-active trueroot-watchdog.timer`. It must say `active`.
+5. If you had set `av_mode = "audit"` because of the first fault, set it back in
+   `/etc/trueroot/config.toml` and run `sudo systemctl restart trueroot`.
+
+`scanner.quarantine.failed` can now rise where it did not before: when the name
+of a scanned file holds another file by then, that file stays, and if the scanned
+file still has a name elsewhere, the event `av_quarantine` says so. Do not
+delete the file at the path in this event because of it: that is the one that
+stayed. The hash is that of the scanned file.
+
+Below T2, a matching program that cannot be removed is now ended each time it
+starts, if `av_mode = "enforce"` and `enforce_enabled = true` are set.
+
 ### Upgrade from v0.1.0-rc.5 to v0.1.0-rc.6
 
 1. Check that trueroot runs on the host itself. In a container or a system
@@ -290,9 +314,16 @@ A failed upgrade is undone by itself. To go back later, install the older
 archive over the newer version. Do not uninstall first. The config, the policy
 and the event data stay, with the exceptions under "What you lose".
 
-From v0.1.0-rc.6 this is supported to v0.1.0-rc.4 at the oldest.
+From v0.1.0-rc.7 and v0.1.0-rc.6 this is supported to v0.1.0-rc.4 at the oldest.
 
 From v0.1.0-rc.5 this is supported to v0.1.0-rc.4 only.
+
+#### From v0.1.0-rc.7 to v0.1.0-rc.6
+
+rc.6 has the faults of the scanner that rc.7 repairs. On a host with btrfs
+set `av_mode = "audit"` in `/etc/trueroot/config.toml` first; this helps against
+the first of them only. Then do steps 2 to 5 of the next section, with rc.6 in
+place of rc.5 and rc.7 in place of rc.6.
 
 #### From v0.1.0-rc.6 to v0.1.0-rc.5
 

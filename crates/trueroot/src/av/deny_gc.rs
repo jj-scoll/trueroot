@@ -45,14 +45,23 @@ struct RawHandle {
     f_handle: [u8; MAX_HANDLE],
 }
 
+/// The kernel's `FILEID_BTRFS_WITHOUT_PARENT` and `FILEID_BCACHEFS_WITHOUT_PARENT`.
+const KINDS_WITH_SUBVOLUME: [i32; 2] = [0x4d, 0xb1];
+
 /// What `name_to_handle_at` gave for a file.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Hash, PartialEq, Eq)]
 pub struct FileHandle {
     kind: i32,
     bytes: Vec<u8>,
 }
 
 impl FileHandle {
+    /// Whether it is of a file system that numbers inodes per subvolume, where
+    /// an [`InodeKey`] is not unique (`fsid::inode_key_is_unique`).
+    pub fn has_subvolume(&self) -> bool {
+        KINDS_WITH_SUBVOLUME.contains(&self.kind)
+    }
+
     /// `kind` (4 bytes), length (4 bytes), the handle; little-endian.
     fn encode(&self) -> Vec<u8> {
         let mut out = self.kind.to_le_bytes().to_vec();
@@ -70,6 +79,16 @@ impl FileHandle {
             kind,
             bytes: bytes.to_vec(),
         })
+    }
+}
+
+#[cfg(test)]
+impl FileHandle {
+    pub(super) fn of_kind(kind: i32, bytes: &[u8]) -> Self {
+        Self {
+            kind,
+            bytes: bytes.to_vec(),
+        }
     }
 }
 

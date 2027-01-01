@@ -2319,9 +2319,9 @@ trueroot.
   - `trueroot status` prints that reason but still exits 0, so `install.sh`
     accepts such a daemon. A script must read
     `status.self_protection.state` from `trueroot status --json`.
-  - Going back from 0.1.0-rc.6 in one step is supported to 0.1.0-rc.4 at the
-    oldest. That release, 0.1.0-rc.5 and 0.1.0-rc.6 remove old ids before they
-    add new ones, so between 0.1.0-rc.6 and either of the others at most 221
+  - Going back from 0.1.0-rc.7 or 0.1.0-rc.6 in one step is supported to
+    0.1.0-rc.4 at the oldest. These four releases remove old ids before they
+    add new ones, so between 0.1.0-rc.7 and any of the others at most 221
     rows are in use in every shipped profile, there and back (computed).
     0.1.0-rc.3 installed over 0.1.0-rc.5 adds its ids first. With the server
     profile on Fedora (measured), Ubuntu and Debian 13 (computed) they need 257
@@ -3931,7 +3931,23 @@ does not wait for the scanner.
 
 **A program that only its own mount namespace has is not scanned**, for example
 one in a container or in the private `/tmp` of a service. It counts in
-`scanner.unscanned.unresolved`.
+`scanner.unscanned.unresolved`. So does a program that was started by a relative
+name (`./p`) and has ended before the scanner looks, for example in a
+`./configure`; coverage can then read `degraded` for a short time.
+
+**In some cases the scanner can miss a program or a script without a report and
+without a count**, if a user of the host sets out to do so (from the code, not
+tested). No file system is free of such cases; btrfs, bcachefs, overlay and
+tmpfs, among others, have more of them. This is so in all versions.
+
+**A script that is given to an interpreter** (`sh x.sh`) **is not scanned at its
+start and is not counted.** A sweep can still find it if it lies below a
+directory of `av_watch_dirs`. This is so in all versions (from the code, not
+tested).
+
+**A script that is started by a relative name** (`./x.sh`) **is not scanned at
+its start.** It counts in `scanner.unscanned.vanished`, and coverage does not
+become `degraded` by it.
 
 **A rule store that was lost whole before v0.1.0-rc.5 looks like one that never
 had rules.** Older versions keep no copy of the manifest. From v0.1.0-rc.5 on
