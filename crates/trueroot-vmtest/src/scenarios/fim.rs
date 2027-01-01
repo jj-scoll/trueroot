@@ -171,7 +171,7 @@ pub const SCENARIOS: &[Scenario] = &[
 ];
 
 /// `state_dir/fim` with the default config.
-const FIM_DIR: &str = "/var/lib/trueroot/fim";
+pub(super) const FIM_DIR: &str = "/var/lib/trueroot/fim";
 /// `run_dir/fim/alert`.
 const ALERT: &str = "/run/trueroot/fim/alert";
 /// The watched tree every scenario builds.
@@ -181,7 +181,7 @@ const ALERT_UNIT: &str = "trueroot-fim-alert.service";
 /// A scan of a few small files, with slack for a slow leg.
 const SOON: Duration = Duration::from_secs(30);
 
-fn watch_toml() -> String {
+pub(super) fn watch_toml() -> String {
     format!("version = 1\n\n[[set]]\nid = \"vmtest\"\npaths = [\"{WORK}\"]\nrecursive = true\n")
 }
 
@@ -194,7 +194,7 @@ fn remove_dir(dir: &str) -> Result<()> {
     }
 }
 
-fn put(rel: &str, body: &[u8]) -> Result<String> {
+pub(super) fn put(rel: &str, body: &[u8]) -> Result<String> {
     let path = format!("{WORK}/{rel}");
     if let Some(dir) = Path::new(&path).parent() {
         fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
@@ -204,7 +204,7 @@ fn put(rel: &str, body: &[u8]) -> Result<String> {
 }
 
 /// No file-integrity state, no watched tree, no alert file.
-fn clean() -> Result<()> {
+pub(super) fn clean() -> Result<()> {
     remove_dir(FIM_DIR)?;
     remove_dir(WORK)?;
     remove_dir("/run/trueroot/fim")?;
@@ -231,12 +231,12 @@ fn rule_of(e: &Event) -> Option<&str> {
 }
 
 /// A finding about `path`.
-fn finding_on<'a>(path: &'a str) -> impl Fn(&Event) -> bool + 'a {
+pub(super) fn finding_on<'a>(path: &'a str) -> impl Fn(&Event) -> bool + 'a {
     move |e| is_file_change(e) && fim_of(e).verdict == FimVerdict::Finding && path_of(e) == path
 }
 
 /// A file change the scenario's own tree caused, or an adoption.
-fn ours(e: &Event) -> bool {
+pub(super) fn ours(e: &Event) -> bool {
     is_file_change(e) && (path_of(e).starts_with(WORK) || fim_of(e).op == FimOp::Adopt)
 }
 
@@ -267,7 +267,7 @@ fn wait_fim(
 }
 
 /// Starts the daemon with file integrity on and waits for its start scan.
-fn start(ctx: &Ctx, cfg: &str) -> Result<(DaemonGuard, Value)> {
+pub(super) fn start(ctx: &Ctx, cfg: &str) -> Result<(DaemonGuard, Value)> {
     start_with(ctx, cfg, &[])
 }
 
@@ -329,10 +329,10 @@ fn expect_cli(ctx: &Ctx, args: &[&str], code: i32) -> Result<String> {
 /// The `fim_settle_ms` the scenarios below run with (the default is 2000;
 /// the load-time minimum is 100). The scenarios that wait for an absence
 /// derive their window from it with [`quiet_window`].
-const SETTLE_MS: u64 = 200;
+pub(super) const SETTLE_MS: u64 = 200;
 
 /// `fim_settle_ms = SETTLE_MS` followed by `extra` config lines.
-fn settle_cfg(extra: &str) -> String {
+pub(super) fn settle_cfg(extra: &str) -> String {
     format!("fim_settle_ms = {SETTLE_MS}\n{extra}")
 }
 
@@ -340,7 +340,7 @@ fn settle_cfg(extra: &str) -> String {
 /// never under 500 ms. A change not yet hashed is reported after one settle
 /// plus one 200 ms FIM worker tick (`POLL` in trueroot's `fim/mod.rs`) plus
 /// the hash and sink write: about 400 ms at `SETTLE_MS`, inside 600 ms.
-fn quiet_window(settle_ms: u64) -> Duration {
+pub(super) fn quiet_window(settle_ms: u64) -> Duration {
     Duration::from_millis((3 * settle_ms).max(500))
 }
 

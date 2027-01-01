@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::TrySendError;
+use std::sync::mpsc::{self, TrySendError};
 use std::time::{Duration, Instant};
 
 use jiff::Timestamp;
@@ -18,14 +18,14 @@ use trueroot::decode::{
     DecodeCounters, DecodeError, DecodeStats, RawEvent, decode, decode_counted,
 };
 use trueroot::entity::{EntityCache, ProcFs, Procs};
-use trueroot::pipeline::{EventSink, Pipeline, START_DONE, Taps};
+use trueroot::pipeline::{EventSink, Pipeline, PipelineSnapshot, START_DONE, Taps};
 use trueroot::policy_maps::{GenNames, PolicyNames};
 use trueroot::seed::{SeedOrigin, SeedProc, SeedRecord};
 use trueroot::sink::{EcsSink, EcsStats};
 use trueroot::sink_queue::{Limits, QueuedSink, STALL_AFTER};
 use trueroot_common::{
     AUDIT_UNSET, EventHeader, InodeKey, KIND_EXEC, KIND_EXIT, KIND_FORK, KIND_LAUNCH_GUARD,
-    KIND_POLICY_MATCH, KIND_SELF_PROTECTION, RAW_VERSION, RawExec, RawExit, RawFork,
+    KIND_POLICY_MATCH, KIND_SELF_PROTECTION, RAW_VERSION, RawExec, RawExecTags, RawExit, RawFork,
     RawLaunchGuard, RawPolicyMatch, RawSelfProtection, TaskLineage, dirs, effective, guard_flag,
     hook_bit, match_kind, self_cgroup, self_flag, self_hook, tags,
 };
@@ -127,6 +127,10 @@ fn raw_exec(
     e.loginuid = AUDIT_UNSET;
     e.sessionid = AUDIT_UNSET;
     e
+}
+
+fn event_pid(e: &Event) -> Option<u32> {
+    e.process.as_ref().map(|p| p.pid)
 }
 
 fn cache() -> EntityCache {
@@ -665,6 +669,20 @@ fn self_protection_reason_names_hook_and_target() {
             19,
             "process",
             "daemon pid 812, signal 19",
+        ),
+        (
+            self_hook::TASK_SETRLIMIT,
+            812,
+            0,
+            "process",
+            "daemon pid 812, limit RLIMIT_CPU",
+        ),
+        (
+            self_hook::TASK_SETRLIMIT,
+            812,
+            16,
+            "process",
+            "daemon pid 812, limit 16",
         ),
         (
             self_hook::CGROUP_FILE_OPEN,
@@ -1660,6 +1678,7 @@ fn child_tags_origin_names_the_catalogued_parent() {
     let mut npm = raw_exec(10, 1, 100, 0, 0, "/bin/npm", &["npm"]);
     npm.catalogue_id = 1;
     npm.match_kind = match_kind::EXE;
+    npm.hdr.lineage.child_tags = tags::PKG_INSTALL;
     let n = observe(&mut c, npm, &*clock);
     let ch = observe(
         &mut c,
@@ -2746,6 +2765,7 @@ fn fork_child_tags_origin_names_the_catalogued_parent() {
     let mut npm = raw_exec(11, 1, 110, 0, 0, "/bin/npm", &["npm"]);
     npm.catalogue_id = 1;
     npm.match_kind = match_kind::EXE;
+    npm.hdr.lineage.child_tags = tags::PKG_INSTALL;
     let npm = observe(&mut c, npm, &*clock);
     c.fork(&raw_fork(20, 11, 200, tags::PKG_INSTALL));
     let mut leaf = raw_exec(30, 20, 300, tags::PKG_INSTALL, 0, "/bin/sh", &["sh"]);
@@ -2757,6 +2777,228 @@ fn fork_child_tags_origin_names_the_catalogued_parent() {
     assert_eq!(o.len(), 1, "{o:?}");
     assert_eq!(o[0].entity, ent(&npm));
     assert_eq!(o[0].match_kind, MatchKind::ChildTags);
+}
+
+/// The origins of an event: tag, process and kind.
+fn origins_of(e: &Event) -> Vec<(Tag, EntityId, MatchKind)> {
+    let l = e.lineage.as_ref().unwrap();
+    let o = l.tag_origin.iter();
+    o.map(|o| (o.tag, o.entity.clone(), o.match_kind)).collect()
+}
+
+/// lt-npm (10, catalogue id 1) hands PKG_INSTALL to its children. Its child
+/// (20) becomes an agent by an exec that has no record, and execs again. What
+/// the parent gave keeps its origin; AGENT, which the parent never had to give,
+/// gets none. The same when the record of the fork is lost too, and at the
+/// next exec, when the cache knows the tag.
+#[test]
+fn a_tag_from_an_exec_without_a_record_does_not_name_the_parent() {
+    let clock = FakeClock::at("2026-11-24T12:00:00Z");
+    for fork_recorded in [true, false] {
+        let mut c = cache();
+        let mut npm = raw_exec(10, 1, 100, 0, 0, "/bin/npm", &["npm"]);
+        npm.catalogue_id = 1;
+        npm.match_kind = match_kind::EXE;
+        npm.hdr.lineage.child_tags = tags::PKG_INSTALL;
+        let npm = observe(&mut c, npm, &*clock);
+        if fork_recorded {
+            c.fork(&raw_fork(20, 10, 200, tags::PKG_INSTALL));
+        }
+        let given = (Tag::PkgInstall, ent(&npm), MatchKind::ChildTags);
+        for exec in 1..=2 {
+            let both = tags::PKG_INSTALL | tags::AGENT;
+            let mut node = raw_exec(20, 10, 200, both, 0, "/bin/node", &["node"]);
+            node.hdr.lineage.parent_tgid_at_fork = 10;
+            node.hdr.lineage.child_tags = tags::PKG_INSTALL;
+            let node = observe(&mut c, node, &*clock);
+            let at = format!("fork recorded {fork_recorded}, exec {exec}");
+            assert_eq!(origins_of(&node), std::slice::from_ref(&given), "{at}");
+        }
+    }
+}
+
+/// An agent (10) starts a package manager (20) by an exec that has no record.
+/// The agent later becomes one itself, with a record. Its origin is not that of
+/// the child, which had left it before.
+#[test]
+fn a_tag_the_parent_got_after_the_fork_is_not_the_childs() {
+    let clock = FakeClock::at("2026-11-24T12:00:00Z");
+    let mut c = cache();
+    let agent = raw_exec(10, 1, 100, tags::AGENT, tags::AGENT, "/bin/agent", &["a"]);
+    let agent = observe(&mut c, agent, &*clock);
+    c.fork(&raw_fork(20, 10, 200, tags::AGENT));
+    let both = tags::AGENT | tags::PKG_MANAGER;
+    let dpkg = |tgid, ppid, start, added| {
+        let mut e = raw_exec(tgid, ppid, start, both, added, "/bin/dpkg", &["dpkg"]);
+        e.hdr.lineage.parent_tgid_at_fork = ppid;
+        e
+    };
+    observe(&mut c, dpkg(10, 1, 100, tags::PKG_MANAGER), &*clock);
+    let child = observe(&mut c, dpkg(20, 10, 200, 0), &*clock);
+    let inherited = (Tag::Agent, ent(&agent), MatchKind::Exe);
+    assert_eq!(origins_of(&child), [inherited]);
+}
+
+/// lt-npm (10) becomes a package manager by an exec that has no record. The
+/// children it then has get that tag from it, but not by npm's `child_tags`.
+#[test]
+fn a_child_of_an_exec_without_a_record_does_not_name_the_program_before_it() {
+    let clock = FakeClock::at("2026-11-24T12:00:00Z");
+    let mut c = cache();
+    let mut npm = raw_exec(10, 1, 100, 0, 0, "/bin/npm", &["npm"]);
+    npm.catalogue_id = 1;
+    npm.match_kind = match_kind::EXE;
+    npm.hdr.lineage.child_tags = tags::PKG_INSTALL;
+    observe(&mut c, npm, &*clock);
+    c.fork(&raw_fork(20, 10, 200, tags::PKG_MANAGER));
+    let mut sh = raw_exec(20, 10, 200, tags::PKG_MANAGER, 0, "/bin/sh", &["sh"]);
+    sh.hdr.lineage.parent_tgid_at_fork = 10;
+    assert_eq!(origins_of(&observe(&mut c, sh, &*clock)), []);
+}
+
+/// What the kernel's early program sends for the exec `e`.
+fn exec_tags(e: &RawExec) -> RawExecTags {
+    let mut t: RawExecTags = zeroed();
+    t.hdr = e.hdr;
+    (t.hdr.kind, t.hdr.len) = (KIND_FORK, size_of::<RawExecTags>() as u32);
+    t.tags_added = e.tags_added;
+    t.match_kind = e.match_kind;
+    t.catalogue_id = e.catalogue_id;
+    t
+}
+
+/// An agent (10) runs a package manager (20), whose exec has no record. What
+/// the early program sent is enough: through the pipeline, its later events
+/// and those of its child name it, and AGENT still names the agent. It makes
+/// no event itself. The same without the record of the fork.
+#[test]
+fn an_exec_without_a_record_has_its_origins_from_the_early_one() {
+    let clock = FakeClock::at("2026-11-24T12:00:00Z");
+    for fork_recorded in [true, false] {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sinks: Vec<Box<dyn EventSink + Send>> = vec![Box::new(Collect(seen.clone()))];
+        let p = Pipeline::start(cache(), sinks, clock.clone(), 16, None);
+        let both = tags::AGENT | tags::PKG_MANAGER;
+        let exec = |tgid, ppid, start, tag_bits, added, path: &str| {
+            let mut e = raw_exec(tgid, ppid, start, tag_bits, added, path, &["x"]);
+            e.hdr.lineage.parent_tgid_at_fork = ppid;
+            e
+        };
+        let mut records = vec![bytes_of(&exec(
+            10,
+            1,
+            100,
+            tags::AGENT,
+            tags::AGENT,
+            "/bin/a",
+        ))];
+        if fork_recorded {
+            records.push(bytes_of(&raw_fork(20, 10, 200, tags::AGENT)));
+        }
+        let lost = exec(20, 10, 200, both, tags::PKG_MANAGER, "/bin/dpkg");
+        records.push(bytes_of(&exec_tags(&lost)));
+        records.push(bytes_of(&exec(20, 10, 200, both, 0, "/bin/sh")));
+        records.push(bytes_of(&raw_fork(30, 20, 300, both)));
+        records.push(bytes_of(&exec(30, 20, 300, both, 0, "/bin/true")));
+        let mut exit: RawExit = zeroed();
+        exit.hdr = header::<RawExit>(KIND_EXIT, 20, 10, 200, both);
+        records.push(bytes_of(&exit));
+        let tx = p.raw_sender();
+        for r in records {
+            tx.send(r).unwrap();
+        }
+        drop(tx);
+        assert_eq!(p.shutdown().decode, Default::default());
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 4, "three execs and an exit");
+        let (agent, dpkg) = (EntityId::new(BOOT, 10, 100), EntityId::new(BOOT, 20, 200));
+        let mut want = vec![
+            (Tag::Agent, agent, MatchKind::Exe),
+            (Tag::PkgManager, dpkg, MatchKind::Exe),
+        ];
+        want.sort_by_key(|o| Tag::ALL.iter().position(|t| *t == o.0));
+        for e in &seen[1..] {
+            assert_eq!(origins_of(e), want, "fork recorded {fork_recorded}");
+        }
+    }
+}
+
+/// Why the kernel sends no early record for an exec that gives `ORPHAN_OF`
+/// alone: if the daemon has the fork of the process, the events after the exec
+/// are the same with one. That tag has no origin, and those of the others are
+/// known since the fork. This says nothing about a process whose fork the
+/// daemon does not have.
+#[test]
+fn an_early_record_of_an_orphan_adds_nothing_to_its_fork() {
+    let clock = FakeClock::at("2026-11-24T12:00:00Z");
+    let later = |early: bool| {
+        let mut c = cache();
+        let agent = raw_exec(10, 1, 100, tags::AGENT, tags::AGENT, "/bin/a", &["a"]);
+        observe(&mut c, agent, &*clock);
+        c.fork(&raw_fork(20, 10, 200, tags::AGENT));
+        let both = tags::AGENT | tags::ORPHAN_OF;
+        let mut orphan = raw_exec(20, 1, 200, both, tags::ORPHAN_OF, "/bin/sh", &["sh"]);
+        (orphan.match_kind, orphan.catalogue_id) = (0, 0);
+        orphan.hdr.lineage.parent_tgid_at_fork = 10;
+        orphan.hdr.lineage.orphan_of = tags::AGENT;
+        if early {
+            c.exec_tags(&exec_tags(&orphan));
+        }
+        c.fork(&raw_fork(30, 20, 300, both));
+        let mut child = raw_exec(30, 20, 300, both, 0, "/bin/true", &["true"]);
+        child.hdr.lineage.parent_tgid_at_fork = 20;
+        child.hdr.lineage.orphan_of = tags::AGENT;
+        let mut exit: RawExit = zeroed();
+        exit.hdr = orphan.hdr;
+        (exit.hdr.kind, exit.hdr.len) = (KIND_EXIT, size_of::<RawExit>() as u32);
+        [
+            observe(&mut c, child, &*clock),
+            c.observe(RawEvent::Exit(exit), &*clock).unwrap(),
+        ]
+        .map(|e| (e.process, e.lineage.unwrap()))
+    };
+    let without = later(false);
+    assert_eq!(without, later(true));
+    let agent = EntityId::new(BOOT, 10, 100);
+    for (_, l) in &without {
+        assert_eq!(l.orphan_of, [agent.clone()]);
+        let origins: Vec<_> = l.tag_origin.iter().map(|o| (o.tag, &o.entity)).collect();
+        assert_eq!(origins, [(Tag::Agent, &agent)]);
+    }
+}
+
+/// npm adds no tag of its own, but its children have one from it. Without the
+/// record of npm's exec the early one names it for them. A second record of
+/// what an exec gave, and that exec's own after it, change nothing.
+#[test]
+fn child_tags_name_a_parent_whose_exec_has_no_record() {
+    let clock = FakeClock::at("2026-11-24T12:00:00Z");
+    for (fork_recorded, exec_recorded) in
+        [(false, false), (false, true), (true, false), (true, true)]
+    {
+        let mut c = cache();
+        if fork_recorded {
+            c.fork(&raw_fork(10, 1, 100, 0));
+        }
+        let mut npm = raw_exec(10, 1, 100, 0, 0, "/bin/npm", &["npm"]);
+        npm.catalogue_id = 1;
+        npm.match_kind = match_kind::EXE;
+        npm.hdr.lineage.child_tags = tags::PKG_INSTALL;
+        c.exec_tags(&exec_tags(&npm));
+        c.exec_tags(&exec_tags(&npm));
+        if exec_recorded {
+            assert_eq!(origins_of(&observe(&mut c, npm, &*clock)), []);
+        }
+        c.fork(&raw_fork(20, 10, 200, tags::PKG_INSTALL));
+        let mut sh = raw_exec(20, 10, 200, tags::PKG_INSTALL, 0, "/bin/sh", &["sh"]);
+        sh.hdr.lineage.parent_tgid_at_fork = 10;
+        let by_npm = (
+            Tag::PkgInstall,
+            EntityId::new(BOOT, 10, 100),
+            MatchKind::ChildTags,
+        );
+        assert_eq!(origins_of(&observe(&mut c, sh, &*clock)), [by_npm]);
+    }
 }
 
 // ---- web slice 3: the web session key ---------------------------------------
@@ -3147,6 +3389,29 @@ fn a_live_process_outlives_cache_churn() {
     }
 }
 
+/// So does one whose exec has no record: with what the early program sent it
+/// counts as tagged, although its fork did not.
+#[test]
+fn a_process_tagged_by_an_exec_without_a_record_is_evicted_last() {
+    let clock = FakeClock::at("2026-11-24T12:00:00Z");
+    let mut c = EntityCache::new(BOOT.to_owned(), 8);
+    c.fork(&raw_fork(10, 1, 100, 0));
+    let agent = raw_exec(10, 1, 100, tags::AGENT, tags::AGENT, "/bin/a", &["a"]);
+    c.exec_tags(&exec_tags(&agent));
+    for i in 0..10u32 {
+        let start = 9_000 + u64::from(i);
+        let e = raw_exec(3000 + i, 1, start, 0, 0, "/bin/sleep", &["sleep"]);
+        observe(&mut c, e, &*clock);
+    }
+    let own = observe(
+        &mut c,
+        raw_exec(10, 1, 100, tags::AGENT, 0, "/bin/b", &["b"]),
+        &*clock,
+    );
+    let me = EntityId::new(BOOT, 10, 100);
+    assert_eq!(origins_of(&own), [(Tag::Agent, me, MatchKind::Exe)]);
+}
+
 /// With more live processes than the cache holds, some must go: untagged
 /// ones first, and each is counted. One that exited is not.
 #[test]
@@ -3325,6 +3590,66 @@ fn a_reused_pid_does_not_make_its_former_owner_a_parent() {
             expect.then(|| g.clone()),
             "exit, pid 7 now: {now:?}"
         );
+    }
+}
+
+/// A process that cannot be looked up is not one that has ended: the parent
+/// stays as it is, and is counted as not checked.
+#[test]
+fn a_parent_that_cannot_be_looked_up_stays_and_is_counted() {
+    struct Unreadable;
+    impl Procs for Unreadable {
+        fn pids(&self) -> Option<HashSet<u32>> {
+            None
+        }
+        fn start_ticks(&self, _: u32) -> std::io::Result<Option<u64>> {
+            Err(std::io::ErrorKind::PermissionDenied.into())
+        }
+    }
+    let clock = FakeClock::at("2026-11-24T12:00:00Z");
+    let mut c = cache();
+    c.set_running(Box::new(Unreadable), Duration::ZERO);
+    let unchecked = c.parents_unchecked();
+    let e = raw_exec(7, 1, 100 * SEED_NPT, 0, 0, "/bin/g", &["g"]);
+    observe(&mut c, e, &*clock);
+    for (pid, count) in [(20, 1), (21, 2)] {
+        let child = raw_exec(pid, 7, 300 * SEED_NPT, 0, 0, "/bin/cat", &["cat"]);
+        let parent = observe(&mut c, child, &*clock).process.unwrap().parent;
+        let g = EntityId::new(BOOT, 7, 100 * SEED_NPT);
+        assert_eq!(parent.map(|p| p.entity_id), Some(g));
+        assert_eq!(unchecked.load(Ordering::Relaxed), count);
+    }
+}
+
+/// Without a procfs of its own the daemon looks nobody up, and the events say
+/// so. This process is there, so with one there is an answer.
+#[test]
+fn without_a_procfs_of_its_own_nobody_is_looked_up() {
+    let clock = FakeClock::at("2026-11-24T12:00:00Z");
+    let me = std::process::id();
+    let ticks = ProcFs.start_ticks(me).unwrap().unwrap();
+    let npt = trueroot::seed::ns_per_tick();
+    let program = std::env::current_dir().unwrap().join("x.sh");
+    for (own, path, relative, count) in [
+        (true, program.to_str().unwrap(), false, 0),
+        (false, "./x.sh", true, 1),
+    ] {
+        let mut c = cache();
+        c.look_up_processes(own, Duration::ZERO);
+        let unchecked = c.parents_unchecked();
+        let e = raw_exec(me, 1, ticks * npt, 0, 0, "./x.sh", &["x"]);
+        let ev = observe(&mut c, e, &*clock);
+        assert_eq!(ev.process.unwrap().executable, path);
+        assert_eq!(ev.lineage.unwrap().path_relative, relative);
+        let child = raw_exec(me + 1, me, (ticks + 1) * npt, 0, 0, "/bin/cat", &["cat"]);
+        assert!(
+            observe(&mut c, child, &*clock)
+                .process
+                .unwrap()
+                .parent
+                .is_some()
+        );
+        assert_eq!(unchecked.load(Ordering::Relaxed), count, "own: {own}");
     }
 }
 
@@ -3525,6 +3850,68 @@ fn a_paused_decoder_leaves_the_queue_full() {
     drop(tx);
     p.shutdown();
     assert_eq!(seen.lock().unwrap().len(), 4);
+}
+
+/// What a stop returns, if it ends: the decoder has 30 s.
+fn stopped(p: Pipeline) -> Option<PipelineSnapshot> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || tx.send(p.shutdown()));
+    rx.recv_timeout(Duration::from_secs(45)).ok()
+}
+
+/// What it has delivered by then is written, and the sinks are closed.
+#[test]
+fn a_stop_does_not_wait_for_a_decoder_that_hangs() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (_let_go, hang) = mpsc::channel::<()>();
+    let exec = move |e: &RawExec, _: &Event| {
+        if e.hdr.tgid == 11 {
+            let _ = hang.recv();
+        }
+    };
+    let p = Pipeline::start_with_taps(
+        cache(),
+        vec![Box::new(Collect(seen.clone()))],
+        FakeClock::at("2026-11-24T12:00:00Z"),
+        4,
+        None,
+        Taps {
+            exec: Some(Box::new(exec)),
+            ..Taps::default()
+        },
+    );
+    let tx = p.raw_sender();
+    for pid in 10..13 {
+        let start_ns = u64::from(pid) * 100;
+        let e = raw_exec(pid, 1, start_ns, 0, 0, "/bin/a", &["a"]);
+        tx.send(bytes_of(&e)).unwrap();
+    }
+    drop(tx);
+    assert!(stopped(p).is_some(), "the stop in time");
+    let written: Vec<_> = seen.lock().unwrap().iter().map(event_pid).collect();
+    assert_eq!(written, [Some(10)]);
+    assert_eq!(Arc::strong_count(&seen), 1, "the sink is dropped");
+}
+
+/// Nor for a thread that hangs and has a sender for events, as the one for
+/// responses does.
+#[test]
+fn a_stop_does_not_wait_for_who_keeps_an_event_sender() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let p = Pipeline::start(
+        cache(),
+        vec![Box::new(Collect(seen.clone()))],
+        FakeClock::at("2026-11-24T12:00:00Z"),
+        4,
+        None,
+    );
+    let _kept = p.event_sender();
+    let e = raw_exec(10, 1, 1000, 0, 0, "/bin/a", &["a"]);
+    p.raw_sender().send(bytes_of(&e)).unwrap();
+    assert!(stopped(p).is_some(), "the stop in time");
+    let written: Vec<_> = seen.lock().unwrap().iter().map(event_pid).collect();
+    assert_eq!(written, [Some(10)]);
+    assert_eq!(Arc::strong_count(&seen), 1, "the sink is dropped");
 }
 
 /// Every kind of event the daemon can write (one golden each), sent the way

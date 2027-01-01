@@ -20,6 +20,7 @@ pub mod bundle;
 pub mod claims;
 pub mod clock;
 pub mod coverage;
+pub mod data_rollback;
 pub mod ecs;
 pub mod failure;
 pub mod fim;
@@ -123,21 +124,27 @@ pub fn by_module() -> Vec<(&'static str, &'static [Scenario])> {
         ("bundle", bundle::SCENARIOS),
         ("bench", bench::SCENARIOS),
         ("memory", memory::SCENARIOS),
+        ("data_rollback", data_rollback::SCENARIOS),
     ]
 }
 
 /// Scenarios an `all` run leaves out; run them by name.
-/// Most need an input the run does not stage. `upgrade_over_prev_pins`,
-/// `selfprot_own_ids_over_rollback`, `opener_across_an_upgrade` and
+/// Most need an input the run does not stage.
+/// `upgrade_over_prev_pins`,
+/// `selfprot_own_ids_over_rollback`, `data_over_rollback`,
+/// `store_limit_over_rollback`, `opener_across_an_upgrade` and
 /// `opener_exec_cost_reported` need an
 /// earlier daemon build (`TRUEROOT_VMTEST_PREV_BIN`, see `xtask vmtest`), the
 /// `install_upgrade_*` ones and `install_back_to_release` two release archives
-/// (`install::upgrade`). `host_oom_spares_the_daemon` and
-/// `host_oom_restart_reported` make the host back all of a guest's memory,
-/// which beside other VMs can be more than it has.
+/// (`install::upgrade`). `host_oom_spares_the_daemon`,
+/// `host_oom_restart_reported` and `host_oom_daemon_is_back_in_time` make the
+/// host back all of a guest's memory, which beside other VMs can be more than
+/// it has.
 pub const BY_NAME_ONLY: &[&str] = &[
     "upgrade_over_prev_pins",
     "selfprot_own_ids_over_rollback",
+    "data_over_rollback",
+    "store_limit_over_rollback",
     "opener_across_an_upgrade",
     "opener_exec_cost_reported",
     "install_upgrade_from_release",
@@ -150,6 +157,7 @@ pub const BY_NAME_ONLY: &[&str] = &[
     "release_check_fresh_purge",
     "host_oom_spares_the_daemon",
     "host_oom_restart_reported",
+    "host_oom_daemon_is_back_in_time",
 ];
 
 /// Every registered scenario, in run order.
@@ -211,28 +219,38 @@ pub fn shard<'a>(scenarios: &'a [Scenario], distro: &str, s: Shard) -> Vec<&'a S
 pub const SLOW: &[(&str, u32)] = &[
     // 360,000 execs at 1,000 a second: fedora, run 51166063954.
     ("av_exec_load_anon_bounded", 363),
-    ("net_flow_pid_reuse_not_misnamed", 122),
-    ("install_bad_upgrade_uninstall", 116),
+    // This one and the others marked rc.6: the median of three runs of
+    // v0.1.0-rc.6 on ubuntu2404 (53092906813, 53092926837, 53100822395).
+    ("denials_continue_during_slow_core_load", 220),
+    // Estimates. As one scenario the two took 220 s (rc.6), and the policy
+    // half alone 109 s at T1, where each of its five daemon starts is 3 s
+    // shorter. The tier half now has an install of 20 s of its own.
+    ("install_upgrade_keeps_policy", 125),
+    ("install_upgrade_keeps_tier", 115),
+    ("net_flow_pid_reuse_not_misnamed", 110), // rc.6
     ("first_policy_load_that_hangs_is_in_the_log", 103),
-    // Half each of the 190 s they took as one scenario. Estimate.
-    ("install_upgrade_keeps_policy", 95),
-    ("install_upgrade_keeps_tier", 95),
+    ("crash_is_said_by_the_next_daemon", 96), // rc.6
     ("seed_follows_a_growing_tree", 81),
     // fedora, run 46821373933.
     ("fim_offline_change_reported_at_start", 75),
     ("response_failed_fork_frees_storage", 70),
+    ("install_bad_upgrade_uninstall", 66),   // rc.6
+    ("hung_main_loop_ends_enforcement", 63), // rc.6
     ("fim_owned_hooks_attach", 60),
     ("kill_lineage_fork_bomb_no_survivors", 60),
     ("selfprot_tagged_denied", 53),
     ("guard_exec_cost_reported", 52),
     // The most a leg of run 46859849481 took.
     ("boot_assess_fallback", 51),
+    ("denials_continue_during_slow_start", 51), // rc.6
     ("store_failed_at_start_recovers", 48),
     ("canary_quiet_under_ring_flood", 46),
+    ("stop_while_the_decoder_hangs", 46), // rc.6
     ("fim_kf1_hook_corpus", 40),
     ("kill_lineage_clone_kinds", 39),
     // Up to 7,200 commands under an exec loop: al2023, for half of them.
     ("preempted_exec_is_recovered", 38),
+    ("kill_at_the_cap_comes_at_once", 36), // rc.6
     ("canary_late_under_consumer_pause", 34),
     ("canary_round_trips", 34),
     ("fim_journal_bounded_while_busy", 34),

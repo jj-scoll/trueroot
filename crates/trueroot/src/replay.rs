@@ -812,6 +812,8 @@ pub struct CoveragePoint {
     pub last_tamper: Option<TamperRecord>,
     /// `hooks_failed`, by hook name.
     pub hooks_failed: Vec<String>,
+    /// `after_crash`: a daemon before this one did not stop in order.
+    pub after_crash: bool,
 }
 
 /// Counters, besides `kernel_drops.policy_match` and
@@ -875,6 +877,7 @@ impl CoveragePoint {
             tamper: c.tamper.clone(),
             last_tamper: c.last_tamper.clone(),
             hooks_failed: c.hooks_failed.iter().map(|h| h.hook.clone()).collect(),
+            after_crash: c.after_crash,
         })
     }
 }
@@ -929,6 +932,9 @@ pub struct Evidence {
     pub store_degraded_reports: u64,
     /// Reports from a host below tier T2, where no file hook runs.
     pub below_t2_reports: u64,
+    /// Reports with `after_crash`: what a daemon before had read and not
+    /// stored is gone, and no counter has it.
+    pub after_crash_reports: u64,
     /// The [`LOSS_COUNTERS`] that rose between reports, and by how much.
     pub other_lost: Vec<Count>,
     /// Rise of `kernel_drops.ancestor_walk_truncated`: execs that got
@@ -960,6 +966,7 @@ impl Evidence {
             && self.userspace_lost == 0
             && self.store_degraded_reports == 0
             && self.below_t2_reports == 0
+            && self.after_crash_reports == 0
             && self.other_lost.is_empty()
             && self.tamper.is_empty()
             && self.hooks_failed.is_empty()
@@ -1036,6 +1043,7 @@ pub fn evidence(
     for p in &points {
         e.store_degraded_reports += u64::from(p.store_degraded);
         e.below_t2_reports += u64::from(!p.t2);
+        e.after_crash_reports += u64::from(p.after_crash);
         let latched = p.last_tamper.as_ref().filter(|t| t.at >= since);
         let mut kinds: Vec<Tamper> = p.tamper.clone();
         kinds.extend(latched.iter().flat_map(|t| &t.kinds));
@@ -2118,6 +2126,7 @@ action = "deny"
             tamper: vec![],
             last_tamper: None,
             hooks_failed: vec![],
+            after_crash: false,
         }
     }
 
@@ -2151,6 +2160,13 @@ action = "deny"
         let e = evidence(&points, since, until, 60, &rules, &hooks);
         assert_eq!(e.walks_cut, 3);
         assert!(e.complete());
+
+        // A crash that no counter shows.
+        let mut points = clean.clone();
+        points[2].after_crash = true;
+        let e = evidence(&points, since, until, 60, &rules, &hooks);
+        assert_eq!((e.after_crash_reports, e.gaps.len()), (1, 0));
+        assert!(!e.complete());
 
         // One report shows no counter's rise.
         let e = evidence(&clean[4..], until, until, 60, &rules, &hooks);
@@ -2341,6 +2357,7 @@ action = "deny"
             at,
         };
         cov.last_tamper = Some(last.clone());
+        cov.after_crash = true;
         cov.hooks_failed = vec![trueroot_events::HookFailure {
             hook: "file_open".into(),
             reason: "did not attach".into(),
@@ -2360,6 +2377,7 @@ action = "deny"
                 tamper: vec![Tamper::RingGap],
                 last_tamper: Some(last),
                 hooks_failed: vec!["file_open".into()],
+                after_crash: true,
             }
         );
     }

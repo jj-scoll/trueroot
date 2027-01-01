@@ -20,15 +20,18 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io;
-use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::process;
 
 use trueroot_common::InodeKey;
-use trueroot_common::fsid::{BTRFS_SUPER_MAGIC, Mounts, encode_kernel_dev, fs_magic};
+use trueroot_common::fsid::{BTRFS_SUPER_MAGIC, Mounts, encode_kernel_dev, file_magic, statx_fd};
 
 use crate::av::cache::Cookie;
+use crate::av::files::Looker;
 use crate::av::opener::unescape;
+use crate::procfs::Procfs;
 use crate::secure;
 
 /// The kernel's `MAX_HANDLE_SZ`.
@@ -207,15 +210,18 @@ pub struct Probe {
     mounts: Mounts,
     /// A directory on the file system with each kernel device asked for.
     dirs: BTreeMap<u64, Option<File>>,
+    /// Opens those: one may not answer.
+    looker: Looker,
 }
 
 impl Probe {
     pub fn read() -> io::Result<Self> {
-        let mountinfo = fs::read("/proc/self/mountinfo")?;
+        let mountinfo = Procfs::own()?.read(process::id(), "mountinfo")?;
         Ok(Self {
             mounts: Mounts::parse(&String::from_utf8_lossy(&mountinfo)),
             mountinfo,
             dirs: BTreeMap::new(),
+            looker: Looker::default(),
         })
     }
 
@@ -229,10 +235,11 @@ impl Probe {
             mountinfo,
             mounts,
             dirs,
+            looker,
         } = self;
         let dir = dirs
             .entry(key.dev)
-            .or_insert_with(|| mount_dir(mountinfo, mounts, key.dev));
+            .or_insert_with(|| mount_dir(mountinfo, mounts, looker, key.dev));
         let Some(dir) = dir else {
             return Fate::Unknown;
         };
@@ -267,17 +274,11 @@ fn mount_points(mountinfo: &[u8], dev: u64) -> Vec<PathBuf> {
 /// A mount point can be covered by another mount, so what was opened is
 /// keyed again and anything on another device is passed over: a handle
 /// opened on the wrong file system would be stale for the wrong reason.
-fn mount_dir(mountinfo: &[u8], mounts: &Mounts, dev: u64) -> Option<File> {
+fn mount_dir(mountinfo: &[u8], mounts: &Mounts, looker: &mut Looker, dev: u64) -> Option<File> {
     mount_points(mountinfo, dev).into_iter().find_map(|point| {
-        let dir = fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NONBLOCK)
-            .open(&point)
-            .ok()?;
-        let through_fd = format!("/proc/self/fd/{}", dir.as_raw_fd());
-        let through_fd = Path::new(&through_fd);
-        let key = mounts.inode_key_for(through_fd).ok()?;
-        (key.dev == dev && stale_means_gone(fs_magic(through_fd).ok()?)).then_some(dir)
+        let dir = File::from(looker.open_dir(&point).ok()?);
+        let key = mounts.key(&statx_fd(dir.as_fd()).ok()?).ok()?;
+        (key.dev == dev && stale_means_gone(file_magic(&dir).ok()?)).then_some(dir)
     })
 }
 

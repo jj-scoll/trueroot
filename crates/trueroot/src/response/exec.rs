@@ -20,6 +20,7 @@ use super::state::{ActionRecord, Actions};
 use super::target::{self, Refusal};
 use super::{Enumerator, Marks, MemberRec, Signaller, kill, lease, pidfd};
 use crate::loader::{INHERIT_TASK_ALLOC, INHERIT_TWIN, RESP_BPRM, RESP_TASK_ALLOC};
+use crate::procfs::Procfs;
 use crate::status::{LastAction, MarkStatus, ResponseStatus};
 use crate::task_storage::TaskStorageMap;
 
@@ -677,8 +678,9 @@ impl Procs for HostProcs {
         Member {
             pid: m.tgid,
             entity_id: EntityId::new(&self.boot_id, m.tgid, start),
-            executable: std::fs::read_link(format!("/proc/{}/exe", m.tgid))
-                .map(|p| p.display().to_string())
+            executable: Procfs::own()
+                .and_then(|p| p.exe_path(m.tgid, "exe"))
+                .map(|p| String::from_utf8_lossy(&p).into_owned())
                 .unwrap_or_else(|_| "?".into()),
             state,
         }

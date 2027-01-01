@@ -29,7 +29,7 @@ use super::coverage::{coverage, is_coverage};
 use super::lineage::{AGENT, CATALOGUE, EV, command, install_fixtures, show, tags};
 use super::policy::{POLICY_DIR, effective, file_path, is_policy, remove_dir, rule_id, write};
 use super::{LEGS, Scenario, T1_LEGS, T2_LEGS};
-use crate::ctx::{CONFIG_PATH, Ctx, DaemonGuard, PIN_ROOT, STATUS_PATH, wait_until};
+use crate::ctx::{CONFIG_PATH, Ctx, DaemonGuard, PIN_ROOT, RUN_DIR, STATUS_PATH, wait_until};
 
 pub const SCENARIOS: &[Scenario] = &[
     Scenario {
@@ -147,14 +147,17 @@ pub(super) fn maps_dir() -> std::path::PathBuf {
 /// The daemon's default `state_dir/boot-assess.json`.
 pub(super) const BOOT_ASSESS_PATH: &str = "/var/lib/trueroot/boot-assess.json";
 
-/// Removes every pin, the status file and `boot-assess.json`. The last is
-/// removed because every daemon start on one VM counts as a boot assessment,
-/// and after 3 of them enforcement latches off, so later enforce scenarios
-/// fail. Runs with no daemon alive.
+/// Removes every pin, the status file, the pid file and `boot-assess.json`.
+/// The last is removed because every daemon start on one VM counts as a boot
+/// assessment, and after 3 of them enforcement latches off, so later enforce
+/// scenarios fail. The pid file, because a scenario mostly ends its daemon
+/// with SIGKILL, and the next one's first coverage event would then have
+/// `after_crash` and read degraded. Runs with no daemon alive.
 pub(crate) fn fresh() -> Result<()> {
     fresh_in(
         Path::new(PIN_ROOT),
         Path::new(STATUS_PATH),
+        &Path::new(RUN_DIR).join("trueroot.pid"),
         Path::new(BOOT_ASSESS_PATH),
     )
 }
@@ -168,13 +171,14 @@ pub(super) fn remove_file_if_present(p: &Path) -> Result<()> {
 }
 
 /// [`fresh`] on explicit paths (the host test's seam).
-fn fresh_in(pin_root: &Path, status: &Path, boot_assess: &Path) -> Result<()> {
+fn fresh_in(pin_root: &Path, status: &Path, pid: &Path, boot_assess: &Path) -> Result<()> {
     match fs::remove_dir_all(pin_root) {
         Ok(()) => {}
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e).context(format!("removing {}", pin_root.display())),
     }
     remove_file_if_present(status)?;
+    remove_file_if_present(pid)?;
     remove_file_if_present(boot_assess)
 }
 
@@ -191,8 +195,13 @@ pub(super) fn start_ready(
 /// Starts the daemon with its stderr in `log` and waits until it has
 /// written a status file (with or without a heartbeat: a Tx daemon never
 /// beats).
-fn start_logged(ctx: &Ctx, extra: &[&str], log: &Path) -> Result<(DaemonGuard, serde_json::Value)> {
-    let d = ctx.start_daemon_logged("", extra, log);
+fn start_logged(
+    ctx: &Ctx,
+    cfg: &str,
+    extra: &[&str],
+    log: &Path,
+) -> Result<(DaemonGuard, serde_json::Value)> {
+    let d = ctx.start_daemon_logged(cfg, extra, log);
     let deadline = Instant::now() + READY;
     loop {
         if let Ok(v) = ctx.status_json()
@@ -1261,7 +1270,8 @@ impl TaggedShell {
     pub(super) fn start() -> Result<Self> {
         let script = format!(
             "exec /bin/sh -c 'while read -r _; do \
-             if true < {UPGRADE_SECRET}; then echo opened; else echo refused; fi; done'"
+             if true < {UPGRADE_SECRET}; then echo opened; \
+             elif true < /dev/null; then echo refused; else echo no file opens; fi; done'"
         );
         let mut child = command(&[AGENT, "-c", &script])
             .stdin(Stdio::piped())
@@ -1466,10 +1476,18 @@ fn upgrade_over_prev_pins(ctx: &Ctx) -> Result<()> {
 
 /// A `core` group failure (Tx) after a previous daemon left its links
 /// pinned: the Tx daemon must not beat `HEARTBEAT`, must not write
-/// `CONFIG`, and must remove the old links (logging the fail-open).
+/// `CONFIG`, and must remove the old links (logging the fail-open). After a
+/// daemon that enforced it may beat while it loads, not once it is at Tx.
 fn core_reject_is_tx_and_unpins_old_links(ctx: &Ctx) -> Result<()> {
+    core_reject_after(ctx, "")?;
+    core_reject_after(ctx, "enforce_enabled = true\n")
+}
+
+fn core_reject_after(ctx: &Ctx, cfg: &str) -> Result<()> {
+    crate::hold::bare("reads which programs are attached");
+    println!("config: {cfg:?}");
     fresh()?;
-    let (mut a, _) = start_ready(ctx, "", &[])?;
+    let (mut a, _) = start_ready(ctx, cfg, &[])?;
     let initial = ctx.trueroot_prog_count();
     ensure!(initial > 0, "nothing loaded");
     a.sigterm_and_wait(Duration::from_secs(10))?;
@@ -1484,7 +1502,9 @@ fn core_reject_is_tx_and_unpins_old_links(ctx: &Ctx) -> Result<()> {
     let beat_before = pinned_u64_array("HEARTBEAT")?.get(&0, 0)?;
 
     let log = Path::new("/tmp/trueroot-vmtest-core-reject.log");
-    let (b, status) = start_logged(ctx, &["--test-reject-program", "sched_process_exec"], log)?;
+    let reject = &["--test-reject-program", "sched_process_exec"];
+    let (b, status) = start_logged(ctx, cfg, reject, log)?;
+    let beat_at_tx = pinned_u64_array("HEARTBEAT")?.get(&0, 0)?;
     print_tier(&status);
     let text = print_log(log);
     ensure!(status["tier"] == "Tx", "tier {} (want Tx)", status["tier"]);
@@ -1504,8 +1524,15 @@ fn core_reject_is_tx_and_unpins_old_links(ctx: &Ctx) -> Result<()> {
     sleep(Duration::from_secs(2));
     let beat_after = pinned_u64_array("HEARTBEAT")?.get(&0, 0)?;
     let enforce = pinned_u64_array("CONFIG")?.get(&config_idx::ENFORCE_ENABLED, 0)?;
-    println!("HEARTBEAT {beat_before} -> {beat_after}; CONFIG[ENFORCE_ENABLED] = {enforce}");
-    ensure!(beat_after == beat_before, "the Tx daemon beat HEARTBEAT");
+    println!(
+        "HEARTBEAT {beat_before} -> {beat_at_tx} -> {beat_after}; \
+         CONFIG[ENFORCE_ENABLED] = {enforce}"
+    );
+    ensure!(beat_after == beat_at_tx, "the Tx daemon beat HEARTBEAT");
+    ensure!(
+        !cfg.is_empty() || beat_at_tx == beat_before,
+        "beat for a daemon that did not enforce"
+    );
     ensure!(enforce == SENTINEL, "the Tx daemon rewrote CONFIG");
     ensure!(
         !Path::new(PIN_ROOT).join("links").exists()
@@ -1556,7 +1583,7 @@ fn refused_kernel_removes_all_pins(ctx: &Ctx) -> Result<()> {
 
     let log = Path::new("/tmp/trueroot-vmtest-refused-kernel.log");
     for pass in ["over an earlier daemon's pins", "with nothing pinned"] {
-        let (mut b, status) = start_logged(ctx, AFFECTED, log)?;
+        let (mut b, status) = start_logged(ctx, "", AFFECTED, log)?;
         print_tier(&status);
         print_log(log);
         ensure!(
@@ -1599,19 +1626,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fresh_removes_pins_status_and_the_boot_assessment_state() {
+    fn fresh_removes_pins_status_pid_file_and_the_boot_assessment_state() {
         let d = tempfile::tempdir().unwrap();
         let pins = d.path().join("bpf");
         fs::create_dir_all(pins.join("links")).unwrap();
         let status = d.path().join("status.json");
+        let pid = d.path().join("trueroot.pid");
         let ba = d.path().join("boot-assess.json");
         fs::write(&status, "{}").unwrap();
+        fs::write(&pid, "1 1").unwrap();
         fs::write(&ba, "{\"latched\":true}").unwrap();
-        fresh_in(&pins, &status, &ba).unwrap();
+        fresh_in(&pins, &status, &pid, &ba).unwrap();
         assert!(!pins.exists() && !status.exists());
+        assert!(!pid.exists(), "the next daemon would say after_crash");
         assert!(!ba.exists(), "boot-assess.json survived the reset");
         // Nothing left to remove is not an error.
-        fresh_in(&pins, &status, &ba).unwrap();
+        fresh_in(&pins, &status, &pid, &ba).unwrap();
     }
 
     /// This build's maps, pinned as they are.

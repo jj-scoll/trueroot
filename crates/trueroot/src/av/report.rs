@@ -33,10 +33,12 @@ pub fn rule_of(meta: &RuleMeta, src: Option<&Source>) -> Rule {
 }
 
 fn file_of(job: &Job, size: Option<u64>, sha256: Option<String>) -> File {
+    // No file system has device 0: this one could not be looked up.
+    let known = job.key.dev != 0;
     File {
         path: job.path.display().to_string(),
-        inode: Some(job.key.ino.to_string()),
-        device: Some(job.key.dev.to_string()),
+        inode: known.then(|| job.key.ino.to_string()),
+        device: known.then(|| job.key.dev.to_string()),
         size,
         hash: sha256.map(|sha256| FileHash { sha256 }),
         ..File::default()

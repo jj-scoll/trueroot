@@ -8,6 +8,7 @@ use std::io::{self, Write};
 use std::os::fd::{AsFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::{FileExt, symlink};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, sync_channel};
 use std::sync::{Arc, Mutex};
@@ -15,6 +16,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use trueroot::av::cache::{Cookie, SkipReason, Verdict};
 use trueroot::av::engine::RuleMeta;
+use trueroot::av::files::{self, Entry};
 use trueroot::av::kernel::{DenyMap, NoDenyMap, VecDenyMap};
 use trueroot::av::manager::{
     LinkResult, Manager, ScannerSnapshot, ScannerState, SocketLink, TEST_CRASH_MARKER, WorkerLink,
@@ -30,6 +32,8 @@ use trueroot::av::sweep::{expand_watch_dirs, walk};
 use trueroot::av::worker::Hello;
 use trueroot::clock::{Clock, FakeClock, SystemClock};
 use trueroot::config::Config;
+use trueroot::helper;
+use trueroot_common::fsid::Mounts;
 use trueroot_common::{InodeKey, fsid};
 use trueroot_events::Event;
 
@@ -141,6 +145,7 @@ fn tmp() -> tempfile::TempDir {
 }
 
 fn config(dir: &Path, extra: &str) -> Config {
+    helper::set_exe(Path::new(env!("CARGO_BIN_EXE_trueroot")));
     let mut text = format!(
         "state_dir = {:?}\necs_dir = {:?}\nav_enabled = true\n{extra}",
         dir.join("state"),
@@ -476,9 +481,9 @@ fn the_scanner_is_busy_until_a_skip_is_reported() {
 fn no_worker_for_grace_is_down() {
     let fake = Fake::default();
     fake.spawn_fails.store(true, Ordering::SeqCst);
-    // Five seconds is the least the config allows.
-    let mut r = Rig::with("av_strict_grace_s = 5\n", fake);
+    // The five seconds, the least the config allows, begin inside `with`.
     let started = Instant::now();
+    let mut r = Rig::with("av_strict_grace_s = 5\n", fake);
     assert_eq!(r.mgr().snapshot().state, ScannerState::Starting);
     wait("the scanner to be down", || {
         r.mgr().snapshot().state == ScannerState::Down
@@ -552,6 +557,25 @@ fn changed_during_scan_is_requeued_not_clean() {
     );
     assert_eq!(r.verdict(&p), Some(Verdict::Clean));
     assert_eq!(r.mgr().snapshot().scanned, 1, "one result was recorded");
+}
+
+/// What a thread waits for may not end while the daemon lives.
+#[test]
+fn a_stop_does_not_wait_for_a_thread_that_does_not_end() {
+    let mut r = Rig::new("");
+    let p = r.file("endless", "one");
+    let scanning = Arc::new(AtomicBool::new(false));
+    let began = scanning.clone();
+    *r.fake.on_scan.lock().unwrap() = Some(Box::new(move |_| {
+        began.store(true, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_secs(40));
+    }));
+    assert!(r.submit(&p));
+    wait("the scan", || scanning.load(Ordering::SeqCst));
+    let start = Instant::now();
+    r.mgr.take().unwrap().shutdown();
+    let took = start.elapsed();
+    assert!(took < Duration::from_secs(20), "the stop took {took:?}");
 }
 
 #[test]
@@ -790,9 +814,13 @@ fn walk_skips_symlinks_and_hang_mounts() {
          30 22 0:40 / {} rw - nfs4 server:/export rw\n",
         root.join("net").display()
     ));
+    let list = |dir: &Path, f: &mut dyn FnMut(Entry)| {
+        let _ = files::list(dir, f);
+        true
+    };
     let mut seen = Vec::new();
-    walk(&root, &[root.join("own")], &hang, |path, md| {
-        assert!(md.is_file());
+    walk(&root, &[root.join("own")], &hang, list, |path, entry| {
+        assert!(!entry.is_dir);
         seen.push(path.strip_prefix(&root).unwrap().to_owned());
     });
     seen.sort();
@@ -812,7 +840,7 @@ fn walk_skips_symlinks_and_hang_mounts() {
         root.join("link-to-dir"),
         root.join("missing"),
     ] {
-        walk(&bad, &[root.join("own")], &hang, |_, _| none += 1);
+        walk(&bad, &[root.join("own")], &hang, list, |_, _| none += 1);
     }
     assert_eq!(none, 0);
 }
@@ -852,7 +880,7 @@ fn real_worker_scans_through_the_manager() {
     let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
     let mut r = Rig::start(dir, cfg, Fake::default(), move || {
         spawn_worker(
-            Path::new(env!("CARGO_BIN_EXE_trueroot")),
+            Command::new(env!("CARGO_BIN_EXE_trueroot")),
             uid,
             gid,
             &sigs,
@@ -907,7 +935,7 @@ fn lost_rule_files_are_reported_and_the_rest_still_scans() {
     let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
     let mut r = Rig::start(dir, cfg, Fake::default(), move || {
         spawn_worker(
-            Path::new(env!("CARGO_BIN_EXE_trueroot")),
+            Command::new(env!("CARGO_BIN_EXE_trueroot")),
             uid,
             gid,
             &sigs,
@@ -1023,7 +1051,7 @@ fn crash_marker_crashes_a_real_worker_only_when_asked() {
         let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
         let mut r = Rig::start(dir, cfg, Fake::default(), move || {
             spawn_worker(
-                Path::new(env!("CARGO_BIN_EXE_trueroot")),
+                Command::new(env!("CARGO_BIN_EXE_trueroot")),
                 uid,
                 gid,
                 &sigs,
@@ -1073,6 +1101,7 @@ fn scanner_status_is_the_snapshot_and_the_configured_mode() {
         quarantine_items: 22,
         quarantine_bytes: 23,
         quarantine_failed: 24,
+        quarantine_unsettled: 27,
         outbox_pending: 25,
         outbox_refused: 26,
     };
@@ -1109,6 +1138,7 @@ fn scanner_status_is_the_snapshot_and_the_configured_mode() {
         (s.quarantine.items, s.quarantine.bytes, s.quarantine.failed),
         (22, 23, 24)
     );
+    assert_eq!(s.quarantine.unsettled, 27);
     assert_eq!((s.outbox.pending, s.outbox.refused), (25, 26));
 
     // A scanner that could not start: down, and nothing else claimed.
@@ -2010,6 +2040,7 @@ fn enforce_match_is_quarantined_and_reported() {
     let state = rig.mgr().state();
     assert_eq!((state.quarantine_items, state.state), (0, snap.state));
     assert_eq!(snap.quarantine_failed, undecided);
+    assert_eq!(snap.quarantine_unsettled, 0);
     assert_eq!(
         snap.deny_entries as u64, undecided,
         "single link: the entry leaves"
@@ -2045,18 +2076,23 @@ fn own_exe_case() -> (tempfile::TempDir, PathBuf, File, Cookie, SystemTime) {
     (dir, exe, fd, cookie, started)
 }
 
+fn opened(exe: &Path) -> io::Result<(File, Mounts)> {
+    Ok((File::open(exe)?, Mounts::read()?))
+}
+
 #[test]
 fn own_exe_is_the_scanned_file_with_the_same_key() {
     let (_dir, exe, fd, cookie, started) = own_exe_case();
     let key = key_of(&exe);
-    let own = own_exe(&exe, key, fd.as_fd(), &cookie, started).expect("the running binary");
+    let own = own_exe(key, fd.as_fd(), &cookie, started, || opened(&exe)).expect("its own");
     assert_eq!(own.key, key);
     assert_eq!(own.sha256, sha256_hex(b"the running binary"));
     let other = trueroot_common::InodeKey {
         ino: key.ino + 1,
         ..key
     };
-    assert_eq!(own_exe(&exe, other, fd.as_fd(), &cookie, started), None);
+    let not = own_exe(other, fd.as_fd(), &cookie, started, || opened(&exe));
+    assert_eq!(not, None);
 }
 
 /// A file that changed after the scan opened it may have matched as other
@@ -2068,10 +2104,8 @@ fn own_exe_is_not_granted_for_a_file_changed_since_the_scan() {
     // ones; the inode's change time, a clock tick later, is not.
     std::thread::sleep(Duration::from_millis(50));
     fs::write(&exe, b"the running binary").unwrap();
-    assert_eq!(
-        own_exe(&exe, key_of(&exe), fd.as_fd(), &cookie, started),
-        None
-    );
+    let own = own_exe(key_of(&exe), fd.as_fd(), &cookie, started, || opened(&exe));
+    assert_eq!(own, None);
 }
 
 /// A change within the timestamp tick of the scan's start would not show
@@ -2080,8 +2114,6 @@ fn own_exe_is_not_granted_for_a_file_changed_since_the_scan() {
 fn own_exe_is_not_granted_for_a_file_changed_just_before_the_scan() {
     let (_dir, exe, fd, cookie, _) = own_exe_case();
     let started = SystemTime::UNIX_EPOCH + Duration::new(cookie.ctime_sec, cookie.ctime_nsec);
-    assert_eq!(
-        own_exe(&exe, key_of(&exe), fd.as_fd(), &cookie, started),
-        None
-    );
+    let own = own_exe(key_of(&exe), fd.as_fd(), &cookie, started, || opened(&exe));
+    assert_eq!(own, None);
 }

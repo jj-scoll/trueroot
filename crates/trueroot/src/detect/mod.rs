@@ -434,11 +434,15 @@ fn rule_id(l: &Loaded, root: &Path) -> String {
 
 /// The only place either is stopped: the detector first (it holds a
 /// pipeline sender, so the writer cannot end before it), then the pipeline.
-pub fn shutdown(detector: Option<Detector>, pipeline: Pipeline) -> PipelineSnapshot {
+pub fn shutdown(
+    detector: Option<Detector>,
+    pipeline: Pipeline,
+    until: Instant,
+) -> PipelineSnapshot {
     if let Some(d) = detector {
         d.stop();
     }
-    pipeline.shutdown()
+    pipeline.shutdown_by(until)
 }
 
 #[cfg(test)]
@@ -1003,7 +1007,7 @@ detection:
 
         let (done_tx, done_rx) = sync_channel(1);
         thread::spawn(move || {
-            let _ = done_tx.send(shutdown(Some(det), pipeline));
+            let _ = done_tx.send(shutdown(Some(det), pipeline, Instant::now()));
         });
         if let Err(RecvTimeoutError::Timeout) = done_rx.recv_timeout(Duration::from_secs(2)) {
             panic!("shutdown did not return in 2s");

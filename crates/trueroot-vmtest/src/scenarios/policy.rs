@@ -31,7 +31,7 @@ use super::lineage::{
     install_fixtures, show, spawn_gated, tags as lineage_tags,
 };
 use super::loader::{
-    HEARTBEAT_TIMEOUT_S, READY, fresh, heartbeat_cfg, pinned_u64_array, start_ready,
+    HEARTBEAT_TIMEOUT_S, READY, fresh, heartbeat_cfg, pinned_u64_array, print_log, start_ready,
 };
 use super::prevention::LT_HEAD;
 use super::{Scenario, T2_LEGS};
@@ -83,9 +83,24 @@ pub const SCENARIOS: &[Scenario] = &[
         k1_denials_continue_after_sigkill,
     ),
     s(
+        "denials_continue_during_slow_start",
+        T2_LEGS,
+        denials_continue_during_slow_start,
+    ),
+    s(
+        "denials_continue_during_slow_core_load",
+        T2_LEGS,
+        denials_continue_during_slow_core_load,
+    ),
+    s(
         "denials_continue_during_slow_stop",
         T2_LEGS,
         denials_continue_during_slow_stop,
+    ),
+    s(
+        "stop_while_the_decoder_hangs",
+        T2_LEGS,
+        stop_while_the_decoder_hangs,
     ),
     s(
         "plan_predicts_enforced_denials",
@@ -182,6 +197,17 @@ pub(super) fn begin_with(
     active: Option<&str>,
     args: &[&str],
 ) -> Result<DaemonGuard> {
+    begin_logged(ctx, cfg, active, args, None)
+}
+
+/// [`begin_with`], with the daemon's log in the file `log` if given.
+fn begin_logged(
+    ctx: &Ctx,
+    cfg: &str,
+    active: Option<&str>,
+    args: &[&str],
+    log: Option<&Path>,
+) -> Result<DaemonGuard> {
     fresh()?;
     remove_dir(POLICY_DIR)?;
     remove_dir(WORK)?;
@@ -191,7 +217,10 @@ pub(super) fn begin_with(
     if let Some(src) = active {
         write(&format!("{POLICY_DIR}/active.toml"), src)?;
     }
-    let (d, status) = start_ready(ctx, cfg, args)?;
+    let (d, status) = match log {
+        Some(log) => ctx.start_daemon_logged_ready(cfg, args, log, READY)?,
+        None => ctx.start_daemon_ready(cfg, args, READY)?,
+    };
     ensure!(
         status["policy"]["last_error"].is_null()
             && status["policy"]["generation"].as_u64() > Some(0),
@@ -1517,6 +1546,148 @@ fn k1_denials_continue_after_sigkill(ctx: &Ctx) -> Result<()> {
     end(d)
 }
 
+/// What a daemon that is slow to start leaves open, from the kill of the last
+/// one until it has written its status.
+struct SlowStart {
+    /// The oldest beat, and how often the agent could open the canary.
+    oldest: Duration,
+    opened: u32,
+    asked: u32,
+}
+
+/// Ends `last` with SIGKILL and starts a daemon that takes `each` for every
+/// program it attaches.
+fn slow_restart(
+    ctx: &Ctx,
+    mut last: DaemonGuard,
+    cfg: &str,
+    each: Duration,
+) -> Result<(DaemonGuard, SlowStart)> {
+    let beats = pinned_u64_array("HEARTBEAT")?;
+    last.sigkill();
+    let begun = Instant::now();
+    let each = each.as_millis().to_string();
+    let d = ctx.start_daemon_with(cfg, &["--test-slow-attach-ms", &each]);
+    let mut seen = SlowStart {
+        oldest: Duration::ZERO,
+        opened: 0,
+        asked: 0,
+    };
+    let mut first = None;
+    loop {
+        let (_, code, err) = sh_in(AGENT, CAT_CANARY)?;
+        ensure!(
+            code == 0 || err.contains("Permission denied"),
+            "neither opened nor refused: cat exited {code}: {err}"
+        );
+        let last = beats.get(&0, 0)?;
+        let age = Duration::from_nanos(clock::boottime_ns()?.saturating_sub(last));
+        seen.oldest = seen.oldest.max(age);
+        seen.asked += 1;
+        if code == 0 {
+            seen.opened += 1;
+            first.get_or_insert(begun.elapsed());
+        }
+        let ready = ctx
+            .status_json()
+            .is_ok_and(|s| s["pid"] == d.pid() && s["heartbeat_ns"].as_u64() > Some(0));
+        if ready {
+            break;
+        }
+        ensure!(
+            begun.elapsed() < Duration::from_secs(300),
+            "the daemon does not finish its start"
+        );
+        sleep(Duration::from_millis(200));
+    }
+    println!(
+        "the start took {:.1?}: oldest heartbeat {:.1?}, the agent opened the canary {} of {} \
+         times, first after {first:.1?}",
+        begun.elapsed(),
+        seen.oldest,
+        seen.opened,
+        seen.asked
+    );
+    Ok((d, seen))
+}
+
+/// A daemon takes longer than `heartbeat_timeout_s` to attach its programs, as
+/// on a host without free memory. What the last one left attached goes on
+/// refusing until then. The core group is attached well within the timeout.
+fn denials_continue_during_slow_start(ctx: &Ctx) -> Result<()> {
+    const CFG: &str = "enforce_enabled = true\nheartbeat_timeout_s = 15\n";
+    let policy = format!("{CANARY_CLASS}{ENFORCE_POLICY}");
+    let d = begin(ctx, CFG, Some(&policy))?;
+    let begun = Instant::now();
+    let (d, seen) = slow_restart(ctx, d, CFG, Duration::from_secs(1))?;
+    ensure!(
+        begun.elapsed() > Duration::from_secs(25),
+        "the start was not slow: {:?}",
+        begun.elapsed()
+    );
+    ensure!(
+        seen.opened == 0 && seen.oldest < Duration::from_secs(15),
+        "enforcement stopped while the daemon started: opened {} of {} times, oldest \
+         heartbeat {:.1?}",
+        seen.opened,
+        seen.asked,
+        seen.oldest
+    );
+    end(d)
+}
+
+/// The same while the core group is attached, before which the daemon has no
+/// programs of its own to beat for. Only the first daemon after one that ran
+/// does so: when that one dies before its main loop, the next one lets the
+/// heartbeat get too old, and the host fails open.
+/// That next one beats as soon as its own core programs run, and goes on while
+/// it attaches the others, for longer than one step may take.
+fn denials_continue_during_slow_core_load(ctx: &Ctx) -> Result<()> {
+    const CFG: &str = "enforce_enabled = true\nheartbeat_timeout_s = 4\n";
+    const TIMEOUT: Duration = Duration::from_secs(4);
+    // Five programs.
+    const EACH: Duration = Duration::from_millis(1200);
+    let policy = format!("{CANARY_CLASS}{ENFORCE_POLICY}");
+    let d = begin(ctx, CFG, Some(&policy))?;
+    let (mut d, seen) = slow_restart(ctx, d, CFG, EACH)?;
+    ensure!(
+        seen.opened == 0 && seen.oldest < TIMEOUT,
+        "enforcement stopped while the daemon started: opened {} of {} times, oldest \
+         heartbeat {:.1?}",
+        seen.opened,
+        seen.asked,
+        seen.oldest
+    );
+
+    d.sigkill();
+    let each = EACH.as_millis().to_string();
+    let dies = ctx.start_daemon_with(CFG, &["--test-slow-attach-ms", &each]);
+    sleep(Duration::from_secs(3));
+    // Each program has to count as a step. Without that the beats end 90 s
+    // (`STEP_MAX`) after the five core programs, and one is 35 s old after 145 s.
+    let begun = Instant::now();
+    let (d, seen) = slow_restart(ctx, dies, CFG, Duration::from_secs(4))?;
+    ensure!(
+        begun.elapsed() > Duration::from_secs(145),
+        "the start was too short to tell: {:?}",
+        begun.elapsed()
+    );
+    ensure!(
+        seen.oldest < Duration::from_secs(35),
+        "no beat for {:.1?}, though its core programs ran long before",
+        seen.oldest
+    );
+    ensure!(
+        seen.oldest > TIMEOUT && seen.opened > 0,
+        "after a daemon that died while it loaded, the next one beat for the links of the one \
+         before: oldest heartbeat {:.1?}, opened {} of {} times",
+        seen.oldest,
+        seen.opened,
+        seen.asked
+    );
+    end(d)
+}
+
 /// A ring small enough to fill in a few hundred execs.
 pub(super) const SMALL_RING: &str = "ringbuf_bytes = 65536\ncoverage_interval_s = 3600\n";
 /// How long the ring is not read in the full-ring scenarios. The flood and
@@ -1808,10 +1979,15 @@ fn alert_overflow_is_counted(ctx: &Ctx) -> Result<()> {
 const QUEUE_PAUSE: Duration = Duration::from_secs(20);
 
 /// A daemon whose decoder takes no record for `pause`, and when it was ready.
-fn begin_queue_pause(ctx: &Ctx, pause: Duration) -> Result<(DaemonGuard, Instant)> {
+/// Its log is in the file `log` if given.
+fn begin_queue_pause(
+    ctx: &Ctx,
+    pause: Duration,
+    log: Option<&Path>,
+) -> Result<(DaemonGuard, Instant)> {
     let ms = pause.as_millis().to_string();
     let args = ["--test-pause-decoder-ms", &ms];
-    let d = begin_with(ctx, "coverage_interval_s = 3600\n", None, &args)?;
+    let d = begin_logged(ctx, "coverage_interval_s = 3600\n", None, &args, log)?;
     Ok((d, Instant::now()))
 }
 
@@ -2019,14 +2195,98 @@ fn denials_continue_during_slow_stop(ctx: &Ctx) -> Result<()> {
     end(d)
 }
 
-/// An alert raised while the pipeline queue is full is still delivered. What
-/// the queue refuses is telemetry, and coverage reports it as that.
-fn policy_alert_survives_full_queue(ctx: &Ctx) -> Result<()> {
-    with_window(QUEUE_PAUSE, |pause| alert_survives_full_queue(ctx, pause))
+/// How long the decoder takes nothing in [`stop_while_the_decoder_hangs`]: to
+/// a stop that is for ever.
+const HANG: Duration = Duration::from_secs(3600);
+/// How long that stop may take: 30 s for the decoder, and the rest.
+const HUNG_STOP: Duration = Duration::from_secs(45);
+
+/// A decoder that hangs, with its queue full, does not keep the daemon from
+/// stopping. Meanwhile the policy is enforced, and what the rings still have
+/// comes with the next daemon.
+fn stop_while_the_decoder_hangs(ctx: &Ctx) -> Result<()> {
+    let cfg = format!(
+        "enforce_enabled = true\ncoverage_interval_s = 3600\n{}",
+        heartbeat_cfg()
+    );
+    let mut d = begin_with(
+        ctx,
+        &cfg,
+        Some(&format!("{CANARY_CLASS}{ENFORCE_POLICY}")),
+        &["--test-pause-decoder-ms", &HANG.as_millis().to_string()],
+    )?;
+    fill_queue(ctx, Instant::now(), HANG)?;
+    // Its alert is held behind the queue, out of the ring.
+    refused_to_agent_only("the queue is full")?;
+
+    d.sigterm()?;
+    let stop = Instant::now();
+    let mut refused = Vec::new();
+    while d.is_running()? {
+        let at = stop.elapsed();
+        let when = format!("{at:?} after SIGTERM");
+        ensure!(at < HUNG_STOP, "{when}: still no stop");
+        refused.push((at, refused_to_agent_only(&when)?));
+        sleep(Duration::from_millis(250));
+    }
+    println!("the stop took {:?}", stop.elapsed());
+    // What the reader had taken before it saw the stop is lost, and in the log.
+    refused.retain(|(at, _)| *at > Duration::from_secs(1));
+    ensure!(
+        !refused.is_empty(),
+        "the daemon stopped at once: nothing is tested"
+    );
+    let st = d.wait_exit(Duration::from_secs(1))?;
+    ensure!(st.success(), "the daemon exited {st} on SIGTERM");
+
+    let (d, _) = start_ready(ctx, &cfg, &[])?;
+    // Not by the path: this daemon does not know the names of the policy that
+    // was in force then.
+    let of_the_stop = |e: &Event| {
+        is_policy(e)
+            && effective(e) == Some(Effective::Denied)
+            && e.process
+                .as_ref()
+                .and_then(|p| p.parent.as_ref())
+                .is_some_and(|p| refused.iter().any(|(_, pid)| p.pid == *pid))
+    };
+    let come = ctx.wait_events("denials of the stop", refused.len(), EV, of_the_stop);
+    println!(
+        "{} of {} denials came, the last: {}",
+        come.len(),
+        refused.len(),
+        come.last().map_or_else(String::new, show)
+    );
+    if come.len() != refused.len() {
+        println!("refused (after SIGTERM, shell): {refused:?}");
+        for e in ctx.events_matching(is_policy) {
+            println!("came: {}", show(&e));
+        }
+    }
+    ensure!(
+        come.len() == refused.len(),
+        "{} of {} denials of the stop came with the next daemon",
+        come.len(),
+        refused.len()
+    );
+    end(d)
 }
 
-fn alert_survives_full_queue(ctx: &Ctx, pause: Duration) -> Result<()> {
-    let (d, ready) = begin_queue_pause(ctx, pause)?;
+/// An alert raised while the pipeline queue is full is still delivered. What
+/// the queue refuses is telemetry, and coverage reports it as that, and
+/// `trueroot status` in its last line. After a stop the daemon's log has named
+/// all of it.
+fn policy_alert_survives_full_queue(ctx: &Ctx) -> Result<()> {
+    let log = Path::new("/tmp/trueroot-vmtest-full-queue.log");
+    with_window(QUEUE_PAUSE, |pause| {
+        let result = alert_survives_full_queue(ctx, pause, log);
+        print_log(log);
+        result
+    })
+}
+
+fn alert_survives_full_queue(ctx: &Ctx, pause: Duration, log: &Path) -> Result<()> {
+    let (mut d, ready) = begin_queue_pause(ctx, pause, Some(log))?;
     fill_queue(ctx, ready, pause)?;
     let agent_pid = open_in_pause(ready, pause, CAT_CANARY)?;
 
@@ -2076,6 +2336,19 @@ fn alert_survives_full_queue(ctx: &Ctx, pause: Duration) -> Result<()> {
         "the ECS file's rate limit dropped events: pipeline {}",
         s["pipeline"]
     );
+    let (_, text) = super::ecs::status_cli(ctx);
+    let last = text.lines().next_back().unwrap_or_default();
+    println!("the last line of trueroot status: {last}");
+    // `s` can be a second older than the text.
+    let counted = s["pipeline"]["queue_drops"].as_u64();
+    let said = last
+        .strip_prefix("LOST since the daemon started (")
+        .and_then(|l| l.split_once("): ")?.1.split_once(" records of "))
+        .and_then(|(n, _)| n.parse().ok());
+    ensure!(
+        said > Some(0) && said >= counted,
+        "want LOST with a time and {counted:?} records in the last line of:\n{text}"
+    );
     let all = ctx.events_matching(on_canary);
     ensure!(
         all.len() == 1,
@@ -2083,7 +2356,34 @@ fn alert_survives_full_queue(ctx: &Ctx, pause: Duration) -> Result<()> {
         all.len(),
         all.iter().map(show).collect::<Vec<_>>().join("\n")
     );
+
+    // The first line comes at once and the next a minute later, so what was
+    // lost in between, the agent's exec at least, is for the stop to log.
+    let before = lost_in_log(log)?;
+    let stop = Instant::now();
+    let st = d.sigterm_and_wait(Duration::from_secs(60))?;
+    let after = lost_in_log(log)?;
+    println!(
+        "records lost: {said:?} in trueroot status, {before} in the log before the stop, {after} \
+         after it; the stop took {:?}",
+        stop.elapsed()
+    );
+    ensure!(st.success(), "the daemon exited {st} on SIGTERM");
+    ensure!(
+        Some(after) >= said,
+        "the log names {after} lost records after the stop, trueroot status {said:?} before it"
+    );
     end(d)
+}
+
+/// The records that the "LOST between" lines of the daemon's log add up to.
+fn lost_in_log(log: &Path) -> Result<u64> {
+    let text = fs::read_to_string(log).with_context(|| format!("reading {}", log.display()))?;
+    let new = |l: &str| {
+        let (_, rest) = l.split_once("LOST between ")?.1.split_once(": ")?;
+        rest.split_once(" record")?.0.parse::<u64>().ok()
+    };
+    Ok(text.lines().filter_map(new).sum())
 }
 
 /// More opens than there is room for behind a full queue, or in `ALERTS`
@@ -2108,7 +2408,7 @@ fn alerts_past_the_queue_room_are_counted(ctx: &Ctx) -> Result<()> {
 }
 
 fn alerts_past_room_are_counted(ctx: &Ctx, pause: Duration) -> Result<()> {
-    let (d, ready) = begin_queue_pause(ctx, pause)?;
+    let (d, ready) = begin_queue_pause(ctx, pause, None)?;
     fill_queue(ctx, ready, pause)?;
     open_in_pause(ready, pause, &opens_past_room())?;
 

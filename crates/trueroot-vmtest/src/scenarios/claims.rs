@@ -49,6 +49,7 @@ pub const CLAIMS: &[(&str, &[&str])] = &[
             "crates/trueroot-vmtest/src/scenarios/coverage/",
             "crates/trueroot-vmtest/src/exec_check.rs",
             "crates/trueroot-vmtest/src/exec_preempt.rs",
+            "crates/trueroot-vmtest/src/ring.rs",
         ],
     ),
     // `trueroot plan` runs only in the two `plan_` scenarios.
@@ -251,6 +252,10 @@ pub const CLAIMS: &[(&str, &[&str])] = &[
         "memory",
         &["crates/trueroot-vmtest/src/scenarios/memory.rs"],
     ),
+    (
+        "data_rollback",
+        &["crates/trueroot-vmtest/src/scenarios/data_rollback.rs"],
+    ),
 ];
 
 /// Paths whose change runs every scenario: code every scenario starts (the
@@ -288,6 +293,7 @@ pub const RUN_ALL: &[&str] = &[
     "crates/trueroot/src/forward.rs",
     "crates/trueroot/src/heartbeat.rs",
     "crates/trueroot/src/helper.rs",
+    "crates/trueroot/src/host_files.rs",
     "crates/trueroot/src/identity.rs",
     "crates/trueroot/src/integrity.rs",
     "crates/trueroot/src/kallsyms.rs",
@@ -303,6 +309,7 @@ pub const RUN_ALL: &[&str] = &[
     "crates/trueroot/src/probe.rs",
     "crates/trueroot/src/procfs.rs",
     "crates/trueroot/src/procfs/",
+    "crates/trueroot/src/queue_loss.rs",
     "crates/trueroot/src/redact.rs",
     "crates/trueroot/src/resources.rs",
     "crates/trueroot/src/ring_merge.rs",

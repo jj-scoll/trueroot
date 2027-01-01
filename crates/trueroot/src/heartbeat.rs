@@ -4,17 +4,19 @@
 //! dead daemon and falls open.
 
 use std::io;
-use std::sync::Mutex;
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use aya::maps::{Array, MapData};
+use aya::maps::{Array, Map, MapData, MapError};
 
 use crate::clock::boottime_ns;
 
 /// Beat interval. The daemon's main loop calls [`Heartbeat::beat`] this often,
-/// and [`Beating`] during a stop.
+/// [`Starting`] before it and [`Beating`] during a stop.
 pub const INTERVAL: Duration = Duration::from_secs(1);
 
 /// When work that takes too long is reported: first `after` its start, then
@@ -67,6 +69,13 @@ pub struct Heartbeat {
 }
 
 impl Heartbeat {
+    /// The one pinned at `pin`, by an earlier daemon.
+    pub fn pinned(pin: &Path) -> Result<Self, MapError> {
+        Ok(Self::new(Array::try_from(Map::Array(MapData::from_pin(
+            pin,
+        )?))?))
+    }
+
     pub fn new(map: Array<MapData, u64>) -> Self {
         Self {
             map: Mutex::new(map),
@@ -130,19 +139,138 @@ impl Beating {
 
 impl Drop for Beating {
     fn drop(&mut self) {
-        self.stop.take();
-        if let Some(t) = self.thread.take()
-            && t.join().is_err()
-        {
-            log::error!("heartbeat thread panicked");
+        end(&mut self.stop, &mut self.thread);
+    }
+}
+
+/// How long one step of a start may take before its beats end, such as reading
+/// the kernel's types or attaching a program. That is milliseconds, and many
+/// seconds while the host has no memory left.
+pub const STEP_MAX: Duration = Duration::from_secs(90);
+
+type Beat = Box<dyn FnMut() -> io::Result<u64> + Send>;
+
+/// Beats for a daemon that has not reached its main loop yet, from a thread of
+/// its own, until it is dropped.
+///
+/// What the last daemon left attached refuses until this one has attached its
+/// own programs, but only while there are beats, and attaching them all can
+/// take minutes on a host without free memory. A start that hangs must go
+/// silent, or the watchdog never reports it: when [`step`](Self::step) has not
+/// been called for `step_max`, the beats end until it is.
+pub struct Starting {
+    beat: Arc<Mutex<Option<Beat>>>,
+    steps: Arc<AtomicU64>,
+    /// Dropped to end the thread.
+    stop: Option<Sender<()>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Starting {
+    /// Silent until [`beat_with`](Self::beat_with). Without a thread it stays
+    /// so: the start itself beats now and then.
+    pub fn new(every: Duration, step_max: Duration) -> Self {
+        let beat: Arc<Mutex<Option<Beat>>> = Arc::default();
+        let steps = Arc::new(AtomicU64::new(0));
+        let (stop, stopped) = channel::<()>();
+        let (shared, counted) = (beat.clone(), steps.clone());
+        let thread = thread::Builder::new()
+            .name("trueroot-start".into())
+            .spawn(move || {
+                let (mut seen, mut since, mut silent) = (0, Instant::now(), false);
+                while stopped.recv_timeout(every) == Err(RecvTimeoutError::Timeout) {
+                    let steps = counted.load(Ordering::Relaxed);
+                    if steps != seen {
+                        (seen, since, silent) = (steps, Instant::now(), false);
+                    }
+                    let mut beat = shared.lock().unwrap_or_else(|p| p.into_inner());
+                    let Some(beat) = beat.as_mut() else { continue };
+                    if since.elapsed() < step_max {
+                        if let Err(e) = beat() {
+                            log::error!("heartbeat: {e}");
+                        }
+                    } else if !silent {
+                        silent = true;
+                        log::error!(
+                            "the start has made no progress for {step_max:?}; no heartbeat until \
+                             it does"
+                        );
+                    }
+                }
+            })
+            .inspect_err(|e| log::error!("no thread that beats during the start: {e}"))
+            .ok();
+        Self {
+            beat,
+            steps,
+            stop: Some(stop),
+            thread,
         }
     }
+
+    pub fn beat_with(&self, beat: impl FnMut() -> io::Result<u64> + Send + 'static) {
+        self.step();
+        *self.beat() = Some(Box::new(beat));
+    }
+
+    /// The start has got further.
+    pub fn step(&self) {
+        self.steps.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// No beat after this returns, until the next [`beat_with`](Self::beat_with).
+    pub fn silence(&self) {
+        *self.beat() = None;
+    }
+
+    fn beat(&self) -> MutexGuard<'_, Option<Beat>> {
+        self.beat.lock().unwrap_or_else(|p| p.into_inner())
+    }
+}
+
+impl Drop for Starting {
+    fn drop(&mut self) {
+        end(&mut self.stop, &mut self.thread);
+    }
+}
+
+/// Ends a thread that waits for `stop` to be dropped.
+fn end(stop: &mut Option<Sender<()>>, thread: &mut Option<JoinHandle<()>>) {
+    stop.take();
+    if let Some(t) = thread.take()
+        && t.join().is_err()
+    {
+        log::error!("heartbeat thread panicked");
+    }
+}
+
+/// In `run_dir`, empty: a daemon has reached its main loop, and none has
+/// started since.
+pub const RAN_FILE: &str = "ran";
+
+/// Whether a daemon that has just started beats for what the last one left
+/// attached, before it has attached anything itself. `age` is that of the last
+/// beat and `timeout` the kernel's limit for it, in ns.
+///
+/// Only when that still refuses, and only once after each daemon that wrote
+/// `ran`: daemons that die while they load, one after the other, must not keep
+/// in force what nobody can change any more.
+pub fn goes_on(ran: &Path, age: Option<u64>, timeout: Option<u64>) -> bool {
+    let last_ran = match std::fs::remove_file(ran) {
+        Ok(()) => true,
+        Err(e) => {
+            if e.kind() != io::ErrorKind::NotFound {
+                log::warn!("removing {}: {e}", ran.display());
+            }
+            false
+        }
+    };
+    last_ran && age.zip(timeout).is_some_and(|(age, limit)| age < limit)
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+    use std::sync::atomic::AtomicU32;
 
     use super::*;
 
@@ -251,6 +379,96 @@ mod tests {
         for two in reports.windows(2) {
             assert!(two[1].0 >= two[0].0 + overdue.every, "{reports:?}");
             assert!(two[1].1 > two[0].1, "no beats between: {reports:?}");
+        }
+    }
+
+    /// All its steps together take longer than one may.
+    #[test]
+    fn a_start_beats_as_long_as_it_gets_on() {
+        let n = Arc::new(AtomicU64::new(0));
+        let step_max = 20 * EVERY;
+        let starting = Starting::new(EVERY, step_max);
+        starting.beat_with(counted(&n));
+        let begun = Instant::now();
+        while begun.elapsed() < 4 * step_max {
+            let before = n.load(Ordering::Relaxed);
+            starting.step();
+            assert!(
+                eventually(|| n.load(Ordering::Relaxed) > before),
+                "no beat {:?} after the start began",
+                begun.elapsed()
+            );
+        }
+    }
+
+    /// The watchdog can see it, and one that was only slow goes on beating.
+    #[test]
+    fn a_start_that_hangs_goes_silent_until_its_next_step() {
+        let n = Arc::new(AtomicU64::new(0));
+        let starting = Starting::new(EVERY, 4 * EVERY);
+        starting.beat_with(counted(&n));
+        assert!(eventually(|| n.load(Ordering::Relaxed) > 0), "no beats");
+        let silent = || {
+            let before = n.load(Ordering::Relaxed);
+            std::thread::sleep(10 * EVERY);
+            n.load(Ordering::Relaxed) == before
+        };
+        assert!(eventually(silent), "a start that hangs beats for ever");
+        let before = n.load(Ordering::Relaxed);
+        starting.step();
+        assert!(
+            eventually(|| n.load(Ordering::Relaxed) > before),
+            "silent for good"
+        );
+    }
+
+    /// A daemon that dies while it loads leaves no such right to the next: they
+    /// would keep in force for ever what nobody can change any more.
+    #[test]
+    fn a_start_beats_for_the_last_daemon_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let ran = dir.path().join(RAN_FILE);
+        let goes_on = |age, timeout| goes_on(&ran, age, timeout);
+        assert!(!goes_on(Some(1), Some(30)), "no daemon has run");
+        std::fs::write(&ran, "").unwrap();
+        assert!(goes_on(Some(1), Some(30)));
+        assert!(!goes_on(Some(1), Some(30)), "the one before did not run");
+    }
+
+    #[test]
+    fn a_start_does_not_bring_back_what_refuses_no_more() {
+        let dir = tempfile::tempdir().unwrap();
+        let ran = dir.path().join(RAN_FILE);
+        for (age, timeout) in [
+            (Some(31), Some(30)),
+            (None, Some(30)),
+            (Some(1), None),
+            (None, None),
+        ] {
+            std::fs::write(&ran, "").unwrap();
+            assert!(!goes_on(&ran, age, timeout), "{age:?} {timeout:?}");
+            assert!(!ran.exists(), "{age:?} {timeout:?}: left for the next");
+        }
+    }
+
+    /// The main loop's beats are its own, and a daemon whose load failed must
+    /// not keep in force what it is about to remove.
+    #[test]
+    fn a_start_that_is_over_or_failed_does_not_beat() {
+        for failed in [false, true] {
+            let n = Arc::new(AtomicU64::new(0));
+            let mut starting = Some(Starting::new(EVERY, LONG));
+            starting.as_ref().unwrap().beat_with(counted(&n));
+            assert!(eventually(|| n.load(Ordering::Relaxed) > 0), "no beats");
+            if failed {
+                starting.as_ref().unwrap().silence();
+            } else {
+                starting = None;
+            }
+            let at_end = n.load(Ordering::Relaxed);
+            std::thread::sleep(10 * EVERY);
+            assert_eq!(n.load(Ordering::Relaxed), at_end, "failed: {failed}");
+            drop(starting);
         }
     }
 }

@@ -6,15 +6,17 @@
 use std::io;
 use std::os::fd::BorrowedFd;
 use std::path::Path;
+use std::process;
 use std::time::{Duration, Instant};
 
 use aya::Ebpf;
 use aya::maps::{Array, HashMap as BpfHashMap, MapData, MapError, PerCpuArray};
-use trueroot_common::{AvDenyEntry, InodeKey, av_config_idx, av_drop_idx, fsid, maps};
+use trueroot_common::{AvDenyEntry, InodeKey, av_config_idx, av_drop_idx, maps};
 
 use crate::av::cache::Cookie;
 use crate::av::deny_gc::{self, Handles, Probe};
 use crate::config::{AvMode, Config};
+use crate::procfs::Procfs;
 
 /// The loader's name for the hook that reads the deny table
 /// (`mmap_file`); in `hooks_attached` where it attached.
@@ -35,8 +37,8 @@ pub trait DenyMap {
     /// descriptor of it, so [`Self::collect`] can tell when it is gone.
     fn remember(&mut self, _key: InodeKey, _file: BorrowedFd) {}
     /// Removes the entries whose file is provably gone or can no longer
-    /// match; how many went. Called when an insert fails, before the
-    /// response gives the entry up.
+    /// match; how many went. Called at the scanner's start, and when an insert
+    /// fails, before the response gives the entry up.
     fn collect(&mut self) -> u64 {
         0
     }
@@ -155,9 +157,10 @@ pub struct BpfDenyMap {
 
 impl BpfDenyMap {
     /// Takes the table from the loaded object. The table is pinned and
-    /// outlives the daemon, so the entries whose file went away while no
-    /// daemon ran are collected here; `handles_dir` is where the file
-    /// handles that decide it are kept.
+    /// outlives the daemon: the scanner collects the entries whose file went
+    /// away while no daemon ran ([`DenyMap::collect`]), and without a scanner
+    /// the kernel does not use them. `handles_dir` is where the file handles
+    /// that decide it are kept.
     pub fn take(ebpf: &mut Ebpf, handles_dir: &Path) -> io::Result<Self> {
         let deny = ebpf.take_map(maps::AV_DENY).ok_or_else(|| {
             io::Error::other(format!(
@@ -167,7 +170,9 @@ impl BpfDenyMap {
         })?;
         let mut deny: BpfHashMap<MapData, InodeKey, AvDenyEntry> =
             BpfHashMap::try_from(deny).map_err(map_err(maps::AV_DENY))?;
-        let own = fsid::inode_key_for(Path::new("/proc/self/exe")).ok();
+        let own = Procfs::own()
+            .and_then(|proc| proc.exe_key(process::id(), "exe", &proc.mounts()?))
+            .ok();
         // The table is pinned: an entry an earlier build wrote goes too.
         if let Some(own) = own {
             let _ = deny.remove(&own);
@@ -180,17 +185,12 @@ impl BpfDenyMap {
                 );
             })
             .ok();
-        let mut map = Self {
+        Ok(Self {
             deny,
             own,
             handles,
             fruitless: None,
-        };
-        let gone = map.collect_now();
-        if gone > 0 {
-            log::info!("antivirus: {gone} deny entries of files that are gone were removed");
-        }
-        Ok(map)
+        })
     }
 
     /// Removes every entry [`deny_gc`] finds dead; how many went.

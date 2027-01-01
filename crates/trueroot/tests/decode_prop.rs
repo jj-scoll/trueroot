@@ -8,8 +8,8 @@ use trueroot::decode::{
     decode_record_counted,
 };
 use trueroot_common::{
-    EventHeader, KIND_EXEC, KIND_EXIT, KIND_FORK, KIND_POLICY_MATCH, RAW_VERSION, RawExec, RawExit,
-    RawFork, RawPolicyMatch,
+    EventHeader, KIND_EXEC, KIND_EXIT, KIND_FORK, KIND_POLICY_MATCH, RAW_VERSION, RawExec,
+    RawExecTags, RawExit, RawFork, RawPolicyMatch,
 };
 
 /// Reads a `T` from arbitrary bytes. Only instantiated with the `Raw*`
@@ -116,6 +116,25 @@ proptest! {
         let b = with_pad(bytes_of(&e), pad);
         prop_assert_eq!(decode_record(&b), Ok(Record::Fork(e)));
         prop_assert_eq!(decode(&b), Err(DecodeError::UnknownKind(KIND_FORK)));
+    }
+
+    /// The record of what an exec gave is a longer fork record, and one that
+    /// claims to be longer than a fork is whole or refused.
+    #[test]
+    fn exec_tags_roundtrip(
+        bytes in prop::collection::vec(any::<u8>(), size_of::<RawExecTags>()),
+        start in 1u64..,
+        pad in 0usize..16,
+        cut in size_of::<RawFork>() + 1..size_of::<RawExecTags>(),
+    ) {
+        let mut e: RawExecTags = from_bytes(&bytes);
+        fix(&mut e.hdr, KIND_FORK, size_of::<RawExecTags>(), start);
+        let b = with_pad(bytes_of(&e), pad);
+        prop_assert_eq!(decode_record(&b), Ok(Record::ExecTags(e)));
+        e.hdr.len = cut as u32;
+        prop_assert_eq!(decode_record(&bytes_of(&e)[..cut]), Err(DecodeError::Truncated));
+        fix(&mut e.hdr, KIND_FORK, size_of::<RawExecTags>(), 0);
+        prop_assert_eq!(decode_record(&bytes_of(&e)), Err(DecodeError::ZeroStart));
     }
 
     /// Every event kind decodes the same through `decode_record`.

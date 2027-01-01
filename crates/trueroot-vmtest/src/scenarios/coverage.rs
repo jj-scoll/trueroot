@@ -105,6 +105,11 @@ pub const SCENARIOS: &[Scenario] = &[
         run: preempted_exec_is_recovered,
     },
     Scenario {
+        name: "an_orphans_exec_is_one_record",
+        distros: T2_LEGS,
+        run: unrecorded::an_orphans_exec_is_one_record,
+    },
+    Scenario {
         name: "exec_check_is_no_exec",
         // The legs with Linux 6.14 or later.
         distros: &["fedora", "ubuntu2604"],
@@ -588,7 +593,7 @@ fn canary_quiet_under_ring_flood(ctx: &Ctx) -> Result<()> {
     fresh()?;
     let cfg = format!("ringbuf_bytes = 16384\n{CANARY_CFG}");
     let log = std::path::Path::new("/tmp/trueroot-vmtest-flood.log");
-    let (d, _) = ctx.start_daemon_logged_ready(&cfg, log, READY)?;
+    let (d, _) = ctx.start_daemon_logged_ready(&cfg, &[], log, READY)?;
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let flooders: Vec<_> = (0..FLOODERS)
         .map(|_| {

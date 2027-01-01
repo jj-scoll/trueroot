@@ -632,6 +632,23 @@ fn pages(f: &Fixture, day: &str) -> u64 {
         .unwrap() as u64
 }
 
+/// SQLite keeps at most 1,002 bytes of a row in the tree of a `WITHOUT ROWID`
+/// table with 4 KiB pages. The rest goes to an overflow page that no other row
+/// shares, so each event of more than that cost a whole page, on disk and in
+/// every write.
+#[test]
+fn an_event_over_1_kib_does_not_take_a_page_of_its_own() {
+    let f = fixture(AT);
+    let at = f.clock.now_utc();
+    let event = |i: u32| exit_at(at + SignedDuration::from_millis(i.into()), 1);
+    let json = serde_json::to_string(&padded(event(0))).unwrap().len();
+    assert!((1_002..2_000).contains(&json), "{json} bytes");
+    submit_all(&f, 2_000, event);
+    assert_eq!(count(&f, "2026-11-24", "exit"), 2_000);
+    let pages = pages(&f, "2026-11-24");
+    assert!(pages < 2_000, "{pages} pages for 2000 events");
+}
+
 #[test]
 fn one_busy_day_stays_within_the_size_limit() {
     let f = fixture_with(AT, 30, 16 * MIB);
@@ -748,7 +765,7 @@ fn older_day_files_go_before_todays_telemetry_is_refused() {
     assert_eq!(files().len(), 2);
     let mut n = 500;
     while files().len() == 2 {
-        assert!(n < 10_000, "the older file is never deleted");
+        assert!(n < 20_000, "the older file is never deleted");
         flood(&f, 200);
         n += 200;
     }

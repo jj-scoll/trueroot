@@ -87,9 +87,11 @@ use it again. Only `uninstall.sh --purge` deletes it.
 
 If the daemon does not get healthy, it puts the previous version back, with
 its packs and any pack of yours that this upgrade moved, or removes a first
-install. If the disk is too full to put a shipped pack or a unit file back, the
-previous binary still goes back and is started, and the script says so and
-exits 3: make space and run it again. It never overwrites
+install. Until the previous version has loaded its programs there can be a time
+without enforcement: see "An upgrade to a version that does not get healthy" in
+the [known limits](limitations.md). If the disk is too full to put a shipped
+pack or a unit file back, the previous binary still goes back and is started,
+and the script says so and exits 3: make space and run it again. It never overwrites
 `/etc/trueroot/config.toml`. Run it again from a newer archive to upgrade. If
 a run is killed or the host loses power, run it again: until then the new
 version may be in place without having passed the check. The result is also in
@@ -118,7 +120,9 @@ By hand, from a source build: the units in `packaging/systemd/` expect the
 binary at `/usr/local/bin/trueroot`. The daemon unit must sit at exactly
 `/etc/systemd/system/trueroot.service`, because self-protection expects it
 there. Do not leave out `trueroot.slice`: without it the daemon runs, but the
-kernel keeps no memory for it when the host runs out.
+kernel keeps no memory for it when the host runs out. The file in
+`init.scope.d` is for systemd itself: see
+[Memory for systemd](#memory-for-systemd).
 
 ```sh
 sudo install -m 0755 target/x86_64-unknown-linux-musl/release/trueroot /usr/local/bin/trueroot
@@ -126,6 +130,8 @@ sudo install -m 0644 packaging/systemd/trueroot.service \
   packaging/systemd/trueroot.slice \
   packaging/systemd/trueroot-watchdog.service \
   packaging/systemd/trueroot-watchdog.timer /etc/systemd/system/
+sudo install -D -m 0644 packaging/systemd/init.scope.d/10-trueroot.conf \
+  /etc/systemd/system/init.scope.d/10-trueroot.conf
 sudo systemctl daemon-reload
 sudo systemctl enable --now trueroot.service trueroot-watchdog.timer
 ```
@@ -133,7 +139,9 @@ sudo systemctl enable --now trueroot.service trueroot-watchdog.timer
 Every 10 seconds the watchdog unpins trueroot's BPF links if the daemon is
 dead and its heartbeat stale, so the host fails open. It also reports a
 daemon that is alive but frozen, and gets it running again
-([failure table](failure-table.md)). No file under
+([failure table](failure-table.md)). While the memory of the host is full, do
+not count on a warning from it: it needs memory too ("A host that runs out of
+memory" in the [known limits](limitations.md#self-protection)). No file under
 `/etc/trueroot` is required: without one the daemon uses its built-in
 config, tag catalogue and policy. Read [Off by default](#off-by-default) to
 see what that leaves out.
@@ -147,13 +155,232 @@ services.trueroot.enable = true;
 
 It writes `services.trueroot.settings` to `/etc/trueroot/config.toml`.
 
+### Memory for systemd
+
+When a daemon ends while the host's memory is full, systemd (PID 1) has to start
+the next one, and it does not get on if the kernel takes its own memory away. So
+the script writes `/etc/systemd/system/init.scope.d/10-trueroot.conf` with
+`MemoryMin=64M`: the kernel then leaves up to 64 MB of what PID 1 uses alone. The
+setting holds for PID 1 only, needs no reboot, and `uninstall.sh` removes it
+("A host that runs out of memory" in the
+[known limits](limitations.md#self-protection)).
+
+To switch it off, write a file of your own beside it:
+
+```sh
+printf '[Scope]\nMemoryMin=0\n' | sudo tee /etc/systemd/system/init.scope.d/override.conf
+sudo systemctl daemon-reload
+systemctl show -p MemoryMin init.scope
+```
+
+The last command must say `MemoryMin=0`. Your file wins over the one of trueroot,
+and no upgrade or uninstall touches it. Do not change or delete
+`10-trueroot.conf` instead: the next upgrade writes it again.
+`systemctl set-property init.scope` works too, but only until the next reboot,
+and `systemctl edit init.scope` does not work, because systemd has no file for
+this unit. On NixOS set:
+
+```nix
+systemd.units."init.scope" = {
+  overrideStrategy = "asDropin";
+  text = "[Scope]\nMemoryMin=0\n";
+};
+```
+
+### Upgrade from v0.1.0-rc.5 to v0.1.0-rc.6
+
+1. Check that trueroot runs on the host itself. In a container or a system
+   container (LXC, systemd-nspawn) with process numbers of its own rc.6 refuses
+   to start ([requirements](requirements.md#where-the-daemon-runs)).
+2. Download, verify and unpack the rc.6 archive as above.
+3. If the host has a policy of its own, test it as root with the rc.6 binary
+   from the unpacked directory:
+
+   ```sh
+   ./trueroot policy check /var/lib/trueroot/policy/active.toml
+   ```
+
+4. If you changed the unit yourself, check your drop-in with
+   `systemctl cat trueroot.service`. A `MemoryMax=` of your own below 144 MiB
+   can keep rc.6 from starting: measured on Ubuntu 26.04 with 4 CPUs, where 128
+   and 136 MiB failed in all eight starts and 144 MiB worked; other hosts can
+   need more, and the shipped 1 GiB is not affected. A `SystemCallFilter=` of
+   your own has to allow `mlock2` ("The daemon's program stays in memory" in the
+   [known limits](limitations.md#self-protection)).
+5. Run `./install.sh --expect-tier T2` on a host that must block.
+6. Run `trueroot status`. The line `policy: generation ...` must end in
+   `last error: none`, or in an error with `applied with`: then the policy is in
+   force without what it names.
+7. Run `systemctl is-active trueroot-watchdog.timer`. It must say `active`.
+8. If you watch the counter `scanner.quarantine.failed`, watch
+   `scanner.quarantine.unsettled` too. rc.6 counts a quarantine there, and not
+   in `failed`, when the only problem is that the search for processes that have
+   the file ran out of time. The file is quarantined all the same
+   ([which processes](limitations.md#which-processes-a-quarantine-kills)).
+9. If a script reads the exit code of `trueroot plan`, expect 1 in some cases
+   where rc.5 gave 0 (below).
+
+What is new:
+
+- **The kernel keeps up to 64 MB of memory for systemd (PID 1)**, so that it can
+  start the next daemon while the host's memory is full. The script writes
+  `/etc/systemd/system/init.scope.d/10-trueroot.conf` for this. To switch it
+  off see [Memory for systemd](#memory-for-systemd).
+- **A failed upgrade is undone sooner.** A new version that crashes at its start
+  gets 10 s instead of 60 s, so that the previous one is normally back before
+  enforcement ends. One that runs without its BPF programs (tier Tx) is undone
+  at once, and the script shows what that version said. A first install still
+  has 60 s. There can be a time without enforcement all the same: see "An
+  upgrade to a version that does not get healthy" in the
+  [known limits](limitations.md#self-protection).
+- **Another user of the host can no longer hold up a daemon that runs.** Events
+  still come, and in our tests a stop gets through if the daemon has a procfs of
+  its own. A start can still be held up before the daemon's program runs ([known limits](limitations.md#self-protection)).
+- **The scanner gives up on a file or directory that does not answer.** It
+  counts that in `scanner.unscanned.timeout`, with an `av_skip` event for the
+  path. A stop waits for the scanner for 15 s at most
+  ([known limits](limitations.md#antivirus)).
+- **A quarantine looks again for processes that have the file** until nothing
+  new turns up. One such search lasts 2 s at most. So it also finds programs
+  that start meanwhile, but not always.
+- **Self-protection also covers resource limits.** At T2 an agent cannot set one
+  on the daemon or on what the daemon starts. The event names the hook
+  `task_setrlimit`.
+- **At T2 more events name the program that a tag comes from** (`tag_origin`),
+  also when the kernel did not report the start of that program.
+- **The event store keeps older days beside a large file of today.** When
+  today's file alone is over the limit, for example after you lowered
+  `store_max_bytes`, rc.5 deleted all older days and gained no room. rc.6 keeps
+  those that fit ([event store](limitations.md#event-store)).
+- **`trueroot plan` finds more gaps in its evidence**, and then exits 1: a file
+  excluded from a class that has a second name in a guarded directory, two
+  excluded files with the same inode number on two file systems, and, for most
+  patterns, a directory that can be listed but not searched
+  ([known limits](limitations.md#plan-replay)).
+- **After a crash the next daemon says so**, also when a daemon before it was
+  killed. `trueroot status` has the line `after a crash` until that daemon ends;
+  its exit code does not change. The first coverage event has `after_crash` and
+  reads `degraded`. `trueroot plan` exits 1 as long as that event is in its
+  window, which is 7 days without `--since`. An ordinary stop, restart or
+  upgrade does not cause this, but a daemon that is stopped before its first
+  event leaves it to the next one to say
+  ([what can be lost](limitations.md#what-a-daemon-loses-when-it-crashes)).
+- **`trueroot status` and the journal say when the daemon's queue was full** and
+  how many records and alerts were lost
+  ([alerts under load](limitations.md#alerts-under-load)). Before, only
+  `status.json` and the coverage events had it.
+- **At its own memory limit the daemon is ended at once and started again**, or
+  with swap as soon as that is full. On some systems rc.5 could stand still
+  first. For this, about 16 MiB of the program stay in memory. If the kernel
+  refuses that, the journal of `trueroot.service` says
+  `the program is not locked in memory`. For a unit that you changed yourself
+  see step 4.
+- **`trueroot status` also exits 1 when a directory that the policy names files
+  in did not answer while the policy was loaded.** `policy.last_error` names the
+  first such directory. The first load of a policy after a start takes 35 s at
+  most ([known limits](limitations.md#policy)).
+- **`trueroot policy apply` waits 15 s for the daemon instead of 5 s**, and says
+  `policy still being applied` when the daemon needs longer. The exit code is 1
+  as before, but the policy can come into force after that: `trueroot status`
+  shows the outcome ([known limits](limitations.md#policy)).
+
 ### Go back to the previous version
 
 A failed upgrade is undone by itself. To go back later, install the older
 archive over the newer version. Do not uninstall first. The config, the policy
-and the event data stay.
+and the event data stay, with the exceptions under "What you lose".
+
+From v0.1.0-rc.6 this is supported to v0.1.0-rc.4 at the oldest.
 
 From v0.1.0-rc.5 this is supported to v0.1.0-rc.4 only.
+
+#### From v0.1.0-rc.6 to v0.1.0-rc.5
+
+Do this if rc.6 causes a problem on your host that rc.5 did not have. It is no
+way around rc.6's refusal to start in a container: rc.5 starts there, but guards
+another process of the host in its own place
+([requirements](requirements.md#where-the-daemon-runs)).
+
+1. While rc.6 still runs, look at `trueroot status`. If it says that a directory
+   `did not answer in time`, or `no answer from` one, first end what keeps it
+   from answering. rc.5 loads the policy without a time limit: if the policy
+   leads to such a directory, the install can fail, and there can be a time
+   without enforcement.
+2. Download the rc.5 archive, check where it was built, and unpack it:
+
+   ```sh
+   name=trueroot-0.1.0-rc.5-x86_64-unknown-linux-musl
+   url=https://github.com/jj-scoll/trueroot/releases/download/v0.1.0-rc.5
+   curl -fLO "$url/$name.tar.gz"
+   gh attestation verify "$name.tar.gz" --repo jj-scoll/trueroot &&
+     sudo tar -C /root -xzf "$name.tar.gz"
+   ```
+
+3. If the host has a policy of its own, test it as root with the rc.5 binary
+   from the unpacked directory:
+
+   ```sh
+   ./trueroot policy check /var/lib/trueroot/policy/active.toml
+   ```
+
+4. Run rc.5's `./install.sh --expect-tier T2` on a host that must block. It
+   checks the files against the archive's `SHA256SUMS`, and puts rc.6 back if
+   rc.5 does not get healthy. Until rc.6 is back there can be a time without
+   enforcement.
+5. Check the result:
+   - `trueroot --version` says `0.1.0-rc.5`.
+   - The `policy:` line of `trueroot status` ends in `last error: none`, or in
+     an error with `applied with`: then the policy is in force without what it
+     names.
+   - On a host that must block, `trueroot status` exits 0 and says `tier: T2`,
+     `enforcement: armed` and `self-protection: enforce`.
+   - `systemctl is-active trueroot-watchdog.timer` says `active`.
+
+No reboot is needed. Processes keep their tags. If a failed upgrade put rc.5
+back, do step 5. The script then also asks for a reboot; that is for a host
+where it put rc.3 back. Another request, to restart the host once because other
+users could list directories of the daemon, comes from before and stays until
+you do that.
+
+The config, the policy, your rules, the event data, the quarantine and the file
+integrity baseline stay, and rc.5 can read them. rc.6 has no configuration key
+and no policy setting that rc.5 does not know.
+
+What you lose:
+
+- What the list "What is new" above has. So an agent can set resource limits on
+  the daemon again, and a file or directory that does not answer can hold up the
+  scanner, the load of a policy, and a start or stop of the daemon.
+- **Older event data, if today's file alone is over the limit of the event
+  store.** rc.6 keeps the older days that fit beside it. rc.5 deletes them as
+  soon as it runs, so also if the install then fails and puts rc.6 back. It does
+  the same if an older file is over the limit by itself and cannot be deleted
+  (from the code, not tested). If you need the older days, copy them from
+  `/var/lib/trueroot/store` before step 4.
+- The mark of a crash. rc.5 does not know the one that rc.6 left in the events:
+  `trueroot coverage` says `degraded` without the reason, and `trueroot plan`
+  can call its evidence complete although a crash is in its window. After the
+  next upgrade rc.6 finds it again. A crash of rc.6 after which only rc.5 starts
+  gets no mark at all.
+- The counter `scanner.quarantine.unsettled`.
+
+If a helper process of rc.6 waits for a directory at that moment, it stays until
+the directory answers, and then ends. If it was to remove a file that is already
+in the quarantine, it still does that first. The empty file `/run/trueroot/ran`
+stays until the next reboot; rc.5 does not use it.
+
+`/etc/systemd/system/init.scope.d/10-trueroot.conf` stays, also when you
+uninstall rc.5 later: rc.5 does not know the file. It goes on keeping up to 64 MB
+for systemd and does nothing else. To remove it, delete the file and run
+`systemctl daemon-reload`.
+
+To go up again, follow the
+[upgrade steps](#upgrade-from-v010-rc5-to-v010-rc6). There is nothing to undo
+first.
+
+On NixOS, do step 1, set the URL of the flake input to
+`github:jj-scoll/trueroot/v0.1.0-rc.5`, switch, and do step 5. Nothing puts rc.6
+back there by itself.
 
 #### From v0.1.0-rc.5 to v0.1.0-rc.4
 
@@ -317,13 +544,21 @@ or the antivirus scanner, which also counts as not working while the file of an
 imported rule set is [missing or damaged](#antivirus-rule-files), or when ten
 rounds of the exec canary in a row did not come back. It exits 1 while a
 directory that the tag catalogue is looked up in [does not
-answer](limitations.md#agent-identity). It also exits 1 when the
+answer](limitations.md#agent-identity), or one that the policy names files in
+did not when the policy was loaded. It also exits 1 when the
 policy asked for last was rejected, so that it is not in force; a policy in
 force without some of its objects is only a warning. A stock Ubuntu 24.04 host
 starts at T1, so `status` exits 1 there until you [turn on
 BPF-LSM](requirements.md). It exits 70 when the status file cannot be read and
-77 when you lack permission to read it. It still exits 0 when self-protection
-is only [`partial`](limitations.md#self-protection).
+77 when you lack permission to read it. While the memory of the host is full,
+the answer can take more than a minute. If a check of your own gets no answer,
+treat that as an alarm. It still exits 0 when self-protection
+is only [`partial`](limitations.md#self-protection), and when it says `after a
+crash`: a daemon before this one was killed or crashed, and [events can be
+missing](limitations.md#what-a-daemon-loses-when-it-crashes). So it does when
+its last line begins with `LOST`: under load the daemon has dropped that many
+[records or alerts](limitations.md#alerts-under-load) since it started, and
+its journal says when.
 
 ### Antivirus rule files
 

@@ -9,41 +9,50 @@
 //! returns, and the next request gets a new one. How many are left behind has a
 //! limit: for what belongs to one user ([`PER_OWNER`]), so that nobody can use
 //! up the rest, and in all ([`IN_ALL`]). Past it such requests are refused at
-//! once.
+//! once. The number in all does not count for the policy ([`FILES`]), which must
+//! not depend on what users do.
 //!
 //! The helper has no file open but its socket and what it was asked about, and
 //! keeps only the capabilities its task needs. It ends when the socket closes,
 //! or, if the daemon is gone while it is in a call, when that call returns. One
 //! that was left behind does nothing more then: the kill is waiting for it there.
+//! Only a removal is not killed, and still ends what it began ([`Task::Remove`]).
 //! The daemon counts only its own: a daemon that starts knows nothing of those
 //! that an earlier one left behind.
 
 use std::fmt;
-use std::io;
+use std::fs::File;
+use std::io::{self, Read};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitCode};
+use std::process::{Child, Command, ExitCode, Stdio};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
+use serde::Deserialize;
+
 use crate::av::worker::{SOCK_FD, spawn_with_socket};
-use crate::av::{proto, sandbox};
+use crate::av::{files, proto, sandbox};
 use crate::procfs::{self, Procfs};
-use crate::{catalogue, seed};
+use crate::{catalogue, fim, host_files, seed};
 
 /// Most processes left behind for one owner ([`owner`]).
 pub const PER_OWNER: usize = 4;
-/// Most processes left behind in all.
+/// Most processes left behind in all, as many more for the scanner
+/// ([`SCANNER`]), and again as many that read files for its scans
+/// ([`refused_among`]).
 pub const IN_ALL: usize = 32;
 /// How long a killed process gets to end before it is left behind.
 pub const END_WAIT: Duration = Duration::from_millis(500);
 /// How long a helper may take to start, if whoever asks has that long.
 const START_LIMIT: Duration = Duration::from_secs(10);
 /// How often [`Wait::meanwhile`] is called.
-const TICK: Duration = Duration::from_millis(500);
+pub(crate) const TICK: Duration = Duration::from_millis(500);
 
 /// `linux/capability.h`.
+const CAP_DAC_OVERRIDE: libc::c_int = 1;
 const CAP_DAC_READ_SEARCH: libc::c_int = 2;
+const CAP_FOWNER: libc::c_int = 3;
 
 /// What a helper is for, which decides what it may do.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
@@ -52,6 +61,18 @@ pub enum Task {
     Args,
     /// The files that the catalogue names, some of them in users' homes.
     Catalogue,
+    /// Looks up names and lists directories, for the scanner.
+    Look,
+    /// Reads a file that matched.
+    Read,
+    /// Removes the name of a file that matched. The file has another name for a
+    /// moment, and would keep that if this were killed then.
+    Remove,
+    /// The files that the policy names, and compiling it.
+    Files,
+    /// The file-integrity worker, which has a protocol of its own
+    /// ([`fim::apart`]).
+    Integrity,
 }
 
 /// Sends a part of an answer.
@@ -61,10 +82,12 @@ impl Task {
     /// The capabilities it keeps of the daemon's.
     fn caps(self) -> &'static [libc::c_int] {
         match self {
-            // It gets the open file.
-            Task::Args => &[],
+            // They get the open file.
+            Task::Args | Task::Read => &[],
             // To look below homes that only their owner may enter.
-            Task::Catalogue => &[CAP_DAC_READ_SEARCH],
+            Task::Catalogue | Task::Look | Task::Files | Task::Integrity => &[CAP_DAC_READ_SEARCH],
+            // To change those, also with the sticky bit.
+            Task::Remove => &[CAP_DAC_OVERRIDE, CAP_FOWNER],
         }
     }
 
@@ -75,7 +98,13 @@ impl Task {
     /// table does not have them.
     fn goes_by_proc(self) -> bool {
         match self {
-            Task::Args | Task::Catalogue => false,
+            Task::Args
+            | Task::Catalogue
+            | Task::Look
+            | Task::Read
+            | Task::Remove
+            | Task::Files
+            | Task::Integrity => false,
         }
     }
 
@@ -84,6 +113,9 @@ impl Task {
         match self {
             Task::Args => seed::serve_args(msg, fds, reply),
             Task::Catalogue => catalogue::gather::serve(msg, fds, reply),
+            Task::Look | Task::Read | Task::Remove => files::serve(msg, fds, reply),
+            Task::Files => host_files::serve(msg, fds, reply),
+            Task::Integrity => Err(io::ErrorKind::InvalidInput.into()),
         }
     }
 }
@@ -96,9 +128,17 @@ pub fn owner(uid: u32) -> u32 {
 }
 
 /// For what no user has a part in: no [`owner`].
-const NOBODY: u32 = (1 << 16) + 1;
+pub(crate) const NOBODY: u32 = (1 << 16) + 1;
+/// For the policy: no [`owner`] either.
+pub(crate) const FILES: u32 = NOBODY + 1;
+/// For the file-integrity worker: the same.
+pub(crate) const INTEGRITY: u32 = NOBODY + 2;
 
-/// Killed, but still in the call that did not return, and for whom.
+/// Set in every owner of the scanner's. Its processes are counted apart: whoever
+/// holds up the scans is not to keep the policy from being looked up.
+pub const SCANNER: u32 = 1 << 30;
+
+/// Still in the call that did not return, and for whom.
 static LEFT: Mutex<Vec<(Child, u32)>> = Mutex::new(Vec::new());
 
 /// Those that are still there.
@@ -120,13 +160,26 @@ pub fn is_left(pid: u32) -> bool {
 
 /// Whether nothing more is started for `owner`.
 pub fn refused(owner: u32) -> bool {
+    refused_among(SCANNER, owner)
+}
+
+/// The same, but in all only those count that are like `owner` in the bits
+/// `kind`.
+pub fn refused_among(kind: u32, owner: u32) -> bool {
     let left = left();
-    left.len() >= IN_ALL || left.iter().filter(|(_, o)| *o == owner).count() >= PER_OWNER
+    let count = |of: &dyn Fn(u32) -> bool| left.iter().filter(|(_, o)| of(*o)).count();
+    (count(&|o| (o ^ owner) & kind == 0) >= IN_ALL && owner != FILES)
+        || count(&|o| o == owner) >= PER_OWNER
 }
 
 /// Kills `child`, and leaves it behind if it does not end.
 pub(crate) fn end(mut child: Child, owner: u32) {
     let _ = child.kill();
+    leave(child, owner);
+}
+
+/// Waits [`END_WAIT`] for `child` to end, then leaves it behind.
+fn leave(mut child: Child, owner: u32) {
     let until = Instant::now() + END_WAIT;
     while matches!(child.try_wait(), Ok(None)) {
         if Instant::now() >= until {
@@ -216,6 +269,7 @@ pub fn set_exe(exe: &Path) {
 pub struct Helper {
     task: Task,
     process: Option<(Child, OwnedFd)>,
+    quiet: bool,
 }
 
 impl Drop for Helper {
@@ -229,7 +283,16 @@ impl Helper {
         Self {
             task,
             process: None,
+            quiet: false,
         }
+    }
+
+    /// For a command: its helpers do not write to its stderr. One that is left
+    /// behind would keep that open, and whoever reads it, as `ssh` does,
+    /// waiting.
+    pub fn quiet(mut self) -> Self {
+        self.quiet = true;
+        self
     }
 
     /// The process that runs now, if any.
@@ -281,6 +344,11 @@ impl Helper {
         })
     }
 
+    /// Whether the answer, or a part of it, is there within `wait`.
+    pub(crate) fn answered(&mut self, owner: u32, wait: Duration) -> Result<bool, NoAnswer> {
+        self.exchange(owner, |sock| Ok(readable(sock, wait)?))
+    }
+
     /// Starts a process if none runs, so that the next request need not wait
     /// for that.
     pub fn ready(&mut self, wait: Wait) -> Result<(), NoAnswer> {
@@ -296,6 +364,9 @@ impl Helper {
         let task = clap::ValueEnum::to_possible_value(&self.task);
         cmd.args(["helper", "--task"])
             .args(task.map(|t| t.get_name().to_owned()));
+        if self.quiet {
+            cmd.stderr(Stdio::null());
+        }
         self.process = Some(spawn_with_socket(cmd)?);
         let limit = wait.limit.min(START_LIMIT);
         match self.answer(NOBODY, Wait { limit, ..wait }) {
@@ -321,11 +392,30 @@ impl Helper {
         r
     }
 
-    fn end(&mut self, owner: u32) {
-        if let Some((child, _)) = self.process.take() {
-            end(child, owner);
+    /// The process and its socket, for whoever talks to it in another way and
+    /// ends it ([`end`]).
+    pub(crate) fn take(&mut self) -> Option<(Child, OwnedFd)> {
+        self.process.take()
+    }
+
+    /// Ends the process that runs now, if any.
+    pub(crate) fn end(&mut self, owner: u32) {
+        let Some((child, sock)) = self.process.take() else {
+            return;
+        };
+        drop(sock);
+        match self.task {
+            Task::Remove => leave(child, owner),
+            _ => end(child, owner),
         }
     }
+}
+
+/// What is written in `file`.
+pub(crate) fn read_json<T: for<'de> Deserialize<'de>>(file: OwnedFd) -> io::Result<T> {
+    let mut text = Vec::new();
+    File::from(file).read_to_end(&mut text)?;
+    Ok(serde_json::from_slice(&text)?)
 }
 
 /// Whether there is something to read, or the other end is closed.
@@ -370,8 +460,15 @@ fn answer_all(task: Task, sock: BorrowedFd) -> io::Result<()> {
     if task.goes_by_proc() && !procfs::private()? {
         return Err(io::Error::other("no /proc of its own"));
     }
+    if matches!(task, Task::Files | Task::Integrity) {
+        // Where that cannot be, answers can come late.
+        procfs::private()?;
+    }
     sandbox::keep_only(task.caps())?;
     proto::send(sock, b"started", &[])?;
+    if task == Task::Integrity {
+        return fim::apart::run(sock);
+    }
     let mut buf = vec![0u8; proto::MAX_FRAME];
     loop {
         let (n, fds) = proto::recv(sock, &mut buf)?;
@@ -422,8 +519,19 @@ mod tests {
         assert_eq!(stuck(), PER_OWNER);
         leave(owner(100_000), PER_OWNER);
         assert!(refused(owner(165_535)) && !refused(owner(1001)));
+        // Whoever holds up the scans does not hold up the policy, nor the reverse.
+        leave(SCANNER, IN_ALL);
+        assert!(refused(SCANNER | 1001) && !refused(1001));
+        // Nor do its other calls hold up its reads, which have a limit as well.
+        let reads = SCANNER | 1 << 29;
+        assert!(!refused_among(reads, reads | 1001));
+        leave(reads, IN_ALL);
+        assert!(refused_among(reads, reads | 1001));
+        left().retain_mut(|(child, o)| *o != reads || child.kill().is_err());
         leave(0, IN_ALL - 2 * PER_OWNER);
-        assert!(refused(1001));
+        assert!(refused(1001) && !refused(FILES));
+        left().retain_mut(|(child, o)| *o != SCANNER || child.kill().is_err());
+        assert!(!refused(SCANNER | 1001));
         for (child, _) in LEFT.lock().unwrap().iter_mut() {
             child.kill().unwrap();
         }

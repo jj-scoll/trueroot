@@ -505,7 +505,7 @@ mod tests {
 
     impl FakeFs {
         fn new(cgroups: &[(&str, &str)]) -> Self {
-            let mut f = Self {
+            let f = Self {
                 dir: tempfile::tempdir().unwrap(),
                 cg: HashMap::new(),
                 gone: HashSet::new(),

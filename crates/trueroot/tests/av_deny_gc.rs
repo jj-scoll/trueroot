@@ -10,10 +10,11 @@
 use std::fs::{self, File};
 use std::os::fd::AsFd;
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use trueroot::av::cache::Cookie;
 use trueroot::av::deny_gc::{Fate, Handles, Probe, dead, handle_of};
+use trueroot::helper;
 use trueroot_common::InodeKey;
 use trueroot_common::fsid::Mounts;
 
@@ -197,6 +198,7 @@ fn probe_tells_a_live_file_from_a_dead_one() {
     let h = handle_of(f.as_fd()).unwrap();
     let scanned = Cookie::of(&f.metadata().unwrap());
     drop(f);
+    helper::set_exe(Path::new(env!("CARGO_BIN_EXE_trueroot")));
     let mut probe = Probe::read().unwrap();
 
     // No saved handle, or a file system that is not mounted: not known.

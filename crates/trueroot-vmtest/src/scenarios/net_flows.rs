@@ -723,88 +723,108 @@ fn net_flow_names_program_before_exec(ctx: &Ctx) -> Result<()> {
     fresh()
 }
 
-const PID_MAX: &str = "/proc/sys/kernel/pid_max";
-
-/// A small pid space, so pids come round in seconds; the old size comes back
-/// on drop.
-struct PidMax(String);
-
-impl PidMax {
-    fn shrink() -> Result<Self> {
-        let old = std::fs::read_to_string(PID_MAX)?.trim().to_owned();
-        std::fs::write(PID_MAX, "2048").context("writing pid_max")?;
-        Ok(Self(old))
-    }
+/// `struct clone_args` (include/uapi/linux/sched.h), its second version
+/// (Linux 5.5).
+#[repr(C)]
+#[derive(Default)]
+struct CloneArgs {
+    flags: u64,
+    pidfd: u64,
+    child_tid: u64,
+    parent_tid: u64,
+    exit_signal: u64,
+    stack: u64,
+    stack_size: u64,
+    tls: u64,
+    set_tid: u64,
+    set_tid_size: u64,
 }
 
-impl Drop for PidMax {
-    fn drop(&mut self) {
-        let _ = std::fs::write(PID_MAX, &self.0);
-    }
-}
-
-/// Forks children until one gets `pid`; that one execs [`LATER`], the others
-/// exit at once. False when the pid did not come round within `limit`.
-fn reuse(pid: u32, limit: Duration) -> Result<bool> {
+/// Gives `pid`, which nobody has any more, to a new process that execs
+/// [`LATER`]. By asking the kernel for it: waiting until the pid comes round
+/// takes as many forks as there are pids, and how many a second this process
+/// makes depends on how much memory it holds by then.
+fn reuse(pid: u32) -> Result<()> {
     let path = std::ffi::CString::new(LATER)?;
     let argv = [path.as_ptr(), std::ptr::null()];
     let envp = [std::ptr::null::<libc::c_char>()];
-    let began = Instant::now();
-    while began.elapsed() < limit {
-        // SAFETY: the child makes only async-signal-safe calls.
-        let child = unsafe { libc::fork() };
-        ensure!(child >= 0, "fork: {}", std::io::Error::last_os_error());
-        if child == 0 {
-            // SAFETY: as above; the pointers were made before the fork.
-            unsafe {
-                if libc::getpid().cast_unsigned() == pid {
-                    libc::execve(path.as_ptr(), argv.as_ptr(), envp.as_ptr());
-                }
-                libc::_exit(0);
-            }
-        }
-        let mut st = 0;
-        // SAFETY: reaping the child just made.
-        unsafe { libc::waitpid(child, &raw mut st, 0) };
-        if child.cast_unsigned() == pid {
-            return Ok(true);
+    let args = CloneArgs {
+        exit_signal: libc::SIGCHLD as u64,
+        set_tid: (&raw const pid) as u64,
+        set_tid_size: 1,
+        ..CloneArgs::default()
+    };
+    // SAFETY: `args` is a live `clone_args` of the size given and points to
+    // one pid; with no flags the child is a copy on its own stack, as after
+    // fork.
+    let child =
+        unsafe { libc::syscall(libc::SYS_clone3, &raw const args, size_of::<CloneArgs>()) } as i32;
+    ensure!(
+        child >= 0,
+        "a fork with pid {pid}: {}",
+        std::io::Error::last_os_error()
+    );
+    if child == 0 {
+        // SAFETY: async-signal-safe calls only; the pointers were made before
+        // the fork.
+        unsafe {
+            libc::execve(path.as_ptr(), argv.as_ptr(), envp.as_ptr());
+            libc::_exit(127);
         }
     }
-    Ok(false)
+    let mut st = 0;
+    // SAFETY: reaping the child just made.
+    unsafe { libc::waitpid(child, &raw mut st, 0) };
+    ensure!(
+        child.cast_unsigned() == pid && st == 0,
+        "{LATER} with pid {pid}: pid {child}, wait status {st:#x}"
+    );
+    Ok(())
 }
 
 /// `net-client` connects and exits, and its pid goes to another process
-/// before the drain. The row names the client or nobody.
+/// before the drain. The row names the client or nobody, and is not the other
+/// process's either when it has no name.
 fn net_flow_pid_reuse_not_misnamed(ctx: &Ctx) -> Result<()> {
-    // Longer than a round through the small pid space.
     let d = begin(ctx, "net_flow_window_s = 10\n", &[])?;
     copy_exe("/bin/true", LATER, 0o755)?;
-    let _small = PidMax::shrink()?;
     let own = self_exe()?;
-    let (mut client_named, mut nobody) = (0, 0);
-    for round in 0..10 {
+    let (mut client_named, mut nobody, mut early) = (0, 0, 0);
+    while client_named + nobody < 10 {
         // A port of its own tells this round's row from an earlier one of
         // the same pid.
         let (_l, port) = listener("127.0.0.1:0")?;
         let (pid, _) = client(&["--connect", &format!("127.0.0.1:{port}")])?;
-        if !reuse(pid, Duration::from_secs(8))? {
-            println!("round {round}: pid {pid} did not come round");
+        reuse(pid)?;
+        // The daemon knows the new process, and has not drained the row yet:
+        // only then can it take the one for the other.
+        let later = exec_by_pid(ctx, pid, "lt-later")?;
+        if !ctx
+            .events_matching(|e| is(e, "net_flow", pid, port))
+            .is_empty()
+        {
+            early += 1;
+            println!("pid {pid}: the row was drained before the pid was reused");
+            ensure!(early < 5, "{early} rows were drained before the reuse");
             continue;
         }
         // The window is as long as `EV` may be: wait on top of it.
         sleep(Duration::from_secs(10));
         let row = &wait_flows(ctx, pid, port, 1)?[0];
+        let entity = |e: &Event| e.process.as_ref().map(|p| p.entity_id.clone());
+        ensure!(
+            entity(row) != entity(&later),
+            "the client's row is given to the next process with pid {pid}: {}",
+            show(row)
+        );
         match exe_of(row) {
             "" => nobody += 1,
             exe if exe == own => client_named += 1,
-            exe => bail!("round {round}: the client's row names {exe}: {}", show(row)),
+            exe => bail!("the client's row, pid {pid}, names {exe}: {}", show(row)),
         }
     }
-    println!("pid reuse: {client_named} rows name the client, {nobody} nobody");
-    ensure!(
-        client_named + nobody >= 5,
-        "only {} rounds reused the pid",
-        client_named + nobody
+    println!(
+        "pid reuse: {client_named} rows name the client, {nobody} nobody; {early} drained too early"
     );
     drop(d);
     fresh()

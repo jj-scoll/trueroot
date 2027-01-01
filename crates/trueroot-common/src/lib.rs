@@ -256,24 +256,29 @@ pub mod self_hook {
     /// context; the `modprobe` it starts is outside every lineage. `target`
     /// and `arg` are 0.
     pub const KERNEL_MODULE_REQUEST: u32 = 12;
-    /// A signal the kernel sends the daemon because a file became ready
-    /// (`F_SETOWN`, `F_SETSIG`): `task_kill` is not asked for these.
-    /// `target` is the daemon's tgid, `arg` the signal.
+    /// A signal the kernel sends the daemon, or a process it started, because
+    /// a file became ready (`F_SETOWN`, `F_SETSIG`): `task_kill` is not asked
+    /// for these. `target` is the tgid of that process, `arg` the signal.
     pub const FILE_SEND_SIGIOTASK: u32 = 13;
     /// An open for writing of a control file in the daemon's cgroup or one
     /// above it, on the `file_open` hook. `target` is the daemon's tgid;
     /// `arg` is the [`super::self_cgroup`] name index, with the levels above
     /// the daemon's own from `self_cgroup::LEVEL_SHIFT` on.
     pub const CGROUP_FILE_OPEN: u32 = 14;
-    /// The daemon was moved to another cgroup, seen after the fact on the
-    /// `cgroup_attach_task` tracepoint. `target` is its tgid, `arg` 0.
+    /// The daemon, or a process it started, was moved to another cgroup, seen
+    /// after the fact on the `cgroup_attach_task` tracepoint. `target` is the
+    /// tgid of that process, `arg` 0.
     pub const CGROUP_ATTACH_TASK: u32 = 15;
+    /// A resource limit set on the daemon or a process it started, by another
+    /// process (`prlimit`). `target` is the tgid of that process, `arg` the
+    /// number of the resource (`RLIMIT_*`).
+    pub const TASK_SETRLIMIT: u32 = 16;
 
     /// The name of value `i + 1`: its kernel hook's, except
     /// `proc_file_open` and `cgroup_file_open` (on `file_open`), named apart
     /// from the policy's `file_open` because the name is also the link
     /// pin's.
-    pub const NAMES: [&str; 15] = [
+    pub const NAMES: [&str; 16] = [
         "task_kill",
         "ptrace_access_check",
         "bpf",
@@ -289,6 +294,7 @@ pub mod self_hook {
         "file_send_sigiotask",
         "cgroup_file_open",
         "cgroup_attach_task",
+        "task_setrlimit",
     ];
 }
 
@@ -713,7 +719,8 @@ pub mod maps {
 pub const KIND_EXEC: u16 = 1;
 pub const KIND_EXIT: u16 = 2;
 pub const KIND_POLICY_MATCH: u16 = 3;
-/// A process forked from one with lineage (see [`RawFork`]).
+/// A process forked from one with lineage (see [`RawFork`]), or the longer
+/// [`RawExecTags`].
 pub const KIND_FORK: u16 = 4;
 
 // Raw kinds reserved by the Phase 2 preparatory change (rulings
@@ -897,6 +904,7 @@ pub struct TaskLineage {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[repr(C)]
 pub struct InodeKey {
     /// Kernel `s_dev`: major << 20 | minor.
@@ -1090,6 +1098,25 @@ pub struct RawFork {
     pub hdr: EventHeader,
 }
 
+/// What an exec gives its process, sent before the new program runs: the kernel
+/// can skip the programs that send [`RawExec`]. The header has the lineage
+/// after the exec, the other fields are those of `RawExec`. Sent only when the
+/// exec is the origin of a tag, so not for `ORPHAN_OF` alone, and not an ECS
+/// event.
+///
+/// Its kind is [`KIND_FORK`], and its length sets it apart from a [`RawFork`].
+/// A daemon from before it reads it as the fork of a process that it has
+/// already; it would count a kind of its own as a loss after a rollback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct RawExecTags {
+    pub hdr: EventHeader,
+    pub tags_added: u32,
+    pub match_kind: u32,
+    pub catalogue_id: u32,
+    pub _pad: u32,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub struct RawPolicyMatch {
@@ -1218,6 +1245,7 @@ pub const SELF_RECORD_ONLY_BUDGET: u32 = 32;
 
 /// `DIR_CLASS_*` value: the class a directory's contents are in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[repr(C)]
 pub struct DirClass {
     pub class_id: u32,
@@ -1229,6 +1257,7 @@ pub struct DirClass {
 /// `NAMED_*` key: one name directly inside a directory, whether or not it
 /// exists.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[repr(C)]
 pub struct NameKey {
     pub dir: InodeKey,
@@ -1238,6 +1267,7 @@ pub struct NameKey {
 
 /// `LAUNCH_CFG_*` value.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[repr(C)]
 pub struct LaunchCfg {
     /// [`mode`].
@@ -1283,6 +1313,8 @@ pub struct SelfId {
 }
 
 /// `SELF_SEEN` key: one kind of self-protection record from one process.
+/// `tgid` is 0 for a `file_send_sigiotask` record from outside every guarded
+/// lineage: those of all processes are one key for each target and signal.
 /// A by-id get (`bpf_map`, `bpf_prog`, `bpf` with
 /// `BPF_LINK_GET_FD_BY_ID`) has `target` 0, so every id it walks is one
 /// key; the record names the first.
@@ -1483,6 +1515,7 @@ pub struct IterTaskRec {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[repr(C)]
 pub struct RuleEntry {
     pub rule_idx: u32,
@@ -1500,6 +1533,7 @@ pub struct RuleEntry {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[repr(C)]
 pub struct RuleSet {
     pub n: u32,
@@ -1512,6 +1546,7 @@ pub struct RuleSet {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[repr(C)]
 pub struct OpenerKey {
     pub set: u32,
@@ -1524,6 +1559,7 @@ pub struct OpenerKey {
 /// of class `class_id`, unless the opener's executable is in opener set
 /// `opener_set` (0: none; trueroot's own executable is always in it).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[repr(C)]
 pub struct UntaggedEntry {
     pub class_id: u32,
@@ -1654,6 +1690,7 @@ mod pod {
         RawExec,
         RawExit,
         RawFork,
+        RawExecTags,
         RawPolicyMatch,
         RuleEntry,
         RuleSet,

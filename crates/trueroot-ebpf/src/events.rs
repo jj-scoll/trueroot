@@ -119,6 +119,14 @@ pub fn reserve<T: 'static>(drop: u32) -> Option<RingBufEntry<T>> {
     }
 }
 
+/// [`reserve`] for a record that is no loss when the ring is full.
+#[inline(always)]
+pub fn reserve_uncounted<T: 'static>() -> Option<RingBufEntry<T>> {
+    const { assert!(size_of::<T>() >= size_of::<EventHeader>()) };
+    let e = EVENTS.reserve_untyped::<T>(0)?;
+    Some(zeroed_and_stamped(e, RingId::Events))
+}
+
 /// Room for an alert: in `EVENTS`, or in `ALERTS` when that is full. Not
 /// zeroed, not stamped, and nothing is counted when both are full.
 #[inline(always)]

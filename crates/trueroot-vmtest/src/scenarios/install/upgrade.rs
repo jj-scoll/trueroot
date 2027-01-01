@@ -7,7 +7,7 @@
 //! only to the first ([`Host::makes_room`]).
 //!
 //! Every fault comes from outside trueroot: a file system that is frozen for
-//! a snapshot, a limit in a drop-in of the operator's, a SIGKILL as the OOM
+//! a snapshot, a directory that belongs to another user, a SIGKILL as the OOM
 //! killer sends it. Neither installer is changed.
 
 mod release_check;
@@ -29,7 +29,7 @@ use anyhow::{Context, Result, bail, ensure};
 use trueroot_common::config_idx;
 use trueroot_events::{Effective, Event};
 
-use super::super::ecs::beating;
+use super::super::ecs::{Owner, beating};
 use super::super::lineage::{
     AGENT, CATALOGUE, command, exec_by_pid, install_fixtures, is_exec, pid,
 };
@@ -40,8 +40,8 @@ use super::super::policy::{POLICY_DIR, effective, file_path, is_policy, remove_d
 use super::super::prevention::{helper_in, opened_by_id, own_ids};
 use super::super::server_profile::{LEGS, NOBODY, clean};
 use super::{
-    Harness, LEFT_BY_PROFILE, SIGMA_DIR, TREE, UNITS, USER_RULE, WORK, ensure_memory_kept,
-    ensure_removed, ensure_rules, ensure_running,
+    Harness, LEFT_BY_PROFILE, PID_1, SIGMA_DIR, TREE, UNITS, USER_RULE, WORK, ensure_memory_kept,
+    ensure_pid_1_kept, ensure_removed, ensure_rules, ensure_running,
 };
 use crate::bench::arms::boottime_ns;
 use crate::ctx::{
@@ -55,7 +55,6 @@ const ARCHIVES: &str = "/usr/local/share/trueroot-vmtest";
 /// The tier asked of `install.sh`: every leg here enforces.
 const TIER: &str = "T2";
 const STATE: &str = "/var/lib/trueroot-install";
-const DROP_IN_DIR: &str = "/etc/systemd/system/trueroot.service.d";
 const FEED_IMAGE: &str = "/root/trueroot-vmtest-feed.img";
 /// The longest `install.sh` can take: each of two versions 60 s to come up
 /// and up to 75 s more, and two stops of 90 s.
@@ -316,28 +315,6 @@ impl Drop for Frozen {
     }
 }
 
-/// A drop-in of the operator's, removed when dropped.
-struct DropIn;
-
-impl DropIn {
-    fn tasks_max(n: u64) -> Result<Self> {
-        write_file(
-            &Path::new(DROP_IN_DIR).join("limits.conf"),
-            &format!("[Service]\nTasksMax={n}\n"),
-        )?;
-        let d = Self;
-        out_of("systemctl", &["daemon-reload"])?;
-        Ok(d)
-    }
-}
-
-impl Drop for DropIn {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(DROP_IN_DIR);
-        let _ = out_of("systemctl", &["daemon-reload"]);
-    }
-}
-
 /// The user's policy: the shipped one, and the rules that these tests ask for.
 fn active_policy() -> Result<String> {
     let tests = UPGRADE_POLICY
@@ -522,10 +499,11 @@ impl<'a> Host<'a> {
         );
         ensure_memory_kept(&unit).with_context(|| what.clone())?;
         for unit in UNITS {
-            let name = Path::new(unit).file_name().context("a unit has a name")?;
+            let name = Path::new(unit).strip_prefix("/etc/systemd/system")?;
             let shipped = rel.dir.join("systemd").join(name);
             if !shipped.exists() {
-                // 0.1.0-rc.4 has no slice, and so does not remove one.
+                // 0.1.0-rc.4 has no slice and 0.1.0-rc.5 no settings for PID 1,
+                // and so they do not remove them.
                 println!("{what} has no {name:?}; left: {}", Path::new(unit).exists());
                 continue;
             }
@@ -560,6 +538,10 @@ impl<'a> Host<'a> {
             status["policy"]["last_error"].is_null(),
             "{what}: {}",
             status["policy"]
+        );
+        ensure!(
+            !new || status["after_crash"].is_null(),
+            "{what} takes an ordinary stop for a crash"
         );
         ensure_rules(self.ctx)?;
         // Alerts name their rule by it: with new maps it starts again at 1.
@@ -1137,34 +1119,68 @@ fn install_upgrade_short_stall(ctx: &Ctx) -> Result<()> {
     host.runs(true)
 }
 
-/// A limit in a drop-in that the operator fitted to the earlier version: it
-/// is enough for that one and not for the new one, which has a thread more
-/// for each file feed. The installer goes back by itself.
-fn install_upgrade_lasting_fault(ctx: &Ctx) -> Result<()> {
-    let mut host = Host::with_prev(ctx, false)?;
-    let steady: u64 = property("TasksCurrent")?.parse()?;
-    let mut fitted = None;
-    for n in steady..steady + 3 {
-        let limit = DropIn::tasks_max(n)?;
-        out_of("systemctl", &["restart", "trueroot.service"])?;
-        let up = within(Duration::from_secs(60), || host.is_up(None));
-        println!("{} with TasksMax={n}: up {up}", host.prev.version);
-        if up {
-            fitted = Some(limit);
+/// Watches the new daemon until the installer gives it up, which it does with
+/// the words `verdict`. From the first look at which that daemon beats, has its
+/// feed closed and is not healthy, all of this must stay so, in one process.
+/// Returns for how long it did.
+fn stays_sick(ctx: &Ctx, run: &Install, old: u32, verdict: &str) -> Result<Duration> {
+    let begun = Instant::now();
+    let mut since = None;
+    loop {
+        let (pid, well) = (main_pid()?, healthy());
+        let status = ctx.status_json().unwrap_or_default();
+        let beat = status["heartbeat_ns"].as_u64().unwrap_or(0);
+        let age = Duration::from_nanos(boottime_ns().saturating_sub(beat));
+        // Later the daemon may have been stopped.
+        if fs::read_to_string(&run.log)?.contains(verdict) {
             break;
         }
+        let sick = pid != old
+            && status["pid"] == pid
+            && age < Duration::from_secs(10)
+            && status["pipeline"]["ecs"]["open"] == false
+            && !well;
+        match since {
+            None if sick => since = Some((pid, Instant::now())),
+            Some((first, _)) => ensure!(
+                sick && pid == first,
+                "INVALID: {first} did not stay as it was: now {pid}, healthy {well}, \
+                 last beat {age:.1?} ago, ecs {}",
+                status["pipeline"]["ecs"]
+            ),
+            None => {}
+        }
+        ensure!(
+            begun.elapsed() < Duration::from_secs(150),
+            "the installer does not give up"
+        );
+        sleep(Duration::from_millis(200));
     }
-    let _limit = fitted.context("no limit fits the earlier version")?;
-    // By the measure of its own installer too, 15 s without a restart.
-    let ended = Install::start(&host.prev.dir, &[])?.end()?;
-    ensure!(
-        ended.code == Some(0),
-        "the limit is too low for {} too",
-        host.prev.version
-    );
-    host.runs(false)?;
+    let (_, from) = since.context("INVALID: the new daemon was never seen unhealthy")?;
+    Ok(from.elapsed())
+}
 
-    let ended = Install::start(&host.new.dir, &[])?.end()?;
+/// The directory of the ECS feed belongs to another user when the new version
+/// starts: its daemon runs and beats, but it refuses that directory, so it is
+/// never healthy. The installer gives it as long as one that is only slow, and
+/// then goes back by itself. The earlier version would refuse the directory
+/// too, so by then it is root's again.
+fn install_upgrade_lasting_fault(ctx: &Ctx) -> Result<()> {
+    let mut host = Host::with_prev(ctx, false)?;
+    let old = main_pid()?;
+    let fault = Owner::refuse(ECS_DIR)?;
+    let run = Install::start(&host.new.dir, &[])?;
+    let verdict = format!("{} is not healthy at {TIER}", host.new.version);
+    let sick = stays_sick(ctx, &run, old, &verdict);
+    fault.restore()?;
+    let sick = sick?;
+    println!("ran without getting healthy for {sick:.1?}");
+    // A version that crashes has 10 s.
+    ensure!(
+        sick > Duration::from_secs(30),
+        "the installer did not give it the time of a slow one"
+    );
+    let ended = run.end()?;
     host.rolled_back(&ended)?;
     host.went_back()?;
     // The installer asks for it.
@@ -1210,6 +1226,9 @@ fn install_back_to_release(ctx: &Ctx) -> Result<()> {
     install(&host.prev.dir, &host.prev.version)?;
     host.runs(false)?;
     host.went_back()?;
+    // An earlier version that does not know the file leaves it: docs/usage.md.
+    ensure!(Path::new(PID_1).exists(), "no {PID_1} after the way back");
+    ensure_pid_1_kept()?;
     if !host.makes_room() {
         // Not a matter of the first start only.
         let old = main_pid()?;

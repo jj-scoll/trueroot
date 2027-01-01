@@ -38,19 +38,20 @@ use crate::clock::{Clock, SystemClock};
 use crate::config::Config;
 use crate::coverage::{self, CoverageEmitter, CoverageTracker};
 use crate::detect::{self, DetectOpts, Detector};
-use crate::entity::{self, EntityCache, ProcFs};
+use crate::entity::{self, EntityCache};
 use crate::fim;
 use crate::forward;
-use crate::heartbeat::{self, Heartbeat};
+use crate::heartbeat::{self, Heartbeat, Starting};
 use crate::identity::Identity;
 use crate::integrity;
 use crate::kernel_fix::{self, Verdict};
 use crate::kernel_maps::{BpfCatalogueMaps, DropCounters, RingCounters, RingReader, XCounters};
 use crate::loader::{self, LoadError, Loaded, PinLayout, TestSwitches};
-use crate::pipeline::{CanaryTap, EventSink, ExecTap, Pipeline, Taps};
+use crate::pipeline::{self, CanaryTap, EventSink, ExecTap, Pipeline, Taps};
 use crate::policy_maps::{self, AyaBackend, MapBackend, PolicyNames, PolicyRuntime};
 use crate::probe::{self, ProbeEnv, ProbeResult, Tier, TierDecision};
 use crate::procfs::Procfs;
+use crate::queue_loss::{Lost, QueueLoss};
 use crate::response::skips::ForkSkips;
 use crate::secure;
 use crate::seed::{self, SeedGaps, SeedProc, SeedRecord, SeedStats};
@@ -68,7 +69,7 @@ use crate::xcheck::{self, XCheck};
 // W4 (network).
 use crate::net_flows;
 use crate::net_names::{Inherited, NameTable, NetUserStats};
-use crate::net_resolvers::{self, ResolverPublisher};
+use crate::net_resolvers::{self, ResolverPublisher, Resolvers};
 use crate::net_stats::{self, EgressView, NetCounters};
 use crate::status::{NetStatus, NetUser};
 use trueroot_common::net::DnsHashKey;
@@ -129,12 +130,38 @@ struct LastProbe {
     tier: String,
 }
 
+/// The host's pid namespace: `PID_NS_INIT_INO` of `linux/nsfs.h`, the same on
+/// every kernel.
+const HOST_PID_NAMESPACE: u64 = 0xEFFF_FFFC;
+
+/// The kernel part knows processes by their pid on the host. In another pid
+/// namespace the daemon has another one, and what is guarded as the daemon is
+/// then some other process: for pid 1 the host's init, with all it has started.
+fn check_pid_namespace(own: io::Result<u64>) -> Result<()> {
+    match own {
+        Ok(HOST_PID_NAMESPACE) => Ok(()),
+        Ok(_) => bail!(
+            "started in a pid namespace of its own (a container?), where the \
+             daemon would guard another process of the host in its own place; \
+             start it on the host"
+        ),
+        // A kernel without pid namespaces.
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => {
+            log::warn!("reading the own pid namespace: {e}; taken for the host's");
+            Ok(())
+        }
+    }
+}
+
 pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
+    no_huge_pages();
     let (cfg, found) = Config::load(config_path)?;
     if !found {
         log::warn!("{} not found; using default config", config_path.display());
     }
     cfg.check()?;
+    check_pid_namespace(Procfs::own().and_then(Procfs::pid_namespace))?;
     for dir in [
         &cfg.run_dir,
         &cfg.state_dir,
@@ -143,18 +170,27 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
         prepare_unlisted(dir)?;
     }
     let _lock = acquire_lock(&cfg.lock_path())?;
+    // Before the pid file, which only an ordinary stop takes away again.
+    for sig in [libc::SIGTERM, libc::SIGINT] {
+        // SAFETY: the handler only stores to an atomic, which is
+        // async-signal-safe.
+        unsafe { libc::signal(sig, on_signal as *const () as libc::sighandler_t) };
+    }
+    let after_crash = cfg.pid_path().exists();
+    if after_crash {
+        log::warn!("{}", coverage::AFTER_CRASH);
+    }
     let pid = std::process::id();
     watchdog::use_own_procfs();
+    // Before there is a second thread.
+    if let Err(e) = loader::learn_kernel_version() {
+        log::warn!("the kernel's version: {e}");
+    }
     let record = watchdog::pid_record(pid).context("reading own /proc/self/stat")?;
     secure::write_atomic(&cfg.pid_path(), record.as_bytes())
         .with_context(|| format!("writing {}", cfg.pid_path().display()))?;
     if let Err(e) = watchdog::make_history(&cfg) {
         log::warn!("making the watchdog's file: {e}");
-    }
-    for sig in [libc::SIGTERM, libc::SIGINT] {
-        // SAFETY: the handler only stores to an atomic, which is
-        // async-signal-safe.
-        unsafe { libc::signal(sig, on_signal as *const () as libc::sighandler_t) };
     }
     // SAFETY: as above.
     unsafe { libc::signal(libc::SIGHUP, on_hup as *const () as libc::sighandler_t) };
@@ -162,6 +198,16 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
     if let Err(e) = loader::raise_memlock() {
         log::warn!("raising RLIMIT_MEMLOCK: {e}; loading may fail on kernels before 5.11");
     }
+    if let Err(e) = lock_program() {
+        log::warn!(
+            "the program is not locked in memory: {e}; at its memory cap the daemon can stand still \
+             for more than a minute before the kernel ends it"
+        );
+    }
+    // Until the main loop beats.
+    let starting = Starting::new(heartbeat::INTERVAL, heartbeat::STEP_MAX);
+    let pins = PinLayout::default();
+    go_on_beating(&cfg, &pins, &starting);
 
     let facts = probe::read_facts(&ProbeEnv { root: "/".into() });
     let mut check = kernel_fix::check(&facts);
@@ -196,6 +242,10 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
         Arm::NotConfigured
     };
     let armed = arm == Arm::Armed;
+    starting.step();
+    if !armed || decision.tier == Tier::Tx {
+        starting.silence();
+    }
     let (enforce, why) = match &arm {
         Arm::NotConfigured => (coverage::Enforce::Off, None),
         Arm::Armed => (coverage::Enforce::Armed, None),
@@ -220,7 +270,6 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
         ..cfg.clone()
     };
 
-    let pins = PinLayout::default();
     let mut status = Status {
         pid,
         enforcement: Some(EnforcementStatus {
@@ -233,6 +282,7 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
             .then(|| boot_assess::load(&boot_path))
             .flatten(),
         kernel_check: Some(kernel_check),
+        after_crash,
         ..Status::default()
     };
     let cat_status = Arc::new(CatalogueCounters::default());
@@ -273,13 +323,25 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
             let skips = ForkSkips::of(ebpf);
             let skips = || skips.as_ref().and_then(ForkSkips::read);
             // The loader beats next, and fails if that does.
-            let beat = || drop(heartbeat.beat());
+            let beat = || {
+                starting.step();
+                drop(heartbeat.beat());
+            };
             seeded = Seeded::run(&pins, &cat_status, &skips, &beat);
         };
-        match load_or_reprobe(&mut decision, &load_cfg, &pins, t, &on_maps, &mut on_core) {
+        match load_or_reprobe(
+            &mut decision,
+            &load_cfg,
+            &pins,
+            t,
+            &starting,
+            &on_maps,
+            &mut on_core,
+        ) {
             Ok(mut l) => {
                 loader::adopt_or_replace(&pins, &mut l)
                     .with_context(|| format!("pinning links under {}", pins.links().display()))?;
+                starting.step();
                 let keep = || {
                     if !sound.get() {
                         return Ok(());
@@ -295,6 +357,7 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
                     );
                 }
                 let ids = loader::write_self_ids(&mut l, &pins);
+                starting.step();
                 log::info!("self-protection: {} object ids in SELF_IDS", ids.written);
                 for what in &ids.missing {
                     log::error!("self-protection: not in SELF_IDS: {what}");
@@ -447,7 +510,7 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
     }
     // The resolvers DNS answers are learned from: published now, and
     // again by the refresh thread on SIGHUP and on its periodic tick.
-    let net_resolvers: Arc<Mutex<Vec<String>>> = Arc::default();
+    let net_resolvers: Arc<Mutex<Resolvers>> = Arc::default();
     let mut resolver_publisher = None;
     if loaded.is_some() && cfg.net_enabled {
         let dnsin = status
@@ -456,9 +519,9 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
             .any(|h| h == "cgroup_skb_ingress");
         match ResolverPublisher::open(&pins.maps(), dnsin) {
             Ok(mut p) => {
-                let list = p.refresh(&cfg);
-                log::info!("DNS resolvers: {list:?}");
-                *net_resolvers.lock().unwrap_or_else(PoisonError::into_inner) = list;
+                let now = p.refresh(&cfg);
+                log::info!("DNS resolvers: {:?}", now.list);
+                *net_resolvers.lock().unwrap_or_else(PoisonError::into_inner) = now;
                 resolver_publisher = Some(p);
             }
             Err(e) => log::warn!("resolver list not published; DNS learning is off: {e}"),
@@ -476,7 +539,7 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
     let policy_names = PolicyNames::default();
     let (policy, policy_unavailable) = match loaded
         .as_mut()
-        .map(|l| start_policy(&cfg, config_path, l, &policy_names, hash_key))
+        .map(|l| start_policy(&cfg, config_path, l, &policy_names, hash_key, &starting))
     {
         Some(Ok(p)) => (Some(p), None),
         Some(Err(e)) => (None, Some(e)),
@@ -491,6 +554,7 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
     // sink starts closed and reports it in `pipeline.ecs`.
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let (store, store_status) = coverage::open_store(&cfg, clock.clone());
+    starting.step();
     status.store = store_status;
     let store_handle = store.as_ref().map(Store::handle);
     let (seeded, seed_fixups) = (seed.seeded, seed.fixups);
@@ -547,6 +611,7 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
             (None, None, None, None)
         }
     };
+    starting.step();
     let sigma_stats = detector.as_ref().map(Detector::stats);
     // The control socket is served at every tier: at Tx each command is
     // refused with an event, not met with "daemon not running".
@@ -577,6 +642,7 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
     if let Some(m) = &scanner {
         let _ = av_jobs.set(m.job_sender());
     }
+    starting.step();
     // File integrity: its events go through the pipeline, so without one
     // it does not run. The worker fills the kernel's watch maps and turns
     // the hooks' records on; capture stays `scan_only` until the setattr
@@ -599,6 +665,7 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
     let mut fim_ring_drops = 0;
     let queue_drops = Arc::new(AtomicU64::new(0));
     let queue_dropped_alerts = Arc::new(AtomicU64::new(0));
+    let mut queue_loss = QueueLoss::new(clock.now_utc());
     let ring_fatal = Arc::new(AtomicBool::new(false));
     // EDR item 4: ring records reserved and never delivered.
     let seq_gap = Arc::new(AtomicU64::new(0));
@@ -725,6 +792,13 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
     let good_after = Duration::from_secs(cfg.boot_assess_good_after_s);
     let mut healthy_since = Instant::now();
     let mut confirmed = !armed;
+    if loaded.is_some()
+        && let Err(e) = secure::write_atomic(&cfg.run_dir.join(heartbeat::RAN_FILE), b"")
+    {
+        log::warn!("the next daemon does not beat before its programs run: {e}");
+    }
+    // From here on only the loop may beat: one that hangs must go silent.
+    drop(starting);
     #[cfg(feature = "vm-tests")]
     let began = Instant::now();
     while !STOP.load(Ordering::Relaxed) {
@@ -758,6 +832,10 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
             status.pipeline = PipelineStatus::from_snapshot(&p.stats());
             status.pipeline.queue_drops = queue_drops.load(Ordering::Relaxed);
             status.pipeline.queue_dropped_alerts = queue_dropped_alerts.load(Ordering::Relaxed);
+            let lost = status.pipeline.lost_at_queue();
+            if let Some(line) = queue_loss.check(lost, tick, clock.now_utc()) {
+                log::warn!("{line}");
+            }
             if let Some(e) = &ecs_stats {
                 status.pipeline.ecs = Some(EcsStatus::from_stats(e));
             }
@@ -943,7 +1021,7 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
                 let dns_live = egress_view.as_ref().is_some_and(EgressView::dns_live);
                 NetStatus {
                     state: state.to_owned(),
-                    dns_learning: if dnsin && !resolvers.is_empty() {
+                    dns_learning: if dnsin && !resolvers.list.is_empty() {
                         "kernel"
                     } else {
                         "off"
@@ -955,7 +1033,8 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
                         net_user.grade_host.load(Ordering::Relaxed),
                     )
                     .map(str::to_owned),
-                    resolvers,
+                    resolvers: resolvers.list,
+                    unanswered: resolvers.unanswered,
                     kernel: net_counters
                         .as_ref()
                         .map(NetCounters::read)
@@ -1006,6 +1085,7 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
     }
 
     log::info!("stopping; pinned links stay attached until the next start or the watchdog");
+    let decoded = Instant::now() + pipeline::STOP_MAX;
     let beating = loaded.as_ref().and_then(|l| {
         let heartbeat = l.heartbeat.clone();
         heartbeat::Beating::start(
@@ -1019,15 +1099,21 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
     // The reader holds a pipeline sender: stop it first (context RULING 10).
     if let Some(r) = ring {
         r.stop();
+        // The counters end here, up to a minute after the last line.
+        let lost = Lost {
+            records: queue_drops.load(Ordering::Relaxed),
+            alerts: queue_dropped_alerts.load(Ordering::Relaxed),
+        };
+        if let Some(line) = queue_loss.finish(lost, clock.now_utc()) {
+            log::warn!("{line}");
+        }
     }
     // The drain holds a pipeline sender too. The reader no longer says how far
     // it has read, so rows that still wait for it go out without a process
     // (`net_flows::deliver`): at most those of one drain.
     net_stop.store(true, Ordering::Relaxed);
-    if let Some(t) = net_thread
-        && t.join().is_err()
-    {
-        log::error!("flow drain thread panicked");
+    if let Some(t) = net_thread {
+        pipeline::end_by(t, decoded);
     }
     if let Some(t) = refresh_thread
         && t.join().is_err()
@@ -1060,11 +1146,12 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
             sleep(Duration::from_millis(50));
         }
     }
+    let crash_unsaid = after_crash && !coverage.crash_said();
     drop(coverage);
     // The detection thread holds a pipeline sender too: `detect::shutdown`
     // stops it before the pipeline, the only place either is stopped.
     if let Some(p) = pipeline {
-        let stats = detect::shutdown(detector, p);
+        let stats = detect::shutdown(detector, p, decoded);
         log::info!("event pipeline stopped; final counters: {stats:?}");
     }
     // Last: the pipeline's store sink must have drained first.
@@ -1077,9 +1164,25 @@ pub fn run(config_path: &Path, t: &TestSwitches) -> Result<()> {
     {
         log::warn!("clearing the daemon tgid: {e}");
     }
-    let _ = fs::remove_file(cfg.pid_path());
-    if ring_fatal.load(Ordering::Relaxed) {
+    // After the last write: a daemon that ends before this is one that the next
+    // one reports.
+    end(
+        &cfg.pid_path(),
+        ring_fatal.load(Ordering::Relaxed),
+        crash_unsaid,
+    )
+}
+
+/// The pid file goes with an ordinary stop, unless the crash that this daemon
+/// found in it is in no event yet: then the next daemon has to say it. Whoever
+/// reads the file compares the start time, so it never stands for a daemon that
+/// runs.
+fn end(pid_path: &Path, ring_fatal: bool, crash_unsaid: bool) -> Result<()> {
+    if ring_fatal {
         bail!("event pipeline disconnected from the ring-buffer reader");
+    }
+    if !crash_unsaid {
+        let _ = fs::remove_file(pid_path);
     }
     Ok(())
 }
@@ -1129,6 +1232,30 @@ fn start_net_drain(
         .context("spawning the trueroot-net thread")
 }
 
+/// Beats for what the last daemon left attached, from now until this one beats
+/// for its own programs. [`heartbeat::goes_on`] says when it may.
+fn go_on_beating(cfg: &Config, pins: &PinLayout, starting: &Starting) {
+    use trueroot_common::{config_idx, maps};
+    let slot = |map, slot| watchdog::pinned_slot(pins, map, slot);
+    let age = slot(maps::HEARTBEAT, 0)
+        .zip(crate::clock::boottime_ns().ok())
+        .map(|(beat, now)| now.saturating_sub(beat));
+    let limit = slot(maps::CONFIG, config_idx::HEARTBEAT_TIMEOUT_NS);
+    let ran = cfg.run_dir.join(heartbeat::RAN_FILE);
+    if !heartbeat::goes_on(&ran, age, limit) || !cfg.enforce_enabled {
+        return;
+    }
+    match Heartbeat::pinned(&pins.maps().join(maps::HEARTBEAT)) {
+        Ok(last) => {
+            if let Err(e) = last.beat() {
+                log::warn!("the last daemon's heartbeat: {e}");
+            }
+            starting.beat_with(move || last.beat());
+        }
+        Err(e) => log::warn!("the last daemon's heartbeat: {e}"),
+    }
+}
+
 /// The tier the facts give, confirmed by attaching a minimal program of
 /// each kind it needs.
 fn probe_tier(facts: &ProbeResult) -> TierDecision {
@@ -1144,10 +1271,15 @@ fn load_or_reprobe(
     cfg: &Config,
     pins: &PinLayout,
     t: &TestSwitches,
+    starting: &Starting,
     on_maps: &dyn Fn(),
     on_core: &mut dyn FnMut(&aya::Ebpf, &Heartbeat),
 ) -> Result<Loaded, LoadError> {
-    let first = loader::load_and_attach_with(decision.tier, cfg, pins, t, on_maps, on_core);
+    let mut load = |tier| {
+        loader::load_and_attach_with(tier, cfg, pins, t, starting, on_maps, on_core)
+            .inspect_err(|_| starting.silence())
+    };
+    let first = load(decision.tier);
     let Err(e) = &first else { return first };
     if decision.tier == Tier::T0 {
         return first;
@@ -1167,7 +1299,7 @@ fn load_or_reprobe(
     ));
     decision.reasons.extend(again.reasons);
     decision.tier = again.tier;
-    loader::load_and_attach_with(decision.tier, cfg, pins, t, on_maps, on_core)
+    load(decision.tier)
 }
 
 /// `status.catalogue`, written by the refresh thread.
@@ -1246,13 +1378,14 @@ fn refresh_catalogue(
 struct ResolverRefresh {
     publisher: ResolverPublisher,
     cfg: Config,
-    shown: Arc<Mutex<Vec<String>>>,
+    shown: Arc<Mutex<Resolvers>>,
 }
 
 /// Refreshes on SIGHUP and every [`catalogue::REFRESH_INTERVAL`], off the
 /// heartbeat thread, until STOP. On SIGHUP it then applies a pending policy
 /// (`trueroot policy apply`). The policy is not re-applied on the periodic
-/// tick: each apply bumps the generation, so it only happens on request.
+/// tick: each apply bumps the generation, so it only happens on request, or once
+/// what it names answers that did not ([`PolicyRuntime::retry`]).
 fn spawn_refresher(
     mut r: Refresher,
     mut maps: Option<BpfCatalogueMaps>,
@@ -1269,11 +1402,11 @@ fn spawn_refresher(
                     log::info!("SIGHUP: refreshing the catalogue");
                 }
                 if let Some(r) = resolvers.as_mut() {
-                    let list = r.publisher.refresh(&r.cfg);
+                    let now = r.publisher.refresh(&r.cfg);
                     let mut shown = r.shown.lock().unwrap_or_else(PoisonError::into_inner);
-                    if *shown != list {
-                        log::info!("DNS resolvers: {list:?}");
-                        *shown = list;
+                    if *shown != now {
+                        log::info!("DNS resolvers: {:?}", now.list);
+                        *shown = now;
                     }
                 }
                 if let Some(m) = maps.as_mut() {
@@ -1290,9 +1423,73 @@ fn spawn_refresher(
             {
                 p.start();
             }
+            if let Some(p) = policy.as_mut() {
+                p.retry();
+            }
             sleep(Duration::from_millis(100));
         }
     })
+}
+
+/// Keeps the program in memory, each page from when it is first used. The page
+/// cache of the program counts for the unit, and at `MemoryMax=` the kernel takes
+/// that back before it ends a process: the daemon then reads its own code again
+/// and again and gets nothing else done. On AlmaLinux 9 that took up to 109 s, more
+/// than `heartbeat_timeout_s`, and 9 s where a pass of the watchdog ended it.
+/// Processes that it starts do not inherit the lock.
+fn lock_program() -> std::io::Result<()> {
+    program_segments().into_iter().try_for_each(|(start, len)| {
+        // SAFETY: changes nothing in the memory that it names.
+        let r = unsafe { libc::mlock2(start as *const libc::c_void, len, libc::MLOCK_ONFAULT) };
+        if r == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
+    })
+}
+
+/// Address and length of what the program file has in memory and the program
+/// cannot write: its code and constants, without its libraries, if any.
+fn program_segments() -> Vec<(usize, usize)> {
+    unsafe extern "C" fn first(
+        object: *mut libc::dl_phdr_info,
+        _size: libc::size_t,
+        out: *mut libc::c_void,
+    ) -> libc::c_int {
+        // SAFETY: the C library passes an object that is valid during the call,
+        // with that many headers, and `out` as given below.
+        let (object, headers, out) = unsafe {
+            let object = &*object;
+            (
+                object,
+                std::slice::from_raw_parts(object.dlpi_phdr, object.dlpi_phnum.into()),
+                &mut *out.cast::<Vec<(usize, usize)>>(),
+            )
+        };
+        out.extend(
+            headers
+                .iter()
+                .filter(|h| h.p_type == libc::PT_LOAD && h.p_flags & libc::PF_W == 0)
+                .map(|h| ((object.dlpi_addr + h.p_vaddr) as usize, h.p_memsz as usize)),
+        );
+        // The program itself is the first object: enough.
+        1
+    }
+    let mut segments: Vec<(usize, usize)> = Vec::new();
+    // SAFETY: `first` matches the signature and gets the vector it casts to.
+    unsafe { libc::dl_iterate_phdr(Some(first), (&raw mut segments).cast()) };
+    segments
+}
+
+/// Where the system gives huge pages to every process (Debian 13, AlmaLinux 9),
+/// each thread takes up to three of 2 MiB for its stack and its allocator arena,
+/// however little it uses. Holds for the processes that the daemon starts, too.
+fn no_huge_pages() {
+    // SAFETY: prctl(PR_SET_THP_DISABLE) has no memory arguments.
+    if unsafe { libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0) } != 0 {
+        log::warn!("huge pages stay on: {}", std::io::Error::last_os_error());
+    }
 }
 
 /// `--test-alloc-balloon` (VM tests only, `agent_oom_same_as_crash`): after
@@ -1302,7 +1499,14 @@ fn spawn_refresher(
 fn spawn_balloon() {
     thread::spawn(|| {
         sleep(BALLOON_DELAY);
-        log::warn!("--test-alloc-balloon: allocating until OOM-killed");
+        // Read before the first block: the start's own doing.
+        let events = std::fs::read_to_string("/proc/self/cgroup")
+            .ok()
+            .and_then(|c| Some(c.lines().find_map(|l| l.strip_prefix("0::"))?.to_owned()))
+            .and_then(|c| std::fs::read_to_string(format!("/sys/fs/cgroup{c}/memory.events")).ok())
+            .unwrap_or_default()
+            .replace('\n', ", ");
+        log::warn!("--test-alloc-balloon: allocating until OOM-killed; so far: {events}");
         let mut held: Vec<Vec<u8>> = Vec::new();
         loop {
             held.push(std::hint::black_box(vec![0xA5; 1 << 20]));
@@ -1320,6 +1524,7 @@ fn start_policy(
     l: &mut Loaded,
     names: &PolicyNames,
     key: DnsHashKey,
+    starting: &Starting,
 ) -> Result<PolicyRuntime<AyaBackend>, String> {
     if let Err(e) = policy_maps::ensure_canary(&cfg.state_dir) {
         log::warn!("creating the canary under {}: {e}", cfg.state_dir.display());
@@ -1340,6 +1545,7 @@ fn start_policy(
         .inspect_err(|e| log::error!("policy maps unavailable; no policy applies: {e}"))
         .map_err(|e| format!("policy maps unavailable: {e}"))?;
     Ok(start_runtime(backend, cfg, config_path, names, key, || {
+        starting.step();
         if let Err(e) = l.heartbeat.beat() {
             log::error!("heartbeat: {e}");
         }
@@ -1357,7 +1563,8 @@ pub fn start_runtime<B: MapBackend>(
     beat: impl Fn() + Send,
 ) -> PolicyRuntime<B> {
     let mut p = PolicyRuntime::new(backend, names.clone(), &cfg.state_dir, key)
-        .with_self_paths(policy_maps::self_paths(cfg, config_path));
+        .with_self_paths(policy_maps::self_paths(cfg, config_path))
+        .stopping(|| STOP.load(Ordering::Relaxed));
     p.start_beating(beat);
     p
 }
@@ -1507,11 +1714,16 @@ fn start_pipeline(
     );
     let ecs_stats = sink.stats();
     let mut cache = EntityCache::new(boot_id, 65_536);
-    cache.set_running(Box::new(ProcFs), PROC_SWEEP_EVERY);
+    let own_procfs = Procfs::own().is_ok_and(Procfs::is_own);
+    if !own_procfs {
+        log::warn!("events keep relative program paths, and parents are not confirmed");
+    }
+    cache.look_up_processes(own_procfs, PROC_SWEEP_EVERY);
     cache.set_catalogue(resolved);
     cache.add_seeded(seeded, seed::ns_per_tick());
     cache.set_policy_names(policy_names);
-    let own_exe = trueroot_common::fsid::inode_key_for(Path::new("/proc/self/exe"))
+    let own_exe = Procfs::own()
+        .and_then(|proc| proc.exe_key(std::process::id(), "exe", &proc.mounts()?))
         .inspect_err(|e| log::warn!("own executable: {e}; the watchdog is not recognised"))
         .ok();
     cache.set_own_exe(own_exe);
@@ -1630,13 +1842,8 @@ fn start_scanner(
         deny,
         move || {
             // The running binary, even after its file was replaced on disk.
-            spawn_worker(
-                Path::new("/proc/self/exe"),
-                uid,
-                gid,
-                &sigs,
-                test_crash_marker,
-            )
+            let exe = Procfs::own()?.command();
+            spawn_worker(exe, uid, gid, &sigs, test_crash_marker)
         },
     ))
 }
@@ -1880,7 +2087,8 @@ fn acquire_lock(path: &Path) -> Result<fs::File> {
 fn canary_matcher(
     deadline_ns: u64,
 ) -> Result<(Arc<Mutex<canary::Rounds>>, canary::Matcher), String> {
-    let exe = std::env::current_exe().map_err(|e| format!("own executable: {e}"))?;
+    let exe = trueroot_common::fsid::read_proc_link("self/exe")
+        .map_err(|e| format!("own executable: {e}"))?;
     let key = trueroot_common::fsid::inode_key_for(&exe)
         .map_err(|e| format!("own executable {}: {e}", exe.display()))?;
     let rounds = Arc::new(Mutex::new(canary::Rounds::new(deadline_ns)));
@@ -1895,6 +2103,17 @@ mod tests {
 
     use super::*;
     use crate::catalogue::CatalogueKeys;
+
+    #[test]
+    fn the_segments_to_lock_are_code_and_constants() {
+        static CONSTANT: [u8; 64] = [7; 64];
+        static WRITTEN: AtomicBool = AtomicBool::new(true);
+        let segments = program_segments();
+        let within = |a: usize| segments.iter().any(|(s, len)| (*s..s + len).contains(&a));
+        assert!(within(program_segments as *const () as usize));
+        assert!(within(std::hint::black_box(&CONSTANT).as_ptr() as usize));
+        assert!(!within((&raw const WRITTEN) as usize));
+    }
 
     /// Maps that the kernel refuses everything on.
     struct Refusing;
@@ -1937,6 +2156,16 @@ mod tests {
     }
 
     #[test]
+    fn starts_only_in_the_pid_namespace_of_the_host() {
+        let unread = |kind: io::ErrorKind| check_pid_namespace(Err(kind.into()));
+        assert!(check_pid_namespace(Ok(4_026_531_836)).is_ok());
+        assert!(unread(io::ErrorKind::NotFound).is_ok(), "no such thing");
+        assert!(unread(io::ErrorKind::PermissionDenied).is_ok());
+        let e = check_pid_namespace(Ok(4_026_532_201)).unwrap_err();
+        assert!(e.to_string().contains("pid namespace"), "{e}");
+    }
+
+    #[test]
     fn seeding_without_the_catalogue_is_a_gap() {
         let counters = CatalogueCounters::default();
         let applied = refresh_catalogue(&mut Refresher::new(), &mut Refusing, &counters, &|| {});
@@ -1971,5 +2200,20 @@ mod tests {
         assert_eq!(run(Some(2), Some(5)).gaps.forks_skipped, 3);
         assert_eq!(run(Some(5), Some(5)).gaps.forks_skipped, 0);
         assert_eq!(run(None, None).gaps.forks_skipped, 0, "no such count");
+    }
+
+    #[test]
+    fn the_pid_file_stays_for_a_crash_that_the_next_daemon_has_to_say() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_path = dir.path().join("trueroot.pid");
+        let ends = |ring_fatal, crash_unsaid| {
+            fs::write(&pid_path, "1 1\n").unwrap();
+            let ended = end(&pid_path, ring_fatal, crash_unsaid);
+            (ended.is_ok(), pid_path.exists())
+        };
+        assert_eq!(ends(false, false), (true, false), "an ordinary stop");
+        assert_eq!(ends(false, true), (true, true), "a crash that no event has");
+        assert_eq!(ends(true, false), (false, true), "the pipeline died");
+        assert_eq!(ends(true, true), (false, true), "both");
     }
 }

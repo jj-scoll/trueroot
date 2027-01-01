@@ -8,16 +8,22 @@
 //! the watch directories. None of them is the heartbeat thread or the
 //! pipeline writer, and whoever queues a job never waits for any of them.
 //!
+//! Files and directories of ordinary users may never answer, and not even a
+//! kill ends a call that waits. So these threads do not make such calls:
+//! a helper process does ([`files`]), and what it gives no answer about is
+//! counted and reported like any other file without a verdict.
+//!
 //! Only a `clean` answer for bytes that provably did not change is recorded
 //! as clean. Everything else is counted under a [`SkipReason`].
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, File};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
-use std::process::Child;
+use std::process::{self, Child, Command};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -26,12 +32,14 @@ use std::time::{Duration, Instant, SystemTime};
 
 use jiff::Timestamp;
 use sha2::{Digest, Sha256};
-use trueroot_common::{InodeKey, fsid};
+use trueroot_common::InodeKey;
+use trueroot_common::fsid::{Mounts, statx_fd};
 use trueroot_events::{Event, EventId, Rule};
 
 use super::cache::{Cookie, Due, SkipReason, Verdict, VerdictCache, racy_clean};
 use super::dedup::{Dedup, DedupKey, Seen};
-use super::holders::{self, Never};
+use super::files::{self, Entry, Looker};
+use super::holders::{self, KillOutcome, Never};
 use super::kernel::{DenyMap, NoDenyMap};
 use super::opener::{self, MountView, Opened};
 use super::proto::{self, FromWorker, ToWorker, WireResult};
@@ -44,6 +52,8 @@ use super::worker::{self, Hello};
 use super::{outbox, report, sweep};
 use crate::clock::{Clock, RetentionClock, day_of};
 use crate::config::{AvLimits, Config};
+use crate::helper::{self, NoAnswer};
+use crate::procfs::Procfs;
 
 /// How long past the scan deadline the manager waits for a worker's answer
 /// before it kills the worker.
@@ -67,6 +77,14 @@ const HOUSEKEEPING: Duration = Duration::from_secs(1);
 /// to the sweeps: the one at start is too early for the [`RetentionClock`],
 /// and the next can be a week away.
 const PURGE_EVERY: Duration = Duration::from_secs(300);
+/// How long a helper process with nothing to do is kept.
+const HELPER_IDLE: Duration = Duration::from_secs(10);
+/// Once the directories of one owner kept a sweep waiting for this long in all,
+/// each further one has only [`LATE_LIMIT`] to answer.
+const LATE_MAX: Duration = Duration::from_secs(30);
+const LATE_LIMIT: Duration = Duration::from_millis(100);
+/// How long a stop waits for the threads. More than a scan takes by default.
+const STOP_WAIT: Duration = Duration::from_secs(15);
 const CACHE_CAP: usize = 65_536;
 const DEDUP_CAP: usize = 4096;
 /// Most dropped jobs waiting for their `av_skip`; past that they are only
@@ -133,6 +151,8 @@ pub struct SocketLink {
     missing: Vec<String>,
     damaged: Vec<String>,
     next_id: u64,
+    /// Whose file it was given last ([`files::owner_of_file`]).
+    owner: u32,
     /// See [`TEST_CRASH_MARKER`].
     test_crash_marker: bool,
 }
@@ -147,6 +167,7 @@ impl SocketLink {
             missing: Vec::new(),
             damaged: Vec::new(),
             next_id: 1,
+            owner: helper::SCANNER,
             test_crash_marker: false,
         }
     }
@@ -172,6 +193,7 @@ impl WorkerLink for SocketLink {
     fn scan(&mut self, fd: BorrowedFd, size: u64, deadline: Duration) -> LinkResult {
         let id = self.next_id;
         self.next_id += 1;
+        self.owner = files::owner_of_file(fd);
         let mut head = [0u8; TEST_CRASH_MARKER.len()];
         let msg = if self.test_crash_marker
             && fd
@@ -227,9 +249,8 @@ impl WorkerLink for SocketLink {
     }
 
     fn kill(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+        if let Some(child) = self.child.take() {
+            helper::end(child, self.owner);
         }
     }
 }
@@ -240,20 +261,20 @@ impl Drop for SocketLink {
     }
 }
 
-/// Starts `exe scan-worker`, gives it the rule files of the store in
+/// Starts `cmd scan-worker`, gives it the rule files of the store in
 /// `sigs_dir` and waits for it to compile them. A rule file that is gone
 /// or damaged does not stop it ([`WorkerLink::missing`],
 /// [`WorkerLink::damaged`]). `test_crash_marker` is the
 /// daemon's VM-test flag (see [`TEST_CRASH_MARKER`]); false everywhere else.
 pub fn spawn_worker(
-    exe: &Path,
+    cmd: Command,
     uid: u32,
     gid: u32,
     sigs_dir: &Path,
     test_crash_marker: bool,
 ) -> io::Result<Box<dyn WorkerLink + Send>> {
     let rules = open_rules(sigs_dir)?;
-    let (child, sock) = worker::spawn(exe, uid, gid)?;
+    let (child, sock) = worker::spawn(cmd, uid, gid)?;
     // The link owns the child from here, so an error below ends it.
     let mut link = SocketLink::new(
         sock,
@@ -342,8 +363,11 @@ pub struct ScannerSnapshot {
     pub deny_entries: u64,
     pub quarantine_items: u64,
     pub quarantine_bytes: u64,
-    /// Responses that did not finish (`Outcome::failed`).
+    /// Responses that did not finish (`Outcome::failed`), without those of
+    /// `quarantine_unsettled`.
     pub quarantine_failed: u64,
+    /// Those whose search for holders did not settle (`Outcome::unsettled`).
+    pub quarantine_unsettled: u64,
     /// Outbox events the last drain left for the next one.
     pub outbox_pending: u64,
     /// Outbox files set aside since start.
@@ -409,6 +433,8 @@ struct Inner {
     /// The first event of each key `dedup` knows, for its summaries.
     bases: BTreeMap<DedupKey, Event>,
     sweep_wanted: bool,
+    /// The matches that are being responded to: a stop that gives up sends them.
+    responding: BTreeMap<InodeKey, Vec<Event>>,
 }
 
 impl Inner {
@@ -480,6 +506,7 @@ struct Shared {
     store: Option<QuarantineStore>,
     deny_entries: AtomicU64,
     quarantine_failed: AtomicU64,
+    quarantine_unsettled: AtomicU64,
     outbox_dir: PathBuf,
     outbox_pending: AtomicU64,
     outbox_refused: AtomicU64,
@@ -506,6 +533,17 @@ impl Shared {
 
     fn events(&self) -> MutexGuard<'_, Option<SyncSender<Event>>> {
         self.events.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Lets go of the event channel. Of a response that is given up there is at
+    /// least the match.
+    fn let_go(&self) {
+        let open = std::mem::take(&mut self.lock().responding);
+        if let Some(tx) = self.events().take() {
+            for event in open.into_values().flatten() {
+                let _ = tx.try_send(event);
+            }
+        }
     }
 
     /// Sends finished events. Never called with `inner` locked: the channel
@@ -562,6 +600,27 @@ impl Shared {
         g.emit(key, event, now, out);
     }
 
+    /// Counts and reports a file or directory that could not be looked up.
+    fn unseen(&self, path: &Path, reason: SkipReason) {
+        self.counters.count(reason);
+        let mut h = DefaultHasher::new();
+        path.hash(&mut h);
+        // Its key is not known. This one only tells it from the others.
+        let key = InodeKey {
+            dev: 0,
+            ino: h.finish(),
+        };
+        let job = sweep_job(key, path, Priority::Low);
+        let mut out = Vec::new();
+        let mut g = self.lock();
+        g.busy += 1;
+        self.report_skip(&mut g, &job, reason, None, &mut out);
+        drop(g);
+        self.send(out);
+        self.lock().busy -= 1;
+        self.cv.notify_all();
+    }
+
     /// `execs` execs of a file whose verdict is current. When that verdict
     /// is a match, each is a hit on a known-bad file: one `av_hit` per rule
     /// for the first, the rest counted for the summary. The file is not
@@ -615,6 +674,41 @@ impl Shared {
         // As in `finish`: busy until the event is out.
         self.send(out);
         self.lock().busy -= 1;
+        self.cv.notify_all();
+    }
+
+    /// A match in a file that no helper hashed, for `reason`: somebody may keep
+    /// whoever reads it waiting. The hash decides whether the file is allowed,
+    /// so there is only an alert for now, and the file is due again.
+    fn hash_later(&self, p: Prepared, indices: &[u32], reason: SkipReason, by: &Scanner) {
+        self.counters.count(reason);
+        let key = p.job.key;
+        let now = self.clock.now_utc();
+        let mut out = Vec::new();
+        let mut g = self.lock();
+        let tries = g.requeues.entry(key).or_insert(0);
+        *tries = tries.saturating_add(1);
+        let delay = HOUSEKEEPING * 2u32.saturating_pow((*tries).into()).min(STORE_WAIT_MAX);
+        let first = indices.first().and_then(|&i| by.info.rules.get(i as usize));
+        if let Some(meta) = first {
+            let src = g.sources.iter().find(|s| s.name == meta.namespace);
+            let rule = report::rule_of(meta, src);
+            let event = report::match_event(now, &p.job, p.cookie.size, None, rule, by.epoch);
+            // Not the key of the match: the response is still to be reported.
+            let key = DedupKey::Skip {
+                key,
+                cookie: p.cookie,
+                reason,
+            };
+            g.emit(key, event, now, &mut out);
+        }
+        drop(g);
+        self.send(out);
+        let mut g = self.lock();
+        g.busy -= 1;
+        g.delayed.retain(|(_, job)| job.key != key);
+        g.delayed.push((Instant::now() + delay, p.job));
+        drop(g);
         self.cv.notify_all();
     }
 
@@ -678,6 +772,16 @@ impl Shared {
             }
             LinkResult::Match(indices) => {
                 let sha256 = sha256_of(p.fd.as_fd(), p.cookie.size);
+                if let Err(e) = &sha256 {
+                    log::warn!(
+                        "scanner: hashing {}, which matched: {e}",
+                        p.job.path.display()
+                    );
+                    if opener::no_answer(e).is_some() {
+                        return self.hash_later(p, &indices, opener::why_not(e), by);
+                    }
+                }
+                let sha256 = sha256.ok();
                 let mut g = self.lock();
                 g.requeues.remove(&key);
                 self.counters.scanned.fetch_add(1, Ordering::Relaxed);
@@ -696,11 +800,19 @@ impl Shared {
                 // The job stays busy until its events are out, so an idle
                 // scanner has reported everything.
                 let named: Vec<Rule> = rules.iter().map(|(_, r)| r.clone()).collect();
+                let alert = |(_, rule): &(u32, Rule)| {
+                    let (now, hash) = (self.clock.now_utc(), sha256.clone());
+                    report::match_event(now, &p.job, p.cookie.size, hash, rule.clone(), epoch)
+                };
+                self.lock()
+                    .responding
+                    .insert(key, rules.iter().map(alert).collect());
                 let outcome = sha256
                     .as_deref()
                     .and_then(|sha| self.respond(&p, sha, &named, epoch, started));
                 let now = self.clock.now_utc();
                 let mut g = self.lock();
+                g.responding.remove(&key);
                 match outcome {
                     Some(o) if !matches!(o.action, Action::AlertOnly | Action::Allowed) => {
                         let first = rules.first().map(|(i, _)| *i).unwrap_or(0);
@@ -779,13 +891,10 @@ impl Shared {
             .and_then(|c| c.lineage.as_ref())
             .map(|l| l.chain.clone())
             .unwrap_or_default();
-        let own = own_exe(
-            Path::new("/proc/self/exe"),
-            p.job.key,
-            p.fd.as_fd(),
-            &p.cookie,
-            started,
-        );
+        let own = own_exe(p.job.key, p.fd.as_fd(), &p.cookie, started, || {
+            let proc = Procfs::own()?;
+            Ok((proc.open(process::id(), "exe")?, proc.mounts()?))
+        });
         let m = MatchCtx {
             scan_fd: p.fd.as_fd(),
             key: p.job.key,
@@ -811,15 +920,17 @@ impl Shared {
             store,
             allow,
             bad,
-            &mut |key, _| {
-                // This process is the daemon.
-                holders::kill_holders(p.fd.as_fd(), key, &Never::here(None), 5)
-            },
+            &mut |key, _| kill_holders(p.fd.as_fd(), key),
         );
         self.deny_entries.store(deny.len(), Ordering::Relaxed);
         drop(g);
         if o.failed {
-            self.quarantine_failed.fetch_add(1, Ordering::Relaxed);
+            let count = if o.unsettled {
+                &self.quarantine_unsettled
+            } else {
+                &self.quarantine_failed
+            };
+            count.fetch_add(1, Ordering::Relaxed);
         }
         Some(o)
     }
@@ -939,10 +1050,22 @@ impl Shared {
     }
 }
 
-/// The running binary `exe` (`/proc/self/exe`: the inode this process runs,
-/// also after its file was replaced or unlinked), when the scanned file
-/// `key` has its key and its change time and size are those from before
-/// its scan: `fd` is that file, `cookie` its state before the scan and
+/// Kills the processes that hold the file `fd` is open on, as the daemon.
+fn kill_holders(fd: BorrowedFd, key: InodeKey) -> KillOutcome {
+    let kill = |proc: &Path| holders::kill_holders(proc, fd, key, &Never::here(proc, None), 5);
+    Procfs::own()
+        .and_then(|own| own.within(kill))
+        .unwrap_or_else(|e| KillOutcome {
+            undecided: Some(holders::no_search(&e)),
+            ..KillOutcome::default()
+        })
+}
+
+/// The running binary, which `exe` opens (the inode this process runs, also
+/// after its file was replaced or unlinked) with the mount table for its key,
+/// when the scanned file `key` has its key and its change time and size are
+/// those from before its scan: `fd` is that file, `cookie` its state before the
+/// scan and
 /// `started` when the scan began. Call it after hashing `fd`; the caller
 /// compares the hashes. `None`, and so the normal response, in every other
 /// case.
@@ -952,13 +1075,17 @@ impl Shared {
 /// already dirty before the scan: that moves neither value until
 /// writeback. The check on a clean verdict has the same gap.
 pub fn own_exe(
-    exe: &Path,
     key: InodeKey,
     fd: BorrowedFd,
     cookie: &Cookie,
     started: SystemTime,
+    exe: impl FnOnce() -> io::Result<(File, Mounts)>,
 ) -> Option<OwnExe> {
-    let own = fsid::inode_key_for(exe)
+    let (exe, own) = exe()
+        .and_then(|(exe, mounts)| {
+            let own = mounts.key(&statx_fd(exe.as_fd())?)?;
+            Ok((exe, own))
+        })
         .inspect_err(|e| log::warn!("av: resolving the running binary: {e}"))
         .ok()?;
     if own != key {
@@ -973,45 +1100,25 @@ pub fn own_exe(
         log::warn!("av: a file with the running binary's key changed around its scan");
         return None;
     }
-    let sha256 = File::open(exe)
-        .and_then(|f| Ok((f.metadata()?.len(), f)))
-        .ok()
-        .and_then(|(size, f)| sha256_of(f.as_fd(), size));
-    if sha256.is_none() {
-        log::warn!("av: hashing the running binary failed: responding as to any file");
-    }
-    Some(OwnExe {
-        key,
-        sha256: sha256?,
-    })
+    let sha256 = exe
+        .metadata()
+        .and_then(|md| sha256_of(exe.as_fd(), md.len()))
+        .inspect_err(|e| {
+            log::warn!("av: hashing the running binary: {e}; responding as to any file");
+        })
+        .ok()?;
+    Some(OwnExe { key, sha256 })
 }
 
-/// SHA-256 of the first `size` bytes of `fd`, read without moving its
-/// offset. `None` when it cannot be read.
-fn sha256_of(fd: BorrowedFd, size: u64) -> Option<String> {
-    let file = File::from(fd.try_clone_to_owned().ok()?);
+/// SHA-256 of the first `size` bytes of `fd`, see [`files::read`].
+fn sha256_of(fd: BorrowedFd, size: u64) -> io::Result<String> {
     let mut hasher = Sha256::new();
-    let mut buf = vec![0u8; 64 << 10];
-    let mut at = 0;
-    while at < size {
-        let want = buf.len().min((size - at) as usize);
-        match file.read_at(&mut buf[..want], at) {
-            Ok(0) => break,
-            Ok(n) => {
-                hasher.update(&buf[..n]);
-                at += n as u64;
-            }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(_) => return None,
-        }
-    }
-    Some(
-        hasher
-            .finalize()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect(),
-    )
+    files::read(fd, size, &mut |part| {
+        hasher.update(part);
+        Ok(())
+    })?;
+    let hash = hasher.finalize();
+    Ok(hash.iter().map(|b| format!("{b:02x}")).collect())
 }
 
 fn next_backoff(last: Option<Duration>) -> Duration {
@@ -1159,6 +1266,7 @@ enum Step {
 fn opener_thread(sh: &Shared) {
     let mut view = MountView::read().unwrap_or_default();
     let mut view_read = Instant::now();
+    let mut looker = Looker::default();
     // None seen yet: the store was read before this thread ran, and a `sigs`
     // command may have changed it since.
     let mut manifest = None;
@@ -1233,6 +1341,7 @@ fn opener_thread(sh: &Shared) {
         match step {
             Step::Flush => {}
             Step::Housekeep => {
+                looker.end_idle(HELPER_IDLE);
                 // Notes the day, for items stored now, by the CLI too.
                 sh.ages().today();
                 let now = sh.clock.now_utc();
@@ -1264,11 +1373,13 @@ fn opener_thread(sh: &Shared) {
                 }
             }
             Step::Open(job, execs) => {
-                let open = |view: &MountView| match (job.trigger, job.tgid) {
+                let excluded = &sh.excluded;
+                let mut look = |path: &Path, follow: bool| looker.look(path, follow);
+                let mut open = |view: &MountView| match (job.trigger, job.tgid) {
                     (Trigger::Exec, Some(tgid)) => {
-                        opener::open_exec(tgid, job.key, &job.path, view, &sh.excluded)
+                        opener::open_exec(tgid, job.key, &job.path, view, excluded, &mut look)
                     }
-                    _ => opener::open_path(&job.path, Some(job.key), view, &sh.excluded),
+                    _ => opener::open_path(&job.path, Some(job.key), view, excluded, &mut look),
                 };
                 let mut opened = open(&view);
                 // A file on a mount newer than the table cannot be keyed.
@@ -1302,6 +1413,12 @@ fn opener_thread(sh: &Shared) {
                                 Verdict::Failed(SkipReason::Size),
                             );
                             sh.report_skip(&mut g, &job, SkipReason::Size, Some(cookie), &mut out);
+                        } else if files::reads_refused(fd.as_fd()) {
+                            // Several workers did not come back from such files.
+                            g.requeues.remove(&job.key);
+                            let reason = SkipReason::Timeout;
+                            sh.counters.count(reason);
+                            sh.report_skip(&mut g, &job, reason, Some(cookie), &mut out);
                         } else {
                             g.ready.push_back(Prepared {
                                 job,
@@ -1350,10 +1467,72 @@ fn rules_changed(sh: &Shared) -> io::Result<()> {
     Ok(())
 }
 
+fn sweep_job(key: InodeKey, path: &Path, priority: Priority) -> Job {
+    Job {
+        key,
+        path: path.to_owned(),
+        trigger: Trigger::Sweep,
+        priority,
+        tgid: None,
+        context: None,
+    }
+}
+
+/// Queues the files at `paths`, which were known to be bad, before others.
+/// Leaves those that it got no answer about.
+fn requeue_known_bad(sh: &Shared, paths: &mut Vec<PathBuf>) {
+    if paths.is_empty() {
+        return;
+    }
+    let view = match MountView::read() {
+        Ok(view) => view,
+        Err(e) => return log::warn!("scanner: known-bad files: reading the mount table: {e}"),
+    };
+    let mut looker = Looker::default();
+    paths.retain(|path| {
+        if sh.lock().stop {
+            return false;
+        }
+        if view.hang.is_hang(path) {
+            sh.unseen(path, SkipReason::Fs);
+            return false;
+        }
+        let stx = looker.look(path, false).and_then(|fd| statx_fd(fd.as_fd()));
+        let reason = match stx.map(|stx| view.mounts.key(&stx)) {
+            Ok(Ok(key)) => {
+                sh.submit(sweep_job(key, path, Priority::High));
+                return false;
+            }
+            Ok(Err(_)) => SkipReason::Unresolved,
+            Err(e) => opener::why_not(&e),
+        };
+        if reason == SkipReason::Vanished {
+            return false;
+        }
+        sh.unseen(path, reason);
+        true
+    });
+}
+
 /// The sweeper: every file under the watch directories, at start, after a
 /// rule change and every `av_sweep_interval_s`. It also purges expired
-/// quarantine items, before each sweep and every [`PURGE_EVERY`].
+/// quarantine items, before each sweep and every [`PURGE_EVERY`]. Before all
+/// that, once: it queues what was known to be bad, and removes the deny entries
+/// of files that went away while no daemon ran.
 fn sweep_thread(sh: &Shared) {
+    let mut known_bad: Vec<PathBuf> = {
+        let resp = sh.resp();
+        resp.bad.all().iter().map(|i| i.path.clone()).collect()
+    };
+    requeue_known_bad(sh, &mut known_bad);
+    {
+        let mut resp = sh.resp();
+        let gone = resp.deny.collect();
+        if gone > 0 {
+            log::info!("antivirus: {gone} deny entries of files that are gone were removed");
+        }
+        sh.deny_entries.store(resp.deny.len(), Ordering::Relaxed);
+    }
     let homes = trueroot_common::fsid::read_lossy("/etc/passwd")
         .map(|passwd| trueroot_policy::homes_from_passwd(&passwd))
         .unwrap_or_default();
@@ -1382,6 +1561,7 @@ fn sweep_thread(sh: &Shared) {
         drop(g);
         purged = boot();
         sh.purge_expired();
+        requeue_known_bad(sh, &mut known_bad);
         if !sweep {
             continue;
         }
@@ -1393,15 +1573,41 @@ fn sweep_thread(sh: &Shared) {
                 continue;
             }
         };
+        let mut looker = Looker::default();
+        // How long each owner's directories kept this sweep waiting.
+        let mut late: BTreeMap<u32, Duration> = BTreeMap::new();
+        let mut list = |dir: &Path, f: &mut dyn FnMut(Entry)| {
+            if sh.lock().stop {
+                return false;
+            }
+            let owner = files::owner_of(dir);
+            let late = late.entry(owner).or_default();
+            let limit = match *late < LATE_MAX {
+                true => files::LIST_LIMIT,
+                false => LATE_LIMIT,
+            };
+            if let Err(e) = looker.list(owner, dir, limit, f) {
+                if matches!(opener::no_answer(&e), Some(NoAnswer::Late)) {
+                    *late += limit;
+                }
+                match (opener::why_not(&e), e.raw_os_error()) {
+                    // Not there, or no directory (any more).
+                    (_, Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP)) => {}
+                    (SkipReason::Vanished, _) => sh.unseen(dir, SkipReason::IoError),
+                    (reason, _) => sh.unseen(dir, reason),
+                }
+            }
+            true
+        };
         for root in sweep::expand_watch_dirs(&sh.watch_dirs, &homes) {
-            sweep::walk(&root, &sh.excluded, &view.hang, |path, md| {
-                sweep_file(sh, &view, path, md);
+            sweep::walk(&root, &sh.excluded, &view.hang, &mut list, |path, entry| {
+                sweep_file(sh, &view, path, entry);
             });
         }
     }
 }
 
-fn sweep_file(sh: &Shared, view: &MountView, path: &Path, md: &fs::Metadata) {
+fn sweep_file(sh: &Shared, view: &MountView, path: &Path, entry: &Entry) {
     // The sweep yields to everything else: it adds nothing while the
     // backlog is half the queue.
     let mut g = sh.lock();
@@ -1412,22 +1618,19 @@ fn sweep_file(sh: &Shared, view: &MountView, path: &Path, md: &fs::Metadata) {
         return;
     }
     drop(g);
-    let Ok(key) = view.mounts.inode_key_for(path) else {
+    let Some(dev) = view.mounts.dev(entry.mnt_id) else {
         sh.counters.count(SkipReason::Unresolved);
         return;
     };
+    let key = InodeKey {
+        dev,
+        ino: entry.ino,
+    };
     let g = sh.lock();
-    let due = g.cache.due(key, Cookie::of(md), g.generation);
+    let due = g.cache.due(key, entry.cookie, g.generation);
     drop(g);
     if due != Due::No {
-        sh.submit(Job {
-            key,
-            path: path.to_owned(),
-            trigger: Trigger::Sweep,
-            priority: Priority::Low,
-            tgid: None,
-            context: None,
-        });
+        sh.submit(sweep_job(key, path, Priority::Low));
     }
 }
 
@@ -1465,8 +1668,7 @@ impl Manager {
     }
 
     /// [`Self::start`] with the kernel deny table to respond through. At
-    /// start it drains the CLI outbox, then re-queues every known-bad path
-    /// at high priority, before any thread runs.
+    /// start it drains the CLI outbox, before any thread runs.
     pub fn start_with_deny(
         cfg: &Config,
         store: RuleStore,
@@ -1489,8 +1691,8 @@ impl Manager {
             .inspect_err(|e| {
                 log::error!("scanner: quarantine store unavailable; matches only alert: {e}");
             })
+            .map(QuarantineStore::by_helper)
             .ok();
-        let requeue: Vec<PathBuf> = bad.all().iter().map(|i| i.path.clone()).collect();
         let shared = Arc::new(Shared {
             inner: Mutex::new(Inner {
                 stop: false,
@@ -1514,6 +1716,7 @@ impl Manager {
                 dedup: Dedup::new(DEDUP_CAP, limits.dedup_every),
                 bases: BTreeMap::new(),
                 sweep_wanted: false,
+                responding: BTreeMap::new(),
             }),
             cv: Condvar::new(),
             counters: ScannerCounters::default(),
@@ -1530,24 +1733,12 @@ impl Manager {
             resp: Mutex::new(Resp { deny, allow, bad }),
             store: quarantine,
             quarantine_failed: AtomicU64::new(0),
+            quarantine_unsettled: AtomicU64::new(0),
             outbox_dir: cfg.outbox_dir(),
             outbox_pending: AtomicU64::new(0),
             outbox_refused: AtomicU64::new(0),
         });
         shared.drain_outbox();
-        for path in requeue {
-            let Ok(key) = fsid::inode_key_for(&path) else {
-                continue;
-            };
-            shared.submit(Job {
-                key,
-                path,
-                trigger: Trigger::Sweep,
-                priority: Priority::High,
-                tgid: None,
-                context: None,
-            });
-        }
         let mut threads = Vec::new();
         let mut start = |name: String, run: fn(&Shared)| {
             let sh = shared.clone();
@@ -1614,6 +1805,7 @@ impl Manager {
             quarantine_items: 0,
             quarantine_bytes: 0,
             quarantine_failed: self.shared.quarantine_failed.load(Ordering::Relaxed),
+            quarantine_unsettled: self.shared.quarantine_unsettled.load(Ordering::Relaxed),
             outbox_pending: self.shared.outbox_pending.load(Ordering::Relaxed),
             outbox_refused: self.shared.outbox_refused.load(Ordering::Relaxed),
         }
@@ -1634,19 +1826,31 @@ impl Manager {
     pub fn give_up(&self) {
         self.shared.lock().stop = true;
         self.shared.cv.notify_all();
-        *self.shared.events() = None;
+        self.shared.let_go();
     }
 
     /// Stops every thread and worker and lets go of the event channel. A
-    /// worker in the middle of a file is given up to the scan deadline.
+    /// worker in the middle of a file is given up to the scan deadline, but no
+    /// thread more than [`STOP_WAIT`]: one that takes longer is not waited for,
+    /// and ends with this process.
     pub fn shutdown(self) {
         self.shared.lock().stop = true;
         self.shared.cv.notify_all();
+        let until = Instant::now() + STOP_WAIT;
         for t in self.threads {
-            if t.join().is_err() {
+            while !t.is_finished() && Instant::now() < until {
+                thread::sleep(Duration::from_millis(10));
+            }
+            if !t.is_finished() {
+                let name = t.thread().name().unwrap_or("a thread");
+                log::error!("scanner: {name} does not end; not waiting for it");
+            } else if t.join().is_err() {
                 log::error!("a scanner thread panicked");
             }
         }
-        *self.shared.events() = None;
+        self.shared.let_go();
     }
 }
+
+#[cfg(test)]
+mod retry_tests;

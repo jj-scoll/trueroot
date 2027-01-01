@@ -362,17 +362,19 @@ reported.
     One that had not can leave the process without the inherited tags, or
     leave only the copy that the network programs read without them, until its
     next exec.
-- **Without a procfs of its own the daemon reads `/proc`,** where root can
-  mount something over a process's directory. A process that cannot be read
-  is counted; one whose files are replaced by plausible ones is not. The use
-  of `/proc` is itself reported as a gap.
+- **Without a procfs of its own the daemon reads `/proc`,** where root can mount
+  something over a process's directory. A process that cannot be read is
+  counted; one whose files are replaced by plausible ones is not. The use of
+  `/proc` is itself reported as a gap. The thread that decodes events does not
+  read it (see "Another user of the host can hold up a start of the daemon").
 
 ## Handoff (reserved, audit only)
 
 - **`HANDOFF` is never set.** The tag, its policy spelling, its
   `tag_origin` kind (`handoff`) and the shipped rules exist
   (`<class>.handoff` on ten `cred.*` and six `persist.*` classes,
-  `audit.canary.handoff` and `handoff-egress`), but no kernel
+  `kernel.helper.handoff`, `kernel.mac.handoff`, `audit.canary.handoff`
+  and `handoff-egress`), but no kernel
   program sets the bit: that needs the Phase 3 taint programs
   (`taint_bprm` and inode storage, design
   `docs/superpowers/specs/2026-12-09-phase3-trust-handoff-design.md` §12
@@ -834,9 +836,11 @@ lines (`lineage.burst`). It never denies.
   program than the one the process, or the parent it was forked from, was
   started as, nor when the sensor has no record of that. The limits:
   - Not marked: code from files only root can write, code that is not mapped
-    from a file (what an interpreter reads, for one), code a process had
-    mapped before the sensor first saw it, and code it maps while no program of
-    the sensor is attached. A process from before the sensor first saw it is
+    from a file (what an interpreter reads, for one, or memory without a file
+    that is made executable), a file mapped as data, read-only or shared, and
+    made executable later (`mprotect`), code a process had mapped before the
+    sensor first saw it, and code it maps while no program of the sensor is
+    attached. A process from before the sensor first saw it is
     given a record when the daemon starts: the program it runs then stands for
     the one it was started as. If it runs that same program again while no
     program of the sensor is attached, the record still counts. None is
@@ -1046,27 +1050,69 @@ lines (`lineage.burst`). It never denies.
     cover, or that another rule already names, audits nothing. It never
     refuses the policy: `policy check` prints a warning and
     `policy.last_error` names the entry.
-- **The time to load a policy grows with the files on the host, without a
-  bound.** Every directory that a wildcard or a directory entry of the
-  policy leads to is read to its end, and most of what matches is looked up
-  on disk.
-  - The daemon keeps its heartbeat while it loads a policy, so over a
-    restart the policy already in force stays so. After a reboot none is in
-    force until the load ends, however long that takes: nothing is denied
-    or recorded by it. A first load that has not ended after 90 seconds is an
-    error in the log, repeated every minute. Nothing ends a load that hangs,
-    and the watchdog does not report it, as the heartbeat goes on.
-  - A local user can hold up a load for as long as they want to. On a daemon
-    that is up, the policy in force stays so meanwhile, and the heartbeat goes
-    on. No other policy is taken, the tag catalogue and the DNS resolvers are
-    not refreshed, and `trueroot status` does not name the wait. When it is the
-    first load after a reboot, no policy is in force until it ends. A restart
-    or an upgrade during such a load can leave a time without enforcement.
+- **The time to load a policy grows with the files on the host, up to a
+  limit.** Every directory that a wildcard or a directory entry of the
+  policy leads to is read, and most of what matches is looked up on disk. A
+  process of its own does that, and what has not answered in time is left out.
+  - The first load of a daemon takes 35 seconds at most: 10 for all that is in
+    no home, 4 for each home, and up to 16 for all homes. A later one takes
+    minutes at most, beside the policy in force. The daemon keeps its heartbeat
+    while it loads, so over a restart the policy already in force stays so.
+    After a reboot none is in force until the load ends: nothing is denied or
+    recorded by it.
+  - **What did not answer in time is not guarded as the policy has it, and
+    `status` says so.** A slow disk can be the reason, and so can another user
+    of the host. `policy.last_error` and the journal name the class and the
+    first such directory, and `trueroot status` exits 1. What the last load of
+    the same boot guarded there still is, if the class still names it. A file
+    that an entry names without a wildcard is guarded by its name, but only if
+    its own directory could be looked up in time (see below). Any other file
+    there is not guarded: one that is new, and after a reboot each one that only
+    a wildcard finds. An exception (`except_openers`, `parent_allow`) for a
+    program there does not hold, so more is refused than the policy says. The
+    daemon asks again once something there answers, but not sooner than 10
+    seconds after its last try. That grows with each try, up to 10 minutes.
+  - What stays guarded in this way is known by its inode. When such a file was
+    deleted meanwhile, another one can have its number, and is guarded in its
+    place until the directory answers. The daemon reads what was guarded from
+    `policy/watched-files.json` in the state directory. When it cannot write
+    that file, on a full disk for example, it deletes the old one, logs a
+    warning, and the next load guards no more in a directory that does not
+    answer than one after a reboot: make room, and apply the policy again.
+  - **A file that the policy names in full can be without a guard too, also in a
+    directory that does answer.** The directories of a policy share the time of
+    a load. Those that do not answer can use it up before the directory of that
+    file is looked up. This concerns a file that no load of this boot has
+    guarded yet, so above all the first load after a reboot. It lasts until a
+    load gets through. `policy.last_error` then names `/` or a home as what did
+    not answer. End what keeps the directories from answering; the daemon then
+    loads the policy again by itself, or at once with `trueroot policy apply
+    <file>`.
+  - The 35 seconds are for the load alone. Before it the daemon looks up the
+    tag catalogue, for 10 seconds at most, and the processes that run, for
+    about 5. systemd and the install script look files up themselves, and can
+    wait for a directory longer than that. The daemon reads its configuration,
+    the policy file and the users of the host without a limit: a first load
+    that has not ended after 90 seconds for that is an error in the log,
+    repeated every minute. The id of the host is read without one at the start,
+    too. Where the daemon can start no process with a `/proc` of its own, there
+    is no limit either, and the journal has a warning.
+  - As root, `policy check` and `policy apply` look at the files of the host
+    for no longer than a first load does, and name what did not answer in a
+    warning. As another user they have no limit, nor has `trueroot plan`. The
+    install script gives the `policy check` of the installed version 60
+    seconds, and goes on without its answer.
   - The install script waits 60 seconds for a healthy daemon after an
-    upgrade, and the NixOS module waits 30 seconds for the daemon before it
-    applies a changed policy. A load that takes longer can make the script
-    put the earlier version back, or the module report that the policy was
-    not applied.
+    upgrade. A start that takes longer, for example because directories do not
+    answer, makes it put the earlier version back, although nothing is wrong
+    with the new one. Run the script again once they answer.
+  - The NixOS module waits 30 seconds for the daemon before it applies a
+    changed policy. A first load that takes the whole 35 seconds can make the
+    module report that the policy was not applied.
+  - `trueroot policy apply` waits 15 seconds for the daemon to load the policy.
+    A load that takes longer goes on: the command says that the policy is still
+    being applied and exits 1, the policy before it stays in force until then,
+    and `trueroot status` shows the outcome.
   - The memory does not grow with the files. Of what a wildcard finds in a
     home, and of the files a class excludes there, no more is held than the
     map has rows, for each home and class; the rest is counted. It still
@@ -1363,7 +1409,8 @@ have denied".
   exists after it, is not watched until then, and what opens it leaves no
   record.
   Three kinds of files need no new apply: one written in place, one below a
-  directory that the class names, at most four directories down, and one
+  directory that the class names, with at most three directories between
+  the two (for `dir/**`, `dir/a/b/c/file` but not `dir/a/b/c/d/file`), and one
   named without a wildcard that did not exist at the apply. A `dir/**` made
   inside another `dir/**` reaches further down than the outer one, so it
   needs an apply, and `plan` names the directory.
@@ -1395,7 +1442,10 @@ have denied".
   and can exit 0: list the mount point or the target in the class as well.
 - **A directory that a wildcard searches and that cannot be read** (root is
   kept out of some FUSE and NFS mounts) is left out of the class. The daemon
-  does not report it; `plan` names it and exits 1.
+  does not report it, other than one that does not answer in time; `plan` names
+  it and exits 1. One case it does not see: a directory that `**` finds, that can
+  be listed but not searched, and whose files the pattern names without a
+  wildcard (`**/sub/key`).
 - **The list does not show everything.** Not detected: a file that came and
   went between two applies; one that did not fit the kernel map and is gone
   since; one that was replaced twice, the second time by
@@ -1405,8 +1455,9 @@ have denied".
   the daemon started after it; an
   `except_openers` name that resolved to another program.
 - **Over a reboot files are compared by inode number only**, as device
-  numbers can change. Where two watched files on two file systems have the
-  same number, `plan` can name one that did not change, or miss one that did.
+  numbers can change. Where two files on two file systems have the same
+  number, `plan` can name one that did not change, or miss one that did, also
+  when one of the two is excluded.
 - **Records from before `lineage.opener` have no opener.** They are
   evaluated as "not one of the rule's exceptions"; where an exception could
   change the answer the row says so, shows what today's file at
@@ -1494,8 +1545,15 @@ have denied".
   started again and counts all of it as new. A restart with every counter
   that starts again at 0 before and after looks like no restart if the
   reports leave no gap. What the old daemon lost after its last
-  report is not in any report, and events still in its queues when it
-  crashed (up to 10 000 alerts) are lost without a count.
+  report is not in any report.
+- **A crash makes the window incomplete, when a report has it.** Events still
+  in the daemon's queues when it crashed (up to 10 000 alerts) are lost
+  without a count. The first report of the next daemon then has `after_crash`,
+  and `plan` exits 1, also when nothing was lost. Which crashes no
+  report has: "What a daemon loses when it crashes" under
+  [Ring-buffer loss detection](#ring-buffer-loss-detection-edr-item-4). A daemon
+  from before `after_crash` never writes it, and right after a crash the next one
+  has not written its first report yet.
 - **A daemon restart or upgrade raises `scratch_miss`.** The old hooks stay
   attached until the new ones are, so for a few seconds two exec programs
   run for each exec and share one map entry. The first one uses it up and
@@ -1504,8 +1562,8 @@ have denied".
   61 at one upgrade, by 18 to 20 at most earlier restarts, and never
   between restarts. A window with such a restart in it therefore reads as
   incomplete. A start after a reboot has no old hooks and added none.
-- **`dir_walk_truncated` is not counted.** A file more than
-  `DIR_WALK_DEPTH` directories below a class's directory is in no class,
+- **`dir_walk_truncated` is not counted.** A file with `DIR_WALK_DEPTH` (4)
+  or more directories between it and a class's directory is in no class,
   for the kernel that denies as much as for the one that records, and the
   counter rises on every open that deep on the host. Such a file is never
   in the record and never denied.
@@ -1529,18 +1587,28 @@ have denied".
 
 ## Self-protection
 
+A rare gap remains through which an agent with administrator rights could stop
+trueroot.
+
 - **What the daemon starts is protected as its child.** A tagged lineage is
-  refused signals, ptrace and the guarded `/proc` files of a scan worker or a
-  helper as it is for the daemon, and the record says `daemon pid` with the pid
-  of that process. Two things are not covered:
+  refused signals, resource limits, ptrace and the guarded `/proc` files of a
+  scan worker or a helper as it is for the daemon, and everyone the signals the
+  kernel sends for a file. The record says `daemon pid` with the pid of that process. Two things
+  are not covered:
   - One that an earlier daemon left behind. Its parent is another process now,
     and nobody reads its answers.
-  - Some ways to stop or end a scan worker or a helper. They are neither
-    refused nor recorded, and cannot change an answer. But a scan worker that
-    is stopped for `av_scan_timeout_s`, or ended twice on the same file, leaves
-    that file without a verdict: it is counted, an `av_skip` event is sent, and
-    the file is not tried again until it or the rules change or the daemon
-    starts again.
+  - One more way to stop a scan worker or a helper, or to end it. It is not
+    refused, and recorded only when a tagged lineage takes it, not in every
+    case. It cannot change an answer. But a scan worker that is stopped for
+    `av_scan_timeout_s`, or ended twice on the same file, leaves that file
+    without a verdict: it is counted, an `av_skip` event is sent, and the file
+    is not tried again until it or the rules change or the daemon starts again.
+
+- **A daemon started by hand from an agent is not a working one while
+  enforcement is on.** It has the agent's tags, so at T2 its own programs refuse
+  it its own files. It goes on running, but writes no `status.json`, opens no
+  event store and starts no canary (one VM run, on fedora). Start the daemon with
+  `systemctl start trueroot`: then systemd starts it, and it has no tag.
 
 - **Freezing the daemon is reported and undone, not prevented.** Untagged
   root can SIGSTOP the daemon or freeze its cgroup. Until the watchdog's next
@@ -1576,39 +1644,90 @@ have denied".
   `status.json` and in a coverage event, which is `degraded`, and `trueroot
   status` exits 1. When `status.json` itself is not written for 10 s, `trueroot
   status` begins with `NOT CURRENT` and exits 1 (`"current": false` with
-  `--json`). A main loop that hangs still ends the heartbeat. The decoder and
+  `--json`). A main loop that hangs still ends the heartbeat. So does a start
+  that hangs before it, 90 s after the last step it finished, so enforcement
+  ends that much later than `heartbeat_timeout_s`. The first policy load has no
+  such limit: it beats however long it takes, normally 35 seconds at most (see
+  "The time to load a policy grows with the files on the host"). The decoder and
   the threads for responses, the catalogue, file integrity and hook sites are
-  not watched: `stuck` does not name them. A stop waits for each of these
-  threads, for the flow drain and for the scanner without a limit, so one of
-  them that hangs holds up the stop (from the code, not tested).
+  not watched: `stuck` does not name them. A stop waits 10 seconds at most for
+  file integrity, which is a process of its own, and then ends it. It waits for
+  the decoder until 30 seconds after it began, and 5 seconds at least. Then it
+  goes on without it (`stop_while_the_decoder_hangs`): the journal names the
+  thread, the event store and the feeds write what they have, and what the
+  decoder had not taken is lost. The journal has the number of records and
+  alerts that found no room in the decoder's queue, but not of the 4,096 at
+  most that were in it. The flow drain and a response that hangs are not waited
+  for any longer than that. For the scanner it waits 15 seconds at most. The
+  threads for the catalogue and hook sites are waited for without a limit, so
+  one of them that hangs holds up the stop (from the code, not tested). No limit
+  helps when a thread waits where `SIGKILL` does not end it: the process, and
+  its lock, stay until that wait is over. What the thread for the catalogue asks
+  of the homes, of the policy's directories and of the resolver file has a limit.
+  A stop ends a load of the policy, but not a refresh of the catalogue that has
+  begun: that takes 10 seconds at most.
+- **A stop can cut off the response to a match.** After 15 s it does not wait for
+  the scanner any longer. If the response has not ended by then, there is no
+  `av_quarantine` event for it, only an `av_match`, though the file may already
+  be in the quarantine and gone from its place (seen in a test). `trueroot
+  quarantine list` shows it, and the journal has `does not end; not waiting for
+  it`. By the limits in the code the two searches of a response take about 16 s
+  at most, and a large file on a slow disk comes on top.
 
-- **Another user of the host can hold up the daemon's records, and a stop or a
-  start of the daemon.**
-  - A daemon that runs, and neither stops nor starts meanwhile, goes on with its
-    heartbeat and every deny. Measured on Fedora and AlmaLinux 9 for 65 s. But
-    after about 30 s it may deliver nothing that the kernel reports (processes,
-    files, denies), also on an idle host, and then no alert comes from it (from
-    the code, not tested). The canary reports it with `canary_missing`, up to
-    55 s later with the default `canary_interval_s` (the time is from the code;
-    the report itself was seen on Fedora). On a busy host the canary's rounds
-    can be `late` instead: coverage is `degraded` with a growing
-    `pipeline.queue_drops`, and `trueroot status` exits 1 after ten such rounds
-    (from the code, not tested).
-  - A stop, and so a restart or an upgrade, can take longer than
-    `TimeoutStopSec=` (from the code, not tested), and a start can wait before
-    its first heartbeat. `heartbeat_timeout_s` (30 s) after the last heartbeat
-    nothing is enforced until the new daemon is up. Measured on Fedora and
-    AlmaLinux 9 with a start that waited 70 s: a protected file was refused at
-    25 s and could be read at 35 s, 45 s and 60 s. Afterwards the start went on
-    by itself.
-  - What says so: during a start, `trueroot status` says `not running` and exits
-    with 3. A watchdog pass logs `daemon stalled` when a new daemon is there and
-    the last heartbeat is too old, but the passes can be held up too. During a
-    stop that waits, `trueroot status` says `NOT CURRENT` and exits with 1 (from
-    the code, not tested). `trueroot status` itself can wait.
-  - What to do: end the processes of the user who does it, or restart the host.
-    If that waits too, reset the host (not tested). Restart and upgrade while no
-    user you do not trust runs anything on the host.
+- **Another user of the host can hold up a start of the daemon.**
+  - A daemon that runs is not held up. Measured on Fedora and AlmaLinux 9 for
+    65 s, once with `av_enabled` and once without, `fim_enabled` off both times:
+    no beat was older than 1 s in samples 10 s apart, a protected file was
+    refused at 5 s, 45 s and 65 s, the events of programs that a user started at
+    those times came, and no tamper was raised. A stop gets through as well:
+    0.2 s to 0.3 s in the same measurement. The thread that checks the hook
+    sites can be an exception (from the code, not tested).
+  - A daemon whose program has begun to run gets through its start. Measured on
+    Fedora, AlmaLinux 9 and Ubuntu 26.04 for 70 s, with `av_enabled` and
+    `fim_enabled` off, for a daemon started by hand: no beat was older than 1.5 s
+    in samples a second apart, a protected file was refused at 5, 15, 25, 35, 45
+    and 60 s, and the daemon had attached what the one before it had. With both
+    on, on Fedora, AlmaLinux 9 and Debian 12: the old daemon ended, no beat was
+    older than 4 s, the file was refused at the same times, and a program that
+    was started at the end was scanned.
+  - But systemd has to start that program (after a crash, after a stop, with
+    `systemctl restart`), and this can wait before the program runs. No change of
+    the daemon can repair that. Measured on Fedora, AlmaLinux 9 and Ubuntu 26.04
+    for 70 s with the shipped unit: no heartbeat for 69 s, and a protected file
+    was refused at 25 s and could be read at 35 s, 45 s and 60 s. Afterwards the
+    start went on by itself.
+  - `systemctl` can wait there as well. On Fedora it then ended with an error
+    and systemd had not been asked: the old daemon went on and enforced.
+  - All this needs a kernel that gives the daemon a procfs of its own. Where it
+    is refused, the journal has `no procfs of its own` at the start. Then every
+    start can wait before its first heartbeat, and a stop can with `av_enabled`
+    or `fim_enabled`, whatever `TimeoutStopSec=` says. The heartbeat goes on for
+    at most 90 s of a stop, and `heartbeat_timeout_s` (30 s) after its end
+    nothing is enforced. The old daemon keeps its lock, so no new one can start.
+    A daemon that runs does without some lookups there: the event of a program
+    that was started by a relative path keeps that path
+    (`lineage.path_relative`), no parent is confirmed
+    (`pipeline.parents_unchecked`), and a process whose exit record was lost
+    stays in the table until it has to go. A Sigma rule that goes by the
+    directory in `Image` or `ParentImage` can miss a program started like that:
+    look for events with `lineage.path_relative` on such a host. The tag
+    catalogue is not applied
+    (`catalogue not applied` in the journal): what an earlier daemon applied
+    since the boot stays, and without one nothing is tagged. All of this is from
+    the code; only what the events say and that a start waits is tested, and not
+    in a VM.
+  - What says so: while no daemon runs, and during a start that waits, `trueroot
+    status` says `not running` and exits with 3. A watchdog pass logs `daemon
+    stalled` when a new daemon is there and the last heartbeat is too old, and
+    nothing while that daemon still beats (measured with passes started by
+    hand). But systemd starts the passes: while systemd itself waits there are
+    none, and nothing is logged (from the code, not tested). During a stop that
+    waits, `status.json` is not written, and `trueroot status` says `NOT CURRENT`
+    and exits with 1 (from the code, not tested). `trueroot status` itself can
+    wait (measured: no answer within 10 s).
+  - What to do: end the processes of the user who does it, or reboot. That can
+    wait too; then reset the host (not tested). Restart and upgrade while no user
+    you do not trust runs anything on the host.
 
 - **Only root can list the daemon's directories**: `/run/trueroot`,
   `/var/lib/trueroot` with `policy`, `av` and `sigs`, `/var/log/trueroot`, and
@@ -1628,7 +1747,7 @@ have denied".
   neither systemd nor the watchdog sent
   (`selfprot_untagged_recorded`). The action goes ahead whatever
   `enforce_enabled` says. The one refusal is a signal the kernel would send
-  the daemon for a file (next item). The limits:
+  the daemon, or a process it started, for a file (next item). The limits:
   - It is an indicator, and it says what was asked for, not that it worked:
     the kernel can still refuse the load. Some kernels (6.8 and 7.0, by
     their source) ask the `bpf` hook before they check privileges, so an
@@ -1691,18 +1810,37 @@ have denied".
     record is left by its write to `cgroup.kill` or `cgroup.freeze` of the
     daemon's cgroup, neither of which passes the signal hook (read in the
     kernel source at 5.14, 6.8 and 7.0; not tested), by a ptrace of the
-    daemon, by opening its maps, programs or links, or by unmounting the
-    bpffs that holds its pins. The watchdog and the tamper check may still
+    daemon, by a resource limit set on it, by opening its maps, programs or
+    links, or by unmounting the bpffs that holds its pins. The watchdog and the tamper check may still
     report the effect (a daemon that is dead, traced or hung, a missing
     link pin), but not who caused it.
 
 - **Signals the kernel sends for a file are refused to everyone.** A process
   can have the kernel signal another one when a file becomes ready
-  (`F_SETOWN`, `F_SETSIG`, `O_ASYNC`). The daemon uses none of that, so at T2
-  every such signal to it is refused (`file_send_sigiotask`). The record
+  (`F_SETOWN`, `F_SETSIG`, `O_ASYNC`). The daemon, its scan workers and its
+  helpers use none of that, so at T2 every such signal to one of them is
+  refused (`file_send_sigiotask`). The record
   names the process that was running when the file became ready: a kernel
   worker for a terminal, any process at all for a device interrupt. It need
-  not be the one that set this up.
+  not be the one that set this up. Processes outside every guarded lineage are
+  not told apart when repeats are counted: for each target and signal the first
+  is recorded, and within 10 s of its record those of all such processes are
+  only counted (`suppressed` in the next record).
+
+- **Resource limits are guarded, speed is not.** At T2 a tagged lineage
+  cannot set a resource limit (`prlimit`) on the daemon, a scan worker or a
+  helper, whichever limit it is and in either direction (`task_setrlimit`). The
+  daemon and its workers still set their own. The limits:
+  - The daemon starts with the limits that systemd gives it. The unit names
+    none, and trueroot does not watch those of systemd. `Limit...=` lines in a
+    drop-in for the unit fix the daemon's own (from the code and systemd's
+    manual, not tried).
+  - A tagged root can still slow these processes down. That is neither refused
+    nor recorded. The watchdog sees a daemon whose heartbeat stops, not one that
+    is only slow.
+  - Untagged root may set any limit, and that is not recorded (above).
+  - A kernel without the hook loses this guard and no other. The hook is then
+    listed in `hooks_failed`, and coverage reads `degraded`.
 
 - **The daemon's cgroup is guarded on cgroup v2 only.** At T2 a tagged
   lineage cannot open for writing any control file of the daemon's cgroup or
@@ -1725,7 +1863,9 @@ have denied".
   - The check is made when a file is opened. A descriptor opened before the
     daemon started, or before it was moved into that cgroup, still writes.
   - A move of the daemon is recorded, not refused: the kernel's hook for it
-    comes after the fact. The guard follows the daemon to the new cgroup. A
+    comes after the fact. To refuse it, trueroot would have to refuse a tagged
+    lineage every open of a `cgroup.procs` for writing, which container tools
+    need. The guard follows the daemon to the new cgroup. A
     move of a single thread is recorded too.
   - A kernel without `super_block.s_magic` or `kernfs_node.id` in its BTF
     loses this guard and no other. If only the `cgroup_attach_task`
@@ -1742,29 +1882,138 @@ have denied".
   2.5 days on one host, not on a soak of a week or on servers of several
   kinds.
 
+- **The daemon's program stays in memory, about 16 MiB that a host cannot take
+  back.** Before the kernel ends a process of a unit at its memory cap it takes
+  back the unit's page cache, and the program file is part of that. A daemon
+  that has to read its own code again and again stands still, and past
+  `heartbeat_timeout_s` nothing is enforced until the next one beats. So the
+  daemon locks what the file has in memory and it cannot write, each page from
+  its first use on: about 16 MiB when it was ready and a minute later, on
+  AlmaLinux 9 and Debian 13, and never more than 37.5
+  (`program_stays_in_memory`). The kill then came within 0.5 s of the cap in all
+  24 rounds, three on each of eight systems (`kill_at_the_cap_comes_at_once`).
+  What the daemon had read last is lost all the same ("What a daemon loses when
+  it crashes").
+  - So when the daemon reaches the cap, the kernel ends it at once, systemd
+    starts the next one, and the policy stays in force. Tried with a policy in
+    force, on AlmaLinux 9 and Ubuntu 26.04, with `trueroot-watchdog.timer` on
+    and off in turn: in 30 rounds the oldest heartbeat was 1.6 s, and a process
+    that the policy refuses could open its file in none of 390 tries. NixOS, and
+    a host with less than 1 GiB of memory, were not tried.
+  - That is without swap. With swap the kernel first writes the daemon's data
+    there: the kill came 1.5 to 1.6 s after the cap on AlmaLinux 9 with a swap
+    file of 1.5 GB, and 9.5 to 12.4 s after it on Fedora with its own swap in
+    compressed memory. The daemon went on beating every second until then.
+  - **A unit with a lower `MemoryMax=` of its own needs more room to start**: in
+    test VMs with 4 CPUs and no swap 144 MiB were enough, more CPUs need more.
+    With 128 and 136 MiB on Ubuntu 26.04 the daemon started without the lock
+    within 4 s; with it the kernel ended all eight starts, so such a unit never
+    gets a daemon that runs. On AlmaLinux 9 it ended four of six at 96 to 104
+    MiB. The shipped unit allows 1 GiB.
+  - Where the kernel refuses the lock (a unit with neither `CAP_IPC_LOCK` nor
+    `CAP_SYS_RESOURCE` and too low a `LimitMEMLOCK=`, or a seccomp filter that
+    answers with an error) the daemon starts all the same. One line of its
+    journal says `the program is not locked in memory`, and `trueroot status`
+    does not. The standstill is then possible, as it was in 0.1.0-rc.5, which
+    has no lock. With `trueroot-watchdog.timer` stopped, that release stood
+    still for 63 to 109 s on AlmaLinux 9, in each of seven rounds, and from
+    about 30 s on nothing was enforced until the next daemon was up. A daemon
+    with two scan workers and no lock stood still there for more than 140 s.
+    With the timer running, as the installer sets it up, it was at most 9.4 s on
+    AlmaLinux 9 and 4.7 s on Ubuntu 26.04, and enforcement went on: a pass of
+    the watchdog ends the standstill. On Ubuntu 24.04, Fedora, Debian 12 and
+    Debian 13 none was seen, but for up to 2.0 s on Fedora with two scan
+    workers, and on Amazon Linux 2023 none in the one round that was run.
+  - Programs that start and accesses that are refused during such a standstill
+    can be missing from the events, and no counter says so. With the timer
+    running it was often nearly all of them on AlmaLinux 9, and at most 16 of
+    110 programs on Ubuntu 26.04.
+  - Leave `trueroot-watchdog.timer` running, with the lock too: `systemctl
+    is-active trueroot-watchdog.timer` must say `active`. Its passes are what
+    keeps such a standstill short where the lock is refused.
+  - A `SystemCallFilter=` of your own that does not allow `mlock2` and sets no
+    `SystemCallErrorNumber=` ends the daemon at every start, before it says
+    anything. The shipped unit has no filter. An allow list with
+    `@system-service` lets `mlock2` through.
+  - Nothing else is locked: not the daemon's data, which can go to swap, and
+    not its scan workers, which run the same file.
+
 - **A host that runs out of memory** loses other processes first. The unit
   sets `OOMScoreAdjust=-999`, and `MemoryMin=256M` on the unit and on its
   slice, `trueroot.slice`, keeps the kernel from taking that much back from
   it. Measured once each on Ubuntu 26.04 and Fedora, in VMs with 4 GB, with
   the memory full for 180 s: a daemon that was already
   running, with 82 to 123 MB in its unit, was not killed, and its oldest
-  heartbeat was 1.0 s and 4.7 s. Enforcement can still stop:
-  - **A daemon that dies while the memory is full can stay away for more than
-    30 s** (`heartbeat_timeout_s`). From then on nothing is enforced until the
-    next one beats; the watchdog and `trueroot status` say so. If the watchdog
-    has removed the links of the dead one, the policy refuses nothing for
-    longer: until the next one has attached the programs that refuse, after
-    its first beat and the seeding. The daemon was killed with SIGKILL and
-    the memory kept full for 180 s after it, in three rounds on each system.
-    Enforcement stopped in four of the six, and protected files could be
-    opened. The oldest heartbeat was 113 s, 132 s and 36 s on Ubuntu 26.04 and
-    126 s on Fedora. In the other two rounds, on Fedora, it was 27 s and 5 s,
-    and every try was refused. The machine that ran the VMs was busy, most of
-    all for Ubuntu, which can have made the times longer; this was not repeated
-    on a quiet one. A crash can end the daemon, and so can the unit reaching
-    its own `MemoryMax=` (also while the host has memory left), the watchdog
-    after about 5 minutes without a heartbeat, or one of the programs and
-    settings named below.
+  heartbeat was 1.0 s and 4.7 s. Measured again on Ubuntu 26.04, alone on a
+  quiet machine, it was 4.3 s, and 9.7 s with 360 MB of page cache beside the
+  daemon. In those last 180 s the watchdog, which runs every 10 s otherwise,
+  finished two passes, and two more ended at its limit of 30 s. Enforcement
+  can still stop:
+  - **A daemon that dies while the memory is full can stay away for more than 30
+    s** (`heartbeat_timeout_s`), above all if systemd has no memory of its own
+    (below). From then on nothing is enforced until the next one beats: a
+    process that the policy refuses can open its file. If the watchdog has
+    removed the links of the dead one, the policy refuses nothing for longer:
+    until the next one has attached the programs that refuse, after its first
+    beat and the seeding. A crash can end the daemon, and so can the unit
+    reaching its own `MemoryMax=` (also while the host has memory left), the
+    watchdog after about 5 minutes without a heartbeat, or one of the programs
+    and settings named below.
+    - **With memory kept for systemd the next daemon was there in time.**
+      `install.sh` writes a drop-in for PID 1 with `MemoryMin=64M` ([Memory for
+      systemd](usage.md#memory-for-systemd)). With it the next heartbeat came
+      1.9 to 7.4 s after the kill on Fedora and 1.3 to 5.0 s on Ubuntu 26.04, in
+      eight rounds each, four of them after a reboot with the file, and 1.0 to
+      1.4 s on AlmaLinux 9 and Debian 12, in four rounds each. The memory stayed
+      full for 90 s after each kill, and the agent could not open the file.
+      These were first crashes: from the seventh on, systemd 254 or later waits
+      14 s longer ("The restart delay does not shrink again by itself", below).
+    - If systemd itself needs much more than 64 MB, that helps less. With about
+      8400 loaded units it used 118 to 122 MB, and the next heartbeat came after
+      9.4 to 20.9 s on Fedora and 1.1 to 6.7 s on Ubuntu 26.04 (four rounds
+      each). With a longer restart delay on top that can be more than 30 s.
+    - **Without that file enforcement came back on Fedora only when there was
+      memory again.** So it is with rc.5, and where the host switched the
+      setting off. The memory was full for 130 s, and the daemon was killed 10
+      to 16 s after that began. In all ten rounds the next heartbeat came when
+      the memory was free again, 115 to 121 s after the kill. That is the length
+      of the test and not of the outage: no upper bound was seen.
+    - Without it on Ubuntu 26.04 the next heartbeat came within 19 s in eight of
+      ten rounds. In one it came after 24 to 38 s, and the file could not be
+      opened in any of 328 tries. In one it came after 120 s, when there was
+      memory again: the next daemon had been there after 39 s and stood still,
+      and the file could be opened in 332 of 483 tries.
+    - In an earlier series, also without it, the memory stayed full for 180 s
+      after the kill, nine rounds on each system. Enforcement stopped in all
+      nine on Fedora and in two of nine on Ubuntu 26.04, and the oldest
+      heartbeat was 183 s and 181 s.
+    - How it was measured: in VMs with 4 GB, two side by side on a machine that
+      did nothing else, with all the memory held by another program. The test
+      ended the daemon with SIGKILL; it was not the kernel that chose it. In the
+      rounds without the file the daemon was one from before its program was
+      locked in memory (above). The test had to wait for memory too, in the
+      first of these series for up to 16 s at a time, so a single time can be
+      wrong by that much. Without the file no other system was tried, and with
+      it none of the other four. More memory and a kill by the kernel were not
+      tried.
+    - A shorter delay before the restart does not help: with `RestartSec=100ms`
+      in place of 1 s the next heartbeat came within 30 s in none of ten rounds
+      on Fedora and in nine of ten on Ubuntu 26.04.
+  - **Do not count on a warning while the memory stays full.** The watchdog and
+    `trueroot status` need memory too. In our tests they mostly answered only
+    when it was free again, and in some outages the watchdog said nothing. If
+    `trueroot status` does not answer, treat that as an alarm.
+    - The watchdog on Fedora, in 17 outages of about 120 s (in eight of them
+      with the shorter delay): in 14 the journal had `host UNPROTECTED` 0.2 to
+      0.3 s after the memory was free again, and in three it never had, because
+      the next daemon was there first.
+    - The watchdog on Ubuntu 26.04, in three outages (in one of them with the
+      shorter delay): in one it logged `daemon stalled` during the outage, 81 s
+      after the kill, and in two nothing. The `last heartbeat` in that line
+      counts from the start of the new daemon: it said 42 s.
+    - `trueroot status`, asked once on each system during the outage, answered
+      after 85 s on Fedora and 83 s on Ubuntu 26.04, about when the memory was
+      free again. The answer was right: `not running`, exit code 3.
   - Only the first 256 MB of the unit are kept, and everything in it counts:
     the daemon, its scan workers, the page cache of the files they read, and
     the kernel memory of the BPF programs with their notes of execs ("Skipped
@@ -1777,8 +2026,18 @@ have denied".
   - Other processes cannot get back what the unit uses of the 256 MB: up to
     half of the memory of a host with 512 MB, a quarter with 1 GB. No host of
     that size was tested. Swap is not turned off for the daemon.
+  - Nor can they get back up to 64 MB of what systemd (PID 1) uses. After a
+    start that was 55 to 60 MB on Fedora and Ubuntu 26.04, 40 to 44 MB on
+    AlmaLinux 9 and Amazon Linux 2023, and 4 to 9 MB on Debian and Ubuntu 24.04.
+    Most of the large values is page cache, which the kernel would take
+    otherwise. In VMs without trueroot and without swap, one program that took
+    all the memory got 576 to 582 MB in place of 620 to 624 MB on Fedora with 1
+    GB, straight after a start (three each), and 146 to 150 MB in place of 166
+    to 168 MB with 512 MB, where the memory had been full before (four each). To
+    switch it off see [Memory for systemd](usage.md#memory-for-systemd).
   - `MemoryMin=` has no effect with cgroup v1, without the file
-    `trueroot.slice`, or when a drop-in puts the unit in another slice.
+    `trueroot.slice`, or when a drop-in puts the unit in another slice. The one
+    for systemd has none with cgroup v1 either.
     `trueroot status` does not show that. With the score alone the oldest
     heartbeat was 113 s on Fedora.
   - systemd-oomd and other programs that end processes or whole cgroups when
@@ -1797,21 +2056,66 @@ have denied".
   start. Only root can create the link. A `trueroot` command run by hand
   obeys the variable too.
 
-- **The restart delay does not shrink again by itself.** systemd counts every
-  restart since the unit was last started by hand, so after six in its
-  lifetime each further one waits 15 s. That is shorter than the default
-  `heartbeat_timeout_s` of 30 s, but the daemon's own start comes on top: the
-  host fails open if the two together take longer. `systemctl reset-failed
-  trueroot` clears the count without restarting the daemon.
+- **The restart delay does not shrink again by itself.** With systemd 254 or
+  later the first restart comes after 1 s and each further one later, up to
+  15 s. systemd counts all of them since the unit was last started by hand. So
+  from the seventh crash on every restart waits 15 s, also when the daemon has
+  run without a fault for a long time before it. Measured on Fedora and Ubuntu
+  26.04: 15.0 s, also after 120 s without a fault; a longer time was not tried.
+  On AlmaLinux 9 and Debian 12, with systemd 252, every restart waits 1 s.
+  - **Half of the 30 s of `heartbeat_timeout_s` is then gone before the next
+    daemon starts.** On hosts with free memory that was enough: its first status
+    came 17.2 to 18.4 s after the crash (measured), and it beats before that
+    (from the code; the time was not recorded). The host fails open if the
+    wait and the start together take longer than 30 s, so also if that next
+    daemon dies before its first heartbeat: the second wait uses up the rest
+    (calculated, not measured). With a `heartbeat_timeout_s` of 15 or less the
+    host fails open at every such restart (calculated, not measured).
+  - While the memory of the host is full, the 15 s come on top of the times in
+    "A host that runs out of memory", above. Those are from first crashes after a
+    start by hand; a seventh was not measured there.
+  - `systemctl show -p NRestarts -p RestartUSecNext trueroot` says where the
+    host is: with 6 or more restarts the next one waits `15s`. `systemctl
+    reset-failed trueroot` sets the count back to 0 and leaves the daemon
+    running (tried with systemd 262 on another unit). `systemctl restart
+    trueroot` sets it back too (measured).
 
-- **`install.sh` can wait for other programs.** Some of its steps have a limit
-  of 10 s, others have none: if another program is busy with a directory it
-  writes to, the script can stand still there without a message. Meanwhile the
-  version that was installed runs on, or, while the script puts that one back,
-  the new one that was not accepted. If the script does not end, restart the
-  host and run it again.
+- **`install.sh` can wait for other programs.** Closing the daemon's
+  directories to other users, and looking up who has them open, has a limit of
+  10 s for each step, and of 2 s more if the host's name service does not
+  answer. The script refuses and installs nothing at such a limit, and also if
+  a program of another user has one of them open. So another user can hold up
+  an upgrade; the message names the process, or the users it can be. If the run
+  was to repair an upgrade that was killed, the version from that one, which has
+  not passed the check, runs on.
+  The script's own writes have no limit: if another program is busy with a
+  directory it writes to, the script can stand still there without a message.
+  Meanwhile the version that was installed runs on, or, while the script puts
+  that one back, the new one that was not accepted. If the script does not end,
+  restart the host and run it again.
 
-- **The fifteen self-protection hooks report nothing below T2.** They are LSM
+- **An upgrade to a version that does not get healthy can leave a time without
+  enforcement.** From `heartbeat_timeout_s` (30 s) after the last heartbeat on,
+  nothing is enforced.
+  - A version that crashes at its start gets 10 s, or until its first crash if
+    that comes later. Then `install.sh` puts the previous one back, which
+    normally beats again before the 30 s are over. It does not if you have set
+    `heartbeat_timeout_s` much lower, if the first crash comes late, or on a
+    very busy host.
+  - One that runs and does not beat gets 60 s, as a busy host can need that
+    long to load the programs of a good version. If it never beats, nothing is
+    enforced from 30 s after the last heartbeat until the previous one is back,
+    about half a minute (from the code, not tested).
+  - One that runs but cannot load its programs (tier Tx) removes those of the
+    version before. `install.sh` then puts the previous one back at once, but
+    nothing is enforced until that one has loaded its own: 6 and 10 s in two
+    tests in busy virtual machines.
+  - One that runs at a lower tier than the upgrade has to reach, T1 on a host
+    that had T2, has removed the blocking programs of the version before as
+    well. It gets the whole 60 s, so for about a minute nothing is blocked:
+    55 and 59 s in two tests.
+
+- **The sixteen self-protection hooks report nothing below T2.** They are LSM
   programs with no fentry twin, and one tracepoint that is attached only
   beside them; at T1 and T0 `self_protection.state` is
   `off` with the reason, and only the `trueroot.self` file class reports
@@ -1944,6 +2248,9 @@ have denied".
     (the key is the tgid, not its start time); `SELF_SEEN` is an LRU of
     4096 keys, so under more distinct keys an evicted one records again;
     and two CPUs racing on one key can drop a count or emit a duplicate.
+    File signals from processes outside every guarded lineage are counted
+    together for each target and signal, whichever process sends them; if no
+    further one follows after the 10 s, the count is not reported.
   - Every libbpf-based tool adds 1 to 5 denied `bpf` records from libbpf's
     feature probes, whether or not the tool's own work is refused.
     Verified on fedora 7.2, enforce, one probe run. Such a load (at most 8
@@ -1988,11 +2295,13 @@ have denied".
 
 - **trueroot's own BPF objects are guarded by id once the daemon has
   written their ids** into `SELF_IDS`: those of its maps before it attaches
-  anything, of each link right after it is attached, of the four core
-  programs before seeding, and of its other programs once every hook is
-  attached. The links of the daemon before it keep their ids there until
-  the kernel has freed them, for at most 2 s; its programs do not, since a
-  program's fd detaches nothing. The map has room for 256 ids. If one does
+  anything, of each link right after it is attached, of the five programs it
+  attaches before seeding (the four core ones and the one that notices code
+  from files that not only root can write) each with its link, and of its
+  other programs once every hook is attached. The links of the daemon before
+  it keep their ids there until the kernel has freed them, for at most 2 s;
+  its programs do not, since a program's fd detaches nothing. The map has
+  room for 256 ids. If one does
   not fit or cannot be read, the log names it, `self_protection.state` is
   `partial` with the reason, and coverage reads `degraded`.
   - At a restart the programs of the daemon before it refuse a tagged
@@ -2000,20 +2309,20 @@ have denied".
     self-protection hooks are attached, after seeding.
   - An object is not guarded in the moment between its creation and the
     write of its id.
-  - While the daemon seeds, one of its new programs is not guarded either. Its
-    link is, so it stays attached.
   - After seeding, until every hook is attached (1 to 6 s in our VM runs),
-    the new programs outside the core group are not guarded, nor are old
-    programs whose place in the map the new ids took. With the most hooks
-    that includes the core programs at the very end. All links and maps are.
+    the new programs attached since are not guarded, nor are old programs
+    whose place in the map the new ids took. With the most hooks that
+    includes the programs from before seeding at the very end, the core ones
+    last. All links and maps are.
   - If the daemon dies in that time, those old programs stay without their
     ids until the next complete start. The links and maps keep theirs.
   - `trueroot status` prints that reason but still exits 0, so `install.sh`
     accepts such a daemon. A script must read
     `status.self_protection.state` from `trueroot status --json`.
-  - Going back from 0.1.0-rc.5 is supported to 0.1.0-rc.4 only. Both remove
-    old ids before they add new ones, so at most 214 rows are in use in every
-    shipped profile (computed; two maps are replaced).
+  - Going back from 0.1.0-rc.6 in one step is supported to 0.1.0-rc.4 at the
+    oldest. That release, 0.1.0-rc.5 and 0.1.0-rc.6 remove old ids before they
+    add new ones, so between 0.1.0-rc.6 and either of the others at most 221
+    rows are in use in every shipped profile, there and back (computed).
     0.1.0-rc.3 installed over 0.1.0-rc.5 adds its ids first. With the server
     profile on Fedora (measured), Ubuntu and Debian 13 (computed) they need 257
     rows. One of its links then has none, and as it does not get to the removal,
@@ -2124,6 +2433,27 @@ since that reading is the in-flight allowance.
   object from before the bump, still attached across an upgrade) decode
   and are not checked.
 
+### What a daemon loses when it crashes
+
+What the daemon has read and not written goes with it when it is killed or
+crashes, and the next one starts to count at the number that the kernel is at
+then: nothing knows how much it was. The next daemon only says that it can be so.
+Its first coverage event has `after_crash` and reads `degraded` (at tier Tx
+`none`); its journal says it once, and `trueroot status` until that daemon ends.
+The exit code of `trueroot status` does not change; `trueroot plan` calls a window
+with such an event incomplete. After an ordinary stop, a restart by systemctl and
+an upgrade there is no such line (`crash_is_said_by_the_next_daemon`), unless the
+stop took longer than the unit allows (90 s) and systemd killed the daemon.
+
+- **It does not say that something is missing.** An idle daemon that is killed
+  gives the same line, and so does one that failed while it started.
+- **Not after a reboot or a power cut.** What says it is the pid file, which is
+  in `/run`. What the last daemon before the reboot lost, nothing says.
+- **Not how many crashes.** A daemon that ends before its first coverage event
+  is out, in order or not, leaves it to the next one to say. One event can so
+  stand for several crashes, and the journal can have one crash more than once:
+  each daemon that finds it writes the line.
+
 ## Records that wait in the ring at start
 
 The hooks record from the moment they are attached, and the ring reader
@@ -2155,18 +2485,23 @@ has caught up once, so a backlog that fits in the ring arrives whole
 - **What ran before the hooks were attached** is not recorded at all; the
   processes still running are read from `/proc`.
 
-A stop first delivers the records the reader holds, however long that
-takes: seconds for a full ring, longer when the disk is slow. It then
+A stop first delivers the records the reader holds: seconds for a full ring,
+longer when the disk is slow, and 30 s at most, if the decoder hangs. It then
 delivers what is in the rings, the record of the signal that stops the daemon
 among it (`stop_delivers_what_the_ring_holds`). That ends when both rings are
 empty, after both rings' size of records, or 10 s after the reader saw the
 stop, whichever is first, so a host that keeps filling the rings cannot hold
-the stop up. What is left stays in the pinned rings for the next start, and
-is lost if the pins are removed first (a reboot does that). A stop at any
-time also waits until the event store has written its queue (at most 65,536
-events), which has no time limit. The shipped units kill a stop after 90 s
-(`TimeoutStopSec=`). If the daemon is killed before all that is done, what it
-had read and not yet written is lost and not counted.
+the stop up. It also ends when the decoder has made no room for a record 30 s
+after the stop began: that record is lost, and those the reader held before it;
+the journal has their number. What is left stays in the pinned rings for the
+next start, and is lost if the pins are removed first (a reboot does that). The
+next daemon does not know the names of the policy that was in force then: an
+alert from that time comes with the numbers of its rule and class (`rule-0`,
+`class-1`) and a file name without its directory, and its reason says so. A
+stop at any time also waits until the event store has written its queue (at
+most 65,536 events), which has no time limit. The shipped units kill a stop
+after 90 s (`TimeoutStopSec=`). If the daemon is killed before all that is
+done, what it had read and not yet written is lost and not counted.
 
 Enforcement does not end with a stop: the pinned links go on until
 `heartbeat_timeout_s` after the last heartbeat, so that a restart leaves no
@@ -2174,6 +2509,9 @@ gap. The heartbeat goes on while a stop writes its queues, for at most 90 s. A
 stop that takes longer than both together fails open, and the watchdog reports
 a stalled daemon. That takes a stop with no service manager to kill it, or one
 that waits where `SIGKILL` does not end it (for example in `/proc`, see above).
+The limits that a stop has of its own add up to 110 to 120 s when nearly
+everything that the daemon works with hangs at the same time (from the code, not
+measured), and systemd ends the stop after 90 s.
 
 If the event pipeline has died, a stop that still has a record to deliver
 logs `event pipeline disconnected` and the daemon exits with an error, so
@@ -2248,6 +2586,16 @@ What an overload can still do to an alert:
 - **A Sigma alert may never exist.** Sigma rules are matched in userspace, on
   exec records, which are telemetry. An exec record dropped at the ring or at
   the queue is matched against no rule. Only the lost record is counted.
+
+Once the queue has dropped anything, the last line of `trueroot status` begins
+with `LOST` and has the number of records and of alerts since the daemon
+started. It does not say whether the loss goes on, and it does not change the
+exit code. The journal has the times: a line when a loss begins, then at most
+one a minute with what was lost since the line before, and one at a stop if
+something is left to say. A daemon that is killed (SIGKILL, out of memory) or
+crashes does not log what was lost since its last such line, which can be up to
+a minute of losses, and the next daemon counts from 0. What a full ring dropped
+is not in the `LOST` line of the status, but in the counters above it.
 
 ## Exec canary (EDR item 8 D)
 
@@ -2469,10 +2817,11 @@ opposite verdict.
   no reason, and the status does not say degraded.
 - **Only exec is counted.** The fork and exit pairs (`XCOUNT` slots 2 to
   7) are not built.
-- **BPF run by the interpreter is not checked for.** The `XCOUNT` lookup
-  is inlined only in JITed programs; with `bpf_jit_enable = 0` both
-  increments call a helper a rootkit can filter. Nothing reads that
-  setting yet.
+- **BPF run by the interpreter is not checked for here.** The `XCOUNT`
+  lookup is inlined only in JITed programs; with `bpf_jit_enable = 0` both
+  increments call a helper a rootkit can filter. The `interpreter` check
+  of [hook-site integrity](#hook-site-integrity-edr-item-8-e) reports that
+  setting as a finding.
 - **`EXEC_TP` is not compared with the records received.** A program that
   runs and whose records are then discarded is the ring sequence's to find
   (`ring_gap`), not this check's.
@@ -2530,20 +2879,41 @@ skip, and trueroot reads those counts once a second.
     reads (`linux_binprm.p`, `task_struct.self_exec_id`; every supported
     kernel has both). The tier stays T2, `hooks_failed` names the hook, and
     coverage is degraded;
-  - the later events of that process and of its descendants have the right
-    tag, and rules go by the tag. Its `tag_origin` can be missing, or name the
-    program that started the process, when that one is in the catalogue
-    without this tag. `orphan_of` goes by the origin. `lineage.chain` of a
-    descendant can begin after the process. The same holds on every tier after
-    an exec whose record was lost (`drops.exec`);
-  - with `fim_enabled` this matters when that exec started a package manager.
-    A file of an upgrade can then be reported as `fim.truth_mismatch`, and a
-    file can be accepted although another process put it there. If
-    `drops.exec_skipped` rose during an upgrade, look at the changes by
-    `PKG_MANAGER` whose `lineage.fim.txn` is missing or names a process that
-    is no package manager. Check a finding with `dpkg --verify <package>`
-    before you accept it, and look yourself at each file with the verdict
-    `accepted_generated` or `accepted_writer_only`;
+  - the program also tells the daemon which program gave the tags. So the later
+    events of that process and of its descendants have the `tag_origin`,
+    although the exec has no event. That message does not wake the daemon. The
+    exec's own record, close behind it, does, or, if the exec failed, the record
+    of the process's end. Where neither comes at once, the daemon can learn of
+    this exec, and of any event or alert of the host behind it, up to 100 ms
+    later than usual. That is so after an exec that the kernel skipped, while an
+    exec takes long, for example because its file is on a slow disk, and while a
+    process whose exec failed takes long to end. The virus scan of a program
+    that was just started can then begin that much later, and with it the kill
+    and the quarantine. What a rule refuses, the kernel refuses at once all the
+    same. For an exec that gave `ORPHAN_OF` alone the program sends no message:
+    that tag has no origin, and the daemon has those of the other tags since the
+    fork. It has none for a process that is older than the daemon, whose fork
+    record was lost, or that fell out of its cache. If the record of the exec is
+    missing too, the later events of that process still have the tags, but an
+    empty `tag_origin` and `orphan_of`, until an exec of it has a record. In the
+    last two cases the same can be true of its descendants;
+  - an origin can still be missing on T1 and T0, after an exec whose record was
+    lost (`drops.exec`, or `pipeline.queue_drops` if the daemon's queue was
+    full), and where the program could not tell the tags (below). Such events
+    do not say which gave the tag. Rules go by the tag, not by the origin.
+    `orphan_of` goes by the origin, so it can lack the process, and
+    `lineage.chain` of a descendant can begin after the process;
+  - with `fim_enabled` a missing origin matters when that exec started a
+    package manager. What it writes itself is judged when it ends, or after
+    `fim_txn_max_s`, as for any other. What a descendant writes is judged when
+    that descendant ends, and the package database may not have the file by
+    then. So a file of an upgrade can be reported as `fim.truth_mismatch`, or
+    be accepted without a comparison. If `drops.exec_skipped` or `drops.exec`
+    rose during an upgrade, look at the changes with the tag `PKG_MANAGER` and
+    no `tag_origin`; their `lineage.fim.txn` names the process that wrote.
+    Check a finding with `dpkg --verify <package>` before you accept it, and
+    look at each file with the verdict `accepted_generated` or
+    `accepted_writer_only` yourself: no package database confirmed its content;
   - where the program cannot tell the tags, because the kernel had no memory
     for the notes of the exec or no room to work was left, it takes the
     process for an agent, and `drops.scratch_miss` rises. The program that
@@ -2781,6 +3151,18 @@ A failed sentinel raises `tamper: trace_view_filtered` or
   the host can cause a name to be learned for every lineage.
   `net.resolver_grade` reads `host-wide` or `mixed` on such a host. Both
   grades allow; the grade is recorded, not acted on.
+- **A resolver file that does not answer is left out, and `status` says so.**
+  The daemon gives the lookup of `/etc/resolv.conf` up after 2 seconds, and
+  tries again every 30 seconds once the lookup before has ended. Until then the
+  kernel keeps the resolvers that it had, also over a restart of the daemon and
+  when they are no longer the right ones; `trueroot status` says `NOT READ`,
+  names the file and exits 1. After a boot there are none to keep: until the
+  file answers, `dns_learning` is `off`, network events name no domain, and
+  what no egress rule allows is recorded but not denied. The rest of the policy
+  is in force. With `dns_resolvers` in the configuration the file is not read
+  at all. The limit is for the lookup: a file that is found is read without
+  one, like the configuration. A daemon leaves one process behind that waits,
+  and each start meanwhile can leave one more, as with the tag catalogue.
 - **An on-link host can spoof the resolver's address.** The source check
   is the reply's source address against the resolver list, and the
   destination socket having sent to a resolver on port 53. A machine on
@@ -3001,9 +3383,18 @@ A failed sentinel raises `tamper: trace_view_filtered` or
   without it. If the log reaches 16 MiB at the limit itself, alerts are dropped
   and counted until the reader closes.
 - **A file that is already over the limit**, because the limit was lowered,
-  does not grow but does not shrink either; it goes when its day is over. A
-  limit of a few MiB holds only some hundred events, and with 0 no telemetry
-  is stored at all.
+  does not grow but does not shrink either; it goes when its day is over.
+  Until then the older days are kept as far as they fit in three quarters of
+  the limit without it, or in seven eighths until telemetry has stopped (an
+  eighth counts as 256 MiB at most); the oldest go first. So the store never
+  takes more than that file's size and the limit together. With less than an
+  eighth of the limit (at most 256 MiB) free on the disk they are deleted, the
+  oldest first, until that much is free, to leave room for new alerts. A file
+  that the lowered limit leaves within it, but in its last eighth, costs every
+  older day, also where they fit under the limit beside it, because that eighth
+  is for alerts; telemetry stays off all the same until the day ends. A limit
+  of a few MiB holds only some hundred events, and with 0 no telemetry is
+  stored at all.
 - **Telemetry resumes at the first sweep that finds room:** after the size
   limit usually just after midnight UTC, when the full day's file is deleted.
   After a full disk it needs an eighth of the limit (at most 256 MiB) free on
@@ -3031,6 +3422,17 @@ A failed sentinel raises `tamper: trace_view_filtered` or
   `status.json`, for age and for size alike. A day file that cannot be deleted
   has an error line, `store.delete_errors` counts each try, and the next oldest
   one goes in its place.
+- **Files that cannot be deleted and leave no room stop telemetry, and the other
+  days stay.** New alerts then go only where today's file has free pages or
+  telemetry to delete; those that find neither are lost, and counted as dropped.
+  With today's file they are over the size limit, so nothing is
+  gained by deleting the rest. That is known once their deletion was tried. A
+  file that is over the limit by itself is tried first. Several that are over
+  it only together are tried in their order, so days older than the last of
+  them are deleted before. 0.1.0-rc.5 does not keep the other days: if you go
+  back to it with an older file that is over the limit by itself and cannot be
+  deleted, it deletes all others before today's as soon as it runs (from the
+  code, not tested). Copy `/var/lib/trueroot/store` first if you need them.
 
 ## Memory of the queues
 
@@ -3078,11 +3480,11 @@ number. Alerts come first: the oldest queued telemetry makes room for them.
 - **A parent is confirmed before it is believed.** When the exit record of a
   process was lost and its pid is in use again, the start time in `/proc`
   tells the two apart. Two cases are left, and both need that lost record:
-  - At most 1000 parents a second are looked up. Past that rate the parent on
-    record is taken as it is, and counted in `pipeline.parents_unchecked` (in
-    `trueroot status` too; no coverage event, since nearly all of them are
-    right). One process that forked without an exec can use the rate up with
-    file changes or policy matches of its own.
+  - At most 1000 parents a second are looked up. Past that rate, and when the
+    look fails, the parent on record is taken as it is, and counted in
+    `pipeline.parents_unchecked` (in `trueroot status` too; no coverage event,
+    since nearly all of them are right). One process that forked without an
+    exec can use the rate up with file changes or policy matches of its own.
   - When the later owner of the pid has ended too (a double fork), `/proc`
     has nobody to compare with, and the former owner is named as the parent.
     It cannot be told from a parent that has just ended.
@@ -3131,7 +3533,10 @@ number. Alerts come first: the oldest queued telemetry makes room for them.
   event store has its own queue and limits. With the default paths it shares
   `/var` with the ECS file, so a freeze there stops both. A daemon that starts
   while the file system is frozen waits for it as a whole: it opens the feeds'
-  files before the pipeline runs.
+  files before the pipeline runs. Its heartbeat ends when that takes more than
+  90 s, and `heartbeat_timeout_s` (30 s) later nothing is enforced for as long as
+  the wait goes on (from the code, not tested). Keep `ecs_dir` and `forward_dir`
+  on a local disk, and do not restart the daemon while a snapshot freezes it.
 
 ## Login user (`user.audit`)
 
@@ -3239,6 +3644,13 @@ code, not measured on a server.
 | `agent` | 6 | An AI agent (`AGENT`) asking systemd, D-Bus, a container runtime, `at` or `cron` to act for it |
 | `ransomware` | 4 | Snapshots deleted, the firewall flushed, many services stopped at once, rescue mode masked |
 | `linux` | 9 | Reverse shells, a download piped to a shell, programs in shared memory, security tools stopped, logs wiped, a second uid 0, setuid shells, miners |
+
+On every host, a Sigma rule that goes by the directory in `Image` or
+`ParentImage` can miss a program that was started by a relative path. The daemon
+completes such a path with the working directory of the process. If the process
+has ended before the daemon looks, or that directory is deleted, the path stays
+relative. The event then has `lineage.path_relative: true`: look for those as
+well (from the code, not tested).
 
 `trueroot sigma check <dir> [--json]` loads a directory the way the daemon
 does, with the caller in place of root as the required owner, and reports
@@ -3476,15 +3888,46 @@ changes. The sha256 finds damage, not an attacker: root can change the manifest
 too. A rule file that is as imported and does not compile still keeps the
 scanner from starting (`down`).
 
-**An ordinary user can stop the scanner.** With `av_enabled`, a user can hold
-up the scans and the change to new rules. `trueroot status` may still say that
-the scanner is `running`; its backlog grows, and files count as unscanned only
-once the queue is full. What the policy refuses and what is recorded of
-programs, files and connections does not wait for the scanner. Missing is what
-the scanner would have found or refused. A stop, a restart or an upgrade can
-take longer than `TimeoutStopSec=` while a scan waits. If it does not end,
-restart the host. Meanwhile the heartbeat can end, and enforcement ends
-`heartbeat_timeout_s` after the last one.
+**An ordinary user can keep files from the scanner, and hold it up.** With
+`av_enabled` a helper process asks the file systems, not the daemon, and the
+scanner gives up after a while: 2 s for the name of a file, 5 s for the next part
+of a directory or for taking a name away, 5 s and more, by its size, for reading
+a file that matched. A stop, a restart and an upgrade wait for the scanner for
+15 s at most.
+
+- What it gave up is not scanned. It counts in `scanner.unscanned.timeout`, with
+  an `av_skip` event for the path; a directory counts once, not each file in it.
+  A directory is listed again by the next sweep (`av_sweep_interval_s`), a file
+  is opened again the next time it runs or a sweep finds it. Once a sweep has
+  waited 30 s for one user's directories, each further one of that user has
+  100 ms to answer, so one on a slow disk can be given up too.
+- A match in a file that could not be read again for its hash is an `av_match`
+  without a hash. The response waits until it can be read, which is tried again
+  after 2 s to 64 s. If the file cannot be looked up at such a try, or too many
+  readers are left behind (below: 4 for its owner, or 32 in all), there are no
+  more tries: the next start of the file or the next sweep that finds it leads to
+  the response.
+- A name that could not be taken away counts in `scanner.quarantine.failed`. The
+  helper still removes it once the directory answers. That moves the change time
+  of the file, and the deny entry no longer fits: a file that still has another
+  name can be mapped until it is scanned again, which its next start leads to.
+- A helper that does not come back is left behind until its call returns. With 4
+  left behind for the same work on one user's files, or 32 in all, nothing more
+  is asked and the rest is given up at once. One user can bring it to the 32
+  (from the code, not tested). Then nothing is listed, and a file is scanned
+  only if the kernel has its name in memory, as it has for one that was just
+  started (tested with 32 left behind); a match gets its alert, and its response
+  once some of the 32 have ended, unless a try before that cannot look up the
+  file. Scans have a limit of their own: once 32 processes that read files are
+  left behind, nothing is scanned (from the code). So there can be 64 in all.
+  What is given up counts in `scanner.unscanned.timeout`, so coverage says so.
+- While the scanner looks for the processes that use a file it matched, a user
+  can still hold it up for longer. `trueroot status` may say `running` meanwhile;
+  the backlog grows, and files count as unscanned only once the queue is full. A
+  stop goes on after 15 s.
+
+What the policy refuses and what is recorded of programs, files and connections
+does not wait for the scanner.
 
 **A program that only its own mount namespace has is not scanned**, for example
 one in a container or in the private `/tmp` of a service. It counts in
@@ -3540,8 +3983,8 @@ on executable mappings of a file.
 - **Entries of files that are gone are collected, where the file system
   allows it.** With each entry the daemon saves the file's kernel file
   handle (`state_dir/av/deny-handles`). When an insert finds the table
-  full, and at daemon start (the table is pinned and outlives the daemon),
-  every entry's handle is opened: an entry goes when the handle is stale
+  full, and once after each daemon start (the table is pinned and outlives the
+  daemon), every entry's handle is opened: an entry goes when the handle is stale
   (the inode was freed, even if its number was given to a new file) or
   when the file no longer has the change time and size the entry holds
   (such an entry can never match). It is not run on a timer: a dead entry
@@ -3621,6 +4064,13 @@ It is named, `trueroot quarantine add` exits with 70, and the daemon logs it,
 puts it in the event's `quarantine_error`, counts it in
 `scanner.quarantine.failed` and keeps the deny entry.
 
+If the only reason is that the last search had not enough time (below), all of
+that is the same but for the counter: it is `scanner.quarantine.unsettled`. The processes
+of any user can bring that about, so it is kept apart from the failures. But a
+process that only may hold the file counts as a failure whoever started it, so
+`failed` can rise without a fault too: look at the pid, if one is named. A rise of
+either makes the coverage report `degraded`.
+
 After a start the `scanner` block of `status.json` stays at `"state":
 "starting"`, with 0 workers and 0 in `quarantine.items` and `quarantine.bytes`,
 until the daemon has counted the quarantine for the first time. That takes
@@ -3629,9 +4079,13 @@ longer the more files are in it. `trueroot status` exits 1 until then, and
 about as long to count, an upgrade fails its health check (from the code, not
 tested).
 
-With `av_enabled`, a start looks up every file on the known-bad list and gives
-no heartbeat meanwhile. That can take long, and `heartbeat_timeout_s` after the
-last heartbeat nothing is enforced (from the code, not tested).
+With `av_enabled`, the files on the known-bad list are looked up once the daemon
+has started, not before, and scanned ahead of all others. Until that scan is
+done, such a file is refused only if its deny entry is still in the kernel's
+table. The table outlives the daemon, not a reboot: after one, a known-bad file
+whose name could not be taken away can run until it is scanned. A file that
+gives no answer counts in `scanner.unscanned.timeout`, with an `av_skip` event,
+and is looked up again every 5 minutes and at each sweep.
 
 - **Some processes are never killed: pid 1, the running daemon, every other
   process of the trueroot binary, and the one whose pid `status.json` gives for
@@ -3683,17 +4137,41 @@ last heartbeat nothing is enforced (from the code, not tested).
   processes it could not read. For a file that is itself on an overlay, root in
   a container without `CAP_SYS_ADMIN` gets the same end: every process with the
   file's numbers is named and none is killed.
-- **A search waits 2 s in all for the processes it killed to end**, however
-  many there are. One that ends later is not in the list of killed processes,
-  though the signal was sent. If the last look still finds it, for example in
-  uninterruptible sleep, it is counted in `holders_remaining` and the
-  quarantine counts as failed; it ends when the kernel lets it, and nothing
-  reports that. If it has ended by the last look, the quarantine counts as
-  done and only the list of killed processes is short.
-- **Looking through the processes has no time limit.** Where one is slow to
-  look at, the quarantine takes longer, and the file keeps its name until the
-  first search has ended.
-- **The search runs twice**, before the name is removed and after, because a
+- **Not every process that uses the file is always killed. The quarantine then
+  says so.** Processes start and end while the search goes on. So `/proc` is
+  listed again, and what is new is looked at, until two listings in a row have
+  no process that ended before the look. After 2 s without that the quarantine
+  does not count as done: it says that the search did not settle, and
+  `scanner.quarantine.unsettled` counts it. The file is quarantined all the
+  same. Many short processes of other programs can have the same result while
+  nobody holds the file. A process that does not hold the file when it is looked
+  at, and runs it later in the same search, is not found by that search.
+- **A search goes on for 2 s**, listing `/proc`, looking at the processes and
+  waiting for those it killed to end, however many there are. What there was no
+  time for is not taken for an answer: the quarantine is counted in the same way
+  and says that the search did not settle, or names the process for which there
+  was not enough time. Such a process is looked at in full after all others, or
+  in the last second if the search has not settled by then. The time can still
+  run out before every process was looked at. A holder that was not reached goes
+  on, and is not named.
+- **Where one listing of all processes takes more than 2 s**, on a host with
+  very many of them, a holder can be neither killed nor named. The quarantine
+  counts as not settled, the file is still moved away, and the daemon's deny
+  entry stays.
+- **Not in the 2 s** are a listing of all processes before each search; the
+  second look at each holder that was found, before it is killed; the look at
+  those that are left at the end; a last wait of up to 0.2 s for those that were
+  signalled; and a read in `/proc` that the kernel holds up. A quarantine makes
+  two searches, so all of it can take more than 4 s; by the limits in the code
+  about 16 s at most, without the listings, such reads and the copy of the file.
+  Other verdicts of the scanner wait meanwhile.
+- **A holder that has not ended by the end of that wait**, for example in
+  uninterruptible sleep, is counted in `holders_remaining` and the quarantine
+  counts as failed. It ends when the kernel lets it, and nothing reports that.
+  If the second search settles and does not find it again, it is in the list of
+  killed processes instead: the signal was sent, its end was not seen.
+- **The search runs twice**, before the name is removed and after, each time for
+  up to 2 s, because a
   supervisor can start the program again in between. What the second one finds
   is treated alike. A program started after it is not looked for. The record
   stored with the quarantined file names only the processes the first search
@@ -3706,6 +4184,24 @@ last heartbeat nothing is enforced (from the code, not tested).
 
 File integrity (W3) is off unless `fim_enabled = true`.
 
+- **While a directory does not answer, file integrity stands still.** Another
+  user of the host can bring that about, and one worker looks at everything that
+  is watched, one after the other. It waits there, and no finding comes for any
+  other file until the directory answers. Then it goes on, and changes that
+  found no room meanwhile are counted in `fim.lost` and found by a scan.
+  `status.json` keeps its last values for `fim`, and nothing says that the
+  worker waits. Enforcement, the other events and a stop do not wait for it. A
+  stop ends it after 10 seconds, or 20 when it had only just been started; the
+  next start scans everything.
+- **The file-integrity worker is started again when it ends by itself**, 10
+  seconds later, with an error in the journal. Until its first scan is done
+  `fim.state` is `reconciling`. That scan finds what changed meanwhile, and
+  names no process. A file changed and changed back is not seen.
+- **A file-integrity worker that is stopped or frozen is not noticed.**
+  Untagged root can do that. The worker then reports nothing until it goes on,
+  and `trueroot status` does not say so; `trueroot fim scan` ends with an error
+  after 120 seconds without an answer, and a restart of the daemon starts a new
+  worker, which scans everything.
 - **Without the kernel hooks, capture is `scan_only`.** When the FIM hooks
   do not attach, no hook reports a change to a watched file. A change is
   found by the scan at daemon start, by
@@ -4145,16 +4641,19 @@ File integrity (W3) is off unless `fim_enabled = true`.
   a member still runs, keeps what it stopped, compares its first listing
   with the last one of the run before, and after 10 more stop rounds
   over all retries stops and kills what it lists.
-- **A local user can hold up a kill.** That kill then sends no signal, and
-  requests after it are not answered either. `kill_deadline_s` is not looked at
-  during the wait, `trueroot status` does not name it, and `trueroot
-  kill-lineage` gives up after 15 minutes without an answer.
-  What does not wait: the mark is written first, so at T2 the session cannot
-  fork and a member that tries is killed. The mark is not renewed meanwhile, so
-  this ends after `kill_lease_s`. The policy's denies and the heartbeat do not
-  wait. Events can be late, and those that find the buffer full are lost and
-  counted under `drops`.
-  This is read from the code. A whole kill that was held up was not measured.
+- **A local user can hold up a kill**, above all the first one after a start of
+  the daemon; where the kernel gives the daemon no procfs of its own, every one.
+  That kill then sends no signal, and requests after it are not answered either.
+  `kill_deadline_s` is not looked at during the wait, `trueroot status` does
+  not name it, and `trueroot kill-lineage` gives up after 15 minutes without
+  an answer.
+  What does not wait: the mark is written before the listing, so at T2 the
+  session cannot fork and a member that tries is killed. The thread that
+  waits is also the one that renews the mark, so this ends after
+  `kill_lease_s`. The policy's denies and the heartbeat do not need that
+  thread.
+  All of this is read from the code. A whole kill that was held up was not
+  measured.
 - **A kill refused after its mark has already acted.** Everything that
   decides whether the request is allowed runs before the mark is
   written: the requester is root and not itself in a tagged session, the

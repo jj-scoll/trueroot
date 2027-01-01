@@ -22,7 +22,7 @@ flowchart LR
 *An illustration of the idea, not captured output.*
 
 > [!NOTE]
-> Pre-release (`0.1.0-rc.5`). Every shipped rule only records, and nothing is
+> Pre-release (`0.1.0-rc.6`). Every shipped rule only records, and nothing is
 > blocked until you turn blocking on. Nothing leaves the host by default.
 > [What it misses](docs/limitations.md).
 
@@ -147,8 +147,8 @@ Download a [pre-release archive](https://github.com/jj-scoll/trueroot/releases),
 check it, and install it on a host with systemd:
 
 ```sh
-name=trueroot-0.1.0-rc.5-x86_64-unknown-linux-musl
-url=https://github.com/jj-scoll/trueroot/releases/download/v0.1.0-rc.5
+name=trueroot-0.1.0-rc.6-x86_64-unknown-linux-musl
+url=https://github.com/jj-scoll/trueroot/releases/download/v0.1.0-rc.6
 curl -fLO "$url/$name.tar.gz" -fLO "$url/SHA256SUMS"
 sha256sum --check --ignore-missing SHA256SUMS &&
   sudo tar -C /root -xzf "$name.tar.gz" &&
@@ -169,6 +169,8 @@ sudo install -m 0644 packaging/systemd/trueroot.service \
   packaging/systemd/trueroot.slice \
   packaging/systemd/trueroot-watchdog.service \
   packaging/systemd/trueroot-watchdog.timer /etc/systemd/system/
+sudo install -D -m 0644 packaging/systemd/init.scope.d/10-trueroot.conf \
+  /etc/systemd/system/init.scope.d/10-trueroot.conf
 sudo systemctl daemon-reload
 sudo systemctl enable --now trueroot.service trueroot-watchdog.timer
 ```

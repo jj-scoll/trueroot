@@ -204,6 +204,26 @@ Not measured: T1 and T0, where neither part runs; the time to free the memory pe
 
 Memory: each thread that has made an exec costs one kernel object of 256 bytes (the state is 176 bytes) and one of 192, by calculation; the table where tags are worked out is 1,024 rows of 2,112 bytes, 2.2 MB, whatever runs. The kernel charges both to the cgroup of the daemon.
 
+### The record of the tags it gave
+
+`trueroot_xcred` also sends the daemon a record of 128 bytes when an exec gave a tag that has an origin or hit the catalogue, so that an exec that the kernel skips leaves the origin of its tags. For the start of an agent that adds 0.5 to 0.8 µs to `trueroot_xcred`. The BPF time of the whole start changes by -0.2 to +1.4 %, which is the noise: `/bin/true`, for which the variants do the same work, differs by up to 1.7 %.
+
+A record normally wakes the daemon, and that costs far more than the record: 9 to 13 µs in `trueroot_xcred`, 11 to 21 % of the start. So this one is sent without a wake-up, and the exec's own record, close behind, wakes the daemon for both. If the exec fails, the record of the process's end does.
+
+2026-12-30, seven systems at T2, VMs on an AWS machine that ran up to seven others at the same time. The times are not comparable with the table above: these VMs run inside a VM. One daemon per system, with a switch in its programs for the three variants. Twelve rounds of 5,000 sequential execs each, four per variant, in changing order. Each round is measured against the programs that the change does not touch, as above.
+
+| System | Agent start, ns/exec: no record | The record, as shipped | | The record with a wake-up | |
+|---|---|---|---|---|---|
+| fedora 7.2 | 56,271 | 56,341 | +0.1 % | 62,416 | +10.9 % |
+| ubuntu2604 7.0 | 41,799 | 42,050 | +0.6 % | 50,551 | +20.9 % |
+| alma9 5.14 | 56,185 | 56,666 | +0.9 % | 63,282 | +12.6 % |
+| debian12 6.1 | 37,935 | 38,449 | +1.4 % | 44,494 | +17.3 % |
+| debian13 6.12 | 37,920 | 37,917 | 0.0 % | 44,429 | +17.2 % |
+| ubuntu2404 6.8 | 41,510 | 41,944 | +1.0 % | 49,259 | +18.7 % |
+| al2023 6.1 | 56,669 | 56,581 | -0.2 % | 64,976 | +14.7 % |
+
+Not measured: the same on a machine that is not a VM inside a VM, where a wake-up should cost less; many agents that start at once; the look-up that tells `trueroot_exit` whether the last exec was recorded, one more for each process that ends.
+
 ## Still open
 
 - A passing `bench.yml` run on `main` (the first, on 2026-12-07, failed in the fedora and alma9 jobs). Its rows replace the local ones here and its artefacts are linked from this page.

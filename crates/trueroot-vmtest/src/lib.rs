@@ -7,6 +7,7 @@ pub mod bench;
 pub mod ctx;
 pub mod hold;
 pub mod netclient;
+pub mod ring;
 pub mod scenarios;
 pub mod soak;
 pub mod webd;

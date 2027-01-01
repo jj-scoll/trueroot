@@ -9,7 +9,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use trueroot::policy_maps::SHIPPED;
@@ -55,6 +55,22 @@ pub const SCENARIOS: &[Scenario] = &[
         distros: &["fedora", "ubuntu2604", "alma9", "debian12"],
         run: oom::host_oom_restart_reported,
     },
+    Scenario {
+        name: "host_oom_daemon_is_back_in_time",
+        // Every Lima leg with BPF-LSM. Not `ubuntu2404-nolsm` (T1): the daemon
+        // refuses an agent nothing there, so there is no enforcement to come
+        // back.
+        distros: &[
+            "fedora",
+            "debian12",
+            "ubuntu2404",
+            "alma9",
+            "ubuntu2604",
+            "al2023",
+            "debian13",
+        ],
+        run: oom::host_oom_daemon_is_back_in_time,
+    },
 ];
 
 /// `packaging/` and the Sigma packs (`build.rs`): what `pack.sh` reads, laid
@@ -73,7 +89,10 @@ const UNITS: &[&str] = &[
     "/etc/systemd/system/trueroot-watchdog.service",
     "/etc/systemd/system/trueroot-watchdog.timer",
     "/etc/systemd/system/trueroot.slice",
+    PID_1,
 ];
+/// Settings for PID 1's own unit.
+const PID_1: &str = "/etc/systemd/system/init.scope.d/10-trueroot.conf";
 
 const CGROUPS: &str = "/sys/fs/cgroup";
 
@@ -225,9 +244,30 @@ fn ensure_memory_kept(unit: &str) -> Result<()> {
     Ok(())
 }
 
+/// The kernel keeps as much memory for PID 1 as the installed file says, or
+/// none without the file.
+fn ensure_pid_1_kept() -> Result<()> {
+    let min: u64 = match fs::read_to_string(PID_1) {
+        Ok(text) => {
+            let min = text.lines().find_map(|l| l.strip_prefix("MemoryMin="));
+            let mb = min.and_then(|m| m.strip_suffix('M'));
+            mb.with_context(|| format!("no MemoryMin= in M in {PID_1}"))?
+                .parse::<u64>()?
+                << 20
+        }
+        Err(_) => 0,
+    };
+    let kept = fs::read_to_string(Path::new(CGROUPS).join("init.scope/memory.min"))?;
+    println!("init.scope: memory.min {}", kept.trim());
+    ensure!(kept.trim() == min.to_string(), "init.scope: want {min}");
+    Ok(())
+}
+
 /// Nothing of the installed version is left, nor its slice, which systemd
-/// keeps when it is empty.
+/// keeps when it is empty, nor what PID 1 was kept.
 fn ensure_removed() -> Result<()> {
+    ensure!(!Path::new(PID_1).exists(), "{PID_1} is left");
+    ensure_pid_1_kept()?;
     for unit in ["trueroot.service", "trueroot.slice"] {
         ensure!(!unit_is("is-active", unit)?, "{unit} is still active");
     }
@@ -301,12 +341,15 @@ fn install_bad_upgrade_uninstall(ctx: &Ctx) -> Result<()> {
     ensure!(out.status.success(), "install.sh: {}", out.status);
     ensure!(fs::read_to_string(CONFIG_PATH)? == config_text);
     ensure_running(ctx, &good_bytes)?;
+    ensure!(Path::new(PID_1).exists(), "no {PID_1}");
+    ensure_pid_1_kept()?;
     ensure_rules(ctx)?;
 
     // An upgrade that never gets healthy goes back to it.
     let out = sh(&bad.join("install.sh"), &[])?;
     ensure!(out.status.code() == Some(1), "bad upgrade: {}", out.status);
     ensure_running(ctx, &good_bytes)?;
+    ensure_pid_1_kept()?;
     ensure_rules(ctx)?;
 
     let out = sh(&good.join("uninstall.sh"), &[])?;
@@ -320,7 +363,7 @@ fn install_bad_upgrade_uninstall(ctx: &Ctx) -> Result<()> {
 }
 
 /// Releases of the harness's binary that differ in their unit only, which
-/// shows the daemon another policy file or hides the LSM list from it. So the
+/// shows the daemon another policy file or hides a file of /sys from it. So the
 /// upgrade scenarios do not prove that a real pair of versions disagrees about
 /// a policy, only what `install.sh` does when the daemon in the new release
 /// refuses the host's.
@@ -368,7 +411,9 @@ fn installed_is(text: &str) -> Result<bool> {
 }
 
 /// An upgrade whose daemon refuses the policy that the old one takes is
-/// undone. A policy that both refuse does not undo one.
+/// undone. A policy that both refuse does not undo one. One whose daemon loads
+/// no program (Tx) is undone without a wait: here and not with the tier, since
+/// this half runs on every leg.
 fn install_upgrade_keeps_policy(ctx: &Ctx) -> Result<()> {
     let up = Upgrades::begin()?;
     let broken = Path::new(WORK).join("broken.toml");
@@ -380,6 +425,7 @@ fn install_upgrade_keeps_policy(ctx: &Ctx) -> Result<()> {
         up.active.display()
     );
     let (refuses, _) = up.release_with("refuses", &bind)?;
+    let (blind, _) = up.release_with("blind", "InaccessiblePaths=/sys/kernel/btf/vmlinux")?;
     let (newer, newer_unit) = up.release_with("newer", "# newer")?;
     let policy = || anyhow::Ok(ctx.status_json()?["policy"].clone());
 
@@ -398,6 +444,29 @@ fn install_upgrade_keeps_policy(ctx: &Ctx) -> Result<()> {
     );
     ensure!(installed_is(&good_unit)?, "not rolled back");
     ensure!(policy()?["rejected"] == false, "{}", policy()?);
+
+    // At Tx nothing is enforced, and it stays so: the 60 s are not used up.
+    let began = Instant::now();
+    let out = sh(&blind.join("install.sh"), &[])?;
+    let took = began.elapsed();
+    let err = String::from_utf8_lossy(&out.stderr);
+    let journal = Command::new("journalctl")
+        .args(["-u", "trueroot.service", "-n", "300", "--no-pager"])
+        .args(["-o", "short-precise"])
+        .output()?;
+    let journal = String::from_utf8_lossy(&journal.stdout);
+    for line in journal.lines() {
+        if line.contains("host UNPROTECTED") || line.contains("tier: ") {
+            println!("  | {line}");
+        }
+    }
+    println!("RESULT tier Tx: install.sh ended after {took:.1?}");
+    ensure!(out.status.code() == Some(1), "tier Tx: {}", out.status);
+    ensure!(err.contains("(tier Tx)"), "the reason is not said");
+    ensure!(err.contains("host UNPROTECTED"), "its journal is not shown");
+    ensure!(took < Duration::from_secs(60), "waited for it: {took:.1?}");
+    ensure!(installed_is(&good_unit)?, "not rolled back");
+    ensure_running(ctx, &fs::read(&up.harness.kept)?)?;
 
     // Both refuse it: broken on disk since the old daemon read it.
     write_file(&up.active, "not a policy\n")?;

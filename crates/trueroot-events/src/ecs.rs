@@ -420,8 +420,9 @@ pub struct SelfProtInfo {
     pub hook: String,
     /// What was acted on, in words.
     pub target: String,
-    /// Repeats of this record (same process, hook and target) the kernel
-    /// counted instead of recording, since the previous record. Omitted
+    /// Repeats of this record (same process, hook and target; for
+    /// `file_send_sigiotask` outside every guarded lineage, any process) the
+    /// kernel counted instead of recording, since the previous record. Omitted
     /// when 0. `SCHEMA_VERSION` 2.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub suppressed: u32,

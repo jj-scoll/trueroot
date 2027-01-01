@@ -161,6 +161,13 @@ fn reload_pending_accepts_to_active_and_rejects_to_rejected() {
     assert_eq!(st.rejected, Some(true));
     assert_eq!(rt.object_coverage(), good_cov.as_slice());
 
+    // Not cleared by the active one, which the daemon loads again at times.
+    let refused = rt.status().lock().unwrap().last_error.clone();
+    rt.start();
+    let st = rt.status().lock().unwrap().clone();
+    assert_eq!((st.generation, st.rejected), (3, Some(true)));
+    assert_eq!(st.last_error, refused);
+
     // The next one that applies clears it.
     write(t.path(), PENDING, &good);
     rt.reload_pending();

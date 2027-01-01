@@ -203,12 +203,16 @@ pub struct TierDecision {
 ///   `CAP_PERFMON` together
 pub fn read_facts(env: &ProbeEnv) -> ProbeResult {
     let read = |rel: &str| fs::read_to_string(env.root.join(rel)).ok();
+    let proc = |name: &str| match env.root.to_str() {
+        Some("/") => trueroot_common::fsid::read_proc(name).ok(),
+        _ => read(&format!("proc/{name}")),
+    };
 
-    let kernel_release = read("proc/sys/kernel/osrelease")
+    let kernel_release = proc("sys/kernel/osrelease")
         .map(|s| s.trim().to_string())
         .unwrap_or_default();
     let kernel = parse_kernel(&kernel_release);
-    let kernel_version = read("proc/sys/kernel/version")
+    let kernel_version = proc("sys/kernel/version")
         .map(|s| s.trim().to_string())
         .unwrap_or_default();
     let os_release = read("etc/os-release")
@@ -241,7 +245,7 @@ pub fn read_facts(env: &ProbeEnv) -> ProbeResult {
 
     let lockdown = read("sys/kernel/security/lockdown").and_then(|s| parse_lockdown(&s));
     let cgroup2 = env.root.join("sys/fs/cgroup/cgroup.controllers").is_file();
-    let privileged = read("proc/self/status")
+    let privileged = proc("self/status")
         .and_then(|s| parse_cap_eff(&s))
         .is_some_and(|caps| {
             caps & CAP_SYS_ADMIN != 0 || caps & (CAP_BPF | CAP_PERFMON) == (CAP_BPF | CAP_PERFMON)
@@ -274,7 +278,7 @@ fn os_release_value(text: &str, key: &str) -> String {
 /// The running kernel's version triple, from `/proc/sys/kernel/osrelease`;
 /// (0,0,0) when it cannot be read.
 pub fn running_kernel() -> (u32, u32, u32) {
-    let release = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
+    let release = trueroot_common::fsid::read_proc("sys/kernel/osrelease").unwrap_or_default();
     parse_kernel(&release)
 }
 

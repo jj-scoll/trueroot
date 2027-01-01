@@ -9,14 +9,17 @@
 //! still depend on the process it is about: `cmdline`, `environ`, `maps` and
 //! the like are read from its memory ([`crate::helper`]).
 
-use std::ffi::{CStr, CString};
+use std::ffi::{CStr, CString, OsString};
 use std::fs::File;
 use std::io::{self, Read};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
+use std::thread;
 
 use trueroot_common::fsid::Mounts;
 
@@ -91,7 +94,7 @@ impl Procfs {
 
     /// A directory that stands in for it.
     #[cfg(test)]
-    pub fn under(dir: &std::path::Path) -> io::Result<Self> {
+    pub fn under(dir: &Path) -> io::Result<Self> {
         File::open(dir).map(Self::at_dir)
     }
 
@@ -134,10 +137,46 @@ impl Procfs {
         Ok(Self { root, is_own: true })
     }
 
+    pub fn root(&self) -> BorrowedFd<'_> {
+        self.root.as_fd()
+    }
+
+    /// The pid namespace of this process, as the inode number of its file. By
+    /// `self`: what is mounted at `/proc` can show another namespace, where
+    /// this process has another pid.
+    pub fn pid_namespace(&self) -> io::Result<u64> {
+        let file = self.open_at("self/ns/pid", libc::O_PATH)?;
+        Ok(file.metadata()?.ino())
+    }
+
     /// The mounts that this process sees.
     pub fn mounts(&self) -> io::Result<Mounts> {
         let table = self.read(std::process::id(), "mountinfo")?;
         Mounts::of_table(&String::from_utf8_lossy(&table))
+    }
+
+    /// Runs `f`, which goes by path, with the path that leads to this procfs: `.`
+    /// in a thread that has a working directory of its own.
+    pub fn within<T: Send>(&self, f: impl FnOnce(&Path) -> T + Send) -> io::Result<T> {
+        let run = || {
+            // SAFETY: a flag, and a descriptor that `self` keeps open.
+            let r = unsafe {
+                match libc::unshare(libc::CLONE_FS) {
+                    0 => libc::fchdir(self.root.as_raw_fd()),
+                    e => e,
+                }
+            };
+            match r {
+                0 => Ok(f(Path::new("."))),
+                _ => Err(io::Error::last_os_error()),
+            }
+        };
+        thread::scope(|s| {
+            let name = thread::current().name().unwrap_or("trueroot").to_owned();
+            let ran = thread::Builder::new().name(name).spawn_scoped(s, run)?;
+            ran.join()
+                .unwrap_or_else(|_| Err(io::Error::other("its thread panicked")))
+        })
     }
 
     /// Whether nobody else can open or cover its directories.
@@ -157,14 +196,38 @@ impl Procfs {
         self.at(pid, name, libc::O_RDONLY)
     }
 
-    /// The file `pid` runs.
+    /// The file `pid` runs, not opened for anything (`O_PATH`).
+    pub fn exe_file(&self, pid: u32) -> io::Result<File> {
+        self.at(pid, "exe", libc::O_PATH)
+    }
+
+    /// The same, as stat(2) has it.
     pub fn exe(&self, pid: u32) -> io::Result<ExeId> {
-        let m = self.at(pid, "exe", libc::O_PATH)?.metadata()?;
+        let m = self.exe_file(pid)?.metadata()?;
         Ok(ExeId(m.dev(), m.ino()))
     }
 
+    /// Opens the file that this process has open as `file` once more, for
+    /// reading, whatever `file` was opened for. `flags` are more ones.
+    pub fn reopen(&self, file: BorrowedFd, flags: libc::c_int) -> io::Result<File> {
+        let name = format!("fd/{}", file.as_raw_fd());
+        self.at(std::process::id(), &name, libc::O_RDONLY | flags)
+    }
+
+    /// The path of the file that this process has open as `file`, as the kernel
+    /// prints it.
+    pub fn path_of(&self, file: BorrowedFd) -> io::Result<PathBuf> {
+        let name = format!("fd/{}", file.as_raw_fd());
+        let path = self.exe_path(std::process::id(), &name)?;
+        Ok(PathBuf::from(OsString::from_vec(path)))
+    }
+
     fn at(&self, pid: u32, name: &str, flags: libc::c_int) -> io::Result<File> {
-        let path = CString::new(format!("{pid}/{name}"))?;
+        self.open_at(&format!("{pid}/{name}"), flags)
+    }
+
+    fn open_at(&self, path: &str, flags: libc::c_int) -> io::Result<File> {
+        let path = CString::new(path)?;
         let path: &CStr = &path;
         // SAFETY: `path` is NUL-terminated and outlives the call; returns a
         // new fd or -1.
@@ -346,8 +409,14 @@ mod tests {
             "{threads:?}, not both {me} and {here}"
         );
         assert!(proc.threads(u32::MAX).is_err());
+        let before = std::env::current_dir().unwrap();
+        let stat = proc.within(|root| std::fs::read(root.join("self/stat")).unwrap());
+        assert!(stat.unwrap().starts_with(format!("{me} (").as_bytes()));
+        assert_eq!(std::env::current_dir().unwrap(), before);
         let exe = std::env::current_exe().unwrap().metadata().unwrap();
         assert_eq!(proc.exe(me).unwrap(), ExeId(exe.dev(), exe.ino()));
+        let pids = std::fs::metadata("/proc/self/ns/pid").unwrap();
+        assert_eq!(proc.pid_namespace().unwrap(), pids.ino());
         assert_eq!(
             proc.read(u32::MAX, "stat").unwrap_err().kind(),
             io::ErrorKind::NotFound

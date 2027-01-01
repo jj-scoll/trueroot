@@ -43,12 +43,14 @@ export T
 : >"$T/clock"
 
 mkdir "$T/bin"
-# NO_NAMES=1: the host's name service does not answer.
+# NO_NAMES=1: the host's name service does not answer. USER_NAME=<name>: what
+# it answers. `looked-up` has a line for each question.
 cat >"$T/bin/id" <<'STUB'
 #!/bin/sh
 if [ "$1" = -un ]; then
+	echo x >>"$T/looked-up"
 	[ -z "${NO_NAMES:-}" ] || exec held
-	echo "some body"
+	printf '%s\n' "${USER_NAME:-some body}"
 	exit
 fi
 echo "${FAKE_UID:-0}"
@@ -56,13 +58,16 @@ STUB
 # Time passes only here. SIGNAL=<name>: the first sleep, which is during the
 # health gate, sends the installer that signal. A tenth of a second is the
 # wait for a command that runs beside the installer: it does not count, and
-# is over at once if that command is a chmod that hangs (HELD).
+# is over at once if that command is the one that hangs (HELD). The installer
+# then has no other child but this one. All others get the time they need.
 SLEEP=$(command -v sleep)
 cat >"$T/bin/sleep" <<STUB
 #!/bin/sh
 if [ "\$1" = 0.1 ]; then
-	case \${HELD:-} in "" | /proc) exec $SLEEP 0.1 ;; esac
-	exit
+	read -r children 2>/dev/null <"/proc/\$PPID/task/\$PPID/children"
+	read -r held 2>/dev/null <"\$T/held"
+	[ "\$children" != "\$held \$\$" ] || exit 0
+	exec $SLEEP 0.1
 fi
 STUB
 cat >>"$T/bin/sleep" <<'STUB'
@@ -79,7 +84,7 @@ wc -l <"$T/clock"
 STUB
 cat >"$T/bin/logger" <<'STUB'
 #!/bin/sh
-echo "$*" >>"$T/syslog"
+printf '%s\n' "$*" >>"$T/syslog"
 STUB
 cat >"$T/bin/sync" <<'STUB'
 #!/bin/sh
@@ -125,8 +130,9 @@ for to; do :; done
 exec $(command -v rm) "\$@"
 STUB
 # HELD=<path>: chmod waits there for another program and changes nothing. With
-# /proc it is the search for open directories that waits. `held` has the pid of
-# the one that waits. FIXED=<path>: its mode cannot be changed.
+# /proc it is the search for open directories that waits, with `policy check`
+# that command of the installed version. `held` has the pid of the one that
+# waits. FIXED=<path>: its mode cannot be changed.
 cat >"$T/bin/chmod" <<STUB
 #!/bin/sh
 for to; do :; done
@@ -136,13 +142,20 @@ exec $(command -v chmod) "\$@"
 STUB
 # NAMED=<path>: to the search, what has $T/elsewhere open has that path open, as
 # a process with mounts of its own can. KILLED=<command>: that one, of those the
-# search is made of, ends by SIGKILL.
+# search is made of, ends by SIGKILL. KILLED=find-later: find, after it has
+# written one path and the first character of the next. MANY=1: so many processes
+# run that their files in /proc do not fit in one command line.
 cat >"$T/bin/find" <<STUB
 #!/bin/sh
 case "\$1" in
 /proc/*)
 	[ "\${HELD:-}" != /proc ] || exec held
+	[ -z "\${MANY:-}" ] || exit 126
 	[ "\${KILLED:-}" != find ] || kill -s KILL "\$\$"
+	if [ "\${KILLED:-}" = find-later ]; then
+		printf '%s\0/' "\$T"
+		kill -s KILL "\$\$"
+	fi
 	if [ -n "\${NAMED:-}" ]; then
 		for a; do
 			[ "\$a" != "\$NAMED" ] || a=\$T/elsewhere
@@ -156,10 +169,12 @@ case "\$1" in
 esac
 exec $(command -v find) "\$@"
 STUB
+# It must not end by itself in a test. The 600 waits for `policy check` that are
+# over at once took up to 55 s on a busy host.
 cat >"$T/bin/held" <<STUB
 #!/bin/sh
 echo \$\$ >"\$T/held"
-exec $SLEEP 20
+exec $SLEEP 300
 STUB
 # The tests may run as root or not. OWNER=<uid>: whose the processes are.
 cat >"$T/bin/stat" <<STUB
@@ -177,14 +192,40 @@ STUB
 cat >"$T/bin/xargs" <<STUB
 #!/bin/sh
 [ "\${KILLED:-}" != xargs ] || kill -s KILL "\$\$"
+[ -z "\${MANY:-}" ] || set -- -n 20 "\$@"
 exec $(command -v xargs) "\$@"
 STUB
+# ROOM="<real uid> <effective uid>": a process with those has room for more open
+# files than all others.
+cat >"$T/bin/grep" <<STUB
+#!/bin/sh
+case "\$*" in
+*FDSize*)
+	[ -z "\${MANY:-}" ] || [ "\$#" -le 25 ] || exit 126
+	[ -z "\${ROOM:-}" ] ||
+		printf '/proc/1/status:%s\n' "Uid: \$ROOM 0 0" "FDSize: 1000000000"
+	;;
+esac
+exec $(command -v grep) "\$@"
+STUB
+# SLOW_LOOK=<command>: what it waits for. `journal` says how far it came.
+# DEAF_LOOK=1: SIGTERM does not end it. It says when it was asked, and for what.
 cat >"$T/bin/journalctl" <<'STUB'
 #!/bin/sh
+last=$(tail -n 1 "$T/starts")
+echo "journal, $(($(wc -l <"$T/clock") - ${last:-0})) s after the start of $("$TRUEROOT_INSTALL_ROOT/usr/local/bin/trueroot" --version): $*"
+[ -n "${SLOW_LOOK:-}" ] || exit 0
+[ -z "${DEAF_LOOK:-}" ] || trap '' TERM
+echo asked >"$T/journal"
+$SLOW_LOOK
+echo whole >"$T/journal"
 STUB
-# `active` exists while the fake service runs. A binary whose text says
-# CRASHES restarts once more every time NRestarts is read. One that never
-# comes up (tier Tx) uses up systemd's start limit: every later start is
+# `active` exists while the fake service runs, and `starts` has the time of
+# each start. A binary whose text says CRASHES restarts once more every time
+# NRestarts is read; one with CRASH_AT=<n> does so once, after its <n>th
+# `status`. With DEAF systemd gives no answer to every second of these
+# questions while SLOW lasts. One that never
+# comes up (tier T0 or Tx) uses up systemd's start limit: every later start is
 # refused until reset-failed. Like the daemon, it loads the rules once, at the
 # start: `rules-bad` is there when the config names a rules directory that is
 # missing, that group or others can write to, or that has a rule saying FAILS.
@@ -212,7 +253,8 @@ case "$*" in
 		cat "$TRUEROOT_INSTALL_ROOT/var/lib/trueroot/policy/active.toml" >"$T/loaded" 2>/dev/null
 	fi
 	touch "$T/active"
-	rm -f "$T/rules-bad" "$T/polls"
+	wc -l <"$T/clock" >>"$T/starts"
+	rm -f "$T/rules-bad" "$T/polls" "$T/crashed"
 	etc=$TRUEROOT_INSTALL_ROOT/etc/trueroot
 	rules=$(sed -n 's/^sigma_rules_dir = "\(.*\)"$/\1/p' "$etc/config.toml" 2>/dev/null)
 	if [ -n "$rules" ]; then
@@ -220,17 +262,31 @@ case "$*" in
 		[ -d "$rules" ] && [ -z "$(find "$etc" ! -type l -perm /022)" ] &&
 			! grep -rq FAILS "$rules" || touch "$T/rules-bad"
 	fi
-	if grep -q '^tier=Tx' "$TRUEROOT_INSTALL_ROOT/usr/local/bin/trueroot"; then
+	if grep -q '^tier=T[0x]' "$TRUEROOT_INSTALL_ROOT/usr/local/bin/trueroot"; then
 		touch "$T/start-limit-hit"
 	fi
 	;;
 "reset-failed trueroot.service") rm -f "$T/start-limit-hit" ;;
 "disable --now trueroot.service") [ -n "${STUCK:-}" ] || rm -f "$T/active" ;;
 "is-active --quiet trueroot.service") [ -e "$T/active" ] ;;
+"show -p InvocationID --value trueroot.service") echo "run$(wc -l <"$T/starts")" ;;
 "show -p NRestarts --value trueroot.service")
-	if grep -q CRASHES "$TRUEROOT_INSTALL_ROOT/usr/local/bin/trueroot"; then
-		echo x >>"$T/restarts"
-	fi
+	flags=$(sed -n 2p "$TRUEROOT_INSTALL_ROOT/usr/local/bin/trueroot")
+	polls=$(cat "$T/polls" 2>/dev/null | wc -l)
+	case $flags in
+	*CRASHES*) echo x >>"$T/restarts" ;;
+	*CRASH_AT=*)
+		at=${flags##*CRASH_AT=}
+		if [ "$polls" -ge "${at%% *}" ] && [ ! -e "$T/crashed" ]; then
+			touch "$T/crashed"
+			echo x >>"$T/restarts"
+		fi
+		;;
+	*DEAF*)
+		slow=${flags##*SLOW=}
+		[ "$polls" -gt "${slow%% *}" ] || [ $((polls % 2)) = 0 ] || exit 1
+		;;
+	esac
 	wc -l <"$T/restarts"
 	;;
 esac
@@ -248,7 +304,7 @@ export PATH="$T/bin:$PATH"
 # counts the rows; LARGE_SHIPPED: its shipped policy is one. MUTE: `status --json` fails. CTRL_C: Ctrl-C while that runs, which reaches the process in
 # `installer` too. CHECK_RC=<n>: what `policy check` exits with.
 # BLIPS: the fifth and sixth `status` say unhealthy. FADES: every one from the
-# fifth on.
+# fifth on. SLOW=<n>: the first <n>.
 fake_bin() {
 	cat >"$1" <<BIN
 #!/bin/sh
@@ -272,11 +328,20 @@ case "$*" in
 	polls=$(wc -l <"$T/polls")
 	! grep -q '^# .*BLIPS' "$0" || [ "$polls" -lt 5 ] || [ "$polls" -gt 6 ] || exit 1
 	! grep -q '^# .*FADES' "$0" || [ "$polls" -lt 5 ] || exit 1
+	slow=$(sed -n '2s/.* SLOW=\([0-9]*\).*/\1/p' "$0")
+	[ "$polls" -gt "${slow:-0}" ] || exit 1
 	! grep -q -e rules_missing -e rules_damaged "${STATUS_JSON:-$T/status.json}" || exit 1
 	flag NO_FIELD || { ! refuses "$T/loaded" && ! large "$T/loaded"; } || exit 1
 	case $3:$tier in T0:T? | T1:T1 | T1:T2 | T2:T2) [ "$tier" != Tx ] ;; *) exit 1 ;; esac
 	;;
 "status --json")
+	# Not in a pipe, the installer only shows it: as journalctl above.
+	[ -z "${SLOW_LOOK:-}" ] || [ -p /dev/stdout ] || {
+		[ -z "${DEAF_LOOK:-}" ] || trap '' TERM
+		echo asked >"$T/shown"
+		$SLOW_LOOK
+		echo whole >"$T/shown"
+	}
 	[ -e "$T/active" ] || {
 		echo '{"reason":"no status file","running":false}'
 		exit 3
@@ -306,6 +371,7 @@ case "$*" in
 	sed "s/@TIER@/$tier/; s/@ERR@/$err/; s/@REJECTED@/$rejected/; /$no_field/d" "${STATUS_JSON:-$T/status.json}"
 	;;
 "policy check "*)
+	[ "${HELD:-}" != "policy check" ] || exec held
 	[ -z "${CHECK_RC:-}" ] || exit "$CHECK_RC"
 	! refuses "$3" || exit 2
 	;;
@@ -357,11 +423,19 @@ archive() {
 }
 archive v1 1.0.0 T1
 archive v2 2.0.0 T1
-archive bad 3.0.0 Tx
+archive bad 3.0.0 T0
+archive blind 3.2.0 Tx
+archive blindslow 3.3.0 Tx HANGS
 archive crashes 4.0.0 T1 CRASHES
+archive never 3.1.0 T1 SLOW=99 CRASHES
+archive slow 4.4.0 T1 SLOW=50 DEAF
+archive slowonce 4.5.0 T1 SLOW=6 CRASH_AT=3
+archive slowcrash 4.6.0 T1 SLOW=99 CRASH_AT=20
+archive slowold 0.9.2 T1 SLOW=30 CRASH_AT=3
+archive slowfirst 4.7.0 T1 SLOW=15 CRASH_AT=3
 archive old 0.9.0 T1 NO_FLAG
 archive oldbad 0.9.1 Tx NO_FLAG
-archive hangs 5.0.0 Tx HANGS
+archive hangs 5.0.0 T0 HANGS
 archive blips 4.1.0 T1 BLIPS
 archive blipcrash 4.2.0 T1 BLIPS CRASHES
 archive fades 4.3.0 T1 FADES
@@ -399,7 +473,10 @@ echo '# edited' >>"$T/edited/sigma/linux/log_wipe.yml"
 reseal edited
 echo 'retention_days = 1' >"$T/given.toml"
 
-UNITS="trueroot-watchdog.service trueroot-watchdog.timer trueroot.service trueroot.slice"
+# PID 1's scope is not trueroot's: others can have settings beside this file.
+SCOPE_DIR=/etc/systemd/system/init.scope.d
+UNITS="trueroot-watchdog.service trueroot-watchdog.timer trueroot.service trueroot.slice
+init.scope.d/10-trueroot.conf"
 
 # new_root: an empty host.
 new_root() {
@@ -411,6 +488,7 @@ new_root() {
 	echo keep >"$R/usr/local/bin/other"
 	rm -f "$T/active" "$T/loaded" "$T/installer" "$T/start-limit-hit" "$T/rules-bad" "$T/no-space"
 	: >"$T/restarts"
+	: >"$T/starts"
 	: >"$T/systemctl.log"
 	: >"$T/clock"
 	: >"$T/syslog"
@@ -481,6 +559,11 @@ user_rules_kept() {
 }
 no_leftovers() { [ -z "$(find "$R" -name '*.new' -o -name '.trueroot-install*' -o -name pending -o -name new-config.toml)" ]; }
 said() { grep -q -e "$1" "$T/err"; }
+# titled <version>: what a version at tier Tx said is shown under a line that
+# says whose it is.
+titled() {
+	[ "$(grep -A 1 "^install: status and journal of trueroot $1, which was not accepted " "$T/err" | tail -n 1)" = "{" ]
+}
 # The policy comes first: the reboot ends what is in force from before.
 said_to_reboot() { said 'check the policy, then reboot.*policy: line.*trueroot policy apply'; }
 called() { grep -q -x -e "$1" "$T/systemctl.log"; }
@@ -520,6 +603,16 @@ upgrade_refused() {
 	check "the service was touched" [ -z "$(grep -v '^is-active ' "$T/systemctl.log")" ]
 }
 gone() { ! kill -0 "$1" 2>/dev/null; }
+# until_open <pid> <directory>: goes on when that process has it open, and fails
+# the case after 30 s. An upgrade that starts too early finds nobody, and a case
+# that expects just that would pass whatever the installer does.
+until_open() {
+	for _ in $(seq 300); do
+		[ ! "/proc/$1/fd/0" -ef "$2" ] || return 0
+		"$SLEEP" 0.1
+	done
+	bad="$bad; process $1 never had $2 open"
+}
 # old_install: v1, with the directories of an earlier version.
 old_install() {
 	new_root
@@ -627,6 +720,7 @@ for d in run/trueroot var/log/trueroot/ecs; do
 	snapshot >"$T/before"
 	"$SLEEP" 60 <"$R/$d" &
 	pid=$!
+	until_open "$pid" "$R/$d"
 	for i in 1 2; do # the second time the directory is closed already
 		run v2 install.sh
 		upgrade_refused "^install: .*so nothing was installed. End them, then run install.sh again"
@@ -638,7 +732,7 @@ for d in run/trueroot var/log/trueroot/ecs; do
 	check "exit $rc with a process of root" rc_is 0
 	run v1 install.sh
 	check "exit $rc with the process still there" rc_is 2
-	kill "$pid"
+	check "process $pid ended too early" kill "$pid"
 	wait "$pid" 2>/dev/null || :
 	run v1 install.sh
 	check "exit $rc afterwards" rc_is 0
@@ -655,15 +749,11 @@ D="$R/run/trueroot" python3 -c 'import os, time
 os.dup2(os.open(os.environ["D"], os.O_PATH), 0)
 time.sleep(60)' &
 pid=$!
-for i in $(seq 50); do
-	[ "$(readlink "/proc/$pid/fd/0")" != "$R/run/trueroot" ] || break
-	"$SLEEP" 0.1
-done
-check "it is not open" [ "$(readlink "/proc/$pid/fd/0")" = "$R/run/trueroot" ]
+until_open "$pid" "$R/run/trueroot"
 run v2 install.sh
 check "exit $rc" rc_is 0
 check version installed_is v2
-kill "$pid"
+check "process $pid ended too early" kill "$pid"
 end
 
 begin an_upgrade_goes_on_beside_another_directory_of_the_same_name
@@ -671,12 +761,13 @@ old_install
 mkdir -p "$T/elsewhere"
 "$SLEEP" 60 <"$T/elsewhere" &
 pid=$!
+until_open "$pid" "$T/elsewhere"
 export NAMED="$R/run/trueroot"
 run v2 install.sh
 unset NAMED
 check "exit $rc" rc_is 0
 check version installed_is v2
-kill "$pid"
+check "process $pid ended too early" kill "$pid"
 end
 
 fi
@@ -698,41 +789,142 @@ check "exit $rc afterwards" rc_is 0
 check version installed_is v2
 end
 
+# As when the disk is slow: a command beside the installer has not even made its
+# output file when its time is up, and the installer reads that file. In this
+# copy such a command never comes that far: `held` is there in its place.
+begin an_upgrade_stops_if_a_search_does_not_even_start
+cp -r "$T/v2" "$T/late"
+# shellcheck disable=SC2016 # expanded by that copy
+sed -i 's|^\t\(("$@") .*\) &$|\t{ [ "$out" != "$LATE" ] \|\| exec held 9>\&-; \1; } \&|' "$T/late/install.sh"
+reseal late
+check "it is not a copy that starts late" [ "$(grep -c 'exec held' "$T/late/install.sh")" = 1 ]
+for f in open most; do
+	old_install
+	rm -f "$T/held"
+	export LATE="$R/var/lib/trueroot-install/$f.new"
+	[ "$f" = open ] || export KILLED=find # only then it searches for the users
+	run late install.sh
+	unset LATE KILLED
+	upgrade_refused '^install: /proc does not say.*so nothing was installed'
+	check "$f: it was not late" kill -0 "$(cat "$T/held")"
+	kill "$(cat "$T/held")" || :
+done
+end
+
+# The search fails at once here, so that the users are named.
+begin an_upgrade_names_who_started_a_setuid_program
+old_install
+export KILLED=find ROOM="4242 0"
+run v2 install.sh
+unset KILLED ROOM
+upgrade_refused '^install: /proc does not say'
+check "not the user" said '^install: the processes of some body (uid 4242) have room for 1000000000 open files$'
+end
+
+begin an_upgrade_names_users_beside_very_many_processes
+old_install
+export MANY=1 ROOM="4242 4242"
+run v2 install.sh
+unset MANY ROOM
+upgrade_refused '^install: /proc does not say'
+check "no user" said '^install: the processes of some body (uid 4242) have room for [0-9]* open files$'
+end
+
+# As winbind gives them. The echo of some shells takes \c for the end and \n
+# for a new line.
+for u in 'CORP\carl' 'CORP\nick'; do
+	begin "an_upgrade_names_a_user_with_a_backslash_${u#?????}"
+	old_install
+	: >"$T/syslog"
+	"$SLEEP" 60 <"$R/run/trueroot" &
+	pid=$!
+	until_open "$pid" "$R/run/trueroot"
+	export USER_NAME="$u"
+	run v2 install.sh
+	unset USER_NAME
+	upgrade_refused "^install: .*so nothing was installed. End them, then run install.sh again"
+	line="process $pid of $u (uid 1000) has /run/trueroot open"
+	check "not in the output" grep -qxF "install: $line" "$T/err"
+	check "not in the system log" grep -qF "$line" "$T/syslog"
+	check "process $pid ended too early" kill "$pid"
+	end
+done
+
 # With many descriptors and a slow name service, that is what takes long.
 begin an_upgrade_looks_up_only_the_names_it_logs
 old_install
 mkdir -p "$T/elsewhere"
 "$SLEEP" 60 <"$T/elsewhere" &
 pid=$!
+until_open "$pid" "$T/elsewhere"
 export NO_NAMES=1 NAMED="$R/run/trueroot"
 run v2 install.sh
 unset NAMED
 check "exit $rc beside another directory" rc_is 0
-kill "$pid"
+check "process $pid ended too early" kill "$pid"
 "$SLEEP" 60 <"$R/run/trueroot" &
 pid=$!
+until_open "$pid" "$R/run/trueroot"
 run v1 install.sh
 unset NO_NAMES
 check "exit $rc with it open" rc_is 2
 check message said "^install: process $pid of ? (uid 1000) has /run/trueroot open"
-kill "$pid"
+check "process $pid ended too early" kill "$pid"
+end
+
+# Each of up to 20 look-ups would take 2 s.
+begin an_upgrade_asks_a_name_service_that_does_not_answer_only_once
+old_install
+pids=""
+for i in 1 2 3; do
+	"$SLEEP" 60 <"$R/run/trueroot" &
+	pids="$pids $!"
+	until_open "$!" "$R/run/trueroot"
+done
+rm -f "$T/looked-up"
+export NO_NAMES=1
+run v2 install.sh
+unset NO_NAMES
+upgrade_refused "^install: .*so nothing was installed. End them, then run install.sh again"
+for pid in $pids; do
+	check "process $pid" said "^install: process $pid of ? (uid 1000) has /run/trueroot open"
+	check "process $pid ended too early" kill "$pid"
+done
+check "$(wc -l <"$T/looked-up") look-ups" [ "$(wc -l <"$T/looked-up")" = 1 ]
 end
 
 begin an_upgrade_that_stops_says_if_no_daemon_runs
 old_install
 "$SLEEP" 60 <"$R/run/trueroot" &
 pid=$!
+until_open "$pid" "$R/run/trueroot"
 run v2 install.sh
 check "exit $rc" rc_is 2
 check "said so of one that runs" [ -z "$(grep 'no daemon' "$T/err")" ]
 rm "$T/active"
 run v2 install.sh
 upgrade_refused '^install: no daemon is running, so this host is not protected.*systemctl start trueroot.service'
-kill "$pid"
+check "process $pid ended too early" kill "$pid"
+end
+
+# The version that a killed run left has not passed the check, and it stays.
+begin an_upgrade_that_stops_says_if_what_is_installed_was_never_checked
+old_install
+"$SLEEP" 60 <"$R/run/trueroot" &
+pid=$!
+until_open "$pid" "$R/run/trueroot"
+run v2 install.sh
+check "exit $rc" rc_is 2
+check "said so of one that was checked" [ -z "$(grep 'did not finish' "$T/err")" ]
+touch "$R/var/lib/trueroot-install/pending"
+snapshot >"$T/before"
+run v2 install.sh
+upgrade_refused '^install: an earlier install did not finish.*has not passed the check'
+check "process $pid ended too early" kill "$pid"
 end
 
 # As when memory runs out.
-for c in find xargs stat; do
+for c in find find-later xargs stat; do
 	begin "an_upgrade_stops_if_the_search_is_cut_short_$c"
 	old_install
 	export KILLED=$c
@@ -747,9 +939,10 @@ begin an_upgrade_from_open_directories_says_to_restart_the_host_once
 old_install
 "$SLEEP" 60 <"$R/run/trueroot" &
 pid=$!
+until_open "$pid" "$R/run/trueroot"
 run v2 install.sh
 check "exit $rc with it open" rc_is 2
-kill "$pid"
+check "process $pid ended too early" kill "$pid"
 wait "$pid" 2>/dev/null || :
 for i in 1 2; do
 	run v2 install.sh
@@ -779,7 +972,7 @@ if in_part 3; then
 # Both scripts name the units one by one; a new unit file must reach them.
 begin scripts_name_every_packaged_unit
 : >"$T/err"
-shipped=$(find "$HERE/systemd" -type f -exec basename {} \; | LC_ALL=C sort | xargs)
+shipped=$(cd "$HERE/systemd" && find . -type f | sed 's|^\./||' | LC_ALL=C sort | xargs)
 for s in install.sh uninstall.sh; do
 	named=$(sed -n 's/^UNITS="\(.*\)"$/\1/p' "$HERE/$s" | xargs -n1 | LC_ALL=C sort | xargs)
 	check "$s names '$named', packaging/systemd has '$shipped'" [ "$named" = "$shipped" ]
@@ -810,6 +1003,16 @@ check slice grep -qx 'Slice=trueroot.slice' "$u"
 min=$(sed -n 's/^MemoryMin=//p' "$u")
 check "MemoryMin=$min" [ -n "$min" ]
 check trueroot.slice grep -qx "MemoryMin=$min" "$HERE/systemd/trueroot.slice"
+end
+
+# systemd takes the last setting in the order of the files' names, whatever
+# directory they are in: what `systemctl set-property` (50-MemoryMin.conf) and
+# docs/usage.md (override.conf) write must come after ours.
+begin the_hosts_own_setting_for_pid_1_wins
+: >"$T/err"
+ours=$(cd "$HERE/systemd" && find . -path './init.scope.d/*' -type f)
+check "'$ours'" [ "$(printf '%s\n' "${ours##*/}" 50-MemoryMin.conf override.conf | LC_ALL=C sort | head -n 1)" = 10-trueroot.conf ]
+check "more than one setting" [ "$(grep -v '^#' "$HERE/systemd/$ours" | xargs)" = "[Scope] MemoryMin=64M" ]
 end
 
 # The daemon reads the packs where the profile says.
@@ -896,13 +1099,31 @@ end
 begin failed_upgrade_rolls_back
 echo '# older unit' >"$R/etc/systemd/system/trueroot.service"
 rm -f "$R/etc/systemd/system/trueroot.slice" # 0.1.0-rc.4 has none
+rm -rf "${R:?}$SCOPE_DIR"                 # nor has 0.1.0-rc.5 this
 run bad install.sh
 check "exit $rc" rc_is 1
 check binary installed_is v2
 check unit grep -qx '# older unit' "$R/etc/systemd/system/trueroot.service"
 check slice absent /etc/systemd/system/trueroot.slice
+check "PID 1's memory" absent "$SCOPE_DIR"
 check config present /etc/trueroot/config.toml
 check "not running" [ -e "$T/active" ]
+check leftovers no_leftovers
+end
+
+begin failed_upgrade_puts_back_what_was_set_for_pid_1
+mkdir -p "$R$SCOPE_DIR"
+echo '# older' >"$R$SCOPE_DIR/10-trueroot.conf"
+echo '# the host' >"$R$SCOPE_DIR/override.conf"
+run bad install.sh
+check "exit $rc" rc_is 1
+check ours grep -qx '# older' "$R$SCOPE_DIR/10-trueroot.conf"
+check "the host's" grep -qx '# the host' "$R$SCOPE_DIR/override.conf"
+rm "$R$SCOPE_DIR/10-trueroot.conf"
+run bad install.sh
+check "without ours: exit $rc" rc_is 1
+check "without ours: ours" absent "$SCOPE_DIR/10-trueroot.conf"
+check "without ours: the host's" grep -qx '# the host' "$R$SCOPE_DIR/override.conf"
 check leftovers no_leftovers
 end
 
@@ -911,6 +1132,99 @@ run crashes install.sh
 check "exit $rc" rc_is 1
 check binary installed_is v2
 end
+
+# apart: the seconds between the last two starts, that of a new version and
+# that of the one put back in its place.
+apart() { tail -n 2 "$T/starts" | xargs | awk '{ print $2 - $1 }'; }
+# since_start: the seconds from the last start to the end of the run.
+since_start() { echo $(($(wc -l <"$T/clock") - $(tail -n 1 "$T/starts"))); }
+
+# In 30 s without a heartbeat enforcement ends, and the version put back needs
+# some of them for its own start.
+begin a_version_that_never_starts_is_put_back_in_time
+run never install.sh
+check "exit $rc" rc_is 1
+check binary installed_is v2
+check message said '^install: trueroot 3.1.0 is not healthy at T1 (60 s to come up, or 10 s if it crashes in an upgrade,'
+check "back after $(apart) s" [ "$(apart)" -le 12 ]
+end
+
+# What it shows of the failed version comes before that. `timeout` does not
+# know the clock of these tests, so this takes 6 s, and 8 s for the deaf ones.
+for kind in slow deaf; do
+	begin "a_${kind}_status_or_journal_does_not_delay_the_rollback"
+	rm -f "$T/shown" "$T/journal"
+	export SLOW_LOOK="$SLEEP 6"
+	[ "$kind" = slow ] || export DEAF_LOOK=1
+	run never install.sh
+	unset SLOW_LOOK DEAF_LOOK
+	check "exit $rc" rc_is 1
+	check binary installed_is v2
+	for f in shown journal; do
+		check "$f: $(cat "$T/$f")" [ "$(cat "$T/$f")" = asked ]
+	done
+	end
+done
+
+# It has removed the programs of the version before, and does not load its own
+# later. What it said is shown once the previous version is healthy.
+begin a_version_that_runs_at_tier_tx_is_put_back_at_once
+run blind install.sh
+check "exit $rc" rc_is 1
+check binary installed_is v2
+check message said '^install: trueroot 3.2.0 is not accepted: it runs without its programs (tier Tx)'
+check "back after $(apart) s" [ "$(apart)" -le 2 ]
+check status said '"tier": "Tx"'
+check "whose status it is" titled 3.2.0
+check "$(grep '^journal' "$T/err")" said "^journal, 1[0-9] s after the start of trueroot 2.0.0: _SYSTEMD_INVOCATION_ID=run$(($(wc -l <"$T/starts") - 1)) "
+end
+
+# The first look is at second 0, so its twentieth, the last one before it
+# crashes, is at second 19.
+begin a_version_that_crashes_after_a_slow_start_is_put_back_at_once
+run slowcrash install.sh
+check "exit $rc" rc_is 1
+check binary installed_is v2
+check "back after $(apart) s" [ "$(apart)" -ge 19 ]
+check "back after $(apart) s" [ "$(apart)" -le 21 ]
+end
+
+# A busy host loads the programs for that long, and systemd does not always
+# answer.
+cp -r "$R" "$T/before-slow"
+for a in slow slowonce; do
+	begin "a_version_that_comes_up_in_time_is_kept_$a"
+	run "$a" install.sh
+	check "exit $rc" rc_is 0
+	check binary installed_is "$a"
+	end
+	rm -rf "${R:?}"
+	cp -r "$T/before-slow" "$R"
+done
+
+# There is no other version to go back to.
+begin a_previous_version_has_all_the_time_to_come_up_again
+cp "$T/slowold/trueroot" "$R/usr/local/bin/trueroot"
+run never install.sh
+check "exit $rc" rc_is 1
+check binary installed_is slowold
+check message said '^install: the previous version is back and healthy: trueroot 0.9.2'
+check "it did not crash" [ -e "$T/crashed" ]
+end
+
+# Such as after an update of the kernel.
+begin a_host_at_tier_tx_gets_only_a_version_that_does_better
+cp "$T/oldbad/trueroot" "$R/usr/local/bin/trueroot"
+run blind install.sh
+check "exit $rc" rc_is 3
+check binary installed_is oldbad
+check "it had $(since_start) s" [ "$(since_start)" -ge 60 ]
+run v2 install.sh
+check "then exit $rc" rc_is 0
+check "then binary" installed_is v2
+end
+rm -rf "${R:?}"
+mv "$T/before-slow" "$R"
 
 # Crashed while unhealthy, and healthy again after systemd's restart.
 begin crash_behind_a_blip_rolls_back
@@ -966,15 +1280,25 @@ unset CTRL_C_ON
 check "exit $rc" rc_is 0
 end
 
+# No version waits to be put back.
+new_root
+begin a_first_install_that_crashes_once_has_all_the_time_to_come_up
+run slowfirst install.sh
+check "exit $rc" rc_is 0
+check binary installed_is slowfirst
+end
+
 new_root
 begin failed_first_install_is_removed
 mkdir -p "$R/etc/default/grub.d" "$R/var/lib/trueroot"
 echo lsm >"$R/etc/default/grub.d/99-trueroot-lsm.cfg"
 echo event >"$R/var/lib/trueroot/store"
-run bad install.sh --config "$T/given.toml"
+run blind install.sh --config "$T/given.toml"
 check "exit $rc" rc_is 1
+check "it had $(since_start) s" [ "$(since_start)" -ge 60 ]
 check binary absent /usr/local/bin/trueroot
 for u in $UNITS; do check "$u" absent "/etc/systemd/system/$u"; done
+check "PID 1's memory" absent "$SCOPE_DIR"
 check config absent /etc/trueroot/config.toml
 check state absent /var/lib/trueroot-install
 check "event data" present /var/lib/trueroot/store
@@ -1465,7 +1789,8 @@ end
 # a copy. No run may touch them.
 NEIGHBOURS="/etc/trueroot/sigma.old /etc/trueroot/sigma.new /etc/trueroot/config.toml.new
 /etc/trueroot/config.toml.old /usr/local/bin/trueroot.new /etc/systemd/system/trueroot.service.new
-/etc/systemd/system/trueroot-mine.service.new"
+/etc/systemd/system/trueroot-mine.service.new $SCOPE_DIR/override.conf
+$SCOPE_DIR/10-trueroot.conf.new"
 beside_neighbours() {
 	new_root
 	run v1 install.sh --config "$T/v1/profiles/server.toml"
@@ -1526,7 +1851,7 @@ end
 # A kill during a copy can leave a directory where the next run needs a file.
 beside_neighbours
 begin a_run_recovers_from_its_own_leftovers
-for p in /etc/trueroot /usr/local/bin /etc/systemd/system /var/lib/trueroot-install; do
+for p in /etc/trueroot /usr/local/bin /etc/systemd/system "$SCOPE_DIR" /var/lib/trueroot-install; do
 	mkdir -p "$R$p/.trueroot-install.new/linux"
 	echo half >"$R$p/.trueroot-install.new/linux/rule.yml"
 done
@@ -1701,6 +2026,24 @@ unset FULL FULL_AT
 check "exit $rc" rc_is 3
 check "wrong cause" said 'could not be put back'
 check "an empty binary" installed_is bad
+run bad install.sh
+check "second run: exit $rc" rc_is 1
+check "second run: binary" installed_is v1
+check leftovers no_leftovers
+end
+
+# It answers after 10 s, so the disk is full only once it has been installed.
+begin a_version_at_tier_tx_that_stays_on_a_full_disk_says_why
+: >"$T/clock"
+export FULL="$R/usr/local/bin/" FULL_AT=5
+run blindslow install.sh
+unset FULL FULL_AT
+check "exit $rc" rc_is 3
+check binary installed_is blindslow
+check "wrong cause" said 'could not be put back'
+check status said '"tier": "Tx"'
+check "whose status it is" titled 3.3.0
+check "$(grep '^journal' "$T/err")" said "start of trueroot 3.3.0: _SYSTEMD_INVOCATION_ID=run$(wc -l <"$T/starts") "
 run bad install.sh
 check "second run: exit $rc" rc_is 1
 check "second run: binary" installed_is v1
@@ -1978,6 +2321,20 @@ for old in v1 nofield; do
 done
 end
 
+# A user can hold a directory that the policy names files in.
+begin an_upgrade_does_not_wait_for_a_policy_check_that_does_not_end
+old_install
+active own
+rm -f "$T/held"
+export HELD="policy check"
+run v2 install.sh
+unset HELD
+check "exit $rc" rc_is 0
+check version installed_is v2
+check "it did not go on without the check" kill -0 "$(cat "$T/held")"
+kill "$(cat "$T/held")" || :
+end
+
 # `policy check` only compiles, so the old version seems to take it.
 begin a_policy_that_does_not_fit_the_kernel_maps_does_not_undo_an_upgrade
 for own in LARGE 'LARGE ROWS'; do
@@ -2035,6 +2392,23 @@ CHECK_RC=70 run badpolicy install.sh
 check "exit $rc" rc_is 0
 check "did not name the error" said 'policy error: active.toml: bad .*names'
 check "did not say so" said 'not known'
+end
+
+# It could be one that the old version refuses too, so going back may not help.
+begin a_policy_check_that_ran_out_of_time_is_said_to_be_unknown
+new_root
+active own
+run v1 install.sh
+rm -f "$T/held"
+export HELD="policy check"
+run badpolicy install.sh
+unset HELD
+check "exit $rc" rc_is 0
+check binary installed_is badpolicy
+check "did not name the error" said 'policy error: active.toml: bad .*names'
+check "did not say so" said 'not known'
+check "the check had ended" kill -0 "$(cat "$T/held")"
+kill "$(cat "$T/held")" || :
 end
 
 # A policy that was refused while the installed version ran.
@@ -2110,6 +2484,7 @@ program_gone() {
 		absent /sys/fs/bpf/trueroot && absent /run/trueroot &&
 		absent /etc/default/grub.d/99-trueroot-lsm.cfg || return 1
 	for u in $UNITS; do absent "/etc/systemd/system/$u" || return 1; done
+	absent "$SCOPE_DIR"
 }
 
 populate
@@ -2202,7 +2577,8 @@ populate
 # remove() is the only thing that deletes; call it with other paths.
 begin uninstall_refuses_other_paths
 sed -n '/^log()/p; /^remove() {$/,/^}$/p' "$HERE/uninstall.sh" >"$T/remove.sh"
-for p in / /etc /var/lib /etc/trueroot/../passwd /var/lib/trueroot/ "" /etc/systemd/system/other.service; do
+for p in / /etc /var/lib /etc/trueroot/../passwd /var/lib/trueroot/ "" /etc/systemd/system/other.service \
+	"$SCOPE_DIR" "$SCOPE_DIR/override.conf"; do
 	rc=0
 	# shellcheck disable=SC2016 # expanded by the inner shell
 	ROOT="$R" PURGE=1 sh -c '. "$1"; remove "$2"' sh "$T/remove.sh" "$p" >"$T/err" 2>&1 || rc=$?

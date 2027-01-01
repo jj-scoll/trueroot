@@ -39,6 +39,8 @@ struct FakeResolver {
     canon: BTreeMap<PathBuf, PathBuf>,
     /// Directories others than root can write to.
     open: Vec<PathBuf>,
+    /// Directories that do not answer.
+    held: BTreeSet<PathBuf>,
 }
 
 impl FakeResolver {
@@ -61,6 +63,10 @@ impl FakeResolver {
     }
     fn open(mut self, dir: &str) -> Self {
         self.open.push(dir.into());
+        self
+    }
+    fn held(mut self, dir: &str) -> Self {
+        self.held.insert(dir.into());
         self
     }
     fn shared_ino_exe(mut self, name: &str, keys: &[InodeKey]) -> Self {
@@ -155,6 +161,9 @@ impl Resolver for FakeResolver {
     }
     fn exe_keys_unique(&self, name: &str) -> bool {
         !self.shared_ino.iter().any(|n| n == name)
+    }
+    fn unread(&self) -> BTreeSet<PathBuf> {
+        self.held.clone()
     }
 }
 
@@ -6730,6 +6739,29 @@ fn roots_rows_fit_up_to_those_kept_for_the_self_class() {
                 Err(e) => panic!("{map}: {e}"),
             }
         }
+    }
+}
+
+/// The same rows while a directory does not answer. What is excluded there then
+/// counts as a member, which could otherwise get the policy
+/// refused.
+#[test]
+fn too_many_rows_of_root_are_no_error_while_a_directory_does_not_answer() {
+    for (map, paths, max) in [
+        ("OBJ_CLASS", "/d/*", OBJ_CLASS_ROWS),
+        ("DIR_CLASS", "/d/*/", DIR_CLASS_ROWS),
+        ("NAMED", "/d/*/absent", NAMED_ROWS),
+    ] {
+        let keys: Vec<_> = (0..=max as u64).map(ik).collect();
+        let r = FakeResolver::default()
+            .path("/d/*", &keys)
+            .dir("/d/*/", &keys)
+            .held("/d/held");
+        let body = class2("x", "hook = \"file_open\"", &format!("\"{paths}\""), "");
+        let got = compile(&parse_ok(&format!("version = 2\n{body}")), &r);
+        let c = got.unwrap_or_else(|e| panic!("{map}: {e}"));
+        let rows = c.obj_class.len() + c.dir_class.len() + c.named.len();
+        assert_eq!((rows, counts(&c)), (max, vec![("x", map, 1)]), "{map}");
     }
 }
 

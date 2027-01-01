@@ -8,7 +8,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt, chown};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
@@ -119,6 +119,11 @@ pub const SCENARIOS: &[Scenario] = &[
         distros: &[],
         run: av_overlay_holders_under_the_shipped_unit,
     },
+    Scenario {
+        name: "av_users_files_under_the_shipped_unit",
+        distros: &[],
+        run: av_users_files_under_the_shipped_unit,
+    },
 ];
 
 /// Every file these scenarios create is under here.
@@ -127,7 +132,7 @@ pub(super) const DIR: &str = "/var/lib/trueroot-avtest";
 /// reset per run.
 const STATE_DIR: &str = "/var/lib/trueroot";
 /// What `fixtures/av/marker.yar` matches.
-const MARKER: &[u8] = b"TRUEROOT-AV-TEST-MARKER";
+pub(super) const MARKER: &[u8] = b"TRUEROOT-AV-TEST-MARKER";
 const RULES: &str = include_str!("../../fixtures/av/marker.yar");
 
 fn remove_tree(path: &Path) -> Result<()> {
@@ -1809,7 +1814,7 @@ impl Drop for Mapped {
 }
 
 /// The exit code and the output of `trueroot quarantine add`.
-fn quarantine_add(ctx: &Ctx, file: &str) -> (Option<i32>, String) {
+pub(super) fn quarantine_add(ctx: &Ctx, file: &str) -> (Option<i32>, String) {
     let out = ctx.trueroot_cli(&["quarantine", "add", file, "--config", CONFIG_PATH]);
     let text = format!(
         "{}: {}{}",
@@ -1835,6 +1840,7 @@ fn marked_sleep(path: &Path) -> Result<()> {
 fn av_holder_on_an_overlay_needs_proof(ctx: &Ctx) -> Result<()> {
     a_container_on_an_overlay(ctx)?;
     a_library_written_through_an_overlay(ctx)?;
+    a_library_mapped_in_part(ctx)?;
     two_files_with_one_number(ctx)?;
     remove_tree(Path::new(DIR))?;
     fresh()
@@ -1910,6 +1916,35 @@ fn a_library_written_through_an_overlay(ctx: &Ctx) -> Result<()> {
     Ok(())
 }
 
+/// Maps the file from its second page on, and writes to the first page of that.
+const PART: &str = "import mmap, os, sys, time
+f = os.open(sys.argv[1], os.O_RDONLY)
+p = mmap.PROT_READ | mmap.PROT_WRITE | mmap.PROT_EXEC
+m = mmap.mmap(f, 8192, flags=mmap.MAP_PRIVATE, prot=p, offset=4096)
+m[0] = 1
+os.close(f)
+time.sleep(600)
+";
+
+/// The code of a library begins further on in the file, and the process can
+/// have pages of its own there. The page after them tells, at its own place.
+fn a_library_mapped_in_part(ctx: &Ctx) -> Result<()> {
+    av_prepare(ctx, "av_mode = \"enforce\"\nenforce_enabled = true\n")?;
+    let dir = Path::new(DIR).join("part");
+    fs::create_dir_all(dir.join("l"))?;
+    let pages: Vec<u8> = (1..=4).flat_map(|n| [n; 4096]).collect();
+    fs::write(dir.join("l/lib.so"), pages)?;
+    let lower = dir.join("l").display().to_string();
+    let ovl = Overlay::mount(&lower, &dir, &dir.join("m"))?;
+    let file = ovl.file("lib.so");
+    let mut part = Mapped::start(&["unshare", "-m", "python3", "-c", PART, &file], &file)?;
+    ensure!(part.left()?, "it ended by itself");
+    let (code, text) = quarantine_add(ctx, &file);
+    ensure!(!part.left()?, "the holder is left: {text}");
+    ensure!(code == Some(0), "exit {code:?}: {text}");
+    Ok(())
+}
+
 /// As installed. The comparison needs `CAP_SYS_ADMIN`, without which the
 /// daemon still runs and scans: a limit in the shipped unit would leave every
 /// holder on an overlay running.
@@ -1964,6 +1999,49 @@ fn overlay_holders_under_the_shipped_unit(ctx: &Ctx) -> Result<()> {
     old.named(&scan.quarantine_error.unwrap_or_default())?;
     ensure!(unit.pid()? == pid, "the daemon was started again");
     Ok(())
+}
+
+/// The helpers that list a directory and take a name away have few of the
+/// daemon's capabilities: enough for a directory that only its owner may enter,
+/// and for one with the sticky bit.
+fn av_users_files_under_the_shipped_unit(ctx: &Ctx) -> Result<()> {
+    const USER: Option<u32> = Some(65534);
+    let cfg = av_prepare(ctx, "av_mode = \"enforce\"\nenforce_enabled = true\n")?;
+    let watch = Path::new(DIR).join("watch");
+    let mut files = Vec::new();
+    for (name, owner, mode) in [("home", USER, 0o700), ("sticky", Some(0), 0o1777)] {
+        let (dir, file) = (watch.join(name), watch.join(name).join("bad"));
+        fs::create_dir(&dir)?;
+        fs::write(&file, [MARKER, name.as_bytes()].concat())?;
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600))?;
+        chown(&file, USER, USER)?;
+        chown(&dir, owner, owner)?;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(mode))?;
+        files.push(file);
+    }
+    // Nothing of them is in the kernel's memory.
+    fs::write("/proc/sys/vm/drop_caches", "2")?;
+    ctx.prepare_daemon(&cfg);
+    let unit = ShippedUnit::start()?;
+    let pid = unit.pid().with_context(|| unit.journal())?;
+    wait_scanning(ctx, pid).with_context(|| unit.journal())?;
+    for file in &files {
+        let e = ctx
+            .wait_event(|e| is_av(e, "av_quarantine", file), SOON)
+            .with_context(|| unit.journal())?;
+        println!("{}", show(&e));
+        ensure!(
+            scan_of(&e).is_some_and(|s| s.quarantine_id.is_some() && s.quarantine_error.is_none()),
+            "the quarantine of {}: {}",
+            file.display(),
+            show(&e)
+        );
+        ensure!(!file.try_exists()?, "{} is still there", file.display());
+    }
+    ensure!(unit.pid()? == pid, "the daemon was started again");
+    drop(unit);
+    remove_tree(Path::new(DIR))?;
+    fresh()
 }
 
 /// Two btrfs subvolumes as layers: the overlay shows one device for both, and

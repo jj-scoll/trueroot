@@ -243,7 +243,8 @@ const GUEST_STAGING: &str = "/tmp/trueroot-stage";
 /// The `trueroot` of an earlier release (x86_64 musl, as `cargo zigbuild`
 /// makes it), installed in the guest as [`GUEST_PREV_BIN`] for the
 /// by-name-only scenarios `upgrade_over_prev_pins`,
-/// `selfprot_own_ids_over_rollback`, `opener_across_an_upgrade` and
+/// `selfprot_own_ids_over_rollback`, `data_over_rollback`,
+/// `store_limit_over_rollback`, `opener_across_an_upgrade` and
 /// `opener_exec_cost_reported`.
 const PREV_BIN_ENV: &str = "TRUEROOT_VMTEST_PREV_BIN";
 const GUEST_PREV_BIN: &str = "/usr/local/bin/trueroot-prev";

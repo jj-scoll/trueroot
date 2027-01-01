@@ -23,6 +23,7 @@ use trueroot_events::{
     ObjectState, Opener, Process, Tag, Tamper, TamperRecord,
     ecs::{Effective, File, Rule},
 };
+use trueroot_policy::FsResolver;
 
 struct Env {
     dir: tempfile::TempDir,
@@ -159,7 +160,8 @@ except_openers = [{tool:?}]
     fn applied(&self, policy: &str, ago_s: u64) {
         let dir = self.dir.path().join("state/policy");
         let (p, c) = compile_source(policy, &Default::default()).unwrap();
-        watched::record(&dir, &p, &c);
+        let files = FsResolver::new(Vec::new()).unwrap();
+        watched::record(&dir, &p, &c, &files);
         let file = dir.join(watched::FILE);
         let text = fs::read_to_string(&file).unwrap();
         let v: serde_json::Value = serde_json::from_str(&text).unwrap();
@@ -692,6 +694,20 @@ fn a_tamper_the_daemon_latched_in_the_window_is_incomplete() {
             at,
         });
     });
+    assert_eq!(code, 0, "{s}");
+}
+
+#[test]
+fn a_crash_in_the_window_is_incomplete_and_named() {
+    // Every minute has its report and no counter moves: only the first
+    // report of the daemon after the crash tells.
+    let (code, s) = plan_with(|age, c| c.after_crash = age == 20);
+    assert_eq!(code, 1, "{s}");
+    assert!(s.contains("Evidence is INCOMPLETE"), "{s}");
+    assert!(s.contains("1 coverage report(s) with after_crash"), "{s}");
+
+    // The report of 61 minutes ago is not in the window.
+    let (code, s) = plan_with(|age, c| c.after_crash = age == 61);
     assert_eq!(code, 0, "{s}");
 }
 
@@ -1311,17 +1327,24 @@ fn an_excluded_file_that_got_a_guarded_name_makes_the_evidence_incomplete() {
     fs::write(env.path("guarded/config.new"), "c").unwrap();
     env.fill(env.coverage_of(&policy("audit"), 61));
     fs::write(env.candidate(), policy("enforce")).unwrap();
+    let named = || {
+        let (code, s) = plan_since(&env, "1h");
+        assert_eq!(code, 1, "{s}");
+        let line = s.lines().find(|l| l.contains("are not watched"));
+        let line = line.unwrap_or_else(|| panic!("{s}"));
+        assert!(line.contains(&env.path("guarded/id_new")), "{line}");
+        assert!(!s.contains("Evidence is complete"), "{s}");
+    };
+    // A second name, with the first one still there.
+    fs::hard_link(env.path("guarded/config.new"), env.path("guarded/id_new")).unwrap();
+    named();
+    fs::remove_file(env.path("guarded/id_new")).unwrap();
     let mv = |from: &str, to: &str| fs::rename(env.path(from), env.path(to)).unwrap();
     mv("guarded/config.new", "guarded/config");
     let (code, s) = plan_since(&env, "1h");
     assert_eq!(code, 0, "{s}");
     mv("guarded/config", "guarded/id_new");
-    let (code, s) = plan_since(&env, "1h");
-    assert_eq!(code, 1, "{s}");
-    let line = s.lines().find(|l| l.contains("are not watched"));
-    let line = line.unwrap_or_else(|| panic!("{s}"));
-    assert!(line.contains(&env.path("guarded/id_new")), "{line}");
-    assert!(!s.contains("Evidence is complete"), "{s}");
+    named();
 }
 
 /// A class of `guarded/config` alone.
@@ -1417,11 +1440,18 @@ fn a_directory_that_cannot_be_read_makes_the_evidence_incomplete() {
         println!("SKIPPED: root reads every directory");
         return;
     }
-    for (paths, code) in [
-        ("guarded/*/key", 1),
-        ("guarded/locked/k*", 1),
-        ("guarded/secret", 0),
-    ] {
+    // Closed, and with names that can be listed and lead nowhere.
+    let ways = [0, 0o400].into_iter().flat_map(|mode| {
+        [
+            ("guarded/*/key", 1),
+            ("guarded/locked/k*", 1),
+            ("guarded/locked/*/", 1),
+            ("guarded/**/k*", 1),
+            ("guarded/secret", 0),
+        ]
+        .map(|(paths, code)| (mode, paths, code))
+    });
+    for (locked_mode, paths, code) in ways {
         let env = Env::new();
         let locked = env.dir.path().join("guarded/locked");
         let mode = |m| fs::set_permissions(&locked, fs::Permissions::from_mode(m)).unwrap();
@@ -1432,12 +1462,12 @@ fn a_directory_that_cannot_be_read_makes_the_evidence_incomplete() {
             env.policy(mode)
                 .replace(&env.path("guarded/secret"), &paths)
         };
-        mode(0);
+        mode(locked_mode);
         env.fill(env.coverage_of(&policy("audit"), 61));
         fs::write(env.candidate(), policy("enforce")).unwrap();
         let (got, s) = plan_since(&env, "1h");
         mode(0o700);
-        assert_eq!(got, code, "{paths}: {s}");
+        assert_eq!(got, code, "{locked_mode:o} {paths}: {s}");
         assert_eq!(s.contains("Evidence is complete"), code == 0, "{s}");
         let named = s
             .lines()

@@ -25,7 +25,7 @@ use trueroot_common::{
 use crate::catalogue::{CatalogueKeys, CatalogueMaps};
 use crate::clock::boottime_ns;
 use crate::decode::seq_of;
-use crate::pipeline::START_DONE;
+use crate::pipeline::{START_DONE, STOP_MAX};
 use crate::ring_merge::{Merge, Ring, Step};
 use crate::ring_seq::{CHECK_EVERY, SeqCheck};
 use crate::status::Drops;
@@ -308,6 +308,38 @@ fn is_alert(rec: &[u8]) -> bool {
     }
 }
 
+/// The queue at a stop: it waits for room, but not for a decoder that hangs.
+struct Last {
+    tx: SyncSender<Vec<u8>>,
+    /// How long it waits. What finds no room then is lost, and counted here.
+    room: Instant,
+    telemetry: u64,
+    alerts: u64,
+}
+
+impl Last {
+    /// Whether there was room.
+    fn put(&mut self, mut rec: Vec<u8>) -> Result<bool, Disconnected> {
+        loop {
+            rec = match self.tx.try_send(rec) {
+                Ok(()) => return Ok(true),
+                Err(TrySendError::Full(rec)) => rec,
+                Err(TrySendError::Disconnected(_)) => return Err(Disconnected),
+            };
+            if Instant::now() >= self.room {
+                break;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        if is_alert(&rec) {
+            self.alerts += 1;
+        } else if rec != START_DONE {
+            self.telemetry += 1;
+        }
+        Ok(false)
+    }
+}
+
 impl Feed {
     fn new(
         tx: SyncSender<Vec<u8>>,
@@ -411,28 +443,41 @@ impl Feed {
     /// The end, at a stop. Hands over what is still held (it is out of the
     /// ring, so nothing else would deliver or count it), then what `next`
     /// takes from the rings, such as the record of the signal behind the
-    /// stop. Both wait for room, so nothing is dropped and nothing more is
-    /// held. Returns the queue, for what the caller still has.
+    /// stop. Both wait for room until `room`, so nothing is dropped before
+    /// that and nothing more is held. Returns the queue, for what the caller
+    /// still has.
     ///
     /// Other processes may keep filling the rings. It ends all the same after
     /// `ring_bytes` of them, which covers all that was there at the call, or
-    /// at `until`; the rest stays in the pinned rings for the next start.
+    /// at `until`, or with the first that finds no room; the rest stays in the
+    /// pinned rings for the next start.
     fn finish(
         self,
         ring_bytes: usize,
         until: Instant,
+        room: Instant,
         mut next: impl FnMut() -> Option<Vec<u8>>,
-    ) -> Result<SyncSender<Vec<u8>>, Disconnected> {
-        for rec in self.held {
-            self.tx.send(rec).map_err(|_| Disconnected)?;
-        }
+    ) -> Result<Last, Disconnected> {
+        let mut last = Last {
+            tx: self.tx,
+            room,
+            telemetry: 0,
+            alerts: 0,
+        };
         let mut taken = 0;
+        for rec in self.held {
+            if !last.put(rec)? {
+                taken = ring_bytes;
+            }
+        }
         while taken < ring_bytes && Instant::now() < until {
             let Some(rec) = next() else { break };
             taken += ring_len(&rec);
-            self.tx.send(rec).map_err(|_| Disconnected)?;
+            if !last.put(rec)? {
+                break;
+            }
         }
-        Ok(self.tx)
+        Ok(last)
     }
 }
 
@@ -750,7 +795,8 @@ impl RingReader {
                 // ahead of it were read.
                 let mut waits = 0;
                 let both = size + ALERT_RING_BYTES as usize;
-                let last = feed.finish(both, Instant::now() + STOP_DRAIN_MAX, || {
+                let now = Instant::now();
+                let last = feed.finish(both, now + STOP_DRAIN_MAX, now + STOP_MAX, || {
                     loop {
                         match rings.step() {
                             Step::Record(rec) => return Some(rec),
@@ -765,21 +811,27 @@ impl RingReader {
                 });
                 // Out of the rings, so nothing else would deliver or count
                 // them.
-                let handed = last.and_then(|tx| {
-                    rings
-                        .into_held()
-                        .into_iter()
-                        .try_for_each(|rec| tx.send(rec).map_err(|_| Disconnected))
+                let handed = last.and_then(|mut last| {
+                    for rec in rings.into_held() {
+                        last.put(rec)?;
+                    }
+                    Ok((last.telemetry, last.alerts))
                 });
-                if handed.is_err() {
-                    gone();
+                match handed {
+                    Ok((0, 0)) => {}
+                    Ok((telemetry, alerts)) => log::error!(
+                        "the decoder has no room {STOP_MAX:?} after the stop: {alerts} alerts \
+                         and {telemetry} other records that were read are lost"
+                    ),
+                    Err(_) => gone(),
                 }
             })?;
         Ok(Self { handle, stop })
     }
 
     /// Stops the thread and waits for it, which drops its sender. What was
-    /// recorded before this call is delivered first ([`STOP_DRAIN_MAX`]).
+    /// recorded before this call is delivered first ([`STOP_DRAIN_MAX`]), if
+    /// the decoder takes it ([`STOP_MAX`]).
     pub fn stop(self) {
         self.stop.store(true, Ordering::Release);
         if self.handle.join().is_err() {
@@ -1133,7 +1185,7 @@ mod tests {
     ) -> (Vec<u16>, Result<(), Disconnected>) {
         let Rig { feed, rx, .. } = r;
         let t = thread::spawn(move || {
-            let end = feed.finish(ring_bytes, until, || {
+            let end = feed.finish(ring_bytes, until, soon(), || {
                 ring.next().map(|i| rec(KIND_EXIT, i, 4))
             });
             // The queue must close, or `rx` below never ends.
@@ -1197,6 +1249,37 @@ mod tests {
         let (got, end) = stop(r, 1 << 20, Instant::now(), 50..);
         assert_eq!(got, (0..50).collect::<Vec<_>>());
         end.unwrap();
+    }
+
+    /// A decoder that hangs never makes room. What is held is lost then, and
+    /// counted; the ring is left alone.
+    #[test]
+    fn a_stop_gives_up_on_a_queue_that_stays_full() {
+        let mut r = rig(4, 1024);
+        r.send(0..10);
+        r.alert(10, 960);
+        let room = Instant::now() + Duration::from_millis(50);
+        let mut taken = 0;
+        let last = r.feed.finish(1 << 20, soon(), room, || {
+            taken += 1;
+            Some(vec![0; 4])
+        });
+        let last = last.unwrap();
+        assert_eq!((last.telemetry, last.alerts, taken), (6, 1, 0));
+        assert!(Instant::now() >= room);
+    }
+
+    /// Nor is more than one record taken out of the ring for nothing.
+    #[test]
+    fn a_stop_that_finds_no_room_leaves_the_ring_to_the_next_start() {
+        let r = settled();
+        let room = Instant::now() + Duration::from_millis(50);
+        let mut taken = 0;
+        let last = r.feed.finish(1 << 20, soon(), room, || {
+            taken += 1;
+            Some(rec(KIND_EXIT, taken, 4))
+        });
+        assert_eq!((last.unwrap().telemetry, taken), (1, 5));
     }
 
     /// Records of one ring, all from CPU 0, by their sequence counters.
@@ -1634,7 +1717,7 @@ mod tests {
         let Rig { feed, rx, .. } = r;
         drop(rx);
         let mut taken = 0;
-        let end = feed.finish(1 << 20, soon(), || {
+        let end = feed.finish(1 << 20, soon(), soon(), || {
             taken += 1;
             Some(vec![0; 4])
         });

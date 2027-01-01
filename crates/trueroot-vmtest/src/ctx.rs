@@ -435,11 +435,12 @@ impl Ctx {
     pub fn start_daemon_logged_ready(
         &self,
         cfg: &str,
+        extra: &[&str],
         log: &Path,
         timeout: Duration,
     ) -> Result<(DaemonGuard, serde_json::Value)> {
         let f = fs::File::create(log).with_context(|| format!("creating {}", log.display()))?;
-        let d = self.spawn_daemon(cfg, &[], Stdio::from(f));
+        let d = self.spawn_daemon(cfg, extra, Stdio::from(f));
         let status = self.wait_status(d.pid(), timeout)?;
         Ok((d, status))
     }
@@ -525,6 +526,15 @@ impl Ctx {
             .unwrap_or_else(|e| panic!("{e:#}"));
         events.retain(|e| pred(e));
         events
+    }
+
+    /// A reader that gives the events that came since its last call, the first
+    /// time those since this one. What it takes does not depend on how much the
+    /// log had before.
+    pub fn new_events(&self) -> Result<impl FnMut() -> Result<Vec<Event>> + use<>> {
+        let mut tail = EcsTail::new(&self.ecs_dir);
+        tail.poll()?;
+        Ok(move || tail.poll())
     }
 
     /// [`Ctx::events_matching`] once there are `n`, or fewer when no more have
@@ -1265,15 +1275,16 @@ mod tests {
         let c = ctx(&root, "true", &[]);
         append(&c.ecs_dir.join("events-a.jsonl"), &line(1));
         write_file(&c.status_path, &status_of(7, 0, 25).to_string()).unwrap();
-        let status_path = c.status_path.clone();
-        let daemon = std::thread::spawn(move || {
-            sleep(Duration::from_millis(200));
-            write_file(&status_path, &status_of(7, 3, 25).to_string()).unwrap();
-        });
+        // The daemon's next status is written by the wait's own look at the
+        // event: after it read the start and before it reads the end, however
+        // slow the host is.
+        let write_and_look = |e: &Event| {
+            write_file(&c.status_path, &status_of(7, 3, 25).to_string()).unwrap();
+            pid_of(e) == 2
+        };
         let err = c
-            .wait_event(|e| pid_of(e) == 2, Duration::from_millis(600))
+            .wait_event(write_and_look, Duration::from_millis(100))
             .unwrap_err();
-        daemon.join().unwrap();
         let msg = err.to_string();
         assert!(msg.contains("1 events read"), "{msg}");
         // One that rose during the wait, one that was lost before it.

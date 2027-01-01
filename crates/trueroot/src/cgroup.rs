@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use trueroot_common::fsid::{CGROUP2_SUPER_MAGIC, file_magic};
 
 use crate::loader::NET_CGROUP;
+use crate::procfs::Procfs;
 use crate::seed::unified_cgroup;
 
 /// The directories under `root` that a `/proc/<pid>/cgroup` text names: the
@@ -28,7 +29,7 @@ pub fn dirs(root: &Path, text: &[u8]) -> Vec<PathBuf> {
 /// The inode numbers of this process's [`dirs`], as `DAEMON_CGROUP` holds
 /// them.
 pub fn own_ids() -> io::Result<Vec<u64>> {
-    let text = fs::read("/proc/self/cgroup")?;
+    let text = Procfs::own()?.read(std::process::id(), "cgroup")?;
     dirs(Path::new(NET_CGROUP), &text)
         .iter()
         .map(|d| Ok(fs::metadata(d)?.ino()))
