@@ -45,6 +45,12 @@
 //! - `helper sigio <pipe|pty> <STOP|KILL> <pid>`: has the kernel send the
 //!   signal to `pid` for a file that became readable (`F_SETOWN`,
 //!   `F_SETSIG`), not through kill(2); prints `ok` or an errno's name.
+//! - `helper sigio-flood <pid> <n>`: `n` processes, one after another, that
+//!   each do this for every signal; prints `ok` or an errno's name.
+//! - `helper cpu-limit <pid> <seconds>`: sets the limit of CPU time of `pid`,
+//!   soft and hard (prlimit(2)); prints `ok` or an errno's name.
+//! - `helper open-files <pid> <+n|-n>`: raises or lowers the limit of open
+//!   files of `pid` by `n`; prints `ok` or an errno's name.
 //! - `helper zombie -- <cmd...>`: forks a child that exits at once, then
 //!   execs `cmd` without reaping it, so `cmd` holds one zombie child (a
 //!   shell's `true & exec cmd` can reap it first: bash does on NixOS).
@@ -121,6 +127,9 @@ const USAGE: &str = "usage: trueroot-vmtest run <scenario|all> --distro <leg> [-
                      trueroot-vmtest helper fsop <op> <path> [<path2>]\n       \
                      trueroot-vmtest helper kill <SIG|0> <pid>\n       \
                      trueroot-vmtest helper sigio <pipe|pty> <STOP|KILL> <pid>\n       \
+                     trueroot-vmtest helper sigio-flood <pid> <n>\n       \
+                     trueroot-vmtest helper cpu-limit <pid> <seconds>\n       \
+                     trueroot-vmtest helper open-files <pid> <+n|-n>\n       \
                      trueroot-vmtest helper bpf-map-fd-by-id <id|own>\n       \
                      trueroot-vmtest helper bpf-obj-get <path> [rdwr|rdonly|wronly]\n       \
                      trueroot-vmtest helper bpf-obj-get-own <rdwr|rdonly|wronly>\n       \
@@ -209,6 +218,24 @@ fn main() -> ExitCode {
         [helper, kind, sig, pid] if helper == "helper" && kind == "kill" => kill(sig, pid),
         [helper, kind, via, sig, pid] if helper == "helper" && kind == "sigio" => {
             sigio(via, sig, pid)
+        }
+        [helper, kind, pid, n] if helper == "helper" && kind == "sigio-flood" => {
+            match (pid.parse(), n.parse()) {
+                (Ok(pid), Ok(n)) => report(sigio_flood(pid, n)),
+                _ => usage(),
+            }
+        }
+        [helper, kind, pid, secs] if helper == "helper" && kind == "cpu-limit" => {
+            match (pid.parse(), secs.parse()) {
+                (Ok(pid), Ok(secs)) => report(cpu_limit(pid, secs)),
+                _ => usage(),
+            }
+        }
+        [helper, kind, pid, by] if helper == "helper" && kind == "open-files" => {
+            match (pid.parse(), by.parse()) {
+                (Ok(pid), Ok(by)) => report(open_files(pid, by)),
+                _ => usage(),
+            }
         }
         [helper, kind, id] if helper == "helper" && kind == "bpf-map-fd-by-id" => {
             report(map_fd_by_id(id))
@@ -456,12 +483,13 @@ fn kill(sig: &str, pid: &str) -> ExitCode {
     })
 }
 
+/// `F_SETSIG` on Linux.
+const F_SETSIG: libc::c_int = 10;
+
 /// `helper sigio`: has the kernel send `sig` to `pid` because a pipe or a
 /// terminal became readable, not through kill(2). `ok` means that the calls
 /// worked; whether the signal arrived is for the scenario to look at.
 fn sigio(via: &str, sig: &str, pid: &str) -> ExitCode {
-    /// `F_SETSIG` on Linux.
-    const F_SETSIG: libc::c_int = 10;
     let (sig, pid) = match (sig, pid.parse::<libc::c_int>()) {
         ("STOP", Ok(pid)) => (libc::SIGSTOP, pid),
         ("KILL", Ok(pid)) => (libc::SIGKILL, pid),
@@ -513,6 +541,98 @@ fn sigio(via: &str, sig: &str, pid: &str) -> ExitCode {
     // The terminal's worker may still have to run.
     std::thread::sleep(std::time::Duration::from_millis(200));
     report(r)
+}
+
+/// `helper sigio-flood`: `n` processes, one after another, that each have the
+/// kernel send every signal to `pid` once, for one pipe.
+fn sigio_flood(pid: libc::c_int, n: u32) -> std::io::Result<()> {
+    let failed = || Err(std::io::Error::last_os_error());
+    let mut fds = [0 as libc::c_int; 2];
+    // SAFETY: pipe writes two ints into `fds`; the fcntl calls take integers.
+    let set = unsafe {
+        libc::pipe(fds.as_mut_ptr()) == 0
+            && libc::fcntl(fds[0], libc::F_SETOWN, pid) == 0
+            && libc::fcntl(fds[0], libc::F_SETFL, libc::O_ASYNC) == 0
+    };
+    if !set {
+        return failed();
+    }
+    for _ in 0..n {
+        // SAFETY: this process is single-threaded; the child only makes
+        // async-signal-safe calls, on its own `byte`, and does not return.
+        let child = unsafe { libc::fork() };
+        if child == 0 {
+            let mut byte = 0u8;
+            for sig in 1..=64 {
+                // SAFETY: as above.
+                unsafe {
+                    if libc::fcntl(fds[0], F_SETSIG, sig) != 0
+                        || libc::write(fds[1], (&raw const byte).cast(), 1) != 1
+                        || libc::read(fds[0], (&raw mut byte).cast(), 1) != 1
+                    {
+                        libc::_exit(1);
+                    }
+                }
+            }
+            // SAFETY: as above.
+            unsafe { libc::_exit(0) };
+        }
+        let mut status = 0;
+        // SAFETY: `status` outlives the call.
+        if child < 0 || unsafe { libc::waitpid(child, &raw mut status, 0) } != child {
+            return failed();
+        }
+        if status != 0 {
+            return Err(std::io::Error::from_raw_os_error(libc::ECHILD));
+        }
+    }
+    // The close of the pipe would send one more.
+    // SAFETY: fcntl takes integers.
+    match unsafe { libc::fcntl(fds[0], libc::F_SETFL, 0) } {
+        0 => Ok(()),
+        _ => failed(),
+    }
+}
+
+fn cpu_limit(pid: libc::pid_t, secs: libc::rlim_t) -> std::io::Result<()> {
+    let lim = libc::rlimit {
+        rlim_cur: secs,
+        rlim_max: secs,
+    };
+    // SAFETY: `lim` outlives the call, and the old limit is not asked for.
+    match unsafe { libc::prlimit(pid, libc::RLIMIT_CPU, &raw const lim, std::ptr::null_mut()) } {
+        0 => Ok(()),
+        _ => Err(std::io::Error::last_os_error()),
+    }
+}
+
+/// `helper open-files`: the soft limit, and the hard one where both are the
+/// same. Relative to what it is: the kernel itself refuses some large values.
+fn open_files(pid: libc::pid_t, by: i64) -> std::io::Result<()> {
+    let mut lim = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    let done = |r: libc::c_int| match r {
+        0 => Ok(()),
+        _ => Err(std::io::Error::last_os_error()),
+    };
+    // SAFETY: `lim` outlives both calls; a null pointer sets or asks for nothing.
+    done(unsafe { libc::prlimit(pid, libc::RLIMIT_NOFILE, std::ptr::null(), &raw mut lim) })?;
+    let new = lim.rlim_cur.saturating_add_signed(by);
+    if lim.rlim_cur == lim.rlim_max {
+        lim.rlim_max = new;
+    }
+    lim.rlim_cur = new;
+    // SAFETY: as above.
+    done(unsafe {
+        libc::prlimit(
+            pid,
+            libc::RLIMIT_NOFILE,
+            &raw const lim,
+            std::ptr::null_mut(),
+        )
+    })
 }
 
 fn usage() -> ExitCode {

@@ -1,19 +1,28 @@
-//! What is no exec is not recorded as one, and what a daemon without the
-//! program that tags an exec early says of it.
+//! What is no exec is not recorded as one, an orphan's exec is one record, and
+//! what a daemon without the program that tags an exec early says of it.
 
-use std::io::{BufRead, BufReader};
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Write};
 use std::os::unix::process::CommandExt;
 use std::process::Stdio;
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
-use trueroot_common::{SessionRef, TaskLineage};
-use trueroot_events::{CoverageStatus, Tamper};
+use serde_json::Value;
+use trueroot_common::{KIND_EXEC, KIND_EXIT, KIND_FORK, SessionRef, TaskLineage, maps};
+use trueroot_events::{CoverageStatus, Event, Tamper};
 
-use super::super::lineage::{AGENT, CATALOGUE, command, exec_by_pid, install_fixtures, run};
+use super::super::lineage::{
+    AGENT, CATALOGUE, command, exec_by_pid, install_fixtures, pid as pid_of, run,
+};
 use super::super::loader::{fresh, start_ready};
+use super::super::net_dns::pinned;
 use super::super::response::stored_lineage;
-use super::{Ctx, Execs, IN_VAIN, VMTEST, coverage, is_coverage, same_in_every_run, xc_armed};
+use super::{
+    Ctx, Execs, IN_VAIN, NO_RATE_LIMIT, VMTEST, WITHIN, coverage, is_coverage, same_in_every_run,
+    xc_armed,
+};
+use crate::ring::{Ring, is_exec_tags};
 
 const NO_SESSION: SessionRef = SessionRef {
     root_tgid: 0,
@@ -29,6 +38,103 @@ const NONE: TaskLineage = TaskLineage {
     pkg_session: NO_SESSION,
     web_session: NO_SESSION,
 };
+
+/// The programs that record an exec, held back: as if the kernel skipped both
+/// every time.
+const UNRECORDED: &[&str] = &[
+    "--test-no-exec-program",
+    "--test-reject-program",
+    "bprm_execve",
+];
+
+/// Orphans at a time in [`orphans`].
+const ORPHANS: usize = 10;
+
+/// Execs of `/bin/true`, each the first of its process since the agent that
+/// forked it ended. The pid of that agent.
+fn orphans() -> Result<u32> {
+    let each = "(read -r x <&3; exec /bin/true) & ".repeat(ORPHANS);
+    let mut agent = command(&[AGENT, "-c", &format!("exec 3<&0; {each}exit 0")])
+        .stdin(Stdio::piped())
+        .spawn()?;
+    // Else the wait would close it.
+    let mut go = agent.stdin.take().context("stdin")?;
+    agent.wait()?;
+    go.write_all(&b"\n".repeat(ORPHANS))?;
+    Ok(agent.id())
+}
+
+/// Every record of an exec takes a place in the daemon's queue, and a burst of
+/// execs fills that. So an exec has an early record next to its own only when
+/// that says where a tag comes from, as an agent's start does. The first exec
+/// of a process after its parent has ended may give it `ORPHAN_OF`, which has
+/// no origin: it sends its own record alone. If nothing records it, the later
+/// events of the process say the same as when it is recorded.
+pub(super) fn an_orphans_exec_is_one_record(ctx: &Ctx) -> Result<()> {
+    fresh()?;
+    install_fixtures()?;
+    ctx.install_test_catalogue(CATALOGUE);
+    let mut faults = Vec::new();
+    let mut lineages = Vec::new();
+    for (args, recorded) in [(&[][..], true), (UNRECORDED, false)] {
+        let (d, _) = start_ready(ctx, NO_RATE_LIMIT, args)?;
+        let ring = Ring::map(&pinned(maps::EVENTS)?)?;
+        let from = ring.written();
+        let agent = orphans()?;
+        // The id of the agent that an orphan's event names.
+        let orphan_of = |e: &Event| -> Option<String> {
+            let of = e.lineage.as_ref()?.orphan_of.first()?;
+            of.as_str()
+                .contains(&format!("-{agent}-"))
+                .then(|| of.to_string())
+        };
+        let ends = ctx.wait_events("the ends of the orphans", ORPHANS, WITHIN, |e| {
+            e.event.action == "exit" && orphan_of(e).is_some()
+        });
+        ensure!(ends.len() == ORPHANS, "{} ends: {ends:?}", ends.len());
+
+        let mut sent: BTreeMap<u32, BTreeMap<&str, usize>> = BTreeMap::new();
+        for h in ring.records(from)? {
+            let kind = match h.kind {
+                _ if is_exec_tags(&h) => "early",
+                KIND_FORK => "fork",
+                KIND_EXEC => "exec",
+                KIND_EXIT => "exit",
+                _ => "other",
+            };
+            *sent.entry(h.tgid).or_default().entry(kind).or_default() += 1;
+        }
+        println!("{args:?}: the agent sent {:?}", sent.get(&agent));
+        ensure!(
+            sent.get(&agent).and_then(|s| s.get("early")) == Some(&1),
+            "the early record of the agent is not seen"
+        );
+        let mut want = BTreeMap::from([("fork", 1), ("exit", 1)]);
+        if recorded {
+            want.insert("exec", 1);
+        }
+        for e in &ends {
+            let pid = pid_of(e).context("no pid")?;
+            if sent.get(&pid) != Some(&want) {
+                faults.push(format!("{args:?}: orphan {pid} sent {:?}", sent.get(&pid)));
+            }
+            let text = same_in_every_run(e, &[e])?;
+            let text = text.replace(&orphan_of(e).context("no orphan_of")?, "AGENT");
+            let mut e: Value = serde_json::from_str(&text)?;
+            lineages.push(e["lineage"].take());
+        }
+        drop(d);
+        fresh()?;
+    }
+    println!("an orphan at its end: {}", lineages[0]);
+    let differ = lineages.iter().filter(|l| **l != lineages[0]);
+    faults.extend(differ.map(|l| format!("another lineage: {l}")));
+    for f in &faults {
+        println!("  {f}");
+    }
+    ensure!(faults.is_empty(), "{} faults", faults.len());
+    Ok(())
+}
 
 /// The kernel can be asked whether it would run a file, and answers as if it
 /// had (`exec_check.rs`). That is no exec: nothing is recorded, the process

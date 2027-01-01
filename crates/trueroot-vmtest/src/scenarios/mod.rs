@@ -19,6 +19,7 @@ pub mod bundle;
 pub mod claims;
 pub mod clock;
 pub mod coverage;
+pub mod data_rollback;
 pub mod ecs;
 pub mod failure;
 pub mod fim;
@@ -122,21 +123,27 @@ pub fn by_module() -> Vec<(&'static str, &'static [Scenario])> {
         ("bundle", bundle::SCENARIOS),
         ("bench", bench::SCENARIOS),
         ("memory", memory::SCENARIOS),
+        ("data_rollback", data_rollback::SCENARIOS),
     ]
 }
 
 /// Scenarios an `all` run leaves out; run them by name.
-/// Most need an input the run does not stage. `upgrade_over_prev_pins`,
-/// `selfprot_own_ids_over_rollback`, `opener_across_an_upgrade` and
+/// Most need an input the run does not stage.
+/// `upgrade_over_prev_pins`,
+/// `selfprot_own_ids_over_rollback`, `data_over_rollback`,
+/// `store_limit_over_rollback`, `opener_across_an_upgrade` and
 /// `opener_exec_cost_reported` need an
 /// earlier daemon build (`TRUEROOT_VMTEST_PREV_BIN`, see `xtask vmtest`), the
 /// `install_upgrade_*` ones and `install_back_to_release` two release archives
-/// (`install::upgrade`). `host_oom_spares_the_daemon` and
-/// `host_oom_restart_reported` make the host back all of a guest's memory,
-/// which beside other VMs can be more than it has.
+/// (`install::upgrade`). `host_oom_spares_the_daemon`,
+/// `host_oom_restart_reported` and `host_oom_daemon_is_back_in_time` make the
+/// host back all of a guest's memory, which beside other VMs can be more than
+/// it has.
 pub const BY_NAME_ONLY: &[&str] = &[
     "upgrade_over_prev_pins",
     "selfprot_own_ids_over_rollback",
+    "data_over_rollback",
+    "store_limit_over_rollback",
     "opener_across_an_upgrade",
     "opener_exec_cost_reported",
     "install_upgrade_from_release",
@@ -149,6 +156,7 @@ pub const BY_NAME_ONLY: &[&str] = &[
     "release_check_fresh_purge",
     "host_oom_spares_the_daemon",
     "host_oom_restart_reported",
+    "host_oom_daemon_is_back_in_time",
 ];
 
 /// Every registered scenario, in run order.
@@ -212,8 +220,8 @@ pub const SLOW: &[(&str, u32)] = &[
     ("av_exec_load_anon_bounded", 363),
     // Two health gates of 15 s and one of 60 s that must fail. Estimate.
     ("install_bad_upgrade_uninstall", 110),
-    // Six gates of 15 s and one of 60 s that must fail. Estimate.
-    ("install_upgrade_keeps_tier_and_policy", 165),
+    // Seven gates of 15 s and one of 60 s that must fail. Estimate.
+    ("install_upgrade_keeps_tier_and_policy", 185),
     ("fim_offline_change_reported_at_start", 75),
     ("boot_assess_fallback", 51),
     // Five starts, each with some 2,000 processes. Estimate.

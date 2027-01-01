@@ -74,10 +74,11 @@ const LIMITS: [&str; 10] = [
      telemetry a full queue or the store refused, which are no policy match and cannot be \
      told apart; from a daemon without pipeline.queue_dropped_alerts, what a full queue \
      refused can be a match too); any \
-     tamper in a report; a failed hook of a deny rule's class; fewer than two reports. Not \
-     seen: what was lost before the window's first report or after a daemon's last one, a \
-     restart that no counter shows (none went down), and alerts still queued when a daemon \
-     crashed.",
+     tamper in a report; a failed hook of a deny rule's class; a report with after_crash (how \
+     much was lost is not known); fewer than two reports. Not seen: what was lost before the \
+     window's first report or after a daemon's last one, a restart that no counter shows (none \
+     went down), and a crash that no report has: the next daemon wrote none yet, came after a \
+     reboot, or is from before after_crash.",
     "A record names one hook: a write or exec open recorded as file_open, and the second \
      name of a link or rename, are not replayed.",
     "A record with a bare file name (a file below a tree class's top directory) is placed \
@@ -313,6 +314,11 @@ fn incomplete(r: &Replayed, e: &Evidence, days: &[DayScan], unparsed: u64) -> Ve
     add(
         e.below_t2_reports,
         "coverage report(s) from below tier T2, where no file hook runs",
+    );
+    add(
+        e.after_crash_reports,
+        "coverage report(s) with after_crash: a daemon before did not stop in order, and \
+         records from before the crash can be missing",
     );
     add(
         days.iter().filter(|d| d.error.is_some()).count() as u64,

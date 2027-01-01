@@ -10,6 +10,7 @@ pub mod cache;
 pub mod dedup;
 pub mod deny_gc;
 pub mod engine;
+pub mod files;
 mod frames;
 pub mod holders;
 pub mod kernel;

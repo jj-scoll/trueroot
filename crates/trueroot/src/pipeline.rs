@@ -19,9 +19,9 @@
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{SyncSender, sync_channel};
+use std::sync::mpsc::{RecvTimeoutError, SyncSender, sync_channel};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use trueroot_common::RawExec;
 use trueroot_common::tags;
@@ -32,6 +32,42 @@ use crate::decode::{DecodeCounters, DecodeStats, RawEvent, Record, decode_record
 use crate::entity::EntityCache;
 use crate::fim::{FimHandle, FimMsg};
 use crate::identity::Identity;
+
+/// How long after a stop began the decoder is waited for, and so whatever waits
+/// for room in its queue. The ring reader may use 10 s of it for the rings, and
+/// two feeds that are slow, not stuck, hold the decoder back for 10 s each
+/// ([`crate::sink_queue::BEHIND_AFTER`]). The sinks have as long after that.
+/// The units let a stop take 90 s (`TimeoutStopSec=`).
+pub const STOP_MAX: Duration = Duration::from_secs(30);
+
+/// What a thread has at least, when the rest of the stop took that long.
+const STOP_LEAST: Duration = Duration::from_secs(5);
+
+/// Whether `thread` ends by `until`, or within [`STOP_LEAST`].
+fn ends(thread: &JoinHandle<()>, until: Instant) -> bool {
+    let until = until.max(Instant::now() + STOP_LEAST);
+    while !thread.is_finished() {
+        if Instant::now() >= until {
+            return false;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    true
+}
+
+/// Waits for `thread`, but not for one that hangs: that one ends with the
+/// process. Whether it has ended.
+pub fn end_by(thread: JoinHandle<()>, until: Instant) -> bool {
+    let name = thread.thread().name().unwrap_or("a thread").to_owned();
+    if !ends(&thread, until) {
+        log::error!("{name} hangs: the stop goes on, and what it still had to do is lost");
+        return false;
+    }
+    if thread.join().is_err() {
+        log::error!("{name} panicked");
+    }
+    true
+}
 
 /// A destination for finished events (the JSON-lines file, the store).
 pub trait EventSink {
@@ -68,6 +104,8 @@ pub struct Pipeline {
     decoded_ns: Arc<AtomicU64>,
     decoder: JoinHandle<()>,
     writer: JoinHandle<()>,
+    /// The writer ends with the last event it has, whoever has a sender.
+    closing: Arc<AtomicBool>,
 }
 
 /// Called in the decoder thread for each exec, with the raw record and the
@@ -155,6 +193,7 @@ impl Pipeline {
                     match decode_record_counted(&buf, &c) {
                         // A fork only updates the cache; it is not an event.
                         Some(Record::Fork(f)) => cache.fork(&f),
+                        Some(Record::ExecTags(t)) => cache.exec_tags(&t),
                         // Nor is a learned name (W4).
                         Some(Record::DnsLearn(r)) => cache.dns_learn(&r),
                         Some(Record::Event(RawEvent::FileChange(r))) => {
@@ -201,10 +240,19 @@ impl Pipeline {
             })
             .expect("spawning the pipeline decoder thread");
         let failures = sink_failures.clone();
+        let closing = Arc::new(AtomicBool::new(false));
+        let close = closing.clone();
         let writer = thread::Builder::new()
             .name("trueroot-sink".into())
             .spawn(move || {
-                for mut ev in ev_rx {
+                loop {
+                    let mut ev = match ev_rx.recv_timeout(Duration::from_secs(1)) {
+                        Ok(ev) => ev,
+                        Err(RecvTimeoutError::Timeout) if !close.load(Ordering::Relaxed) => {
+                            continue;
+                        }
+                        Err(_) => break,
+                    };
                     if let Some(i) = &identity {
                         i.stamp(&mut ev);
                     }
@@ -231,6 +279,7 @@ impl Pipeline {
             decoded_ns,
             decoder,
             writer,
+            closing,
         }
     }
 
@@ -249,14 +298,14 @@ impl Pipeline {
 
     /// Where the ring-buffer reader sends each record's bytes. The
     /// pipeline stops once every sender, including [`Self::shutdown`]'s own,
-    /// is dropped.
+    /// is dropped, or [`STOP_MAX`] after that.
     pub fn raw_sender(&self) -> SyncSender<Vec<u8>> {
         self.tx.clone()
     }
 
     /// Where the daemon injects host-level events (coverage) so they reach
-    /// every sink. Like [`Self::raw_sender`], every clone must be dropped
-    /// before [`Self::shutdown`] can finish.
+    /// every sink. Like [`Self::raw_sender`], every clone must be dropped, or
+    /// [`Self::shutdown`] waits until its time is up.
     pub fn event_sender(&self) -> SyncSender<Event> {
         self.events.clone()
     }
@@ -272,14 +321,22 @@ impl Pipeline {
         }
     }
 
-    /// Closes the pipeline's own sender and waits for both threads to drain.
-    /// Blocks until every clone from [`Self::raw_sender`] is dropped.
+    /// Closes the pipeline's own sender and waits for both threads to drain,
+    /// which they do once every clone from [`Self::raw_sender`] is dropped.
     pub fn shutdown(self) -> PipelineSnapshot {
+        self.shutdown_by(Instant::now() + STOP_MAX)
+    }
+
+    /// [`Self::shutdown`] in a stop that waits for the decoder until `until`.
+    /// Whoever hangs is left behind. The sinks still get every event that was
+    /// delivered, and are dropped.
+    pub fn shutdown_by(self, until: Instant) -> PipelineSnapshot {
         let Self {
             tx,
             events,
             decoder,
             writer,
+            closing,
             decode,
             sink_failures,
             clock_fallbacks,
@@ -289,12 +346,12 @@ impl Pipeline {
         } = self;
         drop(tx);
         drop(events);
-        if decoder.join().is_err() {
-            log::error!("event decoder thread panicked");
+        // A decoder that hangs keeps its sender, and the writer waits for it.
+        if end_by(decoder, until) && !ends(&writer, until) {
+            log::error!("a thread that can send events hangs: the stop does not wait for it");
         }
-        if writer.join().is_err() {
-            log::error!("event writer thread panicked");
-        }
+        closing.store(true, Ordering::Relaxed);
+        end_by(writer, Instant::now() + STOP_MAX);
         PipelineSnapshot {
             decode: decode.snapshot(),
             sink_failures: sink_failures.load(Ordering::Relaxed),

@@ -260,7 +260,7 @@ mod tests {
     /// is opened by path. That path must be the interpreter, not the script.
     #[test]
     fn script_interpreter_opens_by_path_once_the_process_is_gone() {
-        use crate::av::opener::{MountView, Opened, open_exec};
+        use crate::av::opener::{MountView, Opened, look, open_exec};
         use trueroot_common::fsid::inode_key_for;
 
         let event: Event = serde_json::from_str(include_str!(
@@ -290,7 +290,8 @@ mod tests {
 
         let (exe, script_job) = exec_jobs(&raw, &event);
         let view = MountView::read().unwrap();
-        match open_exec(exe.tgid.unwrap(), exe.key, &exe.path, &view, &[]) {
+        let mut look = |path: &std::path::Path, follow: bool| look(path, follow);
+        match open_exec(exe.tgid.unwrap(), exe.key, &exe.path, &view, &[], &mut look) {
             Opened::File { key, .. } => assert_eq!(key, raw.exe),
             Opened::Skip(reason) => panic!(
                 "interpreter skipped as {:?} via path {}",

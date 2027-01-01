@@ -47,11 +47,11 @@
 //! not skip an LSM program (Linux 6.1.54 on), so at T2 [`on_committed`]
 //! computes the lineage first, on `bprm_committed_creds`: the exec can no
 //! longer fail back into the old program, and no instruction of the new one
-//! has run. It writes the lineage and nothing else. The program that records
-//! the exec then starts from the lineage before the exec, which
-//! `on_committed` kept, and comes to the same result, now with its event and
-//! its counts. If neither runs, the lineage stays and the exec is a counted
-//! loss of its event only.
+//! has run. It writes the lineage, and tells the daemon what brought it
+//! ([`RawExecTags`]). The program that records the exec then starts from the
+//! lineage before the exec, which `on_committed` kept, and comes to the same
+//! result, now with its event and its counts. If neither runs, the lineage
+//! and its origins stay and the exec is a counted loss of its event only.
 //!
 //! What `on_committed` needs from the rounds it finds in the task's storage
 //! ([`EarlyExec`]), and the room to work in a row of `EXEC_WORK` that is the
@@ -64,7 +64,7 @@
 //! `on_committed` finds its work done ([`tagged`]).
 
 use aya_ebpf::{
-    bindings::task_struct,
+    bindings::{BPF_RB_FORCE_WAKEUP, BPF_RB_NO_WAKEUP, task_struct},
     helpers::generated::{
         bpf_get_current_task_btf, bpf_probe_read_kernel_str, bpf_probe_read_user,
         bpf_task_storage_delete, bpf_task_storage_get,
@@ -72,8 +72,9 @@ use aya_ebpf::{
     programs::{BtfTracePointContext, FExitContext},
 };
 use trueroot_common::{
-    CatalogueEntry, ExecScratch, InodeKey, KIND_EXEC, KIND_LAUNCH_GUARD, RawExec, RawLaunchGuard,
-    TaskLineage, config_idx, drop_idx, guard_flag, match_kind, tags, xcount,
+    CatalogueEntry, ExecScratch, InodeKey, KIND_EXEC, KIND_FORK, KIND_LAUNCH_GUARD, RawExec,
+    RawExecTags, RawLaunchGuard, TaskLineage, config_idx, drop_idx, guard_flag, match_kind, tags,
+    xcount,
 };
 
 use core::ptr::{null, null_mut, write_bytes};
@@ -83,7 +84,9 @@ use crate::argv::{
     ArgvWork, ExecVars, Junk, argv_token, gate_token, read_args, set_arg_key, set_basename_key,
     set_flag_key, set_gate_key, vr, vw,
 };
-use crate::events::{count_drop, count_x, current_pid, fill_header, reserve, reserve_alert};
+use crate::events::{
+    count_drop, count_x, current_pid, fill_header, reserve, reserve_alert, reserve_uncounted,
+};
 use crate::lineage::{EMPTY, F_CREATE, is_empty, lineage_get, lineage_store, mirror, orphan_check};
 use crate::maps::{
     ARGV_WORK, CATALOGUE_ARGV, CATALOGUE_INODE, EXEC_EARLY, EXEC_SCRATCH, EXEC_WORK,
@@ -176,6 +179,26 @@ const _: () = assert!(size_of::<EarlyExec>() == 176);
 unsafe fn early_of(task: *mut task_struct, flags: u64) -> *mut EarlyExec {
     // SAFETY: the caller's `task` is a trusted task pointer.
     unsafe { bpf_task_storage_get(EXEC_EARLY.as_ptr(), task, null_mut(), flags) }.cast()
+}
+
+/// Whether nothing recorded the last exec of `task`, though [`on_committed`]
+/// has run for it: the exec failed after that, or the kernel skipped both
+/// programs that record one. [`emit_tags`] may then have left a record that
+/// woke nobody.
+///
+/// An exec that fails there ends its process, which has one thread by then:
+/// this one. No child has the notes of its parent's exec, the next exec starts
+/// them again, and [`before_early`] clears them in one that is recorded.
+///
+/// # Safety
+/// `task` must be a trusted task pointer.
+#[inline(always)]
+pub unsafe fn unrecorded(task: *mut task_struct) -> bool {
+    // SAFETY: per the function contract; a non-null result is its value.
+    unsafe {
+        let e = early_of(task, 0);
+        !e.is_null() && (*e).stage == tagged(task)
+    }
 }
 
 /// [`note_round`] for [`on_committed`]. The first round starts the state
@@ -290,8 +313,57 @@ unsafe fn tag_early(task: *mut task_struct, bprm: u64) -> bool {
         );
         (*e).wrote = (*w).l;
         (*e).stage = tagged;
+        emit_tags(w, task as u64);
         let _ = EXEC_WORK.remove(&pid);
         true
+    }
+}
+
+/// Whether an exec that gave the tags `added` and hit entry `id` of the
+/// catalogue is the origin of a tag, its own or its children's. `ORPHAN_OF`
+/// has none: it says that the parent is gone, not what the exec ran.
+#[inline(always)]
+fn has_origin(added: u32, id: u32) -> bool {
+    added & !tags::ORPHAN_OF != 0 || id != 0
+}
+
+/// Reserves and fills `RawExecTags` from `w`, if this exec is the origin of a
+/// tag ([`has_origin`]). Any other exec changes no origin that the daemon has
+/// from the fork, and its record would take a place in the daemon's queue,
+/// which a burst of execs fills. If the daemon has none (the process is older
+/// than the daemon, or its fork record was lost), they stay unknown until an
+/// exec's own record comes. A full ring counts nothing here: the exec's own
+/// record is then lost and counted, or it comes and says the same.
+///
+/// It does not wake the daemon, which would cost more than the rest of this
+/// program. What is close behind does: the exec's own record ([`emit`]) or, if
+/// the exec fails, that of the process's end ([`unrecorded`]). Where neither
+/// comes at once, because the exec was skipped or something holds it up, the
+/// daemon finds this one when its poll ends (`POLL_MS`).
+#[inline(always)]
+unsafe fn emit_tags(w: *mut ArgvWork, t: u64) {
+    // SAFETY: `w` is the caller's own row, `r` the zeroed reservation.
+    unsafe {
+        let v = &raw const (*w).v;
+        let (added, id) = (vr(&raw const (*v).added), vr(&raw const (*v).id));
+        if !has_origin(added, id) {
+            return;
+        }
+        let Some(mut e) = reserve_uncounted::<RawExecTags>() else {
+            return;
+        };
+        let r = e.as_mut_ptr();
+        fill_header(
+            &raw mut (*r).hdr,
+            KIND_FORK,
+            size_of::<RawExecTags>(),
+            t,
+            &(*w).l,
+        );
+        (*r).tags_added = added;
+        (*r).match_kind = vr(&raw const (*v).kind);
+        (*r).catalogue_id = id;
+        e.submit(BPF_RB_NO_WAKEUP.into());
     }
 }
 
@@ -889,6 +961,9 @@ unsafe fn emit(w: *mut ArgvWork, t: u64, bprm: u64) {
     };
     let r = e.as_mut_ptr();
     let filename = rd::<u64>(bprm, &OFF_BPRM_FILENAME).unwrap_or(0);
+    // The ring wakes the daemon for the record that it waits at, and for none
+    // behind that. [`emit_tags`] may have put one there without a wake-up.
+    let mut wakeup = 0;
     // SAFETY: `r` is the zeroed reservation; reads are bounded by the
     // destination sizes; `w` is this CPU's work value.
     unsafe {
@@ -905,6 +980,9 @@ unsafe fn emit(w: *mut ArgvWork, t: u64, bprm: u64) {
         (*r).tags_added = vr(&raw const (*v).added);
         (*r).match_kind = vr(&raw const (*v).kind);
         (*r).catalogue_id = vr(&raw const (*v).id);
+        if has_origin((*r).tags_added, (*r).catalogue_id) {
+            wakeup = BPF_RB_FORCE_WAKEUP;
+        }
         (*r).argc = vr(&raw const (*v).argc);
         ((*r).loginuid, (*r).sessionid) = login_of(t);
         bpf_probe_read_kernel_str((&raw mut (*r).path).cast(), PATH_LEN, filename as *const _);
@@ -928,5 +1006,5 @@ unsafe fn emit(w: *mut ArgvWork, t: u64, bprm: u64) {
             }
         }
     }
-    e.submit(0);
+    e.submit(wakeup.into());
 }

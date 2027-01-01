@@ -3,7 +3,8 @@
 
 use std::{
     fs,
-    os::unix::fs::PermissionsExt,
+    io::Read,
+    os::{fd::AsRawFd, unix::fs::PermissionsExt},
     path::{Path, PathBuf},
     process::{Command, Output},
     sync::Arc,
@@ -549,6 +550,24 @@ fn coverage_prints_the_latest_event() {
 }
 
 #[test]
+fn coverage_says_after_a_crash() {
+    let printed = |after_crash| {
+        let at = ts("2026-11-24T12:00:00Z");
+        let coverage = Coverage {
+            after_crash,
+            ..Coverage::default()
+        };
+        trueroot::cli::coverage::render(&Event::coverage(at, EventId::new_at(at), coverage))
+    };
+    let line = format!(
+        "\n  after a crash:        {}\n",
+        trueroot::coverage::AFTER_CRASH
+    );
+    assert!(printed(true).contains(&line), "{}", printed(true));
+    assert!(!printed(false).contains("crash"), "{}", printed(false));
+}
+
+#[test]
 fn status_exit_3_without_daemon() {
     let env = Env::new();
     let out = env.trueroot(&["status"]);
@@ -701,6 +720,55 @@ fn install_sh_reads_the_tier_and_the_policy_error() {
     assert_eq!(read(&env), ["T1\n", want, "true\n"]);
 }
 
+/// `packaging/install.sh` undoes an upgrade at one look that says Tx. A daemon
+/// that is not running, or that names no tier it knows, is not that.
+#[test]
+fn install_sh_tells_tier_tx_from_no_answer() {
+    let script = install_sh_functions(&["at_tx"]) + "at_tx";
+    let env = Env::new();
+    let at_tx = || {
+        let json = env.dir.path().join("json");
+        fs::write(&json, stdout(&env.trueroot(&["status", "--json"]))).unwrap();
+        let sh = Command::new("sh")
+            .args(["-c", &script])
+            .stdin(fs::File::open(&json).unwrap())
+            .status();
+        sh.unwrap().success()
+    };
+    assert!(!at_tx(), "no daemon");
+    for (tier, want) in [("T0", false), ("T1", false), ("", false), ("Tx", true)] {
+        env.write_status_with(STATUS_T1, std::process::id(), 2_000_000_000, |st| {
+            st.tier = tier.into();
+        });
+        assert_eq!(at_tx(), want, "{tier:?}");
+    }
+    let mut child = Command::new("true").spawn().unwrap();
+    let pid = child.id();
+    child.wait().unwrap();
+    env.write_status_with(STATUS_T1, pid, 2_000_000_000, |st| st.tier = "Tx".into());
+    assert!(!at_tx(), "left by a daemon that has ended");
+}
+
+/// An old daemon's status file is there until the new one writes its own. The
+/// old one's pid can be another process by then: that is not the daemon.
+#[test]
+fn a_leftover_status_file_whose_pid_is_in_use_again_is_not_running() {
+    let env = Env::new();
+    let running = |pid: u32, pid_file: u32| {
+        env.write_status_with(STATUS_T1, pid, 2_000_000_000, |st| st.tier = "Tx".into());
+        let record = trueroot::watchdog::pid_record(pid_file).unwrap();
+        fs::write(env.run_dir().join("trueroot.pid"), record).unwrap();
+        let out = stdout(&env.trueroot(&["status", "--json"]));
+        serde_json::from_str::<serde_json::Value>(&out).unwrap()["running"] == true
+    };
+    let mut other = Command::new("sleep").arg("60").spawn().unwrap();
+    let (own, new) = (std::process::id(), other.id());
+    let got = [running(own, own), running(own, new)];
+    other.kill().unwrap();
+    other.wait().unwrap();
+    assert_eq!(got, [true, false]);
+}
+
 /// Whether `call` succeeds, among the health gate's functions of
 /// `packaging/install.sh`, with this binary and `env`'s config.
 fn install_sh_gate(env: &Env, tier: &str, call: &str) -> bool {
@@ -807,15 +875,22 @@ fn some_stuck() -> Stuck {
 #[test]
 fn install_sh_health_gate_leaves_directories_without_an_answer_out() {
     let env = Env::new();
-    for (tier, alive, stuck, age_s, want) in [
-        ("T1", true, false, 2, true),
-        ("T2", true, false, 2, false),
-        ("T1", false, false, 2, false),
-        ("T1", true, true, 2, false),
-        ("T1", true, false, 15, false),
+    for (tier, alive, stuck, age_s, want, of) in [
+        ("T1", true, false, 2, true, "catalogue"),
+        ("T1", true, false, 2, true, "policy"),
+        ("T1", true, false, 2, true, "net"),
+        ("T2", true, false, 2, false, "catalogue"),
+        ("T1", false, false, 2, false, "catalogue"),
+        ("T1", true, true, 2, false, "catalogue"),
+        ("T1", true, false, 15, false, "catalogue"),
     ] {
         env.write_status_with(STATUS_T1, std::process::id(), age_s * 1_000_000_000, |st| {
-            st.catalogue.unanswered = vec!["/home/u".into()];
+            let list = match of {
+                "policy" => &mut st.policy.unanswered,
+                "net" => &mut st.net.get_or_insert_default().unanswered,
+                _ => &mut st.catalogue.unanswered,
+            };
+            *list = vec!["/home/u".into()];
             st.pipeline.alive = alive;
             st.stuck = stuck.then(some_stuck).into_iter().collect();
         });
@@ -823,7 +898,7 @@ fn install_sh_health_gate_leaves_directories_without_an_answer_out() {
         assert_eq!(
             install_sh_gate(&env, tier, "healthy"),
             want,
-            "{tier}, alive {alive}, stuck {stuck}, {age_s} s old"
+            "{tier}, alive {alive}, stuck {stuck}, {age_s} s old, {of}"
         );
     }
 }
@@ -1049,6 +1124,123 @@ fn status_code_with(edit: impl FnOnce(&mut Status)) -> (i32, String) {
     (code(&out), stdout(&out))
 }
 
+/// What the full queue lost is in the text, and changes no exit code.
+#[test]
+fn status_says_what_the_full_queue_lost() {
+    let line = |s: &str| s.lines().find(|l| l.starts_with("LOST")).map(str::to_owned);
+    let (rc, s) = status_code_with(|_| {});
+    assert_eq!((rc, line(&s)), (0, None), "{s}");
+    // Losses elsewhere have their own places.
+    let (rc, s) = status_code_with(|st| st.drops.exec = 40);
+    assert_eq!((rc, line(&s)), (0, None), "{s}");
+
+    let (rc, s) = status_code_with(|st| {
+        st.drops.exec = 40;
+        st.pipeline.queue_drops = 2086;
+        st.pipeline.queue_dropped_alerts = 408;
+    });
+    let l = line(&s).expect(&s);
+    assert_eq!(rc, 0, "{s}");
+    assert!(
+        l.starts_with("LOST since the daemon started: 2086 records of ")
+            && l.contains(", and 408 alerts. "),
+        "{s}"
+    );
+    // Without the ECS state, as an older daemon wrote it.
+    let (_, s) = status_code_with(|st| {
+        st.pipeline.queue_drops = 1;
+        st.pipeline.ecs = None;
+    });
+    assert!(line(&s).expect(&s).contains(": 1 record of "), "{s}");
+}
+
+/// The daemon counts from its start, which the pid file has.
+#[test]
+fn status_says_since_when_the_queue_lost() {
+    let env = Env::new();
+    let me = std::process::id();
+    env.write_status_with(STATUS_T1, me, 2_000_000_000, |st| {
+        st.pipeline.queue_drops = 5;
+    });
+    let record = trueroot::watchdog::pid_record(me).unwrap();
+    fs::write(env.run_dir().join("trueroot.pid"), record).unwrap();
+    let s = stdout(&env.trueroot(&["status"]));
+    let (_, rest) = s.split_once("\nLOST since the daemon started (").expect(&s);
+    let (at, rest) = rest.split_once("): 5 records of ").expect(&s);
+    assert!(rest.ends_with(" For the times see its journal\n"), "{s}");
+    let ago = Timestamp::now().duration_since(ts(at)).as_secs();
+    assert!((0..3600).contains(&ago), "{ago} s ago: {s}");
+}
+
+/// One write, also with a loss: `trueroot status | head -1` can close the pipe
+/// after the first one, and a second one would then panic.
+#[test]
+fn status_with_a_loss_is_one_write() {
+    let env = Env::new();
+    env.write_status_with(STATUS_T1, std::process::id(), 2_000_000_000, |st| {
+        st.pipeline.queue_drops = 5;
+    });
+    let (mut read, write) = std::io::pipe().unwrap();
+    // Packet mode: each read returns what one write wrote.
+    let set = unsafe { libc::fcntl(write.as_raw_fd(), libc::F_SETFL, libc::O_DIRECT) };
+    assert_eq!(set, 0, "{}", std::io::Error::last_os_error());
+    let mut child = Command::new(env!("CARGO_BIN_EXE_trueroot"))
+        .arg("status")
+        .arg("--config")
+        .arg(env.dir.path().join("config.toml"))
+        .stdout(write)
+        .spawn()
+        .unwrap();
+    let mut writes = Vec::new();
+    let mut buf = [0; 2 * libc::PIPE_BUF];
+    loop {
+        let n = read.read(&mut buf).unwrap();
+        if n == 0 {
+            break;
+        }
+        // The kernel splits a longer write.
+        assert!(n < libc::PIPE_BUF, "too long for this test: {n} bytes");
+        writes.push(String::from_utf8(buf[..n].to_vec()).unwrap());
+    }
+    assert_eq!(child.wait().unwrap().code(), Some(1), "T1");
+    assert_eq!(writes.len(), 1, "{writes:#?}");
+    let last = writes[0].lines().last().unwrap();
+    assert!(last.starts_with("LOST since "), "{writes:#?}");
+    assert!(writes[0].ends_with(" its journal\n"), "{writes:#?}");
+}
+
+/// An older daemon's file lacks the newest counters, a newer one's has some
+/// that this program does not know. What is missing is not called 0.
+#[test]
+fn status_reads_queue_counters_of_other_versions() {
+    let show = |edit: fn(&mut serde_json::Map<String, serde_json::Value>)| {
+        let env = Env::new();
+        env.write_status_with(STATUS_T1, std::process::id(), 2_000_000_000, |st| {
+            st.pipeline.queue_drops = 5;
+        });
+        let path = env.run_dir().join("status.json");
+        let mut v: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        edit(v["pipeline"].as_object_mut().unwrap());
+        fs::write(&path, v.to_string()).unwrap();
+        let out = env.trueroot(&["status"]);
+        assert_eq!(code(&out), 1, "T1: {}", stderr(&out));
+        stdout(&out)
+    };
+    // It counted alerts in `queue_drops` too: no word about alerts.
+    let s = show(|p| assert!(p.remove("queue_dropped_alerts").is_some()));
+    let l = s.lines().find(|l| l.starts_with("LOST")).expect(&s);
+    assert!(l.contains(": 5 records of ") && !l.contains("alert"), "{s}");
+    let s = show(|p| {
+        p.remove("queue_drops");
+        p.remove("queue_dropped_alerts");
+    });
+    assert!(!s.contains("LOST"), "{s}");
+    let s = show(|p| {
+        p.insert("queue_dropped_dreams".into(), 9.into());
+    });
+    assert!(s.contains("LOST") && s.contains(": 5 records of "), "{s}");
+}
+
 /// Exit 1 only for a policy that is not in force. A status without
 /// `policy.rejected` is an older daemon's; `None` here writes it as one.
 #[test]
@@ -1197,6 +1389,18 @@ fn status_exits_1_when_a_feed_is_stuck() {
     let (c, s) = status_code_with(|st| st.pipeline.forward = Some(stuck.clone()));
     assert_eq!(c, 1, "{s}");
     assert!(s.contains("forward: STUCK"), "{s}");
+}
+
+/// What the daemon before this one lost is no fault of the one that runs.
+#[test]
+fn status_says_after_a_crash_and_still_exits_0() {
+    let (c, s) = status_code_with(|_| {});
+    assert_eq!(c, 0, "{s}");
+    assert!(!s.contains("did not stop in order"), "{s}");
+    let (c, s) = status_code_with(|st| st.after_crash = true);
+    assert_eq!(c, 0, "{s}");
+    let line = format!("after a crash: {}\n", trueroot::coverage::AFTER_CRASH);
+    assert!(s.contains(&line), "{s}");
 }
 
 /// The daemon lives and its last heartbeat is within the timeout, but the file
@@ -1446,7 +1650,10 @@ fn status_exits_1_when_scanner_not_running() {
     let (c, s) = status_code_with(|st| st.scanner = Some(scanner("running")));
     assert_eq!(c, 0, "{s}");
     assert!(
-        s.contains("scanner: running, mode audit, strict off, backlog 0, unscanned 0\n"),
+        s.contains(
+            "scanner: running, mode audit, strict off, backlog 0, unscanned 0, \
+             quarantine failed 0, unsettled 0\n"
+        ),
         "{s}"
     );
     assert!(!s.contains("antivirus: disabled"), "{s}");
@@ -1490,6 +1697,57 @@ fn status_names_directories_without_an_answer_and_exits_1() {
     assert_no_raw_controls("status", &s);
 }
 
+/// Other than what is left out for good, which is a warning only.
+#[test]
+fn status_exits_1_while_a_directory_of_the_policy_has_no_answer() {
+    const LEFT_OUT: &str = "/p/active.toml: applied with objects left out: keys: \"/etc/ssh\" ...";
+    for (unanswered, want) in [(vec![], 0), (vec!["/etc/ssh".into()], 1)] {
+        let (c, s) = status_code_with(|st| {
+            st.policy.rejected = Some(false);
+            st.policy.last_error = Some(LEFT_OUT.into());
+            st.policy.unanswered = unanswered;
+        });
+        assert_eq!(c, want, "{s}");
+        assert!(
+            s.contains("/etc/ssh") && s.contains("policy: warning"),
+            "{s}"
+        );
+        assert_eq!(s.contains("policy: NOT COMPLETE"), want == 1, "{s}");
+    }
+}
+
+/// The last error is then the refusal, which does not name the directory.
+#[test]
+fn status_names_the_policys_directory_without_an_answer_after_a_refusal() {
+    let (c, s) = status_code_with(|st| {
+        st.policy.rejected = Some(true);
+        st.policy.last_error = Some("/p/active.toml: line 1".into());
+        st.policy.unanswered = vec!["/etc/ssh".into(), "/srv/x\x1b[31m".into()];
+    });
+    assert_eq!(c, 1, "{s}");
+    let line = "policy: NOT COMPLETE: no answer from /etc/ssh, /srv/x\\u{1b}[31m \
+                when the policy in force was loaded\n";
+    assert!(s.contains(line), "{s}");
+    assert_no_raw_controls("status", &s);
+}
+
+/// Also while the resolvers of before are in use: they need not be the host's.
+#[test]
+fn status_names_a_resolver_file_without_an_answer_and_exits_1() {
+    for (list, said) in [(vec!["127.0.0.77".into()], "127.0.0.77"), (vec![], "none")] {
+        let (c, s) = status_code_with(|st| {
+            let net = st.net.get_or_insert_default();
+            net.unanswered = vec!["/etc/resolv.conf".into()];
+            net.resolvers = list;
+        });
+        assert_eq!(c, 1, "{s}");
+        let line = format!(
+            "resolvers: NOT READ: no answer from /etc/resolv.conf; in use as before: {said}\n"
+        );
+        assert!(s.contains(&line), "{s}");
+    }
+}
+
 #[test]
 fn status_names_damaged_rule_files_and_exits_1() {
     let (c, s) = status_code_with(|st| {
@@ -1516,10 +1774,12 @@ fn status_exit_ignores_scanner_counters() {
         sc.unscanned.worker_crash = 3;
         sc.unscanned.kernel_record_drops = 4;
         sc.quarantine.failed = 1;
+        sc.quarantine.unsettled = 2;
         st.scanner = Some(sc);
     });
     assert_eq!(c, 0, "{s}");
-    assert!(s.contains("backlog 7, unscanned 9\n"), "{s}");
+    let end = "backlog 7, unscanned 9, quarantine failed 1, unsettled 2\n";
+    assert!(s.contains(end), "{s}");
 }
 
 #[test]

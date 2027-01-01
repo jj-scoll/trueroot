@@ -512,6 +512,41 @@ fn stuck_work_reads_degraded_until_it_is_done() {
     assert_eq!(cov(&e).status, CoverageStatus::Partial);
 }
 
+/// `status.json` says it for as long as the daemon runs, the events once, as a
+/// loss like any other.
+#[test]
+fn only_the_first_event_after_a_crash_says_so() {
+    use trueroot::coverage::{Enforce, snapshot_from_status};
+    use trueroot::status::Status;
+    let after = |after_crash| {
+        let status = Status {
+            tier: "T2".into(),
+            after_crash,
+            ..Status::default()
+        };
+        let read = snapshot_from_status(&status, (0, 0), vec![], Enforce::Off);
+        Snapshot {
+            after_crash: read.after_crash,
+            ..t2()
+        }
+    };
+    let (mut t, clock) = tracker();
+    let e = t.tick(after(true)).unwrap();
+    assert!(cov(&e).after_crash);
+    assert_eq!(cov(&e).status, CoverageStatus::Degraded);
+    advance(&clock, 1);
+    assert!(t.tick(after(true)).is_none(), "said once is enough");
+    advance(&clock, 60);
+    let e = t.tick(after(true)).expect("the interval is up");
+    assert!(!cov(&e).after_crash);
+    assert_eq!(cov(&e).status, CoverageStatus::Partial);
+
+    let (mut t, _) = tracker();
+    let e = t.tick(after(false)).unwrap();
+    assert!(!cov(&e).after_crash);
+    assert_eq!(cov(&e).status, CoverageStatus::Partial);
+}
+
 /// The snapshot takes the count from `status.json` `cross_hook` and says
 /// why in `tier_reasons`; an armed or absent count adds nothing.
 #[test]
@@ -1623,6 +1658,107 @@ mod daemon_side {
         assert_eq!(cov(&e).tier, "T2");
     }
 
+    /// `after_crash` and the status of the events that arrive, one a minute, once
+    /// the queue has room again. Until then the first event waited in vain, and
+    /// `snap(1)` and `snap(2)` each made another one due.
+    fn after_waiting(snap: impl Fn(u64) -> Snapshot) -> Vec<(bool, CoverageStatus)> {
+        let (tx, rx) = sync_channel::<Event>(1);
+        tx.try_send(Event::coverage(
+            t0(),
+            trueroot_events::EventId::new_at(t0()),
+            Coverage::default(),
+        ))
+        .unwrap();
+        let c = clock();
+        let mut em =
+            CoverageEmitter::new(CoverageTracker::new(INTERVAL, c.clone()), Some(tx), None);
+        for n in 0..3 {
+            em.tick(snap(n));
+            assert!(em.has_pending(), "full queue keeps the event");
+            assert!(!em.crash_said(), "nobody has it yet");
+            advance(&c, 1);
+        }
+        rx.recv().unwrap();
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            em.tick(snap(2));
+            seen.extend(rx.try_iter().map(|e| (cov(&e).after_crash, cov(&e).status)));
+            assert!(em.crash_said());
+            advance(&c, 60);
+        }
+        seen
+    }
+
+    const SAID_ONCE: [(bool, CoverageStatus); 3] = [
+        (true, CoverageStatus::Degraded),
+        (false, CoverageStatus::Partial),
+        (false, CoverageStatus::Partial),
+    ];
+
+    #[test]
+    fn a_crash_is_said_although_a_later_event_replaced_the_first() {
+        let seen = after_waiting(|scratch_miss| Snapshot {
+            after_crash: true,
+            kernel_drops: KernelDrops {
+                scratch_miss,
+                ..KernelDrops::default()
+            },
+            ..t2()
+        });
+        assert_eq!(seen, SAID_ONCE);
+    }
+
+    /// A new policy generation is no loss: an event for it alone is `partial`.
+    #[test]
+    fn a_replaced_event_leaves_its_degraded_to_the_next() {
+        let seen = after_waiting(|policy_generation| Snapshot {
+            after_crash: true,
+            policy_generation,
+            ..t2()
+        });
+        assert_eq!(seen, SAID_ONCE);
+    }
+
+    #[test]
+    fn a_crash_is_not_said_without_a_crash_or_a_sink() {
+        let said = |after_crash, events, store| {
+            let mut em =
+                CoverageEmitter::new(CoverageTracker::new(INTERVAL, clock()), events, store);
+            em.tick(Snapshot {
+                after_crash,
+                ..t2()
+            });
+            em.crash_said()
+        };
+        let (tx, _rx) = sync_channel::<Event>(2);
+        assert!(said(true, Some(tx.clone()), None));
+        assert!(!said(false, Some(tx), None));
+        assert!(!said(true, None, None), "neither a pipeline nor a store");
+        let dir = tempfile::tempdir().unwrap();
+        let store = trueroot::store::Store::open(
+            StoreConfig {
+                dir: dir.path().join("store"),
+                retention_days: 30,
+                max_bytes: u64::MAX,
+            },
+            clock(),
+        )
+        .unwrap();
+        let refuses = store.handle();
+        drop(store);
+        assert!(!said(true, None, Some(refuses)), "the store took nothing");
+    }
+
+    #[test]
+    fn a_replaced_event_does_not_make_tier_tx_degraded() {
+        let seen = after_waiting(|n| Snapshot {
+            after_crash: true,
+            tier: if n == 0 { "T2" } else { "Tx" }.into(),
+            ..t2()
+        });
+        assert_eq!(seen[0], (true, CoverageStatus::None));
+    }
+
     #[test]
     fn emitter_falls_back_to_the_store_when_the_pipeline_is_gone() {
         let dir = tempfile::tempdir().unwrap();
@@ -1644,8 +1780,11 @@ mod daemon_side {
             Some(store.handle()),
         )
         .with_identity(trueroot::identity::Identity::load(dir.path(), dir.path()));
-        em.tick(t2());
-        assert!(!em.has_pending());
+        em.tick(Snapshot {
+            after_crash: true,
+            ..t2()
+        });
+        assert!(!em.has_pending() && em.crash_said());
         store.flush();
         let dir_reader = trueroot::store::StoreReader::from_config(&Config {
             state_dir: dir.path().to_owned(),
@@ -2043,7 +2182,8 @@ mod daemon_side {
     /// Every counter of files that should have had a verdict and got none.
     #[test]
     fn worker_crash_rise_is_degraded() {
-        let bumps: [(&str, fn(&mut ScannerStatus)); 8] = [
+        type Bump = fn(&mut ScannerStatus);
+        let bumps: [(&str, Bump); 9] = [
             ("timeout", |x| x.unscanned.timeout += 1),
             ("worker_crash", |x| x.unscanned.worker_crash += 1),
             ("io_error", |x| x.unscanned.io_error += 1),
@@ -2054,6 +2194,7 @@ mod daemon_side {
             }),
             ("unresolved", |x| x.unscanned.unresolved += 1),
             ("quarantine.failed", |x| x.quarantine.failed += 1),
+            ("quarantine.unsettled", |x| x.quarantine.unsettled += 1),
         ];
         let c = clock();
         let mut t = CoverageTracker::new(INTERVAL, c.clone());
@@ -2086,7 +2227,7 @@ mod daemon_side {
         ] {
             bump(scanner(&mut s));
         }
-        assert_eq!(snap(&s).scanner_degraded, 8);
+        assert_eq!(snap(&s).scanner_degraded, 9);
     }
 
     /// Review focus 5: a scanner that is down never reads as healthy.

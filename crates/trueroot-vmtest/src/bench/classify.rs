@@ -90,6 +90,8 @@ pub const TABLE: &[(&str, Class)] = &[
     ("pipeline.sigma.alive", Class::Health),
     ("tamper", Class::Health),
     ("stuck", Class::Health),
+    // Of a daemon before the run's. One that dies in the run changes `pid`.
+    ("after_crash", Class::Ignore),
     // A missed canary already shows as `tamper: canary_missing`; its own
     // counters (late rounds under load, rtt) are not loss of work.
     ("canary", Class::Ignore),
@@ -113,6 +115,7 @@ pub const TABLE: &[(&str, Class)] = &[
     ("policy.last_error", Class::Ignore),
     ("policy.rejected", Class::Ignore),
     ("policy.untagged_entries", Class::Ignore),
+    ("policy.unanswered", Class::Ignore),
     ("pipeline.error", Class::Ignore),
     ("pipeline.clock_fallbacks", Class::Ignore),
     // A check that was skipped, not an event or a field that is missing.
@@ -167,6 +170,7 @@ pub const TABLE: &[(&str, Class)] = &[
     ("scanner.unscanned.kernel_record_drops", Class::Loss),
     ("scanner.unscanned.unresolved", Class::Loss),
     ("scanner.quarantine.failed", Class::Loss),
+    ("scanner.quarantine.unsettled", Class::Loss),
     // A refused spool file is a CLI event that never reached the store.
     ("scanner.outbox.refused", Class::Loss),
     ("scanner.outbox.pending", Class::Ignore),
@@ -247,6 +251,7 @@ pub const TABLE: &[(&str, Class)] = &[
     ("net.egress", Class::Ignore),
     ("net.resolver_grade", Class::Ignore),
     ("net.resolvers", Class::Ignore),
+    ("net.unanswered", Class::Ignore),
     // W5: a live mark or isolation means the host is under a response
     // action: a measurement across one is not what it claims.
     ("response.marks", Class::Health),

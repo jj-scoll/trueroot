@@ -17,18 +17,19 @@
 //! (self plus 63 ancestors).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs;
+use std::ffi::OsString;
 use std::io;
+use std::os::unix::ffi::OsStringExt;
 use std::path::{Component, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use trueroot_common::fsid::read_lossy;
 use trueroot_common::{
-    AUDIT_UNSET, EventHeader, InodeKey, RawAvHit, RawExec, RawExit, RawFork, RawLaunchGuard,
-    RawPolicyMatch, RawSelfProtection, SessionRef, av_hit_kind, dirs, guard_flag, hook_bit,
-    match_kind, self_cgroup, self_flag, self_hook, self_proc, self_signal_stops, tags as tagbits,
+    AUDIT_UNSET, EventHeader, InodeKey, RawAvHit, RawExec, RawExecTags, RawExit, RawFork,
+    RawLaunchGuard, RawPolicyMatch, RawSelfProtection, SessionRef, av_hit_kind, dirs, guard_flag,
+    hook_bit, match_kind, self_cgroup, self_flag, self_hook, self_proc, self_signal_stops,
+    tags as tagbits,
 };
 use trueroot_events::{
     ArgvSource, AuditUser, AvAction, Effective, EntityId, Event, EventId, File, FsDirectory,
@@ -45,6 +46,7 @@ use crate::clock::Clock;
 use crate::decode::RawEvent;
 use crate::net_names::{NameTable, NetUserStats, View, wire_to_dotted};
 use crate::policy_maps::PolicyNames;
+use crate::procfs::Procfs;
 use crate::seed::{SeedProc, SeedRecord};
 use crate::token_bucket::TokenBucket;
 
@@ -68,9 +70,11 @@ pub const NET_NAMES_CAP: usize = 8192;
 
 /// `/proc/sys/kernel/random/boot_id`, the host's current boot identity.
 pub fn read_boot_id() -> io::Result<String> {
-    Ok(fs::read_to_string("/proc/sys/kernel/random/boot_id")?
-        .trim()
-        .to_owned())
+    Ok(
+        trueroot_common::fsid::read_proc("sys/kernel/random/boot_id")?
+            .trim()
+            .to_owned(),
+    )
 }
 
 /// Finds the cwd of the process `(tgid, start_ns)`, or `None` when it cannot
@@ -112,6 +116,8 @@ struct Entry {
     /// Catalogue id of the last exec's match, 0 for none.
     catalogue_id: u32,
     tags: u32,
+    /// What the kernel adds to the tags of a process that this one forks.
+    child_tags: u32,
     origins: Vec<TagOrigin>,
     /// The last exec was the daemon's own executable, run as `watchdog`.
     watchdog: bool,
@@ -190,10 +196,11 @@ pub struct EntityCache {
     net_stats: Arc<NetUserStats>,
 }
 
-/// `/proc/<pid>/stat`. The process chose its own name, so the name can hold
-/// any byte; every other field is ASCII.
+/// `/proc/<pid>/stat`, from [`Procfs::own`]. The process chose its own name, so
+/// the name can hold any byte; every other field is ASCII.
 pub fn read_stat(pid: u32) -> io::Result<String> {
-    read_lossy(format!("/proc/{pid}/stat"))
+    let stat = Procfs::own()?.read(pid, "stat")?;
+    Ok(String::from_utf8_lossy(&stat).into_owned())
 }
 
 /// Ends its process with the test.
@@ -231,7 +238,7 @@ pub(crate) fn process_called(name: &[u8]) -> Running {
         .unwrap();
     let said = child.stdout.as_mut().unwrap();
     io::Read::read_exact(said, &mut [0]).unwrap();
-    let comm = fs::read(format!("/proc/{}/comm", child.id())).unwrap();
+    let comm = std::fs::read(format!("/proc/{}/comm", child.id())).unwrap();
     assert_eq!(comm.strip_suffix(b"\n"), Some(name));
     Running(child)
 }
@@ -254,21 +261,16 @@ pub trait Procs: Send {
     fn start_ticks(&self, pid: u32) -> io::Result<Option<u64>>;
 }
 
-/// [`Procs`] from `/proc`.
+/// [`Procs`] from [`Procfs::own`].
 pub struct ProcFs;
 
 impl Procs for ProcFs {
     fn pids(&self) -> Option<HashSet<u32>> {
-        let dir = fs::read_dir("/proc")
-            .inspect_err(|e| log::warn!("listing /proc: {e}"))
-            .ok()?;
-        let mut pids = HashSet::new();
-        for entry in dir {
-            // A listing cut short would make running processes look gone.
-            let name = entry.ok()?.file_name();
-            pids.extend(name.to_str().and_then(|n| n.parse::<u32>().ok()));
-        }
-        Some(pids)
+        // A listing cut short is an error: it would make running processes
+        // look gone.
+        let pids = Procfs::own().and_then(Procfs::pids);
+        let pids = pids.inspect_err(|e| log::warn!("listing the processes: {e}"));
+        Some(pids.ok()?.into_iter().collect())
     }
 
     fn start_ticks(&self, pid: u32) -> io::Result<Option<u64>> {
@@ -287,6 +289,19 @@ impl Procs for ProcFs {
     }
 }
 
+/// [`Procs`] that looks nobody up, and says so.
+struct NoProcs;
+
+impl Procs for NoProcs {
+    fn pids(&self) -> Option<HashSet<u32>> {
+        None
+    }
+
+    fn start_ticks(&self, _: u32) -> io::Result<Option<u64>> {
+        Err(io::ErrorKind::Unsupported.into())
+    }
+}
+
 /// Accepts a cwd only when it is an absolute path that is not a deleted
 /// directory (the kernel renders those as `"<path> (deleted)"`).
 pub fn clean_cwd(cwd: PathBuf) -> Option<PathBuf> {
@@ -298,10 +313,10 @@ fn start_ticks_of(tgid: u32) -> Option<u64> {
     stat_start_ticks(&read_stat(tgid).ok()?)
 }
 
-/// `/proc/<tgid>/cwd`, but only if `tgid` is still the process that started
-/// at `start_ns`: the stat start time must match before and after the read.
-/// A reused pid, a process that has exited, a deleted cwd and a non-absolute
-/// target all give `None`.
+/// `<tgid>/cwd` in [`Procfs::own`], but only if `tgid` is still the process
+/// that started at `start_ns`: the stat start time must match before and after
+/// the read. A reused pid, a process that has exited, a deleted cwd and a
+/// non-absolute target all give `None`.
 ///
 /// This is best effort. A live process can still `chdir` between its exec
 /// and this read, and a process in another mount namespace or chroot reports
@@ -317,7 +332,8 @@ pub fn verified_cwd(tgid: u32, start_ns: u64) -> Option<PathBuf> {
     if start_ticks_of(tgid)? != want {
         return None;
     }
-    let cwd = clean_cwd(fs::read_link(format!("/proc/{tgid}/cwd")).ok()?)?;
+    let cwd = Procfs::own().ok()?.exe_path(tgid, "cwd").ok()?;
+    let cwd = clean_cwd(OsString::from_vec(cwd).into())?;
     (start_ticks_of(tgid)? == want).then_some(cwd)
 }
 
@@ -633,8 +649,8 @@ impl EntityCache {
     }
 
     /// Shared count of cached parents that were taken as they are because
-    /// [`PARENT_READS`] was used up. Only one whose exit record was lost and
-    /// whose pid is in use again is wrong.
+    /// [`PARENT_READS`] was used up or the look failed. Only one whose exit
+    /// record was lost and whose pid is in use again is wrong.
     pub fn parents_unchecked(&self) -> Arc<AtomicU64> {
         self.parents_unchecked.clone()
     }
@@ -736,6 +752,7 @@ impl EntityCache {
                     seeded_ns: p.read_ns,
                     catalogue_id: 0,
                     tags: 0,
+                    child_tags: 0,
                     origins: Vec::new(),
                     watchdog: false,
                 },
@@ -791,6 +808,20 @@ impl EntityCache {
     /// per `every`, and only when one would have to be evicted.
     pub fn set_running(&mut self, running: Box<dyn Procs>, every: Duration) {
         self.running = Some((running, every));
+    }
+
+    /// Looks processes up in [`Procfs::own`] when that is the daemon's `own`.
+    /// In the `/proc` of everybody a lookup can take long, and every event
+    /// of the host would wait behind it. So without its own the cache looks
+    /// nobody up: a relative path stays one, and a parent counts as not
+    /// checked. `every` is that of [`Self::set_running`].
+    pub fn look_up_processes(&mut self, own: bool, every: Duration) {
+        if own {
+            self.set_running(Box::new(ProcFs), every);
+        } else {
+            self.set_running(Box::new(NoProcs), every);
+            self.set_cwd_resolver(Box::new(|_, _| None));
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -929,21 +960,26 @@ impl EntityCache {
                 self.parents_unchecked.fetch_add(1, Ordering::Relaxed);
                 return;
             }
-            let by = self.by_entity.get(&id).and_then(|e| self.ended_by(e));
-            if let Some(by) = by {
-                self.end(&id, by);
+            match self.by_entity.get(&id).map(|e| self.ended_by(e)) {
+                Some(Ok(Some(by))) => self.end(&id, by),
+                Some(Err(_)) => {
+                    self.parents_unchecked.fetch_add(1, Ordering::Relaxed);
+                }
+                _ => {}
             }
         }
     }
 
     /// When the process of `e` had ended at the latest, if it no longer runs.
-    fn ended_by(&self, e: &Entry) -> Option<u64> {
-        match self.running.as_ref()?.0.start_ticks(e.pid) {
-            Ok(Some(t)) if t == e.start_ns / self.ns_per_tick => None,
-            Ok(Some(t)) => Some(t.saturating_mul(self.ns_per_tick)),
-            Ok(None) => Some(crate::clock::boottime_ns().unwrap_or(u64::MAX)),
-            Err(_) => None,
-        }
+    fn ended_by(&self, e: &Entry) -> io::Result<Option<u64>> {
+        let Some((running, _)) = &self.running else {
+            return Ok(None);
+        };
+        Ok(match running.start_ticks(e.pid)? {
+            Some(t) if t == e.start_ns / self.ns_per_tick => None,
+            Some(t) => Some(t.saturating_mul(self.ns_per_tick)),
+            None => Some(crate::clock::boottime_ns().unwrap_or(u64::MAX)),
+        })
     }
 
     /// Notes that `id` ended, at `by` at the latest. An exit record that comes
@@ -982,7 +1018,7 @@ impl EntityCache {
                 Some(now)
             } else if reads > 0 && e.start_ns != 0 {
                 reads -= 1;
-                self.ended_by(e)
+                self.ended_by(e).ok().flatten()
             } else {
                 None
             };
@@ -1032,8 +1068,12 @@ impl EntityCache {
     /// `web_spawn` and no catalogue id); an older one is kept; an
     /// inherited one comes from the parent's origin (so it always names the
     /// nearest adder), or, when the parent did not have the tag but its exec
-    /// matched a catalogue entry, from that entry's `child_tags`; failing
-    /// all of those, from a seed record ([`Self::add_seeded`]).
+    /// matched a catalogue entry with the tag in its `child_tags`, from that
+    /// entry; failing all of those, from a seed record ([`Self::add_seeded`]).
+    ///
+    /// What a parent passes on, a process has from its fork on, so one that is
+    /// cached (`prior`) has it there. A tag that is not there came with an exec
+    /// of its own that has no record. No parent gave it, and it gets no origin.
     ///
     /// `own` is the record's `(tags_added, match_kind, catalogue_id)`; a
     /// fork adds nothing and passes zeros.
@@ -1047,7 +1087,9 @@ impl EntityCache {
     ) -> Vec<TagOrigin> {
         let (tags_added, own_kind, own_catalogue) = own;
         let tags = h.lineage.tags;
-        let parent = parent.and_then(|p| self.by_entity.get(p).map(|e| (p, e)));
+        let parent = parent
+            .filter(|_| prior.is_none())
+            .and_then(|p| self.by_entity.get(p).map(|e| (p, e)));
         let mut out = Vec::new();
         for tag in Tag::ALL {
             let bit = tag.bit();
@@ -1081,6 +1123,7 @@ impl EntityCache {
                 out.push(o.clone());
             } else if let Some((pid, pe)) = parent
                 && pe.tags & bit == 0
+                && pe.child_tags & bit != 0
                 && pe.catalogue_id != 0
             {
                 out.push(TagOrigin {
@@ -1241,6 +1284,7 @@ impl EntityCache {
                 seeded_ns,
                 catalogue_id: raw.catalogue_id,
                 tags: h.lineage.tags & tagbits::ALL,
+                child_tags: h.lineage.child_tags,
                 origins: origins.clone(),
                 // By inode: a path or an argv alone is anyone's to copy. The
                 // subcommand sets it apart from the scan workers, which run
@@ -1321,11 +1365,36 @@ impl EntityCache {
                 seeded_ns,
                 catalogue_id: 0,
                 tags: h.lineage.tags & tagbits::ALL,
+                child_tags: h.lineage.child_tags,
                 origins,
                 watchdog: false,
             },
             h.tgid,
         );
+    }
+
+    /// What an exec gives its process, from the program that the kernel never
+    /// skips. Nothing is emitted. If the exec has a record too, that comes next
+    /// and says the same; if not, the origins are here for the events to come
+    /// and for the children. The entry keeps the program it has: this record
+    /// names none.
+    pub fn exec_tags(&mut self, raw: &RawExecTags) {
+        let h = &raw.hdr;
+        let me = self.entity_of(h);
+        if !self.by_entity.contains_key(&me) {
+            self.fork(&RawFork { hdr: *h });
+        }
+        let own = (raw.tags_added, raw.match_kind, raw.catalogue_id);
+        let origins = self.origins(&me, h, own, None, self.by_entity.get(&me));
+        let Some(e) = self.by_entity.get_mut(&me) else {
+            return;
+        };
+        e.tags = h.lineage.tags & tagbits::ALL;
+        e.child_tags = h.lineage.child_tags;
+        e.catalogue_id = raw.catalogue_id;
+        e.origins = origins;
+        let keep = e.keep();
+        self.move_to(&me, keep);
     }
 
     /// Process, chain and origins for a record that is not an exec. Works for
@@ -1810,6 +1879,9 @@ impl EntityCache {
             self_hook::FILE_SEND_SIGIOTASK => {
                 format!("daemon pid {}, signal {}", s.target, s.arg)
             }
+            self_hook::TASK_SETRLIMIT => {
+                format!("daemon pid {}, limit {}", s.target, rlimit_name(s.arg))
+            }
             self_hook::CGROUP_FILE_OPEN => {
                 let level = s.arg >> self_cgroup::LEVEL_SHIFT;
                 let idx = (s.arg & ((1 << self_cgroup::LEVEL_SHIFT) - 1)) as usize;
@@ -1925,6 +1997,31 @@ fn kernel_code_name(id: u32) -> String {
         7 => "compressed kernel module".into(),
         _ => format!("kernel data id {id}"),
     }
+}
+
+/// The resource limits by number, the same on x86-64 and arm64.
+fn rlimit_name(resource: u32) -> String {
+    const NAMES: [&str; 16] = [
+        "CPU",
+        "FSIZE",
+        "DATA",
+        "STACK",
+        "CORE",
+        "RSS",
+        "NPROC",
+        "NOFILE",
+        "MEMLOCK",
+        "AS",
+        "LOCKS",
+        "SIGPENDING",
+        "MSGQUEUE",
+        "NICE",
+        "RTPRIO",
+        "RTTIME",
+    ];
+    NAMES
+        .get(resource as usize)
+        .map_or_else(|| resource.to_string(), |n| format!("RLIMIT_{n}"))
 }
 
 /// The launch guard is not a file rule: its rule id and class are fixed.

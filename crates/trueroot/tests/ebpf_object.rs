@@ -634,7 +634,9 @@ fn programs_that_read<'a>(file: &'a object::File<'a>, name: &str) -> BTreeSet<&'
 /// Whether the tags that `trueroot_xcred` left are those of this exec, or of
 /// an earlier one that nothing recorded, shows in a mark that no two execs of
 /// a process share: the kernel's count of its execs. The program that leaves
-/// the mark and both that record an exec have to read that count.
+/// the mark and both that record an exec have to read that count. So does the
+/// one that records the end of a process: it wakes the daemon if nothing
+/// recorded the last exec.
 ///
 /// The address of the process's memory is no such mark. Of three execs A, B
 /// and C, C can get the memory that A had. If nothing recorded A, and no
@@ -643,7 +645,12 @@ fn programs_that_read<'a>(file: &'a object::File<'a>, name: &str) -> BTreeSet<&'
 fn the_mark_of_early_tags_is_the_count_of_execs() {
     let file = object::File::parse(EBPF_OBJ).unwrap();
     let readers = programs_that_read(&file, "OFF_TASK_SELF_EXEC_ID");
-    let want = ["trueroot_exec", "trueroot_xcred", "trueroot_xrec"];
+    let want = [
+        "trueroot_exec",
+        "trueroot_exit",
+        "trueroot_xcred",
+        "trueroot_xrec",
+    ];
     assert_eq!(readers, BTreeSet::from(want));
 }
 
@@ -886,7 +893,7 @@ fn object_has_the_fim_programs() {
 }
 
 /// Item 5 self-protection: the bpffs mount guards and the procfs open guard,
-/// the signal guard, and the cgroup guard with the tracepoint that follows
+/// the signal and the limit guard, and the cgroup guard with the tracepoint that follows
 /// the daemon.
 #[test]
 fn object_has_the_selfprot_programs() {
@@ -897,6 +904,7 @@ fn object_has_the_selfprot_programs() {
         ("lsm/sb_mount", "trueroot_spmnt"),
         ("lsm/file_open", "trueroot_spfo"),
         ("lsm/file_send_sigiotask", "trueroot_sigio"),
+        ("lsm/task_setrlimit", "trueroot_rlim"),
         ("lsm/file_open", "trueroot_spcg"),
         ("tp_btf/cgroup_attach_task", "trueroot_spcm"),
     ] {

@@ -2,24 +2,32 @@
 //! or a device, never touches a filesystem that can hang, and only hands
 //! over the file the kernel named.
 //!
+//! Files and directories of ordinary users, and file systems that they mount,
+//! may never answer. So a file is
+//! first looked up without being opened (`O_PATH`), by a helper process where
+//! that could wait ([`super::files::Looker`]), and opened only when it is on a
+//! mount of this process's own table that cannot hang.
+//!
 //! The key of an opened file is the kernel's (`i_sb->s_dev`, inode), found
 //! from the open descriptor with `statx(STATX_MNT_ID)` and the mount table
 //! (`trueroot_common::fsid`). `stat`'s `st_dev` is not that value on btrfs
 //! or overlayfs, so nothing here derives a key from `Metadata`.
 
-use std::ffi::OsString;
-use std::fs::{self, File, Metadata, OpenOptions};
+use std::ffi::{CString, OsString};
+use std::fs::{File, Metadata};
 use std::io;
-use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
-use std::os::unix::ffi::OsStringExt;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::fd::{AsFd, BorrowedFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
+use std::process;
 
 use trueroot_common::InodeKey;
-use trueroot_common::fsid::Mounts;
+use trueroot_common::fsid::{Mounts, statx_fd};
 
 use super::cache::{Cookie, SkipReason};
 use super::rules::{is_excluded, path_is_excluded};
+use crate::helper::NoAnswer;
+use crate::procfs::Procfs;
 
 /// Filesystem types whose `open` or `read` can wait on a remote server or a
 /// userspace daemon for as long as it likes.
@@ -57,8 +65,8 @@ pub(super) fn unescape(b: &[u8]) -> PathBuf {
 /// Which mount points hold a filesystem that can hang.
 #[derive(Clone, Debug, Default)]
 pub struct HangFs {
-    /// (mount point, hang-prone), in mountinfo order.
-    mounts: Vec<(PathBuf, bool)>,
+    /// (mount id, mount point, hang-prone), in mountinfo order.
+    mounts: Vec<(u64, PathBuf, bool)>,
 }
 
 impl HangFs {
@@ -71,10 +79,12 @@ impl HangFs {
             .split(|&b| b == b'\n')
             .filter_map(|line| {
                 let dash = line.windows(3).position(|w| w == b" - ")?;
-                let point = line[..dash].split(|&b| b == b' ').nth(4)?;
+                let mut head = line[..dash].split(|&b| b == b' ');
+                let id = std::str::from_utf8(head.next()?).ok()?.parse().ok()?;
+                let point = head.nth(3)?;
                 let fstype = line[dash + 3..].split(|&b| b == b' ').next()?;
                 let hang = std::str::from_utf8(fstype).is_ok_and(is_hang_type);
-                Some((unescape(point), hang))
+                Some((id, unescape(point), hang))
             })
             .collect();
         Self { mounts }
@@ -85,7 +95,7 @@ impl HangFs {
     /// point, the later one (the one on top).
     pub fn is_hang(&self, path: &Path) -> bool {
         let mut best: Option<(usize, bool)> = None;
-        for (point, hang) in &self.mounts {
+        for (_, point, hang) in &self.mounts {
             if !path.starts_with(point) {
                 continue;
             }
@@ -95,6 +105,11 @@ impl HangFs {
             }
         }
         best.is_some_and(|(_, hang)| hang)
+    }
+
+    /// The same for the mount with this id.
+    fn is_hang_mount(&self, id: u64) -> bool {
+        self.mounts.iter().any(|(i, _, hang)| *i == id && *hang)
     }
 }
 
@@ -109,7 +124,9 @@ pub struct MountView {
 
 impl MountView {
     pub fn read() -> io::Result<Self> {
-        Ok(Self::parse(fs::read("/proc/self/mountinfo")?))
+        Ok(Self::parse(
+            Procfs::own()?.read(process::id(), "mountinfo")?,
+        ))
     }
 
     pub fn parse(mountinfo: impl AsRef<[u8]>) -> Self {
@@ -131,60 +148,107 @@ pub enum Opened {
     Skip(SkipReason),
 }
 
-/// The kernel's key of the open file `fd`.
-pub fn key_of_fd(fd: BorrowedFd, mounts: &Mounts) -> io::Result<InodeKey> {
-    // SAFETY: an all-zero statx is a valid value (integers and padding).
-    let mut stx: libc::statx = unsafe { std::mem::zeroed() };
-    // SAFETY: `fd` is open, the path is an empty NUL-terminated string
-    // (AT_EMPTY_PATH: the descriptor itself), and `stx` is writable.
-    let rc = unsafe {
-        libc::statx(
-            fd.as_raw_fd(),
-            c"".as_ptr(),
-            libc::AT_EMPTY_PATH,
-            libc::STATX_INO | libc::STATX_MNT_ID,
-            &mut stx,
+/// How a path is looked up, as by [`look`]: the flag says whether a symlink at
+/// the end is followed. [`NoAnswer`] is a lookup that was given up.
+pub type Look<'a> = &'a mut dyn FnMut(&Path, bool) -> io::Result<OwnedFd>;
+
+fn look_with(path: &Path, follow: bool, resolve: u64) -> io::Result<OwnedFd> {
+    let c = CString::new(path.as_os_str().as_bytes())?;
+    let nofollow = if follow { 0 } else { libc::O_NOFOLLOW };
+    // SAFETY: an all-zero open_how is a valid value (integers only).
+    let mut how: libc::open_how = unsafe { std::mem::zeroed() };
+    how.flags = (libc::O_PATH | libc::O_CLOEXEC | nofollow) as u64;
+    how.resolve = resolve;
+    // SAFETY: `c` is NUL-terminated, `how` is a valid open_how of the size
+    // passed, and both outlive the call.
+    let fd = unsafe {
+        libc::syscall(
+            libc::SYS_openat2,
+            libc::AT_FDCWD,
+            c.as_ptr(),
+            &raw const how,
+            size_of::<libc::open_how>(),
         )
     };
-    if rc != 0 {
+    if fd < 0 {
         return Err(io::Error::last_os_error());
     }
-    mounts.key(&stx)
+    // SAFETY: `openat2` returned this descriptor and nothing else owns it.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd as i32) })
 }
 
-/// Opens `path` without waiting on anything and checks what was opened.
-fn open_checked(
-    path: &Path,
-    follow: bool,
+/// Looks `path` up with what the kernel has in memory (`RESOLVE_CACHED`): that
+/// takes no lock and asks no file system. `WouldBlock` when it is not enough.
+pub fn look_cached(path: &Path, follow: bool) -> io::Result<OwnedFd> {
+    look_with(path, follow, libc::RESOLVE_CACHED).map_err(|e| match e.raw_os_error() {
+        // Linux before 5.12 does not know the flag.
+        Some(libc::EINVAL) => io::ErrorKind::WouldBlock.into(),
+        _ => e,
+    })
+}
+
+/// Looks `path` up for as long as that takes.
+pub fn look(path: &Path, follow: bool) -> io::Result<OwnedFd> {
+    look_with(path, follow, 0)
+}
+
+/// Set when a helper process gave no answer.
+pub(super) fn no_answer(e: &io::Error) -> Option<&NoAnswer> {
+    e.get_ref()?.downcast_ref()
+}
+
+/// Why there is no file: there was no answer, or else it is gone, or cannot be
+/// reached.
+pub(super) fn why_not(e: &io::Error) -> SkipReason {
+    match no_answer(e) {
+        Some(NoAnswer::Late | NoAnswer::Refused) => SkipReason::Timeout,
+        Some(NoAnswer::Failed(_)) => SkipReason::IoError,
+        None => SkipReason::Vanished,
+    }
+}
+
+/// The kernel's key of the open file `fd`.
+pub fn key_of_fd(fd: BorrowedFd, mounts: &Mounts) -> io::Result<InodeKey> {
+    mounts.key(&statx_fd(fd)?)
+}
+
+/// Opens the file that was looked up, if it is a regular one, on a mount that
+/// is known and cannot hang, and `want`. Nothing before that waits.
+fn open_found(
+    found: io::Result<OwnedFd>,
     want: Option<InodeKey>,
     view: &MountView,
     excluded: &[PathBuf],
 ) -> Opened {
-    let nofollow = if follow { 0 } else { libc::O_NOFOLLOW };
-    // O_NONBLOCK: a FIFO with no writer returns at once instead of waiting.
-    let file = match OpenOptions::new()
-        .read(true)
-        .custom_flags(nofollow | libc::O_NONBLOCK | libc::O_CLOEXEC | libc::O_NOCTTY)
-        .open(path)
+    let found = match found {
+        Ok(fd) => fd,
+        Err(e) => return Opened::Skip(why_not(&e)),
+    };
+    let Ok(stx) = statx_fd(found.as_fd()) else {
+        return Opened::Skip(SkipReason::Vanished);
+    };
+    // A symlink, too, when it was not to be followed.
+    if u32::from(stx.stx_mode) & libc::S_IFMT != libc::S_IFREG
+        || is_excluded(found.as_fd(), excluded)
     {
-        Ok(f) => f,
-        // Gone, a symlink (ELOOP), unreadable: there is no file to scan.
-        Err(_) => return Opened::Skip(SkipReason::Vanished),
-    };
-    let md = match file.metadata() {
-        Ok(md) if md.is_file() => md,
-        _ => return Opened::Skip(SkipReason::Vanished),
-    };
-    if is_excluded(file.as_fd(), excluded) {
         return Opened::Skip(SkipReason::Vanished);
     }
-    let key = match key_of_fd(file.as_fd(), &view.mounts) {
-        Ok(k) => k,
-        Err(_) => return Opened::Skip(SkipReason::Unresolved),
+    let Ok(key) = view.mounts.key(&stx) else {
+        return Opened::Skip(SkipReason::Unresolved);
     };
+    if view.hang.is_hang_mount(stx.stx_mnt_id) {
+        return Opened::Skip(SkipReason::Fs);
+    }
     if want.is_some_and(|w| w != key) {
         return Opened::Skip(SkipReason::Unresolved);
     }
+    // O_NONBLOCK: a file with a lease is refused at once.
+    let opened = Procfs::own()
+        .and_then(|proc| proc.reopen(found.as_fd(), libc::O_NONBLOCK | libc::O_NOCTTY))
+        .and_then(|file| Ok((file.metadata()?, file)));
+    let Ok((md, file)) = opened else {
+        return Opened::Skip(SkipReason::Vanished);
+    };
     Opened::File {
         cookie: Cookie::of(&md),
         fd: file.into(),
@@ -194,14 +258,15 @@ fn open_checked(
 }
 
 /// Opens the regular file at `path` for scanning. A path under `excluded`
-/// or on a hang-prone mount is refused before any `open`; a symlink, a
-/// FIFO, a device or a directory is `Vanished`; a file that is not `want`
-/// is `Unresolved`.
+/// or on a hang-prone mount is refused before anything is looked up; a
+/// symlink, a FIFO, a device or a directory is `Vanished`; a file that is not
+/// `want` or on a mount this process does not have is `Unresolved`.
 pub fn open_path(
     path: &Path,
     want: Option<InodeKey>,
     view: &MountView,
     excluded: &[PathBuf],
+    look: Look,
 ) -> Opened {
     if path_is_excluded(path, excluded) {
         return Opened::Skip(SkipReason::Vanished);
@@ -209,37 +274,41 @@ pub fn open_path(
     if view.hang.is_hang(path) {
         return Opened::Skip(SkipReason::Fs);
     }
-    open_checked(path, false, want, view, excluded)
+    open_found(look(path, false), want, view, excluded)
 }
 
 /// Opens the image the kernel reported at an exec: the running process's
-/// own `/proc/<tgid>/exe` first, then `path`, each accepted only if it is
-/// the file `exe`.
+/// own `/proc/<tgid>/exe` first, then the daemon's, then `path`, each accepted
+/// only if it is the file `exe`.
 pub fn open_exec(
     tgid: u32,
     exe: InodeKey,
     path: &Path,
     view: &MountView,
     excluded: &[PathBuf],
+    look: Look,
 ) -> Opened {
     if view.hang.is_hang(path) {
         return Opened::Skip(SkipReason::Fs);
     }
-    let link = PathBuf::from(format!("/proc/{tgid}/exe"));
-    // Where the link leads decides whether opening it could hang.
-    if let Ok(target) = fs::read_link(&link) {
-        if view.hang.is_hang(&target) {
-            return Opened::Skip(SkipReason::Fs);
-        }
-        if let opened @ Opened::File { .. } = open_checked(&link, true, Some(exe), view, excluded) {
-            return opened;
-        }
+    // It leads to a file that is open: there is no name to look up.
+    let run_by = |pid| {
+        let runs = Procfs::own().and_then(|proc| proc.exe_file(pid));
+        open_found(runs.map(OwnedFd::from), Some(exe), view, excluded)
+    };
+    let opened = run_by(tgid);
+    if matches!(opened, Opened::File { .. } | Opened::Skip(SkipReason::Fs)) {
+        return opened;
+    }
+    // A helper of the daemon runs its program by a name that nobody else has.
+    if let opened @ Opened::File { .. } = run_by(process::id()) {
+        return opened;
     }
     // The path may itself be a symlink (`/usr/bin/python`); following it is
     // safe because only the file with the kernel's key is accepted.
-    match open_checked(path, true, Some(exe), view, excluded) {
-        opened @ Opened::File { .. } => opened,
-        Opened::Skip(_) => Opened::Skip(SkipReason::Unresolved),
+    match open_found(look(path, true), Some(exe), view, excluded) {
+        Opened::Skip(SkipReason::Vanished) => Opened::Skip(SkipReason::Unresolved),
+        opened => opened,
     }
 }
 
@@ -257,8 +326,18 @@ pub fn unchanged(fd: BorrowedFd, before: &Cookie) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::io::Write;
     use std::os::unix::fs::symlink;
+
+    // With time for the lookup.
+    fn open_path(p: &Path, want: Option<InodeKey>, v: &MountView, not: &[PathBuf]) -> Opened {
+        super::open_path(p, want, v, not, &mut look)
+    }
+
+    fn open_exec(tgid: u32, exe: InodeKey, p: &Path, v: &MountView, not: &[PathBuf]) -> Opened {
+        super::open_exec(tgid, exe, p, v, not, &mut look)
+    }
 
     // Plain files only; no rule text and no marker is written here.
     fn dir() -> tempfile::TempDir {
@@ -409,6 +488,20 @@ mod tests {
             open_path(d.path(), None, &view(), &[]),
             Opened::Skip(SkipReason::Vanished)
         ));
+    }
+
+    /// A helper of the daemon that has ended: nothing is left of its process,
+    /// and the name it was started by was in a procfs of the daemon's.
+    #[test]
+    fn the_daemons_own_program_is_found_without_its_process() {
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let gone = child.id();
+        child.wait().unwrap();
+        let own = trueroot_common::fsid::inode_key_for(&std::env::current_exe().unwrap()).unwrap();
+        let other = trueroot_common::fsid::inode_key_for(Path::new("/")).unwrap();
+        let open = |key| open_exec(gone, key, Path::new("7/exe"), &view(), &[]);
+        assert!(matches!(open(own), Opened::File { key, .. } if key == own));
+        assert!(matches!(open(other), Opened::Skip(SkipReason::Unresolved)));
     }
 
     #[test]

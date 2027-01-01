@@ -28,7 +28,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use trueroot_common::{
     AUDIT_UNSET, EventHeader, KIND_AV_HIT, KIND_EXEC, KIND_EXIT, KIND_FILE_CHANGE, KIND_FORK,
     KIND_LAUNCH_GUARD, KIND_POLICY_MATCH, KIND_SELF_PROTECTION, RAW_VERSION, RawAvHit, RawExec,
-    RawExit, RawFileChange, RawFork, RawLaunchGuard, RawPolicyMatch, RawSelfProtection, fim_op,
+    RawExecTags, RawExit, RawFileChange, RawFork, RawLaunchGuard, RawPolicyMatch,
+    RawSelfProtection, fim_op,
 };
 use trueroot_common::{
     KIND_DNS_LEARN, KIND_NET_CONN,
@@ -79,6 +80,17 @@ pub const OLDER: [u16; 2] = [3, 4];
 
 fn readable(version: u16) -> bool {
     version == RAW_VERSION || OLDER.contains(&version)
+}
+
+/// The bytes of `t`, as they are in a ring buffer.
+pub(crate) fn bytes_of<T: aya::Pod>(t: &T) -> &[u8] {
+    // SAFETY: `T: Pod` has no padding, so each of its bytes is initialised.
+    unsafe { std::slice::from_raw_parts(std::ptr::from_ref(t).cast(), size_of::<T>()) }
+}
+
+/// The reverse of [`bytes_of`].
+pub(crate) fn from_bytes<T: aya::Pod>(buf: &[u8]) -> Option<T> {
+    read(buf, size_of::<T>() as u32).ok()
 }
 
 /// Reads one `T` from the front of `buf`.
@@ -234,6 +246,9 @@ impl DecodeCounters {
 pub enum Record {
     Event(RawEvent),
     Fork(RawFork),
+    /// What an exec gave its process. Like a fork, it only updates userspace
+    /// state.
+    ExecTags(RawExecTags),
     /// W4: an address the kernel learned for a name. Like a fork, it only
     /// updates userspace state.
     DnsLearn(RawDnsLearn),
@@ -251,6 +266,9 @@ pub fn decode_record(buf: &[u8]) -> Result<Record, DecodeError> {
         let f: RawFork = read(buf, len)?;
         if f.hdr.start_ns == 0 {
             return Err(DecodeError::ZeroStart);
+        }
+        if len as usize > size_of::<RawFork>() {
+            return Ok(Record::ExecTags(read(buf, len)?));
         }
         return Ok(Record::Fork(f));
     }

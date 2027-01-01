@@ -105,6 +105,11 @@ pub const SCENARIOS: &[Scenario] = &[
         run: preempted_exec_is_recovered,
     },
     Scenario {
+        name: "an_orphans_exec_is_one_record",
+        distros: T2_LEGS,
+        run: unrecorded::an_orphans_exec_is_one_record,
+    },
+    Scenario {
         name: "exec_check_is_no_exec",
         // The legs with Linux 6.14 or later.
         distros: &["fedora", "ubuntu2604"],

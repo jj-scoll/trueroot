@@ -26,7 +26,8 @@
 //! The record, never the verdict, is collapsed: a process repeating one
 //! refusal within `SELF_SEEN_WINDOW_NS` of its record is counted in
 //! `SELF_SEEN`, and the next record after the window carries the count
-//! ([`first_in_window`]).
+//! ([`first_in_window`]). [`on_sigio`] takes all processes without one of
+//! those tags for one.
 
 use aya_ebpf::helpers::generated::{
     bpf_get_current_pid_tgid, bpf_get_current_task_btf, bpf_ktime_get_boot_ns,
@@ -433,19 +434,19 @@ pub unsafe fn on_kill(p: u64, sig: i32) -> i32 {
     unsafe { decide(self_hook::TASK_KILL, target, sig, 0, Rec::Each, watched) }
 }
 
-/// `file_send_sigiotask`: a signal to a thread of the daemon because a file
-/// somebody pointed at it (`F_SETOWN`) became ready. The kernel checks only
-/// the credentials that set the owner, and sends it from whatever runs when
-/// the file becomes ready: a kernel worker for a terminal, any process for a
-/// device interrupt. So every one is refused, whatever the lineage, and the
-/// record names the process it was sent from. The daemon asks for none.
+/// `file_send_sigiotask`: a signal to a thread of the daemon, or of a process it
+/// started, because a file somebody pointed at it (`F_SETOWN`) became ready. The
+/// kernel checks only the credentials that set the owner, and sends it from
+/// whatever runs when the file becomes ready: a kernel worker for a terminal, any
+/// process for a device interrupt. So every one is refused, whatever the lineage,
+/// and the record names the process it was sent from. None of them asks for any.
 ///
 /// # Safety
 /// `p` must be the hook's `struct task_struct *`; LSM program only.
 #[inline(always)]
 pub unsafe fn on_sigio(p: u64, sig: i32) -> i32 {
-    let d = daemon();
-    if d == 0 || tgid_of(p) != d {
+    let target = ours(p);
+    if target == 0 {
         return 0;
     }
     // SAFETY: no arguments; LSM programs may call it.
@@ -457,18 +458,48 @@ pub unsafe fn on_sigio(p: u64, sig: i32) -> i32 {
         task: task as u64,
         l: &l,
         hook: self_hook::FILE_SEND_SIGIOTASK,
-        target: d,
+        target,
         // 0 is `F_SETSIG`'s default.
         arg: if sig == 0 { SIGIO } else { sig as u32 },
         flags: 0,
         effective: effective_now(),
     };
-    act.record(&act.key(false));
+    let mut key = act.key(false);
+    if !self_guarded(l.tags) {
+        // It need not be the one that asked, and a program with the uid of a
+        // scan worker can ask: one key for all of them, or many processes could
+        // push the keys of guarded lineages out of `SELF_SEEN`.
+        key.tgid = 0;
+    }
+    act.record(&key);
     if act.effective == EFF_DENIED {
         -EPERM
     } else {
         0
     }
+}
+
+/// `task_setrlimit`: a new resource limit for the daemon or a process it
+/// started, from another process. The kernel ends a process at its limit of CPU
+/// time, and the others can cripple it, so every resource counts, in either
+/// direction. A process sets its own, and the daemon those of what it starts.
+/// Reading a limit does not come here.
+///
+/// # Safety
+/// `p` must be the hook's `struct task_struct *`; LSM program only.
+#[inline(always)]
+pub unsafe fn on_setrlimit(p: u64, resource: u32) -> i32 {
+    let target = ours(p);
+    if target == 0 {
+        return 0;
+    }
+    // SAFETY: no arguments; LSM programs may call it.
+    let me = (unsafe { bpf_get_current_pid_tgid() } >> 32) as u32;
+    if me == target || me == daemon() {
+        return 0;
+    }
+    // SAFETY: per the function contract.
+    unsafe { verdict(self_hook::TASK_SETRLIMIT, target, resource, 0, Rec::Each) }
 }
 
 /// `ptrace_access_check`: any mode against the daemon or a process it started
@@ -871,17 +902,20 @@ pub unsafe fn on_cgroup_file_open(file: u64) -> i32 {
 /// `cgroup_attach_task`: the daemon (`whole`), or one thread of it, was moved
 /// to another cgroup. `DAEMON_CGROUP` follows the whole daemon, so the
 /// guard on the control files does; a thread's cgroup is below and guarded
-/// there. The move is recorded. A tracepoint after the fact refuses nothing.
+/// there. The move is recorded, and so is that of a process the daemon started
+/// when a guarded lineage made it.
+/// A tracepoint after the fact refuses nothing.
 /// A move in a v1 hierarchy leaves the v2 cgroup, read here, as it was.
 ///
 /// # Safety
 /// `p` must be the tracepoint's `struct task_struct *`.
 #[inline(always)]
 pub unsafe fn on_cgroup_move(p: u64, whole: bool) {
-    let d = daemon();
-    if d == 0 || tgid_of(p) != d {
+    let target = ours(p);
+    if target == 0 {
         return;
     }
+    let is_daemon = target == daemon();
     let css = rd::<u64>(p, &OFF_TASK_CGROUPS).unwrap_or(0);
     let cgrp = rd::<u64>(css, &OFF_CSS_SET_DFL_CGRP).unwrap_or(0);
     let mut kn = rd::<u64>(cgrp, &OFF_CGROUP_KN).unwrap_or(0);
@@ -899,7 +933,7 @@ pub unsafe fn on_cgroup_move(p: u64, whole: bool) {
             // SAFETY: a value of a pinned array map, valid for this run.
             unsafe {
                 moved |= level == 0 && *slot != id;
-                if whole {
+                if whole && is_daemon {
                     *slot = id;
                 }
             }
@@ -916,11 +950,14 @@ pub unsafe fn on_cgroup_move(p: u64, whole: bool) {
     // a non-null lineage pointer is valid for this program run.
     let l = unsafe { lineage_get(task).map_or(EMPTY, |p| *p) };
     let guarded = self_guarded(l.tags);
+    if !guarded && !is_daemon {
+        return;
+    }
     let act = Act {
         task: task as u64,
         l: &l,
         hook: self_hook::CGROUP_ATTACH_TASK,
-        target: d,
+        target,
         arg: 0,
         flags: if guarded { 0 } else { self_flag::RECORD_ONLY },
         effective: EFF_AUDIT,

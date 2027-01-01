@@ -634,7 +634,7 @@ mod tests {
                     capture: Capture::ScanOnly,
                     root: self.root.join("no-such-root"),
                     built_ins: false,
-                    homes: Vec::new(),
+                    homes: Some(Vec::new()),
                     close_observer: None,
                 },
                 now,

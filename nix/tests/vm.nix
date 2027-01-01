@@ -156,6 +156,8 @@ testPkgs.testers.runNixOSTest {
         "L+ /usr/bin/mount - - - - ${pkgs.util-linux}/bin/mount"
         "L+ /usr/bin/umount - - - - ${pkgs.util-linux}/bin/umount"
         "L+ /usr/bin/unshare - - - - ${pkgs.util-linux}/bin/unshare"
+        # A fixture that runs as an ordinary user.
+        "L+ /usr/bin/runuser - - - - ${pkgs.util-linux}/bin/runuser"
         # unsafe_launch_without_tty_tagged starts its unattended agent in a
         # transient unit: this shell holds /dev/hvc0 as its terminal.
         "L+ /usr/bin/systemd-run - - - - ${pkgs.systemd}/bin/systemd-run"
@@ -164,6 +166,7 @@ testPkgs.testers.runNixOSTest {
         # unit between runs; the response ones end what they left behind.
         "L+ /usr/bin/systemctl - - - - ${pkgs.systemd}/bin/systemctl"
         "L+ /usr/bin/pkill - - - - ${pkgs.procps}/bin/pkill"
+        "L+ /usr/bin/kill - - - - ${pkgs.util-linux}/bin/kill"
         # kill_lineage_spares_other_session notes a stray signal with `touch`;
         # a failed request lists its files with `ls`.
         "L+ /usr/bin/touch - - - - ${pkgs.coreutils}/bin/touch"
@@ -280,6 +283,9 @@ testPkgs.testers.runNixOSTest {
         ], limits
         limits = machine.succeed("systemctl show -p MemoryMin -p CPUWeight trueroot.slice").split()
         assert sorted(limits) == ["CPUWeight=200", "MemoryMin=268435456"], limits
+        # What PID 1 is kept, so that it can start the next daemon.
+        kept = machine.succeed("cat /sys/fs/cgroup/init.scope/memory.min").strip()
+        assert kept == "67108864", kept
         pid = machine.succeed("systemctl show -p MainPID --value trueroot").strip()
         machine.succeed(f"kill -STOP {pid}")
         machine.wait_until_succeeds(

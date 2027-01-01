@@ -20,7 +20,7 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use trueroot_common::fsid::Mounts;
 use trueroot_common::{DIR_WALK_DEPTH, InodeKey};
-use trueroot_policy::{CompiledPolicy, Policy, SELF_CLASS};
+use trueroot_policy::{CompiledPolicy, FsResolver, Known, Policy, Resolver, SELF_CLASS};
 
 /// In the policy directory, next to `active.toml`.
 pub const FILE: &str = "watched-files.json";
@@ -58,6 +58,9 @@ struct Name {
     dev: u64,
     ino: u64,
     name: String,
+    /// The path of the directory. Not in the list of an older version.
+    #[serde(default)]
+    dir: String,
 }
 
 /// A file that was of a class and not watched, from one apply to a later one.
@@ -87,6 +90,9 @@ pub struct Watched {
     names: Vec<Name>,
     /// The files of rules with `untagged_paths`.
     decoys: Vec<Row>,
+    /// Where `~/` was. Not in the list of an older version.
+    #[serde(default)]
+    homes: Vec<String>,
     /// Files found changed at an apply, by the end of the time they were
     /// not watched.
     pub changed: Vec<Changed>,
@@ -102,11 +108,13 @@ impl Watched {
             .chain(&c.untagged_paths)
             .map(|(k, p)| (*k, p.as_path()))
             .collect();
+        let path = |key: InodeKey| {
+            let path = paths.get(&key).map(|p| p.to_string_lossy().into_owned());
+            path.unwrap_or_default()
+        };
         let row = |key: InodeKey, id: u32, depth: u32| Row {
             class: c.class_name(id).unwrap_or_default().to_owned(),
-            path: paths
-                .get(&key)
-                .map_or_else(String::new, |p| p.to_string_lossy().into_owned()),
+            path: path(key),
             dev: key.dev,
             ino: key.ino,
             depth,
@@ -134,6 +142,7 @@ impl Watched {
                     name: String::from_utf8_lossy(&k.name)
                         .trim_end_matches('\0')
                         .to_owned(),
+                    dir: path(k.dir),
                 })
                 .collect(),
             decoys: c
@@ -141,7 +150,49 @@ impl Watched {
                 .iter()
                 .map(|&(k, e)| row(k, e.class_id, 0))
                 .collect(),
+            homes: Vec::new(),
             changed: Vec::new(),
+        })
+    }
+
+    /// The list to write once `c`, which `files` compiled from `p` just now,
+    /// is applied ([`Self::keep`]): with what changed since the one that is in
+    /// `policy_dir`.
+    pub fn next(
+        policy_dir: &Path,
+        p: &Policy,
+        c: &CompiledPolicy,
+        files: &FsResolver,
+    ) -> io::Result<Self> {
+        let mut now = Self::of(p, c)?;
+        let homes = files.homes.iter();
+        now.homes = homes.map(|h| h.to_string_lossy().into_owned()).collect();
+        if let Ok(then) = Self::read(policy_dir) {
+            now.follow(then, files);
+        }
+        Ok(now)
+    }
+
+    /// What this list says of where things are, if it is of this boot: after
+    /// another one the numbers may be those of something else.
+    pub fn known(&self) -> Option<Known> {
+        let this_boot = crate::entity::read_boot_id().ok()? == self.boot_id;
+        let by_path = |rows: &[Row]| -> BTreeMap<PathBuf, InodeKey> {
+            let rows = rows.iter().filter(|r| !r.path.is_empty());
+            rows.map(|r| (r.path.clone().into(), r.key())).collect()
+        };
+        let mut dirs = by_path(&self.dirs);
+        dirs.extend(self.names.iter().filter(|n| !n.dir.is_empty()).map(|n| {
+            let key = InodeKey {
+                dev: n.dev,
+                ino: n.ino,
+            };
+            (n.dir.clone().into(), key)
+        }));
+        this_boot.then(|| Known {
+            homes: self.homes.iter().map(PathBuf::from).collect(),
+            files: by_path(&self.objects),
+            dirs,
         })
     }
 
@@ -189,7 +240,10 @@ impl Watched {
     /// Lists the directories of the classes, and can wait there for whoever
     /// else can list them: not for the daemon.
     pub fn changed_since(&self, then: &Self) -> Vec<(String, String)> {
-        self.changed_between(then, self.boot_since(then), None)
+        // Without the mount table every file counts as changed.
+        let mounts = Mounts::read().unwrap_or_default();
+        let files = FsResolver::with_mounts(Vec::new(), mounts);
+        self.changed_between(then, self.boot_since(then), None, &files)
     }
 
     /// When this boot began, if `then` is from another one.
@@ -198,14 +252,31 @@ impl Watched {
         (!same_boot).then(boot_time).flatten()
     }
 
-    /// `boot`: see [`Self::boot_since`]. With `unsearched` no directory is
-    /// listed: it gets the classes in whose directories a file can be that
-    /// was keyed under another path and as of another class.
+    /// `boot`: see [`Self::boot_since`].
+    ///
+    /// A file that `then` had by its inode, as excluded or of another class,
+    /// and that today's list does not have, keeps that in the kernel under
+    /// every name it has, a guarded one too. That its old name is still there
+    /// says nothing, as it can have two. The two callers start from the same
+    /// such files, and differ in what they do with them:
+    ///
+    /// - Without `unsearched`, for `plan`: searches the directories of the
+    ///   classes for them, by inode number and file system. One under a name
+    ///   in another class is returned with that name.
+    /// - With `unsearched`, for an apply: opens no directory, as one may not
+    ///   answer. It adds each class that has a
+    ///   directory and is not the one the file was in: from when on that class
+    ///   was watched is not known before this apply
+    ///   ([`Self::known_since_for`]). That is said too often, since the file
+    ///   can be deleted, elsewhere, or left out of a full list. It is never
+    ///   left unsaid for a file that is there. Nor for a class with a path
+    ///   that `files` had no answer for.
     fn changed_between(
         &self,
         then: &Self,
         boot: Option<SystemTime>,
-        unsearched: Option<&mut BTreeSet<String>>,
+        mut unsearched: Option<&mut BTreeSet<String>>,
+        files: &FsResolver,
     ) -> Vec<(String, String)> {
         let same_boot = self.boot_id == then.boot_id;
         let id = |k: InodeKey| (if same_boot { k.dev } else { 0 }, k.ino);
@@ -226,14 +297,13 @@ impl Watched {
                 ((id(dir), n.name.as_str()), n.class.as_str())
             })
             .collect();
-        let mounts = Mounts::read().ok();
-        let key_of = |p: &Path| mounts.as_ref()?.inode_key_for(p).ok().map(id);
+        let key_of = |p: &Path| files.key_of(p).map(id);
         // The class `then` found the file or directory at `path` in, without
         // its own inode; `below` levels of it count too. The kernel looks no
         // more than `DIR_WALK_DEPTH` directories up, for a `/**` row neither,
         // so a tree in a tree reaches further down than the outer one.
         let above = |path: &Path, below: u32| -> Option<String> {
-            let path = fs::canonicalize(path).ok()?;
+            let path = files.look(path, |path| fs::canonicalize(path).ok())??;
             if below == 0
                 && let Some(name) = path.file_name().and_then(|n| n.to_str())
                 && let Some(class) = path
@@ -255,17 +325,21 @@ impl Watched {
         };
         let of_this_boot = |path: &str| {
             boot.is_some_and(|boot| {
-                fs::metadata(path)
-                    .and_then(|m| m.created())
-                    .is_ok_and(|made| made >= boot)
+                let made = files.look(Path::new(path), |path| fs::metadata(path)?.created());
+                made.is_some_and(|made| made.is_ok_and(|made| made >= boot))
             })
         };
         let held = |was: Option<String>, class: &str| {
             was.is_some_and(|was| was == class || was == SELF_CLASS)
         };
         let mut out: Vec<(String, String)> = Vec::new();
+        let mut no_answer = BTreeSet::new();
+        files.unread();
         let mut report = |r: &Row, watched: bool| {
-            if !watched && !of_this_boot(&r.path) {
+            let changed = !watched && !of_this_boot(&r.path);
+            if !files.unread().is_empty() {
+                no_answer.insert(r.class.clone());
+            } else if changed {
                 out.push((r.class.clone(), r.path.clone()));
             }
         };
@@ -291,23 +365,29 @@ impl Watched {
             let was = was.or_else(|| above(Path::new(&r.path), r.depth));
             report(r, held(was, &r.class));
         }
-        // A file that `then` had by its inode, as excluded or in another
-        // class, keeps that in the kernel under a new name in a directory of
-        // a class, where today's rows show the directory alone. One of the
-        // daemon's own class counts as watched wherever it is.
+        // See above. Under its new name today's rows show the directory alone;
+        // and a file with a second name that no exclusion matches is not
+        // excluded today. One of the daemon's own class counts as watched
+        // wherever it is.
         let today = by_key(&self.objects);
         let moved: Vec<&Row> = then
             .objects
             .iter()
             .filter(|o| o.class != SELF_CLASS && !today.contains_key(&id(o.key())))
-            .filter(|o| key_of(Path::new(&o.path)) != Some(id(o.key())))
             .collect();
-        if let Some(unsearched) = unsearched {
+        // Without an answer it counts as moved.
+        files.unread();
+        if let Some(unsearched) = unsearched.as_deref_mut() {
             let dirs = self.dirs.iter();
             let other = dirs.filter(|d| moved.iter().any(|was| was.class != d.class));
             unsearched.extend(other.map(|d| d.class.clone()));
         } else if !moved.is_empty() {
-            let moved: HashMap<u64, &Row> = moved.into_iter().map(|o| (o.ino, o)).collect();
+            // Two file systems can each have a file with one number.
+            let mut by_ino: HashMap<u64, Vec<&Row>> = HashMap::new();
+            for o in moved {
+                by_ino.entry(o.ino).or_default().push(o);
+            }
+            let real = |p: &Path| fs::canonicalize(p).ok();
             let mut dirs: Vec<&Row> = self.dirs.iter().collect();
             // The nearest directory counts, so the deepest comes first.
             dirs.sort_by_key(|d| Reverse(Path::new(&d.path).components().count()));
@@ -318,14 +398,17 @@ impl Watched {
                     Path::new(&d.path),
                     d.depth.min(DIR_WALK_DEPTH),
                     &mut |ino, p| {
-                        if let Some(was) = moved.get(&ino) {
-                            found.push((*was, p));
+                        for was in by_ino.get(&ino).into_iter().flatten() {
+                            found.push((*was, p.clone()));
                         }
                     },
                 );
                 for (was, path) in found {
-                    let at = key_of(&path);
-                    if at != Some(id(was.key())) || !seen.insert(path.clone()) {
+                    // Under the name it had, it did not fit the list today.
+                    if key_of(&path) != Some(id(was.key()))
+                        || real(&path) == real(Path::new(&was.path))
+                        || !seen.insert((path.clone(), was.dev))
+                    {
                         continue;
                     }
                     let r = Row {
@@ -342,6 +425,9 @@ impl Watched {
         for r in self.decoys.iter().filter(ours) {
             report(r, decoys.contains(&id(r.key())));
         }
+        if let Some(unsearched) = unsearched {
+            unsearched.extend(no_answer);
+        }
         out.sort();
         out.dedup();
         out
@@ -350,12 +436,13 @@ impl Watched {
     /// Takes over what the apply before this one knew, and adds what changed
     /// between the two. With other classes nothing is taken over: the
     /// reports from before then do not carry this policy's signatures.
-    fn follow(&mut self, then: Self) {
+    fn follow(&mut self, then: Self, files: &FsResolver) {
         if then.classes != self.classes {
             return;
         }
         let mut unsearched = BTreeSet::new();
-        let since = self.changed_between(&then, self.boot_since(&then), Some(&mut unsearched));
+        let boot = self.boot_since(&then);
+        let since = self.changed_between(&then, boot, Some(&mut unsearched), files);
         self.known_since = then.known_since;
         self.unsearched = then.unsearched;
         let now = self.applied_at;
@@ -381,6 +468,19 @@ impl Watched {
             self.known_since = self.known_since.max(gone.to);
         }
     }
+
+    /// Writes the list down: what it was made from is applied by now.
+    pub fn keep(mut self, policy_dir: &Path) {
+        let (made, now) = (self.applied_at, Timestamp::now());
+        let at = self.unsearched.values_mut();
+        let at = at.chain(self.changed.iter_mut().map(|c| &mut c.to));
+        for at in at.chain([&mut self.known_since, &mut self.applied_at]) {
+            if *at == made {
+                *at = now;
+            }
+        }
+        done(policy_dir, self.write(policy_dir));
+    }
 }
 
 /// Gives `f` the inode number and the path of each file up to `levels` levels
@@ -400,21 +500,22 @@ fn files_of(dir: &Path, levels: u32, f: &mut impl FnMut(u64, PathBuf)) {
 
 /// When this boot began, from `/proc/stat`.
 fn boot_time() -> Option<SystemTime> {
-    let stat = fs::read_to_string("/proc/stat").ok()?;
+    let stat = trueroot_common::fsid::read_proc("stat").ok()?;
     let at = stat.lines().find_map(|l| l.strip_prefix("btime "))?;
     Some(UNIX_EPOCH + Duration::from_secs(at.trim().parse().ok()?))
 }
 
-/// Writes down what the apply of `c` keyed. If that fails the old file goes
-/// too: it no longer says what is watched, and `plan` then says that it does
-/// not know.
-pub fn record(policy_dir: &Path, p: &Policy, c: &CompiledPolicy) {
-    let written = Watched::of(p, c).and_then(|mut now| {
-        if let Ok(then) = Watched::read(policy_dir) {
-            now.follow(then);
-        }
-        now.write(policy_dir)
-    });
+/// Writes down what the apply of `c`, which `files` compiled from `p`, keyed.
+pub fn record(policy_dir: &Path, p: &Policy, c: &CompiledPolicy, files: &FsResolver) {
+    match Watched::next(policy_dir, p, c, files) {
+        Ok(now) => now.keep(policy_dir),
+        Err(e) => done(policy_dir, Err(e)),
+    }
+}
+
+/// If the list could not be written the old file goes too: it no longer says
+/// what is watched, and `plan` then says that it does not know.
+pub fn done(policy_dir: &Path, written: io::Result<()>) {
     if let Err(e) = written {
         log::warn!(
             "writing {}: {e}; `trueroot plan` cannot tell which files were watched",
@@ -438,6 +539,10 @@ mod tests {
         }
         let src = POLICY.replace('@', dir.to_str().unwrap());
         crate::policy_maps::compile_source(&src, &Default::default()).unwrap()
+    }
+
+    fn here() -> FsResolver {
+        FsResolver::new(Vec::new()).unwrap()
     }
 
     fn replace(dir: &Path, file: &str) {
@@ -506,6 +611,90 @@ mod tests {
         assert!(changed.iter().all(|(class, _)| class == "s"));
     }
 
+    /// Two classes, each on a tree, one in the other, without the files `not*`.
+    const TREES: &str = "version = 2\n\
+        [[object_class]]\nid = \"s\"\nhook = \"file_open\"\n\
+        paths = [\"@/in/**\"]\nexclude = [\"not*\"]\n\
+        [[object_class]]\nid = \"t\"\nhook = \"file_open\"\n\
+        paths = [\"@/in/deep/**\"]\nexclude = [\"not*\"]\n";
+
+    /// What a compile of [`TREES`] for `dir` keys now.
+    fn trees(dir: &Path) -> Watched {
+        let src = TREES.replace('@', dir.to_str().unwrap());
+        let (p, c) = crate::policy_maps::compile_source(&src, &Default::default()).unwrap();
+        Watched::of(&p, &c).unwrap()
+    }
+
+    /// `in/not`, excluded, and then under a name of the class at `to`.
+    /// Returns what was reported, with `then` as `f` leaves it.
+    fn moved_to(to: &str, f: impl Fn(&mut Watched)) -> Vec<(String, String)> {
+        let t = tempfile::tempdir().unwrap();
+        fs::create_dir_all(t.path().join("in/deep/er")).unwrap();
+        fs::create_dir_all(t.path().join("in/a/b")).unwrap();
+        replace(t.path(), "in/not");
+        let mut then = trees(t.path());
+        assert_eq!(then.objects.len(), 1, "the excluded file");
+        fs::rename(t.path().join("in/not"), t.path().join(to)).unwrap();
+        f(&mut then);
+        let dir = format!("{}/", t.path().display());
+        // Before the boot, if `f` makes that another one.
+        let boot = Some(SystemTime::now() + Duration::from_secs(3600));
+        let changed = trees(t.path()).changed_between(&then, boot, None, &here());
+        let changed = changed.into_iter();
+        changed.map(|(c, p)| (c, p.replace(&dir, ""))).collect()
+    }
+
+    /// The kernel takes the class of the nearest directory, however far up.
+    #[test]
+    fn a_moved_file_counts_for_the_nearest_directory_above_it() {
+        for (to, class) in [
+            ("in/c", "s"),
+            ("in/a/b/c", "s"),
+            ("in/deep/c", "t"),
+            ("in/deep/er/c", "t"),
+        ] {
+            let named = [(class.to_owned(), to.to_owned())];
+            assert_eq!(moved_to(to, |_| {}), named);
+        }
+    }
+
+    /// Two file systems can each have a file with one inode number.
+    #[test]
+    fn a_moved_file_is_known_by_its_file_system_too() {
+        let elsewhere = |r: &Row| Row {
+            dev: r.dev + 1,
+            path: "/elsewhere/not".into(),
+            ..r.clone()
+        };
+        let named = [("s".to_owned(), "in/c".to_owned())];
+        for at in [0, 1] {
+            let both = |w: &mut Watched| w.objects.insert(at, elsewhere(&w.objects[0]));
+            assert_eq!(moved_to("in/c", both), named, "{at}");
+        }
+        let other = |w: &mut Watched| w.objects[0] = elsewhere(&w.objects[0]);
+        assert!(moved_to("in/c", other).is_empty());
+    }
+
+    /// Over a reboot it is not known which of the two it is. One of them was
+    /// watched in this class, and does not answer for the other.
+    #[test]
+    fn a_moved_file_with_two_records_over_a_reboot_is_named() {
+        let named = [("s".to_owned(), "in/c".to_owned())];
+        for at in [0, 1] {
+            let both = |w: &mut Watched| {
+                w.boot_id = "another".into();
+                let watched = Row {
+                    class: "s".into(),
+                    dev: w.objects[0].dev + 1,
+                    path: "/elsewhere/watched".into(),
+                    ..w.objects[0].clone()
+                };
+                w.objects.insert(at, watched);
+            };
+            assert_eq!(moved_to("in/c", both), named, "{at}");
+        }
+    }
+
     /// The state directory is a tree of the daemon's own class. A file in it
     /// that a policy names (the canary) is in the policy's class by its inode
     /// only: a new one falls to the daemon's. A file that is the daemon's own
@@ -543,8 +732,20 @@ mod tests {
         assert!(now.changed_since(&then).is_empty());
         // Made before the boot, so replaced while the last one ran.
         let later = SystemTime::now() + Duration::from_secs(3600);
-        let changed = now.changed_between(&then, Some(later), None);
+        let changed = now.changed_between(&then, Some(later), None, &here());
         assert_eq!(files(t.path(), &changed), ["b"]);
+    }
+
+    /// The numbers of another boot can be those of other files: what is guarded
+    /// where a directory does not answer must not come from them.
+    #[test]
+    fn a_list_of_another_boot_does_not_say_where_things_are() {
+        let t = tempfile::tempdir().unwrap();
+        let mut then = list(t.path(), &["a"]);
+        let known = then.known().expect("a list of this boot");
+        assert!(known.files.contains_key(&t.path().join("a")));
+        then.boot_id = "another".into();
+        assert!(then.known().is_none());
     }
 
     /// The list stays small, and does not claim to know what it dropped.
@@ -563,12 +764,12 @@ mod tests {
             })
             .collect();
         let mut now = list(t.path(), &["a"]);
-        now.follow(then.clone());
+        now.follow(then.clone(), &here());
         assert_eq!(now.changed.len(), CHANGED_MAX);
         assert_eq!(now.known_since, old + Duration::from_secs(1));
         // The same file again is not one more.
         let mut next = list(t.path(), &["a"]);
-        next.follow(now.clone());
+        next.follow(now.clone(), &here());
         assert_eq!(next.changed.len(), CHANGED_MAX);
         assert_eq!(next.known_since, now.known_since);
         let last = next.changed.last().unwrap();
@@ -604,21 +805,49 @@ mod tests {
         let _held = ["a", "own"].map(|f| fs::File::open(t.path().join(f)).unwrap());
         replace(t.path(), "own");
         let mut second = list();
-        second.follow(first.clone());
+        second.follow(first.clone(), &here());
         assert_eq!(second.known_since_for("s"), first.applied_at);
         replace(t.path(), "a");
         let mut third = list();
-        third.follow(second);
+        third.follow(second, &here());
         assert_eq!(third.known_since_for("s"), third.applied_at);
         assert_eq!(third.known_since_for("t"), first.applied_at);
         let mut fourth = list();
-        fourth.follow(third.clone());
+        fourth.follow(third.clone(), &here());
         assert_eq!(fourth.known_since_for("s"), third.applied_at);
         // The class of the file itself is not concerned.
         replace(t.path(), "d");
         let mut fifth = list();
-        fifth.follow(fourth);
+        fifth.follow(fourth, &here());
         assert_eq!(fifth.known_since_for("s"), third.applied_at);
+    }
+
+    /// An excluded file that got a second name in its class is not excluded at
+    /// the next apply, though the first name is still there. Until then the
+    /// kernel left it out under both. An apply does not look for the second
+    /// name, so the time before it is unknown, and not taken for watched.
+    #[test]
+    fn a_second_name_at_an_apply_leaves_the_time_before_it_unknown() {
+        let t = tempfile::tempdir().unwrap();
+        fs::create_dir_all(t.path().join("in/deep")).unwrap();
+        replace(t.path(), "in/not");
+        let first = trees(t.path());
+        let mut second = trees(t.path());
+        second.follow(first.clone(), &here());
+        assert_eq!(second.known_since_for("s"), first.applied_at);
+        fs::hard_link(t.path().join("in/not"), t.path().join("in/c")).unwrap();
+        let mut third = trees(t.path());
+        assert_eq!((second.objects.len(), third.objects.len()), (1, 0));
+        // `plan` looks for it, and names it.
+        let changed = third.changed_since(&second);
+        assert_eq!(files(t.path(), &changed), ["in/c"]);
+        third.follow(second, &here());
+        assert_eq!(third.known_since_for("s"), third.applied_at);
+        assert!(third.changed.is_empty());
+        // Watched from here on.
+        let mut fourth = trees(t.path());
+        fourth.follow(third.clone(), &here());
+        assert_eq!(fourth.known_since_for("s"), third.applied_at);
     }
 
     /// The list of the apply before does not stand for this one.
@@ -628,11 +857,11 @@ mod tests {
         let (files, state) = (t.path().join("files"), t.path().join("state"));
         fs::create_dir(&files).unwrap();
         let (p, c) = keyed(&files, &["a"]);
-        record(&state, &p, &c);
+        record(&state, &p, &c, &here());
         assert!(Watched::read(&state).is_ok());
         // A directory in the way of the temporary file.
         fs::create_dir(state.join(format!(".{FILE}.tmp"))).unwrap();
-        record(&state, &p, &c);
+        record(&state, &p, &c, &here());
         assert!(!state.join(FILE).exists());
     }
 
@@ -650,14 +879,14 @@ mod tests {
             crate::policy_maps::compile_source(&src, &Default::default()).unwrap()
         };
         let (p, c) = apply();
-        record(&state, &p, &c);
+        record(&state, &p, &c, &here());
         let (p, c) = apply();
         let dir = std::ffi::CString::new(files.to_str().unwrap()).unwrap();
         // SAFETY: plain syscalls on a descriptor and a buffer of this test.
         let opened = unsafe {
             let fd = libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC);
             assert!(libc::inotify_add_watch(fd, dir.as_ptr(), libc::IN_OPEN) >= 0);
-            record(&state, &p, &c);
+            record(&state, &p, &c, &here());
             let mut events = [0u8; 4096];
             let n = libc::read(fd, events.as_mut_ptr().cast(), events.len());
             libc::close(fd);
@@ -673,7 +902,7 @@ mod tests {
         let mut then = list(t.path(), &["a"]);
         then.classes = "other".into();
         let mut now = list(t.path(), &["a"]);
-        now.follow(then);
+        now.follow(then, &here());
         assert!(now.changed.is_empty());
         assert_eq!(now.known_since, now.applied_at);
     }

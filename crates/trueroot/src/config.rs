@@ -437,7 +437,9 @@ impl Config {
         self.state_dir.join("fim")
     }
 
-    /// `run_dir/trueroot.pid`: the running daemon's pid.
+    /// `run_dir/trueroot.pid`: the running daemon's pid. Still there at the
+    /// next start if a crash has to be said then: that daemon did not stop in
+    /// order, or it stopped before an event said so of one before it.
     pub fn pid_path(&self) -> PathBuf {
         self.run_dir.join("trueroot.pid")
     }

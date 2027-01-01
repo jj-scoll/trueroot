@@ -41,14 +41,14 @@ fn drop_old(rows: &mut impl Rows, want: &[SelfId], keep: impl Fn(SelfId) -> bool
 }
 
 /// The rows [`add`] keeps to while it can: the maps, the bpffs and two sets of
-/// links of the shipped profile with the most hooks (71 + 1 + 2 * 49), which
+/// links of the shipped profile with the most hooks (71 + 1 + 2 * 50), which
 /// are never given up. A start that also replaced maps ends above it, by a row
 /// for each: the old map is there until the last daemon's programs are gone.
 ///
 /// The version this one can go back to, 0.1.0-rc.4, keeps to 166 of them
 /// and deletes before it inserts, so it finds room whatever is left here.
 /// 0.1.0-rc.3 inserted first, and does not always find it.
-pub(crate) const ROWS_WHILE_LOADING: usize = 170;
+pub(crate) const ROWS_WHILE_LOADING: usize = 172;
 
 /// Before a daemon attaches anything: drops the rows of objects that are
 /// gone, which a daemon that died while it loaded leaves, and [`add`]s its
@@ -67,9 +67,9 @@ pub(crate) fn begin(
 /// there, a new one takes the place of a program's: an fd of a program
 /// neither detaches it nor keeps it attached. Every link keeps its row, and a
 /// new one gets one with no program's left too, up to the size of the map.
-/// The last daemon's programs go before this one's (`own`), and those it loaded
-/// first go last: an fd of a tracepoint program, as most of the core group
-/// are, can attach it a second time, and every record then comes twice.
+/// The last daemon's programs go first, those it loaded first last. Then this
+/// one's go: `own` has them, the one to keep longest first
+/// (`loader::own_programs`).
 pub(crate) fn add(rows: &mut impl Rows, ids: &[SelfId], own: &[u32]) -> Vec<(SelfId, String)> {
     let mut have = rows.keys();
     let mut refused = Vec::new();
@@ -79,7 +79,9 @@ pub(crate) fn add(rows: &mut impl Rows, ids: &[SelfId], own: &[u32]) -> Vec<(Sel
         }
         if have.len() >= ROWS_WHILE_LOADING {
             let progs = have.iter().filter(|o| o.kind == self_kind::PROG);
-            if let Some(prog) = progs.max_by_key(|o| (!own.contains(&o.id), o.id)).copied() {
+            let keep = |o: &SelfId| own.iter().position(|id| *id == o.id);
+            if let Some(prog) = progs.max_by_key(|o| (keep(o).unwrap_or(own.len()), o.id)) {
+                let prog = *prog;
                 rows.remove(prog);
                 have.retain(|o| *o != prog);
             }
@@ -219,17 +221,20 @@ pub(crate) mod tests {
         pub(crate) waits: usize,
         /// Most rows in the map before the new links replaced the old.
         pub(crate) loading: usize,
-        /// Maps, links and core programs that had no row once they were made.
+        /// Maps, links and programs attached before seeding that had no row
+        /// once they were made.
         pub(crate) open: usize,
         /// Core programs of the last daemon that had none during seeding.
         pub(crate) old_core: usize,
+        /// Core programs that have a row when every hook is attached.
+        pub(crate) core_at_end: usize,
     }
 
     /// Hooks of the core group: attached before seeding, the programs get
     /// their rows with the links.
     const CORE: usize = 4;
-    /// The hook that marks foreign code comes before them. Its program gets no
-    /// row until all hooks are attached.
+    /// The hook that marks foreign code comes before them. Its program gets a
+    /// row like theirs, and gives it up before they do.
     const MARKS: usize = 1;
 
     impl Host {
@@ -261,8 +266,10 @@ pub(crate) mod tests {
                 .collect();
             let exists = |id: SelfId| id.kind == self_kind::MAP || old.borrow().contains_key(&id);
             begin(&mut self.map, &fixed, exists);
-            let (mut most, mut open, mut old_core, mut new_core) = (0, 0, 0, 0);
-            let own: Vec<u32> = (first..).take(hooks).collect();
+            let (mut most, mut open, mut old_core, mut new_early) = (0, 0, 0, 0);
+            // As `loader::own_programs` has them: the core programs first.
+            let mut own: Vec<u32> = (first..).take(hooks).collect();
+            own[..MARKS + CORE].rotate_left(MARKS);
             let mut made = |map: &mut Map, new: &[SelfId]| {
                 add(map, new, &own);
                 most = most.max(map.rows.len());
@@ -273,14 +280,14 @@ pub(crate) mod tests {
             let progs: Vec<SelfId> = ids(self_kind::PROG, first, hooks).collect();
             for (n, (link, prog)) in links.iter().zip(&progs).enumerate() {
                 made(&mut self.map, &[*link]);
-                let core = MARKS..MARKS + CORE;
-                if core.contains(&n) {
+                let early = MARKS + CORE;
+                if n < early {
                     made(&mut self.map, &[*prog]);
                 }
-                if n + 1 == core.end {
+                if n + 1 == early {
                     // Seeding, which can take longest.
                     let absent = |id: &&SelfId| !self.map.rows.contains(id);
-                    new_core = progs[core].iter().filter(absent).count();
+                    new_early = progs[..early].iter().filter(absent).count();
                     let old = self.own.iter().filter(|id| id.kind == self_kind::PROG);
                     old_core = old
                         .skip(MARKS)
@@ -290,8 +297,9 @@ pub(crate) mod tests {
                 }
             }
             let absent = |id: &&SelfId| !self.map.rows.contains(id);
-            open += new_core;
+            open += new_early;
             open += links.iter().filter(absent).count();
+            let core = &progs[MARKS..MARKS + CORE];
             let loaded = Started {
                 missing: 0,
                 exposed: self.map.exposed,
@@ -300,6 +308,7 @@ pub(crate) mod tests {
                 loading: most,
                 open,
                 old_core,
+                core_at_end: CORE - core.iter().filter(absent).count(),
             };
             (
                 fixed.into_iter().chain(links).chain(progs).collect(),
@@ -365,17 +374,17 @@ pub(crate) mod tests {
         }
     }
 
-    /// 71 maps and 49 hooks, the most a shipped profile attaches: two full
-    /// sets need 262 rows.
+    /// 71 maps and 50 hooks, the most a shipped profile attaches: two full
+    /// sets need 272 rows.
     #[test]
     fn a_restart_writes_every_row_however_long_the_old_objects_exist() {
         for linger in [0, 1, 5, 50] {
             let mut host = Host::default();
             for run in 1..=5 {
-                let s = host.start(71, 49, linger, 100);
+                let s = host.start(71, 50, linger, 100);
                 assert_eq!(
                     (s.missing, s.exposed, s.rows),
-                    (0, 0, 71 + 1 + 2 * 49),
+                    (0, 0, 71 + 1 + 2 * 50),
                     "start {run}, linger {linger}: {s:?}"
                 );
             }
@@ -389,10 +398,24 @@ pub(crate) mod tests {
         let mut host = Host::default();
         host.start(68, 45, 1, 100);
         for run in 1..=4 {
-            let s = host.start(71, 49, 1, 100);
+            let s = host.start(71, 50, 1, 100);
             assert_eq!((s.open, s.old_core), (0, 0), "start {run}: {s:?}");
             assert_eq!((s.exposed, s.missing), (0, 0), "start {run}: {s:?}");
             assert!(s.loading <= ROWS_WHILE_LOADING, "start {run}: {s:?}");
+        }
+    }
+
+    /// The links need their rows more than the programs do. While there is
+    /// room for programs, the last to lose theirs are the core ones: the
+    /// marking program costs them none.
+    #[test]
+    fn the_core_programs_are_the_last_to_lose_their_rows() {
+        for hooks in 41..=50 {
+            let mut host = Host::default();
+            host.start(71, hooks, 1, 100);
+            let s = host.start(71, hooks, 1, 100);
+            let room = ROWS_WHILE_LOADING - (71 + 1 + 2 * hooks);
+            assert_eq!(s.core_at_end, room.min(CORE), "{hooks} hooks: {s:?}");
         }
     }
 
@@ -401,13 +424,13 @@ pub(crate) mod tests {
     #[test]
     fn daemons_that_die_while_they_load_leave_room() {
         let mut host = Host::default();
-        host.start(71, 49, 1, 100);
+        host.start(71, 50, 1, 100);
         for run in 1..=5 {
-            let s = host.die_loading(71, 49);
+            let s = host.die_loading(71, 50);
             assert_eq!((s.open, s.exposed), (0, 0), "start {run}: {s:?}");
             assert_eq!(s.rows, ROWS_WHILE_LOADING, "start {run}");
         }
-        let s = host.start(71, 49, 1, 100);
+        let s = host.start(71, 50, 1, 100);
         assert_eq!((s.open, s.exposed, s.missing), (0, 0, 0), "{s:?}");
     }
 
@@ -417,7 +440,7 @@ pub(crate) mod tests {
     /// the same [`begin`], [`add`] and [`sync`], so this is a rollback to it too.
     #[test]
     fn a_daemon_that_dies_while_it_replaces_maps_leaves_room() {
-        for hooks in 41..=49 {
+        for hooks in 41..=50 {
             for replace in [1, 2] {
                 let mut host = Host::default();
                 host.start(71, hooks, 1, 100);
@@ -442,11 +465,11 @@ pub(crate) mod tests {
     fn an_old_link_that_stays_costs_no_new_row() {
         let mut host = Host::default();
         for run in 1..=5 {
-            let s = host.start(71, 49, usize::MAX, 10);
+            let s = host.start(71, 50, usize::MAX, 10);
             let waits = if run == 1 { 0 } else { 10 };
             assert_eq!(
                 (s.missing, s.rows, s.waits),
-                (0, 71 + 1 + 2 * 49, waits),
+                (0, 71 + 1 + 2 * 50, waits),
                 "start {run}: {s:?}"
             );
         }

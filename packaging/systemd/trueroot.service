@@ -31,12 +31,11 @@ TimeoutStopSec=90
 # workers and helpers end with it, when their socket closes. One that waits for
 # a file system or a process that does not answer ends for nobody, and must not
 # keep the next daemon from starting: past heartbeat_timeout_s the host fails
-# open. The daemon itself still waits for such a scan worker (av_enabled),
-# until TimeoutStopSec, and for its own scan of a directory (av_enabled) as
-# long as the file system keeps that waiting.
+# open.
 KillMode=process
 # Provisional until a 7-day soak. It counts page cache too, which the kernel
-# reclaims before it kills anything; about 200 MB of the daemon's own memory
+# reclaims before it kills anything, except the daemon's program, which it keeps
+# locked in memory (about 16 MiB); about 200 MB of the daemon's own memory
 # and 360 MB of cache were seen after 2.5 days, and scan workers and the file
 # integrity baseline add spikes. No MemoryHigh: it slows the daemon down, and
 # a late heartbeat stops enforcement. At the cap the kernel's OOM killer ends
@@ -50,9 +49,10 @@ OOMPolicy=continue
 # Not -1000: at MemoryMax= there would be nothing left to end, and the daemon
 # would hang. Scan workers set themselves back to 0.
 OOMScoreAdjust=-999
-# Spared alone does not help: the kernel then takes the pages of the daemon's
-# program, which it can read again, as fast as they are read, and the heartbeat
-# is late all the same. It leaves this much alone. Nothing is set aside before
+# Spared alone does not help: the kernel then takes what else the daemon has in
+# memory, as fast as the daemon needs it again, and the heartbeat is late all
+# the same. Its program is locked and stays, unless a kernel or a filter refuses
+# the lock. It leaves this much alone. Nothing is set aside before
 # the daemon uses it (70 to 90 MB after a start). trueroot.slice has to grant
 # the same: without its file, this has no effect.
 MemoryMin=256M

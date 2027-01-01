@@ -8,15 +8,21 @@
 
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read};
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::fd::{AsFd, AsRawFd};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
+use trueroot::av::holders::{Found, Never, Target, holders, kill_holders};
+use trueroot_common::InodeKey;
+use trueroot_common::fsid::Mounts;
+
 const HOLD: &str = "TRUEROOT_HOLDERS_CHILD";
 const READY: &str = "holder ready ";
+const ROOT: &str = "TRUEROOT_HOLDERS_ROOT";
+const SEARCHED: &str = "searched, and checked";
 
 struct Env(tempfile::TempDir);
 
@@ -253,6 +259,135 @@ fn a_program_that_is_started_again_before_the_name_is_gone_is_killed() {
     drop(h);
 }
 
+fn key_of(file: &Path) -> InodeKey {
+    Mounts::read().unwrap().inode_key_for(file).unwrap()
+}
+
+/// A process can go on for a while after the signal. Here a thread of it is
+/// traced, which stays until the tracer, this test, asks for it.
+#[test]
+fn a_killed_process_that_has_not_ended_is_named() {
+    let e = Env::new();
+    let file = e.path("lib.so");
+    fs::write(&file, [0x90u8; 4096]).unwrap();
+    let mut h = Holder::this(&[], "map", &file);
+    let tid: libc::pid_t = fs::read_dir(format!("/proc/{}/task", h.pid))
+        .unwrap()
+        .map(|t| t.unwrap().file_name().to_str().unwrap().parse().unwrap())
+        .find(|&tid| tid != h.pid as libc::pid_t)
+        .expect("a second thread");
+    // SAFETY: traces a thread of this test's own child.
+    if unsafe { libc::ptrace(libc::PTRACE_SEIZE, tid, 0, 0) } != 0 {
+        println!("SKIPPED: {}", std::io::Error::last_os_error());
+        return;
+    }
+    let f = File::open(&file).unwrap();
+    let out = kill_holders(
+        Path::new("/proc"),
+        f.as_fd(),
+        key_of(&file),
+        &Never::default(),
+        5,
+    );
+    // Before anything can fail: `h` is waited for when it is dropped.
+    // SAFETY: waits for that thread; no status is asked for.
+    let waited = unsafe { libc::waitpid(tid, std::ptr::null_mut(), libc::__WALL) };
+    assert_eq!(waited, tid);
+    assert!(h.killed());
+    assert_eq!(
+        (out.killed.len(), &out.remaining[..]),
+        (0, &[h.pid][..]),
+        "{out:?}"
+    );
+    assert_eq!(out.signalled, [h.pid]);
+}
+
+/// A thread that was traced stays listed after its end until the tracer asks
+/// for it. If the first thread has ended too, the process shows no `exe`, for
+/// as long as its owner likes.
+#[test]
+fn a_dead_thread_that_stays_listed_does_not_keep_the_search_open() {
+    let e = Env::new();
+    // To trace, where only root may.
+    let Some(wrap) = userns(&["unshare", "-r"]) else {
+        return;
+    };
+    let file = e.path("lib.so");
+    fs::write(&file, [0x90u8; 4096]).unwrap();
+    let h = Holder::this(&wrap, "tracer", &file);
+    // That process alone, as others come and go.
+    let root = e.path("proc");
+    fs::create_dir(&root).unwrap();
+    symlink(format!("/proc/{}", h.pid), root.join(h.pid.to_string())).unwrap();
+    let f = File::open(&file).unwrap();
+    let t = Target::new(f.as_fd(), key_of(&file)).unwrap();
+    let found = holders(&root, &t, &Never::default()).unwrap();
+    assert_eq!(found, Found::default());
+}
+
+/// A list of the processes that fails after the first kill, in a search that had
+/// not settled before: that is a failure, no lack of time.
+#[test]
+fn a_search_that_ends_with_an_error_is_not_unsettled() {
+    const MOUNT: &str = "mount --rbind /proc \"$1/real\" && \
+        exec \"$2\" --exact child_searches --nocapture";
+    let e = Env::new();
+    let Some(wrap) = userns(OTHER_MOUNTS) else {
+        return;
+    };
+    let root = e.path("root");
+    fs::create_dir_all(root.join("real")).unwrap();
+    let out = Command::new(wrap[0])
+        .args(&wrap[1..])
+        .args(["sh", "-c", MOUNT, "sh"])
+        .arg(&root)
+        .arg(std::env::current_exe().unwrap())
+        .env(ROOT, &root)
+        .output()
+        .unwrap();
+    let t = text(&out);
+    assert!(out.status.success() && t.contains(SEARCHED), "{t}");
+}
+
+/// Not a test of its own: the search of the one above, in a root folder where
+/// `/proc` is the working directory of the holder. It is gone with that process.
+#[test]
+fn child_searches() {
+    let Some(root) = std::env::var_os(ROOT).map(PathBuf::from) else {
+        return;
+    };
+    let fake = root.join("fake");
+    fs::create_dir(&fake).unwrap();
+    let file = root.join("lib.so");
+    fs::write(&file, [0x90u8; 4096]).unwrap();
+    let (f, key) = (File::open(&file).unwrap(), key_of(&file));
+    let mut sleep = Command::new("sleep");
+    let child = sleep.arg("600").current_dir(&fake).spawn().unwrap();
+    let pid = child.id();
+    let mut h = Holder { child, pid };
+    // The other one shows no `maps`, as if it had just ended.
+    for (of, exe) in [(pid, "/lib.so"), (1, "/real")] {
+        let dir = fake.join(of.to_string());
+        fs::create_dir(&dir).unwrap();
+        symlink(exe, dir.join("exe")).unwrap();
+    }
+    symlink(format!("real/{pid}/cwd"), root.join("proc")).unwrap();
+    std::os::unix::fs::chroot(&root).unwrap();
+    let t = Target::new(f.as_fd(), key).unwrap();
+    let first = holders(Path::new("/proc"), &t, &Never::default());
+    let out = kill_holders(Path::new("/proc"), f.as_fd(), key, &Never::default(), 5);
+    assert!(h.killed(), "{out:?}");
+    let first = first.unwrap();
+    assert_eq!(first.holders, [pid], "the test's own check");
+    let why = first.undecided().unwrap();
+    assert!(why.contains("1 (ended"), "the test's own check: {why}");
+    assert_eq!(out.killed, [pid], "{out:?}");
+    let error = out.undecided.as_deref().unwrap_or_default();
+    assert!(error.starts_with("searching for processes"), "{out:?}");
+    assert!(!out.unsettled, "{out:?}");
+    println!("{SEARCHED}");
+}
+
 #[test]
 fn a_mapped_library_counts_in_every_mount_namespace() {
     let e = Env::new();
@@ -427,51 +562,113 @@ fn a_holder_with_the_pid_of_an_old_status_file_is_reported() {
     assert!(t.contains("1 process(es) still hold the file"), "{t}");
 }
 
+fn map_exec(f: &File) {
+    // SAFETY: a new private mapping at an address the kernel picks.
+    let p = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            4096,
+            libc::PROT_READ | libc::PROT_EXEC,
+            libc::MAP_PRIVATE,
+            f.as_raw_fd(),
+            0,
+        )
+    };
+    assert_ne!(p, libc::MAP_FAILED);
+}
+
+/// Starts a process whose first thread ends, and traces the other until that
+/// has ended too. Returns the process, which stays like that.
+fn traces_a_thread_to_its_end(path: &str) -> Child {
+    let exe = std::env::current_exe().unwrap();
+    let mut child = Command::new(exe)
+        .args(["--exact", "child_holds", "--nocapture"])
+        .env(HOLD, format!("two-threads:{path}"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut out = BufReader::new(child.stdout.take().unwrap());
+    let (mut line, mut tid) = (String::new(), None);
+    while tid.is_none() {
+        line.clear();
+        assert_ne!(out.read_line(&mut line).unwrap(), 0);
+        tid = line
+            .split_once("thread ")
+            .and_then(|(_, n)| n.trim().parse().ok());
+    }
+    let tid: libc::pid_t = tid.unwrap();
+    // SAFETY: traces a thread of this process's own child.
+    let r = unsafe { libc::ptrace(libc::PTRACE_SEIZE, tid, 0, 0) };
+    assert_eq!(r, 0, "{}", std::io::Error::last_os_error());
+    drop(child.stdin.take());
+    let pid = child.id();
+    let ended = |tid: u32| {
+        let stat = fs::read_to_string(format!("/proc/{pid}/task/{tid}/stat"));
+        stat.is_ok_and(|s| s.rsplit_once(") ").is_some_and(|(_, s)| s.starts_with('Z')))
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !(ended(pid) && ended(tid as u32)) {
+        assert!(Instant::now() < deadline, "the threads did not end");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    child
+}
+
+/// Goes on with `rest` in a thread of its own, and ends the first thread of
+/// this process and the one that calls.
+fn end_first_thread(rest: impl FnOnce() + Send + 'static) -> ! {
+    extern "C" fn end_thread(_: libc::c_int) {
+        // SAFETY: ends the calling thread alone, without unwinding; the
+        // process is only killed after this.
+        unsafe { libc::syscall(libc::SYS_exit, 0) };
+    }
+    let first = std::process::id();
+    // SAFETY: the handler makes one system call.
+    unsafe {
+        libc::signal(
+            libc::SIGUSR1,
+            end_thread as extern "C" fn(libc::c_int) as libc::sighandler_t,
+        );
+    }
+    std::thread::spawn(move || {
+        // SAFETY: a signal to the first thread of this process.
+        unsafe { libc::syscall(libc::SYS_tgkill, first, first, libc::SIGUSR1) };
+        rest();
+    });
+    end_thread(0);
+    unreachable!()
+}
+
 /// Not a test of its own: the holder process of the others.
 #[test]
 fn child_holds() {
     let Ok(v) = std::env::var(HOLD) else { return };
     let (what, path) = v.split_once(':').unwrap();
     let f = File::open(path).unwrap();
-    println!("{READY}{}", std::process::id());
+    let mut pid = std::process::id();
     match what {
-        "open" => std::thread::sleep(Duration::from_secs(600)),
+        "tracer" => pid = traces_a_thread_to_its_end(path).id(),
+        "two-threads" => end_first_thread(|| {
+            // SAFETY: plain syscall; no arguments.
+            println!("thread {}", unsafe { libc::syscall(libc::SYS_gettid) });
+            let _ = std::io::stdin().read(&mut [0]);
+            // SAFETY: ends the calling thread alone, the last one.
+            unsafe { libc::syscall(libc::SYS_exit, 0) };
+        }),
+        _ => {}
+    }
+    println!("{READY}{pid}");
+    match what {
+        "open" | "tracer" => std::thread::sleep(Duration::from_secs(600)),
         "map" | "map-leader-exits" => {
-            // SAFETY: a new private mapping at an address the kernel picks.
-            let p = unsafe {
-                libc::mmap(
-                    std::ptr::null_mut(),
-                    4096,
-                    libc::PROT_READ | libc::PROT_EXEC,
-                    libc::MAP_PRIVATE,
-                    f.as_raw_fd(),
-                    0,
-                )
-            };
-            assert_ne!(p, libc::MAP_FAILED);
+            map_exec(&f);
             drop(f);
             if what == "map" {
+                std::thread::spawn(|| std::thread::sleep(Duration::from_secs(600)));
                 std::thread::sleep(Duration::from_secs(600));
             }
-            extern "C" fn end_thread(_: libc::c_int) {
-                // SAFETY: ends the calling thread alone, without unwinding;
-                // the process is only killed after this.
-                unsafe { libc::syscall(libc::SYS_exit, 0) };
-            }
-            let first = std::process::id();
-            // SAFETY: the handler makes one system call.
-            unsafe {
-                libc::signal(
-                    libc::SIGUSR1,
-                    end_thread as extern "C" fn(libc::c_int) as libc::sighandler_t,
-                );
-            }
-            std::thread::spawn(move || {
-                // SAFETY: a signal to the first thread of this process.
-                unsafe { libc::syscall(libc::SYS_tgkill, first, first, libc::SIGUSR1) };
-                std::thread::sleep(Duration::from_secs(600));
-            });
-            std::thread::sleep(Duration::from_secs(600));
+            end_first_thread(|| std::thread::sleep(Duration::from_secs(600)));
         }
         "memfd" => {
             // SAFETY: the name is NUL-terminated.

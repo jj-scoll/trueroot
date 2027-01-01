@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
 use std::path::PathBuf;
 
+use serde::{Deserialize, Serialize};
 use trueroot_common::net::{
     EGRESS_RULES_MAX, EGRESS_SETS_MAX, SET_CIDRS_MAX, SET_NAMES_MAX, SET_PORTS_MAX,
 };
@@ -14,6 +15,7 @@ use trueroot_events::{Mode, Tag};
 
 use crate::compile::{SELF_CLASS, SELF_RULE, UNPLACED_CLASS, UNPLACED_RULE};
 use crate::model::{Action, AnyDirName, Hook, ObjectClass, Policy, Rule, WEB_PREFIX, parse_name};
+use crate::wire::{self, Text, text};
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum CheckError {
@@ -224,9 +226,13 @@ pub enum CheckError {
     EgressEnforceUnavailable { rule: String },
 }
 
+/// What [`Warning::UntaggedPathSkipped`] says of a path.
+pub(crate) const NOT_COVERED: &str = "not a file its object_class covers";
+pub(crate) const OF_ANOTHER_RULE: &str = "a file another rule names";
+
 /// Non-fatal findings. `compile` produces these, because they depend on what
 /// the patterns resolve to on this host; `check` alone has none to report.
-#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error, Serialize, Deserialize)]
 pub enum Warning {
     #[error("object_class {class:?} resolves to 0 inodes; its rules can never match")]
     EmptyClass { class: String },
@@ -253,6 +259,7 @@ pub enum Warning {
     SymlinkEscapesHome {
         class: String,
         /// The first in its home, of `count`.
+        #[serde(with = "wire::path")]
         path: PathBuf,
         count: usize,
     },
@@ -264,8 +271,10 @@ pub enum Warning {
     ObjectInTwoClasses {
         key: InodeKey,
         first: String,
+        #[serde(with = "wire::path")]
         first_path: PathBuf,
         second: String,
+        #[serde(with = "wire::path")]
         second_path: PathBuf,
     },
     /// Paths of `class` that others than root can point elsewhere, and that
@@ -280,6 +289,7 @@ pub enum Warning {
         class: String,
         kept: String,
         count: usize,
+        #[serde(with = "wire::path")]
         path: PathBuf,
     },
     /// Paths of `class` that others than root can point elsewhere, and that
@@ -294,6 +304,7 @@ pub enum Warning {
         class: String,
         from: String,
         count: usize,
+        #[serde(with = "wire::path")]
         path: PathBuf,
     },
     /// A directory entry of `class` that a link others than root can replace
@@ -307,6 +318,7 @@ pub enum Warning {
     LinkedDirectory {
         class: String,
         /// The first in its home, of `count`.
+        #[serde(with = "wire::path")]
         path: PathBuf,
         count: usize,
     },
@@ -327,7 +339,8 @@ pub enum Warning {
     UntaggedPathSkipped {
         rule: String,
         path: String,
-        what: &'static str,
+        #[serde(deserialize_with = "text")]
+        what: Text,
     },
     /// As [`CheckError::NameTooLong`], for a file that not only root could
     /// create.
@@ -349,10 +362,27 @@ pub enum Warning {
     )]
     LeftOut {
         class: String,
-        map: &'static str,
+        #[serde(deserialize_with = "text")]
+        map: Text,
         count: usize,
         max: usize,
         excluded: bool,
+    },
+    /// Directories that did not answer in
+    /// time. `class` is `launch_guard` for its `parent_allow`.
+    #[error(
+        "{class}: {path:?}{} did not answer in time, so a user may be holding it up; what was \
+         guarded there before in this boot still is; a file that an entry names, also in another \
+         directory, is guarded by its name only if its own directory could be looked up in time; \
+         nothing else there is guarded, and no exception for it holds",
+        and_more(*.count)
+    )]
+    NotRead {
+        class: String,
+        /// The first of `count`.
+        #[serde(with = "wire::path")]
+        path: PathBuf,
+        count: usize,
     },
 }
 
@@ -361,6 +391,14 @@ fn others(count: usize) -> String {
     match count {
         0 | 1 => String::new(),
         _ => format!(", like {} more in that home,", count - 1),
+    }
+}
+
+/// What [`Warning::NotRead`] says of the rest of `count` directories.
+fn and_more(count: usize) -> String {
+    match count {
+        0 | 1 => String::new(),
+        _ => format!(" and {} more", count - 1),
     }
 }
 

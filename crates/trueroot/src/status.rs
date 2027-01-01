@@ -18,6 +18,7 @@ use crate::config::{AvMode, AvStrict, Config};
 use crate::detect::SigmaStats;
 use crate::kernel_fix::KernelCheck;
 use crate::policy_maps;
+use crate::queue_loss::Lost;
 use crate::side::Side;
 use crate::sink::EcsStats;
 use crate::sink_queue::STALL_AFTER;
@@ -98,6 +99,11 @@ pub struct PolicyStatus {
     /// (a missing one is a compile warning, not counted).
     #[serde(default)]
     pub untagged_entries: u64,
+    /// The first directory of each class that did not answer when the policy
+    /// in force was loaded (`Warning::NotRead`), sorted. `packaging/install.sh`
+    /// finds it by the name it has in [`CatalogueStatus`] too.
+    #[serde(default)]
+    pub unanswered: Vec<String>,
     /// Per-class coverage of the policy in force (the latest successful
     /// apply), as `PolicyRuntime::object_coverage` reports it. Not written
     /// to `status.json`: it reaches the coverage event, under the same lock
@@ -303,9 +309,9 @@ pub struct PipelineStatus {
     /// executable, the chain and the tag origins; tags and rules are
     /// unaffected.
     pub live_evicted: u64,
-    /// Events whose process has a cached parent that was not looked up in
-    /// `/proc`, because too many came at once. Not a loss: the parent is wrong only when its
-    /// exit record was lost and its pid is in use again.
+    /// Events whose process has a cached parent that was not looked up, because
+    /// too many came at once or the look failed. Not a loss: the parent is
+    /// wrong only when its exit record was lost and its pid is in use again.
     pub parents_unchecked: u64,
     /// Telemetry from the ring buffer dropped because the pipeline queue was
     /// full.
@@ -349,6 +355,13 @@ impl PipelineStatus {
             ecs: None,
             forward: None,
             sigma: None,
+        }
+    }
+
+    pub fn lost_at_queue(&self) -> Lost {
+        Lost {
+            records: self.queue_drops,
+            alerts: self.queue_dropped_alerts,
         }
     }
 
@@ -457,8 +470,12 @@ pub struct SandboxStatus {
 pub struct QuarantineStatus {
     pub items: u64,
     pub bytes: u64,
-    /// Quarantine attempts that left the file where it was.
+    /// Responses that left the file where it was, a process that has or may
+    /// have it, or no deny entry.
     pub failed: u64,
+    /// Not in `failed`: the file is quarantined, but there was not enough time
+    /// to know that no process holds it.
+    pub unsettled: u64,
 }
 
 /// The CLI's event outbox (`state_dir/av/outbox`).
@@ -579,6 +596,7 @@ impl ScannerStatus {
                 items: s.quarantine_items,
                 bytes: s.quarantine_bytes,
                 failed: s.quarantine_failed,
+                unsettled: s.quarantine_unsettled,
             },
             outbox: OutboxStatus {
                 pending: s.outbox_pending,
@@ -680,6 +698,11 @@ pub struct Status {
     /// Absent in older files and while none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stuck: Vec<Stuck>,
+    /// A daemon before this one did not stop in order
+    /// ([`crate::coverage::AFTER_CRASH`]). Stays until this one ends. Absent
+    /// in older files and otherwise.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub after_crash: bool,
 }
 
 /// Work that has been going on for longer than it can take.
@@ -914,6 +937,10 @@ pub struct NetStatus {
     /// connect was graded.
     pub resolver_grade: Option<String>,
     pub resolvers: Vec<String>,
+    /// `/etc/resolv.conf` while it does not answer: `resolvers` is then what the
+    /// kernel had before. `packaging/install.sh` finds it by the name it has in
+    /// [`CatalogueStatus`] too.
+    pub unanswered: Vec<String>,
     pub kernel: NetKernel,
     pub user: NetUser,
 }

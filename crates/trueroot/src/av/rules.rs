@@ -8,7 +8,7 @@
 
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Read, Seek, Write};
-use std::os::fd::{AsRawFd, BorrowedFd};
+use std::os::fd::BorrowedFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -20,6 +20,7 @@ use sha2::{Digest, Sha256};
 
 use super::engine::Engine;
 use crate::config::Config;
+use crate::procfs::Procfs;
 use crate::secure;
 
 /// The namespace of the rules compiled into the binary.
@@ -554,6 +555,7 @@ pub fn path_is_excluded(path: &Path, roots: &[PathBuf]) -> bool {
 /// path the kernel gives for it. An fd whose path cannot be read is not
 /// excluded.
 pub fn is_excluded(fd: BorrowedFd, roots: &[PathBuf]) -> bool {
-    fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd()))
+    Procfs::own()
+        .and_then(|proc| proc.path_of(fd))
         .is_ok_and(|p| path_is_excluded(&p, roots))
 }

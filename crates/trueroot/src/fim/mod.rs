@@ -1,16 +1,17 @@
 //! File integrity (W3): a ledger of changes to a small watch set.
 //!
-//! One worker thread owns everything here. It scans the watch set against
-//! the baseline at start and on an interval, takes file-change records from
-//! the pipeline's decoder when the kernel reports them, lets each changed
-//! inode settle, reads it, judges it and writes one baseline record and at
-//! most one event per change. It never answers the kernel: nothing here
-//! denies or delays a write.
+//! One worker owns everything here, in a process of its own ([`apart`]). It
+//! scans the watch set against the baseline at start and on an interval, takes
+//! file-change records from the pipeline's decoder when the kernel reports
+//! them, lets each changed inode settle, reads it, judges it and writes one
+//! baseline record and at most one event per change. It never answers the
+//! kernel: nothing here denies or delays a write.
 //!
 //! The pipeline talks to it through [`FimHandle::try_send`], which never
 //! blocks: a full queue is counted as a loss and everything is scanned
 //! again.
 
+pub mod apart;
 pub mod baseline;
 pub mod hasher;
 pub mod journal;
@@ -56,8 +57,8 @@ use crate::fim::scan::{Observed, PathIndex, ScanResult, Within};
 use crate::fim::settle::{Pending, Settler};
 use crate::fim::truth::TruthSource;
 use crate::fim::watch::{Content, Judge, WatchFile};
-use crate::secure;
 use crate::token_bucket::TokenBucket;
+use crate::{helper, secure};
 
 /// Bound of the queue between the pipeline's decoder and the worker.
 pub const FIM_QUEUE: usize = 16_384;
@@ -114,7 +115,7 @@ pub const ALERT: &str = "alert";
 pub const PENDING: &str = "pending.toml";
 
 /// Why a change was not seen as it happened. Each one ends in a scan.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LossReason {
     /// The kernel's ring buffer was full.
     RingDrop,
@@ -171,7 +172,7 @@ impl LossReason {
 }
 
 /// How changes reach the worker.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Capture {
     /// No kernel hooks: changes are found by scanning.
     ScanOnly,
@@ -280,6 +281,8 @@ pub struct FimShared {
     dirty_all: AtomicBool,
     stop: AtomicBool,
     status: Mutex<FimStatus>,
+    /// What workers in a process of their own have counted.
+    worker_lost: Mutex<BTreeMap<String, u64>>,
     thread: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -340,11 +343,15 @@ impl FimHandle {
     pub fn snapshot(&self) -> FimStatus {
         let mut s = lock(&self.shared.status).clone();
         s.lost = self.shared.lost();
+        for (why, n) in lock(&self.shared.worker_lost).iter() {
+            *s.lost.entry(why.clone()).or_default() += n;
+        }
         s
     }
 
-    /// Stops the worker and waits for it. It holds a pipeline sender, so
-    /// this comes before the pipeline's own shutdown.
+    /// Stops the worker and waits for it, no longer than
+    /// [`apart::STOP_WAIT`] and a kill. It holds a pipeline sender, so this
+    /// comes before the pipeline's own shutdown.
     pub fn shutdown(&self) {
         self.shared.stop.store(true, Ordering::Relaxed);
         let _ = self.tx.try_send(FimMsg::Shutdown);
@@ -371,14 +378,16 @@ pub fn channel(queue: usize) -> (FimHandle, Receiver<FimMsg>) {
 }
 
 /// Where the worker looks. Everything but `capture` exists for tests.
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Options {
     pub capture: Capture,
     /// The root the truth sources read below.
+    #[serde(with = "trueroot_policy::wire::path")]
     pub root: PathBuf,
     /// Add the daemon's own two trust-channel sets to the watch set.
     pub built_ins: bool,
-    /// What `~/` stands for.
-    pub homes: Vec<PathBuf>,
+    /// What `~/` stands for; `None` for the homes of this host.
+    pub homes: Option<Vec<PathBuf>>,
     /// The function the loader attached the close observer to
     /// (`Loaded::close_observer`), for `status.json`.
     pub close_observer: Option<String>,
@@ -390,7 +399,7 @@ impl Options {
             capture,
             root: PathBuf::from("/"),
             built_ins: true,
-            homes: watch::system_homes(),
+            homes: None,
             close_observer,
         }
     }
@@ -477,14 +486,19 @@ fn c_bytes(buf: &[u8]) -> &[u8] {
     &buf[..buf.iter().position(|b| *b == 0).unwrap_or(buf.len())]
 }
 
+/// A package manager's transaction is the process that brought the tag. When
+/// the exec that did has no record, the tag has no origin: then the process is
+/// a transaction of its own, and what it writes still waits for its exit.
 fn writer_of((p, _, l): &Who) -> Writer {
+    let tags = l.tags.clone().unwrap_or_default();
+    let origin = l.tag_origin.iter().find(|o| o.tag == Tag::PkgManager);
+    let txn = match origin {
+        Some(o) => Some(&o.entity),
+        None => tags.contains(&Tag::PkgManager).then_some(&p.entity_id),
+    };
     Writer {
-        tags: l.tags.clone().unwrap_or_default(),
-        txn: l
-            .tag_origin
-            .iter()
-            .find(|o| o.tag == Tag::PkgManager)
-            .map(|o| o.entity.clone()),
+        txn: txn.cloned(),
+        tags,
         entity: Some(p.entity_id.clone()),
     }
 }
@@ -726,6 +740,7 @@ fn rename_ahead(object: InodeKey, from: Option<&Path>, to: Option<&Path>) -> boo
 pub struct Worker {
     cfg: Config,
     opts: Options,
+    homes: Vec<PathBuf>,
     clock: Arc<dyn Clock>,
     events: SyncSender<Event>,
     shared: Arc<FimShared>,
@@ -818,6 +833,7 @@ impl Worker {
         let mut w = Self {
             cfg: cfg.clone(),
             sources: truth::sources(&opts.root),
+            homes: opts.homes.clone().unwrap_or_else(watch::system_homes),
             opts,
             clock,
             events,
@@ -924,18 +940,14 @@ impl Worker {
         let Some(maps) = &mut self.maps else {
             return;
         };
-        let expanded = match watch::expand_in(
-            &self.watch,
-            &self.opts.homes,
-            watch::CAP_FILES,
-            watch::CAP_DIRS,
-        ) {
-            Ok(e) => e,
-            Err(e) => {
-                log::error!("fim: {e}; the kernel hooks stay off");
-                return;
-            }
-        };
+        let expanded =
+            match watch::expand_in(&self.watch, &self.homes, watch::CAP_FILES, watch::CAP_DIRS) {
+                Ok(e) => e,
+                Err(e) => {
+                    log::error!("fim: {e}; the kernel hooks stay off");
+                    return;
+                }
+            };
         let stats = maps.sync_roots(&expanded);
         if stats.overflow > 0 {
             log::error!(
@@ -970,7 +982,7 @@ impl Worker {
 
     /// Adds an object a record found to `FIM_INODE`.
     fn watch_inode(&mut self, key: InodeKey, path: &Path) {
-        let (Some(maps), Some(set)) = (&mut self.maps, self.watch.set_for(path, &self.opts.homes))
+        let (Some(maps), Some(set)) = (&mut self.maps, self.watch.set_for(path, &self.homes))
         else {
             return;
         };
@@ -1281,7 +1293,7 @@ impl Worker {
     /// What `path` is now, when that differs from the baseline. A file of
     /// more than `max_bytes` is not read.
     fn read(&mut self, path: &Path, max_bytes: u64) -> Option<Observed> {
-        let set = self.watch.set_for(path, &self.opts.homes)?;
+        let set = self.watch.set_for(path, &self.homes)?;
         let mut out = ScanResult::default();
         let md5 = truth::wants_md5(&self.sources, path);
         let there = scan::observe_one(
@@ -1444,7 +1456,7 @@ impl Worker {
         now: Instant,
     ) {
         let mut paths: Vec<PathBuf> = from.into_iter().chain(to).collect();
-        paths.retain(|p| self.watch.set_for(p, &self.opts.homes).is_some());
+        paths.retain(|p| self.watch.set_for(p, &self.homes).is_some());
         self.note(raw, raw.object, raw.op, paths, who, now);
     }
 
@@ -1510,7 +1522,7 @@ impl Worker {
         let watched = [old, from.as_ref(), to.as_ref()]
             .into_iter()
             .flatten()
-            .any(|p| self.watch.set_for(p, &self.opts.homes).is_some());
+            .any(|p| self.watch.set_for(p, &self.homes).is_some());
         watched.then_some((from, to))
     }
 
@@ -1612,7 +1624,7 @@ impl Worker {
             return;
         }
         // A directory watched for one of its entries reports all of them.
-        paths.retain(|p| self.watch.set_for(p, &self.opts.homes).is_some());
+        paths.retain(|p| self.watch.set_for(p, &self.homes).is_some());
         if paths.is_empty() {
             if raw.flags & fim_flag::DIR_HIT != 0 {
                 self.c.entries_discarded += 1;
@@ -1675,7 +1687,7 @@ impl Worker {
                     return;
                 }
                 let p = entry.path();
-                if self.watch.set_for(&p, &self.opts.homes).is_none() {
+                if self.watch.set_for(&p, &self.homes).is_none() {
                     continue;
                 }
                 let Ok(m) = hasher::lstat_meta(&p) else {
@@ -2059,19 +2071,15 @@ impl Worker {
     ) -> Result<(), String> {
         self.c.scans += 1;
         self.refresh_truth();
-        let expanded = match watch::expand_in(
-            &self.watch,
-            &self.opts.homes,
-            watch::CAP_FILES,
-            watch::CAP_DIRS,
-        ) {
-            Ok(e) => e,
-            Err(e) => {
-                self.c.watch_overflow += 1;
-                log::error!("fim: {e}; nothing is scanned");
-                return Err(e.to_string());
-            }
-        };
+        let expanded =
+            match watch::expand_in(&self.watch, &self.homes, watch::CAP_FILES, watch::CAP_DIRS) {
+                Ok(e) => e,
+                Err(e) => {
+                    self.c.watch_overflow += 1;
+                    log::error!("fim: {e}; nothing is scanned");
+                    return Err(e.to_string());
+                }
+            };
         let recorded = self.recorded_digest();
         let changed_set = recorded.as_deref() != Some(&self.digest);
         let adopt = self.baseline.ok() && (changed_set || self.adopt_after_rebuild);
@@ -2086,7 +2094,7 @@ impl Worker {
         let res = scan::scan(
             &expanded,
             &self.watch,
-            &self.opts.homes,
+            &self.homes,
             &self.baseline,
             self.cfg.fim_max_hash_bytes,
             &mut self.bucket,
@@ -2191,7 +2199,7 @@ impl Worker {
                 .filter(|r| r.path.first() == Some(&b'/'))
                 .filter(|r| {
                     let p = Path::new(OsStr::from_bytes(&r.path));
-                    self.watch.set_for(p, &self.opts.homes).is_none()
+                    self.watch.set_for(p, &self.homes).is_none()
                 })
                 .map(|r| r.path.clone())
                 .collect();
@@ -2591,8 +2599,9 @@ impl Worker {
     }
 }
 
-/// Starts the worker thread. `events` is the pipeline's event sender: the
-/// worker must be shut down ([`FimHandle::shutdown`]) before the pipeline.
+/// Starts the worker. `events` is the pipeline's event sender: the worker must
+/// be shut down ([`FimHandle::shutdown`]) before the pipeline. Where no process
+/// can be started for it, it is a thread of the daemon, and `clock` is its own.
 pub fn spawn(
     handle: &FimHandle,
     rx: Receiver<FimMsg>,
@@ -2613,6 +2622,14 @@ pub fn spawn(
     let t = thread::Builder::new()
         .name("trueroot-fim".into())
         .spawn(move || {
+            if let Err(e) = helper::own_procfs() {
+                log::warn!("fim: no helper process: {e}; a user can hold up the worker and a stop");
+            } else {
+                let io = maps.map(FimMaps::into_io);
+                let maps = io.is_some();
+                let setup = apart::Setup { cfg, opts, maps };
+                return apart::relay(&setup, &rx, &events, &shared, io);
+            }
             let mut w = Worker::new(&cfg, events, clock, shared, opts, Instant::now());
             if let Some(m) = maps {
                 w.set_maps(m);

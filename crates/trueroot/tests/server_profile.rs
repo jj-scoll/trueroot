@@ -9,7 +9,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use trueroot::av::sweep::expand_watch_dirs;
+use trueroot::av::files::{Entry, list};
+use trueroot::av::sweep::{expand_watch_dirs, walk};
 use trueroot::config::{AvMode, AvStrict, Config};
 use trueroot_events::FimMode;
 
@@ -104,7 +105,12 @@ fn a_missing_watch_dir_is_no_error() {
     assert_eq!(roots.len(), c.av_watch_dirs.len(), "{roots:?}");
     let missing = home.path().join("public_html");
     assert!(roots.contains(&missing));
-    trueroot::av::sweep::walk(&missing, &[], &Default::default(), |p, _| {
+    let list = |dir: &Path, f: &mut dyn FnMut(Entry)| {
+        let e = list(dir, f).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::NotFound);
+        true
+    };
+    walk(&missing, &[], &Default::default(), list, |p, _| {
         panic!("{} in a missing directory", p.display())
     });
 }

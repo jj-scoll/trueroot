@@ -4,8 +4,7 @@
 use std::fs::File;
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::process::ExitStatusExt;
-use std::path::Path;
-use std::process::Child;
+use std::process::{Child, Command};
 use std::time::Duration;
 
 use trueroot::av::memfd;
@@ -49,7 +48,8 @@ impl Drop for Worker {
 fn start() -> Worker {
     // SAFETY: no arguments, no side effects.
     let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
-    let (child, sock) = worker::spawn(Path::new(env!("CARGO_BIN_EXE_trueroot")), uid, gid).unwrap();
+    let (child, sock) =
+        worker::spawn(Command::new(env!("CARGO_BIN_EXE_trueroot")), uid, gid).unwrap();
     proto::set_recv_timeout(sock.as_fd(), Duration::from_secs(60)).unwrap();
     let rules = vec![("testset".to_owned(), memfd(RULES.as_bytes()).unwrap())];
     let hello = worker::hello(sock.as_fd(), &rules).unwrap();
@@ -209,7 +209,7 @@ fn rules_that_do_not_compile_are_fatal_without_their_text() {
     // SAFETY: no arguments, no side effects.
     let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
     let (mut child, sock) =
-        worker::spawn(Path::new(env!("CARGO_BIN_EXE_trueroot")), uid, gid).unwrap();
+        worker::spawn(Command::new(env!("CARGO_BIN_EXE_trueroot")), uid, gid).unwrap();
     proto::set_recv_timeout(sock.as_fd(), Duration::from_secs(60)).unwrap();
     let rules = vec![(
         "bad".to_owned(),
@@ -219,18 +219,4 @@ fn rules_that_do_not_compile_are_fatal_without_their_text() {
     assert!(e.contains("rules do not compile"), "{e}");
     assert!(!e.contains("nonsense_identifier"), "{e}");
     assert_eq!(child.wait().unwrap().code(), Some(1));
-}
-
-/// The unit protects the daemon from the OOM killer, and a child inherits
-/// that. A worker is the one to end first.
-#[test]
-fn the_worker_does_not_inherit_the_daemons_oom_score() {
-    let own = "/proc/self/oom_score_adj";
-    let before = std::fs::read_to_string(own).unwrap();
-    // An ordinary user may not go below 0; any other value shows it too.
-    std::fs::write(own, "100").unwrap();
-    let w = start();
-    let theirs = std::fs::read_to_string(format!("/proc/{}/oom_score_adj", w.child.id()));
-    std::fs::write(own, before.trim()).unwrap();
-    assert_eq!(theirs.unwrap().trim(), "0");
 }

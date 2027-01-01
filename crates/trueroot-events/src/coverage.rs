@@ -373,6 +373,11 @@ pub struct Coverage {
     /// run finishes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub integrity: Option<IntegrityCoverage>,
+    /// Additive: a daemon before this one did not stop in order, so events from
+    /// before the crash can be missing; how many, nothing knows. Only in the
+    /// first report after it. Absent from older events and otherwise.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub after_crash: bool,
 }
 
 /// The daemon process's own resource use (`coverage.resources`), read when

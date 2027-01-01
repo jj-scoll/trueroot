@@ -10,11 +10,14 @@
 //! status file, or its pid is dead). Drop and scanner counters never affect
 //! the exit code, nor does an event store that is not open: that is shown
 //! only. Also 1 when the policy asked for last is not in force; one
-//! in force without some of its objects is a warning only. And 1 when the
+//! in force without some of its objects is a warning only, unless a directory
+//! did not answer. And 1 when the
 //! canary has not come back for [`UNPROVEN_MAX`] rounds in a row: losses can
 //! explain each of them without tamper, but nothing shows that execs are seen.
 //! And 1 when `status.json` is older than [`CURRENT_FOR_S`], or names work of
 //! the daemon that is stuck or directories that the catalogue got no answer from.
+//! That a daemon before this one crashed is shown only, and so is what a full
+//! queue lost ([`queue_loss`]).
 //!
 //! `--expect-tier` replaces the T2 in that rule: 0 at that tier or better.
 //! It also exits 1 until the daemon's first heartbeat.
@@ -28,8 +31,10 @@ use super::{EXIT_ERROR, EXIT_NOT_RUNNING, EXIT_PERMISSION, sanitize};
 use crate::canary::UNPROVEN_MAX;
 use crate::clock::{Clock, SystemClock};
 use crate::config::Config;
+use crate::coverage::AFTER_CRASH;
 use crate::kernel_fix::Verdict;
 use crate::probe::{self, Tier, TierDecision};
+use crate::queue_loss;
 use crate::status::{self, EcsStatus, SigmaStatus, Status};
 use crate::watchdog;
 
@@ -89,10 +94,16 @@ pub fn run(cfg: &Config, json: bool, expect_tier: Option<Tier>) -> u8 {
             }
         }
     } else {
-        print!(
-            "{}",
-            render(&st, &decision, age_ns, cfg.heartbeat_timeout_s)
-        );
+        let mut text = render(&st, &decision, age_ns, cfg.heartbeat_timeout_s);
+        let started =
+            watchdog::daemon_started_ns(&cfg.pid_path()).and_then(|ns| SystemClock.wall(ns));
+        // Last, so that it stands right above the next prompt.
+        if let Some(line) = queue_loss::status_line(st.pipeline.lost_at_queue(), started) {
+            let _ = writeln!(text, "{line}");
+        }
+        // One write: a reader like `head -1` can be gone before a second one,
+        // which would then panic.
+        print!("{text}");
     }
     // A hung daemon (pid alive, heartbeat older than the timeout) is not
     // healthy: it exits like a daemon below T2.
@@ -123,7 +134,9 @@ pub fn run(cfg: &Config, json: bool, expect_tier: Option<Tier>) -> u8 {
     let no_policy = st.policy.not_in_force();
     // `packaging/install.sh` leaves it out of its health gate: a user decides
     // whether their directories answer.
-    let catalogue_unanswered = !st.catalogue.unanswered.is_empty();
+    let unanswered = !st.catalogue.unanswered.is_empty()
+        || !st.policy.unanswered.is_empty()
+        || st.net.as_ref().is_some_and(|n| !n.unanswered.is_empty());
     u8::from(
         below
             || stale
@@ -133,7 +146,7 @@ pub fn run(cfg: &Config, json: bool, expect_tier: Option<Tier>) -> u8 {
             || scanner_unhealthy
             || canary_unproven
             || no_policy
-            || catalogue_unanswered,
+            || unanswered,
     )
 }
 
@@ -169,7 +182,11 @@ pub(crate) fn pid_alive(pid: u32, pid_path: &Path) -> bool {
     // SAFETY: signal 0 only checks that the process exists.
     let exists = unsafe { libc::kill(p, 0) } == 0
         || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM);
-    exists && (!pid_path.exists() || watchdog::daemon_alive(pid_path))
+    let named = || {
+        let record = fs::read_to_string(pid_path).unwrap_or_default();
+        record.split_whitespace().next() == Some(pid.to_string().as_str())
+    };
+    exists && (!pid_path.exists() || named() && watchdog::daemon_alive(pid_path))
 }
 
 /// `None` before the first heartbeat or when the boot clock is unreadable.
@@ -220,6 +237,9 @@ pub fn render(st: &Status, d: &TierDecision, age_ns: Option<u64>, timeout_s: u64
     for r in &d.reasons {
         let _ = writeln!(out, "reason: {}", sanitize(r));
     }
+    if st.after_crash {
+        let _ = writeln!(out, "after a crash: {AFTER_CRASH}");
+    }
     if let Some(k) = &st.kernel_check {
         let verdict = match k.verdict {
             Verdict::Fixed => "fixed",
@@ -260,6 +280,13 @@ pub fn render(st: &Status, d: &TierDecision, age_ns: Option<u64>, timeout_s: u64
         );
     } else if st.policy.last_error.is_some() {
         let _ = writeln!(out, "policy: warning: in force, but not all of it");
+    }
+    if !st.policy.unanswered.is_empty() {
+        let _ = writeln!(
+            out,
+            "policy: NOT COMPLETE: no answer from {} when the policy in force was loaded",
+            sanitize(&st.policy.unanswered.join(", "))
+        );
     }
     if let Some(e) = &st.enforcement {
         let line = match (e.configured, e.armed, e.reason.as_deref()) {
@@ -327,6 +354,14 @@ pub fn render(st: &Status, d: &TierDecision, age_ns: Option<u64>, timeout_s: u64
             n.user.unattributed,
             n.user.name_table_evicted
         );
+        if !n.unanswered.is_empty() {
+            let _ = writeln!(
+                out,
+                "resolvers: NOT READ: no answer from {}; in use as before: {}",
+                sanitize(&n.unanswered.join(", ")),
+                names(&n.resolvers)
+            );
+        }
     }
     let dr = &st.drops;
     let _ = writeln!(
@@ -385,11 +420,13 @@ pub fn render(st: &Status, d: &TierDecision, age_ns: Option<u64>, timeout_s: u64
         };
         let _ = writeln!(
             out,
-            "scanner: {state}, mode {}, strict {}, backlog {}, unscanned {}",
+            "scanner: {state}, mode {}, strict {}, backlog {}, unscanned {}, quarantine failed {}, unsettled {}",
             sanitize(&s.mode),
             sanitize(&s.strict),
             s.backlog,
-            s.unscanned.total()
+            s.unscanned.total(),
+            s.quarantine.failed,
+            s.quarantine.unsettled
         );
         if !s.rules_missing.is_empty() {
             let names: Vec<String> = s.rules_missing.iter().map(|n| sanitize(n)).collect();

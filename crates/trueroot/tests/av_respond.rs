@@ -387,7 +387,7 @@ fn order_is_deny_then_kill_then_quarantine() {
         KillOutcome {
             killed: vec![41, 42],
             remaining: vec![],
-            undecided: None,
+            ..none()
         },
     );
     // At the first kill: the entry exists (checked below through the fake's
@@ -459,6 +459,95 @@ fn a_holder_left_by_the_second_search_counts_failed_and_keeps_the_entry() {
     }
 }
 
+/// A search that did not settle, for which `unsettled` stands, is told from what
+/// is known to be wrong: the processes of any user can bring it about.
+/// It is no success: the entry stays, and the command exits with 70.
+#[test]
+fn a_search_that_did_not_settle_is_told_from_a_failure() {
+    let unsettled = |remaining: &[u32]| KillOutcome {
+        remaining: remaining.to_vec(),
+        undecided: Some("no time".into()),
+        unsettled: true,
+        ..none()
+    };
+    let maybe = || KillOutcome {
+        undecided: Some("4242 (why)".into()),
+        ..none()
+    };
+    // The first search, the second, and `failed` and `unsettled` of both.
+    for (first, second, want) in [
+        (none(), unsettled(&[]), (true, true)),
+        (maybe(), unsettled(&[]), (true, false)),
+        (none(), unsettled(&[4242]), (true, false)),
+        (unsettled(&[]), maybe(), (true, false)),
+        (unsettled(&[]), none(), (false, false)),
+    ] {
+        let mut e = env();
+        let f = File::open(&e.file).unwrap();
+        let log = RefCell::new(vec![]);
+        let o = run_kills(&mut e, &f, false, &log, vec![first, second]);
+        assert_eq!(o.action, Action::Quarantined);
+        assert_eq!((o.failed, o.unsettled), want, "{o:?}");
+        assert_eq!(e.deny.contains(e.key), o.failed, "{o:?}");
+        let error = o.quarantine_error.as_deref();
+        assert_eq!(
+            error.is_some_and(|e| e.ends_with("no time")),
+            o.failed && error != Some("4242 (why)")
+        );
+    }
+    // A step that failed is one, whatever the searches say.
+    let both = || vec![unsettled(&[]), unsettled(&[])];
+    let log = RefCell::new(vec![]);
+    let mut e = env();
+    e.deny.fail_insert = true;
+    let f = File::open(&e.file).unwrap();
+    let o = run_kills(&mut e, &f, false, &log, both());
+    let error = o.quarantine_error.as_deref().unwrap();
+    assert!(error.starts_with("deny entry: ") && error.contains("no time"));
+    assert_eq!((o.failed, o.unsettled), (true, false), "{o:?}");
+    let mut e = env_with_cap(1);
+    let f = File::open(&e.file).unwrap();
+    let o = run_kills(&mut e, &f, false, &log, both());
+    assert_eq!(o.action, Action::QuarantineFailed);
+    assert_eq!((o.failed, o.unsettled), (true, false), "{o:?}");
+}
+
+/// What the first search knew stands when the second had no time to look: it is
+/// a failure, and nobody saw the signalled process end.
+#[test]
+fn what_the_first_search_knew_stands_when_the_second_did_not_settle() {
+    let unsettled = || KillOutcome {
+        undecided: Some("no time".into()),
+        unsettled: true,
+        ..none()
+    };
+    let left = KillOutcome {
+        remaining: vec![42],
+        ..none()
+    };
+    let signalled = KillOutcome {
+        remaining: vec![42],
+        signalled: vec![42],
+        ..none()
+    };
+    let named = KillOutcome {
+        undecided: Some("42 (why)".into()),
+        ..none()
+    };
+    for (first, holders) in [(left, 1), (signalled, 1), (named, 0)] {
+        let mut e = env();
+        let f = File::open(&e.file).unwrap();
+        let log = RefCell::new(vec![]);
+        let o = run_kills(&mut e, &f, false, &log, vec![first, unsettled()]);
+        assert_eq!((o.failed, o.unsettled), (true, false), "{o:?}");
+        assert_eq!(o.holders_remaining, holders, "{o:?}");
+        assert!(o.killed_pids.is_empty(), "{o:?}");
+        let error = o.quarantine_error.as_deref().unwrap_or_default();
+        assert_eq!(error.contains("42 (why)"), holders == 0, "{o:?}");
+        assert!(e.deny.contains(e.key), "{o:?}");
+    }
+}
+
 /// What the first search left has ended by the second: nothing holds the file.
 #[test]
 fn a_holder_that_ended_by_the_second_search_is_no_failure() {
@@ -474,6 +563,36 @@ fn a_holder_that_ended_by_the_second_search_is_no_failure() {
     assert_eq!((o.failed, o.holders_remaining), (false, 0), "{o:?}");
     assert_eq!(o.quarantine_error, None);
     assert!(e.deny.is_empty());
+}
+
+/// A signalled process that had not ended by the end of the first search is
+/// named, whatever the second one finds. One that was never signalled is not
+/// named as killed.
+#[test]
+fn a_signalled_process_that_ends_between_the_searches_is_named() {
+    let left = |pids: &[u32]| KillOutcome {
+        remaining: pids.to_vec(),
+        signalled: vec![42],
+        ..none()
+    };
+    let ended = KillOutcome {
+        killed: vec![42],
+        ..none()
+    };
+    for (second, killed, remaining) in [
+        (none(), &[42][..], 0),
+        (ended, &[42], 0),
+        (left(&[42]), &[], 1),
+    ] {
+        let mut e = env();
+        let f = File::open(&e.file).unwrap();
+        let log = RefCell::new(vec![]);
+        let o = run_kills(&mut e, &f, false, &log, vec![left(&[42, 43]), second]);
+        assert_eq!(
+            (&o.killed_pids[..], o.holders_remaining),
+            (killed, remaining)
+        );
+    }
 }
 
 /// A deny map that says whether the entry existed when the kill ran.
@@ -656,7 +775,7 @@ fn surviving_holder_counts_failed_and_keeps_the_entry() {
         KillOutcome {
             killed: vec![],
             remaining: vec![4242],
-            undecided: None,
+            ..none()
         },
     );
     assert_eq!(o.action, Action::Quarantined);
@@ -766,7 +885,7 @@ fn surviving_holder_entry_cookie_is_refreshed() {
         KillOutcome {
             killed: vec![],
             remaining: vec![4242],
-            undecided: None,
+            ..none()
         },
     );
     assert_eq!((o.action, o.failed), (Action::Quarantined, true));

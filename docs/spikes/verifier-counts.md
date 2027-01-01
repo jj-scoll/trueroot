@@ -572,6 +572,23 @@ value without this change; "after" is from local VM runs on
 `bpf`, `task_kill`, `move_mount` and the largest program of each kernel are
 unchanged.
 
+## Resource limits and file signals
+
+`task_setrlimit` is new. `file_send_sigiotask` asks, as `task_kill` does,
+whether the target is a process that the daemon started, and counts repeats
+from outside the guarded lineages as one.
+VM runs on 2026-12-30, one daemon start each; "before" is the table above, of
+2026-12-24:
+
+| hook | fedora 7.2 | alma9 5.14 | debian12 6.1 | ubuntu2404 6.8 |
+|---|---:|---:|---:|---:|
+| `task_setrlimit` | 4,550 | 4,576 | 31,787 | 4,576 |
+| `file_send_sigiotask` | 8,487 -> 8,854 | 8,538 -> 8,895 | 15,884 -> 63,866 | 4,597 -> 8,895 |
+| `cgroup_attach_task` | 8,477 -> 9,604 | 8,759 -> 9,986 | 18,575 -> 37,221 | 8,759 -> 9,986 |
+
+debian13 takes what alma9 takes and al2023 what debian12 takes. ubuntu2604: 4,550,
+8,854 and 10,476.
+
 ## Learned names per network namespace
 
 The egress walk looks each name up twice, once for the caller's network
@@ -640,3 +657,35 @@ debian13 has the counts of alma9, and its recovery 201,087 -> 202,105; al2023
 has the counts of debian12. On ubuntu2404 (6.8) the new program takes 199,603
 and the recovery 157,435 -> 214,350. The largest program of each kernel is
 unchanged: `file_open` on debian12 and al2023, the launch guard elsewhere.
+
+Later that day the program got a record to send, of the tags it gave, and the
+programs that record the exec decide whether to wake the daemon for it. The same
+code without the record and with it, one daemon start each, in VMs on an AWS
+machine. The first numbers are not those above: the code had changed in between.
+
+| hook | fedora 7.2 | ubuntu2604 7.0 | alma9 5.14 | debian12 6.1 | ubuntu2404 6.8 |
+|---|---:|---:|---:|---:|---:|
+| `bprm_committed_creds` | 155,085 -> 147,468 | 192,255 -> 196,099 | 191,205 -> 195,058 | 273,775 -> 275,586 | 219,253 -> 199,489 |
+| `sched_process_exec` | 161,645 -> 161,627 | 203,272 -> 203,254 | 202,092 -> 202,065 | 166,954 -> 165,703 | 214,359 -> 214,332 |
+| its recovery | 162,331 -> 162,342 | 204,227 -> 204,238 | not loaded | not loaded | 201,402 -> 201,365 |
+
+al2023 has the counts of debian12. debian13 has those of alma9 for the first
+hook. No other program changed.
+
+The program that records the end of a process then got to wake the daemon if
+nothing recorded the process's last exec. One daemon start each on the same
+machine, before and after; no other program changed.
+
+| hook | fedora 7.2 | ubuntu2604 7.0 | alma9 5.14, debian13 6.12 | debian12, al2023 6.1 | ubuntu2404 6.8 |
+|---|---:|---:|---:|---:|---:|
+| `sched_process_exit` | 2,497 -> 2,527 | 3,123 -> 3,153 | 2,522 -> 2,552 | 3,609 -> 3,743 | 1,551 -> 1,581 |
+
+`ORPHAN_OF` has no origin, so an exec that gives this tag alone then got no
+early record any more, and no forced wake-up for one. Local VM runs, one daemon
+start each, before and after:
+
+| hook | fedora 7.2 | debian12 6.1 | ubuntu2404 6.8 |
+|---|---:|---:|---:|
+| `bprm_committed_creds` | 147,468 -> 147,470 | 275,586 -> 275,590 | 199,489 -> 199,491 |
+| `sched_process_exec` | 161,627 -> 161,631 | 165,703 -> 165,755 | 214,332 -> 214,336 |
+| its recovery | 162,342 -> 162,346 | not loaded | 201,365 -> 201,369 |

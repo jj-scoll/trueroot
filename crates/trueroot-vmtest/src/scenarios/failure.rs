@@ -2,8 +2,10 @@
 //! task proves. An OOM-killed daemon, root removing the link pins, and a
 //! full store disk.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::fs;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -12,23 +14,44 @@ use std::thread::{self, JoinHandle, sleep};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
-use jiff::{ToSpan, civil::Date};
+use jiff::{Timestamp, ToSpan, civil::Date};
+use trueroot::coverage::AFTER_CRASH;
 use trueroot::heartbeat;
 use trueroot::loader::pinned_link_id;
-use trueroot_events::{CoverageStatus, Tamper};
+use trueroot_events::{CoverageStatus, Event, Tamper};
 
 use super::Scenario;
 use super::coverage::{coverage, is_coverage};
 use super::ecs::{Owner, beating, status_cli, wait_status_where};
 use super::loader::{NO_DROP_WINDOW, READY, entries, fresh, links_dir, print_log, settle};
 use super::policy::{agent_opens_canary, begin, end, remove_dir, rule_id};
-use crate::ctx::{CONFIG_PATH, Ctx, TRUEROOT_BIN, write_file};
+use crate::ctx::{CONFIG_PATH, Ctx, DAEMON_ARGS, TRUEROOT_BIN, write_file};
 
 pub const SCENARIOS: &[Scenario] = &[
     Scenario {
         name: "agent_oom_same_as_crash",
         distros: &[],
         run: agent_oom_same_as_crash,
+    },
+    Scenario {
+        name: "start_memory_stays_bounded",
+        distros: &[],
+        run: start_memory_stays_bounded,
+    },
+    Scenario {
+        name: "program_stays_in_memory",
+        distros: &[],
+        run: program_stays_in_memory,
+    },
+    Scenario {
+        name: "kill_at_the_cap_comes_at_once",
+        distros: &[],
+        run: kill_at_the_cap_comes_at_once,
+    },
+    Scenario {
+        name: "crash_is_said_by_the_next_daemon",
+        distros: &[],
+        run: crash_is_said_by_the_next_daemon,
     },
     Scenario {
         name: "crash_loop_backs_off",
@@ -71,6 +94,8 @@ pub const SCENARIOS: &[Scenario] = &[
         run: explain_names_a_store_full_before_the_alert,
     },
 ];
+
+const PID_FILE: &str = "/run/trueroot/trueroot.pid";
 
 /// A coverage event must appear this soon after its cause.
 const WITHIN: Duration = Duration::from_secs(10);
@@ -183,6 +208,15 @@ impl Unit {
         )
         .unwrap_or_else(|e| format!("(journal unavailable: {e:#})"))
     }
+
+    /// All that the last start of the unit has logged.
+    fn this_start(&self) -> Result<String> {
+        let id = self.property("InvocationID")?;
+        ensure!(!id.is_empty(), "{} has no InvocationID", self.0);
+        run("journalctl", &["--sync"])?;
+        let of = format!("_SYSTEMD_INVOCATION_ID={id}");
+        run("journalctl", &[&of, "--no-pager", "-o", "cat"])
+    }
 }
 
 impl Drop for Unit {
@@ -259,16 +293,20 @@ impl fmt::Display for Usage {
 /// `--test-alloc-balloon`; the cgroup's OOM killer ends it, and every
 /// program must stay attached, as after `kill -9` (`links_survive_sigkill`).
 /// The balloon must be what ends it, so the start has to stay clear of the
-/// cap: with transparent huge pages (the default on alma9 and debian13) a
-/// start can need more than 128M, and a 128M unit was at times OOM-killed
-/// while loading, before any status.
+/// cap: with the transparent huge pages of alma9 and debian13 that of rc.5
+/// peaked at up to 196 MiB, and a 128M unit was at times OOM-killed while
+/// loading, before any status.
 ///
-/// The test reads the program file before the start. A file's pages count
-/// towards the unit that brings them into memory, and after a fresh boot that
-/// would be this one. The kill then at times came later than `OOM_WITHIN`.
-/// Read by the test first, they are not the unit's, and the kill comes when
-/// the balloon reaches the cap. What is tested here is what a kill leaves
-/// attached, not how long one takes to come.
+/// The test reads the program file before the start. Otherwise the kernel could
+/// spend a minute evicting and re-reading the program's own pages before it
+/// kills, as it did before the daemon locked them and as it can where the lock
+/// is refused (`kill_at_the_cap_comes_at_once`). They belong to the unit when
+/// its start is what brings them in, as in a fresh alma9 VM, and at the cap
+/// they are what is left to evict. Measured there: the kill up to 64 s after
+/// the daemon was ready, millions of pages re-read, and the daemon hardly
+/// moving meanwhile. Read by the test first, they are not the unit's, and the
+/// kill comes when the balloon reaches the cap. What is tested here is what a kill leaves attached, not how long one
+/// takes to come.
 fn agent_oom_same_as_crash(ctx: &Ctx) -> Result<()> {
     fresh()?;
     let _panic = PanicOnOom::confine()?;
@@ -369,6 +407,16 @@ fn agent_oom_same_as_crash(ctx: &Ctx) -> Result<()> {
         "unit Result {result:?}, want oom-kill\n{}",
         unit.journal()
     );
+    let journal = unit.this_start()?;
+    let balloon = journal
+        .lines()
+        .find(|l| l.contains(BALLOON_BEGINS))
+        .with_context(|| format!("killed before the balloon began\n{journal}"))?;
+    println!("{balloon}");
+    ensure!(
+        balloon.contains(" max 0,"),
+        "the start reached the cap without the balloon: {balloon}"
+    );
     ensure!(
         min == before,
         "trueroot program count fell from {before} to {min} after the OOM kill"
@@ -420,10 +468,15 @@ pub(super) struct ShippedUnit {
 impl ShippedUnit {
     /// After [`Ctx::prepare_daemon`].
     pub(super) fn start() -> Result<Self> {
+        Self::start_as(SHIPPED_UNIT)
+    }
+
+    /// With the text `unit` instead of the shipped one.
+    fn start_as(unit: &str) -> Result<Self> {
         Unit::clear(SHIPPED_AS);
         let path = Path::new(SHIPPED_FILE);
         let file = UnitFile(path);
-        write_file(path, SHIPPED_UNIT)?;
+        write_file(path, unit)?;
         run("systemctl", &["daemon-reload"])?;
         let unit = Unit(SHIPPED_AS);
         run("systemctl", &["start", SHIPPED_AS])?;
@@ -506,6 +559,554 @@ fn crash_loop_backs_off(_ctx: &Ctx) -> Result<()> {
     drop(unit);
     drop(file);
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// start_memory_stays_bounded
+
+/// The most that the unit may take for a start, with what the kernel charges to
+/// it. Without huge pages a start takes 88 to 91 MiB on debian13 and up to 127 on
+/// ubuntu2604, the highest. With them rc.5 took at least 159 on each of four
+/// systems: each thread got some for its stack and for an allocator arena of its
+/// own, and kept them.
+const START_PEAK_MIB: u64 = 140;
+/// The peak came in the first moments after the first status.
+const START_SETTLED: Duration = Duration::from_secs(5);
+const HUGE_PAGES: &str = "/sys/kernel/mm/transparent_hugepage/enabled";
+
+/// Huge pages for every process, as on debian13, until dropped.
+struct HugePages(String);
+
+impl HugePages {
+    fn always() -> Result<Self> {
+        let modes = fs::read_to_string(HUGE_PAGES).context(HUGE_PAGES)?;
+        let was = modes
+            .split(['[', ']'])
+            .nth(1)
+            .with_context(|| format!("{HUGE_PAGES}: {modes:?}"))?;
+        fs::write(HUGE_PAGES, "always").context(HUGE_PAGES)?;
+        Ok(Self(was.to_owned()))
+    }
+}
+
+impl Drop for HugePages {
+    fn drop(&mut self) {
+        let _ = fs::write(HUGE_PAGES, &self.0);
+    }
+}
+
+/// A file of the unit's cgroup, while the unit runs.
+fn cgroup_file(unit: &Unit, name: &str) -> Result<String> {
+    let path = format!("/sys/fs/cgroup{}/{name}", unit.property("ControlGroup")?);
+    fs::read_to_string(&path).with_context(|| format!("reading {path}"))
+}
+
+/// The daemon in the shipped unit, on a system that gives huge pages to every
+/// process: its start stays below [`START_PEAK_MIB`].
+fn start_memory_stays_bounded(ctx: &Ctx) -> Result<()> {
+    fresh()?;
+    let _huge = HugePages::always()?;
+    ctx.prepare_daemon("");
+    // The first to read a file pays for its page cache: 32 MiB of the start on alma9.
+    fs::read(TRUEROOT_BIN).context(TRUEROOT_BIN)?;
+    let unit = ShippedUnit::start()?;
+    let pid = unit.pid()?;
+    ctx.wait_status(pid, READY)
+        .with_context(|| unit.journal())?;
+    sleep(START_SETTLED);
+    let mib =
+        |file| -> Result<u64> { Ok(cgroup_file(&unit.unit, file)?.trim().parse::<u64>()? >> 20) };
+    let (peak, now) = (mib("memory.peak")?, mib("memory.current")?);
+    println!("memory of the unit: {peak} MiB at the peak of the start, {now} MiB now");
+    ensure!(
+        peak <= START_PEAK_MIB,
+        "the start took {peak} MiB, limit {START_PEAK_MIB} MiB"
+    );
+    drop(unit);
+    fresh()
+}
+
+// ---------------------------------------------------------------------------
+// program_stays_in_memory
+
+/// What the daemon logs when the kernel refuses the lock.
+const NOT_LOCKED: &str = "the program is not locked in memory";
+/// What it logs at the end of the load.
+const ATTACHED: &str = "hooks attached";
+
+/// `key` of `/proc/<of>`, in KiB.
+fn proc_kib(of: &str, key: &str) -> Result<u64> {
+    let path = format!("/proc/{of}");
+    fs::read_to_string(&path)
+        .with_context(|| format!("reading {path}"))?
+        .lines()
+        .find_map(|l| l.strip_prefix(key)?.strip_prefix(':'))
+        .and_then(|v| v.split_whitespace().next()?.parse().ok())
+        .with_context(|| format!("no {key} in {path}"))
+}
+
+fn locked_kib(pid: u32) -> Result<u64> {
+    proc_kib(&format!("{pid}/status"), "VmLck")
+}
+
+/// KiB of the program file that `pid` has mapped and never could write, its code
+/// and constants: how much of that is locked, and all of it.
+fn program_kib(pid: u32) -> Result<(u64, u64)> {
+    let exe = fs::read_link(format!("/proc/{pid}/exe"))?;
+    let exe = exe.to_str().context("the program's path")?;
+    let (mut locked, mut all) = (0, 0);
+    let (mut ours, mut size) = (false, 0);
+    for l in fs::read_to_string(format!("/proc/{pid}/smaps"))?.lines() {
+        let mut fields = l.split_whitespace();
+        match fields.next() {
+            Some("Size:") => size = fields.next().context("a size")?.parse()?,
+            // `ac`: it could be written until the program had relocated it.
+            Some("VmFlags:") if ours && !l.contains(" ac") => {
+                all += size;
+                if l.contains(" lo") {
+                    locked += size;
+                }
+            }
+            Some(range) if !range.ends_with(':') => {
+                ours = l.ends_with(exe) && fields.next().is_some_and(|p| p.starts_with("r-"));
+            }
+            _ => {}
+        }
+    }
+    Ok((locked, all))
+}
+
+/// The daemon in the shipped unit has the program file, as far as it cannot
+/// write it, locked in memory, and nothing else; its scan workers, which run
+/// the same file, lock nothing. The file can be replaced meanwhile, as an
+/// upgrade does: the daemon goes on, the next one locks the new file, and
+/// nothing of the old one stays locked. Where the kernel refuses the lock the
+/// daemon starts all the same, and says so in one line.
+fn program_stays_in_memory(ctx: &Ctx) -> Result<()> {
+    fresh()?;
+    let before = proc_kib("meminfo", "Mlocked")?;
+    ctx.prepare_daemon("av_enabled = true\n");
+    let unit = ShippedUnit::start()?;
+    let ready = |unit: &ShippedUnit| -> Result<u32> {
+        let pid = unit.pid()?;
+        ctx.wait_status(pid, READY)
+            .with_context(|| unit.journal())?;
+        Ok(pid)
+    };
+    let is_locked = |unit: &ShippedUnit, pid: u32, what: &str| -> Result<()> {
+        let (locked, (of_it, all)) = (locked_kib(pid)?, program_kib(pid)?);
+        println!("{what}: {locked} KiB locked; the program: {of_it} of {all} KiB");
+        ensure!(
+            all > 0 && of_it == all && locked == all,
+            "{what}: {locked} KiB locked, {of_it} of them the program's, want its {all}\n{}",
+            unit.journal()
+        );
+        ensure!(
+            !unit.unit.this_start()?.contains(NOT_LOCKED),
+            "{what}: the daemon says that it did not lock\n{}",
+            unit.journal()
+        );
+        Ok(())
+    };
+    let pid = ready(&unit)?;
+    is_locked(&unit, pid, "started")?;
+    let deadline = Instant::now() + READY;
+    let workers = loop {
+        let mut pids = Vec::new();
+        for p in cgroup_file(&unit.unit, "cgroup.procs")?.lines() {
+            pids.push(p.parse::<u32>()?);
+        }
+        pids.retain(|p| *p != pid);
+        if !pids.is_empty() {
+            break pids;
+        }
+        ensure!(Instant::now() < deadline, "no scan worker");
+        sleep(Duration::from_millis(100));
+    };
+    for w in &workers {
+        let locked = locked_kib(*w)?;
+        ensure!(locked == 0, "worker {w} has {locked} KiB locked");
+    }
+    println!("{} other processes of the unit lock nothing", workers.len());
+
+    // The name comes back at the end: in the NixOS VM it is a link into the store.
+    let (new, old) = (format!("{TRUEROOT_BIN}.new"), format!("{TRUEROOT_BIN}.old"));
+    let _ = fs::remove_file(&old);
+    fs::hard_link(TRUEROOT_BIN, &old).with_context(|| format!("writing {old}"))?;
+    fs::copy(TRUEROOT_BIN, &new).with_context(|| format!("writing {new}"))?;
+    fs::rename(&new, TRUEROOT_BIN).with_context(|| format!("replacing {TRUEROOT_BIN}"))?;
+    sleep(heartbeat::INTERVAL * 3);
+    let beat = ctx.status_json()?["heartbeat_ns"].as_u64();
+    sleep(heartbeat::INTERVAL * 3);
+    ensure!(
+        alive(pid) && ctx.status_json()?["heartbeat_ns"].as_u64() > beat,
+        "the daemon does not go on after its file was replaced\n{}",
+        unit.journal()
+    );
+    run("systemctl", &["restart", SHIPPED_AS])?;
+    let next = ready(&unit)?;
+    ensure!(next != pid, "no new daemon");
+    is_locked(&unit, next, "file replaced, restarted")?;
+    drop(unit);
+    let after = proc_kib("meminfo", "Mlocked")?;
+    println!("locked on the whole host: {before} KiB before, {after} KiB after");
+    ensure!(
+        after <= before + 1024,
+        "{after} KiB stay locked without a daemon, {before} before"
+    );
+
+    let refusing = SHIPPED_UNIT.replacen(
+        "[Service]\n",
+        "[Service]\nSystemCallFilter=~mlock2\nSystemCallErrorNumber=EPERM\n",
+        1,
+    );
+    let unit = ShippedUnit::start_as(&refusing)?;
+    let pid = ready(&unit)?;
+    let locked = locked_kib(pid)?;
+    let journal = unit.unit.this_start()?;
+    let said: Vec<&str> = journal.lines().filter(|l| l.contains(NOT_LOCKED)).collect();
+    println!("refused: {locked} KiB locked, {said:?}");
+    ensure!(
+        locked == 0 && said.len() == 1,
+        "refused: {locked} KiB locked, and said {} times, want 0 and once\n{journal}",
+        said.len()
+    );
+    ensure!(
+        journal.find(NOT_LOCKED) < journal.find(ATTACHED),
+        "the lock comes only after the load\n{journal}"
+    );
+    drop(unit);
+    fs::rename(&old, TRUEROOT_BIN).with_context(|| format!("putting {TRUEROOT_BIN} back"))?;
+    fresh()
+}
+
+// ---------------------------------------------------------------------------
+// kill_at_the_cap_comes_at_once
+
+const CAP_ROUNDS: u32 = 3;
+/// From the first look at which the unit was at its cap to the kill. Without
+/// the lock up to 41 s on alma9 and 6 s on ubuntu2604.
+const KILL_WITHIN: Duration = Duration::from_secs(2);
+/// What starts this long before the kill has to be in the ECS file. A crash
+/// loses what the daemon had read last.
+const WRITTEN_WITHIN: Duration = Duration::from_secs(1);
+
+/// The daemon takes memory up to the cap of the shipped unit, and the page cache
+/// did not have the program when it started. The kernel then has to end it at
+/// once. Without the lock it first takes the pages of the program from the
+/// daemon, which reads them back again and again: it stood still, on alma9 for
+/// longer than `heartbeat_timeout_s`, and processes that started meanwhile were
+/// in no event.
+///
+/// The watchdog's timer is off. A pass of it ends the standstill, as it runs
+/// the same file in another cgroup, and would hide it here.
+///
+/// The unit gets no swap here. Where the host has some (fedora), the kernel
+/// first fills that with the balloon, for 10 s, and the daemon goes on.
+fn kill_at_the_cap_comes_at_once(ctx: &Ctx) -> Result<()> {
+    fresh()?;
+    let _panic = PanicOnOom::confine()?;
+    let exec = SHIPPED_UNIT
+        .lines()
+        .find(|l| l.starts_with("ExecStart="))
+        .context("the shipped unit has no ExecStart=")?;
+    // In both, for the reload below gives the running unit the limits of the text
+    // that is there then.
+    let shipped = SHIPPED_UNIT.replace(exec, &format!("{exec}\nMemorySwapMax=0"));
+    let balloon = shipped.replace(exec, &format!("{exec} --test-alloc-balloon"));
+    let program = fs::metadata(TRUEROOT_BIN)?.len();
+    let mut wrong = Vec::new();
+    for round in 1..=CAP_ROUNDS {
+        ctx.prepare_daemon("");
+        run("sync", &[])?;
+        fs::write("/proc/sys/vm/drop_caches", "3").context("dropping the page cache")?;
+        let unit = ShippedUnit::start_as(&balloon)?;
+        let pid = unit.pid()?;
+        // The next daemon has no balloon.
+        write_file(Path::new(SHIPPED_FILE), &shipped)?;
+        run("systemctl", &["daemon-reload"])?;
+        ctx.wait_status(pid, READY)
+            .with_context(|| unit.journal())?;
+        let ready = Instant::now();
+        let cgroup = Path::new("/sys/fs/cgroup")
+            .join(unit.unit.property("ControlGroup")?.trim_start_matches('/'));
+        if let Ok(swap) = fs::read_to_string(cgroup.join("memory.swap.max")) {
+            ensure!(
+                swap.trim() == "0",
+                "round {round}: the unit may swap: {swap}"
+            );
+        }
+        let mut last = Usage::read(&cgroup, pid).with_context(|| unit.journal())?;
+        let held = Usage::value(&last.stat, "file")?;
+        // The start uses about half of the program: 19 of 39 MB. Where the page
+        // cache had it before, it is not the unit's, and nothing is tested.
+        ensure!(
+            held > program / 4 && Usage::value(&last.events, "max")? == 0,
+            "round {round}: the set-up does not hold: the program has {program} bytes, and \
+             the unit when ready: {last}"
+        );
+        let (mut capped, mut started) = (None, Vec::new());
+        while alive(pid) {
+            ensure!(
+                ready.elapsed() < OOM_WITHIN,
+                "round {round}: no kill within {OOM_WITHIN:?}: {last}"
+            );
+            if let Ok(now) = Usage::read(&cgroup, pid) {
+                if Usage::value(&now.events, "max")? > 0 {
+                    capped.get_or_insert_with(Instant::now);
+                }
+                last = now;
+            }
+            let at = Instant::now();
+            let mut child = Command::new("true").spawn().context("running true")?;
+            started.push((child.id(), at));
+            child.wait()?;
+            sleep(Duration::from_millis(20));
+        }
+        let gone = Instant::now();
+        // A daemon that ended in another way says nothing about the cap.
+        let killed = format!("Memory cgroup out of memory: Killed process {pid} ");
+        ensure!(
+            run("dmesg", &[])?.contains(&killed),
+            "round {round}: the kernel did not end daemon {pid} at its cap: {last}\n{}",
+            unit.journal()
+        );
+        let took = capped.map_or(Duration::ZERO, |at| gone - at);
+        let next = loop {
+            match unit.pid() {
+                Ok(next) if next != pid => break next,
+                _ => ensure!(gone.elapsed() < READY, "round {round}: no next daemon"),
+            }
+            sleep(Duration::from_millis(50));
+        };
+        ctx.wait_status(next, READY)
+            .with_context(|| unit.journal())?;
+        let seen: HashSet<u32> = ctx
+            .events_matching(|e| e.event.action == "exec")
+            .iter()
+            .filter_map(|e| e.process.as_ref().map(|p| p.pid))
+            .collect();
+        started.retain(|(_, at)| gone - *at > WRITTEN_WITHIN);
+        let missing = started.iter().filter(|(p, _)| !seen.contains(p)).count();
+        println!(
+            "round {round}: {took:.1?} from the cap to the kill; {missing} of {} processes \
+             missing; last look: {last}",
+            started.len()
+        );
+        ensure!(!started.is_empty(), "round {round}: no process started");
+        if took > KILL_WITHIN || missing > 0 {
+            wrong.push(format!("round {round}: {took:.1?}, {missing} missing"));
+        }
+    }
+    ensure!(
+        wrong.is_empty(),
+        "at the cap the kill has to come within {KILL_WITHIN:?}, with every process in the \
+         ECS file that started more than {WRITTEN_WITHIN:?} before it: {}",
+        wrong.join("; ")
+    );
+    fresh()
+}
+
+// ---------------------------------------------------------------------------
+// crash_is_said_by_the_next_daemon
+
+/// The daemon in the shipped unit, killed: `trueroot status` and the first
+/// coverage event of the next one, and only that event, say so. When that one
+/// is stopped in order while it starts, the one after it does. After an
+/// ordinary stop, a restart and the first start nothing does, and the exit code
+/// of `trueroot status` is the same each time.
+fn crash_is_said_by_the_next_daemon(ctx: &Ctx) -> Result<()> {
+    fresh()?;
+    ctx.prepare_daemon("coverage_interval_s = 1\n");
+    let unit = ShippedUnit::start()?;
+    let mut pid = unit.pid()?;
+    let code = said_after_start(ctx, &unit, pid, "first start", Timestamp::UNIX_EPOCH, false)?;
+    // "starting": until the next daemon has written its pid file.
+    let steps: [(&str, &[&str], bool); 10] = [
+        ("restart", &["restart"], false),
+        (
+            "restart in a start",
+            &["restart", "starting", "restart"],
+            false,
+        ),
+        ("kill", &["kill"], true),
+        ("kill after a kill", &["kill"], true),
+        ("restart after a kill", &["restart"], false),
+        ("stop, then start", &["stop", "start"], false),
+        (
+            "kill, restart in the start",
+            &["kill", "starting", "restart"],
+            true,
+        ),
+        (
+            "kill, stop in the start",
+            &["kill", "starting", "stop", "start"],
+            true,
+        ),
+        (
+            "two kills, two restarts, each in the start",
+            &[
+                "kill", "starting", "kill", "starting", "restart", "starting", "restart",
+            ],
+            true,
+        ),
+        ("restart after those", &["restart"], false),
+    ];
+    for (how, commands, crashed) in steps {
+        let mut since = Timestamp::now();
+        let mut starting = false;
+        for c in commands {
+            match *c {
+                "kill" => {
+                    // Not `systemctl kill`: Ubuntu 24.04's fails on the workers.
+                    // SAFETY: kill(2) has no memory arguments.
+                    let rc = unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+                    ensure!(rc == 0, "{how}: {}", std::io::Error::last_os_error());
+                }
+                "starting" => pid = next_daemon(&unit, pid, how, true)?,
+                _ => drop(run("systemctl", &[c, SHIPPED_AS])?),
+            }
+            if starting {
+                let n = ctx
+                    .events_matching(|e| is_coverage(e) && e.timestamp >= since)
+                    .len();
+                ensure!(n == 0, "{how}: {c} came after {n} coverage events");
+            }
+            starting = *c == "starting";
+            if starting || *c == "kill" {
+                // After a kill the unit waits for a second.
+                since = Timestamp::now();
+            }
+        }
+        pid = next_daemon(&unit, pid, how, false)?;
+        let now = said_after_start(ctx, &unit, pid, how, since, crashed)?;
+        ensure!(
+            now == code,
+            "{how}: trueroot status exits {now:?}, before {code:?}"
+        );
+    }
+    drop(unit);
+    fresh()?;
+    stop_as_soon_as_the_pid_file_is_there()?;
+    fresh()
+}
+
+/// It is an ordinary stop: the daemon takes its pid file away again. It is held
+/// at every system call until then, so the signal comes before anything else.
+fn stop_as_soon_as_the_pid_file_is_there() -> Result<()> {
+    fn trace(request: impl Into<i64>, pid: i32) -> std::io::Result<()> {
+        // SAFETY: the requests used here have no memory arguments.
+        let rc =
+            unsafe { libc::syscall(libc::SYS_ptrace, request.into(), i64::from(pid), 0i64, 0i64) };
+        if rc == -1 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    let to_the_pid_file = |pid: i32| -> Result<()> {
+        loop {
+            let mut status = 0;
+            // SAFETY: `status` is valid for the call.
+            let got = unsafe { libc::waitpid(pid, &mut status, 0) };
+            ensure!(
+                got == pid && libc::WIFSTOPPED(status),
+                "no pid file: waitpid {got}, status {status:#x}"
+            );
+            if Path::new(PID_FILE).exists() {
+                break;
+            }
+            trace(libc::PTRACE_SYSCALL, pid)?;
+        }
+        // SAFETY: kill(2) has no memory arguments.
+        ensure!(unsafe { libc::kill(pid, libc::SIGTERM) } == 0, "SIGTERM");
+        Ok(trace(libc::PTRACE_DETACH, pid)?)
+    };
+    let mut daemon = Command::new(TRUEROOT_BIN);
+    daemon.args(DAEMON_ARGS).stdin(Stdio::null());
+    // SAFETY: one system call between fork and exec.
+    unsafe { daemon.pre_exec(|| trace(libc::PTRACE_TRACEME, 0)) };
+    let mut daemon = daemon.spawn()?;
+    let stopped = to_the_pid_file(daemon.id() as i32);
+    if stopped.is_err() {
+        daemon.kill()?;
+    }
+    let end = daemon.wait()?;
+    stopped?;
+    let left = Path::new(PID_FILE).exists();
+    println!("SIGTERM with the pid file: {end}, pid file left: {left}");
+    ensure!(
+        end.success() && !left,
+        "SIGTERM right after the pid file is no ordinary stop: {end}, pid file left: {left}"
+    );
+    Ok(())
+}
+
+/// The unit's main process, once it is not `old` any more and, if `named`, once
+/// the pid file names it.
+fn next_daemon(unit: &ShippedUnit, old: u32, how: &str, named: bool) -> Result<u32> {
+    let deadline = Instant::now() + READY;
+    loop {
+        if let Ok(pid) = unit.pid()
+            && pid != old
+            && (!named
+                || fs::read_to_string(PID_FILE)
+                    .is_ok_and(|s| s.split(' ').next() == Some(&pid.to_string())))
+        {
+            return Ok(pid);
+        }
+        ensure!(Instant::now() < deadline, "{how}: no new daemon");
+        sleep(Duration::from_millis(10));
+    }
+}
+
+/// Checks what the daemon `pid` says of the one before it, in three coverage
+/// events from `since` on. The exit code of `trueroot status`.
+fn said_after_start(
+    ctx: &Ctx,
+    unit: &ShippedUnit,
+    pid: u32,
+    how: &str,
+    since: Timestamp,
+    crashed: bool,
+) -> Result<Option<i32>> {
+    let status = ctx
+        .wait_status(pid, READY)
+        .with_context(|| unit.journal())?;
+    let ready = Timestamp::now();
+    let new = |e: &Event| is_coverage(e) && e.timestamp >= since;
+    let deadline = Instant::now() + WITHIN;
+    let events = loop {
+        let events = ctx.events_matching(new);
+        if events.iter().filter(|e| e.timestamp >= ready).count() >= 3 {
+            break events;
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "{how}: {} coverage events within {WITHIN:?}",
+            events.len()
+        );
+        sleep(Duration::from_millis(200));
+    };
+    let said: Vec<bool> = events
+        .iter()
+        .filter_map(|e| coverage(e).map(|c| c.after_crash))
+        .collect();
+    let out = ctx.trueroot_cli(&["status"]);
+    let line = String::from_utf8_lossy(&out.stdout).contains(AFTER_CRASH);
+    println!(
+        "{how}: pid {pid}, status.json {}, trueroot status {line} and exit {:?}, events {said:?}",
+        status["after_crash"],
+        out.status.code()
+    );
+    let mut want = vec![false; said.len()];
+    want[0] = crashed;
+    ensure!(
+        status["after_crash"].as_bool().unwrap_or(false) == crashed
+            && line == crashed
+            && said == want,
+        "{how}: want {crashed}, in the first event only"
+    );
+    Ok(out.status.code())
 }
 
 // ---------------------------------------------------------------------------

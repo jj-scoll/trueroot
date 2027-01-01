@@ -12,10 +12,13 @@ publish.workspace = true
 user = ["dep:aya"]
 # Userspace kernel-key helpers (`fsid`): statx + mountinfo. Needs std.
 fsid = ["dep:libc"]
+# For the rows of a compiled policy, which one process hands to another.
+serde = ["dep:serde"]
 
 [dependencies]
 aya = { workspace = true, optional = true }
 libc = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

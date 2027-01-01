@@ -247,6 +247,20 @@ fn fs_free(dir: &Path) -> Option<u64> {
     Some(st.f_bavail.saturating_mul(st.f_frsize))
 }
 
+/// Whether deleting older files, `untried` bytes in all, makes no room below
+/// `limit` beside the `stays` bytes that cannot go now. `stuck`: one of them
+/// could not be deleted.
+///
+/// If it is today's file alone that is too large, that is so until the day ends.
+/// The older ones are kept meanwhile if they are within the limit without it, so
+/// that the store is never larger than that file and the limit; and only while
+/// the disk has `room`, or today's alerts would have none for the sake of old
+/// ones. Below `max`, what is configured, the store is brought in any case.
+fn in_vain(stays: u64, untried: u64, limit: u64, max: u64, stuck: bool, room: bool) -> bool {
+    let today_alone = stays >= max && untried < limit && room;
+    stays >= limit && (stuck || today_alone)
+}
+
 fn fs_full(dir: &Path) -> bool {
     fs_free(dir) == Some(0)
 }
@@ -1698,7 +1712,10 @@ impl Inner {
     /// emptied before anything is given up for good. While a reader still
     /// holds it that does nothing, without waiting.
     ///
-    /// A file that cannot be deleted does not protect the next one.
+    /// A file that cannot be deleted does not protect the next one, unless what
+    /// stays is `limit` or more without it: then nothing is gained by deleting
+    /// it. So a file that is that large by itself comes before all others. The
+    /// same for today's file; see [`in_vain`].
     fn evict(&self, open: &mut Open, limit: u64) -> Result<Vec<PathBuf>> {
         let dir = &self.cfg.dir;
         if open.bytes(dir) < limit {
@@ -1716,15 +1733,23 @@ impl Inner {
         if !files.is_empty() || wal_bytes(dir, open.day()) >= WAL_SLACK {
             open.truncate_wal();
         }
-        files.sort_unstable_by_key(|&(d, n, _)| (n.is_none(), d, n));
+        files.sort_unstable_by_key(|&(d, n, bytes)| (bytes < limit, n.is_none(), d, n));
         let expired = self.expired_days(open);
+        let mut untried: u64 = files.iter().map(|(_, _, bytes)| bytes).sum();
+        let mut stuck = false;
         let mut deleted = Vec::new();
         for (day, kept, bytes) in files {
-            if open.bytes(dir) < limit {
+            let all = open.bytes(dir);
+            let stays = all.saturating_sub(untried);
+            let room = fs_free(dir).is_some_and(|free| free >= self.reserve());
+            if all < limit || in_vain(stays, untried, limit, self.cfg.max_bytes, stuck, room) {
                 break;
             }
+            untried -= bytes;
             if let Some(n) = kept {
-                deleted.extend(self.delete_kept((day, n), bytes, "making room"));
+                let gone = self.delete_kept((day, n), bytes, "making room");
+                stuck |= gone.is_none();
+                deleted.extend(gone);
                 open.recount(dir);
                 continue;
             }
@@ -1747,6 +1772,8 @@ impl Inner {
                 self.shared
                     .evicted_alerts
                     .fetch_add(alerts.unwrap_or(0), Ordering::Relaxed);
+            } else {
+                stuck = true;
             }
             open.recount(dir);
         }
@@ -2039,6 +2066,31 @@ mod tests {
             e.event.action = action.to_string();
             assert_eq!(is_telemetry(&e), telemetry, "{action}");
         }
+    }
+
+    /// Older files stay only where the limit cannot be kept without them, where
+    /// they are within it by themselves, and where the disk does not need them
+    /// gone for the alerts of today.
+    #[test]
+    fn older_files_are_kept_only_beside_what_is_over_the_limit_alone() {
+        // Telemetry stops at 70, alerts at 80. (stays, untried, limit, room)
+        for (case, want) in [
+            ((80, 10, 70, true), true),
+            ((80, 10, 80, true), true),
+            ((80, 69, 70, true), true),
+            ((80, 70, 70, true), false),
+            // Without them the store is below what is configured.
+            ((79, 10, 70, true), false),
+            ((79, 10, 80, true), false),
+            ((80, 10, 70, false), false),
+        ] {
+            let (stays, untried, limit, room) = case;
+            let vain = in_vain(stays, untried, limit, 80, false, room);
+            assert_eq!(vain, want, "{case:?}");
+        }
+        // Beside one that could not be deleted, whatever else holds.
+        assert!(in_vain(70, 70, 70, 80, true, false));
+        assert!(!in_vain(69, 10, 70, 80, true, true));
     }
 
     /// The capacity of the telemetry and the priority queue once the writer,

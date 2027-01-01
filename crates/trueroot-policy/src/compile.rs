@@ -1,5 +1,6 @@
 //! Resolve a policy against the filesystem and lower it to map entries.
 
+use std::cell::RefCell;
 use std::cmp::Reverse;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
@@ -8,8 +9,10 @@ use std::fs::{self, FileType};
 use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 use glob::{MatchOptions, Pattern};
+use serde::{Deserialize, Serialize};
 use trueroot_common::fsid::{self, Handle, Mounts};
 use trueroot_common::{
     ANY_DIR_CHILD_DEV, ANY_DIR_DEV, ANY_DIR_MAX, CLASS_EXCLUDED, CLASS_UNPLACED, DIR_CLASS_MAX,
@@ -19,13 +22,15 @@ use trueroot_common::{
 };
 use trueroot_events::Mode;
 
-use crate::check::{CheckError, Warning, check};
+use crate::calls::{Calls, Limits, Spot};
+use crate::check::{CheckError, NOT_COVERED, OF_ANOTHER_RULE, Warning, check};
 use crate::egress::CompiledEgress;
 use crate::eval::{ACTION_ALLOW, ACTION_DENY, MODE_AUDIT, MODE_ENFORCE};
 use crate::model::{
     Action, AnyDirName, Hook, MAX_NAMED_CHILDREN, ObjectClass, PathKind, Policy, PolicyError, Rule,
     TREE_DEPTH, expand_web, parse_name, path_kind,
 };
+use crate::wire;
 
 /// The built-in class over trueroot's own files; no policy file may define it.
 pub const SELF_CLASS: &str = "trueroot.self";
@@ -220,6 +225,13 @@ pub trait Resolver {
     fn exe_keys_unique(&self, _name: &str) -> bool {
         true
     }
+    /// The directories where a search had no answer in time, since this was last
+    /// called. Then the search returned what is known of them from before
+    /// ([`Known`]), an exclusion or exception there does not count, and a file
+    /// there is absent, so that [`compile`] guards its name. Defaults to none.
+    fn unread(&self) -> BTreeSet<PathBuf> {
+        BTreeSet::new()
+    }
 }
 
 /// What one class's patterns resolve to.
@@ -251,12 +263,28 @@ pub struct Matches {
 ///   [`trueroot_common::fsid`], the same code the catalogue uses. The mount
 ///   table is read once, at construction, so build one `FsResolver` per
 ///   compile: a table read before a mount appeared cannot key files on it.
+/// - A directory may not answer. It waits for that without a
+///   limit, unless it is made with [`FsResolver::system_within`].
 pub struct FsResolver {
     pub homes: Vec<PathBuf>,
-    mounts: Mounts,
+    mounts: Arc<Mounts>,
+    calls: Calls,
+    known: Known,
+    /// For each name that [`Resolver::exe`] was asked for, whether its keys are
+    /// unique.
+    unique: RefCell<BTreeMap<String, bool>>,
     /// Whose the files are: a test cannot make those of a second user.
     #[cfg(test)]
     owners: Option<random::Owners>,
+}
+
+/// What an earlier compile on this boot keyed, by path. It stands in for what
+/// does not answer.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Known {
+    pub homes: Vec<PathBuf>,
+    pub files: BTreeMap<PathBuf, InodeKey>,
+    pub dirs: BTreeMap<PathBuf, InodeKey>,
 }
 
 /// Where a bare `except_openers` name is looked up. Each directory that holds
@@ -329,7 +357,10 @@ impl FsResolver {
     pub fn with_mounts(homes: Vec<PathBuf>, mounts: Mounts) -> Self {
         Self {
             homes,
-            mounts,
+            mounts: Arc::new(mounts),
+            calls: Calls::default(),
+            known: Known::default(),
+            unique: RefCell::default(),
             #[cfg(test)]
             owners: None,
         }
@@ -343,6 +374,58 @@ impl FsResolver {
     /// `from_passwd` on `/etc/passwd`.
     pub fn system() -> io::Result<Self> {
         Self::from_passwd(&fsid::read_lossy("/etc/passwd")?)
+    }
+
+    /// [`Self::system`] that waits for nobody longer than `limits`, and goes by
+    /// `known` where there is no answer ([`Resolver::unread`]). Only for a
+    /// process that can be left behind: the threads of the calls that did not
+    /// return keep it from ending.
+    pub fn system_within(limits: Limits, known: Known) -> io::Result<Self> {
+        let calls = Calls::within(limits);
+        let read = calls.make(None, |spot| {
+            spot.at(Path::new("/etc"));
+            fsid::read_lossy("/etc/passwd")
+        });
+        let homes = match read {
+            Some(passwd) => homes_from_passwd(&passwd?),
+            None if known.homes.is_empty() => homes_from_passwd(""),
+            None => known.homes.clone(),
+        };
+        let mounts = calls.make(None, |spot| {
+            spot.at(Path::new("/proc/self"));
+            Mounts::read()
+        });
+        let mounts = mounts.ok_or(io::ErrorKind::TimedOut)??;
+        Ok(Self {
+            calls,
+            known,
+            ..Self::with_mounts(homes, mounts)
+        })
+    }
+
+    /// How many calls have still not returned.
+    pub fn waiting(&self) -> usize {
+        self.calls.waiting()
+    }
+
+    /// What `f` returns, which looks something up at the path it gets. Nothing
+    /// if that takes longer than this resolver waits.
+    pub fn look<T: Send + 'static>(
+        &self,
+        path: &Path,
+        f: impl FnOnce(&Path) -> T + Send + 'static,
+    ) -> Option<T> {
+        let at = path.to_owned();
+        self.calls.make(self.home_of(path), move |spot| {
+            spot.at(at.parent().unwrap_or(&at));
+            f(&at)
+        })
+    }
+
+    /// The key of what `path` leads to, if it does and answers.
+    pub fn key_of(&self, path: &Path) -> Option<InodeKey> {
+        let mounts = self.mounts.clone();
+        self.look(path, move |path| mounts.inode_key_for(path).ok())?
     }
 
     /// Expand a leading `~/` once per home, paired with that home; other
@@ -369,155 +452,66 @@ impl FsResolver {
         let mut out = BTreeSet::new();
         for glob in globs {
             for (pattern, _) in self.expand(glob.strip_suffix("**").unwrap_or(glob)) {
-                each_match(&pattern, &mut |_| {}, &mut |dir| {
+                // Of what is listed in a directory that lets no one in.
+                let mut above = BTreeSet::new();
+                let mut found = |path: PathBuf| {
+                    if let Some(dir) = path.parent().filter(|_| self.closed(&path)) {
+                        above.insert(dir.to_path_buf());
+                    }
+                };
+                self.each_match(None, &pattern, &mut found, &mut |dir| {
                     out.insert(dir.to_path_buf());
                 });
+                out.append(&mut above);
             }
         }
         out
     }
 
-    /// What `path` leads to, with its [`Found`]. A path too long to follow
-    /// by name ([`FsResolver::follow`]), or that changed meanwhile, is
-    /// resolved by the kernel and counts as a link of someone else's: the
-    /// object is found, and gives way to every other class that holds it.
-    fn look_up(&self, path: &Path) -> Option<(Handle, Found)> {
-        let found = self.follow(path).or_else(|| {
-            let (at, found) = self.follow(&Handle::follow(path).ok()?.path().ok()?)?;
-            let link = LinkInfo {
+    /// What `path` leads to ([`see`]), if anything; nothing at all if there is no
+    /// answer.
+    fn look_up(&self, path: &Path) -> Option<Option<Seen>> {
+        let (at, mounts) = (path.to_owned(), self.mounts.clone());
+        let home = self.home_of(path);
+        let seen = self.calls.make(home, move |spot| see(&mounts, &at, spot))?;
+        #[cfg(test)]
+        if let Some(owners) = &self.owners {
+            return Some(seen.map(|seen| Seen {
+                found: owners.see(seen.found),
+                ..seen
+            }));
+        }
+        Some(seen)
+    }
+
+    /// What `path` led to, `key`, when it last answered. If not only root can
+    /// change a directory above it, it counts as a link of someone else's, as in
+    /// [`see`].
+    fn known_at(&self, path: &Path, key: InodeKey) -> Found {
+        let found = Found::new(path, key);
+        if self.look(path, roots_above) == Some(true) {
+            return found;
+        }
+        Found {
+            route: Route::Link,
+            link: Some(LinkInfo {
                 dirs: Vec::new(),
                 own: false,
                 by: None,
-                to_roots: found.route == Route::Root,
-            };
-            let found = Found {
-                path: path.into(),
-                route: Route::Link,
-                link: Some(link),
-                ..found
-            };
-            Some((at, found))
-        });
-        #[cfg(test)]
-        if let Some(owners) = &self.owners {
-            return found.map(|(at, found)| (at, owners.see(found)));
-        }
-        found
-    }
-
-    /// Goes along `path` one name at a time, each opened in the directory
-    /// opened before it. A link that only root can replace is followed like
-    /// a directory, so a path through one (`/lib64`, or `/etc/static` on
-    /// NixOS) is still root's. `None` if it leads nowhere or is too long.
-    fn follow(&self, path: &Path) -> Option<(Handle, Found)> {
-        // As many links as the kernel follows. It does not limit the names in
-        // them, which are what takes the time.
-        const LINKS_MAX: usize = 40;
-        const LINK_NAMES_MAX: usize = 256;
-        /// An object on the way, and whether only root decides what is there.
-        struct At {
-            key: Option<InodeKey>,
-            uid: u32,
-            mode: u32,
-            roots: bool,
-        }
-        let names = |p: &Path| -> Vec<OsString> {
-            let names = p.components().rev().filter_map(|c| match c {
-                Component::Normal(name) => Some(name.to_os_string()),
-                Component::ParentDir => Some("..".into()),
-                _ => None,
-            });
-            names.collect()
-        };
-        let see = |h: &Handle, roots| At {
-            key: h.key(&self.mounts).ok(),
-            uid: h.uid(),
-            mode: h.mode(),
-            roots,
-        };
-        // The directories above the last of `way`, up to the root of the
-        // filesystem, where the kernel's walk ends too.
-        let above = |way: &[At]| -> Vec<InodeKey> {
-            let keys = way.iter().rev().map_while(|at| at.key);
-            let dev = way.last().and_then(|at| at.key).map(|k| k.dev);
-            let dirs = keys.skip(1).take_while(|k| Some(k.dev) == dev);
-            dirs.take(DIR_WALK_DEPTH as usize).collect()
-        };
-
-        let root = Path::new("/");
-        let mut now = Handle::open(None, root).ok()?;
-        // From `/` down to `now`.
-        let mut way = vec![see(&now, true)];
-        let mut left = names(path);
-        let (mut links, mut link_names) = (0, 0);
-        let mut route = Route::Root;
-        let (mut link_dirs, mut link_uids) = (Vec::new(), Vec::new());
-        while let Some(name) = left.pop() {
-            if name == ".." {
-                if way.len() > 1 {
-                    way.pop();
-                    now = Handle::open(Some(&now), Path::new("..")).ok()?;
-                    // Moved since the way down.
-                    if now.key(&self.mounts).ok() != way.last()?.key {
-                        return None;
-                    }
-                }
-                continue;
-            }
-            let next = Handle::open(Some(&now), Path::new(&name)).ok()?;
-            let dir = way.last()?;
-            let only_root = only_root_changes((dir.uid, dir.mode), (next.uid(), next.mode()));
-            if !only_root {
-                route = route.min(Route::InPlace);
-            }
-            way.push(see(&next, way.last()?.roots && only_root));
-            if !next.is_symlink() {
-                now = next;
-                continue;
-            }
-            if route != Route::Root {
-                if route != Route::Link {
-                    link_dirs = above(&way);
-                }
-                route = Route::Link;
-                link_uids.push(next.uid());
-            }
-            way.pop();
-            let target = next.read_link().ok()?;
-            if target.is_absolute() {
-                now = Handle::open(None, root).ok()?;
-                way.truncate(1);
-            }
-            let more = names(&target);
-            links += 1;
-            link_names += more.len();
-            if links > LINKS_MAX || link_names > LINK_NAMES_MAX {
-                return None;
-            }
-            left.extend(more);
-        }
-        let at = way.last()?;
-        let found = Found {
-            path: path.into(),
-            key: at.key?,
-            route,
-            dirs: above(&way),
-            link: (route == Route::Link).then(|| LinkInfo {
-                dirs: link_dirs,
-                own: link_uids.iter().all(|&uid| uid == at.uid),
-                by: link_uids
-                    .first()
-                    .copied()
-                    .filter(|by| link_uids.iter().all(|uid| uid == by)),
-                to_roots: at.roots,
+                to_roots: false,
             }),
-        };
-        Some((now, found))
+            ..found
+        }
     }
 
-    /// `path` without links; `path` itself when it leads nowhere.
-    fn canonical(&self, path: &Path) -> PathBuf {
-        fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    /// `home` without links; `home` itself when it leads nowhere. If even that
+    /// has no answer, nothing is looked up there.
+    fn real_home(&self, home: &Path) -> PathBuf {
+        let real = self.look(home, |home| fs::canonicalize(home).ok());
+        if real.is_none() {
+            self.calls.give_up(home);
+        }
+        real.flatten().unwrap_or_else(|| home.to_path_buf())
     }
 
     /// Whether `exclude` matches a path.
@@ -538,21 +532,27 @@ impl FsResolver {
         }
     }
 
-    /// What `globs` match, of the paths that `keep` takes and that lead to
-    /// what `want` takes. A `~/` match is kept only if it stays inside its
-    /// home (links are followed, and the user, or an agent running as them,
-    /// controls the home); others go to `Matches::escaped`. Absolute patterns
-    /// are root's choice and follow links freely.
+    /// What `globs` match, of the paths that `keep` takes and that lead to a
+    /// regular file, or with `dirs` to a directory. A `~/` match is kept only if
+    /// it stays inside its home (links are followed, and the user, or an agent
+    /// running as them, controls the home); others go to `Matches::escaped`.
+    /// Absolute patterns are root's choice and follow links freely.
     ///
     /// What entries without a wildcard name and what is root's is all
-    /// returned. Of the rest it is what `hold` says (see [`Held`]).
+    /// returned. Of the rest it is what `hold` says (see [`Held`]). What does not
+    /// answer is as it was ([`Known`]).
     fn search(
         &self,
         globs: &[String],
         hold: &Hold,
         keep: &dyn Fn(&Path) -> bool,
-        want: fn(&Handle) -> bool,
+        dirs: bool,
     ) -> Matches {
+        let known = if dirs {
+            &self.known.dirs
+        } else {
+            &self.known.files
+        };
         let mut out = Matches::default();
         let mut seen = BTreeSet::new();
         let mut held = Held::new(hold.max);
@@ -560,45 +560,59 @@ impl FsResolver {
         let (literal, wild): (Vec<_>, Vec<_>) = globs.iter().partition(|g| is_literal(g));
         for glob in literal.iter().chain(&wild) {
             for (pattern, home) in self.expand(glob) {
-                let home = home.map(|h| (h, self.canonical(h)));
-                each_match(
-                    &pattern,
-                    &mut |path| {
-                        if !keep(&path) || seen.contains(&path) {
-                            return;
-                        }
-                        // One object, whatever takes its name meanwhile. If it
-                        // dangles there is no file to protect.
-                        let Some((object, found)) = self.look_up(&path) else {
-                            return;
-                        };
-                        let Ok(at) = object.path() else {
-                            return;
-                        };
-                        if let Some((home, real)) = &home
-                            && !at.starts_with(real)
-                        {
-                            let (first, count) =
-                                escaped.entry(*home).or_insert_with(|| (path.clone(), 0));
-                            *count += 1;
-                            if path < *first {
-                                *first = path;
+                let home = home.map(|h| (h, self.real_home(h)));
+                let mut take = |path: PathBuf| {
+                    if !keep(&path) || seen.contains(&path) {
+                        return;
+                    }
+                    let found = match (self.look_up(&path), known.get(&path)) {
+                        // One object, whatever takes its name meanwhile.
+                        (Some(Some(Seen { object, at, found })), _) => {
+                            if let Some((home, real)) = &home
+                                && !at.starts_with(real)
+                            {
+                                let (first, count) =
+                                    escaped.entry(*home).or_insert_with(|| (path.clone(), 0));
+                                *count += 1;
+                                if path < *first {
+                                    *first = path;
+                                }
+                                return;
                             }
-                            return;
+                            if !(if dirs {
+                                object.is_dir()
+                            } else {
+                                object.is_file()
+                            }) {
+                                return;
+                            }
+                            found
                         }
-                        if !want(&object) {
-                            return;
-                        }
-                        if is_literal(glob) || is_roots(self, &path) {
-                            seen.insert(path);
-                            out.objects.push(found);
-                        } else {
-                            let grade = (hold.grade)(&found);
-                            held.add(self.home_of(&path), grade, found);
-                        }
-                    },
-                    &mut |_| {},
-                );
+                        (None, Some(key)) => self.known_at(&path, *key),
+                        // If it dangles there is no file to protect.
+                        _ => return,
+                    };
+                    if is_literal(glob) || is_roots(self, &path) {
+                        seen.insert(path);
+                        out.objects.push(found);
+                    } else {
+                        let grade = (hold.grade)(&found);
+                        held.add(self.home_of(&path), grade, found);
+                    }
+                };
+                let at = home.as_ref().map(|(home, _)| *home);
+                let missed = self
+                    .calls
+                    .misses(|| self.each_match(at, &pattern, &mut take, &mut |_| {}));
+                if missed {
+                    let names = pattern.split('/').filter(|name| !name.is_empty());
+                    let pattern: String = names.flat_map(|name| ["/", name]).collect();
+                    let known = Pattern::new(&pattern).into_iter().flat_map(|pattern| {
+                        let paths = known.keys();
+                        paths.filter(move |path| pattern.matches_path_with(path, MATCH))
+                    });
+                    known.cloned().for_each(&mut take);
+                }
             }
         }
         out.more = held.more;
@@ -640,7 +654,7 @@ impl FsResolver {
             for dir in self.dirs(std::slice::from_ref(glob), &hold).objects {
                 let own = own(&dir);
                 if let Some(at) = self.still_at(&dir) {
-                    children(&dir.path, &at, *depth, &mut |path, at, kind| {
+                    self.children(&dir.path, &at, *depth, &mut |path, at, kind| {
                         let out = excluded(if own { &path } else { at });
                         f(path, at, kind, out, own);
                     });
@@ -652,21 +666,24 @@ impl FsResolver {
     /// The path without links of `dir`, unless its path leads to another
     /// object by now.
     fn still_at(&self, dir: &Found) -> Option<PathBuf> {
-        let now = Handle::follow(&dir.path).ok()?;
-        (now.key(&self.mounts).ok()? == dir.key).then(|| now.path().ok())?
+        let (mounts, key) = (self.mounts.clone(), dir.key);
+        self.look(&dir.path, move |path| {
+            let now = Handle::follow(path).ok()?;
+            (now.key(&mounts).ok()? == key).then(|| now.path().ok())?
+        })?
     }
 
     /// The file listed at `at`, a path without links, if there is still a
     /// file at that path and not only one that links lead to.
     fn listed(&self, at: &Path) -> Option<Found> {
-        let (file, found) = self.look_up(at)?;
-        (file.is_file() && file.path().ok()? == at).then_some(found)
+        let seen = self.look_up(at)??;
+        (seen.object.is_file() && seen.at == at).then_some(seen.found)
     }
 
     /// Each home with its path without links.
     fn real_homes(&self) -> Vec<(PathBuf, &Path)> {
         let homes = self.homes.iter();
-        homes.map(|h| (self.canonical(h), h.as_path())).collect()
+        homes.map(|h| (self.real_home(h), h.as_path())).collect()
     }
 
     /// The files `excluded` matches among the children of `globs`. In a
@@ -679,7 +696,10 @@ impl FsResolver {
         max: usize,
     ) -> Held<'_> {
         let mut held = Held::new(max);
-        let only_name = |at: &Path| fs::symlink_metadata(at).is_ok_and(|m| m.nlink() == 1);
+        let only_name = |at: &Path| {
+            let one = |at: &Path| fs::symlink_metadata(at).is_ok_and(|m| m.nlink() == 1);
+            self.look(at, one) == Some(true)
+        };
         self.each_child(globs, excluded, |path, at, kind, out, own_dir| {
             if kind.is_file()
                 && out
@@ -696,7 +716,8 @@ impl FsResolver {
     /// Takes out of `held` each file that a child `excluded` does not match
     /// leads to as well. A link does so only within its home, and only if no
     /// one but the owner of the file made it. No child does so in a directory
-    /// that a link of someone else leads to.
+    /// that a link of someone else leads to. If a child has no answer, whatever it
+    /// leads to may be in `held`, and nothing stays there.
     fn drop_other_names(
         &self,
         globs: &[(String, u32)],
@@ -705,14 +726,15 @@ impl FsResolver {
     ) {
         let homes = self.real_homes();
         let linked_key = |path: &Path, at: &Path| {
-            let found = Handle::follow(at).ok()?;
-            let to = innermost(
-                homes.iter().map(|(h, home)| (h.as_path(), *home)),
-                &found.path().ok()?,
-            );
-            (to == self.home_of(path)).then(|| found.key(&self.mounts).ok())?
+            let mounts = self.mounts.clone();
+            let (real, key) = self.look(at, move |at| {
+                let found = Handle::follow(at).ok()?;
+                Some((found.path().ok()?, found.key(&mounts).ok()))
+            })??;
+            let homes = homes.iter().map(|(h, home)| (h.as_path(), *home));
+            (innermost(homes, &real) == self.home_of(path)).then_some(key)?
         };
-        self.each_child(globs, excluded, |path, at, kind, out, own_dir| {
+        let take_out = |path: PathBuf, at: &Path, kind: FileType, out: bool, own_dir: bool| {
             if out || !own_dir {
                 return;
             }
@@ -721,8 +743,8 @@ impl FsResolver {
             } else {
                 self.listed(at).map(|found| found.key)
             };
-            let own = |key| {
-                let found = self.look_up(at).map(|(_, found)| found);
+            let own = |key: InodeKey| {
+                let found = self.look_up(at).flatten().map(|seen| seen.found);
                 found.is_some_and(|f| f.key == key && f.link.is_none_or(|link| link.own))
             };
             if let Some(key) = key.filter(|key| held.holds(key))
@@ -730,87 +752,346 @@ impl FsResolver {
             {
                 held.remove(&key);
             }
-        });
-    }
-}
-
-/// Calls `f` for each path `pattern` matches, in no particular order, as
-/// [`glob::glob_with`] finds them. That holds the names of everything in a
-/// directory at once; this reads one after the other. Only a pattern with a
-/// `**`, or a relative one, is left to it. Calls `unread` for each directory
-/// that could not be searched.
-fn each_match(pattern: &str, f: &mut dyn FnMut(PathBuf), unread: &mut dyn FnMut(&Path)) {
-    let parts: Result<Vec<Pattern>, _> = pattern
-        .split('/')
-        .filter(|part| !part.is_empty())
-        .map(Pattern::new)
-        .collect();
-    match parts {
-        Ok(parts) if pattern.starts_with('/') && parts.iter().all(|p| p.as_str() != "**") => {
-            descend(
-                PathBuf::from("/"),
-                &parts,
-                pattern.ends_with('/'),
-                f,
-                unread,
-            );
+        };
+        if self
+            .calls
+            .misses(|| self.each_child(globs, excluded, take_out))
+        {
+            held.homes.clear();
         }
-        _ => {
-            for found in glob::glob_with(pattern, MATCH).into_iter().flatten() {
-                match found {
-                    Ok(path) => f(path),
-                    Err(e) => unread(e.path()),
+    }
+
+    /// Calls `f` for each path `pattern` matches, in no particular order, as
+    /// [`glob::glob_with`] finds them. That holds the names of everything in a
+    /// directory at once; this reads some after the others. Only a pattern with a
+    /// `**`, or a relative one, is left to it. Calls `unread` for each directory
+    /// that could not be searched. The calls count for `home`, or if that is none
+    /// for the one they are in.
+    fn each_match(
+        &self,
+        home: Option<&Path>,
+        pattern: &str,
+        f: &mut dyn FnMut(PathBuf),
+        unread: &mut dyn FnMut(&Path),
+    ) {
+        let parts: Result<Vec<Pattern>, _> = pattern
+            .split('/')
+            .filter(|part| !part.is_empty())
+            .map(Pattern::new)
+            .collect();
+        match parts {
+            Ok(parts) if pattern.starts_with('/') && parts.iter().all(|p| p.as_str() != "**") => {
+                let dir = pattern.ends_with('/');
+                self.descend(home, PathBuf::from("/"), &parts, dir, f, unread);
+            }
+            _ => {
+                let names = pattern.split_inclusive('/');
+                let top: PathBuf = names.take_while(|name| is_literal(name)).collect();
+                let mut left = glob::glob_with(pattern, MATCH).ok();
+                while let Some(mut paths) = left.take() {
+                    let top = top.clone();
+                    let some = self.calls.make_long(home, move |spot| {
+                        spot.at(&top);
+                        let some: Vec<_> = paths.by_ref().take(AT_ONCE).collect();
+                        let more = (some.len() == AT_ONCE).then_some(paths);
+                        (some, more)
+                    });
+                    let Some((some, more)) = some else { break };
+                    for found in some {
+                        match found {
+                            Ok(path) => f(path),
+                            Err(e) => unread(e.path()),
+                        }
+                    }
+                    left = more;
                 }
             }
         }
     }
+
+    /// Whether the directory of `path` does not tell what `path` is. A link that
+    /// leads nowhere is known.
+    fn closed(&self, path: &Path) -> bool {
+        self.look(path, |path| {
+            path.symlink_metadata().is_err_and(|e| no_answer(&e))
+        }) == Some(true)
+    }
+
+    /// [`Self::each_match`] for the components `parts` below `at`. With `dir`,
+    /// only directories match.
+    fn descend(
+        &self,
+        home: Option<&Path>,
+        at: PathBuf,
+        parts: &[Pattern],
+        dir: bool,
+        f: &mut dyn FnMut(PathBuf),
+        unread: &mut dyn FnMut(&Path),
+    ) {
+        // Whoever keeps `/home/a/x` takes no time from what is in no home, also
+        // for a pattern like `/home/*/x/y`.
+        let home = home.or_else(|| self.home_of(&at));
+        let is_dir = || {
+            let at = at.clone();
+            let is_dir = self.calls.make(home, move |spot| {
+                spot.at(at.parent().unwrap_or(&at));
+                at.is_dir()
+            });
+            is_dir == Some(true)
+        };
+        let Some((part, rest)) = parts.split_first() else {
+            if !dir || is_dir() {
+                f(at);
+            } else if let Some(parent) = at.parent().filter(|_| self.closed(&at)) {
+                unread(parent);
+            }
+            return;
+        };
+        let name = part.as_str();
+        if !name.contains(['*', '?', '[']) {
+            let (path, above) = (at.join(name), at.clone());
+            let next = path.clone();
+            let there = self.calls.make(home, move |spot| {
+                spot.at(&above);
+                path.symlink_metadata().map(drop)
+            });
+            match there {
+                Some(Ok(())) => self.descend(home, next, rest, dir, f, unread),
+                Some(Err(e)) if no_answer(&e) => unread(&at),
+                _ => {}
+            }
+            return;
+        }
+        let mut each = |entry: OsString, unread: &mut dyn FnMut(&Path)| {
+            if entry.to_str().is_some_and(|n| part.matches_with(n, MATCH)) {
+                self.descend(home, at.join(entry), rest, dir, f, unread);
+            }
+        };
+        // Not in the listing; `glob` finds them only for a pattern with a dot.
+        if name.starts_with('.') && is_dir() {
+            each(".".into(), unread);
+            each("..".into(), unread);
+        }
+        let listed = self.list(home, &at, false, &mut |entry, _| each(entry, unread));
+        if listed.is_err_and(|e| no_answer(&e)) {
+            unread(&at);
+        }
+    }
+
+    /// Calls `f` for each name in `dir`, with its type if `types` says so. There
+    /// can be any number, so it reads some and then the next.
+    fn list(
+        &self,
+        home: Option<&Path>,
+        dir: &Path,
+        types: bool,
+        f: &mut dyn FnMut(OsString, Option<FileType>),
+    ) -> io::Result<()> {
+        let mut open: Option<fs::ReadDir> = None;
+        while !self.calls.held(dir) {
+            let (at, open_now) = (dir.to_owned(), open.take());
+            let some = self.calls.make(home, move |spot| {
+                spot.at(&at);
+                let mut entries = open_now.map_or_else(|| fs::read_dir(&at), Ok)?;
+                let some: Vec<_> = entries.by_ref().take(AT_ONCE).collect();
+                let more = (some.len() == AT_ONCE).then_some(entries);
+                let names = some.into_iter().flatten().map(|entry| {
+                    let kind = types.then(|| entry.file_type().ok()).flatten();
+                    (entry.file_name(), kind)
+                });
+                io::Result::Ok((names.collect::<Vec<_>>(), more))
+            });
+            let Some(some) = some else { break };
+            let (names, more) = some?;
+            for (name, kind) in names {
+                f(name, kind);
+            }
+            if more.is_none() {
+                break;
+            }
+            open = more;
+        }
+        Ok(())
+    }
+
+    /// Calls `f` as [`Self::each_child`] does, below `dir`, whose path without
+    /// links is `at`.
+    fn children(
+        &self,
+        dir: &Path,
+        at: &Path,
+        depth: u32,
+        f: &mut dyn FnMut(PathBuf, &Path, FileType),
+    ) {
+        // What cannot be read has no children.
+        let _ = self.list(self.home_of(dir), at, true, &mut |name, kind| {
+            let (path, at) = (dir.join(&name), at.join(&name));
+            match kind {
+                Some(t) if !t.is_dir() => f(path, &at, t),
+                Some(_) if depth > 1 => self.children(&path, &at, depth - 1, f),
+                _ => {}
+            }
+        });
+    }
 }
 
-/// [`each_match`] for the components `parts` below `at`. With `dir`, only
-/// directories match.
-fn descend(
+/// Whether `e` leaves open what is there. Nothing there is an answer.
+fn no_answer(e: &io::Error) -> bool {
+    !matches!(
+        e.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+    )
+}
+
+/// How many names of a directory are held at once.
+const AT_ONCE: usize = 1024;
+
+/// One object that a path led to, held open.
+struct Seen {
+    object: Handle,
+    /// Where it is, without links.
     at: PathBuf,
-    parts: &[Pattern],
-    dir: bool,
-    f: &mut dyn FnMut(PathBuf),
-    unread: &mut dyn FnMut(&Path),
-) {
-    let Some((part, rest)) = parts.split_first() else {
-        if !dir || at.is_dir() {
-            f(at);
-        }
-        return;
+    found: Found,
+}
+
+/// What `path` leads to. A path too long to follow by name ([`follow`]), or
+/// that changed meanwhile, is resolved by the kernel and counts as a link of
+/// someone else's: the object is found, and gives way to every other class that
+/// holds it.
+fn see(mounts: &Mounts, path: &Path, spot: &Spot) -> Option<Seen> {
+    let by_kernel = || {
+        spot.at(path.parent().unwrap_or(path));
+        let real = Handle::follow(path).ok()?.path().ok()?;
+        let (object, found) = follow(mounts, &real, spot)?;
+        let link = LinkInfo {
+            dirs: Vec::new(),
+            own: false,
+            by: None,
+            to_roots: found.route == Route::Root,
+        };
+        let found = Found {
+            path: path.into(),
+            route: Route::Link,
+            link: Some(link),
+            ..found
+        };
+        Some((object, found))
     };
-    // Nothing there is an answer; anything else is none.
-    let failed = |e: &io::Error| {
-        !matches!(
-            e.kind(),
-            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-        )
+    let (object, found) = follow(mounts, path, spot).or_else(by_kernel)?;
+    let at = object.path().ok()?;
+    Some(Seen { object, at, found })
+}
+
+/// Goes along `path` one name at a time, each opened in the directory
+/// opened before it. A link that only root can replace is followed like
+/// a directory, so a path through one (`/lib64`, or `/etc/static` on
+/// NixOS) is still root's. `None` if it leads nowhere or is too long.
+fn follow(mounts: &Mounts, path: &Path, spot: &Spot) -> Option<(Handle, Found)> {
+    // As many links as the kernel follows. It does not limit the names in
+    // them, which are what takes the time.
+    const LINKS_MAX: usize = 40;
+    const LINK_NAMES_MAX: usize = 256;
+    /// An object on the way, and whether only root decides what is there.
+    struct At {
+        key: Option<InodeKey>,
+        uid: u32,
+        mode: u32,
+        roots: bool,
+    }
+    let names = |p: &Path| -> Vec<OsString> {
+        let names = p.components().rev().filter_map(|c| match c {
+            Component::Normal(name) => Some(name.to_os_string()),
+            Component::ParentDir => Some("..".into()),
+            _ => None,
+        });
+        names.collect()
     };
-    let name = part.as_str();
-    if !name.contains(['*', '?', '[']) {
-        let path = at.join(name);
-        match path.symlink_metadata() {
-            Ok(_) => descend(path, rest, dir, f, unread),
-            Err(e) if failed(&e) => unread(&at),
-            Err(_) => {}
+    let see = |h: &Handle, roots| At {
+        key: h.key(mounts).ok(),
+        uid: h.uid(),
+        mode: h.mode(),
+        roots,
+    };
+    // The directories above the last of `way`, up to the root of the
+    // filesystem, where the kernel's walk ends too.
+    let above = |way: &[At]| -> Vec<InodeKey> {
+        let keys = way.iter().rev().map_while(|at| at.key);
+        let dev = way.last().and_then(|at| at.key).map(|k| k.dev);
+        let dirs = keys.skip(1).take_while(|k| Some(k.dev) == dev);
+        dirs.take(DIR_WALK_DEPTH as usize).collect()
+    };
+
+    let root = Path::new("/");
+    let mut now = Handle::open(None, root).ok()?;
+    // From `/` down to `now`.
+    let mut way = vec![see(&now, true)];
+    let mut left = names(path);
+    let (mut links, mut link_names) = (0, 0);
+    let mut route = Route::Root;
+    let (mut link_dirs, mut link_uids) = (Vec::new(), Vec::new());
+    while let Some(name) = left.pop() {
+        if name == ".." {
+            if way.len() > 1 {
+                way.pop();
+                spot.below(&now);
+                now = Handle::open(Some(&now), Path::new("..")).ok()?;
+                // Moved since the way down.
+                if now.key(mounts).ok() != way.last()?.key {
+                    return None;
+                }
+            }
+            continue;
         }
-        return;
-    }
-    // Not in the listing; `glob` finds them only for a pattern with a dot.
-    let dots = [".", ".."].map(OsString::from).into_iter();
-    let dots = dots.filter(|_| name.starts_with('.') && at.is_dir());
-    let listed = fs::read_dir(&at);
-    if listed.as_ref().is_err_and(failed) {
-        unread(&at);
-    }
-    let listed = listed.into_iter().flatten().flatten();
-    for entry in dots.chain(listed.map(|e| e.file_name())) {
-        if entry.to_str().is_some_and(|n| part.matches_with(n, MATCH)) {
-            descend(at.join(entry), rest, dir, f, unread);
+        spot.below(&now);
+        let next = Handle::open(Some(&now), Path::new(&name)).ok()?;
+        let dir = way.last()?;
+        let only_root = only_root_changes((dir.uid, dir.mode), (next.uid(), next.mode()));
+        if !only_root {
+            route = route.min(Route::InPlace);
         }
+        way.push(see(&next, way.last()?.roots && only_root));
+        if !next.is_symlink() {
+            now = next;
+            continue;
+        }
+        if route != Route::Root {
+            if route != Route::Link {
+                link_dirs = above(&way);
+            }
+            route = Route::Link;
+            link_uids.push(next.uid());
+        }
+        way.pop();
+        let target = next.read_link().ok()?;
+        if target.is_absolute() {
+            now = Handle::open(None, root).ok()?;
+            way.truncate(1);
+        }
+        let more = names(&target);
+        links += 1;
+        link_names += more.len();
+        if links > LINKS_MAX || link_names > LINK_NAMES_MAX {
+            return None;
+        }
+        left.extend(more);
     }
+    let at = way.last()?;
+    let found = Found {
+        path: path.into(),
+        key: at.key?,
+        route,
+        dirs: above(&way),
+        link: (route == Route::Link).then(|| LinkInfo {
+            dirs: link_dirs,
+            own: link_uids.iter().all(|&uid| uid == at.uid),
+            by: link_uids
+                .first()
+                .copied()
+                .filter(|by| link_uids.iter().all(|uid| uid == by)),
+            to_roots: at.roots,
+        }),
+    };
+    Some((now, found))
 }
 
 /// The home `path` is in, of homes given as where they are and their name.
@@ -822,19 +1103,6 @@ fn innermost<'a>(
         .filter(|(at, _)| path.starts_with(at))
         .max_by_key(|(at, _)| at.components().count())
         .map(|(_, home)| home)
-}
-
-/// Calls `f` as [`FsResolver::each_child`] does, below `dir`, whose path
-/// without links is `at`.
-fn children(dir: &Path, at: &Path, depth: u32, f: &mut dyn FnMut(PathBuf, &Path, FileType)) {
-    for entry in fs::read_dir(at).into_iter().flatten().flatten() {
-        let (path, at) = (dir.join(entry.file_name()), entry.path());
-        match entry.file_type() {
-            Ok(t) if !t.is_dir() => f(path, &at, t),
-            Ok(_) if depth > 1 => children(&path, &at, depth - 1, f),
-            _ => {}
-        }
-    }
 }
 
 /// The first `max` files (or directories) of each home, by [`Grade`], the best
@@ -911,30 +1179,34 @@ impl<'a> Held<'a> {
 impl Resolver for FsResolver {
     fn paths(&self, globs: &[String], exclude: &[String], hold: &Hold) -> Matches {
         let excluded = self.excluder(exclude);
-        self.search(globs, hold, &|p| !excluded(p), Handle::is_file)
+        self.search(globs, hold, &|p| !excluded(p), false)
     }
 
     fn dirs(&self, globs: &[String], hold: &Hold) -> Matches {
-        self.search(globs, hold, &|_| true, Handle::is_dir)
+        self.search(globs, hold, &|_| true, true)
     }
 
     /// Bounded by the names there is room for, not by the directories: the
     /// first ones may all hold the file.
     fn dirs_without(&self, glob: &str, name: &str, hold: &Hold) -> (Vec<Found>, usize) {
         let absent = |dir: &Path| {
-            !Handle::follow(&dir.join(name))
-                .is_ok_and(|f| f.is_file() && f.key(&self.mounts).is_ok())
+            let mounts = self.mounts.clone();
+            let there = self.look(&dir.join(name), move |file| {
+                Handle::follow(file).is_ok_and(|f| f.is_file() && f.key(&mounts).is_ok())
+            });
+            there != Some(true)
         };
-        let found = self.search(&[glob.to_string()], hold, &absent, Handle::is_dir);
+        let found = self.search(&[glob.to_string()], hold, &absent, true);
         (found.objects, found.more)
     }
 
     fn parent_of(&self, path: &Path) -> Option<InodeKey> {
-        let parent = path.parent()?;
-        if !fs::metadata(parent).is_ok_and(|m| m.is_dir()) {
-            return None;
-        }
-        self.mounts.inode_key_for(parent).ok()
+        let (parent, mounts) = (path.parent()?, self.mounts.clone());
+        let key = self.look(parent, move |parent| {
+            let dir = fs::metadata(parent).is_ok_and(|m| m.is_dir());
+            dir.then(|| mounts.inode_key_for(parent).ok())?
+        });
+        key.unwrap_or_else(|| self.known.dirs.get(parent).copied())
     }
 
     fn home_of(&self, path: &Path) -> Option<&Path> {
@@ -951,11 +1223,7 @@ impl Resolver for FsResolver {
         }
         // Without a trailing slash, which would follow the link.
         let path = path.components().as_path();
-        !path.is_symlink()
-            && path.ancestors().skip(1).all(|dir| {
-                fs::symlink_metadata(dir)
-                    .is_ok_and(|m| m.is_dir() && m.uid() == 0 && m.mode() & 0o022 == 0)
-            })
+        self.look(path, |path| !path.is_symlink() && roots_above(path)) == Some(true)
     }
 
     /// Only what a name `exclude` matches is taken, so a file that appears
@@ -977,26 +1245,47 @@ impl Resolver for FsResolver {
     }
 
     fn exe(&self, name: &str) -> Vec<InodeKey> {
-        let mut keys: Vec<InodeKey> = Vec::new();
+        let (mut keys, mut unique): (Vec<InodeKey>, _) = (Vec::new(), true);
         for c in exe_candidates(name) {
-            if fs::metadata(&c).is_ok_and(|m| m.is_file())
-                && let Ok(key) = self.mounts.inode_key_for(&c)
-                && !keys.contains(&key)
-            {
-                keys.push(key);
+            let mounts = self.mounts.clone();
+            // In one call: a key without the other answer is no exception.
+            let found = self.look(&c, move |c| {
+                let file = fs::metadata(c).is_ok_and(|m| m.is_file());
+                file.then(|| {
+                    let unique = fsid::fs_magic(c).is_ok_and(fsid::inode_key_is_unique);
+                    (mounts.inode_key_for(c).ok(), unique)
+                })
+            });
+            if let Some((key, one)) = found.flatten() {
+                unique &= one;
+                keys.extend(key.filter(|key| !keys.contains(key)));
             }
         }
+        self.unique.borrow_mut().insert(name.to_owned(), unique);
         keys
     }
 
     /// False if any candidate file is on btrfs or bcachefs (or its
     /// filesystem cannot be read: fail towards the warning/refusal).
     fn exe_keys_unique(&self, name: &str) -> bool {
-        exe_candidates(name)
-            .iter()
-            .filter(|c| fs::metadata(c).is_ok_and(|m| m.is_file()))
-            .all(|c| fsid::fs_magic(c).is_ok_and(fsid::inode_key_is_unique))
+        let seen = self.unique.borrow().get(name).copied();
+        seen.unwrap_or_else(|| {
+            self.exe(name);
+            self.unique.borrow()[name]
+        })
     }
+
+    fn unread(&self) -> BTreeSet<PathBuf> {
+        self.calls.unread()
+    }
+}
+
+/// Whether every directory above `path` is root's, writable by no one else, and
+/// no link.
+fn roots_above(path: &Path) -> bool {
+    path.ancestors().skip(1).all(|dir| {
+        fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir() && m.uid() == 0 && m.mode() & 0o022 == 0)
+    })
 }
 
 /// Whether only root can put something else in place of `entry` in `dir`,
@@ -1048,7 +1337,7 @@ fn exe_candidates(name: &str) -> Vec<PathBuf> {
 ///
 /// Every vector is sorted, so the same policy and the same filesystem always
 /// compile to the same value, whatever order the file lists things in.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompiledPolicy {
     /// `OBJ_CLASS`: inode → class id, sorted by (dev, ino). Includes classes
     /// that have no rules. A value of `CLASS_EXCLUDED` marks a file that a
@@ -1077,10 +1366,12 @@ pub struct CompiledPolicy {
     /// The path each `obj_class` inode was first reached through, in the
     /// same order. The kernel reports only a basename; the daemon uses this
     /// to put the full path in events.
+    #[serde(with = "wire::keyed")]
     pub obj_paths: Vec<(InodeKey, PathBuf)>,
     /// The path of every directory a `dir_class` entry keys or a `named`
     /// entry is in, sorted by (dev, ino): what gives an event on a name
     /// with no `obj_paths` entry its directory.
+    #[serde(with = "wire::keyed")]
     pub dir_paths: Vec<(InodeKey, PathBuf)>,
     pub rule_ids: Vec<String>,
     pub class_ids: Vec<String>,
@@ -1088,12 +1379,14 @@ pub struct CompiledPolicy {
     pub warnings: Vec<Warning>,
     /// W4 egress tables. `compile` and `compile_with` have no hash key and
     /// leave this empty; a caller with the key sets it from
-    /// [`crate::compile_egress`].
+    /// [`crate::compile_egress`]. So it is not written down either.
+    #[serde(skip)]
     pub egress: CompiledEgress,
     /// Issue #83 (B2) `UNTAGGED_OBJ`: decoy inode -> its rule, sorted by
     /// (dev, ino). An untagged rule takes no `RULES` slot.
     pub untagged_obj: Vec<(InodeKey, UntaggedEntry)>,
     /// The path each `untagged_obj` inode was named by, in the same order.
+    #[serde(with = "wire::keyed")]
     pub untagged_paths: Vec<(InodeKey, PathBuf)>,
 }
 
@@ -1175,7 +1468,7 @@ fn wire_id(i: usize) -> u32 {
 }
 
 /// `[launch_guard]`, resolved.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompiledLaunch {
     pub cfg: LaunchCfg,
     /// `LAUNCH_PARENTS`: each allowed parent executable with the
@@ -1190,12 +1483,15 @@ pub struct CompiledLaunch {
 
 /// trueroot's own files, for [`compile_with`]: `dirs` are guarded as trees,
 /// `files` one by one (by name where a file does not exist yet).
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SelfPaths {
+    #[serde(with = "wire::paths")]
     pub dirs: Vec<PathBuf>,
+    #[serde(with = "wire::paths")]
     pub files: Vec<PathBuf>,
     /// trueroot's own executable, which every untagged rule excepts
     /// (issue #83): the daemon reads the files it guards.
+    #[serde(with = "wire::option")]
     pub exe: Option<PathBuf>,
 }
 
@@ -1472,11 +1768,13 @@ fn is_roots(r: &dyn Resolver, path: &Path) -> bool {
 /// from elsewhere costs it nothing, and is paid for with a turn of that home.
 /// The result depends on the paths only. `taken` rows of the map are the
 /// policy's already; with more of them and of [`Rank::Root`] than fit, it is
-/// an error.
+/// an error. If not `all_read` that may be someone else's doing, and only
+/// `taken` counts.
 fn fit<K: Ord + Copy, V>(
     rows: &mut BTreeMap<K, Row<V>>,
     (map, max): (&'static str, usize),
     taken: usize,
+    all_read: bool,
     class_ids: &[String],
     warnings: &mut Vec<Warning>,
 ) -> Result<(), PolicyError> {
@@ -1485,7 +1783,7 @@ fn fit<K: Ord + Copy, V>(
         return Ok(());
     }
     let roots = taken + rows.values().filter(|row| row.rank() == Rank::Root).count();
-    if roots > room {
+    if taken > room || (all_read && roots > room) {
         return Err(PolicyError::Check(vec![CheckError::TooManyRows {
             map,
             count: roots,
@@ -1718,6 +2016,18 @@ fn compile_to(
     let mut objs: Claims<InodeKey, ()> = Claims::new(self_cid);
     let mut names: Claims<NameKey, ()> = Claims::new(self_cid);
 
+    // For each class where `r` had no answer. That must not become an error: a
+    // user could keep the policy from being applied. `missed` takes what there
+    // is since it was last called, and says whether that class has any.
+    let unread: RefCell<BTreeMap<String, BTreeSet<PathBuf>>> = RefCell::default();
+    let missed = |class: &str| {
+        let (mut all, dirs) = (unread.borrow_mut(), r.unread());
+        if !dirs.is_empty() {
+            all.entry(class.into()).or_default().extend(dirs);
+        }
+        all.contains_key(class)
+    };
+
     // The self class claims first, so that nothing else can.
     let mut self_dirs = Vec::new();
     if let Some(cid) = self_cid {
@@ -1738,11 +2048,13 @@ fn compile_to(
             {
                 let name = name.to_string_lossy();
                 if name.len() > NAME_MAX {
-                    errs.push(CheckError::NameTooLong {
-                        class: SELF_CLASS.into(),
-                        name: name.into_owned(),
-                        max: NAME_MAX,
-                    });
+                    if !missed(SELF_CLASS) {
+                        errs.push(CheckError::NameTooLong {
+                            class: SELF_CLASS.into(),
+                            name: name.into_owned(),
+                            max: NAME_MAX,
+                        });
+                    }
                 } else {
                     names.claim(name_key(dir, &name), own(cid, (), Found::new(file, dir)));
                 }
@@ -1751,6 +2063,7 @@ fn compile_to(
                 objs.claim(found.key, own(cid, (), found));
             }
         }
+        missed(SELF_CLASS);
     }
 
     let entries: Vec<Entries> = classes.iter().map(|c| Entries::new(p, c)).collect();
@@ -1768,7 +2081,7 @@ fn compile_to(
     let dirs_by = |judge: &Judge| {
         let mut dirs: Vec<(u32, u32, Rank, Found)> = Vec::new();
         let mut searches = Vec::new();
-        for (cid, entries) in (1..).zip(&entries) {
+        for ((cid, class), entries) in (1..).zip(&classes).zip(&entries) {
             let hold = Hold {
                 max: dir_max.1,
                 grade: &|found| judge.grade(cid, found, true).0,
@@ -1786,6 +2099,7 @@ fn compile_to(
                 }));
             }
             searches.push((all, any));
+            missed(&class.id);
         }
         (dirs, searches)
     };
@@ -1851,6 +2165,7 @@ fn compile_to(
                 judge.non_members.claim(key, row);
             }
             not_held.push((&class.id, obj_max, true, more));
+            missed(&class.id);
         }
     }
 
@@ -1923,6 +2238,8 @@ fn compile_to(
             // Names of files that do not exist, in any directory.
             let (mut absent, mut too_long) = (BTreeSet::new(), BTreeSet::new());
             let after = absent_in();
+            // A file that did not answer counts as absent.
+            let missed = missed(&class.id);
             for (_, name, (_, more)) in &after {
                 if name.len() <= NAME_MAX {
                     not_held.push((&class.id, named_max, false, *more));
@@ -1934,7 +2251,7 @@ fn compile_to(
                     let dir = &mut judged.found;
                     let path = dir.path.join(name);
                     let roots = is_roots(r, &path);
-                    if roots && absent.insert(name) && name.len() > NAME_MAX {
+                    if roots && absent.insert(name) && name.len() > NAME_MAX && !missed {
                         errs.push(CheckError::NameTooLong {
                             class: class.id.clone(),
                             name: name.to_string(),
@@ -1942,7 +2259,7 @@ fn compile_to(
                         });
                     }
                     if name.len() > NAME_MAX {
-                        if !roots && too_long.insert(name) {
+                        if (!roots || missed) && too_long.insert(name) {
                             warnings.push(Warning::NameNotGuarded {
                                 class: class.id.clone(),
                                 name: name.to_string(),
@@ -1961,7 +2278,7 @@ fn compile_to(
                     names.claim(key, Row::new(cid, (), rank, home, judged));
                 }
             }
-            if absent.len() > MAX_NAMED_CHILDREN {
+            if absent.len() > MAX_NAMED_CHILDREN && !missed {
                 errs.push(CheckError::TooManyNamedChildren {
                     class: class.id.clone(),
                     count: absent.len(),
@@ -1978,6 +2295,7 @@ fn compile_to(
                 },
             );
         }
+        missed(&class.id);
     }
     if !errs.is_empty() {
         return Err(PolicyError::Check(errs));
@@ -2101,7 +2419,7 @@ fn compile_to(
         for path in &rule.untagged_paths {
             let found = r.paths(&[Pattern::escape(path)], &[], &Hold::first(1));
             let found = found.objects;
-            if found.is_empty() {
+            if !missed(&rule.object_class) && found.is_empty() {
                 warnings.push(Warning::UntaggedPathMissing {
                     rule: rule.id.clone(),
                     path: path.clone(),
@@ -2118,7 +2436,7 @@ fn compile_to(
                     what,
                 };
                 if !covered {
-                    warnings.push(skipped("not a file its object_class covers"));
+                    warnings.push(skipped(NOT_COVERED));
                     continue;
                 }
                 match untagged.entry(found.key) {
@@ -2126,7 +2444,7 @@ fn compile_to(
                         v.insert((rule.id.as_str(), found.path));
                     }
                     Entry::Occupied(o) if o.get().0 != rule.id => {
-                        warnings.push(skipped("a file another rule names"));
+                        warnings.push(skipped(OF_ANOTHER_RULE));
                     }
                     Entry::Occupied(_) => {}
                 }
@@ -2142,11 +2460,19 @@ fn compile_to(
         .iter()
         .map(BTreeSet::len)
         .sum();
+    let all_read = unread.borrow().is_empty();
     let mut left_out = Vec::new();
     let w = &mut left_out;
-    fit(&mut members, obj_max, 0, &class_ids, w)?;
-    fit(&mut dirs.owner, dir_max, 0, &class_ids, w)?;
-    fit(&mut names.owner, named_max, suffix_rows, &class_ids, w)?;
+    fit(&mut members, obj_max, 0, all_read, &class_ids, w)?;
+    fit(&mut dirs.owner, dir_max, 0, all_read, &class_ids, w)?;
+    fit(
+        &mut names.owner,
+        named_max,
+        suffix_rows,
+        all_read,
+        &class_ids,
+        w,
+    )?;
     for (id, (name, max), of_excluded, more) in not_held {
         if more == 0 {
             continue;
@@ -2223,6 +2549,7 @@ fn compile_to(
                 parents.entry(key).or_insert_with(|| PathBuf::from(exe));
             }
         }
+        missed("launch_guard");
         CompiledLaunch {
             cfg: LaunchCfg {
                 mode: match guard.mode {
@@ -2309,6 +2636,9 @@ fn compile_to(
                 let exes = r.exe(&exe.to_string_lossy());
                 own_openers.extend(exes.iter().map(|k| (opener_set, k.dev, k.ino)));
             }
+        }
+        missed(&rule.object_class);
+        if untagged_rule {
             continue;
         }
 
@@ -2354,6 +2684,13 @@ fn compile_to(
         warnings.push(Warning::OpenersNotFound {
             names: missing,
             rules: missing_rules,
+        });
+    }
+    for (class, dirs) in unread.into_inner() {
+        warnings.push(Warning::NotRead {
+            class,
+            count: dirs.len(),
+            path: dirs.into_iter().next().unwrap_or_default(),
         });
     }
     for (map, count, max) in [

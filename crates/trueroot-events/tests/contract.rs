@@ -168,6 +168,7 @@ fn coverage_event() -> Event {
                 processes_forgotten: 0,
             },
             store_degraded: false,
+            after_crash: false,
             objects: vec![ObjectCoverage {
                 class: "credential_store".into(),
                 state: ObjectState::Audit,
@@ -1122,6 +1123,7 @@ fn self_protection_category_follows_the_hook() {
         ("file_send_sigiotask", "process"),
         ("cgroup_file_open", "process"),
         ("cgroup_attach_task", "process"),
+        ("task_setrlimit", "process"),
     ] {
         let e = self_protection_event_on(hook, "x", Effective::Denied);
         assert_eq!(e.event.category, vec![category], "{hook}");
@@ -1208,6 +1210,29 @@ fn coverage_detection_is_additive() {
             "load_error": true
         })
     );
+    let back: Event = serde_json::from_value(v).unwrap();
+    assert_eq!(back, e);
+}
+
+/// `after_crash` is absent from the golden and from every report that does not
+/// say so; `true` round-trips.
+#[test]
+fn coverage_after_crash_is_additive() {
+    let golden: Event = serde_json::from_str(include_str!("golden/coverage.json")).unwrap();
+    let c = golden.lineage.as_ref().unwrap().coverage.as_ref().unwrap();
+    assert!(!c.after_crash);
+    assert!(!pretty(&golden).contains("after_crash"));
+
+    let mut e = coverage_event();
+    e.lineage
+        .as_mut()
+        .unwrap()
+        .coverage
+        .as_mut()
+        .unwrap()
+        .after_crash = true;
+    let v = serde_json::to_value(&e).unwrap();
+    assert_eq!(v["lineage"]["coverage"]["after_crash"], true);
     let back: Event = serde_json::from_value(v).unwrap();
     assert_eq!(back, e);
 }

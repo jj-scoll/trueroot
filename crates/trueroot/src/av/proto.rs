@@ -149,16 +149,16 @@ fn put_opt(out: &mut Vec<u8>, s: Option<&str>) {
     }
 }
 
-struct Reader<'a>(&'a [u8]);
+pub(super) struct Reader<'a>(&'a [u8]);
 
 impl<'a> Reader<'a> {
-    fn new(buf: &'a [u8]) -> Result<Self, ProtoError> {
+    pub(super) fn new(buf: &'a [u8]) -> Result<Self, ProtoError> {
         if buf.len() > MAX_FRAME {
             return Err(ProtoError::TooLong);
         }
         Ok(Self(buf))
     }
-    fn take(&mut self, n: usize) -> Result<&'a [u8], ProtoError> {
+    pub(super) fn take(&mut self, n: usize) -> Result<&'a [u8], ProtoError> {
         if self.0.len() < n {
             return Err(ProtoError::Truncated);
         }
@@ -166,28 +166,28 @@ impl<'a> Reader<'a> {
         self.0 = rest;
         Ok(head)
     }
-    fn array<const N: usize>(&mut self) -> Result<[u8; N], ProtoError> {
+    pub(super) fn array<const N: usize>(&mut self) -> Result<[u8; N], ProtoError> {
         let mut a = [0; N];
         a.copy_from_slice(self.take(N)?);
         Ok(a)
     }
-    fn u8(&mut self) -> Result<u8, ProtoError> {
+    pub(super) fn u8(&mut self) -> Result<u8, ProtoError> {
         Ok(self.array::<1>()?[0])
     }
-    fn flag(&mut self) -> Result<bool, ProtoError> {
+    pub(super) fn flag(&mut self) -> Result<bool, ProtoError> {
         match self.u8()? {
             0 => Ok(false),
             1 => Ok(true),
             b => Err(ProtoError::BadFlag(b)),
         }
     }
-    fn u16(&mut self) -> Result<u16, ProtoError> {
+    pub(super) fn u16(&mut self) -> Result<u16, ProtoError> {
         Ok(u16::from_le_bytes(self.array()?))
     }
-    fn u32(&mut self) -> Result<u32, ProtoError> {
+    pub(super) fn u32(&mut self) -> Result<u32, ProtoError> {
         Ok(u32::from_le_bytes(self.array()?))
     }
-    fn u64(&mut self) -> Result<u64, ProtoError> {
+    pub(super) fn u64(&mut self) -> Result<u64, ProtoError> {
         Ok(u64::from_le_bytes(self.array()?))
     }
     fn string(&mut self, max: usize) -> Result<String, ProtoError> {
@@ -199,6 +199,12 @@ impl<'a> Reader<'a> {
     }
     fn opt(&mut self) -> Result<Option<String>, ProtoError> {
         self.flag()?.then(|| self.string(MAX_STRING)).transpose()
+    }
+    pub(super) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    pub(super) fn rest(&mut self) -> &'a [u8] {
+        std::mem::take(&mut self.0)
     }
     fn end(self) -> Result<(), ProtoError> {
         if self.0.is_empty() {
